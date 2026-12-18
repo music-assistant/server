@@ -38,6 +38,16 @@ matches its title, the answer still names it when all of these hold:
 A wrong name is worse than none, so any disagreement leaves the track unmatched. A no-match stored
 before a track could be named this way does not hold back an unnamed track: it is tried again once.
 
+AcoustID sometimes answers with a recording that holds only its id, without title, artists or
+length. For a track without a known artist (with or without a title tag), the lookup asks
+MusicBrainz for the names of such recordings first: those with at least two submissions, in results
+scoring at least the minimum score, at most five per track. Their title, artist credit (the names
+as credited) and length are filled in as AcoustID would give them, and the rules above then decide
+as for any other recording, so a completed recording that disagrees with the others blocks the
+name. A recording MusicBrainz does not know stays without names. When MusicBrainz cannot answer
+for now, the track gets no result and no no-match, so the next scan tries it again. The details
+request is the same one made after a match, so its answer comes from the cache then.
+
 ## After a match
 
 The recording id, the AcoustID id and the ISRCs MusicBrainz knows for the recording are written to

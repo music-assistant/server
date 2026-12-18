@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.providers.musicbrainz.models import MusicBrainzRecording
 
 
 CONF_USER_KEY = "user_key"
@@ -72,6 +73,16 @@ NO_MATCH_TRIED_BY_SOUND_KEY = "tried_by_sound"
 MIN_SOURCES_TO_NAME_BY_SOUND = 2
 MAX_FINGERPRINT_SECONDS = 120
 MAX_CANDIDATES = 5
+# Most recordings without names one track has completed from MusicBrainz, one request each
+MAX_RECORDINGS_TO_COMPLETE = 5
+# What a MusicBrainz request raises when it may succeed on a later try
+MUSICBRAINZ_TEMPORARY_ERRORS: tuple[type[Exception], ...] = (
+    aiohttp.ClientError,
+    TimeoutError,
+    json.JSONDecodeError,
+    ResourceTemporarilyUnavailable,
+    RetriesExhausted,
+)
 # Per-recording cap on stored release-groups; sized to fit popular tracks
 # without bloating the audio_analysis JSON column.
 MAX_RELEASE_GROUPS_PER_RECORDING = 500
@@ -96,6 +107,8 @@ class _AcoustidSessionData:
     track_duration: int
     expected_track_title: str | None = None
     expected_album_title: str | None = None
+    # the only artist of the track is the unknown one
+    no_known_artist: bool = False
     # the track has no artist and its file no title tag, so its title is its file name
     unnamed: bool = False
     pcm_seconds_fed: float = 0.0
@@ -389,11 +402,12 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             return False
 
         no_match = await self._no_match_in_cooldown(streamdetails)
+        no_known_artist = _has_no_artist(track)
         # the tags are only read when they decide: a track with an artist is never unnamed,
         # and a no-match of a track that was tried by its sound holds either way
         unnamed = (
             not (no_match and no_match.get(NO_MATCH_TRIED_BY_SOUND_KEY))
-            and _has_no_artist(track)
+            and no_known_artist
             and not await self._has_title_tag(streamdetails)
         )
         # an unnamed track is tried again: its no-match is from before it was tried by sound
@@ -436,6 +450,7 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
             track_duration=track_duration,
             expected_track_title=expected_track_title,
             expected_album_title=expected_album_title,
+            no_known_artist=no_known_artist,
             unnamed=unnamed,
         )
         self.logger.info(
@@ -513,6 +528,16 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
         min_score = (
             float(raw_min_score) if isinstance(raw_min_score, (int, float)) else DEFAULT_MIN_SCORE
         )
+        if data.no_known_artist:
+            try:
+                response = await self._complete_nameless_recordings(response, min_score)
+            except MUSICBRAINZ_TEMPORARY_ERRORS as err:
+                self.logger.warning(
+                    "MusicBrainz lookup of a recording without names failed: %s: %s",
+                    type(err).__name__,
+                    err,
+                )
+                return None
 
         (
             chosen_score,
@@ -768,6 +793,33 @@ class AcoustidLookupProvider(AudioAnalysisProvider):
                 if isinstance(artist_id, str) and artist_id and artist_id not in artist_mbids:
                     artist_mbids.append(artist_id)
         return isrcs, artist_mbids
+
+    async def _complete_nameless_recordings(
+        self, response: dict[str, Any], min_score: float
+    ) -> dict[str, Any]:
+        """
+        Return the lookup answer with the names MusicBrainz holds for its recordings without names.
+
+        Only recordings that may name the track are completed (see `_nameless_recording_ids`);
+        a recording MusicBrainz does not know stays as it is.
+
+        :param response: Raw AcoustID `/v2/lookup` JSON payload.
+        :param min_score: Score floor below which a result is not completed.
+        :raises MUSICBRAINZ_TEMPORARY_ERRORS: When MusicBrainz cannot answer now.
+        """
+        recording_ids = _nameless_recording_ids(response, min_score)
+        mb = self.mass.metadata.musicbrainz
+        if not recording_ids or mb is None:
+            return response
+        names_by_id: dict[str, dict[str, Any]] = {}
+        for recording_id in recording_ids:
+            try:
+                recording = await mb.get_recording_details(recording_id)
+            except InvalidDataError:
+                self.logger.debug("MusicBrainz does not know recording %s", recording_id)
+                continue
+            names_by_id[recording_id] = _acoustid_recording_names(recording)
+        return _with_recording_names(response, names_by_id)
 
     async def _lookup_release_group_via_mb(
         self,
@@ -1297,6 +1349,80 @@ def _pick_recording_by_sound(
         for rg in _extract_release_groups(witness):
             release_groups.setdefault(rg["id"], rg)
     return score, acoustid_id, recording, list(release_groups.values())
+
+
+def _nameless_recording_ids(response: dict[str, Any], min_score: float) -> list[str]:
+    """
+    Return the ids of the recordings without names that MusicBrainz is asked to name.
+
+    Those are recordings without a title that enough submissions link to the fingerprint, in
+    results scoring at least ``min_score``; at most ``MAX_RECORDINGS_TO_COMPLETE``.
+
+    :param response: Raw AcoustID `/v2/lookup` JSON payload.
+    :param min_score: Score floor below which a result does not count.
+    """
+    recording_ids: list[str] = []
+    for result in (response.get("results") or [])[:MAX_CANDIDATES]:
+        if float(result.get("score") or 0.0) < min_score:
+            continue
+        for recording in result.get("recordings") or []:
+            recording_id = recording.get("id")
+            if (
+                isinstance(recording_id, str)
+                and recording_id
+                and not recording.get("title")
+                and _recording_sources(recording) >= MIN_SOURCES_TO_NAME_BY_SOUND
+                and recording_id not in recording_ids
+            ):
+                recording_ids.append(recording_id)
+    return recording_ids[:MAX_RECORDINGS_TO_COMPLETE]
+
+
+def _acoustid_recording_names(recording: MusicBrainzRecording) -> dict[str, Any]:
+    """
+    Return the title, artists and length of a MusicBrainz recording as AcoustID holds them.
+
+    :param recording: Recording details from MusicBrainz.
+    """
+    names: dict[str, Any] = {
+        "title": recording.title,
+        # AcoustID names each artist as credited and leaves an empty join phrase out
+        "artists": [
+            {"id": credit.artist.id, "name": credit.name}
+            | ({"joinphrase": credit.joinphrase} if credit.joinphrase else {})
+            for credit in recording.artist_credit
+        ],
+    }
+    if recording.length:
+        names["duration"] = recording.length / 1000
+    return names
+
+
+def _with_recording_names(
+    response: dict[str, Any], names_by_id: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """
+    Return a copy of a lookup answer in which the recordings without a title carry the given names.
+
+    :param response: Raw AcoustID `/v2/lookup` JSON payload.
+    :param names_by_id: Names to add, by recording id.
+    """
+    if not names_by_id:
+        return response
+    return response | {
+        "results": [
+            result
+            | {
+                "recordings": [
+                    recording | names_by_id[recording["id"]]
+                    if not recording.get("title") and recording.get("id") in names_by_id
+                    else recording
+                    for recording in result.get("recordings") or []
+                ]
+            }
+            for result in response.get("results") or []
+        ]
+    }
 
 
 def _confirms_track(recording: dict[str, Any], track_duration: int) -> bool:
