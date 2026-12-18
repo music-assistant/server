@@ -294,7 +294,9 @@ async def test_a_stream_that_cannot_start_the_new_chain_restarts_for_a_change(
         assert not await audio.hand_over_dsp("player-1")
 
 
-async def test_a_stream_that_raises_makes_the_change_a_restart_for_every_stream() -> None:
+async def test_a_stream_that_raises_makes_the_change_a_restart_for_every_stream(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """One stream that fails while another takes the change restarts both, so they agree."""
     audio, _stored = _audio(DSP)
     took: list[str] = []
@@ -311,3 +313,5 @@ async def test_a_stream_that_raises_makes_the_change_a_restart_for_every_stream(
 
     assert not await audio.hand_over_dsp("player-1")
     assert took == ["player-1"]
+    # an error no stream expects keeps its traceback in the log
+    assert [record.exc_info is not None for record in caplog.records] == [True]

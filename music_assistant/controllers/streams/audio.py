@@ -1114,8 +1114,10 @@ class StreamsAudio:
             if isinstance(result, BaseException):
                 # a stream that failed to take the change counts as one that did not, so the
                 # caller restarts playback and every stream of the config gets the same DSP
-                self.logger.warning(
-                    "A stream of %s could not take a DSP change: %r", dsp_config_id, result
+                self.logger.error(
+                    "A stream of %s failed to take a DSP change",
+                    dsp_config_id,
+                    exc_info=result,
                 )
                 handled.append(False)
             elif result is not None:

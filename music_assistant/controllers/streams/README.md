@@ -758,8 +758,10 @@ Playback restarts instead:
 - when the player fetched the next track while the stream of the track before still runs, and
   the next one handed out audio: that audio would play the old filters between the new ones of
   both tracks. The same holds for the next round of a track on repeat
-- when a stream fails to take the change with any error, such as a filter process that cannot
-  start, also when another stream of the player took it
+- when a stream that plays fails to take the change with any error, such as a filter process
+  that cannot start, also when another stream of the player took it. A stream that starts at the
+  moment of the save takes the change as it starts, and keeps the filters it started with when
+  that fails
 
 How restarts for a DSP change behave:
 

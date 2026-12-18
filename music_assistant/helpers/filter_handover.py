@@ -204,8 +204,8 @@ class FilterHandover:
         crossfade. Once the input has ended the current chain plays to the end.
 
         :param filter_params: The filter chain to play.
-        :raises AudioError: When the new chain produces no audio or does not catch up with
-            the stream in time, the old one then keeps playing.
+        :raises AudioError: When the process of the new chain cannot start, produces no audio
+            or does not catch up with the stream in time, the old one then keeps playing.
         """
         self._handovers += 1
         handover = self._handovers
@@ -362,6 +362,10 @@ class FilterHandover:
         process = self._process(filter_params)
         try:
             await process.start()
+        except OSError as err:
+            # the system could not start the process (no file handles, no memory left)
+            self._retire(process)
+            raise AudioError(f"The new filter chain could not start: {err}") from err
         except BaseException:
             self._retire(process)
             raise

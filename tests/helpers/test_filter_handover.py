@@ -663,3 +663,22 @@ async def test_a_cancelled_handover_that_others_gave_way_to_still_starts_its_cha
 
     assert third.cancelled()
     assert newest_started
+
+
+async def test_chain_whose_process_cannot_start_fails_the_handover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new chain whose process the system cannot start fails with AudioError, as promised."""
+    handover = FilterHandover(PCM_FORMAT, ["volume=0.5"])
+    await handover.start()
+    await handover.write(_tone(1)[:CHUNK_FRAMES].tobytes())
+
+    async def _cannot_start(_process: filter_handover._FilterProcess) -> None:
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(filter_handover._FilterProcess, "start", _cannot_start)
+    try:
+        with pytest.raises(AudioError):
+            await handover.hand_over(["volume=0.25"])
+    finally:
+        await handover.close()
