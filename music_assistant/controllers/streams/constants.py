@@ -107,6 +107,11 @@ LIVE_SOURCE_INPUT_BURST: Final[float] = 0.5
 # about 9 seconds before it answers with an error. Must stay below RADIO_BUFFER_SIZE.
 HLS_RADIO_INPUT_BURST: Final[int] = 12
 
+# Pace, in times playback speed, at which an HLS radio input makes up the time a slow
+# playlist reload and segment fetch cost it. At ffmpeg's own 1.05x, an input that waits more
+# than about 0.75 seconds at every boundary falls further behind on each segment.
+HLS_RADIO_INPUT_CATCHUP: Final[int] = 2
+
 # Seconds behind the live edge where an HLS radio input starts. The burst can only read
 # segments that are already published, so this leaves room for it. It counts in time as a
 # start further back only adds listening delay, and a title from a live source runs that
