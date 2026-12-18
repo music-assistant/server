@@ -23,7 +23,7 @@ from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from tests.common import use_queue_id_binding
+from tests.common import bind_queue_id_for_registration, use_queue_id_binding
 
 
 def _mappings(item_id: str, provider: str) -> set[ProviderMapping]:
@@ -169,9 +169,12 @@ def _player(queues: Any, player_id: str = "p1") -> Any:
     """
     Build a live player stand-in with the state fields the queue snapshot is built from.
 
+    The player has its queue id, as when it registers.
+
     :param queues: The queue-controller stand-in, whose players controller gets the player.
     :param player_id: The id of the player.
     """
+    bind_queue_id_for_registration(queues, player_id)
     player = SimpleNamespace(player_id=player_id, name="Player A", available=True)
     queues.mass.players.get_player = MagicMock(
         side_effect=lambda queried_id: player if queried_id == player_id else None
@@ -307,7 +310,7 @@ async def test_repeating_queue_is_restored_with_locked_autoplay_from_cache() -> 
 
     await PlayerQueuesController.on_player_register(queues, _player(queues))
 
-    restored = queues._queue_data["p1"]
+    restored = queues._queue_data[queues.queue_id_for("p1")]
     assert restored.autoplay_override is True
     assert restored.queue.repeat_mode is RepeatMode.ONE
     assert restored.queue.autoplay_enabled is False
