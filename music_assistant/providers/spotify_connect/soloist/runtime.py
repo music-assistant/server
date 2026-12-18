@@ -108,6 +108,9 @@ _DOWNLOAD_CHUNK_SIZE: Final[int] = 64 * 1024
 # 14 days ahead of that so there is a comfortable update window.
 _BUILD_EXPIRY_SECONDS: Final[int] = 90 * 24 * 3600
 _REFRESH_AGE_SECONDS: Final[int] = 76 * 24 * 3600
+# An older build is replaced at the next check whatever its age, so every install
+# runs the version the backends are built and tested against.
+_MIN_BUILD_VERSION: Final[tuple[int, ...]] = (2, 0)
 
 # ELF identity per architecture: (EI_CLASS, e_machine).
 _ELF_IDENT: Final[dict[str, tuple[int, int]]] = {
@@ -401,12 +404,13 @@ class SoloistBinaryManager:
 
     async def ensure_fresh(self, consent: bool, *, force: bool = False) -> Path:
         """
-        Return a validated soloist binary, refreshing it when it is (close to) expiry.
+        Return a validated soloist binary, refreshing it when it is (close to) expiry or outdated.
 
         Builds expire 90 days after their build date: an installed build that
-        already expired is replaced immediately, one nearing expiry only when
-        the CDN offers a different build. When the refresh fails (e.g. offline)
-        a still-valid binary is returned with a warning instead.
+        already expired is replaced immediately, one nearing expiry or older than
+        the minimum supported version only when the CDN offers a different build.
+        When the refresh fails (e.g. offline) a still-valid binary is returned
+        with a warning instead.
 
         :param consent: Whether the user consented to downloading from Spotify's
             CDN. Without consent a still-valid installed binary is returned
@@ -517,9 +521,9 @@ class SoloistBinaryManager:
         )
 
     def _due_for_update(self) -> bool:
-        """Return whether the installed build is old enough to look for an update."""
+        """Return whether the installed build is old or outdated enough to look for an update."""
         metadata = self._read_metadata()
-        if metadata is None:
+        if metadata is None or _below_min_version(metadata.version):
             return True
         anchor = metadata.build_timestamp or metadata.installed_at
         return (time.time() - anchor) >= _REFRESH_AGE_SECONDS
@@ -1128,6 +1132,13 @@ def _consume_install_result(fut: asyncio.Future[str]) -> None:
 def _build_expired(build_timestamp: float | None) -> bool:
     """Return whether a build timestamp (when known) has passed the 90-day expiry."""
     return build_timestamp is not None and build_timestamp + _BUILD_EXPIRY_SECONDS <= time.time()
+
+
+def _below_min_version(version: str | None) -> bool:
+    """Return whether a known build version is older than the minimum supported one."""
+    if not version:
+        return False
+    return tuple(int(part) for part in version.split(".")) < _MIN_BUILD_VERSION
 
 
 def _parse_version_token(version_output: str) -> str | None:
