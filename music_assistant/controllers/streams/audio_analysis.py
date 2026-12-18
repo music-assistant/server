@@ -33,11 +33,14 @@ from music_assistant_models.media_items import PodcastEpisode, Track
 
 from music_assistant.constants import (
     CONF_BACKGROUND_SCAN_CONCURRENCY,
+    DB_TABLE_ARTISTS,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_TRACK_ARTISTS,
     DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
     FILESYSTEM_PROVIDER_DOMAINS,
     LOUDNESS_MEASUREMENT_MIN_LUFS,
     MASS_LOGGER_NAME,
+    UNKNOWN_ARTIST,
 )
 from music_assistant.controllers.streams.audio_analysis_codec import (
     decode,
@@ -1827,6 +1830,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """
         Return tracks that need (re)analysis for one or more AA providers.
 
+        Tracks without a known artist (their only artist is ``UNKNOWN_ARTIST``) come first.
+
         A track is a candidate for a given AA provider domain when it has no analysis row for
         that domain, when its stored row predates the provider's current analysis_version (a
         NULL stored version, from pre-versioning rows, is also treated as stale), and when no
@@ -1890,7 +1895,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             f"      AND f.analysis_version >= possible.current_version "
             f"      AND (f.next_retry IS NULL OR f.next_retry > :now)"
             f"  ) "
-            f"GROUP BY pm.provider_item_id, pm.provider_instance"
+            f"GROUP BY pm.provider_item_id, pm.provider_instance "
+            f"ORDER BY pm.unknown_artist DESC, pm.provider_item_id, pm.provider_instance"
         )
         async with self._filesystem_track_keys(filesystem_domains):
             rows = await self.database.get_rows_from_query(query, params, limit=limit)
@@ -1963,15 +1969,24 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             await database.execute(
                 f"CREATE TEMP TABLE IF NOT EXISTS {_CANDIDATE_TRACKS_TABLE}("
                 "provider_item_id TEXT NOT NULL, provider_instance TEXT NOT NULL, "
+                "unknown_artist INTEGER NOT NULL, "
                 "PRIMARY KEY(provider_item_id, provider_instance))"
             )
             await database.execute(f"DELETE FROM temp.{_CANDIDATE_TRACKS_TABLE}")
             batch: list[dict[str, Any]] = []
+            # unknown_artist: the track has artists and every one of them is UNKNOWN_ARTIST
+            track_artist = (
+                f"SELECT 1 FROM {DB_TABLE_TRACK_ARTISTS} ta "
+                f"JOIN {DB_TABLE_ARTISTS} a ON a.item_id = ta.artist_id "
+                "WHERE ta.track_id = pm.item_id"
+            )
             async for row in self.mass.music.database.iter_rows_from_query(
-                "SELECT provider_item_id, provider_instance "
-                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-                f"WHERE media_type = :media_type AND provider_domain IN ({fs_inline})",
-                {"media_type": MediaType.TRACK.value},
+                "SELECT pm.provider_item_id, pm.provider_instance, "
+                f"EXISTS({track_artist} AND a.name = :unknown_artist) "
+                f"AND NOT EXISTS({track_artist} AND a.name != :unknown_artist) AS unknown_artist "
+                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
+                f"WHERE pm.media_type = :media_type AND pm.provider_domain IN ({fs_inline})",
+                {"media_type": MediaType.TRACK.value, "unknown_artist": UNKNOWN_ARTIST},
             ):
                 batch.append(dict(row))
                 if len(batch) >= _CANDIDATE_KEYS_BATCH_SIZE:
