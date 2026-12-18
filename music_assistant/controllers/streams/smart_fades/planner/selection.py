@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from statistics import fmean
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.controllers.streams.smart_fades.bands import window_duty
 from music_assistant.controllers.streams.smart_fades.helpers import (
     MIX_OUT_ENERGY_FRACTION,
     detect_rise_point,
@@ -29,6 +30,7 @@ from music_assistant.controllers.streams.smart_fades.helpers import (
 )
 from music_assistant.controllers.streams.smart_fades.models import (
     DRESSED_STYLES,
+    BandProfile,
     TransitionPlan,
     TransitionStyle,
 )
@@ -345,6 +347,8 @@ def _supports_handover(
     plan: TransitionPlan, alt: TransitionPlan, ctx: TransitionContext, rise: float
 ) -> bool:
     """Check what would carry the music at an earlier handover."""
+    import numpy as np  # noqa: PLC0415
+
     duration = alt.crossfade_duration
     cue = plan.fadein_trim_start or 0.0
     start = alt.fadein_trim_start or 0.0
@@ -364,7 +368,7 @@ def _supports_handover(
     if (
         plan.style is TransitionStyle.FILTER_OUT
         and start == cue
-        and _supports_last_line(plan, ctx, start + duration / 3)
+        and _supports_last_line(plan, ctx, duration)
     ):
         return False
     rms = incoming.analysis.rms_energy
@@ -372,7 +376,9 @@ def _supports_handover(
     if not rms or not length:
         return True
     step = length / len(rms)
-    if _exposes_quiet_bar(rms, step, finish - duration / 3, original, bar):
+    sustained = sustained_energy_floor(np.asarray(rms, dtype=np.float32))
+    exposed = rms[math.ceil((finish - duration / 3) / step) : int(original / step)]
+    if _exposes_quiet_bar(exposed, step, bar, sustained):
         return False
     # A loud pickup can be followed by a pause. Check the last third, when
     # the outgoing gain is low, and the bar around the handover itself.
@@ -394,28 +400,24 @@ def _supports_handover(
         last = max(first + 1, int((at + bar / 2) / step))
         return fmean(rms[first:last]) if first < len(rms) else 0.0
 
-    return level(finish) >= MIX_OUT_ENERGY_FRACTION * level(original)
+    # A peak at the original handover need not hold up an already full-level intro.
+    return level(finish) >= min(sustained, MIX_OUT_ENERGY_FRACTION * level(original))
 
 
-def _exposes_quiet_bar(
-    rms: list[float], step: float, start: float, original: float, bar: float
-) -> bool:
+def _exposes_quiet_bar(exposed: list[float], step: float, bar: float, sustained: float) -> bool:
     """Look for a pause from half outgoing gain through the original handover."""
-    import numpy as np  # noqa: PLC0415
-
-    first, last = math.ceil(start / step), int(original / step)
-    if (last - first) * step < bar:
+    if len(exposed) * step < bar:
         return False
-    floor = _PAUSE_FRACTION * sustained_energy_floor(np.asarray(rms, dtype=np.float32))
+    floor = _PAUSE_FRACTION * sustained
     run = 0
-    for level in rms[first:last]:
+    for level in exposed:
         run = run + 1 if level < floor else 0
         if run * step >= bar:
             return True
     return False
 
 
-def _supports_last_line(plan: TransitionPlan, ctx: TransitionContext, half_gain: float) -> bool:
+def _supports_last_line(plan: TransitionPlan, ctx: TransitionContext, duration: float) -> bool:
     """Keep a short filter sweep under a lone closing phrase that has room to finish."""
     assert ctx.segue is not None
     out, inc = ctx.vocal_out_scoring, ctx.vocal_in_scoring
@@ -428,11 +430,32 @@ def _supports_last_line(plan: TransitionPlan, ctx: TransitionContext, half_gain:
         return False
     end = plan.outgoing_end
     cue = plan.fadein_trim_start or 0.0
+    # A line that ends before the shorter sweep plays in full either way.
+    # When both tracks stay busy across the spectrum, let the clash score decide.
+    span = plan.crossfade_duration
+    tail = ctx.buffer_offset + end
     return (
-        _covered_seconds(out.windows, end - plan.crossfade_duration, end) > VOCAL_PICKUP_SECONDS
-        and _covered_seconds(inc.windows, cue, cue + plan.crossfade_duration)
-        <= VOCAL_PICKUP_SECONDS
-        and (out.last_end() <= end - VOCAL_PICKUP_SECONDS or half_gain < ctx.segue.quiet_head)
+        _covered_seconds(out.windows, end - duration, end) > VOCAL_PICKUP_SECONDS
+        and _covered_seconds(inc.windows, cue, cue + span) <= VOCAL_PICKUP_SECONDS
+        and (
+            out.last_end() <= end - VOCAL_PICKUP_SECONDS
+            or cue + duration / 3 < ctx.segue.quiet_head
+        )
+        and not (
+            _busy_across_bands(ctx.outgoing_profile, tail - span, tail)
+            and _busy_across_bands(ctx.incoming_profile, cue, cue + span)
+        )
+    )
+
+
+def _busy_across_bands(profile: BandProfile | None, start: float, end: float) -> bool:
+    """Check for sustained bass and treble across a sweep in media time."""
+    return (
+        profile is not None
+        and profile.reference["low"] > 0
+        and profile.reference["high"] > 0
+        and window_duty(profile, "low", start, end) > 0.5
+        and window_duty(profile, "high", start, end) >= 0.5
     )
 
 

@@ -642,14 +642,14 @@ A segue may also run up to 15 seconds over loud material when neither deck sings
 A longer overlap usually wins. With energy data on both tracks, `overlap_penalty()` weighs that preference against the music lost or obscured in the transition.
 
 - Distant keys can shorten a blend with more than four loud bars together, or a segue with more than two. The quiet intro and outro do not count. A missing key carries no penalty.
-- A filter out can use two bars when the longer sweep still leaves both kicks audible together. If the sweep already lasts eight seconds or less, a lone closing line keeps its space when it ends before the handover or the incoming track would still be quiet at half gain.
+- A filter out can use two bars when the longer sweep still leaves both kicks audible together. On a sweep of eight seconds or less, a lone closing line can keep the longer sweep when the singer would still be present in the shorter one. The line needs room if it ends before the handover or the incoming track would still be quiet at half gain. When both tracks have active bass on most bars and active treble on at least half, the usual clash score decides.
 - On blends, cuts and filter outs, the selector counts vocals below half gain while the other track can mask them. It leaves out the quiet intro, the time before the incoming music builds and the time after the outgoing music falls away. A cue past the quiet intro can skip a phrase that carries into the louder music. Those skipped seconds, including the quiet pickup, cost twice as much as seconds at low gain. A mastered fade that plays as recorded gets no extra fade penalty.
 
 The alternative must survive the same checks, keep the tempo treatment and avoid increasing vocal or kick clashes. It must cover the incoming build as far as the original did, up to the earlier of the sustained rise or the groove, and leave room for the quiet intro.
 
 An earlier handover can expose a pause after a loud first note, even at the same fade length. From the last third of the proposed fade through the original handover, a full bar below -12 dB relative to the incoming track's sustained level counts as a pause. The selector keeps music under it. If the incoming music is quiet in the last third, the selector also checks that it has reached its sustained rise and avoids moving the handover from an audible bar into a quiet one.
 
-A blend or cut keeps the groove within a bar of the handover if the original reached that far. A blend also compares the incoming bar around each possible handover. It keeps the longer mix if the earlier bar has less than 70% of the original bar's average RMS level.
+A blend or cut keeps the groove within a bar of the handover if the original reached that far. A blend also compares the incoming bar around each possible handover. Below the track's sustained level, the earlier bar needs at least 70% of the original bar's average RMS level. A louder peak at the original handover cannot rule out an earlier bar already at the sustained level.
 
 A segue leaves room for the outgoing quiet tail after the incoming build. Without a detected groove it allows up to twice the quiet intro to reach the sustained rise.
 
