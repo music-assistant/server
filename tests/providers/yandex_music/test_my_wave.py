@@ -13,6 +13,10 @@ from music_assistant_models.media_items import Playlist, ProviderMapping
 from music_assistant_models.media_items import Track as MATrack
 from yandex_music import Track as YandexTrack
 
+from music_assistant.providers.yandex_music.api_client import (
+    RotorSessionExpiredError,
+    RotorSessionTerminatedError,
+)
 from music_assistant.providers.yandex_music.browse import _BrowseRouter
 from music_assistant.providers.yandex_music.constants import (
     CONF_ACTION_DELETE_WAVE_PRESET,
@@ -241,6 +245,78 @@ async def test_get_rotor_station_tracks_wrapper_records_queue_as_cursor() -> Non
 
     assert wave.last_track_id == "42"
     provider._fetch_rotor_session_batch.assert_awaited_once_with(wave, "mood:calm")
+
+
+@pytest.mark.asyncio
+async def test_get_rotor_session_tracks_delegates_to_client() -> None:
+    """The public session method continues the supplied session and returns ended."""
+    provider = Mock(spec=YandexMusicProvider)
+    provider.client = AsyncMock()
+    provider.client.rotor_session_tracks = AsyncMock(return_value=(["t1"], "batch_1", False))
+
+    result = await YandexMusicProvider.get_rotor_session_tracks(provider, "sess_1", "42")
+
+    assert result == (["t1"], "batch_1", False)
+    provider.client.rotor_session_tracks.assert_awaited_once_with("sess_1", current_track_id="42")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [RotorSessionExpiredError("sess_1"), RotorSessionTerminatedError("sess_1")]
+)
+async def test_get_rotor_session_tracks_reports_ended_on_inactive_session(
+    error: Exception,
+) -> None:
+    """Expired and terminated sessions come back as ended, not as an exception."""
+    provider = Mock(spec=YandexMusicProvider)
+    provider.client = AsyncMock()
+    provider.client.rotor_session_tracks = AsyncMock(side_effect=error)
+    provider.logger = Mock()
+
+    result = await YandexMusicProvider.get_rotor_session_tracks(provider, "sess_1", "42")
+
+    assert result == ([], None, True)
+
+
+@pytest.mark.asyncio
+async def test_send_rotor_session_feedback_delegates_to_client() -> None:
+    """Feedback passes the session, event, track, batch and played seconds through."""
+    provider = Mock(spec=YandexMusicProvider)
+    provider.client = AsyncMock()
+    provider.client.rotor_session_feedback = AsyncMock(return_value=True)
+
+    sent = await YandexMusicProvider.send_rotor_session_feedback(
+        provider,
+        "sess_1",
+        "trackFinished",
+        track_id="42",
+        batch_id="batch_1",
+        total_played_seconds=120,
+    )
+
+    assert sent is True
+    provider.client.rotor_session_feedback.assert_awaited_once_with(
+        "sess_1",
+        "trackFinished",
+        track_id="42",
+        batch_id="batch_1",
+        total_played_seconds=120,
+    )
+
+
+@pytest.mark.asyncio
+async def test_send_rotor_session_feedback_returns_client_false() -> None:
+    """A failed delivery is reported as False without being re-raised."""
+    provider = Mock(spec=YandexMusicProvider)
+    provider.client = AsyncMock()
+    provider.client.rotor_session_feedback = AsyncMock(return_value=False)
+
+    assert (
+        await YandexMusicProvider.send_rotor_session_feedback(
+            provider, "sess_1", "skip", track_id="42"
+        )
+        is False
+    )
 
 
 # -- wave-mode preset routing -------------------------------------------------

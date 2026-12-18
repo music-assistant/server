@@ -1504,6 +1504,59 @@ class YandexMusicProvider(MusicProvider):
                 wave.last_track_id = str(queue)
             return await self._fetch_rotor_session_batch(wave, station_id)
 
+    async def get_rotor_session_tracks(
+        self, session_id: str, current_track_id: str
+    ) -> tuple[list[Any], str | None, bool]:
+        """
+        Fetch the next batch of an existing rotor session.
+
+        Public surface for the Ynison plugin, which owns the wave queue but must
+        not reach into this provider's private wave state. Continues exactly the
+        supplied session; it never creates a new one.
+
+        :param session_id: Rotor session id from the Ynison wave queue.
+        :param current_track_id: Track id just consumed from the previous batch.
+        :return: Tuple of (tracks, batch_id, session ended).
+        :raises ResourceTemporarilyUnavailable: When the API cannot be reached.
+        """
+        try:
+            return await self.client.rotor_session_tracks(
+                session_id, current_track_id=str(current_track_id)
+            )
+        except RotorSessionExpiredError, RotorSessionTerminatedError:
+            self.logger.debug("Rotor session %s is no longer active", session_id)
+            return ([], None, True)
+
+    async def send_rotor_session_feedback(
+        self,
+        session_id: str,
+        event_type: str,
+        *,
+        track_id: str | None = None,
+        batch_id: str | None = None,
+        total_played_seconds: int | None = None,
+    ) -> bool:
+        """
+        Send one feedback event for an existing rotor session.
+
+        Best-effort: the API client logs and returns ``False`` when the event
+        cannot be delivered, so playback must not depend on the result.
+
+        :param session_id: Rotor session id from the Ynison wave queue.
+        :param event_type: Rotor event type (trackStarted, trackFinished, skip).
+        :param track_id: Track the event refers to.
+        :param batch_id: Batch the track came from, when known.
+        :param total_played_seconds: Seconds played for trackFinished / skip.
+        :return: Whether the event was delivered.
+        """
+        return await self.client.rotor_session_feedback(
+            session_id,
+            event_type,
+            track_id=track_id,
+            batch_id=batch_id,
+            total_played_seconds=total_played_seconds,
+        )
+
     def get_quality(self) -> str:
         """Return the configured audio quality tier (e.g. 'balanced', 'superb')."""
         quality = str(self.config.get_value(CONF_QUALITY) or QUALITY_BALANCED).strip().lower()
