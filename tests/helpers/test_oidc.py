@@ -20,7 +20,13 @@ from yarl import URL
 
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
-from music_assistant.helpers.oidc import OIDCClient, OIDCError
+from music_assistant.helpers.oidc import (
+    OIDCClient,
+    OIDCError,
+    OIDCErrorReason,
+    discover,
+    select_client_auth_method,
+)
 from music_assistant.helpers.pkce import pkce_challenge
 
 if TYPE_CHECKING:
@@ -55,12 +61,29 @@ class IdentityProvider:
     token_status: int = 200
     token_body: bytes | None = None
     userinfo_subject: str = "subject-1"
+    userinfo_overrides: dict[str, Any] = field(default_factory=dict)
+    nonce: str = NONCE
+    redirect_uri: str = REDIRECT_URI
+    code_challenge: str = pkce_challenge(CODE_VERIFIER)
     discovery_requests: int = 0
     keys_requests: int = 0
     token_requests: int = 0
     userinfo_requests: int = 0
     token_form: dict[str, str] = field(default_factory=dict)
     token_authorization: str = ""
+
+    def authorize(self, authorization_url: str) -> dict[str, str]:
+        """
+        Sign the user in for an authorization request and return the callback parameters.
+
+        :param authorization_url: The URL the browser was sent to.
+        """
+        url = URL(authorization_url)
+        assert url.with_query(None) == URL(f"{self.issuer}authorize")
+        self.nonce = url.query["nonce"]
+        self.redirect_uri = url.query["redirect_uri"]
+        self.code_challenge = url.query["code_challenge"]
+        return {"code": CODE, "state": url.query["state"], "iss": self.issuer}
 
     def sign_id_token(self) -> str:
         """Return an ID token for the current claims, signed with the current key."""
@@ -71,7 +94,7 @@ class IdentityProvider:
             "sub": "subject-1",
             "iat": now,
             "exp": now + 300,
-            "nonce": NONCE,
+            "nonce": self.nonce,
             "preferred_username": "listener",
             "name": "A Listener",
             **self.claim_overrides,
@@ -127,8 +150,8 @@ class IdentityProvider:
                 body=self.token_body, status=self.token_status, content_type="application/json"
             )
         if (
-            self.token_form.get("code_verifier") != CODE_VERIFIER
-            or self.token_form.get("redirect_uri") != REDIRECT_URI
+            pkce_challenge(self.token_form.get("code_verifier", "")) != self.code_challenge
+            or self.token_form.get("redirect_uri") != self.redirect_uri
         ):
             return web.json_response({"error": "invalid_grant"}, status=400)
         return web.json_response(
@@ -151,6 +174,7 @@ class IdentityProvider:
                 "name": "Profile Name",
                 "email": "listener@example.com",
                 "email_verified": True,
+                **self.userinfo_overrides,
             }
         )
 
@@ -536,3 +560,170 @@ def test_invalid_client_configuration_is_rejected(
     """A client is only created for an https issuer, a usable auth method and valid scopes."""
     with pytest.raises(ValueError, match=error):
         OIDCClient(None, issuer, CLIENT_ID, secret, **kwargs)  # type: ignore[arg-type]
+
+
+async def test_extra_claims_are_read_from_userinfo(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """A claim that was asked for is added, whatever its type; others are left out."""
+    idp.userinfo_overrides = {"groups": ["family"], "department": "music"}
+    claims = await client.authenticate(
+        CODE,
+        redirect_uri=REDIRECT_URI,
+        nonce=NONCE,
+        code_verifier=CODE_VERIFIER,
+        extra_claims=("groups", "missing"),
+    )
+    assert claims["groups"] == ["family"]
+    assert claims["preferred_username"] == "listener"
+    assert not {"department", "missing"} & claims.keys()
+
+
+@pytest.mark.parametrize(
+    ("id_token_claims", "email", "email_verified"),
+    [
+        ({}, "listener@example.com", True),
+        ({"email": "listener@example.com"}, "listener@example.com", True),
+        ({"email": "other@example.com"}, "other@example.com", None),
+        ({"email_verified": True}, "listener@example.com", False),
+    ],
+    ids=["userinfo_only", "same_address", "other_address", "verified_without_address"],
+)
+async def test_an_address_is_only_verified_by_the_claims_it_came_with(
+    client: OIDCClient,
+    idp: IdentityProvider,
+    id_token_claims: dict[str, Any],
+    email: str,
+    email_verified: bool | None,
+) -> None:
+    """
+    The email_verified of one address never counts for another one.
+
+    :param id_token_claims: What the ID token says about the address.
+    :param email: The expected address.
+    :param email_verified: The expected email_verified claim, None for no claim.
+    """
+    idp.missing_claims = {"preferred_username"}
+    idp.claim_overrides = id_token_claims
+    if email_verified is False:
+        idp.userinfo_overrides = {"email_verified": False}
+    claims = await authenticate(client)
+    assert claims["email"] == email
+    assert claims.get("email_verified") is email_verified
+
+
+@pytest.mark.parametrize("trailing_slash", [True, False])
+async def test_discover_returns_the_issuer_as_published(
+    idp: IdentityProvider, trailing_slash: bool
+) -> None:
+    """
+    The document is found with or without the trailing slash of the issuer.
+
+    :param trailing_slash: Whether the issuer is entered with its trailing slash.
+    """
+    issuer = idp.issuer if trailing_slash else idp.issuer.rstrip("/")
+    metadata = await discover(idp.session, issuer)
+    assert metadata["issuer"] == idp.issuer
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"issuer": "https://another-issuer.example/"}, OIDCErrorReason.MISMATCH),
+        ({"issuer": None}, OIDCErrorReason.MISMATCH),
+        ({"token_endpoint": None}, OIDCErrorReason.MISSING_ENDPOINTS),
+        ({"jwks_uri": "http://idp.example/jwks"}, OIDCErrorReason.MISSING_ENDPOINTS),
+        ({"userinfo_endpoint": "http://idp.example/me"}, OIDCErrorReason.MISSING_ENDPOINTS),
+        ({"response_types_supported": ["id_token"]}, OIDCErrorReason.NO_CODE_FLOW),
+        ({"code_challenge_methods_supported": ["plain"]}, OIDCErrorReason.NO_PKCE),
+        (
+            {"id_token_signing_alg_values_supported": ["HS256"]},
+            OIDCErrorReason.NO_SIGNING_ALGORITHM,
+        ),
+    ],
+)
+async def test_discover_tells_why_a_provider_can_not_be_used(
+    idp: IdentityProvider, overrides: dict[str, Any], reason: OIDCErrorReason
+) -> None:
+    """
+    Every unusable discovery document has a reason to show to the user.
+
+    :param overrides: What is different in the discovery document.
+    :param reason: The expected reason.
+    """
+    idp.metadata_overrides = overrides
+    with pytest.raises(OIDCError) as err:
+        await discover(idp.session, idp.issuer)
+    assert err.value.reason is reason
+
+
+async def test_discover_needs_a_provider_with_readable_keys(idp: IdentityProvider) -> None:
+    """No provider, no document and no key set each have a reason of their own."""
+    with pytest.raises(OIDCError) as err:
+        await discover(idp.session, "https://127.0.0.1:1/")
+    assert err.value.reason is OIDCErrorReason.UNREACHABLE
+    with pytest.raises(OIDCError) as err:
+        await discover(idp.session, f"{idp.issuer}nothing-here")
+    assert err.value.reason is OIDCErrorReason.INVALID_DOCUMENT
+    idp.published_keys = {"keys": "none"}
+    with pytest.raises(OIDCError) as err:
+        await discover(idp.session, idp.issuer)
+    assert err.value.reason is OIDCErrorReason.KEYS_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("supported", "has_secret", "expected"),
+    [
+        (["client_secret_post", "client_secret_basic", "none"], True, "client_secret_basic"),
+        (["client_secret_post", "none"], True, "client_secret_post"),
+        (["private_key_jwt"], True, None),
+        (["client_secret_basic", "none"], False, "none"),
+        (["client_secret_basic"], False, None),
+        (None, True, "client_secret_basic"),
+        (None, False, None),
+    ],
+)
+def test_select_client_auth_method(
+    supported: list[str] | None, has_secret: bool, expected: str | None
+) -> None:
+    """
+    The client authenticates in the best way that the provider supports.
+
+    :param supported: The methods in the discovery document, None when it names none.
+    :param has_secret: Whether the client has a secret.
+    :param expected: The expected method.
+    """
+    metadata = {} if supported is None else {"token_endpoint_auth_methods_supported": supported}
+    assert select_client_auth_method(metadata, has_secret=has_secret) == expected
+
+
+@pytest.mark.parametrize(
+    ("always_sent", "response_issuer", "accepted"),
+    [
+        (False, None, True),
+        (True, None, False),
+        (False, "https://another-issuer.example/", False),
+        (True, "own", True),
+    ],
+)
+async def test_check_response_issuer(
+    client: OIDCClient,
+    idp: IdentityProvider,
+    always_sent: bool,
+    response_issuer: str | None,
+    accepted: bool,
+) -> None:
+    """
+    A response of another provider is refused, as is a missing issuer that should be there.
+
+    :param always_sent: Whether the provider says that it always names its issuer.
+    :param response_issuer: The issuer in the response, "own" for the right one.
+    :param accepted: Whether the response is accepted.
+    """
+    idp.metadata_overrides = {"authorization_response_iss_parameter_supported": always_sent}
+    issuer = idp.issuer if response_issuer == "own" else response_issuer
+    if accepted:
+        await client.check_response_issuer(issuer)
+        return
+    with pytest.raises(OIDCError, match="issuer"):
+        await client.check_response_issuer(issuer)

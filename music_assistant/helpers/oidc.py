@@ -8,6 +8,7 @@ import hmac
 import math
 import re
 import time
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote_plus
 
@@ -19,6 +20,8 @@ from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.pkce import pkce_challenge
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from aiohttp import ClientSession
 
 DEFAULT_SCOPES: Final = "openid profile"
@@ -28,12 +31,13 @@ SIGNING_ALGORITHMS: Final = frozenset(
     {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"}
 )
 ID_TOKEN_REQUIRED_CLAIMS: Final = ("iss", "sub", "aud", "exp", "iat", "nonce")
-USERINFO_PROFILE_CLAIMS: Final = {
+USERINFO_PROFILE_CLAIMS: Final[dict[str, type | tuple[type, ...]]] = {
     "preferred_username": str,
     "name": str,
     "picture": str,
     "email": str,
-    "email_verified": bool,
+    # some providers send it as a string
+    "email_verified": (bool, str),
 }
 METADATA_TTL: Final = 3600
 KEYS_TTL: Final = 3600
@@ -44,8 +48,31 @@ MAX_RESPONSE_SIZE: Final = 1024 * 1024
 SCOPE_TOKEN_RE: Final = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
 
 
+class OIDCErrorReason(StrEnum):
+    """Why an OpenID Connect provider can not be used, to explain it to the user."""
+
+    UNREACHABLE = "unreachable"
+    INVALID_DOCUMENT = "invalid_document"
+    MISMATCH = "mismatch"
+    MISSING_ENDPOINTS = "missing_endpoints"
+    NO_CODE_FLOW = "no_code_flow"
+    NO_PKCE = "no_pkce"
+    NO_SIGNING_ALGORITHM = "no_signing_algorithm"
+    KEYS_UNAVAILABLE = "keys_unavailable"
+
+
 class OIDCError(Exception):
     """Signing in with the OpenID Connect provider failed."""
+
+    def __init__(self, message: str, reason: OIDCErrorReason | None = None) -> None:
+        """
+        Initialize the error.
+
+        :param message: What went wrong, for the log.
+        :param reason: Why the provider can not be used, None when a single sign-in failed.
+        """
+        super().__init__(message)
+        self.reason = reason
 
 
 def is_valid_oidc_url(value: str, *, issuer: bool = False) -> bool:
@@ -78,6 +105,43 @@ def is_valid_oidc_scopes(value: str) -> bool:
     return len(value) <= 1024 and all(
         SCOPE_TOKEN_RE.fullmatch(scope) for scope in value.split(" ") if scope
     )
+
+
+async def discover(session: ClientSession, issuer: str) -> dict[str, Any]:
+    """
+    Return the discovery document of a provider that can be used to sign in.
+
+    The issuer may miss the trailing slash of the published one, or have one too many: the
+    client needs the issuer exactly as the returned document has it.
+
+    :param session: The HTTP session to reach the provider with.
+    :param issuer: The issuer identifier of the provider.
+    :raises OIDCError: If the provider can not be used, with the reason.
+    """
+    metadata = await _fetch_metadata(session, issuer)
+    published_issuer = metadata.get("issuer")
+    if not isinstance(published_issuer, str) or published_issuer.rstrip("/") != issuer.rstrip("/"):
+        raise OIDCError(
+            "The discovery document belongs to another issuer", OIDCErrorReason.MISMATCH
+        )
+    _check_metadata(metadata, published_issuer)
+    try:
+        await _fetch_keys(session, metadata["jwks_uri"])
+    except OIDCError as err:
+        raise OIDCError(str(err), OIDCErrorReason.KEYS_UNAVAILABLE) from err
+    return metadata
+
+
+def select_client_auth_method(metadata: dict[str, Any], *, has_secret: bool) -> str | None:
+    """
+    Return how a client authenticates at the token endpoint, None when nothing fits.
+
+    :param metadata: The discovery document of the provider.
+    :param has_secret: Whether the client has a client secret.
+    """
+    supported = _get_client_auth_methods(metadata)
+    candidates = ("client_secret_basic", "client_secret_post") if has_secret else ("none",)
+    return next((method for method in candidates if method in supported), None)
 
 
 class OIDCClient:
@@ -140,7 +204,7 @@ class OIDCClient:
         """
         if not state or not nonce or not code_verifier:
             raise ValueError("A sign-in needs a state, a nonce and a code verifier")
-        metadata = await self._get_metadata()
+        metadata = await self.get_metadata()
         url = URL(metadata["authorization_endpoint"]).update_query(
             response_type="code",
             client_id=self.client_id,
@@ -153,23 +217,46 @@ class OIDCClient:
         )
         return str(url)
 
+    async def check_response_issuer(self, response_issuer: str | None) -> None:
+        """
+        Raise when an authorization response comes from another provider (RFC 9207).
+
+        :param response_issuer: The iss parameter the browser returned with, if any.
+        :raises OIDCError: If it names another issuer, or is missing while the provider
+            says it always sends it.
+        """
+        if response_issuer is None:
+            metadata = await self.get_metadata()
+            if metadata.get("authorization_response_iss_parameter_supported") is True:
+                raise OIDCError("The authorization response does not name its issuer")
+        elif response_issuer != self.issuer:
+            raise OIDCError("The authorization response comes from another issuer")
+
     async def authenticate(
-        self, code: str, *, redirect_uri: str, nonce: str, code_verifier: str
+        self,
+        code: str,
+        *,
+        redirect_uri: str,
+        nonce: str,
+        code_verifier: str,
+        extra_claims: Collection[str] = (),
     ) -> dict[str, Any]:
         """
         Exchange an authorization code and return the verified claims of the user.
 
-        Profile claims the ID token leaves out are read from the UserInfo endpoint.
+        Profile claims and extra claims the ID token leaves out are read from the UserInfo
+        endpoint. The type of an extra claim is not checked.
 
         :param code: The authorization code the browser returned with.
         :param redirect_uri: The callback URL sent with the authorization request.
         :param nonce: The nonce sent with the authorization request.
         :param code_verifier: The PKCE code verifier of this sign-in.
+        :param extra_claims: The names of other claims to return, when the provider has them.
         :raises OIDCError: If the provider cannot be reached or its response does not verify.
         """
         if not nonce or not code_verifier:
             raise ValueError("A sign-in needs a nonce and a code verifier")
-        metadata = await self._get_metadata()
+        metadata = await self.get_metadata()
         tokens = await self._exchange_code(metadata, code, redirect_uri, code_verifier)
         id_token = tokens.get("id_token")
         access_token = tokens.get("access_token")
@@ -182,18 +269,28 @@ class OIDCClient:
         ):
             raise OIDCError("The token response has no bearer access token and ID token")
         claims = await self._verify_id_token(metadata, id_token, nonce, access_token, code)
-        if metadata.get("userinfo_endpoint") and not claims.get("preferred_username"):
-            await self._add_userinfo_claims(metadata["userinfo_endpoint"], access_token, claims)
+        is_incomplete = not claims.get("preferred_username") or any(
+            name not in claims for name in extra_claims
+        )
+        if is_incomplete and metadata.get("userinfo_endpoint"):
+            await self._add_userinfo_claims(
+                metadata["userinfo_endpoint"], access_token, claims, extra_claims
+            )
         return claims
 
-    async def _get_metadata(self) -> dict[str, Any]:
+    async def get_metadata(self) -> dict[str, Any]:
+        """
+        Return the discovery document of the provider, fetched at most once an hour.
+
+        :raises OIDCError: If the provider can not be reached or used, with the reason.
+        """
         async with self._metadata_lock:
             if self._metadata is not None and time.monotonic() < self._metadata_expires_at:
                 return self._metadata
-            metadata = await self._request_json(
-                "GET", f"{self.issuer.rstrip('/')}/.well-known/openid-configuration"
-            )
-            _check_metadata(metadata, self.issuer, self._client_auth_method)
+            metadata = await _fetch_metadata(self.session, self.issuer)
+            _check_metadata(metadata, self.issuer)
+            if self._client_auth_method not in _get_client_auth_methods(metadata):
+                raise OIDCError(f"The provider does not support {self._client_auth_method}")
             self._metadata = metadata
             self._metadata_expires_at = time.monotonic() + METADATA_TTL
             return metadata
@@ -209,9 +306,7 @@ class OIDCClient:
                     return self._keys
             if force:
                 self._keys_forced_at = now
-            keys = await self._request_json("GET", jwks_uri)
-            if not isinstance(keys.get("keys"), list):
-                raise OIDCError("The provider returned an invalid key set")
+            keys = await _fetch_keys(self.session, jwks_uri)
             self._keys = keys
             self._keys_expires_at = now + KEYS_TTL
             return keys
@@ -235,8 +330,8 @@ class OIDCClient:
             form["client_id"] = self.client_id
             if self._client_auth_method == "client_secret_post":
                 form["client_secret"] = self._client_secret
-        return await self._request_json(
-            "POST", metadata["token_endpoint"], form=form, authorization=basic_auth
+        return await _request_json(
+            self.session, "POST", metadata["token_endpoint"], form=form, authorization=basic_auth
         )
 
     async def _verify_id_token(
@@ -322,90 +417,167 @@ class OIDCClient:
         raise OIDCError("The ID token signature does not verify")
 
     async def _add_userinfo_claims(
-        self, userinfo_endpoint: str, access_token: str, claims: dict[str, Any]
+        self,
+        userinfo_endpoint: str,
+        access_token: str,
+        claims: dict[str, Any],
+        extra_claims: Collection[str],
     ) -> None:
-        userinfo = await self._request_json(
-            "GET", userinfo_endpoint, authorization=f"Bearer {access_token}"
+        userinfo = await _request_json(
+            self.session, "GET", userinfo_endpoint, authorization=f"Bearer {access_token}"
         )
         if userinfo.get("sub") != claims["sub"]:
             raise OIDCError("The UserInfo subject does not match the ID token")
+        if "email" not in claims:
+            claims.pop("email_verified", None)
         for name, claim_type in USERINFO_PROFILE_CLAIMS.items():
             if name not in claims and isinstance(userinfo.get(name), claim_type):
+                # whether an address is verified says nothing about another address
+                if name == "email_verified" and claims.get("email") != userinfo.get("email"):
+                    continue
+                claims[name] = userinfo[name]
+        for name in extra_claims:
+            if name not in claims and name not in USERINFO_PROFILE_CLAIMS and name in userinfo:
                 claims[name] = userinfo[name]
 
-    async def _request_json(
-        self,
-        method: str,
-        url: str,
-        *,
-        form: dict[str, str] | None = None,
-        authorization: str | None = None,
-    ) -> dict[str, Any]:
-        headers = {"Accept": "application/json"}
-        if authorization:
-            headers["Authorization"] = authorization
-        endpoint = URL(url).with_query(None)
-        try:
-            async with self.session.request(
-                method,
-                url,
-                data=form,
-                headers=headers,
-                timeout=ClientTimeout(total=REQUEST_TIMEOUT),
-                allow_redirects=False,
-            ) as response:
-                if response.status != 200:
-                    raise OIDCError(f"{endpoint} returned HTTP {response.status}")
-                body = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    body.extend(chunk)
-                    if len(body) > MAX_RESPONSE_SIZE:
-                        raise OIDCError(f"{endpoint} returned more than {MAX_RESPONSE_SIZE} bytes")
-        except (ClientError, TimeoutError) as err:
-            raise OIDCError(f"{endpoint} could not be reached: {err!r}") from err
-        try:
-            result = json_loads(bytes(body))
-        except ValueError as err:
-            raise OIDCError(f"{endpoint} did not return JSON") from err
-        if not isinstance(result, dict):
-            raise OIDCError(f"{endpoint} did not return a JSON object")
-        return result
 
-
-def _check_metadata(metadata: dict[str, Any], issuer: str, client_auth_method: str) -> None:
+async def _request_json(
+    session: ClientSession,
+    method: str,
+    url: str,
+    *,
+    form: dict[str, str] | None = None,
+    authorization: str | None = None,
+) -> dict[str, Any]:
     """
-    Raise when a discovery document cannot be used for this client.
+    Return the JSON object a provider answers a request with.
+
+    :param session: The HTTP session to reach the provider with.
+    :param method: The HTTP method.
+    :param url: The URL to request; redirects are not followed.
+    :param form: The form to send, if any.
+    :param authorization: The Authorization header, if any.
+    """
+    headers = {"Accept": "application/json"}
+    if authorization:
+        headers["Authorization"] = authorization
+    endpoint = URL(url).with_query(None)
+    try:
+        async with session.request(
+            method,
+            url,
+            data=form,
+            headers=headers,
+            timeout=ClientTimeout(total=REQUEST_TIMEOUT),
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                raise OIDCError(
+                    f"{endpoint} returned HTTP {response.status}", OIDCErrorReason.INVALID_DOCUMENT
+                )
+            body = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                body.extend(chunk)
+                if len(body) > MAX_RESPONSE_SIZE:
+                    raise OIDCError(
+                        f"{endpoint} returned more than {MAX_RESPONSE_SIZE} bytes",
+                        OIDCErrorReason.INVALID_DOCUMENT,
+                    )
+    except (ClientError, TimeoutError) as err:
+        raise OIDCError(
+            f"{endpoint} could not be reached: {err!r}", OIDCErrorReason.UNREACHABLE
+        ) from err
+    try:
+        result = json_loads(bytes(body))
+    except ValueError as err:
+        raise OIDCError(
+            f"{endpoint} did not return JSON", OIDCErrorReason.INVALID_DOCUMENT
+        ) from err
+    if not isinstance(result, dict):
+        raise OIDCError(
+            f"{endpoint} did not return a JSON object", OIDCErrorReason.INVALID_DOCUMENT
+        )
+    return result
+
+
+async def _fetch_metadata(session: ClientSession, issuer: str) -> dict[str, Any]:
+    """
+    Return the (unchecked) discovery document published for an issuer.
+
+    :param session: The HTTP session to reach the provider with.
+    :param issuer: The issuer identifier of the provider.
+    """
+    return await _request_json(
+        session, "GET", f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+    )
+
+
+async def _fetch_keys(session: ClientSession, jwks_uri: str) -> dict[str, Any]:
+    """
+    Return the JSON Web Key Set of a provider.
+
+    :param session: The HTTP session to reach the provider with.
+    :param jwks_uri: The URL of the key set.
+    """
+    keys = await _request_json(session, "GET", jwks_uri)
+    if not isinstance(keys.get("keys"), list):
+        raise OIDCError("The provider returned an invalid key set")
+    return keys
+
+
+def _check_metadata(metadata: dict[str, Any], issuer: str) -> None:
+    """
+    Raise when a discovery document can not be used to sign in.
 
     :param metadata: The discovery document.
-    :param issuer: The configured issuer.
-    :param client_auth_method: The configured client authentication method.
+    :param issuer: The issuer it must belong to.
     """
     if metadata.get("issuer") != issuer:
-        raise OIDCError("The discovery document belongs to another issuer")
+        raise OIDCError(
+            "The discovery document belongs to another issuer", OIDCErrorReason.MISMATCH
+        )
     for name in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
         if not isinstance(metadata.get(name), str) or not is_valid_oidc_url(metadata[name]):
-            raise OIDCError(f"The discovery document has no valid {name}")
+            raise OIDCError(
+                f"The discovery document has no valid {name}", OIDCErrorReason.MISSING_ENDPOINTS
+            )
     if "userinfo_endpoint" in metadata and (
         not isinstance(metadata["userinfo_endpoint"], str)
         or not is_valid_oidc_url(metadata["userinfo_endpoint"])
     ):
-        raise OIDCError("The discovery document has an invalid userinfo_endpoint")
+        raise OIDCError(
+            "The discovery document has an invalid userinfo_endpoint",
+            OIDCErrorReason.MISSING_ENDPOINTS,
+        )
     response_types = metadata.get("response_types_supported")
     if not isinstance(response_types, list) or "code" not in response_types:
-        raise OIDCError("The provider does not support the authorization code flow")
-    auth_methods = metadata.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])
-    if not isinstance(auth_methods, list) or client_auth_method not in auth_methods:
-        raise OIDCError(f"The provider does not support {client_auth_method}")
+        raise OIDCError(
+            "The provider does not support the authorization code flow",
+            OIDCErrorReason.NO_CODE_FLOW,
+        )
     challenge_methods = metadata.get("code_challenge_methods_supported")
     if not isinstance(challenge_methods, list) or "S256" not in challenge_methods:
-        raise OIDCError("The provider does not advertise PKCE with S256")
+        raise OIDCError("The provider does not advertise PKCE with S256", OIDCErrorReason.NO_PKCE)
     algorithms = metadata.get("id_token_signing_alg_values_supported")
     if (
         not isinstance(algorithms, list)
         or not all(isinstance(algorithm, str) for algorithm in algorithms)
         or not SIGNING_ALGORITHMS.intersection(algorithms)
     ):
-        raise OIDCError("The provider signs ID tokens with no supported algorithm")
+        raise OIDCError(
+            "The provider signs ID tokens with no supported algorithm",
+            OIDCErrorReason.NO_SIGNING_ALGORITHM,
+        )
+
+
+def _get_client_auth_methods(metadata: dict[str, Any]) -> list[Any]:
+    """
+    Return the ways a provider lets clients authenticate at its token endpoint.
+
+    :param metadata: The discovery document of the provider.
+    """
+    methods = metadata.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])
+    return methods if isinstance(methods, list) else []
 
 
 def _select_signing_key(keys: dict[str, Any], header: dict[str, Any]) -> jwt.PyJWK | None:
