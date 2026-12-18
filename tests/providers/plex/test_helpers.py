@@ -213,6 +213,21 @@ def test_resolve_server_auth_token_skips_non_server_resource() -> None:
         _resolve(_plex_account(_plex_resource(owned=False, provides="player")))
 
 
+def test_resolve_server_auth_token_owned_server_listed_as_sync() -> None:
+    """An owned Plex Media Server that plex.tv lists with provides="sync" uses the account token."""
+    resource = _plex_resource(owned=True, provides="sync")
+    resource.product = "Plex Media Server"
+    assert _resolve(_plex_account(resource)) == ACCOUNT_TOKEN
+
+
+def test_resolve_server_auth_token_skips_owned_non_server_resource() -> None:
+    """An owned device with the same identifier that is not a Plex Media Server is ignored."""
+    resource = _plex_resource(owned=True, provides="client,player")
+    resource.product = "Plexamp"
+    with pytest.raises(PlexServerAccessError):
+        _resolve(_plex_account(resource))
+
+
 def test_resolve_server_auth_token_no_matching_resource() -> None:
     """A server that isn't among the account's resources fails instead of using the account token."""
     with pytest.raises(PlexServerAccessError):
