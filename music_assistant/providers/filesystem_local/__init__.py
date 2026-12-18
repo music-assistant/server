@@ -801,6 +801,13 @@ class LocalFileSystemProvider(MusicProvider):
                     ],
                     cue_stems,
                 )
+                if self._sync_playlists and self.config.get_value(
+                    CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS.key
+                ):
+                    # before the CUE companion filter: a CUE sheet's audio file counts as a track
+                    items_to_process = await asyncio.to_thread(
+                        self._without_album_folder_playlists, items_to_process, cur_filenames
+                    )
             # drop CUE companion audio: absorbed into CUE tracks and not tracked in
             # provider_mappings, so they would otherwise flag as changed every sync
             items_to_process = [
@@ -1955,6 +1962,39 @@ class LocalFileSystemProvider(MusicProvider):
                 else:
                     changed.append((item, prev_checksum))
         return changed
+
+    @staticmethod
+    def _without_album_folder_playlists(
+        items_to_process: list[tuple[FileSystemItem, str | None]], cur_filenames: set[str]
+    ) -> list[tuple[FileSystemItem, str | None]]:
+        """
+        Return the items to process without the playlists that sit next to tracks in a folder.
+
+        Playlists in the top folder are kept. The dropped playlists are removed from
+        cur_filenames too, so the deletion pass removes them from the library.
+
+        :param items_to_process: The sync's changed/new items.
+        :param cur_filenames: The ids/paths present in this scan; loses the dropped playlists.
+        """
+        scanned_paths = cur_filenames.union(item.relative_path for item, _ in items_to_process)
+        track_folders = {
+            path.rpartition("/")[0]
+            for path in scanned_paths
+            if path.rpartition(".")[2].lower() in TRACK_EXTENSIONS
+        }
+        track_folders.discard("")
+        album_playlists = {
+            path
+            for path in scanned_paths
+            if path.rpartition(".")[2].lower() in PLAYLIST_EXTENSIONS
+            and path.rpartition("/")[0] in track_folders
+        }
+        cur_filenames.difference_update(album_playlists)
+        return [
+            (item, prev_checksum)
+            for item, prev_checksum in items_to_process
+            if item.relative_path not in album_playlists
+        ]
 
     async def _root_artist_path(self, name: str) -> str | None:
         """
