@@ -104,6 +104,21 @@ async def test_the_viewed_player_comes_from_the_url_or_the_auth_message(
     assert requested == expected
 
 
+async def test_a_player_that_is_not_a_string_is_rejected() -> None:
+    """An auth message naming its player with anything but a string is refused."""
+    relay = _relay([])
+    cast("Mock", relay.mass.webserver).auth.authenticate_with_token = AsyncMock(return_value=Mock())
+    app = web.Application()
+    app.router.add_get(RELAY_ROUTE, relay._handle_ws)
+    with patch.object(relay, "_resolve_target") as resolve:
+        async with TestClient(TestServer(app)) as client, client.ws_connect(RELAY_ROUTE) as ws:
+            await ws.send_json({"type": "auth", "token": "t", "player": ["player1"]})
+            received = [msg async for msg in ws]
+            assert ws.close_code == 4001
+    assert received == []
+    resolve.assert_not_called()
+
+
 async def test_the_relay_route_is_open_to_remote_access_until_unload() -> None:
     """The relay registers its route as a WebRTC channel and removes it when closed."""
     relay = _relay([])

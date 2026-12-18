@@ -630,7 +630,7 @@ class WebserverController(CoreController):
         if not webrtc_channel or ":" in webrtc_channel:
             msg = f"Invalid WebRTC channel name {webrtc_channel!r}"
             raise ValueError(msg)
-        if method not in ("GET", "*") or path.endswith("*"):
+        if method != "GET" or path.endswith("*"):
             msg = f"WebRTC channel {webrtc_channel} needs a fixed GET route, got {method} {path}"
             raise ValueError(msg)
         if webrtc_channel in self._webrtc_channel_routes:

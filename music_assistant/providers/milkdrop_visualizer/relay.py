@@ -179,6 +179,8 @@ class MilkdropRelay:
             return await reject(b"Invalid JSON in auth message")
         if auth_data.get("type") != "auth" or not (token := auth_data.get("token")):
             return await reject(b"First message must be auth with a token")
+        if not isinstance(auth_data.get("player", ""), str):
+            return await reject(b"Player must be a string")
         if await self.mass.webserver.auth.authenticate_with_token(token) is None:
             return await reject(b"Invalid or expired token")
         await ws.send_str('{"type": "auth_ok"}')

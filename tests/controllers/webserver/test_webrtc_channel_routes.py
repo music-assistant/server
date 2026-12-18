@@ -73,6 +73,7 @@ async def test_a_taken_route_leaves_no_channel_behind(webserver: WebserverContro
     [
         ("/viz/*", "GET", "viz"),
         ("/viz", "POST", "viz"),
+        ("/viz", "*", "viz"),
         ("/viz", "GET", "viz:1"),
         ("/viz", "GET", ""),
     ],
