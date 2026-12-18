@@ -737,7 +737,8 @@ How restarts for a DSP change behave:
   over the newest change is handed over, or restarts playback once unless the stream that
   restart started already read it.
 - While the restarted player does not report playing yet, for at most 30 s, a change waits the
-  same way.
+  same way. A player whose queue a stop or pause command halted since the restart does not
+  count as one that starts: a change then waits for nothing, and the next play reads it.
 - A restart never starts a player again that was stopped or paused meanwhile.
 
 Pacing: a flow stream, a radio stream and a live HLS stream with the stage are paced by the
