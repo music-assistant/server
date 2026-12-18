@@ -51,8 +51,10 @@ def _make_playlist_obj(playlist_id: str, name: str) -> dict[str, Any]:
     }
 
 
-def _make_category_obj(category_id: str, name: str) -> dict[str, Any]:
-    return {"id": category_id, "name": name}
+def _make_category_obj(
+    category_id: str, name: str, icons: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    return {"id": category_id, "name": name, "icons": icons or []}
 
 
 def _make_recently_played_entry(

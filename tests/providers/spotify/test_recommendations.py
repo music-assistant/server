@@ -100,6 +100,38 @@ async def test_get_recommendation_items_genres_and_moods(
 
 
 @pytest.mark.asyncio
+async def test_get_recommendation_items_category_artwork(
+    provider: SpotifyProvider, get_data: AsyncMock
+) -> None:
+    """A category with icons carries its artwork on the folder."""
+    get_data.return_value = {
+        "categories": {
+            "items": [
+                _make_category_obj(
+                    "pop",
+                    "Pop",
+                    icons=[
+                        {"url": "https://i.scdn.co/pop_64.png", "height": 64, "width": 64},
+                        {"url": "https://i.scdn.co/pop_640.png", "height": 640, "width": 640},
+                    ],
+                ),
+                _make_category_obj("rock", "Rock"),
+            ]
+        }
+    }
+
+    items = await provider.get_recommendation_items("genres_and_moods")
+
+    pop = items[0]
+    assert isinstance(pop, BrowseFolder)
+    assert pop.image is not None
+    assert pop.image.path == "https://i.scdn.co/pop_640.png"
+    rock = items[1]
+    assert isinstance(rock, BrowseFolder)
+    assert rock.image is None
+
+
+@pytest.mark.asyncio
 async def test_get_recommendation_items_empty_row_is_empty_list(
     provider: SpotifyProvider, get_data: AsyncMock
 ) -> None:

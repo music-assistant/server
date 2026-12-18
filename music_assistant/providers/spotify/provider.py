@@ -121,6 +121,7 @@ from .parsers import (
     parse_album,
     parse_artist,
     parse_audiobook,
+    parse_images,
     parse_playlist,
     parse_podcast,
     parse_podcast_episode,
@@ -1751,6 +1752,7 @@ class SpotifyProvider(MusicProvider):
                 provider=self.instance_id,
                 path=f"{self.instance_id}://categories/{cat['id']}",
                 name=cat["name"],
+                image=next(iter(parse_images(cat.get("icons") or [], self.instance_id)), None),
                 is_playable=False,
             )
             for cat in result.get("categories", {}).get("items", [])
