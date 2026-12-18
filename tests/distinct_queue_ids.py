@@ -1,5 +1,5 @@
 """
-The ``--distinct-queue-ids`` test mode: two detectors watch where queue and player ids end up.
+Two detectors that watch, in every test, where queue and player ids end up.
 
 Code that goes from a queue to its player or back maps the id through the binding of the queue
 controller (``queue_id_for``, ``player_id_for``). A queue has an id of its own, like
@@ -23,9 +23,9 @@ server), and for one a test gave a queue id itself (``bind_queue_id`` in ``tests
 a test that builds a queue by hand calls before it builds the queue). Any other id passes the
 binding unchanged.
 
-The mode sees a crossing only when a test reaches it with an id that came from the binding. Code
-that is tested with a mocked players controller alone, or with ids the test wrote out itself, is
-not checked by it.
+The detectors see a crossing only when a test reaches it with an id that came from the binding.
+Code that is tested with a mocked players controller alone, or with ids the test wrote out
+itself, is not checked by them.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ _PASS_THROUGH = (
 _COROUTINE_ORIGIN_DEPTH = 16
 # answers for any id whether a player has it, so asking it about a queue id is no mistake
 _RESOLVE_PLAYER_ID = PlayerController.resolve_player_id.__code__
-# taken here, before the mode puts its own check on the class
+# taken here, before the plugin puts its own check on the class
 _HOLDS_PLAYER_LOCK = PlayerController.holds_player_lock
 _REGISTRY_HITS = "distinct_queue_ids_registry_hits"
 _LOOKUP_HITS = "distinct_queue_ids_lookup_hits"

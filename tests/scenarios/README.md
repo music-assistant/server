@@ -105,9 +105,9 @@ For a client command the DSL does not wrap, call the server's own API on `scenar
 **Queue ids.** A client names a queue by the id of its player, and so does the harness: `queue()`
 and `saved_queue()` take the id of the player, `events()` and `player_as_sent()` name the queue by
 it. `player()` and the queue `queue()` returns hold the queue's own id. Inside the server a queue
-has an id of its own (`mq_` and 16 hex characters). Run with `pytest --distinct-queue-ids`, a
-test fails when server code crosses between the two ids past the binding (see "Ids cross through
-the binding" in the [queue controller README](../../music_assistant/controllers/player_queues/README.md)).
+has an id of its own (`mq_` and 16 hex characters), and a test fails when server code crosses
+between the two ids past the binding (see "Ids cross through the binding" in the
+[queue controller README](../../music_assistant/controllers/player_queues/README.md)).
 Where a scenario reaches the server past what a client uses (a method of the queue controller that
 takes a queue id, a subscription on the event bus, a stored queue setting, a cache key), it names
 the queue by `queue_id = scenario.mass.player_queues.queue_id_for(player_id)`. For a player that
