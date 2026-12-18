@@ -40,11 +40,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help=(
             "Check that queue and player ids cross through the binding of the queue controller "
-            "(queue_id_for, player_id_for): give the queue of a player that registers an id of "
-            "its own ('mq_' and 16 hex characters), fail a test in which a queue id reaches the "
-            "player registry or the player locks of the players controller, or in which server "
-            "code looks up a queue by a player id, and list both at the end. Tests that use one "
-            "id for both fail in this mode for that reason alone. See "
+            "(queue_id_for, player_id_for): fail a test in which a queue id reaches the player "
+            "registry or the player locks of the players controller, or in which server code "
+            "looks up a queue by a player id, and list both at the end. See "
             "music_assistant/controllers/player_queues/README.md."
         ),
     )
@@ -64,7 +62,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[NUMBA_CACHE_DIR] = cache_dir
     # numba reads this once, when it is imported; nothing here imports it that early.
     os.environ["NUMBA_CACHE_DIR"] = cache_dir.name
-    # before collection, so a stand-in made at import takes the switch of the mode too
+    # before collection, so a controller made at import is watched too
     if config.getoption("distinct_queue_ids"):
         config.pluginmanager.register(DistinctQueueIdsPlugin(), "distinct-queue-ids")
 

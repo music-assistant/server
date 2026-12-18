@@ -101,24 +101,23 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   not know as it is; a legacy id of a player is not resolved. Every per-queue record on the
   controller, the saved queue in the cache and the queue settings are keyed by the queue id.
 
-  A queue has its player's id, unless it has an id of its own (`mq_` and 16 hex characters),
-  linked to its player as described under [State and Persistence](#state-and-persistence). The
-  switch that gives a queue such an id (`_mint_queue_ids`) is off, so on a server today every
-  queue has its player's id and a crossing that skips the binding still works.
+  A queue has an id of its own (`mq_` and 16 hex characters), which it gets when its player
+  registers, linked to its player as described under
+  [State and Persistence](#state-and-persistence). Code that skips the binding passes a queue id
+  where a player id belongs, or the other way round.
 
-  To check one, run the tests that reach it with `pytest --distinct-queue-ids`. That turns the
-  switch on: a player that registers gets a queue id of its own, and a test that builds a queue
-  by hand gives it one with `bind_queue_id` (`tests/common.py`). A test fails when a key shaped
-  like a queue id reaches the player registry or a player lock of the players controller, or when
-  server code asks the queue controller for a queue by a player id. The summary at the end of the
-  run lists the places of both. A few places take a player id on purpose (`queue_data_or_none`,
-  `_resolve_queue_id` and the play action), so such a lookup for a call traced to a test is only
-  counted. Tests that use one id for both fail in this mode for that reason alone, so read a
-  failure before you take it for a miss. A stand-in for the queue controller that has the binding
-  (`use_queue_id_binding`, as `bare_queue_controller` and `mock_player_mass` give it) follows the
-  switch. One that only copies the lookups (`UnlinkedQueueIds`) keeps the ids equal, and a stub
-  that answers them itself gives what its test chose, so the mode checks a crossing only when a
-  test reaches it with an id that came from the binding.
+  Two detectors in the test suite (`tests/distinct_queue_ids.py`) catch that; run the tests that
+  reach the code with `pytest --distinct-queue-ids` to turn them on. A test then fails when a key
+  shaped like a queue id reaches the player registry or a player lock of the players controller,
+  or when server code asks the queue controller for a queue by a player id. The summary at the
+  end of the run lists the places of both. A few places take a player id on purpose
+  (`queue_data_or_none`, `_resolve_queue_id` and the play action), so such a lookup for a call
+  traced to a test is only counted. A test that builds a queue by hand, without a player that
+  registers, gives it an id of its own with `bind_queue_id` (`tests/common.py`), on the controller
+  or on a stand-in that has the binding (`use_queue_id_binding`, as `bare_queue_controller` and
+  `mock_player_mass` give it). A stand-in that only copies the lookups (`UnlinkedQueueIds`) keeps
+  the ids equal, and a stub that answers them itself gives what its test chose, so the detectors
+  check a crossing only when a test reaches it with an id that came from the binding.
 
   An API client knows a queue only by the id of its player: the webserver names each queue that
   way when it serializes a result or an event for a client (see "What a Client Receives" in the
@@ -212,19 +211,16 @@ resets the play-action-in-progress flag in case the server was killed mid-action
 hold of an announcement (the runtime-only fields reset to their defaults); a queue without a
 pinned override then follows the global Autoplay and crossfade defaults.
 
-**The link between a player and a queue id of its own.** The config tree `player_queue_ids`
-stores `{player_id: queue_id}` for a queue with an id of its own that is not derived from its
-player id (see below); the controller loads it at setup into two maps, one per direction. An entry
-is a link when its player id is a plain id (no `/`) and its queue id is a string of the right shape.
-A link is kept only when no other link has its queue id and neither of its ids is the other id of a
-link, nor its queue id a stored player id. Any other entry is dropped with a warning, a tree that is
-no mapping is replaced, and the player gets an id again at its next registration. While the switch
-is off, no queue gets an id of its own and nothing is written to the tree, so `settings.json` and
-the cache hold exactly what they held before the link existed; a link loaded from disk is still
-honoured.
+**The link between a player and the id of its queue.** The config tree `player_queue_ids`
+stores `{player_id: queue_id}` for a queue whose id is not derived from its player id (see
+below); the controller loads it at setup into two maps, one per direction. An entry is a link when
+its player id is a plain id (no `/`) and its queue id is a string of the right shape. A link is
+kept only when no other link has its queue id and neither of its ids is the other id of a link, nor
+its queue id a stored player id. Any other entry is dropped with a warning, a tree that is no
+mapping is replaced, and the player gets an id again at its next registration.
 
-With the switch on, the players controller calls `ensure_queue_id` before the first state of a
-player is calculated, so the player has its queue id from its first update on:
+The players controller calls `ensure_queue_id` before the first state of a player is calculated,
+so the player has its queue id from its first update on:
 
 - a player without a stored config (a browser or app player that only exists while it is
   connected) gets the id derived from its player id: `mq_` and the first 16 hex characters of the
@@ -243,11 +239,10 @@ disk, the queue keeps working in memory, the registration restores it from under
 each save of the queue first tries to save the config again. A failed config save logs a warning
 and changes nothing on disk.
 
-An older server, or one that ran before the link existed, keeps a queue under its player's id.
-`on_player_register` moves that to the queue id before it restores the queue, and setup does the
-same for the settings of each player that already has a link. A registration holds a lock per
-player while it moves, so two registrations of one player (a disable and enable, a reconnect) do
-not move the same rows twice:
+An older version keeps a queue under its player's id. `on_player_register` moves that to the
+queue id before it restores the queue, and setup does the same for the settings of each player
+that already has a link. A registration holds a lock per player while it moves, so two
+registrations of one player (a disable and enable, a reconnect) do not move the same rows twice:
 
 - the queue settings `player_queues/<player id>` replace those under the queue id, with
   `queue_id` set to it. Settings under either id that are no mapping, or whose `values` are no

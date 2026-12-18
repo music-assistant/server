@@ -438,9 +438,8 @@ def use_queue_id_binding(queues: Any) -> None:
     """
     Give a stand-in for the queue controller the real binding between queue and player ids.
 
-    It starts without links: the queue of a player has the player's id until the player gets
-    a queue id of its own, which only happens in the ``--distinct-queue-ids`` mode, through
-    ``ensure_queue_id`` (as a player that registers) or bind_queue_id.
+    It starts without links: an id passes the binding unchanged until its player gets a queue
+    id of its own, through ``ensure_queue_id`` (as a player that registers) or bind_queue_id.
 
     :param queues: The stand-in (a mock, a namespace or an instance of a fake class), or a
         queue controller built without its initializer.
@@ -450,7 +449,6 @@ def use_queue_id_binding(queues: Any) -> None:
     queues._unsaved_queue_ids = set()
     queues._adoption_locks = {}
     if not issubclass(type(queues), PlayerQueuesController):
-        queues._mint_queue_ids = PlayerQueuesController._mint_queue_ids
         for method in _QUEUE_ID_METHODS:
             setattr(queues, method, MethodType(getattr(PlayerQueuesController, method), queues))
 
@@ -459,16 +457,30 @@ def bind_queue_id(queues: Any, player_id: str) -> str:
     """
     Return the queue id of a player, given before a test builds its queue or items by hand.
 
-    In the ``--distinct-queue-ids`` mode the player gets a queue id of its own, as at its
-    registration, and the test fails when it does not; otherwise the queue has the player's id.
+    The player gets a queue id of its own, as at its registration; the test fails when it
+    does not.
 
     :param queues: The queue controller, or a stand-in with use_queue_id_binding.
     :param player_id: The id of the player.
     """
     queue_id: str = queues.ensure_queue_id(player_id)
-    if PlayerQueuesController._mint_queue_ids:
-        assert queue_id != player_id, f"the queue of {player_id} has no id of its own"
+    assert queue_id != player_id, f"the queue of {player_id} has no id of its own"
     return queue_id
+
+
+def bind_queue_id_for_registration(queues: Any, player_id: str) -> str:
+    """
+    Return the queue id of a player whose queue a test registers without a players controller.
+
+    The player gets its queue id as the players controller gives it before the queue registers.
+    Nothing is stored under the player id, so the queue restores what is saved under its id.
+
+    :param queues: A stand-in for the queue controller, or one built without its initializer,
+        with use_queue_id_binding.
+    :param player_id: The id of the player.
+    """
+    queues._adopt_stored_queue = AsyncMock(side_effect=lambda _player_id, queue_id: queue_id)
+    return bind_queue_id(queues, player_id)
 
 
 def use_api_command_registry(mass: MagicMock, *command_owners: object) -> None:
