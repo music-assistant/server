@@ -111,7 +111,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     DSP_LIVE_AFTER_SAVE_SECONDS,
-    DSP_LIVE_MAX_HEARD_IN_SECONDS,
+    DSP_LIVE_HEARD_MARGIN_SECONDS,
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
@@ -121,6 +121,7 @@ from music_assistant.controllers.streams.constants import (
     NEXT_ITEM_LEAD_SECONDS,
     NORMALIZATION_LIMITER_CEILING_DB,
     OUTCOME_ONLY_NORMALIZATION_MODES,
+    STREAM_HEAD_START,
     STREAM_SLOT_MATCH_TIMEOUT,
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
@@ -128,6 +129,7 @@ from music_assistant.controllers.streams.constants import (
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
+    PacingProfile,
     get_standard_crossfade_duration,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
@@ -1062,6 +1064,7 @@ class StreamsAudio:
         playing: tuple[str, str, str | None] | None = None,
         allow_stage: bool = True,
         heard_at: Callable[[float], float | None] | None = None,
+        head_start: float | None = None,
     ) -> tuple[AsyncGenerator[bytes], list[str | ComplexFilter]]:
         """
         Run the player's DSP of a stream in a stage that follows DSP changes while it plays.
@@ -1079,6 +1082,9 @@ class StreamsAudio:
         :param allow_stage: False for a stream that must keep a pace the stage cannot have.
         :param heard_at: Return the event loop time the player plays a position of the stream,
             given in seconds of audio from its start, None when that cannot be told.
+        :param head_start: Seconds of audio the stream hands over ahead of playback, None for
+            the head start of a buffered track. A change that would be heard later than it plus
+            `DSP_LIVE_HEARD_MARGIN_SECONDS` restarts playback.
         :return: The stream and the filter params left for the final process.
         """
         dsp_config_id = output_plan.dsp_config_id
@@ -1098,8 +1104,17 @@ class StreamsAudio:
             output_plan.input_format, output_plan.filter_params[:count], self.logger
         )
         rest = output_plan.filter_params[count:]
+        buffered_head_start = STREAM_HEAD_START[PacingProfile.BUFFERED]
+        max_heard_in = max(head_start or 0.0, buffered_head_start) + DSP_LIVE_HEARD_MARGIN_SECONDS
         stream = self._live_dsp_stream(
-            handover, audio_input, dsp_config_id, get_output_plan, rest, heard_at, playing
+            handover,
+            audio_input,
+            dsp_config_id,
+            get_output_plan,
+            rest,
+            heard_at,
+            playing,
+            max_heard_in,
         )
         return stream, rest
 
@@ -5857,6 +5872,7 @@ class StreamsAudio:
         rest: list[str | ComplexFilter],
         heard_at: Callable[[float], float | None] | None,
         playing: tuple[str, str, str | None] | None,
+        max_heard_in: float,
     ) -> AsyncGenerator[bytes]:
         """
         Run a stream through a handover that follows changes of the DSP config it plays.
@@ -5870,6 +5886,8 @@ class StreamsAudio:
             given in seconds of audio from its start, None when that cannot be told.
         :param playing: The queue id, session id and queue item id (None for a flow stream) the
             stream plays.
+        :param max_heard_in: Seconds from now after which a change the player would hear only
+            then restarts playback instead.
         """
         handed_out = False
         open_stages: list[object] | None = None
@@ -5894,7 +5912,7 @@ class StreamsAudio:
             if frame is None or heard_at is None:
                 return LiveDspAnswer(taken=True)
             heard = heard_at(frame / handover.input_format.sample_rate)
-            if heard is not None and heard - self.mass.loop.time() > DSP_LIVE_MAX_HEARD_IN_SECONDS:
+            if heard is not None and heard - self.mass.loop.time() > max_heard_in:
                 # the player holds far more of the stream than its head start
                 return LiveDspAnswer(taken=False)
             return LiveDspAnswer(True, heard)

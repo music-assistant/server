@@ -15,10 +15,7 @@ from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.streams.audio import LiveDspAnswer, StreamsAudio
-from music_assistant.controllers.streams.constants import (
-    DSP_LIVE_AFTER_SAVE_SECONDS,
-    DSP_LIVE_MAX_HEARD_IN_SECONDS,
-)
+from music_assistant.controllers.streams.constants import DSP_LIVE_AFTER_SAVE_SECONDS
 from music_assistant.helpers.filter_handover import FilterHandover, _FilterProcess
 
 if TYPE_CHECKING:
@@ -162,15 +159,19 @@ async def test_a_dsp_change_is_heard_when_the_player_plays_the_frame_it_starts_a
 
 
 @pytest.mark.parametrize(
-    ("heard_in", "taken"),
+    ("head_start", "heard_in", "taken"),
     [
-        pytest.param(11.0, True, id="the head start the player holds"),
-        pytest.param(DSP_LIVE_MAX_HEARD_IN_SECONDS, True, id="at the bound"),
-        pytest.param(41.0, False, id="a player that paused without closing the stream"),
+        pytest.param(None, 11.0, True, id="the head start the player holds"),
+        pytest.param(None, 15.0, True, id="at the bound"),
+        pytest.param(None, 16.0, False, id="past the bound"),
+        pytest.param(None, 41.0, False, id="a player that paused without closing the stream"),
+        pytest.param(5.0, 15.0, True, id="a shorter head start counts as that of a track"),
+        pytest.param(12.0, 16.0, True, id="a live HLS stream with whole segments of head start"),
+        pytest.param(12.0, 18.0, False, id="past the bound of a live HLS stream"),
     ],
 )
 async def test_a_dsp_change_heard_later_than_the_bound_restarts(
-    monkeypatch: pytest.MonkeyPatch, heard_in: float, taken: bool
+    monkeypatch: pytest.MonkeyPatch, head_start: float | None, heard_in: float, taken: bool
 ) -> None:
     """A change the player would hear long after the head start restarts, which is sooner."""
     audio, stored = _audio(DSPConfig(enabled=False, filters=[GAIN]))
@@ -186,7 +187,11 @@ async def test_a_dsp_change_heard_later_than_the_bound_restarts(
         return audio.get_player_output_plan("player-1", PCM_FORMAT, PCM_FORMAT)
 
     stream, _rest = audio.get_live_dsp_stream(
-        _tone(), get_plan(), get_plan, heard_at=lambda seconds: now + heard_in + seconds
+        _tone(),
+        get_plan(),
+        get_plan,
+        heard_at=lambda seconds: now + heard_in + seconds,
+        head_start=head_start,
     )
     async with _playing(stream) as received:
         await _peak_of_next(received)

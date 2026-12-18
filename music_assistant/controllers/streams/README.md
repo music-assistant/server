@@ -771,10 +771,11 @@ Playback restarts instead:
   that cannot start, also when another stream of the player took it. A stream that starts at the
   moment of the save takes the change as it starts, and keeps the filters it started with when
   that fails
-- when the player would hear the change more than 15 s from now
-  (`DSP_LIVE_MAX_HEARD_IN_SECONDS`: the head start and a margin of 5 s). Such a player holds
-  more than the head start, as one that paused without closing its stream or one that reports a
-  position that sticks, and the restart is heard sooner
+- when the player would hear the change more than 5 s (`DSP_LIVE_HEARD_MARGIN_SECONDS`) after
+  the head start of its stream, which counts as at least the 10 s of a buffered track: after
+  15 s, and after 17 s on a live HLS stream, whose head start is rounded up to whole segments.
+  Such a player holds more than the head start, as one that paused without closing its stream
+  or one that reports a position that sticks, and the restart is heard sooner
 
 How restarts for a DSP change behave:
 

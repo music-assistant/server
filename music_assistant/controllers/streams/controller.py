@@ -3130,6 +3130,7 @@ class StreamsController(CoreController):
             encode_format=encode_format_of(output_format),
             encoder_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
             live_source=live_source,
+            head_start=live.head_start_seconds,
         )
 
     def _queue_flow_pcm(
@@ -3365,6 +3366,7 @@ class StreamsController(CoreController):
         live_source: bool = False,
         allow_stage: bool = True,
         stage_pacing: PacingProfile | None = None,
+        head_start: float | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return audio encoded for a player, through the filters of its output plan.
@@ -3390,6 +3392,8 @@ class StreamsController(CoreController):
         :param stage_pacing: The pacing profile of an item that is not realtime. When the item
             gets the stage, the server paces it from when the player runs out of the track
             before, instead of `pacing_args`.
+        :param head_start: Seconds of audio `pacing_args` hand over ahead of playback, None for
+            the head start of a buffered track.
         """
         # this final ffmpeg process in the chain converts raw lossless PCM into
         # the desired output format for the player including any player specific
@@ -3411,6 +3415,7 @@ class StreamsController(CoreController):
             get_output_plan,
             None if live_source else (queue_id, session_id, queue_item_id),
             allow_stage=allow_stage,
+            head_start=head_start,
             heard_at=partial(
                 self._heard_at,
                 player,

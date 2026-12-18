@@ -598,6 +598,8 @@ async def test_a_live_stream_of_an_item_gets_the_live_dsp_stage(live_rig: _LiveR
     assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
     assert call.kwargs["allow_stage"] is True
     assert call.kwargs["heard_at"].args[1] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    # its head start is rounded up to whole segments, which the bound of a change counts
+    assert call.kwargs["head_start"] == 12
 
 
 async def test_a_live_stream_of_a_live_source_gets_the_live_dsp_stage(live_rig: _LiveRig) -> None:
