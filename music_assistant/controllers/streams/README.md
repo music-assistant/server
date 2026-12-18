@@ -723,6 +723,9 @@ What a change does on a stream with the stage:
 Playback restarts instead:
 
 - on a stream without the stage, and after a group change
+- when a member of a Sendspin session that plays without a filter process switches its DSP on:
+  a member whose DSP was off and not saved within those 5 minutes when it started to play. The
+  session that replaces it gives the member one, so its next changes play without a restart
 - when the output channels change
 - when a DSP change switches off the DSP that a track's volume normalization left its limiting
   to
