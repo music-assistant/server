@@ -184,9 +184,9 @@ async def test_a_compressed_item_without_an_end_plays_over_the_stream_url(
 @pytest.mark.parametrize(
     ("playback_quality", "extension"),
     [
-        (None, "flac/index.m3u8"),
+        (None, "flac/index.m3u8?round=0"),
         ("lossless_uncompressed", "wav"),
-        ("lossless_compressed", "flac/index.m3u8"),
+        ("lossless_compressed", "flac/index.m3u8?round=0"),
     ],
 )
 async def test_a_lossless_radio_station_plays_out_of_the_cloud_queue(
@@ -284,7 +284,7 @@ async def test_a_lossless_radio_station_on_a_speaker_in_flow_mode_stays_lossless
     window = await player.build_cloud_queue_window(None)
     assert window.includes_end is True
     assert [x.uri for x in window.items] == [
-        f"{BASE_URL}/single/session-2/{QUEUE_ID}/pos/0/sonos_player.flac/index.m3u8"
+        f"{BASE_URL}/single/session-2/{QUEUE_ID}/pos/0/sonos_player.flac/index.m3u8?round=0"
     ]
 
 
@@ -477,7 +477,7 @@ async def test_a_lossless_track_keeps_its_codec(monkeypatch: pytest.MonkeyPatch)
 
     group.play_stream_url.assert_not_awaited()
     window = await player.build_cloud_queue_window(None)
-    assert window.items[0].uri.endswith(".flac/index.m3u8")
+    assert window.items[0].uri.endswith(".flac/index.m3u8?round=0")
 
 
 async def test_an_announcement_at_the_compressed_level_plays_out_of_the_cloud_queue(
@@ -539,7 +539,7 @@ async def test_a_track_started_from_a_playing_radio_stream_loads_the_cloud_queue
         (
             None,
             ContentType.FLAC,
-            "flac/index.m3u8",
+            "flac/index.m3u8?round=0",
             "application/vnd.apple.mpegurl",
             {"canSeek": True},
         ),
@@ -598,7 +598,7 @@ async def test_a_track_goes_out_as_an_hls_stream_by_default(
     window = await player.build_cloud_queue_window(None)
     item = _make_cloud_queue()._parse_sonos_queue_item(player, window.items[0], "item0@0")
 
-    assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.flac/index.m3u8")
+    assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.flac/index.m3u8?round=0")
     assert item["track"]["contentType"] == "application/vnd.apple.mpegurl"
     assert item.get("policies") == {"canSeek": True}
     assert player.is_served_in_parts("item0")
