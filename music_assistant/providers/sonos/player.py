@@ -2556,8 +2556,15 @@ class SonosPlayer(PlayerProtocol):
         self.group_queue_id = queue_id
 
     def _queue_url_id(self) -> str:
-        """Return the id the loaded cloud queue and its stream urls are served under."""
+        """Return the id the loaded cloud queue is served under."""
         return self.group_queue_id or self.protocol_id
+
+    def _stream_url_player_id(self) -> str:
+        """Return the player the stream urls of the loaded cloud queue are asked for under."""
+        if self.group_queue_id:
+            # the group's player, so a stream follows the speaker that leads the group now
+            return self.mass.player_queues.player_id_for(self.group_queue_id)
+        return self.protocol_id
 
     def _forget_queue(self) -> None:
         """Forget the MA queue or other stream the speaker played, on either path."""
@@ -2982,7 +2989,7 @@ class SonosPlayer(PlayerProtocol):
         """Return the one cloud queue item a queue in flow mode plays as, from its first item."""
         return replace(
             media,
-            uri=await self.mass.streams.resolve_stream_url(self._queue_url_id(), media),
+            uri=await self.mass.streams.resolve_stream_url(self._stream_url_player_id(), media),
             queue_item_id=FLOW_ITEM_ID,
             # the stream runs on past its first item, so it shows no track and has no end
             title="Music Assistant",
@@ -3097,7 +3104,7 @@ class SonosPlayer(PlayerProtocol):
         # such a fetch right away.
         media.queue_session_id = self._loaded_session_id
         media.uri = await self.mass.streams.resolve_stream_url(
-            self._queue_url_id(), media, queue_index=queue_index
+            self._stream_url_player_id(), media, queue_index=queue_index
         )
         return media
 
