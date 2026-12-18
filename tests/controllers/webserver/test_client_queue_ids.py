@@ -3,8 +3,7 @@ Tests for the id a client knows a queue by, in what the API sends it.
 
 A client knows a queue by the id of its player. A real server names each queue that way in the
 results of its commands, over the websocket and the HTTP endpoint, and in the events it sends a
-websocket client, while inside the server the queue keeps an id of its own. The ids are equal
-unless the tests run with ``--distinct-queue-ids``, and every check holds either way.
+websocket client, while inside the server the queue keeps an id of its own.
 """
 
 from __future__ import annotations

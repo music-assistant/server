@@ -14,7 +14,7 @@ import secrets
 import time
 from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import shortuuid
 from music_assistant_models.auth import Scope
@@ -313,9 +313,6 @@ class PlayerQueuesController(
 
     # removes the listener for saved player configs, set while the controller runs
     _unsub_player_config_updated: Callable[[], None] | None = None
-    # whether a player whose queue has no id of its own gets one at its registration; while
-    # off, the queue of such a player keeps the player's id and nothing is stored about it
-    _mint_queue_ids: ClassVar[bool] = False
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize core controller."""
@@ -323,8 +320,8 @@ class PlayerQueuesController(
         # server-side per-queue records, keyed by queue_id; each bundles the wire PlayerQueue with
         # its items, dynamic-source items and runtime-only state (see PlayerQueueData)
         self._queue_data: dict[str, PlayerQueueData] = {}
-        # the id of the queue of each player whose queue has an id of its own, and the reverse;
-        # stored in the config (CONF_PLAYER_QUEUE_IDS)
+        # the id of the queue of each player, and the reverse, from its registration or from the
+        # stored links (CONF_PLAYER_QUEUE_IDS)
         self._queue_id_by_player: dict[str, str] = {}
         self._player_by_queue_id: dict[str, str] = {}
         # the links dropped while the server runs, so late events and removal steps still find
@@ -503,8 +500,9 @@ class PlayerQueuesController(
 
         A group player has a queue of its own; a sync child or group member gets its own
         queue here, not the queue it hears (use PlayerController.get_active_queue for that).
-        A player whose queue has no id of its own, and an id that is not a player, are
-        returned as they are. A legacy id of a player is not resolved: it is no player.
+        An id that is not a player, and that of a player whose queue gets its id only when it
+        registers, are returned as they are. A legacy id of a player is not resolved: it is no
+        player.
         The queue of a player that was removed keeps its id until the server stops.
 
         :param player_id: The exact id of the player.
@@ -518,8 +516,8 @@ class PlayerQueuesController(
         Return the id of the player that a queue belongs to.
 
         An id that is not a queue, such as the player id a live source uses as its source id,
-        is returned as it is, and so is the id of a queue that has its player's id. The queue
-        of a player that was removed keeps its player until the server stops.
+        is returned as it is. The queue of a player that was removed keeps its player until the
+        server stops.
 
         :param queue_id: The id of the queue.
         """
@@ -540,8 +538,6 @@ class PlayerQueuesController(
             return queue_id
         # a player that registers again is done with the queue it had before it was removed
         self._retired_queue_id_by_player.pop(player_id, None)
-        if not self._mint_queue_ids:
-            return player_id
         queue_id = derived_queue_id(player_id)
         if player_id not in self._stored_player_configs() and self._is_free_queue_id(
             queue_id, player_id
@@ -1743,11 +1739,13 @@ class PlayerQueuesController(
     # Interaction with the players controller
 
     async def on_player_register(self, player: Player) -> None:
-        """Register PlayerQueue for given player/queue id."""
+        """
+        Register PlayerQueue for given player/queue id.
+
+        The player has its queue id from ensure_queue_id by then.
+        """
         queue_id = self.queue_id_for(player.player_id)
-        saved_under = queue_id
-        if queue_id != player.player_id:
-            saved_under = await self._adopt_stored_queue(player.player_id, queue_id)
+        saved_under = await self._adopt_stored_queue(player.player_id, queue_id)
         queue_data: PlayerQueueData | None = None
         # try to restore previous state
         try:
@@ -1762,9 +1760,7 @@ class PlayerQueuesController(
                     category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
                     default=[],
                 )
-                queue_data = PlayerQueueData.from_cache(
-                    prev_state, prev_items, None if queue_id == player.player_id else queue_id
-                )
+                queue_data = PlayerQueueData.from_cache(prev_state, prev_items, queue_id)
         except Exception as err:  # noqa: BLE001 - a broken saved queue must not block the player
             self.logger.warning(
                 "Failed to restore the queue(items) for %s - %s",

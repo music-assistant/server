@@ -156,7 +156,7 @@ CONF_PROVIDERS: Final[str] = "providers"
 CONF_PLAYERS: Final[str] = "players"
 CONF_PLAYER_PROTOCOLS: Final[str] = "player_protocols"
 CONF_PLAYER_QUEUES: Final[str] = "player_queues"
-# the id of the queue of each player whose queue has an id of its own, by player id
+# the id of the queue of each player where it does not follow from the player id, by player id
 CONF_PLAYER_QUEUE_IDS: Final[str] = "player_queue_ids"
 CONF_AI: Final[str] = "ai"
 CONF_CORE: Final[str] = "core"
