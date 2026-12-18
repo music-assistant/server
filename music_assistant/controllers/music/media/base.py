@@ -90,7 +90,6 @@ from music_assistant.controllers.music.helpers import (
     fuzzy_search_clause,
     fuzzy_search_items,
     mappings_within_sources,
-    number_search_fallback_variants,
     number_search_variants,
     preferred_thumb,
     provider_mappings_from_urls,
@@ -1018,36 +1017,6 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 limit - len(exact_items),
                 normalize_numbers=normalize_numbers and not exact_items,
             )
-        if not fuzzy_matches and normalize_numbers and not exact_items:
-            fallback_terms = number_search_fallback_variants(search_query)
-            if fallback_terms:
-                fallback_params: dict[str, Any] = {}
-                fallback_clause = fuzzy_search_clause(
-                    self.db_table,
-                    [search_query, *fallback_terms],
-                    fallback_params,
-                    self._fuzzy_search_filter_parts(fallback_params, provider_filter),
-                )
-                if fallback_clause is not None:
-                    fallback_candidates = await self.get_library_items_by_query(
-                        limit=0,
-                        provider_filter=self._ensure_provider_filter(provider_filter),
-                        extra_query_parts=[
-                            fallback_clause,
-                            *self.listing_filter(fallback_params),
-                        ],
-                        extra_query_params=fallback_params,
-                        in_library_only=True,
-                        summary=True,
-                    )
-                    fuzzy_matches = await asyncio.to_thread(
-                        fuzzy_search_items,
-                        search_query,
-                        fallback_candidates,
-                        limit,
-                        normalize_numbers=True,
-                        alternate_number_grouping=True,
-                    )
         results: list[ItemCls] = [
             *exact_items,
             *await self._get_library_items_by_ids(

@@ -134,13 +134,20 @@ def search_name_match_clause(
     )
 
 
+_NUMBER_WORD_TENS = ("twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_NUMBER_WORD_UNITS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+_NUMBER_WORD_TENS_PATTERN = "|".join(_NUMBER_WORD_TENS)
+_NUMBER_WORD_UNITS_PATTERN = "|".join(_NUMBER_WORD_UNITS)
 _NUMBER_WORD_TOKENS = (
     "zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|"
     "fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|"
     "eighty|ninety|hundred|thousand|million|billion|trillion|and"
 )
+_NUMBER_WORD_COMPONENT = (
+    rf"(?:(?:{_NUMBER_WORD_TENS_PATTERN})(?:{_NUMBER_WORD_UNITS_PATTERN})?|{_NUMBER_WORD_TOKENS})"
+)
 _NUMBER_WORD_PATTERN = re.compile(
-    rf"\b(?:{_NUMBER_WORD_TOKENS})(?:[\s-]+(?:{_NUMBER_WORD_TOKENS}))*\b",
+    rf"\b{_NUMBER_WORD_COMPONENT}(?:[\s-]+{_NUMBER_WORD_COMPONENT})*\b",
     re.IGNORECASE,
 )
 _NUMBER_WORD_VALUES = {
@@ -173,7 +180,12 @@ _NUMBER_WORD_VALUES = {
     "eighty": 80,
     "ninety": 90,
 }
-_NUMBER_WORD_SCALES = {"thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000}
+_NUMBER_WORD_SCALES = {
+    "thousand": 1_000,
+    "million": 1_000_000,
+    "billion": 1_000_000_000,
+    "trillion": 1_000_000_000_000,
+}
 
 
 def fuzzy_search_clause(
@@ -236,23 +248,15 @@ def fuzzy_search_items(
     limit: int,
     *,
     normalize_numbers: bool = False,
-    alternate_number_grouping: bool = False,
     whole_name_match: bool = False,
     score_cutoff: int = 80,
 ) -> list[MediaItemType]:
     """Return fuzzy matches sorted by RapidFuzz score, subject to the per-type limit."""
     if not items or limit <= 0:
         return []
-    query = (
-        normalize_number_words(search_query, alternate_ambiguous=alternate_number_grouping)
-        if normalize_numbers
-        else search_query
-    )
+    query = normalize_number_words(search_query) if normalize_numbers else search_query
     item_names = [
-        normalize_number_words(item.name, alternate_ambiguous=alternate_number_grouping)
-        if normalize_numbers
-        else item.name
-        for item in items
+        normalize_number_words(item.name) if normalize_numbers else item.name for item in items
     ]
     matches = process.extract(
         query,
@@ -265,56 +269,69 @@ def fuzzy_search_items(
     return [items[index] for _, _, index in matches]
 
 
-def normalize_number_words(value: str, *, alternate_ambiguous: bool = False) -> str:
-    """Normalize English number words, including spoken forms such as "one eighty two"."""
+def normalize_number_words(value: str) -> str:
+    """Normalize spoken number words as a sequence of digits."""
 
     def replace_number_words(match: re.Match[str]) -> str:
-        number_words = [
-            word for word in re.split(r"[\s-]+", match.group().casefold()) if word != "and"
-        ]
-        if not number_words:
-            return match.group()
-        if (
-            len(number_words) == 3
-            and 1 <= _NUMBER_WORD_VALUES.get(number_words[0], 0) <= 9
-            and _NUMBER_WORD_VALUES.get(number_words[1], 0) in range(20, 100, 10)
-            and number_words[2] in _NUMBER_WORD_SCALES
-        ):
-            if alternate_ambiguous:
-                return (
-                    f"{_NUMBER_WORD_VALUES[number_words[0]]} "
-                    f"{_NUMBER_WORD_VALUES[number_words[1]]} "
-                    f"{_NUMBER_WORD_SCALES[number_words[2]]}"
-                )
-            return (
-                f"{_NUMBER_WORD_VALUES[number_words[0]]} "
-                f"{_NUMBER_WORD_VALUES[number_words[1]] * _NUMBER_WORD_SCALES[number_words[2]]}"
-            )
-        if (
-            2 <= len(number_words) <= 3
-            and 1 <= _NUMBER_WORD_VALUES.get(number_words[0], 0) <= 9
-            and _NUMBER_WORD_VALUES.get(number_words[1], 0) in range(20, 100, 10)
-            and (len(number_words) == 2 or 0 <= _NUMBER_WORD_VALUES.get(number_words[2], -1) < 10)
-        ):
-            return str(
-                _NUMBER_WORD_VALUES[number_words[0]] * 100
-                + _NUMBER_WORD_VALUES[number_words[1]]
-                + (_NUMBER_WORD_VALUES[number_words[2]] if len(number_words) == 3 else 0)
-            )
-
-        total = 0
-        group = 0
-        for word in number_words:
-            if word == "hundred":
-                group = max(group, 1) * 100
-            elif word in _NUMBER_WORD_SCALES:
-                total += max(group, 1) * _NUMBER_WORD_SCALES[word]
-                group = 0
-            elif word in _NUMBER_WORD_VALUES:
-                group += _NUMBER_WORD_VALUES[word]
+        number_words = []
+        for word in re.split(r"[\s-]+", match.group().casefold()):
+            if word == "and":
+                continue
+            if word in _NUMBER_WORD_VALUES or word in _NUMBER_WORD_SCALES or word == "hundred":
+                number_words.append(word)
+                continue
+            for tens in _NUMBER_WORD_TENS:
+                unit = word.removeprefix(tens)
+                if unit in _NUMBER_WORD_UNITS:
+                    number_words.extend((tens, unit))
+                    break
             else:
                 return match.group()
-        return str(total + group)
+        if not number_words:
+            return match.group()
+
+        def normalize_group(words: list[str]) -> str:
+            has_hundred = "hundred" in words
+            values: list[int] = []
+            index = 0
+            while index < len(words):
+                word = words[index]
+                if word == "hundred":
+                    values.append(-1)
+                    index += 1
+                    continue
+                number = _NUMBER_WORD_VALUES[word]
+                if (
+                    number in range(20, 100, 10)
+                    and index + 1 < len(words)
+                    and 0 <= _NUMBER_WORD_VALUES.get(words[index + 1], -1) < 10
+                ):
+                    number += _NUMBER_WORD_VALUES[words[index + 1]]
+                    index += 1
+                values.append(number)
+                index += 1
+
+            if not has_hundred:
+                return "".join(str(number) for number in values)
+
+            group_value = 0
+            for number in values:
+                if number == -1:
+                    group_value = max(group_value, 1) * 100
+                else:
+                    group_value += number
+            return str(group_value)
+
+        digits = ""
+        group_words: list[str] = []
+        for word in number_words:
+            if word not in _NUMBER_WORD_SCALES:
+                group_words.append(word)
+                continue
+            group_digits = normalize_group(group_words) or "1"
+            digits += group_digits + "0" * (len(str(_NUMBER_WORD_SCALES[word])) - 1)
+            group_words = []
+        return digits + normalize_group(group_words)
 
     return _NUMBER_WORD_PATTERN.sub(replace_number_words, value)
 
@@ -342,14 +359,6 @@ def number_search_variants(value: str) -> list[str]:
         if variant.casefold() != value.casefold():
             variants.add(variant)
     return sorted(variants)
-
-
-def number_search_fallback_variants(value: str) -> list[str]:
-    """Return secondary groupings for ambiguous spoken-number phrases."""
-    normalized = normalize_number_words(value, alternate_ambiguous=True)
-    if normalized == normalize_number_words(value):
-        return []
-    return [normalized]
 
 
 def copy_search_providers(

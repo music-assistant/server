@@ -15,7 +15,6 @@ from music_assistant.controllers.music.helpers import (
     fuzzy_search_clause,
     fuzzy_search_items,
     normalize_number_words,
-    number_search_fallback_variants,
     number_search_variants,
 )
 from music_assistant.controllers.music.media.albums import AlbumsController
@@ -179,8 +178,49 @@ def test_number_search_variants_cover_both_directions() -> None:
     assert "5 seconds of summer" in number_search_variants("five seconds of summer")
     assert "blink 182" in number_search_variants("blink one eighty two")
     assert "blink one eighty-two" in number_search_variants("blink 182")
-    assert normalize_number_words("two forty thousand") == "2 40000"
-    assert number_search_fallback_variants("two forty thousand") == ["2 40 1000"]
+    assert normalize_number_words("two forty thousand") == "240000"
+
+
+@pytest.mark.parametrize(
+    ("spoken_year", "expected"),
+    [
+        ("nineteen eighty four", "1984"),
+        ("nineteen eighty nine", "1989"),
+        ("nineteen sixty nine", "1969"),
+        ("nineteen fourteen", "1914"),
+        ("nineteen sixty four", "1964"),
+        ("one eightytwo", "182"),
+        ("one eighty-two", "182"),
+        ("one two thousand", "12000"),
+        ("one eighty two thousand", "182000"),
+        ("one hundred twenty three", "123"),
+        ("one hundred eighty two", "182"),
+        ("one hundred eighty two thousand", "182000"),
+        ("one hundred twenty three thousand four", "1230004"),
+        ("one thousand two hundred three", "1000203"),
+        (
+            "one million two thousand three",
+            "100000020003",
+        ),
+        ("one billion two million three thousand four", "1000000000200000030004"),
+        ("one trillion", "1000000000000"),
+    ],
+)
+def test_normalize_number_words_concatenates_spoken_numbers(
+    spoken_year: str, expected: str
+) -> None:
+    """Spoken number components normalize as their digit sequence."""
+    assert normalize_number_words(spoken_year) == expected
+
+
+def test_normalize_number_words_concatenates_consecutive_units() -> None:
+    """Consecutive unit words normalize as consecutive digits."""
+    assert normalize_number_words("one two three") == "123"
+
+
+def test_normalize_number_words_groups_tens_with_following_unit() -> None:
+    """A tens word and following unit form one two-digit component."""
+    assert normalize_number_words("one eighty two") == "182"
 
 
 @pytest.mark.parametrize(
@@ -479,43 +519,6 @@ async def test_number_variants_are_skipped_when_literal_search_has_results() -> 
         await controller.search_library_items("21 pilots", 5)
 
     assert clause_builder.call_args.args[1] == ["21 pilots"]
-
-
-@pytest.mark.parametrize("primary_match", [True, False])
-async def test_ambiguous_number_fallback_runs_only_after_primary_miss(primary_match: bool) -> None:
-    """The alternate number grouping is queried only after the primary grouping misses."""
-    controller = cast("Any", ArtistsController.__new__(ArtistsController))
-    controller.media_type = MediaType.ARTIST
-    controller.db_table = "artists"
-    primary_candidate = Artist(
-        item_id="primary", provider="library", name="2 40000", provider_mappings=set()
-    )
-    fallback_candidate = Artist(
-        item_id="fallback", provider="library", name="2 40 1000", provider_mappings=set()
-    )
-    primary_item = Artist(
-        item_id="primary", provider="library", name="2 40000", provider_mappings=set()
-    )
-    fallback_item = Artist(
-        item_id="fallback", provider="library", name="2 40 1000", provider_mappings=set()
-    )
-    controller.library_items = AsyncMock(return_value=[])
-    controller.get_library_items_by_query = AsyncMock(
-        side_effect=(
-            [[primary_candidate], [primary_item]]
-            if primary_match
-            else [[], [fallback_candidate], [fallback_item]]
-        )
-    )
-    controller._ensure_provider_filter = Mock(return_value=None)
-    controller.listing_filter = Mock(return_value=[])
-    fuzzy_search = Mock(side_effect=lambda _query, candidates, limit, **_kwargs: candidates[:limit])
-
-    with patch("music_assistant.controllers.music.media.base.fuzzy_search_items", fuzzy_search):
-        results = await controller.search_library_items("two forty thousand", 5)
-
-    assert results == [primary_item if primary_match else fallback_item]
-    assert controller.get_library_items_by_query.await_count == (2 if primary_match else 3)
 
 
 async def test_track_artist_title_search_resolves_artist_before_title_lookup() -> None:
