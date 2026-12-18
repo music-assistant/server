@@ -1174,7 +1174,8 @@ def _parse_extprov_line(line: str) -> ProviderMappingInfo | None:
             item_id=parts[1],
             instance_id=parts[2] if len(parts) > 2 else "",
             content_type=parts[3] if len(parts) > 3 else "",
-            sample_rate=int(parts[4]) if len(parts) > 4 and parts[4] else 0,
+            # older versions wrote a 44.1 kHz Qobuz rate as 44100.0
+            sample_rate=int(float(parts[4])) if len(parts) > 4 and parts[4] else 0,
             bit_depth=int(parts[5]) if len(parts) > 5 and parts[5] else 0,
             bit_rate=int(parts[6]) if len(parts) > 6 and parts[6] else 0,
         )

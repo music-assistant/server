@@ -22,10 +22,10 @@ aiovban==1.1.0
 alexapy==1.40.1
 async-upnp-client==0.49.1
 audible==0.13.1
-auntie-sounds==3.3.2
+auntie-sounds==3.4.0
 av==19.0.2
 awesomeversion>=24.6.0
-bandcamp-async-api==0.3.0
+bandcamp-async-api==0.4.0
 beat-this==1.1.0
 bidict==0.24.1
 certifi==2026.10.19
@@ -53,8 +53,8 @@ mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.401/music_assistant_frontend-2.17.401-py3-none-any.whl#sha256=2ca2137b0ad5c87d15ec856728392be5bbea3fa2124d58a18a54e0e3d06905dc
-music-assistant-models==1.1.263
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.407/music_assistant_frontend-2.17.407-py3-none-any.whl#sha256=493c2dae4d947b7922a73982d2888bdb7c5b25bc98422626790878294e9b701f
+music-assistant-models==1.1.268
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
@@ -108,11 +108,11 @@ uv>=0.8.0
 websocket-client==1.9.2
 wiim==0.4.1
 xmltodict==1.0.4
-ya-passport-auth[ma]==2.2.0
+ya-passport-auth==2.2.1
 yadisk==3.4.1
 yandex-music[async]==3.2.3
 yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8
 yoto-api==4.6.1
 ytmusicapi==1.12.3
 zeroconf==0.151.5
-zvuk-music[async]==0.6.3
+zvuk-music[async]==0.6.6

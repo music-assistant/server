@@ -15,6 +15,7 @@ from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 STALE_ELAPSED = 43_217.7
@@ -24,7 +25,7 @@ def _controller_with_stale_queue() -> tuple[
     PlayerQueuesController, PlayerQueue, list[tuple[str | None, float]]
 ]:
     """Build a bare controller mid-way through item "old", recording signal_update states."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=2)
     items = [
         QueueItem(queue_id=QUEUE_ID, queue_item_id="old", name="old", duration=50_000),

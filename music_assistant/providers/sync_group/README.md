@@ -83,6 +83,8 @@ The sync leader is selected when the group is powered on (which forms the group)
 
 Within steps 2 to 5 the first member leads, unless it can group with none of the other members while a later member can: that member leads then. This only happens on what is certain. The first member gives way only while it is at rest: what it can group with is unknown while it follows another player, and can be narrowed by what it plays itself. A member that leads players of its own does not take its place. Members that can not group with the chosen leader are left out of the group.
 
+In steps 2 to 5 a member that plays an input of its own, such as a soundbar its TV, does not lead while another member can: it is left to its input as any other member (see Starting Playback). When every member plays an input of its own, the first one leads and its input is stopped.
+
 ### Leader Responsibilities
 
 The sync leader is the **source of truth** for the group's playback state:
@@ -99,9 +101,9 @@ The sync leader is the **source of truth** for the group's playback state:
 
 - **Fixed membership**: Members defined at creation, cannot be changed during playback
 - **Use case**: Permanent whole-home audio setup
-- **Behavior**: All static members rejoin automatically when playback starts
+- **Behavior**: All static members rejoin automatically when playback starts, except one that plays an input of its own (see Starting Playback)
 - **All or nothing**: Taking a member out (playing on it, selecting a source on it, switching it off, ungrouping it) ends the session of the whole group. So does another sender that takes over the AirPlay receiver of a member
-- **A failure does not end it**: The other members play on without a member that dropped out of playback. It still belongs to the group, which adds it again once it is back, unless it plays something of its own by then. While the leader plays an input of its own, such as a soundbar its TV input, the group adds no member back. Neither does it add back a member that left the group by itself (`left_group_by_itself`), such as a Sendspin speaker that sent `client/leave` or reported itself unavailable: it is back at the next playback of the group
+- **A failure does not end it**: The other members play on without a member that dropped out of playback. It still belongs to the group, which adds it again once it is back, unless it plays something of its own by then. While the leader plays an input of its own, such as a soundbar its TV input, the group adds no member back. Neither does it add back a member that left the group by itself, such as one its leader let go outside Music Assistant (see A Member That Leaves Outside Music Assistant) or a Sendspin speaker that sent `client/leave` or reported itself unavailable (`left_group_by_itself`): it is back once the group forms again
 - **Neither does an announcement on a member**: An announcement played as media on a member that follows the leader takes it off the leader for the clip (`lets_out_for_announcement`). The other members play on, and the member is added back to the leader afterwards, also when the clip failed. It still belongs to the group meanwhile, as a member that dropped out. An announcement on the leader still stops the group for the clip
 
 ### Dynamic Groups
@@ -223,6 +225,11 @@ This mirrors how a typical AVR or stereo system behaves: turn it on, it's an act
 3. Leader starts playback, synced members follow
 ```
 
+A member that plays an input of its own, such as a soundbar its TV, is left to it when the
+group forms. A dynamic group drops it as a member, as one that left by itself (see A Member That
+Leaves Outside Music Assistant). A static group leaves it out until the group forms again, also
+once it stopped playing that input.
+
 A group that forms with the leader of another group's session as a member (or as its own
 leader) takes those players from the other group. A dynamic group that still has players left
 removes the taken ones and plays on with a new leader, as when a user removes them. Any other
@@ -294,6 +301,14 @@ A player can join the sync leader outside Music Assistant: a Sonos speaker that 
 1. A dynamic group takes the player as a member once its leader reports to hold it, unless the allow-list leaves it out. From then on it is a member as any other: a change of leader can hand the session over to it, and the group includes it the next time it forms
 2. A static group does not take a player that is none of its configured members. It plays along for as long as the leader holds it
 
+### A Member That Leaves Outside Music Assistant
+
+A member can leave the sync leader outside Music Assistant: a Sonos speaker that is taken out of the group in the Sonos app or switches to its TV input, a Sendspin speaker that sends `client/leave`, a Cast device that another app takes over.
+
+1. A dynamic group drops the member once its leader has not held it for the debounce. It stays out as a member taken out in Music Assistant does: the next playback and a change of leader leave it out
+2. A loss the leader reports while a command works on the group (forming, dissolving, a hand-over) is the group's own doing and does not count. Neither does a member whose protocol brings itself back to the group (`rejoins_group`, an AirPlay speaker that lost its stream), nor one that dropped off the network: it stays until it is back
+3. A static group keeps it as a member, but leaves it out of its playback until the group forms again, as at a play after a stop. Neither the re-add of members that dropped out nor a change of leader takes it back, and neither does a next item the group plays meanwhile, also not one its queue starts while the group waits idle for a moment
+
 ### Removing Members
 
 1. Remove from the internal member list (static members cannot be removed)
@@ -322,7 +337,7 @@ A leader can leave the live session outside Music Assistant while the session pl
 
 1. The group follows that player: it becomes the sync leader and takes over the members that remain. The leader that left is not asked to step out, and it reports for itself again only once the group follows the player
 2. A dynamic group drops the leader that left. It follows any player it allows as a member, and takes one that joined its leader outside Music Assistant as a member
-3. A static group only follows one of its configured members. It keeps the leader that left as a member and plays on without it. It is added again as any configured member the leader is not holding, after the debounce
+3. A static group only follows one of its configured members. It keeps the leader that left as a member and plays on without it, as without any member that left by itself: it is back once the group forms again (see A Member That Leaves Outside Music Assistant)
 
 ### Removing Last Member
 

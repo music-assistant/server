@@ -481,6 +481,25 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
                                          └─ Message forwarding (bidirectional)
 ```
 
+### What a Client Receives
+
+Every result, error and event goes to a client serialized inside `api_output_context`
+([helpers/api_output.py](helpers/api_output.py)): the websocket serializes in an executor thread
+(or inline for an event), the `/api` route and its error responses inline. While it is bound, the
+`__post_serialize__` hooks of the models inject image proxy ids, localize texts for the locale of
+the client and name each queue by the id of its player (`player_id_for` of the player queues
+controller): `PlayerQueue.queue_id`, `QueueItem.queue_id`, `PlayerQueueConfig.queue_id`,
+`PlayerMedia.source_id` and `Player.active_source`. The websocket sends an event about a queue
+with the id of its player as `object_id`, and filters it on that id. Inside the server a queue
+keeps its own id: the context is bound only around the serialization, and only the task (or
+thread) that serializes gets player ids, so a task started meanwhile still saves a queue under
+its own id. Ids that devices hold, such as the queue id in a stream URL, are not mapped.
+
+The text of an error is not a model, so it gets no hook: code that raises an error for a client
+names the queue by its player itself. The websocket sends the text of an unexpected error as it
+is, and a command for a queue the server does not hold fails with the id of that queue as its
+text; `client_error_text` gives that text with the id of the player.
+
 ### Browser and App Players
 
 The web player of the frontend and the local player of the mobile app are Sendspin clients that
@@ -585,6 +604,9 @@ Sendspin server directly is bound to nothing.
 5. Give an argument that takes a player or queue id one of the names in `PLAYER_ID_ARGUMENTS`
    ([helpers/api.py](../../helpers/api.py)). A player keeps answering to its legacy ids, and
    it is in those arguments that every API transport resolves them before the handler runs.
+   An argument that takes a queue also needs its name in `QUEUE_ID_ARGUMENTS`: a client names
+   a queue by the id of its player, and only an argument named there reaches the handler with
+   the id of that player's queue.
    `source` and `source_id` are the exception: they also take source ids that are no queue,
    so the players controller resolves them, not the dispatcher
 
@@ -685,6 +707,7 @@ webserver/
 ├── api_docs.py                         # API documentation generator
 ├── README.md                           # This file
 ├── helpers/
+│   ├── api_output.py                   # Resolvers that shape what a client receives
 │   ├── auth_middleware.py              # HTTP/WebSocket auth helpers
 │   ├── auth_providers.py               # Authentication providers
 │   ├── login_flow.py                   # Pending sign-ins, transport and PKCE verification

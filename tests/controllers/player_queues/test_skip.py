@@ -15,7 +15,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import locks as players_locks
-from tests.common import bare_player_controller
+from tests.common import bare_player_controller, bare_queue_controller
 
 QUEUE_ID = "q1"
 DURATION = 3600
@@ -38,7 +38,7 @@ def _controller(
     real_lock: bool = False,
 ) -> tuple[PlayerQueuesController, PlayerQueue, AsyncMock]:
     """Build a bare controller playing a single audiobook-sized item, with seek stubbed out."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=1)
     item = QueueItem(
         queue_id=QUEUE_ID, queue_item_id="item1", name="chapter one", duration=duration

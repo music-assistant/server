@@ -23,11 +23,11 @@ from music_assistant_models.media_items import ProviderMapping, SoundEffect
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 STRINGS_FILE = Path(__file__).parents[3] / "music_assistant/controllers/player_queues/strings.json"
@@ -111,7 +111,7 @@ def _controller(protocol: Any, *, global_crossfade: bool = False, name: str = "P
     :param global_crossfade: The global crossfade default.
     :param name: The name of the queue's player.
     """
-    ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl: Any = bare_queue_controller()
     ctrl.signal_update = Mock()
     ctrl.resume = AsyncMock()
     ctrl.update_next_item_on_player = Mock()
@@ -509,6 +509,8 @@ async def test_crossfade_available_follows_a_saved_config_of_the_leader_of_a_gro
     leader, values = _switchable_protocol("player_b", "Player B")
     ctrl = _controller(_sync_group(leader), name="Group A")
     queue = ctrl._queue_data[QUEUE_ID].queue
+    # no queue has an id of its own stored
+    ctrl.mass.config.get.return_value = None
 
     await ctrl.setup(MagicMock())
     ctrl.mass.subscribe.assert_called_once_with(

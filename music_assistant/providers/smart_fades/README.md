@@ -36,7 +36,7 @@ PCM chunks (1s, any sample rate)
    Beat This model inference (quantized, 30s windows)
         │
         ▼
-   DBN postprocessor (pure-numpy Viterbi decoding)
+   DBN postprocessor (numba semi-Markov Viterbi decoding)
         │
         ▼
    beats[] + downbeats[] (timestamps in seconds)
@@ -62,7 +62,9 @@ The feature extractor aligns the start of each audio segment to a `hop_length` (
 
 Unlike the feature extraction (which runs incrementally per block), model inference runs on the concatenated features when the track ends. The Beat This! transformer (`small0` checkpoint, dynamically quantized to qint8) predicts a long track as fixed 30-second windows — the length it was trained on — overlapping by the 6 frames its predictions are unreliable on, which are then stitched back into one sequence. That windowing is Beat This!'s own (`split_piece` / `aggregate_prediction`); running the windows here rather than inside `Spect2Frames` gives identical results while keeping each offload short, so a finalize never holds the shared analysis slot for a whole track's inference. While a player is streaming, the provider also idles between windows for as long as the previous one took, so beat inference does not occupy a core continuously.
 
-The DBN postprocessor — a pure-numpy reimplementation of madmom's `DBNDownBeatTrackingProcessor` using Viterbi decoding over a bar-pointer HMM — then converts the stitched frame-level logits to beat/downbeat timestamps in a single offload; its Viterbi decoding needs the whole sequence and cannot be windowed.
+The DBN postprocessor, a reimplementation of madmom's `DBNDownBeatTrackingProcessor` using Viterbi decoding over a bar-pointer HMM, then converts the stitched frame-level logits to beat/downbeat timestamps in a single offload. Its Viterbi decoding needs the whole sequence and cannot be windowed.
+
+Inside a beat the HMM state advances one position per frame with no choice to make, so the decoder (a numba kernel) works one beat at a time instead of one state at a time. Prefix sums of the observation log densities give a whole beat's score in constant time, and only the tempo change at each beat boundary takes a max. The result matches frame-by-frame Viterbi over the same model up to floating-point rounding on exact ties. The kernel is compiled without a disk cache when the models load, so the first analyzed track does not wait for the compiler.
 
 #### 5. Musical key detection (S-KEY)
 

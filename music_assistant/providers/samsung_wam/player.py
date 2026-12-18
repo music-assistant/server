@@ -232,7 +232,9 @@ class WamPlayer(PlayerProtocol):
             await self.volume.set_volume(prev_volume)
 
         if prev_state == PlaybackState.PLAYING and self.player is not None:
-            await self.mass.player_queues.resume(self.player.player_id)
+            await self.mass.player_queues.resume(
+                self.mass.player_queues.queue_id_for(self.player.player_id)
+            )
 
     async def select_source(self, source: str) -> None:
         """

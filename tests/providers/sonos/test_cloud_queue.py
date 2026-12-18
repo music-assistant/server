@@ -24,7 +24,6 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.constants import CONF_PLAYBACK_QUALITY
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.delivery import ItemDelivery
@@ -33,6 +32,7 @@ from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue, _reques
 from music_assistant.providers.sonos.const import PLAYBACK_STATE_MAP
 from music_assistant.providers.sonos.player import SonosPlayer, SonosQueueWindow
 from music_assistant.providers.sonos.provider import SonosPlayerProvider, _refresh_task_id
+from tests.common import UnlinkedQueueIds, bare_queue_controller
 
 QUEUE_ID = "party_queue"
 
@@ -47,7 +47,7 @@ def _make_queue_item(item_id: str) -> QueueItem:
     )
 
 
-class _FakeQueues:
+class _FakeQueues(UnlinkedQueueIds):
     """The slice of the player-queues controller the cloud queue reads."""
 
     def __init__(self, items: list[QueueItem], current_index: int = 0) -> None:
@@ -208,7 +208,7 @@ def _make_player_on_real_queues(count: int, repeat_mode: RepeatMode) -> SonosPla
     data = PlayerQueueData(queue=queue)
     data.session_id = "session"
     data.items = [_make_queue_item(f"track{i}") for i in range(count)]
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.logger = logging.getLogger("test.sonos.player_queues")
     queues._queue_data = {QUEUE_ID: data}
     player, _ = _make_player([])

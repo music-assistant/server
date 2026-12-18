@@ -13,6 +13,7 @@ from music_assistant.constants import PlaybackMethod
 from music_assistant.providers.amplipi.constants import SOURCE_DISCONNECTED, ZONE_OFF
 from music_assistant.providers.amplipi.player import AmpliPiZonePlayer
 from music_assistant.providers.amplipi.provider import AmpliPiPlayerProvider
+from tests.common import use_queue_id_binding
 
 
 def _zone(
@@ -79,6 +80,7 @@ def mock_provider() -> MagicMock:
 
     provider.mass = MagicMock()
     provider.mass.players = MagicMock()
+    use_queue_id_binding(provider.mass.player_queues)
     provider.mass.streams.resolve_stream_url = AsyncMock(return_value="http://ma/stream.flac")
     config = MagicMock()
     config.name = None

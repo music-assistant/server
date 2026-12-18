@@ -50,6 +50,7 @@ from music_assistant.providers.musicbrainz.models import (
     MusicBrainzRelation,
     MusicBrainzUrl,
 )
+from tests.common import bare_queue_controller
 from tests.controllers.streams.stream_slot_rig import INSTANCE as SLOT_INSTANCE
 from tests.controllers.streams.stream_slot_rig import (
     OTHER_QUEUE_ID,
@@ -681,7 +682,7 @@ def _load_controller(mass: MagicMock, item: QueueItem) -> PlayerQueuesController
     :param mass: The mass double the controller works with.
     :param item: The item the queue holds.
     """
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     controller._queue_data = {
         QUEUE_ID: PlayerQueueData(

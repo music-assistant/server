@@ -51,6 +51,9 @@ if TYPE_CHECKING:
 # Keep a backwards-compatible list around to keep the previous URL working
 _STATION_DATE_MENUS = (ValidMenuIDs.SCHEDULES, ValidMenuIDs.STATIONS)
 
+# Hide for 2.11 release
+_HIDDEN_MENUS = [ValidMenuIDs.SCHEDULES]
+
 
 def broadcast_time_cache_key(pid: str) -> str:
     """Return the cache key for when a programme in a station schedule was broadcast."""
@@ -291,6 +294,8 @@ class BrowseManager:
         menu_items = []
         if self.menu:
             for item in self.menu.sub_items:
+                if item.id in _HIDDEN_MENUS:
+                    continue
                 new_item = await self._render_browse_item(item)
                 if isinstance(new_item, (MediaItemType | ItemMapping | BrowseFolder)):
                     menu_items.append(new_item)

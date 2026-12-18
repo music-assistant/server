@@ -38,9 +38,11 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     as_user,
     attach_mock,
     record_lock_waits,
+    use_queue_id_binding,
     use_real_create_task,
 )
 
@@ -75,6 +77,7 @@ def mock_mass() -> MagicMock:
     mass.config.set = MagicMock()
     mass.signal_event = MagicMock()
     mass.get_providers = MagicMock(return_value=[])
+    use_queue_id_binding(mass.player_queues)
     return mass
 
 
@@ -536,7 +539,7 @@ def _spy_on_lock_order(controller: PlayerController) -> list[str]:
     return lock_keys
 
 
-class _PlayingQueues:
+class _PlayingQueues(UnlinkedQueueIds):
     """Queue controller stand-in exposing what handle_play_action touches."""
 
     mass: MusicAssistant

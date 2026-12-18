@@ -48,6 +48,7 @@ from music_assistant_models.enums import (
     SpeakerChannel,
 )
 from music_assistant_models.errors import (
+    InvalidConfigValueError,
     InvalidDataError,
     PlayerUnavailableError,
     SetupFailedError,
@@ -132,7 +133,7 @@ class _SpeakerRole(BridgePlayerRole):
     mute_commands: list[bool]
     delay_commands: list[int]
     # levels and delays sent that the speaker reports once the test lets it, None for at once
-    unreported: list[int] | None
+    unreported: list[tuple[int | None, bool | None]] | None
     unreported_delays: list[int] | None
     # whether the speaker reports a mute it gets, which not every client does
     reports_mute: bool
@@ -209,18 +210,23 @@ class _SpeakerRole(BridgePlayerRole):
         if self.unreported is None:
             super().set_player_volume(volume)
         else:
-            self.unreported.append(volume)
+            self.unreported.append((volume, None))
 
     def set_player_mute(self, muted: bool) -> None:
         """Take a mute the server sends, and report it back if the speaker does."""
         self.mute_commands.append(muted)
-        if self.reports_mute:
+        if not self.reports_mute:
+            return
+        if self.unreported is None:
             super().set_player_mute(muted)
+        else:
+            self.unreported.append((None, muted))
 
     def report_next(self) -> None:
-        """Report the oldest level sent that the speaker did not report yet."""
+        """Apply the oldest level sent that the speaker did not report yet, and report both."""
         assert self.unreported
-        self.update_player_state(volume=self.unreported.pop(0))
+        volume, muted = self.unreported.pop(0)
+        self.update_player_state(volume=volume, muted=muted)
 
 
 def _connection() -> MagicMock:
@@ -1085,22 +1091,29 @@ async def test_a_channel_set_on_a_speaker_swaps_with_the_speaker_that_had_it(
 
 
 @pytest.mark.parametrize(
-    "submitted",
+    ("submitted", "rejected"),
     [
         pytest.param(
             {"speaker_1_channel_setting": None, "speaker_2_channel_setting": None},
+            False,
             id="settings reset",
         ),
         pytest.param(
-            {"speaker_1_channel_setting": "", "speaker_2_channel_setting": ""}, id="settings blank"
+            {"speaker_1_channel_setting": "", "speaker_2_channel_setting": ""},
+            True,
+            id="settings blank",
         ),
-        pytest.param({"speaker_1_channel_setting": "rear_left"}, id="no channel of the layout"),
-        pytest.param({"speaker_1_channel": None, "speaker_2_channel": None}, id="record reset"),
-        pytest.param({"speaker_1_channel": "", "speaker_2_channel": ""}, id="record blank"),
+        pytest.param(
+            {"speaker_1_channel_setting": "rear_left"}, True, id="no channel of the layout"
+        ),
+        pytest.param(
+            {"speaker_1_channel": None, "speaker_2_channel": None}, False, id="record reset"
+        ),
+        pytest.param({"speaker_1_channel": "", "speaker_2_channel": ""}, False, id="record blank"),
     ],
 )
 async def test_a_config_save_without_a_channel_keeps_the_channels_of_a_set(
-    mass: MusicAssistant, submitted: dict[str, Any]
+    mass: MusicAssistant, submitted: dict[str, Any], rejected: bool
 ) -> None:
     """
     A save that resets or blanks the channels of a set keeps them, and its layout with them.
@@ -1111,7 +1124,11 @@ async def test_a_config_save_without_a_channel_keeps_the_channels_of_a_set(
     player, _, _ = await _compose(mass, sendspin)
     set_id = _set_of(sendspin, player).protocol_id
 
-    await mass.config.save_player_config(player.player_id, submitted)
+    if rejected:
+        with pytest.raises(InvalidConfigValueError, match="speaker_1_channel_setting"):
+            await mass.config.save_player_config(player.player_id, submitted)
+    else:
+        await mass.config.save_player_config(player.player_id, submitted)
 
     values = (mass.config.get_protocol_record(set_id) or {})["values"]
     channels = [speaker.channel for speaker in multi_channel.stored_speakers(values)]
@@ -1539,6 +1556,36 @@ async def test_a_level_sent_again_before_the_speaker_reports_is_not_dropped(
     await asyncio.sleep(0.1)
     assert (left.volume_commands, right.volume_commands) == ([50, 30], [50, 30])
     assert mass.players.get_player(player.player_id).volume_level == 30  # type: ignore[union-attr]
+
+
+async def test_a_mute_right_after_a_volume_change_keeps_the_set_muted(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A mute sent before the speakers report a volume change keeps the set and its speakers muted.
+
+    The report of the volume still carries the mute the speaker had before. An unmute set on a
+    speaker afterwards still reaches the set and the other speakers.
+    """
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin)
+    left.unreported = []
+    right.unreported = []
+
+    await mass.players.cmd_volume_set(player.player_id, 45)
+    await mass.players.cmd_volume_mute(player.player_id, True)
+    for speaker in (left, right):
+        speaker.report_next()
+        speaker.report_next()
+
+    assert (left.mute_commands, right.mute_commands) == ([True], [True])
+    assert mass.players.get_player(player.player_id).volume_muted is True  # type: ignore[union-attr]
+
+    # unmuted with the button of the right speaker
+    right.update_player_state(muted=False)
+
+    assert mass.players.get_player(player.player_id).volume_muted is False  # type: ignore[union-attr]
+    assert left.mute_commands == [True, False]
 
 
 async def test_an_unmute_reaches_a_speaker_that_does_not_report_its_mute(

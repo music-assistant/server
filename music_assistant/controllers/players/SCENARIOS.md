@@ -867,7 +867,9 @@ the AirPlay one. The kept player carries both receivers, also after a restart. W
 players have a name or a setting, the kept player's stays; a name, a setting, DSP and queue
 settings only the other one had are carried over, and nothing of it is stored under its own id
 any more. A group that listed it, and a user limited to it, name the kept player from then on.
-When it played, its device is stopped and its saved queue goes.
+The kept player keeps its own queue, and the saved queue of the other one goes. When that one
+played its own queue, its device is stopped; a group it played in keeps playing, with the kept
+player as its member.
 
 - End-to-end: **possible with** two players that may be one, such as an AirPlay and a DLNA
   receiver.
@@ -877,6 +879,8 @@ When it played, its device is stopped and its saved queue goes.
   - `tests/controllers/players/test_merge.py::test_merge_carries_over_what_only_the_absorbed_player_has`
   - `tests/controllers/players/test_merge.py::test_merge_moves_group_memberships_and_user_filters`
   - `tests/controllers/players/test_merge.py::test_merge_of_a_player_that_plays_stops_its_queue`
+  - `tests/controllers/players/test_merge.py::test_merge_of_a_group_member_keeps_it_in_its_group`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_a_merge_deletes_the_queue_of_the_absorbed_player_and_keeps_the_other`
 
 ### MERGE-9 · A merged player's old id keeps working for clients
 
@@ -1049,14 +1053,15 @@ its queue and its settings go, and clients are told it is removed.
 
 ### REMOVE-3 · A removed player whose device is still there comes back with its defaults
 
-The user named the Living player Kitchen, then removes it. Clients are told it is removed. Its
-provider finds the device again, and clients are told about a player added under a new
-id, available, with the default name Living.
+The user named the Living player Kitchen, then removes it. Clients are told it is removed, and
+its saved queue and its queue settings are gone. Its provider finds the device again, and clients
+are told about a player added under a new id, available, with the default name Living.
 
 - End-to-end: **yes**. Remove a virtual player whose container keeps running.
 - Proven by:
   - `test_lifecycle.py::test_removed_player_of_a_present_device_comes_back_as_new`
   - `test_lifecycle.py::test_a_player_the_user_removes_is_announced_as_removed`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_removing_a_player_deletes_its_saved_queue_settings_and_link`
 
 ### REMOVE-4 · A disabled player leaves the players and comes back with its id when enabled
 
@@ -1176,10 +1181,11 @@ attaches, and the player of Patio is removed.
 ## Browser and app players
 
 A browser or app player has the id of its client and is the same player in every session. Until
-it is used, nothing of it is stored and it exists only while it is connected. Once it is used (the
-user customised it, it played, or a plugin keeps it for something the user set up), it is stored
-and stays like the player of a device: unavailable while its client is away. The examples use a
-browser connected through Sendspin.
+it is used, nothing of it but the settings of its queue is stored and it exists only while it is
+connected. Once it is used (the user customised it, its queue still has items when its browser
+disconnects, or a plugin keeps it for something the user set up), it is stored and stays like the
+player of a device: unavailable while its client is away. The examples use a browser connected
+through Sendspin.
 
 ### WEB-1 · A browser player exists while it is connected and leaves nothing stored
 
@@ -1299,6 +1305,17 @@ stays saved.
 
 - End-to-end: **possible with** a Sendspin client that connects as a browser player.
 - Proven by: `test_lifecycle.py::test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_client_disconnects`
+
+### WEB-17 · A browser player that goes when its browser disconnects finds its queue settings again
+
+The user sets the queue of a browser player that has not played to repeat, and turns Smart
+Shuffle on for it. When the server stops abruptly (a crash) while the browser is connected, the
+browser finds its queue as it was. That does not keep the player: when the browser disconnects,
+its saved queue goes and nothing of the player stays stored (WEB-4). The settings of its queue
+stay: when the browser connects again, its queue has Smart Shuffle on.
+
+- End-to-end: **possible with** a Sendspin client that connects as a browser player.
+- Proven by: `tests/controllers/player_queues/test_queue_ids.py::test_a_browser_finds_its_queue_by_its_player_id_with_nothing_stored_for_it`
 
 ### WEB-14 · A browser player an older version stored without changes keeps its saved queue
 
@@ -1521,7 +1538,8 @@ source. It is still the source after the 5 s have passed.
 ## Grouping speakers
 
 Players are grouped through the protocol that can carry the group: their own protocol when they
-are of one make, else an audio protocol they share, such as AirPlay. Most examples use speakers of
+are of one make, else an audio protocol they share, such as AirPlay. Once one member needs that
+audio protocol, every member that has it joins on it. Most examples use speakers of
 one make that can all group with each other (Kitchen, Office, Den), and speakers of two makes that
 share an AirPlay receiver (Lounge, Study).
 
@@ -1625,6 +1643,25 @@ receiver, Study shows as synced to Lounge, and both have their AirPlay receiver 
   AirPlay receiver on their host.
 - Proven by: `test_grouping.py::test_speakers_of_different_makes_group_over_a_shared_audio_protocol`
 
+### GROUP-82 · Members join the audio protocol their group needs, whatever their order
+
+Kitchen and Office are Sonos speakers with an AirPlay receiver, Den is a Sonos speaker without
+one, and Study only has AirPlay. The user adds Office and Study to Kitchen, in either order: Study
+needs AirPlay, so Kitchen's AirPlay receiver takes Study and Office, and Kitchen's own protocol
+takes nobody. Den, added with them, has no AirPlay receiver and joins Kitchen on its own protocol.
+Office and Den alone need no AirPlay: they both join Kitchen on its own protocol. A sync group of
+Sonos speakers with a Sendspin bridge and a speaker that only has Sendspin plays them all over
+Sendspin the same way when it starts.
+
+- End-to-end: **possible with** two Sonos speakers with AirPlay, a Sonos speaker without it and an
+  AirPlay receiver; the sync group also needs a Sendspin bridge on the Sonos speakers and a Sendspin
+  client.
+- Proven by:
+  - `test_grouping.py::test_members_join_the_audio_protocol_the_group_needs_in_any_order`
+  - `test_grouping.py::test_a_member_without_the_groups_audio_protocol_joins_natively_beside_it`
+  - `test_grouping.py::test_members_that_all_group_natively_stay_on_the_leaders_own_protocol`
+  - `test_grouping.py::test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs`
+
 ### GROUP-10 · A playing leader moves to the protocol a new member needs
 
 Lounge plays through its own protocol. The user adds Study, which can only follow over AirPlay:
@@ -1643,16 +1680,22 @@ the playback there: the receiver gets no play, and Lounge does not play.
 - End-to-end: **no**: the pause has to fall within the group change.
 - Proven by: `test_grouping.py::test_a_leader_paused_during_the_join_moves_its_output_without_resuming`
 
-### GROUP-51 · Members on the leader's own stream follow it onto AirPlay, or leave
+### GROUP-51 · Native members follow their leader onto AirPlay when they have it
 
 Kitchen plays with Office and Den on HEOS, which can not pass AirPlay on to its members. The
 user adds Office again and Patio, which only has AirPlay. Kitchen's playback moves to its AirPlay
 receiver, which takes Patio and Office in one call. Den has no AirPlay receiver: it leaves the
-group, and that is logged as a warning.
+group, and that is logged as a warning. Speakers whose own group plays on beside AirPlay, such as
+Sonos, move the same way: when Study, which only has AirPlay, is added to a Sonos Kitchen that
+plays with Office and Den, Office follows over its AirPlay receiver and leaves the Sonos group, and
+Den, without one, stays in it. When the same call removes Office, Office leaves the group instead.
 
 - End-to-end: **possible with** two HEOS speakers with AirPlay, a HEOS speaker without it, and an
-  AirPlay receiver.
-- Proven by: `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
+  AirPlay receiver; for Sonos, the setup of GROUP-82.
+- Proven by:
+  - `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
+  - `test_grouping.py::test_native_members_with_airplay_follow_their_leader_onto_it`
+  - `test_grouping.py::test_a_native_member_removed_in_the_same_call_does_not_follow_onto_airplay`
 
 ### GROUP-11 · A member that would silence another member is refused
 
@@ -1733,6 +1776,86 @@ no member of Downstairs any more, and Downstairs keeps playing.
 - End-to-end: **possible with** a third player of one kind.
 - Proven by: `test_grouping.py::test_ungrouping_a_member_of_a_playing_sync_group_takes_only_that_member_out`
 
+### GROUP-78 · A member that leaves the leader of a dynamic sync group by itself leaves the group
+
+Downstairs is a dynamic sync group of Kitchen, Office and Den, and plays with Kitchen leading. A
+member leaves Kitchen outside Music Assistant: Den, a soundbar, switches to its TV input, or Office
+is taken out of Kitchen's group in the vendor's app, or leaves it by itself as a Sendspin speaker
+does. Once Kitchen has let it go for a moment, it is no member of Downstairs any more. Playing
+Downstairs again leaves it where it is, and Den keeps playing its TV. Once the other members are
+ungrouped, Kitchen last, Downstairs ends without it; it does not lead the group, and ungrouping
+it then changes nothing on it. The user adds it to Downstairs to bring it back.
+
+- End-to-end: **possible with** a speaker the lab can take out of its group outside Music
+  Assistant.
+- Proven by:
+  - `test_member_left_by_itself.py::test_a_soundbar_that_left_for_its_tv_stays_on_it_when_the_group_plays_again`
+  - `test_member_left_by_itself.py::test_a_group_whose_other_members_are_ungrouped_ends_without_the_soundbar`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_is_not_taken_back_on_a_new_play`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_does_not_lead_once_the_leader_leaves`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_joins_again_once_the_user_adds_it`
+
+### GROUP-79 · A member the group lets go of itself, or that comes back by itself, stays a member
+
+Downstairs is a dynamic sync group and plays with Kitchen leading. Kitchen lets members go while
+the group itself works on them, and that costs them nothing. The user takes Kitchen out:
+Downstairs plays on with Office leading and Den following Office. A member that only has AirPlay
+joins: Kitchen moves its members from its own group to AirPlay, and they stay members. An AirPlay
+member that lost its stream and is on its way back stays a member as well, and playing Downstairs
+again takes it back. So does a member that drops off the network right after Kitchen let it go,
+once it is back.
+
+- End-to-end: **possible with** three speakers of one kind and a fourth with AirPlay only.
+- Proven by:
+  - `test_member_left_by_itself.py::test_the_members_follow_the_member_that_leads_once_the_leader_is_taken_out`
+  - `test_member_left_by_itself.py::test_a_member_that_follows_its_leader_onto_airplay_stays_in_the_group`
+  - `test_member_left_by_itself.py::test_a_member_that_rejoins_by_itself_is_taken_back_on_a_new_play`
+  - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
+
+### GROUP-80 · A member that leaves the leader of a fixed sync group by itself stays out until the group plays again
+
+Downstairs is a sync group with a fixed member list of Kitchen, Office and Den, and plays with
+Kitchen leading. Office is taken out of Kitchen's group in the vendor's app, or leaves it by itself
+as a Sendspin speaker does. It stays a member, but Downstairs plays on without it: neither the
+leader's next reports, nor a next item (also one its queue starts once Kitchen went idle for a
+moment), nor its return after it dropped off the network, nor Den taking over the session from
+Kitchen take it back.
+Den, a soundbar, switches to its TV input and leaves Kitchen; once its TV turns off, Downstairs
+still plays on without it. The same holds for Kitchen when it is taken out of its own group in the
+vendor's app and Den holds the session: Downstairs plays on led by Den, without Kitchen. Playing
+Downstairs again after a stop takes the member back. A member that drops off the network instead
+joins the playing group once it is back.
+
+- End-to-end: **possible with** a speaker the lab can take out of its group outside Music
+  Assistant.
+- Proven by:
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_at_the_device_stays_out_until_it_plays_again`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_it_plays_another_item`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_its_queue_plays_on_after_idle`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_once_it_is_back_on_the_network`
+  - `test_member_left_by_itself.py::test_a_soundbar_of_a_fixed_group_whose_tv_turns_off_stays_out_while_the_group_plays`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads`
+  - `test_member_left_by_itself.py::test_a_member_of_a_fixed_group_that_drops_off_the_network_is_taken_back_once_back`
+  - `test_member_left_by_itself.py::test_a_member_that_reconnects_before_the_fixed_group_reforms_rejoins`
+  - `test_member_left_by_itself.py::test_the_leader_that_leaves_a_fixed_group_by_itself_stays_out_until_it_plays_again`
+
+### GROUP-81 · A play of a sync group leaves a soundbar on its TV
+
+Downstairs, a dynamic sync group or one with a fixed member list, has Kitchen, Office and Den, a
+soundbar that plays its TV. The user plays Downstairs: Kitchen and Office play, and Den keeps
+playing its TV. A dynamic Downstairs drops Den as a member, so neither a change of leader nor its
+next play takes Den in. With a fixed member list Den stays a member and is not taken in when its TV
+turns off; playing Downstairs again after a stop takes it in. When Kitchen, which leads Downstairs,
+is the soundbar on its TV, Office leads instead and Kitchen keeps playing its TV. When all of them
+play their TV, Kitchen leads after all.
+
+- End-to-end: **possible with** a soundbar with a TV input.
+- Proven by:
+  - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_is_left_to_it_when_the_group_plays`
+  - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_does_not_lead_the_group_when_it_plays`
+  - `test_member_left_by_itself.py::test_a_dynamic_group_that_changes_its_leader_leaves_a_soundbar_on_its_tv`
+  - `test_member_left_by_itself.py::test_a_group_whose_members_all_play_their_tv_takes_the_first_one_to_lead`
+
 ### GROUP-17 · A member of a fixed group can not leave it alone
 
 Downstairs is a sync group with a fixed member list, playing on Kitchen and Office. The user
@@ -1769,20 +1892,20 @@ announcement plays on it, Downstairs plays on, and takes it back once it is back
 
 ### GROUP-72 · A member of a fixed group that plays something of its own is left alone
 
-Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office is
-taken out at the device and plays something of its own: Downstairs plays on without it and leaves it
-alone until that ends.
+Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office drops
+off for a moment. Before Downstairs takes it back, it plays something of its own: Downstairs plays on
+without it, leaves it alone until that ends and then takes it back.
 
 - End-to-end: **possible with** a device that plays by itself, such as one with a vendor's own app.
 - Proven by: `test_grouping.py::test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left_alone`
 
 ### GROUP-75 · A fixed group does not take back a member while its leader plays an input of its own
 
-Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Kitchen, a
-soundbar, switches to its TV input, and its device lets Office go: Downstairs leaves Office out
-while Kitchen plays that input. When the user plays Downstairs again, Office joins it. A leader that
-names one of its passive sources while it plays the group's stream, as a WiiM does, still plays
-Downstairs, so Office is taken back.
+Downstairs is a sync group with a fixed member list, Kitchen, Office and Den, and plays. Office drops
+off for a moment. Before Downstairs takes it back, Kitchen, a soundbar, switches to its TV input:
+Downstairs leaves Office out while Kitchen plays that input. When the user plays Downstairs again,
+Office joins it. A leader that names one of its passive sources while it plays the group's stream,
+as a WiiM does, still plays Downstairs, so Office is taken back.
 
 - End-to-end: **possible with** a Sonos soundbar that leads the group and switches to its TV input.
 - Proven by:
@@ -1840,15 +1963,16 @@ leader outside the group when Downstairs plays are released and play in it, with
 member leading as it would have. A member that plays as the leader of a group of its own does
 not take Downstairs over: the first member leads, and that member is left out and keeps playing
 with its own group. That also holds when the first member can group with none of the others: it
-plays Downstairs alone then. A first member that plays an input of its own, which narrows what
-it can group with for as long as that plays, keeps leading as well.
+plays Downstairs alone then. A first member that plays something of its own that it does not
+list as an input, which narrows what it can group with for as long as that plays, keeps leading as
+well. One that plays an input of its own, such as a soundbar its TV, is left to it (GROUP-81).
 
 - End-to-end: **possible with** three Squeezelite players and a fourth player outside the group.
 - Proven by:
   - `test_grouping.py::test_members_that_follow_a_leader_outside_a_sync_group_are_not_passed_over`
   - `test_grouping.py::test_a_member_that_leads_another_playing_group_does_not_take_a_sync_group`
   - `test_grouping.py::test_a_member_that_leads_players_of_its_own_does_not_replace_the_first_member`
-  - `test_grouping.py::test_a_first_member_that_plays_an_input_of_its_own_keeps_leading_the_sync_group`
+  - `test_grouping.py::test_a_first_member_that_plays_a_source_of_its_own_keeps_leading_the_sync_group`
 ### GROUP-66 · A sync group plays on once its silent old leader lets a member go
 
 Downstairs plays with Kitchen leading over AirPlay, and Office following Kitchen on their own
@@ -2454,6 +2578,18 @@ be reached, also while another output renders. With "Follow protocol" selected a
 mute control, a volume or mute command goes to the output that renders, else to the own protocol,
 and an output that takes over gets the player's level first. The examples use the Kitchen speaker
 with its own protocol at level 30 and its AirPlay receiver at level 80.
+
+### VOLUME-9 · A DLNA output can control volume only if the player has no volume control of its own
+
+Living's SoundTouch controls its own volume. The server rejects an API request to select its
+DLNA output as the volume control. On a player without native volume control, the user can
+enable a DLNA output that supports volume and select it as the volume control in the same save.
+
+- End-to-end: **possible with** two players with DLNA outputs, one with native volume control
+  and one without.
+- Proven by:
+  - `tests/scenarios/test_player_control_choices.py::test_a_player_with_native_volume_takes_no_dlna_volume_control`
+  - `tests/scenarios/test_player_control_choices.py::test_an_output_switched_on_takes_the_volume_control_in_the_same_save`
 
 ### VOLUME-8 · By default the own protocol keeps the volume and mute while another output renders
 

@@ -90,7 +90,7 @@ from music_assistant.controllers.tasks.context import (
     update_current_task_progress_text,
 )
 from music_assistant.helpers import lyrics
-from music_assistant.helpers.compare import compare_strings
+from music_assistant.helpers.compare import compare_strings, compare_track_title
 from music_assistant.helpers.cue_sheet import CueSheet
 from music_assistant.helpers.json import SerializableType, json_loads
 from music_assistant.helpers.nfo import parse_artist_nfo, parse_nfo_root
@@ -143,6 +143,7 @@ from .constants import (
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     CONF_ENTRY_PROPAGATE_GENRES,
     CONF_ENTRY_REREAD_ALL_FILES,
+    CONF_FILE_NAME_ORDER_REPARSE_DONE,
     CONF_FILE_NAMES_REREAD_DUE,
     CONF_FOLDER_NAMES_REREAD_DUE,
     CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
@@ -181,16 +182,19 @@ from .helpers import (
     get_absolute_path,
     get_album_dir,
     get_artist_dir,
+    get_audiobook_folder,
     get_folder_signature,
     get_relative_path,
     get_valid_isrcs,
     is_image_file,
     is_later_chapter_file,
     is_metadata_file,
+    natural_sort_key,
     open_real_path,
     recursive_iter,
     sorted_scandir,
 )
+from .identifications import TrackIdentifications
 from .missing_tags import AlbumTracks, TrackSummary, artist_from_folder
 from .parsers import nfo_album_artist, parse_album_nfo
 
@@ -203,6 +207,7 @@ if TYPE_CHECKING:
     from music_assistant.helpers.playlists import PlaylistItem
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+    from music_assistant.models.audio_analysis import TrackIdentification
 
 
 isfile = wrap(os.path.isfile)
@@ -288,6 +293,9 @@ class LocalFileSystemProvider(MusicProvider):
     # set for the single sync that has to remove the extra books an earlier version stored
     # for the files of one multi-file audiobook
     _reparse_multi_book_folders: bool = False
+    # set for the single sync that has to reorder the chapters of the books an earlier
+    # version ordered by the plain names of their files (Part 10 before Part 2)
+    _reparse_file_name_order_folders: bool = False
 
     def __init__(
         self,
@@ -457,6 +465,8 @@ class LocalFileSystemProvider(MusicProvider):
         # a check that already started runs as a task under the same id, and it would
         # otherwise keep talking to storage this unload is in the middle of tearing down
         self.mass.cancel_task(self._availability_probe_id)
+        if is_removed:
+            await self._identifications.forget_all()
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:
         """Return diagnostics info for this provider to include in diagnostics reports."""
@@ -636,6 +646,11 @@ class LocalFileSystemProvider(MusicProvider):
             self._reparse_multi_book_folders = not self.mass.config.get_raw_provider_config_value(
                 self.instance_id, CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, False
             )
+            self._reparse_file_name_order_folders = (
+                not self.mass.config.get_raw_provider_config_value(
+                    self.instance_id, CONF_FILE_NAME_ORDER_REPARSE_DONE, False
+                )
+            )
 
         elif self.media_content_type == "podcasts":
             if not self.config.get_value(CONF_ENTRY_LIBRARY_SYNC_PODCASTS.key):
@@ -665,7 +680,13 @@ class LocalFileSystemProvider(MusicProvider):
             )
         )
         self._reread_paths = frozenset()
+        files_to_name = (
+            await self._identifications.files_to_read_again()
+            if self.media_content_type == "music"
+            else frozenset()
+        )
         if self.media_content_type == "music" and not self._reread_all_files:
+            self._reread_paths |= files_to_name
             if various_artists_reread_due:
                 self._reread_paths |= await self._various_artists_album_files()
             if file_names_reread_due:
@@ -909,13 +930,22 @@ class LocalFileSystemProvider(MusicProvider):
         if self._reparse_multi_book_folders and not scan_errors.incomplete:
             self._reparse_multi_book_folders = False
             self._update_config_value(CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, True, immediate=True)
+        if self._reparse_file_name_order_folders and not scan_errors.incomplete:
+            self._reparse_file_name_order_folders = False
+            self._update_config_value(CONF_FILE_NAME_ORDER_REPARSE_DONE, True, immediate=True)
         # also after an incomplete scan: a folder that can never be read must not make every
         # next sync read all files again
         if self._reread_all_files:
             self._reread_all_files = False
             self._update_config_value(CONF_REREAD_ALL_FILES_DUE, False, immediate=True)
-        if various_artists_reread_due or file_names_reread_due or folder_names_reread_due:
+        if (
+            various_artists_reread_due
+            or file_names_reread_due
+            or folder_names_reread_due
+            or files_to_name
+        ):
             self._reread_paths = frozenset()
+        await self._identifications.mark_read(files_to_name)
         if various_artists_reread_due:
             self._update_config_value(CONF_VARIOUS_ARTISTS_REREAD_DUE, False, immediate=True)
         if file_names_reread_due:
@@ -1556,6 +1586,35 @@ class LocalFileSystemProvider(MusicProvider):
         """Return absolute path for given file path."""
         return get_absolute_path(self.base_path, file_path)
 
+    async def on_track_identified(
+        self, prov_track_id: str, identification: TrackIdentification
+    ) -> None:
+        """
+        Keep the recording a music file was identified as, to fill the gaps of its tags.
+
+        A file whose library track has no artist is read again in the next sync.
+
+        :param prov_track_id: The relative path of the identified file.
+        :param identification: The recording the file was identified as.
+        """
+        # a CUE sheet names its own tracks
+        if self.media_content_type != "music" or parse_cue_track_id(prov_track_id) is not None:
+            return
+        try:
+            tags = await self._parse_tags(await self.resolve(prov_track_id))
+        except OSError, MusicAssistantError:
+            # a file that is gone or unreadable has nothing to name
+            return
+        library_track = await self.mass.music.tracks.get_library_item_by_prov_id(
+            prov_track_id, self.instance_id
+        )
+        unnamed = library_track is not None and [
+            artist.name for artist in library_track.artists
+        ] == [UNKNOWN_ARTIST]
+        await self._identifications.store(
+            prov_track_id, identification, tags.duration or 0, read_again=unnamed
+        )
+
     async def _enumerate_files_for_sync(
         self,
         *,
@@ -1808,22 +1867,26 @@ class LocalFileSystemProvider(MusicProvider):
         Return the audiobook files that need to be read again, each with its stored checksum.
 
         A book that takes its chapters from its own file is stored with the checksum of that
-        file. Any other book takes them from the audio files in its folder, so it is stored
-        with the signature of that folder, which covers the folder's artwork too.
+        file. Any other book takes them from the audio files in its audiobook folder and its
+        disc folders, so it is stored with the signature of those folders, which covers their
+        artwork too.
 
         :param files: The audiobook files found by the scan.
         :param metadata_files: The local metadata files (NFO/images) found by the scan.
         :param file_checksums: Previously stored checksum per provider item id.
         :param cur_filenames: Receives the unchanged files.
-        :param folder_signatures: Receives the signature of every folder holding one of the files.
+        :param folder_signatures: Receives the signature of every audiobook folder holding one
+            of the files.
         """
         files_by_folder: dict[str, list[FileSystemItem]] = {}
         for item in files:
-            files_by_folder.setdefault(item.relative_parent_path, []).append(item)
+            book_folder = get_audiobook_folder(item.relative_parent_path)
+            files_by_folder.setdefault(book_folder, []).append(item)
         artwork_by_folder: dict[str, list[FileSystemItem]] = {}
         for item in metadata_files:
-            if is_image_file(item) and item.relative_parent_path in files_by_folder:
-                artwork_by_folder.setdefault(item.relative_parent_path, []).append(item)
+            book_folder = get_audiobook_folder(item.relative_parent_path)
+            if is_image_file(item) and book_folder in files_by_folder:
+                artwork_by_folder.setdefault(book_folder, []).append(item)
         changed: list[tuple[FileSystemItem, str | None]] = []
         for folder, folder_files in files_by_folder.items():
             signature = get_folder_signature([*folder_files, *artwork_by_folder.get(folder, [])])
@@ -1834,6 +1897,7 @@ class LocalFileSystemProvider(MusicProvider):
             # a book stored with this signature saw the folder as it is now, so the files
             # that are no book of their own (its chapters) are unchanged too
             folder_unchanged = signature in prev_checksums.values()
+            file_paths = [get_relative_path(folder, item.relative_path) for item in folder_files]
             # a multi-file book stored before folder signatures existed only carries the
             # checksum of its own file, so a folder with chapter files is read once more
             reparse = (
@@ -1849,6 +1913,14 @@ class LocalFileSystemProvider(MusicProvider):
                 or (
                     self._reparse_multi_book_folders
                     and sum(checksum is not None for checksum in prev_checksums.values()) > 1
+                )
+                # an earlier version ordered the chapter files of a book by their plain names,
+                # so a folder of chapter files whose paths sort differently now is read once more
+                or (
+                    self._reparse_file_name_order_folders
+                    and folder_unchanged
+                    and sorted(file_paths, key=str.lower)
+                    != sorted(file_paths, key=natural_sort_key)
                 )
             )
             for item in folder_files:
@@ -2844,7 +2916,9 @@ class LocalFileSystemProvider(MusicProvider):
             if item.ext in AUDIOBOOK_EXTENSIONS and self.media_content_type == "audiobooks":
                 tags = await self._parse_tags(item)
                 folder_signature = (
-                    folder_signatures.get(item.relative_parent_path) if folder_signatures else None
+                    folder_signatures.get(get_audiobook_folder(item.relative_parent_path))
+                    if folder_signatures
+                    else None
                 )
                 try:
                     audiobook = await self._parse_audiobook(item, tags, folder_signature)
@@ -3223,6 +3297,7 @@ class LocalFileSystemProvider(MusicProvider):
                     controller = self.mass.music.get_controller(MediaType.PLAYLIST)
                 elif ext in TRACK_EXTENSIONS and self.media_content_type == "music":
                     controller = self.mass.music.get_controller(MediaType.TRACK)
+                    await self._identifications.forget(file_path)
                 else:
                     # unsupported file extension?
                     continue
@@ -3453,6 +3528,8 @@ class LocalFileSystemProvider(MusicProvider):
         """Parse full track details from file tags (implementation, see :meth:`_parse_track`)."""
         # ruff: noqa: PLR0915
         fields = await self._album_tracks.track_fields(file_item, tags)
+        identification = await self._identification_of(file_item, tags)
+        title_from_name = None if TrackFields.from_tags(tags).title else fields.title or tags.title
         album_file = None if tags.album else await self._album_tracks.album_file(file_item)
         has_album_artist_tag = bool(tags.album_artists)
         # parsed as if the file carried the release of its album in its tags
@@ -3460,6 +3537,14 @@ class LocalFileSystemProvider(MusicProvider):
             file_item, tags, fields, album_file[1].album if album_file else None
         )
         name, version = parse_title_and_version(fields.title or tags.title, tags.version)
+        if (
+            identification
+            and identification.title
+            and title_from_name is not None
+            and (fields.title or tags.title) == title_from_name
+        ):
+            # the identified title replaces one taken from the file name, not the version it names
+            name, version = parse_title_and_version(identification.title, version or None)
         track = Track(
             item_id=file_item.relative_path,
             provider=self.instance_id,
@@ -3517,12 +3602,21 @@ class LocalFileSystemProvider(MusicProvider):
         track_artists = fields.artists
         if not track_artists and album and (folder_artist := artist_from_folder(album.artists)):
             track_artists = (folder_artist,)
-        resolved_track_artists = await self._resolve_artists_with_mbids(
-            track_artists or (UNKNOWN_ARTIST,),
-            tags.musicbrainz_artistids,
-            tags.artist_sort_names,
-            log_label="ARTISTS tag",
-        )
+        if not track_artists and identification and identification.artists:
+            artist_mbids = tuple(artist.mbid for artist in identification.artists if artist.mbid)
+            resolved_track_artists = await self._resolve_artists_with_mbids(
+                tuple(artist.name for artist in identification.artists),
+                artist_mbids if len(artist_mbids) == len(identification.artists) else (),
+                (),
+                log_label="identified artists",
+            )
+        else:
+            resolved_track_artists = await self._resolve_artists_with_mbids(
+                track_artists or (UNKNOWN_ARTIST,),
+                tags.musicbrainz_artistids,
+                tags.artist_sort_names,
+                log_label="ARTISTS tag",
+            )
         for name, mbid, sort_name in resolved_track_artists:
             # prefer the existing album artist object when it's the same artist
             if album_artist_match := self._match_album_artist(album, name, mbid):
@@ -3568,6 +3662,15 @@ class LocalFileSystemProvider(MusicProvider):
             track.mbid = recording_mbid
         if release_track_mbid := clean_mbid(tags.musicbrainz_releasetrackid, tags.filename):
             track.external_ids.add((ExternalID.MB_TRACK, release_track_mbid))
+        if identification:
+            if not track.mbid:
+                track.mbid = identification.mbid
+            if identification.acoustid and not track.get_external_id(ExternalID.ACOUSTID):
+                track.external_ids.add((ExternalID.ACOUSTID, identification.acoustid))
+            # its ISRCs are those of the identified recording, not of another one the tags name
+            if track.mbid == identification.mbid:
+                for isrc in identification.isrcs:
+                    track.external_ids.add((ExternalID.ISRC, isrc))
 
         # handle (optional) loudness measurement tag(s)
         if tags.track_loudness is not None:
@@ -3599,6 +3702,35 @@ class LocalFileSystemProvider(MusicProvider):
             track.metadata.lrc_lyrics = lyrics.convert_to_lrc_lyrics(syn_lyrics)
 
         return track
+
+    async def _identification_of(
+        self, file_item: FileSystemItem, tags: AudioTags
+    ) -> TrackIdentification | None:
+        """
+        Return the recording a music file was identified as, None when its title tag says otherwise.
+
+        :param file_item: The audio file.
+        :param tags: The tags of the file.
+        """
+        tagged = TrackFields.from_tags(tags)
+        # an identification only fills a title, artists or recording id the tags lack
+        if (
+            self.media_content_type != "music"
+            or (tagged.title and tagged.artists and tags.musicbrainz_recordingid)
+            or not (
+                identification := await self._identifications.get(
+                    file_item.relative_path, tags.duration or 0
+                )
+            )
+        ):
+            return None
+        if (
+            tagged.title
+            and identification.title
+            and not compare_track_title(tagged.title, identification.title)
+        ):
+            return None
+        return identification
 
     async def _resolve_artists_with_mbids(
         self,
@@ -3835,29 +3967,23 @@ class LocalFileSystemProvider(MusicProvider):
         Parse Audiobook details from file tags.
 
         Audiobooks can be single files with embedded chapters or multiple files per folder.
-        A folder of chapter files is one audiobook, held by the first file of its chapters.
+        A folder of chapter files, together with its disc folders (CD1, Disc 2), is one
+        audiobook, held by the first file of its chapters.
 
         :param file_item: The audio file to parse.
         :param tags: The tags of the audio file.
-        :param folder_signature: Signature of the file's folder, stored as change marker of a
-            book that takes its chapters from the files in its folder.
+        :param folder_signature: Signature of the file's audiobook folder, stored as change
+            marker of a book that takes its chapters from the files in that folder.
         :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
         # Skip files that aren't the first chapter.
         if is_later_chapter_file(tags):
             raise IsChapterFile
-        if not tags.tags.get("track") and not tags.chapters:
-            # No track tag and no embedded chapters -
-            # assume part of a multi-file audiobook, only process the first file alphabetically
-            items = await self._scandir(file_item.relative_parent_path)
-            # Sort by filename for alphabetical ordering
-            items.sort(key=lambda x: x.filename.lower())
-            for item in items:
-                if item.is_dir or item.ext not in AUDIOBOOK_EXTENSIONS:
-                    continue
-                if item.absolute_path != file_item.absolute_path:
-                    raise IsChapterFile
-                break
+        book_folder = get_audiobook_folder(file_item.relative_parent_path)
+        if not tags.chapters and await self._is_chapter_of_earlier_file(
+            file_item, tags, book_folder
+        ):
+            raise IsChapterFile
 
         # For multi-file audiobooks, album tag is the book name, title is the chapter name
         if tags.album:
@@ -3868,7 +3994,7 @@ class LocalFileSystemProvider(MusicProvider):
             sort_name = tags.title_sort
         else:
             # file(s) without tags, use foldername
-            book_name = file_item.parent_name
+            book_name = Path(book_folder).name
             sort_name = None
 
         # collect all chapters
@@ -3946,10 +4072,12 @@ class LocalFileSystemProvider(MusicProvider):
         if recording_mbid := clean_mbid(tags.musicbrainz_recordingid, tags.filename):
             audio_book.mbid = recording_mbid
 
-        # try to fetch additional metadata from the folder
-        if not audio_book.image or not audio_book.metadata.description:
-            # try to get an image by traversing files in the same folder
-            for _item in await self._scandir(file_item.relative_parent_path):
+        # try to fetch additional metadata from the folder, then from the audiobook folder
+        for folder in dict.fromkeys((file_item.relative_parent_path, book_folder)):
+            if audio_book.image and audio_book.metadata.description:
+                break
+            # try to get an image by traversing files in this folder
+            for _item in await self._scandir(folder):
                 if "." not in _item.relative_path or _item.is_dir:
                     continue
                 if _item.ext in IMAGE_EXTENSIONS and not audio_book.image:
@@ -4671,10 +4799,14 @@ class LocalFileSystemProvider(MusicProvider):
         Return the duration and chapters of an audiobook, and whether its own file holds them.
 
         Chapter sources in order of preference:
-        1. Multiple files with track tags - sorted by disc and track number, or alphabetically
+        1. Multiple files with track tags - sorted by disc and track number, or by file path
            when those numbers repeat
         2. Single file with embedded chapters - use embedded chapter markers
-        3. Multiple files without track tags - sorted alphabetically (fallback)
+        3. Multiple files without track tags - sorted by file path (fallback)
+
+        The files of a book are the audio files in its audiobook folder and in its disc folders.
+        Their paths sort with their numbers in numeric order (Part 2 before Part 10, CD2 before
+        CD10).
 
         :raises IsChapterFile: The file is a chapter of a book held by another file.
         """
@@ -4686,15 +4818,8 @@ class LocalFileSystemProvider(MusicProvider):
         chapter_file_items: list[tuple[FileSystemItem, AudioTags]] = []
         untagged_file_items: list[tuple[FileSystemItem, AudioTags]] = []
 
-        items = await self._scandir(audiobook_file_item.relative_parent_path)
-        # Sort by filename for consistent alphabetical ordering
-        items.sort(key=lambda x: x.filename.lower())
-
-        for item in items:
-            if "." not in item.relative_path or item.is_dir:
-                continue
-            if item.ext not in AUDIOBOOK_EXTENSIONS:
-                continue
+        book_folder = get_audiobook_folder(audiobook_file_item.relative_parent_path)
+        for item in await self._list_audiobook_files(book_folder):
             item_tags = await self._parse_tags(item)
             if not (tags.album == item_tags.album or (item_tags.tags.get("title") is None)):
                 continue
@@ -4712,7 +4837,7 @@ class LocalFileSystemProvider(MusicProvider):
                 (item_tags.disc or 0, item_tags.track or 0) for _, item_tags in chapter_file_items
             }
             # numbers that repeat (e.g. tracks restarting per part without disc tags) cannot
-            # order the book, so the files keep their alphabetical order then
+            # order the book, so the files keep their file path order then
             if len(disc_track_numbers) == len(chapter_file_items):
                 chapter_file_items.sort(key=lambda x: (x[1].disc or 0, x[1].track or 0))
             # the first file that its own tags do not mark as a later chapter holds the book
@@ -4798,6 +4923,50 @@ class LocalFileSystemProvider(MusicProvider):
             category=CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
         )
         return total_duration, chapters, use_embedded
+
+    async def _list_audiobook_files(self, book_folder: str) -> list[FileSystemItem]:
+        """
+        Return the audio files of the book in an audiobook folder, ordered by their path.
+
+        These are the audio files in the folder and in its disc folders (CD1, Disc 2).
+        """
+        items: list[FileSystemItem] = []
+        for item in await self._scandir(book_folder):
+            items.append(item)
+            if item.is_dir and get_audiobook_folder(item.relative_path) == book_folder:
+                items.extend(await self._scandir(item.relative_path))
+        files = [x for x in items if not x.is_dir and x.ext in AUDIOBOOK_EXTENSIONS]
+        # not every source lists its files in this order
+        files.sort(key=lambda x: natural_sort_key(get_relative_path(book_folder, x.relative_path)))
+        return files
+
+    async def _is_chapter_of_earlier_file(
+        self, file_item: FileSystemItem, tags: AudioTags, book_folder: str
+    ) -> bool:
+        """
+        Return whether an earlier file of an audiobook folder holds the book of this file.
+
+        Only the first earlier file of the same book is read; when that does not settle it,
+        the chapter order of the whole book decides.
+        """
+        for item in await self._list_audiobook_files(book_folder):
+            if item.absolute_path == file_item.absolute_path:
+                return False
+            item_tags = await self._parse_tags(item)
+            # a file of another book in the folder, as the chapters of a book leave it out
+            if tags.album != item_tags.album and item_tags.tags.get("title") is not None:
+                continue
+            if not tags.tags.get("track"):
+                # files without track tags are held by the first of them
+                return True
+            # a file before this one in path order and in disc and track order comes first in
+            # either chapter order, so it holds the book when it is no later chapter itself
+            return (
+                item_tags.tags.get("track") is not None
+                and not is_later_chapter_file(item_tags)
+                and (item_tags.disc or 0, item_tags.track or 0) <= (tags.disc or 0, tags.track or 0)
+            )
+        return False
 
     async def _get_podcast_metadata(self, podcast_folder: str) -> dict[str, Any]:
         """Return metadata for a podcast."""
@@ -4901,6 +5070,11 @@ class LocalFileSystemProvider(MusicProvider):
     def _album_tracks(self) -> AlbumTracks:
         """Return what the audio files of this source say about their albums."""
         return AlbumTracks(self)
+
+    @cached_property
+    def _identifications(self) -> TrackIdentifications:
+        """Return the recordings the music files of this source were identified as."""
+        return TrackIdentifications(self)
 
     async def _has_path(self, file_path: str) -> bool:
         """

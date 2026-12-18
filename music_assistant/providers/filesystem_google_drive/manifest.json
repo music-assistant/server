@@ -8,5 +8,5 @@
   "codeowners": ["@OzGav"],
   "provides": ["artist", "album", "track", "playlist", "audiobook", "podcast"],
   "multi_instance": true,
-  "stage": "beta"
+  "stage": "stable"
 }

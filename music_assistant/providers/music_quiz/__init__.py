@@ -70,8 +70,8 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from collections.abc import Callable, Coroutine, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Coroutine, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -98,9 +98,8 @@ from music_assistant_models.media_items import Track
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, CONF_ENABLED
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
-    current_user,
-    impersonated_user,
     is_own_client_player,
+    system_auth_context,
 )
 from music_assistant.helpers import guest_access
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
@@ -1009,7 +1008,7 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _start_next_round(self) -> None:
         """Prepare the next round, start its playback (if any) and open the answering phase."""
-        with _system_auth_context():
+        with system_auth_context():
             game, _, answer_type = self._require_game_strategies()
             round_index = len(game.rounds)
             next_round = await self._prepare_playable_round(round_index)
@@ -1205,7 +1204,7 @@ class MusicQuizPlugin(PluginProvider):
         :param generation: Lifecycle generation for which the countdown was scheduled.
         :param auto_start_at: Authoritative deadline for this countdown.
         """
-        with _system_auth_context():
+        with system_auth_context():
             async with self._game_lock:
                 if (
                     self._game is not game
@@ -1367,7 +1366,7 @@ class MusicQuizPlugin(PluginProvider):
         quiz_type: QuizType,
     ) -> asyncio.Task[MusicQuizRound]:
         """Initialize a quiz type and complete its first round before opening the lobby."""
-        with _system_auth_context():
+        with system_auth_context():
             await quiz_type.initialize()
             task = self.mass.create_task(self._prepare_round(quiz_type, 0, []))
             await task
@@ -1411,7 +1410,7 @@ class MusicQuizPlugin(PluginProvider):
         if self._game is None or round_index >= self._game.config.round_count:
             return
         game, quiz_type, _ = self._require_game_strategies()
-        with _system_auth_context():
+        with system_auth_context():
             # the warm-up only needs the track, so it does not wait for the lyrics the
             # round itself still fetches (which can take most of the running round)
             track_known: asyncio.Future[MusicQuizRound] | None = (
@@ -1454,7 +1453,7 @@ class MusicQuizPlugin(PluginProvider):
                 self.logger.warning(
                     "Prefetched Music Quiz round failed, preparing a fresh one: %s", err
                 )
-        with _system_auth_context():
+        with system_auth_context():
             return await self._prepare_round(quiz_type, round_index, list(game.rounds))
 
     def _cancel_next_round_task(self) -> None:
@@ -1492,7 +1491,7 @@ class MusicQuizPlugin(PluginProvider):
             self._reveal_playback_task = None
         playback = self._play_reveal_track(game, generation, round_index, track_uri)
         try:
-            with _system_auth_context():
+            with system_auth_context():
                 self._reveal_playback_task = self.mass.create_task(
                     playback,
                     eager_start=False,
@@ -1520,7 +1519,7 @@ class MusicQuizPlugin(PluginProvider):
         :param round_index: Revealed round index.
         :param track_uri: Grounded track to play.
         """
-        with _system_auth_context():
+        with system_auth_context():
             if not self._is_reveal_playback_current(game, generation, round_index):
                 return
             try:
@@ -1604,7 +1603,7 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _play_track(self, track_uri: str) -> None:
         """Play the given track on the game's playback session."""
-        with _system_auth_context():
+        with system_auth_context():
             session = await self._prepare_session_for_playback()
             self._snapshot_venue_queue(session)
             try:
@@ -1618,7 +1617,7 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _enqueue_track(self, track_uri: str) -> None:
         """Append a track to the game's playback session queue without starting it."""
-        with _system_auth_context():
+        with system_auth_context():
             # don't create a session for a round that may never be reached
             session = self._playback_session
             if session is None:
@@ -1638,7 +1637,7 @@ class MusicQuizPlugin(PluginProvider):
 
         :param track_uri: URI of the first round's track.
         """
-        with _system_auth_context():
+        with system_auth_context():
             if (game := self._game) is None:
                 return
             if game.config.playback_mode == SharedPlaybackMode.VENUE:
@@ -1694,7 +1693,7 @@ class MusicQuizPlugin(PluginProvider):
         except MusicAssistantError as err:
             self.logger.debug("Could not pre-queue next Music Quiz track: %s", err)
             return
-        with _system_auth_context():
+        with system_auth_context():
             session = self._playback_session
             game = self._game
             if session is None or game is None:
@@ -1733,7 +1732,7 @@ class MusicQuizPlugin(PluginProvider):
         :param round_index: Index of the round being started.
         :return: False when the caller must start the track itself.
         """
-        with _system_auth_context():
+        with system_auth_context():
             session = self._playback_session
             if session is None:
                 return False
@@ -1793,7 +1792,7 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _stop_playback(self) -> None:
         """Stop playback on the game's playback session, if any."""
-        with _system_auth_context():
+        with system_auth_context():
             if self._playback_session is None:
                 return
             if self.mass.players.get_player(self._playback_session.player_id) is None:
@@ -2387,18 +2386,6 @@ def _consume_task_exception(task: asyncio.Task[Any]) -> None:
     """Retrieve a settled task's exception so asyncio does not report it as unhandled."""
     if not task.cancelled():
         task.exception()
-
-
-@contextmanager
-def _system_auth_context() -> Iterator[None]:
-    """Temporarily run provider-owned work without a requesting user."""
-    current_user_token = current_user.set(None)
-    impersonated_user_token = impersonated_user.set(None)
-    try:
-        yield
-    finally:
-        impersonated_user.reset(impersonated_user_token)
-        current_user.reset(current_user_token)
 
 
 def _get_join_round(game: MusicQuizGame) -> int:

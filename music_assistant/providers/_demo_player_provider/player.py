@@ -357,6 +357,9 @@ class DemoPlayer(PlayerProtocol):
         # player ahead of time. Examples of player providers that natively support enqueuing
         # of items are Sonos, Squeezelite and Google Cast.
 
+        # If a command (re)opens a connection or listener to the device, do that inside
+        # system_auth_context(), or what the device sends later runs as the command's user.
+
         # In this demo implementation we just optimistically set the state.
         # In a real implementation you actually send a command to the player
         # wait for the player to report a new state before updating the playback state.

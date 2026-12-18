@@ -17,6 +17,7 @@ from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.player import SonosPlayer
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from aiosonos.api.models import GroupCoordinatorChanged, SessionError
@@ -110,6 +111,7 @@ class _Household:
         }.get
         self.mass.player_queues.transfer_queue = AsyncMock()
         self.mass.player_queues.play_index = AsyncMock()
+        use_queue_id_binding(self.mass.player_queues)
         self.office = self._player(OFFICE, OFFICE_QUEUE, _subscribe)
         self.office.cloud_queue_id = OFFICE_QUEUE
         self.bathroom = self._player(BATHROOM, BATHROOM_QUEUE, _subscribe)

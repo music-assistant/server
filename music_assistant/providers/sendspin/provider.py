@@ -986,7 +986,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Store the static delay of a Sendspin output without pushing it to a device.
 
-        The client of the output is given it when it registers again.
+        A bridge is given it when it registers again. A Sendspin client of its own keeps
+        its own delay, which replaces this one when it registers again.
 
         :param protocol_id: Id of the Sendspin protocol the delay belongs to.
         :param delay_ms: Delay to keep, in whole milliseconds, within 0-5000 inclusive.
@@ -2606,7 +2607,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
         def _registered() -> Player | None:
             player = self.mass.players.get_player_by_protocol(protocol_id)
-            if player is not None and self.mass.player_queues.get(player.player_id) is not None:
+            if (
+                player is not None
+                and self.mass.player_queues.get(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
+                is not None
+            ):
                 return player
             return None
 

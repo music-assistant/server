@@ -24,8 +24,9 @@ MAX_SERVICES: Final = 10
 _UUID: Final = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
 )
-_BARCODE: Final = re.compile(r"^\d{8,15}$")
-_ISRC: Final = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
+# [0-9] and not \d, which also matches the digits of other scripts that the proxy refuses
+_BARCODE: Final = re.compile(r"^[0-9]{8,15}$")
+_ISRC: Final = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$")
 _SERVICE_DOMAIN: Final = re.compile(r"^[a-z_]{2,32}$")
 
 

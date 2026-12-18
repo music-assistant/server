@@ -16,9 +16,9 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.providers.sonos.player import SonosPlayer
+from tests.common import bare_queue_controller
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
     _error_report,
@@ -55,7 +55,7 @@ async def _play_item(
     ]
     queue.current_index = 0
     queue.current_item = queue_data.items[0]
-    queues = cast("Any", PlayerQueuesController.__new__(PlayerQueuesController))
+    queues = cast("Any", bare_queue_controller())
     queues.logger = logging.getLogger("test.sonos.player_queues")
     queues.mass = player.mass
     queues._queue_data = {QUEUE_ID: queue_data}

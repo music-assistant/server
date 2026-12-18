@@ -234,10 +234,19 @@ def _harness(
     mass.metadata.musicbrainz = musicbrainz if musicbrainz_loaded else None
     mass.metadata.link_item_to_musicbrainz = AsyncMock()
 
+    albums = AlbumsController.__new__(AlbumsController)
+    albums.mass = mass
+
     async def _stored_by_release_group(
-        external_id_type: ExternalID, external_ids: Sequence[str]
+        external_id_type: ExternalID,
+        external_ids: Sequence[str],
+        in_library_or_available: bool = False,
     ) -> dict[str, Album]:
-        stored = {album.get_external_id(external_id_type): album for album in stored_albums}
+        stored = {
+            album.get_external_id(external_id_type): album
+            for album in stored_albums
+            if not in_library_or_available or albums._in_library_or_available(album)
+        }
         return {group_id: stored[group_id] for group_id in external_ids if group_id in stored}
 
     mass.music.albums.get_library_items_by_external_id_batch = AsyncMock(
@@ -249,8 +258,6 @@ def _harness(
             source for source in (*sources, *other_sources) if source.domain == domain
         ]
     )
-    albums = AlbumsController.__new__(AlbumsController)
-    albums.mass = mass
     mass.music.albums.release_group_copies = albums.release_group_copies
     ctrl = ArtistsController.__new__(ArtistsController)
     ctrl.logger = logging.getLogger("test.artists.discography")
@@ -408,7 +415,7 @@ async def test_discography_lists_an_album_found_before_as_that_album() -> None:
     assert karma_police.provider == EXTERNAL_ID_PROVIDER
     # all groups are looked up at once
     harness.mass.music.albums.get_library_items_by_external_id_batch.assert_awaited_once_with(
-        ExternalID.MB_RELEASEGROUP, [RG_IN_RAINBOWS, RG_KARMA_POLICE]
+        ExternalID.MB_RELEASEGROUP, [RG_IN_RAINBOWS, RG_KARMA_POLICE], in_library_or_available=True
     )
     harness.assert_nothing_written()
 
@@ -486,7 +493,7 @@ async def test_discography_prefers_the_artists_library_albums_over_one_found_bef
     assert ok_computer is by_name
     assert karma_police.provider == EXTERNAL_ID_PROVIDER
     harness.mass.music.albums.get_library_items_by_external_id_batch.assert_awaited_once_with(
-        ExternalID.MB_RELEASEGROUP, [RG_KARMA_POLICE]
+        ExternalID.MB_RELEASEGROUP, [RG_KARMA_POLICE], in_library_or_available=True
     )
 
 

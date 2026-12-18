@@ -189,7 +189,6 @@ async def test_a_bridge_output_whose_protocol_is_switched_off_lets_its_device_go
 async def test_a_changed_config_reaches_the_cast_app(attached: bool) -> None:
     """A config change of a Cast bridge client is pushed to its Cast app, not at attach."""
     protocol, tasks = _bridge_client(wanted=True)
-    protocol._reported_static_delay = None
     # subscribed to its client once it is attached
     protocol.unsub_event_cb = MagicMock() if attached else None
     bridge = MagicMock(is_cast_app_active=True)

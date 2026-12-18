@@ -11,17 +11,18 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 
 def _controller() -> Any:
     """Build a bare controller whose queue "q1" belongs to a switched off player."""
-    ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl: Any = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl._queue_data = {}
     ctrl.mass.players.resolve_player_id = lambda player_id: player_id
     ctrl.mass.players.get_player.return_value.offline_by_power_control = True
+    ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.mass.players.get_playback_owner = lambda player: player  # plays on its own
     ctrl.mass.players._power_on_switched_off_player = AsyncMock()
     ctrl._check_player_permission = MagicMock()
@@ -83,7 +84,9 @@ async def test_pausing_a_switched_off_player_does_nothing() -> None:
 async def test_a_reachable_player_is_not_powered_on() -> None:
     """A player that is not switched off plays as before."""
     ctrl = _controller()
-    ctrl.mass.players.get_player.return_value = Mock(offline_by_power_control=False)
+    ctrl.mass.players.get_player.return_value = Mock(
+        offline_by_power_control=False, type=PlayerType.PLAYER
+    )
 
     await ctrl.play_media("q1", "library://track/1")
 

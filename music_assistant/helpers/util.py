@@ -909,6 +909,7 @@ _DISC_MARKER_RE = re.compile(
 )
 # a volume is left out, as "Vol. 2" in a longer name mostly belongs to the album title
 _NUMBERED_DISC_RE = re.compile(r"(?<![a-z])(?:disc|disk|cd|dvd)[\s._-]*\d", re.IGNORECASE)
+_DISC_FOLDER_RE = re.compile(r"^(?:disc|disk|cd|dvd)[\s._-]*(\d+)\b", re.IGNORECASE)
 
 
 def is_disc_dir(name: str) -> bool:
@@ -924,6 +925,18 @@ def has_disc_marker(name: str) -> bool:
 def has_numbered_disc(name: str) -> bool:
     """Return True when a folder name numbers a CD, disc or DVD (e.g. ``CD1``, ``Album Disc 2``)."""
     return bool(_NUMBERED_DISC_RE.search(name))
+
+
+def disc_folder_number(name: str) -> int | None:
+    """
+    Return the disc number of a folder name that starts with a numbered CD, disc or DVD.
+
+    ``CD1``, ``Disc 2``, ``CD 02`` and ``Disc 1 - Title`` give a number; a volume (``Vol. 2``)
+    or a disc elsewhere in the name (``Album CD1``) gives None.
+
+    :param name: The name of the folder.
+    """
+    return int(match.group(1)) if (match := _DISC_FOLDER_RE.match(name.strip())) else None
 
 
 def strip_ads(line: str) -> str:

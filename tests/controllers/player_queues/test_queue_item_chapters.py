@@ -22,6 +22,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 # the library book has two copies and streams from the second one
@@ -89,7 +90,7 @@ def _queue_item(media_item: PodcastEpisode | Audiobook) -> QueueItem:
 def _controller(
     details: PodcastEpisode | Audiobook, queue_item: QueueItem
 ) -> tuple[PlayerQueuesController, Mock]:
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     signal_update = Mock()
     ctrl.signal_update = signal_update  # type: ignore[method-assign]
     ctrl.logger = Mock()

@@ -1122,22 +1122,44 @@ def test_mrp_loading_snapshot_without_playback_stays_idle() -> None:
     assert player.current_media is None
 
 
-def test_mrp_loading_update_during_playback_stays_playing() -> None:
-    """A Loading update while already playing means buffering, so keep playing."""
+def test_mrp_loading_update_during_playback_goes_idle() -> None:
+    """A Loading update ends external playback, also of the app that was playing."""
+    # a HomePod dropped from an iPhone's AirPlay session reports Loading with the
+    # last track of that session and sends nothing after it
     player = _make_control_player()
     device = MagicMock(spec=AppleTV)
     device.metadata.app = App("Music", "com.apple.Music")
     player._mrp_device = device
     player._attr_playback_state = PlaybackState.PLAYING
     player._attr_active_source = "com.apple.Music"
+    player._attr_current_media = MagicMock()
 
     with patch.object(player, "update_state"):
-        player._handle_playing_update(Playing(device_state=DeviceState.Loading, title="Next track"))
+        player._handle_playing_update(
+            Playing(device_state=DeviceState.Loading, title="Last track", position=12)
+        )
 
-    assert player.playback_state == PlaybackState.PLAYING
-    assert player.active_source == "com.apple.Music"
+    assert player.playback_state == PlaybackState.IDLE
+    assert player.active_source is None
+    assert player.current_media is None
+
+
+def test_mrp_idle_update_of_active_app_keeps_it_paused() -> None:
+    """An app that reports Idle while it stays the active source is shown as paused."""
+    player = _make_control_player()
+    device = MagicMock(spec=AppleTV)
+    device.metadata.app = App("Netflix", "com.netflix.Netflix")
+    player._mrp_device = device
+    player._attr_playback_state = PlaybackState.PLAYING
+    player._attr_active_source = "com.netflix.Netflix"
+
+    with patch.object(player, "update_state"):
+        player._handle_playing_update(Playing(device_state=DeviceState.Idle, title="Episode 1"))
+
+    assert player.playback_state == PlaybackState.PAUSED
+    assert player.active_source == "com.netflix.Netflix"
     assert player.current_media is not None
-    assert player.current_media.title == "Next track"
+    assert player.current_media.title == "Episode 1"
 
 
 async def test_disconnect_control_services_clears_external_state() -> None:

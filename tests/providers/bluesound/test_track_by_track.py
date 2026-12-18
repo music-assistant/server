@@ -1,7 +1,7 @@
 """
 Tests for a Bluesound player that plays a queue track by track.
 
-Each track is a WAV file with its exact length, which BluOS needs, and the player is polled
+Each track goes out with its exact length, which BluOS needs, and the player is polled
 every second near the end of a track so the queue starts the next one without a long silence.
 """
 
@@ -135,13 +135,13 @@ async def _poll(player: BluesoundPlayer, state: str, seconds: float, url: str) -
     return player._attr_playback_state
 
 
-async def test_a_new_player_plays_track_by_track_in_wav(scenario: Scenario) -> None:
-    """A player without settings plays each track on its own, as an uncompressed WAV file."""
+async def test_a_new_player_plays_track_by_track_in_flac(scenario: Scenario) -> None:
+    """A player without settings plays each track on its own, in FLAC."""
     protocol = await _register(scenario)
 
     assert protocol.playback_methods == {PlaybackMethod.TRACK_BY_TRACK, PlaybackMethod.CONTINUOUS}
     assert protocol.playback_method == PlaybackMethod.TRACK_BY_TRACK
-    assert protocol.output_codec == ContentType.WAV
+    assert protocol.output_codec == ContentType.FLAC
 
 
 async def test_flac_is_offered_with_every_playback_method(scenario: Scenario) -> None:
@@ -181,6 +181,7 @@ async def test_a_wav_track_is_served_as_a_file(scenario: Scenario) -> None:
     """A track of the queue goes to the player as a file, which declares its exact length."""
     protocol = await _register(scenario)
     assert protocol.player is not None
+    await _save(scenario, {CONF_PLAYBACK_QUALITY: Quality.LOSSLESS_UNCOMPRESSED.value})
     queue_item = QueueItem(
         queue_id=protocol.player.player_id,
         queue_item_id="q1",
