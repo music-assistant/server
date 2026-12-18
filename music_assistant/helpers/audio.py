@@ -59,6 +59,8 @@ WAVE_HEADER_SIZE: Final[int] = 44
 # Strict DLNA/UPnP devices reject non-standard MIME types (e.g. audio/mp3).
 _MIME_TYPE_OVERRIDES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
+    # its header holds its format; strict DLNA renderers refuse "audio/wav;rate=..."
+    "wav": "audio/wav",
     # the playlist of an HLS stream
     "m3u8": "application/vnd.apple.mpegurl",
 }
