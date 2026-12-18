@@ -459,8 +459,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         new_item = False
         # batch the many writes of an item add/update into a single commit
         async with self.mass.music.database.deferred_commit():
-            # check for existing item first
-            if library_id := await self._get_library_item_by_match(item):
+            # check for existing item first, outside the add lock only by its own mappings:
+            # an item another task is still adding could match on other evidence
+            if library_id := await self._get_library_item_by_own_mapping(item):
                 # update existing item
                 await self._update_library_item(library_id, item, overwrite=overwrite_existing)
             else:
@@ -2498,18 +2499,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
     @final
     async def _get_library_item_by_match(self, item: ItemCls | ItemMapping) -> int | None:
-        if item.provider == "library":
-            return int(item.item_id)
-        # search by provider mappings if item is ItemMapping
-        if isinstance(item, ItemMapping):
-            if cur_item := await self.get_library_item_by_prov_id(item.item_id, item.provider):
-                return int(cur_item.item_id)
-
-        # for all other items that are MediaItemType, check provider_mappings if it exists
-        provider_mappings = getattr(item, "provider_mappings", None)
-        if provider_mappings:
-            if cur_item := await self.get_library_item_by_prov_mappings(provider_mappings):
-                return int(cur_item.item_id)
+        if (library_id := await self._get_library_item_by_own_mapping(item)) is not None:
+            return library_id
         # fetch candidates per external id (best identifier first) and stop at the
         # first verified match; external identifiers may be reused, so verify
         # every candidate before accepting it
@@ -2537,6 +2528,23 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         ):
             if await self._confirm_library_candidate(db_item, item):
                 return int(db_item.item_id)
+        return None
+
+    @final
+    async def _get_library_item_by_own_mapping(self, item: ItemCls | ItemMapping) -> int | None:
+        """Return the library id of the item itself by its id or provider mappings, else None."""
+        if item.provider == "library":
+            return int(item.item_id)
+        # search by provider mappings if item is ItemMapping
+        if isinstance(item, ItemMapping):
+            if cur_item := await self.get_library_item_by_prov_id(item.item_id, item.provider):
+                return int(cur_item.item_id)
+
+        # for all other items that are MediaItemType, check provider_mappings if it exists
+        provider_mappings = getattr(item, "provider_mappings", None)
+        if provider_mappings:
+            if cur_item := await self.get_library_item_by_prov_mappings(provider_mappings):
+                return int(cur_item.item_id)
         return None
 
     def _library_match_names(self, item: ItemCls | ItemMapping) -> list[str]:

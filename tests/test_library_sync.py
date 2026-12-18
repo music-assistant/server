@@ -1454,6 +1454,7 @@ def _create_event_capture_controller(
     ctrl = Mock(spec=MediaControllerBase)
     ctrl.mass = mass
     ctrl._db_add_lock = asyncio.Lock()
+    ctrl._get_library_item_by_own_mapping = AsyncMock(return_value=None)
     ctrl._get_library_item_by_match = AsyncMock(return_value=None)
     ctrl._add_library_item = AsyncMock(return_value=1)
     ctrl._update_library_item = AsyncMock()
@@ -1523,41 +1524,52 @@ async def test_provider_sync_suppresses_per_item_events() -> None:
     assert events == [EventType.MUSIC_SYNC_COMPLETED, EventType.MEDIA_ITEM_ADDED]
 
 
-async def test_concurrent_add_rechecks_match_inside_lock() -> None:
-    """Concurrent adds create one row and update it with the second provider item."""
+async def test_concurrent_add_matches_inside_lock_once_the_first_add_finished() -> None:
+    """Concurrent adds create one row; the second matches it after the first add, then updates it."""
     library_item = create_mock_album(provider="library")
     library_item.uri = "library://album/1"
     ctrl, _mass = _create_event_capture_controller(library_item, [])
-    both_initial_checks_complete = asyncio.Event()
-    initial_checks = 0
+    second_album = create_mock_album(provider="qobuz")
+    first_add_started = asyncio.Event()
+    finish_first_add = asyncio.Event()
+    second_looked_up = asyncio.Event()
     library_id: int | None = None
+    adding = False
+    matched_while_adding = False
 
-    async def get_match(_item: Mock) -> int | None:
-        nonlocal initial_checks
-        if library_id is not None:
-            return library_id
-        initial_checks += 1
-        if initial_checks <= 2:
-            if initial_checks == 2:
-                both_initial_checks_complete.set()
-            await both_initial_checks_complete.wait()
-            return None
+    async def get_own_mapping(item: Mock) -> None:
+        if item is second_album:
+            second_looked_up.set()
+
+    async def get_match(item: Mock) -> int | None:
+        nonlocal matched_while_adding
+        if item is second_album:
+            matched_while_adding |= adding
+            second_looked_up.set()
         return library_id
 
     async def add_item(_item: Mock) -> int:
-        nonlocal library_id
+        nonlocal adding, library_id
+        adding = True
+        # the row is in the library before the add has stored all of the item
         library_id = 1
+        first_add_started.set()
+        await finish_first_add.wait()
+        adding = False
         return library_id
 
+    ctrl._get_library_item_by_own_mapping.side_effect = get_own_mapping
     ctrl._get_library_item_by_match.side_effect = get_match
     ctrl._add_library_item.side_effect = add_item
 
-    results = await asyncio.gather(
-        ctrl.add_item_to_library(create_mock_album(provider="spotify")),
-        ctrl.add_item_to_library(create_mock_album(provider="qobuz")),
-    )
+    first = asyncio.create_task(ctrl.add_item_to_library(create_mock_album(provider="spotify")))
+    await first_add_started.wait()
+    second = asyncio.create_task(ctrl.add_item_to_library(second_album))
+    await second_looked_up.wait()
+    finish_first_add.set()
+    results = await asyncio.gather(first, second)
 
-    assert len(results) == 2
+    assert not matched_while_adding
     assert all(result is library_item for result in results)
     ctrl._add_library_item.assert_awaited_once()
     ctrl._update_library_item.assert_awaited_once()
