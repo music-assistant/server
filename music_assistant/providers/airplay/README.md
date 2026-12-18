@@ -225,6 +225,10 @@ pair), and the HomePods are fed directly as its speakers.
   answers, whether or not the Apple TV itself is paired: each HomePod reports and sets the one
   volume of the whole set (measured). Over it the set follows changes made elsewhere, also while
   it plays, and while it is idle its volume and mute go to the HomePods.
+- The same tunnel shows what plays on the set without Music Assistant, and takes its playback
+  controls: what another sender, such as an iPhone, plays to it, and the sound of the Apple TV
+  itself, such as a movie (measured). Playback is read from one device at a time: from the Apple TV
+  itself while its playback monitoring is connected, which needs pairing, otherwise from the HomePod.
 - The player option "Play on HomePods only" leaves the Apple TV out: no session to it, no
   wake and no power control (the players controller powers a player on before it plays), and
   no pairing needed.
@@ -759,7 +763,8 @@ and control connections:
 - **AirPlay MRP tunnel** tracks external playback, including the active app,
   metadata, elapsed time, and transport state.
 - **HomePod MRP tunnel** of an Apple TV that carries a home theater set tracks and
-  controls the volume of the set on one of its HomePods (see
+  controls the volume of the set on one of its HomePods, and its external playback
+  while the Apple TV itself is not monitored (see
   [Home Theater Sets](#home-theater-sets)).
 - Music Assistant explicitly wakes a sleeping device before starting or
   resuming an AirPlay stream.

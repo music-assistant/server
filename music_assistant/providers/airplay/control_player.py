@@ -194,6 +194,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self._mrp_state_listener: _AirPlayStateListener | None = None
         self._mrp_push_listener: _AirPlayPushListener | None = None
         self._speaker_listener: _AirPlayStateListener | None = None
+        self._speaker_push_listener: _AirPlayPushListener | None = None
         self._connection_task: asyncio.Task[None] | None = None
         self._connection_lock = asyncio.Lock()
         # set while no connection pass runs, so a command can wait for the one that does
@@ -359,7 +360,10 @@ class AirPlayControlPlayer(AirPlayPlayer):
             return
         # For external playback there is no real "stop"; returning to the home
         # screen backgrounds the current app, which is the closest equivalent.
-        device = self._device_for_feature(FeatureName.Home)
+        # The speakers of a home theater set have no home screen.
+        device = (
+            None if self._follows_speaker_playback else self._device_for_feature(FeatureName.Home)
+        )
         if device is not None:
             await self._run_control_command(device.remote_control.home(), "stop")
             return
@@ -464,7 +468,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         :param artwork_id: Identifier of the artwork requested by the image proxy.
         :raises MediaNotFoundError: If the artwork is stale or unavailable.
         """
-        device = self._mrp_device
+        device = self._playback_device
         if (
             device is None
             or self._stream_active
@@ -482,7 +486,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         if (
             artwork is None
             or not artwork.bytes
-            or self._mrp_device is not device
+            or self._playback_device is not device
             or self._stream_active
             or device.metadata.artwork_id != artwork_id
         ):
@@ -603,6 +607,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
                 self._connect_mrp(),
                 self._connect_speaker(),
             )
+            await self._read_speaker_playback()
             return companion_retry or mrp_retry or speaker_retry
 
     async def _connect_companion(self) -> bool:
@@ -698,6 +703,8 @@ class AirPlayControlPlayer(AirPlayPlayer):
             self.logger.debug("Playback monitoring is not supported by %s", self.name)
             return False
 
+        # from here on playback is read from the device itself, no longer from a speaker of its set
+        self._clear_external_state()
         self._mrp_device = device
         state_listener = _AirPlayStateListener(self, device, "mrp")
         push_listener = _AirPlayPushListener(self, device)
@@ -718,7 +725,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
         return False
 
     async def _connect_speaker(self) -> bool:
-        """Connect volume monitoring and control of a speaker of the home theater set."""
+        """Connect volume control and playback monitoring of a speaker of the home theater set."""
         if self._speaker_connected:
             return False
         # also one that is connected while it is no speaker of the set anymore
@@ -745,7 +752,7 @@ class AirPlayControlPlayer(AirPlayPlayer):
                     )
             except _CONNECTION_ERRORS as err:
                 self.logger.debug(
-                    "Unable to connect volume control for %s through %s: %s",
+                    "Unable to connect to a speaker of %s, %s: %s",
                     self.name,
                     speaker.display_name,
                     err,
@@ -757,13 +764,30 @@ class AirPlayControlPlayer(AirPlayPlayer):
             self._speaker_listener = listener
             device.listener = listener
             device.audio.listener = listener
+            if self._feature_available(device, FeatureName.PushUpdates):
+                push_listener = _AirPlayPushListener(self, device)
+                self._speaker_push_listener = push_listener
+                device.push_updater.listener = push_listener
+                device.push_updater.start()
             if self._feature_available(device, FeatureName.Volume):
                 self._handle_volume_update("speaker", await self._connected_volume(device))
-            self.logger.debug(
-                "Connected volume control for %s through %s", self.name, speaker.display_name
-            )
+            self.logger.debug("Connected to a speaker of %s, %s", self.name, speaker.display_name)
             return False
         return retry
+
+    async def _read_speaker_playback(self) -> None:
+        """Take over what a speaker of the home theater set plays, when its playback is followed."""
+        device = self._speaker_device
+        if (
+            device is None
+            or self._playback_device is not device
+            or not self._feature_available(device, FeatureName.PushUpdates)
+        ):
+            return
+        try:
+            self._handle_playing_update(await device.metadata.playing())
+        except _CONNECTION_ERRORS as err:
+            self.logger.debug("Unable to read the playback state of %s: %s", self.name, err)
 
     @staticmethod
     async def _mrp_tunnel_storage(config: AppleTVConfig) -> MemoryStorage:
@@ -826,8 +850,11 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self._speaker = None
         self._speaker_device = None
         self._speaker_listener = None
+        self._speaker_push_listener = None
         if device:
             device.close()
+            if self._mrp_device is None:
+                self._clear_external_state()
 
     def _build_config(
         self,
@@ -998,9 +1025,29 @@ class AirPlayControlPlayer(AirPlayPlayer):
         """Return whether the underlying device is a HomeView."""
         return is_homeview(self.device_info.manufacturer, self.device_info.model)
 
+    @property
+    def _playback_device(self) -> AppleTV | None:
+        """Return the connected device facade that external playback is read from."""
+        if self._mrp_device is None and self._speaker_connected:
+            return self._speaker_device
+        return self._mrp_device
+
+    @property
+    def _follows_speaker_playback(self) -> bool:
+        """Return whether the external playback shown is that of a home theater speaker."""
+        return (
+            self._attr_active_source is not None
+            and self._mrp_device is None
+            and self._speaker_connected
+        )
+
     def _device_for_feature(self, feature: FeatureName) -> AppleTV | None:
         """Return the preferred connected device facade for a feature."""
-        for device in (self._companion_device, self._mrp_device):
+        devices = [self._companion_device, self._mrp_device]
+        if self._follows_speaker_playback:
+            # the remote of the Apple TV does not control what another sender plays to its speakers
+            devices.insert(0, self._speaker_device)
+        for device in devices:
             if device and self._feature_available(device, feature):
                 return device
         return None
@@ -1330,6 +1377,10 @@ class AirPlayControlPlayer(AirPlayPlayer):
                 return
             self._attr_powered = False
             self._power_on_event.clear()
+            if self._follows_speaker_playback:
+                # the speakers of a home theater set play on while its Apple TV sleeps
+                self.update_state()
+                return
             self._attr_playback_state = PlaybackState.IDLE
             self._attr_active_source = None
             self._attr_current_media = None
@@ -1415,7 +1466,8 @@ class AirPlayControlPlayer(AirPlayPlayer):
         """Apply external playback state received over the MRP tunnel."""
         if self._external_state_blocked:
             return
-        app = self._mrp_device.metadata.app if self._mrp_device else None
+        device = self._playback_device
+        app = device.metadata.app if device else None
         playback_state = {
             DeviceState.Playing: PlaybackState.PLAYING,
             DeviceState.Seeking: PlaybackState.PLAYING,
@@ -1451,9 +1503,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self._attr_elapsed_time_last_updated = time.time()
         image_url: str | None = None
         if (
-            self._mrp_device
-            and self._feature_available(self._mrp_device, FeatureName.Artwork)
-            and isinstance(artwork_id := self._mrp_device.metadata.artwork_id, str)
+            device
+            and self._feature_available(device, FeatureName.Artwork)
+            and isinstance(artwork_id := device.metadata.artwork_id, str)
             and artwork_id
         ):
             image_url = self._get_external_artwork_url(artwork_id)
@@ -1538,11 +1590,12 @@ class AirPlayControlPlayer(AirPlayPlayer):
             self._speaker = None
             self._speaker_device = None
             self._speaker_listener = None
+            self._speaker_push_listener = None
         else:
             return
         # pyatv leaves the facade and the aiohttp session it created open on a drop.
         device.close()
-        if mrp_closed:
+        if mrp_closed or (speaker_closed and self._mrp_device is None):
             self._clear_external_state()
         if exception:
             self.logger.debug("Apple %s connection lost for %s: %s", source, self.name, exception)
@@ -1553,6 +1606,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
 
     def _handle_push_error(self, device: AppleTV, exception: Exception) -> None:
         """Restart MRP playback monitoring after a push update error."""
+        if self._speaker_device is device:
+            self._handle_connection_closed("speaker", device, exception)
+            return
         if self._mrp_device is not device:
             return
         self.logger.debug("MRP playback updates failed for %s: %s", self.name, exception)
@@ -1654,8 +1710,9 @@ class _AirPlayPushListener(PushListener):
         self._device = device
 
     def playstatus_update(self, updater: object, playstatus: Playing) -> None:
-        """Forward an external playback update."""
-        self._player._handle_playing_update(playstatus)
+        """Forward an external playback update, unless playback is read from another device."""
+        if self._player._playback_device is self._device:
+            self._player._handle_playing_update(playstatus)
 
     def playstatus_error(self, updater: object, exception: Exception) -> None:
         """Handle an MRP push update failure."""

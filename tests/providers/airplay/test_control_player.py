@@ -2789,6 +2789,228 @@ async def test_a_detached_set_closes_its_connection_before_its_speakers_are_rele
     assert closed_before_release == [True]
 
 
+def _playing_speaker_device(*features: FeatureName) -> MagicMock:
+    """
+    Create a connection to a HomePod that reports what an iPhone plays to its set.
+
+    :param features: The features the HomePod offers next to its playback updates.
+    """
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: (
+        feature in {FeatureName.PushUpdates, *features}
+    )
+    device.metadata.app = App("Music", "com.apple.Music")
+    device.metadata.playing = AsyncMock(
+        return_value=Playing(device_state=DeviceState.Playing, title="Track")
+    )
+    return device
+
+
+async def _connect_playing_speaker(player: AirPlayControlPlayer, device: MagicMock) -> None:
+    """
+    Connect a set whose Apple TV is not paired to its playing HomePod.
+
+    :param player: The Apple TV that carries the set.
+    :param device: The connection to the HomePod.
+    """
+    with (
+        patch(
+            "music_assistant.providers.airplay.control_player.pyatv.connect", return_value=device
+        ),
+        patch.object(player, "_connect_companion", AsyncMock(return_value=False)),
+        patch.object(player, "update_state"),
+    ):
+        assert await player._connect_control_services() is False
+
+
+def _report_playback(player: AirPlayControlPlayer, playing: Playing) -> PlaybackState:
+    """
+    Push a playback update over the connection of a set to its HomePod.
+
+    :param player: The Apple TV that carries the set.
+    :param playing: The playback the HomePod reports.
+    """
+    listener = player._speaker_push_listener
+    assert listener is not None
+    with patch.object(player, "update_state"):
+        listener.playstatus_update(MagicMock(), playing)
+    return player.playback_state
+
+
+async def test_a_set_follows_what_another_sender_plays_to_its_speakers() -> None:
+    """What an iPhone plays to a set shows on the set without a pairing of its Apple TV."""
+    player, _ = _make_set_player(homepods_only=True)
+    device = _playing_speaker_device()
+
+    await _connect_playing_speaker(player, device)
+
+    device.push_updater.start.assert_called_once_with()
+    # pyatv only keeps a weak reference to its listeners
+    assert device.push_updater.listener is player._speaker_push_listener
+    assert player.playback_state == PlaybackState.PLAYING
+    assert player.active_source == "com.apple.Music"
+    assert player.current_media is not None
+    assert player.current_media.title == "Track"
+
+    # a HomePod can report playback without any metadata
+    playing = Playing(device_state=DeviceState.Playing)
+    assert _report_playback(player, playing) == PlaybackState.PLAYING
+    assert player.current_media.title == "Music"
+
+    device.metadata.app = None
+    idle = Playing(device_state=DeviceState.Idle)
+    assert _report_playback(player, idle) == PlaybackState.IDLE
+    assert player.active_source is None
+
+
+async def test_a_streaming_set_ignores_the_playback_its_speaker_reports() -> None:
+    """The stream of Music Assistant is what a HomePod reports while the set plays it."""
+    player, speaker = _make_set_player()
+    speaker.stream = MagicMock(running=True)
+
+    await _connect_playing_speaker(player, _playing_speaker_device())
+
+    assert player.active_source is None
+    assert player.current_media is None
+
+
+@pytest.mark.parametrize(
+    ("command", "feature"),
+    [
+        ("play", FeatureName.Play),
+        ("pause", FeatureName.Pause),
+        ("stop", FeatureName.Stop),
+        ("next_track", FeatureName.Next),
+        ("previous_track", FeatureName.Previous),
+    ],
+)
+async def test_the_controls_of_a_set_reach_the_speaker_whose_playback_shows(
+    command: str, feature: FeatureName
+) -> None:
+    """The controls act on what the HomePods play, not on an app of their Apple TV."""
+    player, _ = _make_set_player(homepods_only=True)
+    # pyatv offers Home on every MRP connection, which stops nothing on a HomePod
+    device = _playing_speaker_device(feature, FeatureName.Home)
+    remote = device.remote_control = MagicMock()
+    remote_command = command.removesuffix("_track")
+    setattr(remote, remote_command, AsyncMock())
+    companion = MagicMock(spec=AppleTV)
+    companion.features.in_state.return_value = True
+    player._companion_device = companion
+    await _connect_playing_speaker(player, device)
+
+    await getattr(player, command)()
+
+    getattr(remote, remote_command).assert_awaited_once_with()
+    remote.home.assert_not_called()
+    assert not companion.remote_control.mock_calls
+
+
+async def test_an_idle_set_keeps_the_controls_of_its_apple_tv() -> None:
+    """While nothing plays on the HomePods, the controls act on the Apple TV as before."""
+    player, _ = _make_set_player()
+    device = _playing_speaker_device(FeatureName.Play)
+    device.metadata.playing.return_value = Playing(device_state=DeviceState.Idle)
+    companion = MagicMock(spec=AppleTV)
+    companion.features.in_state.return_value = True
+    player._companion_device = companion
+
+    await _connect_playing_speaker(player, device)
+
+    assert player._device_for_feature(FeatureName.Play) is companion
+
+
+async def test_a_monitored_apple_tv_wins_over_the_speaker_of_its_set() -> None:
+    """Playback is read from one device: the Apple TV itself while that is monitored."""
+    player, _ = _make_set_player()
+    speaker_device = _playing_speaker_device()
+    await _connect_playing_speaker(player, speaker_device)
+    assert player.active_source == "com.apple.Music"
+    cast("MagicMock", player.airplay_discovery_info).decoded_properties["model"] = "AppleTV11,1"
+    cast("dict[str, object]", player.config.setup_data)[CONF_MRP_CREDENTIALS] = "credentials"
+    apple_tv = _playing_speaker_device()
+    # the app the HomePods played is open on the Apple TV, where it plays nothing
+    apple_tv.metadata.playing.return_value = Playing(device_state=DeviceState.Idle)
+
+    with (
+        patch.object(player, "_build_config", return_value=MagicMock()),
+        patch.object(player, "_mrp_tunnel_storage", AsyncMock()),
+        patch.object(player, "_pyatv_connect", AsyncMock(return_value=apple_tv)),
+        patch.object(player, "update_state"),
+    ):
+        assert await player._connect_mrp() is False
+
+    assert player._mrp_device is apple_tv
+    playing = Playing(device_state=DeviceState.Playing)
+    assert _report_playback(player, playing) == PlaybackState.IDLE
+
+    # an Apple TV that does not answer anymore leaves it to the speaker again
+    with (
+        patch.object(player, "_connect_companion", AsyncMock(return_value=False)),
+        patch.object(player, "_connect_mrp", AsyncMock(return_value=True)),
+        patch.object(player, "_schedule_connection"),
+        patch.object(player, "update_state"),
+    ):
+        player._handle_connection_closed("mrp", apple_tv)
+        assert await player._connect_control_services() is True
+
+    assert player._speaker_device is speaker_device
+    assert player.active_source == "com.apple.Music"
+
+
+@pytest.mark.parametrize("ending", ["connection lost", "updates failed", "left the set"])
+async def test_a_set_drops_the_playback_of_a_speaker_it_lost(ending: str) -> None:
+    """What a HomePod reported last does not stay on the set when its connection ends."""
+    player, _ = _make_set_player(homepods_only=True)
+    device = _playing_speaker_device()
+    await _connect_playing_speaker(player, device)
+
+    with (
+        patch.object(player, "update_state"),
+        patch.object(player, "_schedule_connection") as schedule,
+    ):
+        if ending == "connection lost":
+            player._handle_connection_closed("speaker", device)
+        elif ending == "updates failed":
+            device.push_updater.listener.playstatus_error(device.push_updater, OSError("gone"))
+        else:
+            cast("MagicMock", player.provider).get_set_speakers.return_value = []
+            await player._connect_speaker()
+
+    assert schedule.called is (ending != "left the set")
+    device.close.assert_called_once_with()
+    assert player._speaker_device is None
+    assert player.playback_state == PlaybackState.IDLE
+    assert player.active_source is None
+    assert player.current_media is None
+
+
+async def test_the_speakers_of_a_set_play_on_while_its_apple_tv_sleeps() -> None:
+    """An Apple TV that goes to sleep does not end what plays on the HomePods."""
+    player, _ = _make_set_player()
+    await _connect_playing_speaker(player, _playing_speaker_device())
+
+    with patch.object(player, "update_state"):
+        player._handle_power_update("companion", PowerState.Off)
+
+    assert player.powered is False
+    assert player.playback_state == PlaybackState.PLAYING
+    assert player.active_source == "com.apple.Music"
+
+
+async def test_the_artwork_of_a_set_comes_from_the_speaker_whose_playback_shows() -> None:
+    """The artwork of what another sender plays is read from the HomePod that reports it."""
+    player, _ = _make_set_player(homepods_only=True)
+    device = _playing_speaker_device(FeatureName.Artwork)
+    device.metadata.artwork_id = "cover"
+    device.metadata.artwork = AsyncMock(
+        return_value=ArtworkInfo(b"artwork-bytes", "image/jpeg", 512, 512)
+    )
+    await _connect_playing_speaker(player, device)
+
+    assert await player.async_get_external_artwork("cover") == b"artwork-bytes"
+
+
 async def test_the_volume_of_an_idle_pair_is_the_native_volume_of_its_homepod() -> None:
     """
     The HomePod that carries a stereo pair is a speaker of it: its native volume is the pair's.
