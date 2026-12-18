@@ -6,7 +6,8 @@ set, folding each policy's ``Verdict`` into one ``ScoredCandidate`` scoreboard
 entry, then picks the lowest-penalty, non-rejected survivor; a segue only when
 it lasts at least as long as the best other survivor, and a dressed transition
 only in place of a winning cut that stacks the decks' kicks for more than a
-beat, or when nothing else survives. Every policy runs
+beat, or when nothing else survives. The overlap preference then compares
+only timings in the winning style and tier. Every policy runs
 on every candidate - no short-circuit on the first rejection - so the debug
 log always shows the complete scoreboard, not just whichever rule fired first.
 """
@@ -14,23 +15,45 @@ log always shows the complete scoreboard, not just whichever rule fired first.
 from __future__ import annotations
 
 import logging
+import math
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from statistics import fmean
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.controllers.streams.smart_fades.bands import window_duty
+from music_assistant.controllers.streams.smart_fades.helpers import (
+    MIX_OUT_ENERGY_FRACTION,
+    detect_rise_point,
+    sustained_energy_floor,
+)
 from music_assistant.controllers.streams.smart_fades.models import (
     DRESSED_STYLES,
+    BandProfile,
+    TransitionPlan,
     TransitionStyle,
 )
+from music_assistant.controllers.streams.smart_fades.vocal import SHORT_FADE_SECONDS
 
-from .candidates import Candidate
+from .candidates import Candidate, _both_decks_kick, _covered_seconds, _quiet_over
 from .context import TransitionContext
-from .policies import Policy, Verdict
+from .policies import (
+    VOCAL_PICKUP_SECONDS,
+    Policy,
+    Verdict,
+    VocalTruncationPolicy,
+    overlap_penalty,
+    skipped_opening_vocals,
+)
 
 # A winning cut gives way to a dressed transition once both decks' kicks overlap, weighted
 # by the fade's gain, for more than this many outgoing beats
 _DRESSING_CLASH_BEATS: float = 1.0
+
+# A ringing note can carry the intro. Treat a whole bar below -12 dB
+# relative to the track's sustained level as a pause.
+_PAUSE_FRACTION = 10 ** (-12 / 20)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +95,7 @@ class CandidateSelector:
         self, candidates: Sequence[Candidate], ctx: TransitionContext
     ) -> ScoredCandidate | None:
         """
-        Score every candidate; return the lowest-penalty survivor, or None when none may ship.
+        Score every candidate and choose a survivor, or return None when none may ship.
 
         None means every candidate was rejected, or no blend or cut survived a selector
         that doesn't let a lone segue or dressed transition win. A segue never replaces a surviving blend,
@@ -81,8 +104,8 @@ class CandidateSelector:
         winning cut that stacks the decks' kicks for more than one outgoing beat, never
         a cut within that, a blend or a segue, and wins on its own only where nothing
         else survives; the best one of the style that suits the pair wins, else the best
-        of the other style. Ties resolve to whichever candidate appears earlier in
-        ``candidates``.
+        of the other style. A crowded overlap can give way to a clearer timing of
+        that same transition. Ties keep the original winner.
 
         :param candidates: Built candidates to score, in generator-declared order.
         :param ctx: The shared per-transition facts every policy judges against.
@@ -140,7 +163,7 @@ class CandidateSelector:
             runner_up = ranked[1] if len(ranked) > 1 else None
             self._logger.log(
                 VERBOSE_LOG_LEVEL,
-                "selection: scored=%d survivors=%d winner source=%s style=%s tier=%s bars=%d "
+                "selection: scored=%d survivors=%d initial winner source=%s style=%s tier=%s bars=%d "
                 "total=%.2f runner_up=%s runner_up_total=%s",
                 len(scored),
                 len(survivors),
@@ -152,7 +175,71 @@ class CandidateSelector:
                 runner_up.candidate.spec.source if runner_up is not None else None,
                 runner_up.total_penalty if runner_up is not None else None,
             )
-        return winner
+        return self._choose_overlap(winner, survivors, ctx)
+
+    def _choose_overlap(
+        self, winner: ScoredCandidate, survivors: list[ScoredCandidate], ctx: TransitionContext
+    ) -> ScoredCandidate:
+        """Prefer a clearer handover when it outweighs the original length advantage."""
+        original = winner.candidate
+        if ctx.segue is None or len(survivors) == 1:
+            return winner
+        # A later rise can only reduce the penalty. Skip smoothing the whole
+        # track when even an immediate start would leave the winner alone.
+        if not overlap_penalty(original, ctx, rise=0.0):
+            return winner
+        # A ramp with no beat to match can still be rebuilt with different timings.
+        if original.plan.tempo_plan and not _both_decks_kick(ctx, original.plan):
+            return winner
+        incoming = ctx.incoming
+        rise = detect_rise_point(
+            incoming.analysis.rms_energy,
+            incoming.analysis.duration,
+            incoming.bpm,
+            MIX_OUT_ENERGY_FRACTION,
+            incoming.beats_per_bar,
+        )
+        penalty = overlap_penalty(original, ctx, rise)
+        if not penalty:
+            return winner
+        entry = ctx.natural_entry
+        if not entry and original.plan.style is TransitionStyle.SEGUE:
+            # Without a groove, keep the outgoing track until the intro builds
+            # or its quiet part fits before the midpoint of the fade.
+            entry = 2 * ctx.segue.quiet_head
+        entry = min(rise, entry)
+        if ctx.natural_entry and original.plan.style is TransitionStyle.SEGUE:
+            # The outgoing song needs to carry the intro before its own quiet tail.
+            entry += ctx.segue.quiet_tail
+        best = winner
+        best_cost = winner.total_penalty + penalty
+        for other in survivors:
+            if other.candidate is original or other.total_penalty >= best_cost:
+                continue
+            if not _comparable_overlap(original, other.candidate, ctx, entry):
+                continue
+            cost = other.total_penalty + overlap_penalty(other.candidate, ctx, rise)
+            if cost < best_cost and _supports_handover(
+                original.plan, other.candidate.plan, ctx, rise
+            ):
+                best, best_cost = other, cost
+        if best is winner:
+            return winner
+        self._logger.log(
+            VERBOSE_LOG_LEVEL,
+            "overlap: source=%s duration %.2f -> %.2f entry %.2f -> %.2f "
+            "end %.2f -> %.2f adjusted total %.2f -> %.2f",
+            best.candidate.spec.source,
+            original.plan.crossfade_duration,
+            best.candidate.plan.crossfade_duration,
+            original.plan.fadein_trim_start or 0.0,
+            best.candidate.plan.fadein_trim_start or 0.0,
+            original.plan.outgoing_end,
+            best.candidate.plan.outgoing_end,
+            winner.total_penalty + penalty,
+            best_cost,
+        )
+        return replace(best, replaced_cut=winner.replaced_cut)
 
     def _score(self, candidate: Candidate, ctx: TransitionContext) -> ScoredCandidate:
         """Evaluate every policy on one candidate and log its full scoreboard entry."""
@@ -197,6 +284,179 @@ class CandidateSelector:
             verdicts=verdicts,
             rejected=rejected,
         )
+
+
+def _comparable_overlap(
+    winner: Candidate, other: Candidate, ctx: TransitionContext, entry: float
+) -> bool:
+    """Keep the same transition without trimming more music or adding a clash."""
+    plan, alt = winner.plan, other.plan
+    if (
+        alt.style is not plan.style
+        or alt.tier is not plan.tier
+        or alt.outgoing_end < plan.outgoing_end
+        or alt.crossfade_duration > plan.crossfade_duration
+        or bool(alt.tempo_plan) != bool(plan.tempo_plan)
+        or (alt.tempo_plan and not _both_decks_kick(ctx, alt))
+    ):
+        return False
+    old, new = winner.metrics, other.metrics
+    if (
+        new.collision_seconds > old.collision_seconds
+        or new.weighted_collision_seconds > old.weighted_collision_seconds
+        or new.rhythm_clash_bars > old.rhythm_clash_bars
+    ):
+        return False
+    assert ctx.segue is not None
+    # Leave room to fade a ringing note when the mix already cuts away its release.
+    release = min(old.audible_outgoing_trim, ctx.segue.quiet_tail)
+    if plan.style is TransitionStyle.BLEND and alt.crossfade_duration < 2 * release:
+        return False
+    cue, start = plan.fadein_trim_start or 0.0, alt.fadein_trim_start or 0.0
+    # Keep the music going until the intro builds or its groove arrives.
+    required = max(ctx.segue.quiet_head, entry)
+    if start + alt.crossfade_duration < min(required, cue + plan.crossfade_duration):
+        return False
+    if alt.outgoing_end > plan.outgoing_end:
+        # A nearby downbeat can save the last bar of music. Allow a beat of
+        # drift on the local grid and keep the incoming phrase in place.
+        beat = 60.0 / ctx.outgoing.bpm
+        return (
+            plan.style in (TransitionStyle.BLEND, TransitionStyle.CUT)
+            and old.anchor_on_downbeat
+            and new.anchor_on_downbeat
+            and start == cue
+            and other.spec.bars * 2 >= winner.spec.bars
+            and alt.outgoing_end - plan.outgoing_end <= (ctx.outgoing.beats_per_bar + 1) * beat
+        )
+    if start == cue:
+        return True
+    # Move a cue only to restore a missed opening phrase on an unmatched transition.
+    if start > cue or plan.style is TransitionStyle.BLEND or not ctx.vocal_collision_reliable:
+        return False
+    vocals = ctx.vocal_in_scoring
+    return (
+        vocals is not None
+        and skipped_opening_vocals(ctx, start, cue) > VOCAL_PICKUP_SECONDS
+        and _covered_seconds(vocals.windows, 0.0, start)
+        <= VocalTruncationPolicy.max_truncated_vocal
+    )
+
+
+def _supports_handover(
+    plan: TransitionPlan, alt: TransitionPlan, ctx: TransitionContext, rise: float
+) -> bool:
+    """Check what would carry the music at an earlier handover."""
+    import numpy as np  # noqa: PLC0415
+
+    duration = alt.crossfade_duration
+    cue = plan.fadein_trim_start or 0.0
+    start = alt.fadein_trim_start or 0.0
+    original = cue + plan.crossfade_duration
+    finish = start + duration
+    if finish >= original:
+        return True
+
+    incoming = ctx.incoming
+    bar = incoming.beats_per_bar * 60.0 / incoming.bpm
+    # A loud opening can precede the groove by several bars.
+    if (
+        plan.style in (TransitionStyle.BLEND, TransitionStyle.CUT)
+        and finish + bar < ctx.natural_entry <= original + bar
+    ):
+        return False
+    if (
+        plan.style is TransitionStyle.FILTER_OUT
+        and start == cue
+        and _supports_last_line(plan, ctx, duration)
+    ):
+        return False
+    rms = incoming.analysis.rms_energy
+    length = incoming.analysis.duration
+    if not rms or not length:
+        return True
+    step = length / len(rms)
+    sustained = sustained_energy_floor(np.asarray(rms, dtype=np.float32))
+    exposed = rms[math.ceil((finish - duration / 3) / step) : int(original / step)]
+    if _exposes_quiet_bar(exposed, step, bar, sustained):
+        return False
+    # A loud pickup can be followed by a pause. Check the last third, when
+    # the outgoing gain is low, and the bar around the handover itself.
+    if _quiet_over(incoming.analysis, finish - duration / 3, finish):
+        assert ctx.segue is not None
+        tail = ctx.segue.quiet_tail if plan.style is TransitionStyle.SEGUE else 0.0
+        if finish - tail < rise:
+            return False
+        if _quiet_over(incoming.analysis, finish - bar / 2, finish + bar / 2) and not _quiet_over(
+            incoming.analysis, original - bar / 2, original + bar / 2
+        ):
+            return False
+    if plan.style is not TransitionStyle.BLEND:
+        return True
+
+    # Compare the same song at full gain, including the first beats it plays alone.
+    def level(at: float) -> float:
+        first = max(0, int((at - bar / 2) / step))
+        last = max(first + 1, int((at + bar / 2) / step))
+        return fmean(rms[first:last]) if first < len(rms) else 0.0
+
+    # A peak at the original handover need not hold up an already full-level intro.
+    return level(finish) >= min(sustained, MIX_OUT_ENERGY_FRACTION * level(original))
+
+
+def _exposes_quiet_bar(exposed: list[float], step: float, bar: float, sustained: float) -> bool:
+    """Look for a pause from half outgoing gain through the original handover."""
+    if len(exposed) * step < bar:
+        return False
+    floor = _PAUSE_FRACTION * sustained
+    run = 0
+    for level in exposed:
+        run = run + 1 if level < floor else 0
+        if run * step >= bar:
+            return True
+    return False
+
+
+def _supports_last_line(plan: TransitionPlan, ctx: TransitionContext, duration: float) -> bool:
+    """Keep a short filter sweep under a lone closing phrase that has room to finish."""
+    assert ctx.segue is not None
+    out, inc = ctx.vocal_out_scoring, ctx.vocal_in_scoring
+    if (
+        not ctx.vocal_collision_reliable
+        or not out
+        or not inc
+        or plan.crossfade_duration > SHORT_FADE_SECONDS
+    ):
+        return False
+    end = plan.outgoing_end
+    cue = plan.fadein_trim_start or 0.0
+    # A line that ends before the shorter sweep plays in full either way.
+    # When both tracks stay busy across the spectrum, let the clash score decide.
+    span = plan.crossfade_duration
+    tail = ctx.buffer_offset + end
+    return (
+        _covered_seconds(out.windows, end - duration, end) > VOCAL_PICKUP_SECONDS
+        and _covered_seconds(inc.windows, cue, cue + span) <= VOCAL_PICKUP_SECONDS
+        and (
+            out.last_end() <= end - VOCAL_PICKUP_SECONDS
+            or cue + duration / 3 < ctx.segue.quiet_head
+        )
+        and not (
+            _busy_across_bands(ctx.outgoing_profile, tail - span, tail)
+            and _busy_across_bands(ctx.incoming_profile, cue, cue + span)
+        )
+    )
+
+
+def _busy_across_bands(profile: BandProfile | None, start: float, end: float) -> bool:
+    """Check for sustained bass and treble across a sweep in media time."""
+    return (
+        profile is not None
+        and profile.reference["low"] > 0
+        and profile.reference["high"] > 0
+        and window_duty(profile, "low", start, end) > 0.5
+        and window_duty(profile, "high", start, end) >= 0.5
+    )
 
 
 def _suited(dressed: list[ScoredCandidate], ctx: TransitionContext) -> list[ScoredCandidate]:

@@ -139,7 +139,9 @@ CAUSES = (
     "QF: tempo",
     "QF: meter",
     "QF: beat_grid",
+    "QF: intro",
     "rejection -> rescue/fallback/handoff",
+    "blend: shorter rung preferred",
     "blend: longer rungs rejected",
     "blend: short top rung",
     "segue: shrunk for a clash",
@@ -274,7 +276,7 @@ class Replayer:
         row.update(_plan_facts(ctx, plan, self._passes))
         row.update(_vocal_facts(ctx, plan))
         row.update(_rhythm_facts(ctx, plan))
-        row["cause"] = _cause(row)
+        row["cause"] = _cause(row, self._passes[0])
         return row
 
 
@@ -765,7 +767,7 @@ def _bar_seconds(deck: Deck) -> float:
     return deck.beats_per_bar * 60.0 / deck.bpm
 
 
-def _cause(row: Row) -> str:
+def _cause(row: Row, main: _SelectionPass) -> str:
     """Name what kept the shipped fade as short as it is; meaningful for short fades only."""
     if row["shipped_via"] != "main":
         return "rejection -> rescue/fallback/handoff"
@@ -775,6 +777,13 @@ def _cause(row: Row) -> str:
         return "segue: short quiet material"
     if row["tier"] == "QUICK_FADE":
         return f"QF: {row['qf_trigger']}"
+    if any(
+        not entry.rejected
+        and entry.candidate.plan.style.name == "BLEND"
+        and entry.candidate.spec.bars > row["bars"]
+        for entry in main.scored
+    ):
+        return "blend: shorter rung preferred"
     if row["longer_rejected"]:
         return "blend: longer rungs rejected"
     return "blend: short top rung"
