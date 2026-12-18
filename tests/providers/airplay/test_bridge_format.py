@@ -63,6 +63,7 @@ from tests.providers.airplay.test_sendspin_bridge import (
     _transport,
     _written_stream,
 )
+from tests.providers.airplay.test_speaker import _home_theater, _stereo_pair
 from tests.providers.squeezelite.test_bridge_role import _sendspin_player, _track
 
 if TYPE_CHECKING:
@@ -258,6 +259,51 @@ async def test_the_role_reads_the_formats_of_its_player_at_each_session(
     assert not role.set_preferred_format(_pcm(48000, 24), AudioCodec.PCM)
     assert role.set_preferred_format(None)
     assert bridge.pcm_format == AIRPLAY_PCM_FORMAT
+
+
+@pytest.mark.parametrize(
+    ("toggle", "listed"),
+    [
+        (True, [(44100, 24), (48000, 24)]),
+        (False, [(44100, 16)]),
+        (None, [(44100, 16)]),
+    ],
+)
+async def test_the_bridge_of_a_set_lists_the_formats_of_its_homepods(
+    server: SendspinServer, toggle: bool | None, listed: list[tuple[int, int]]
+) -> None:
+    """A set plays through its bridge in what its HomePods take, along its 24-bit toggle."""
+    apple_tv, speaker, provider = _home_theater()
+    for device in (apple_tv, speaker):
+        device.advertised_audio_formats = ALAC_44100_24 | ALAC_48000_24
+    if toggle is not None:
+        provider.mass.config.set_protocol_value(apple_tv.protocol_id, CONF_ENABLE_HIRES, toggle)
+    provider.bridge_manager.bridge_client_id = get_bridge_client_id
+
+    _bridge, role = await _registered(server, apple_tv)
+
+    assert _listed(role) == listed
+    assert _plays(role) == (*listed[0], 2)
+
+
+async def test_the_bridge_of_a_stereo_pair_lists_the_formats_both_homepods_take(
+    server: SendspinServer,
+) -> None:
+    """A pair plays through its bridge in a format each of its HomePods takes, else 16-bit."""
+    pair, speaker, provider = _stereo_pair()
+    pair.advertised_audio_formats = ALAC_44100_24 | ALAC_48000_24
+    speaker.advertised_audio_formats = ALAC_44100_16 | ALAC_48000_24
+    provider.mass.config.set_protocol_value(pair.protocol_id, CONF_ENABLE_HIRES, True)
+    provider.bridge_manager.bridge_client_id = get_bridge_client_id
+
+    _bridge, role = await _registered(server, pair)
+
+    assert _listed(role) == [(48000, 24)]
+
+    pair.advertised_audio_formats = ALAC_44100_16 | ALAC_48000_24
+    speaker.advertised_audio_formats = ALAC_44100_24
+
+    assert _listed(role) == [(44100, 16)]
 
 
 @pytest.mark.parametrize(
