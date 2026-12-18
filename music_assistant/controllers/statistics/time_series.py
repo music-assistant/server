@@ -26,11 +26,13 @@ from music_assistant.constants import (
     DB_TABLE_TRACKS,
 )
 from music_assistant.controllers.statistics.base import (
+    OPEN_END_TIMESTAMP,
     _StatisticsBase,
     validate_statistics_limit,
 )
 from music_assistant.controllers.statistics.queries import (
     PLAY_HISTORY_EVENT_TYPE_SQL,
+    PLAY_HISTORY_EVENT_TYPES,
     TRACK_ARTISTS_CTE,
     TRACK_HISTORY_CTE,
 )
@@ -93,7 +95,7 @@ class TimeSeriesMixin(_StatisticsBase):
         buckets: dict[str, int] = {}
         if timezone != "UTC":
             async for local_time, count in self._iter_local_play_counts(
-                user_ids, cutoff_timestamp, timezone
+                user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, timezone
             ):
                 bucket = _bucket_key(local_time, granularity)
                 buckets[bucket] = buckets.get(bucket, 0) + count
@@ -113,6 +115,7 @@ class TimeSeriesMixin(_StatisticsBase):
                     FROM {DB_TABLE_PLAY_HISTORY}
                     WHERE userid IN :user_ids
                         AND timestamp >= :cutoff_timestamp
+                        AND timestamp < :end_timestamp
                         AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
                     GROUP BY bucket
                 )
@@ -123,6 +126,7 @@ class TimeSeriesMixin(_StatisticsBase):
             params = {
                 "user_ids": user_ids,
                 "cutoff_timestamp": cutoff_timestamp,
+                "end_timestamp": OPEN_END_TIMESTAMP,
             }
 
             rows = await self.mass.music.database.get_rows_from_query(query, params, limit=0)
@@ -162,48 +166,9 @@ class TimeSeriesMixin(_StatisticsBase):
             return []
 
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
-
-        if timezone != "UTC":
-            buckets: dict[tuple[int, int], int] = {}
-            async for local_time, count in self._iter_local_play_counts(
-                user_ids, cutoff_timestamp, timezone
-            ):
-                bucket = (local_time.weekday(), local_time.hour)
-                buckets[bucket] = buckets.get(bucket, 0) + count
-            return [
-                HeatmapPoint(hour=hour, weekday=weekday, value=count)
-                for (weekday, hour), count in sorted(buckets.items())
-            ]
-
-        query = f"""
-            SELECT
-                bucket % 24 AS hour,
-                (bucket / 24 + 3) % 7 AS weekday,
-                SUM(play_count) AS play_count
-            FROM (
-                SELECT CAST(timestamp AS INTEGER) / 3600 AS bucket,
-                    COUNT(*) AS play_count
-                FROM {DB_TABLE_PLAY_HISTORY}
-                WHERE userid IN :user_ids
-                    AND timestamp >= :cutoff_timestamp
-                    AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
-                GROUP BY bucket
-            )
-            GROUP BY hour, weekday
-            ORDER BY weekday, hour
-        """
-
-        params = {
-            "user_ids": user_ids,
-            "cutoff_timestamp": cutoff_timestamp,
-        }
-
-        rows = await self.mass.music.database.get_rows_from_query(query, params)
-
-        return [
-            HeatmapPoint(hour=row["hour"], weekday=row["weekday"], value=row["play_count"])
-            for row in rows
-        ]
+        return await self._get_listening_activity(
+            user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, timezone
+        )
 
     @api_command("statistics/listening_time", required_scope=Scope.LIBRARY_READ)
     async def get_listening_time(
@@ -290,6 +255,7 @@ class TimeSeriesMixin(_StatisticsBase):
             "user_ids": user_ids,
             "media_type": MediaType.TRACK.value,
             "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": OPEN_END_TIMESTAMP,
         }
 
         rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
@@ -324,10 +290,63 @@ class TimeSeriesMixin(_StatisticsBase):
         )
         return result
 
+    async def _get_listening_activity(
+        self, user_ids: list[str], cutoff_timestamp: float, end_timestamp: float, timezone: str
+    ) -> list[HeatmapPoint]:
+        """Return the plays per local hour and weekday of the given users in [cutoff, end)."""
+        if timezone != "UTC":
+            buckets: dict[tuple[int, int], int] = {}
+            async for local_time, count in self._iter_local_play_counts(
+                user_ids, cutoff_timestamp, end_timestamp, timezone
+            ):
+                bucket = (local_time.weekday(), local_time.hour)
+                buckets[bucket] = buckets.get(bucket, 0) + count
+            return [
+                HeatmapPoint(hour=hour, weekday=weekday, value=count)
+                for (weekday, hour), count in sorted(buckets.items())
+            ]
+
+        query = f"""
+            SELECT
+                bucket % 24 AS hour,
+                (bucket / 24 + 3) % 7 AS weekday,
+                SUM(play_count) AS play_count
+            FROM (
+                SELECT CAST(timestamp AS INTEGER) / 3600 AS bucket,
+                    COUNT(*) AS play_count
+                FROM {DB_TABLE_PLAY_HISTORY}
+                WHERE userid IN :user_ids
+                    AND timestamp >= :cutoff_timestamp
+                    AND timestamp < :end_timestamp
+                    AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
+                GROUP BY bucket
+            )
+            GROUP BY hour, weekday
+            ORDER BY weekday, hour
+        """
+
+        params = {
+            "user_ids": user_ids,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": end_timestamp,
+        }
+
+        rows = await self.mass.music.database.get_rows_from_query(query, params)
+
+        return [
+            HeatmapPoint(hour=row["hour"], weekday=row["weekday"], value=row["play_count"])
+            for row in rows
+        ]
+
     async def _iter_local_play_counts(
-        self, user_ids: list[str], cutoff_timestamp: float, timezone: str
+        self,
+        user_ids: list[str],
+        cutoff_timestamp: float,
+        end_timestamp: float,
+        timezone: str,
+        media_types: tuple[str, ...] = PLAY_HISTORY_EVENT_TYPES,
     ) -> AsyncGenerator[tuple[datetime, int]]:
-        """Yield completed play counts with their local event time."""
+        """Yield completed play counts of the given media types with their local event time."""
         # Recorded-history zone offsets align to 15-minute UTC buckets; grouping first keeps
         # the per-play conversion out of Python and preserves local hour/day boundaries.
         query = f"""
@@ -335,12 +354,19 @@ class TimeSeriesMixin(_StatisticsBase):
             FROM {DB_TABLE_PLAY_HISTORY}
             WHERE userid IN :user_ids
                 AND timestamp >= :cutoff_timestamp
-                AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
+                AND timestamp < :end_timestamp
+                AND media_type IN :media_types
             GROUP BY bucket
         """
         zone = get_timezone(timezone)
         async for row in self.mass.music.database.iter_rows_from_query(
-            query, {"user_ids": user_ids, "cutoff_timestamp": cutoff_timestamp}
+            query,
+            {
+                "user_ids": user_ids,
+                "cutoff_timestamp": cutoff_timestamp,
+                "end_timestamp": end_timestamp,
+                "media_types": media_types,
+            },
         ):
             yield (
                 datetime.fromtimestamp(row["bucket"] * 900, UTC).astimezone(zone),
