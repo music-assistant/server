@@ -383,7 +383,7 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 | `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, and Sonos S1 speakers, which beep at a WAV file that ends short |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
-| `shows_stream_titles` | The titles of a radio station or a live source inside its stream (see [Titles in the Stream](#titles-in-the-stream)) | Sonos S1 and S2 speakers |
+| `shows_stream_titles` | The titles of a radio station or a live source inside its stream (see [Titles in the Stream](#titles-in-the-stream)) | Sonos S1 and S2 speakers, DLNA renderers |
 
 #### The Length of a Source
 
