@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 from music_assistant_models.enums import MediaType
@@ -322,19 +322,17 @@ async def test_search_skips_fuzzy_lookup_when_exact_results_fill_limit() -> None
 
 
 @pytest.mark.parametrize(
-    ("query", "artist_queries", "title_query"),
+    ("query", "artist_queries", "artist_name", "title_query"),
     [
-        ("21 Pilots - Blurryface", ["21 Pilots"], "Blurryface"),
-        ("Artist - Live - EP", ["Artist", "Artist - Live"], "EP"),
+        ("21 Pilots - Blurryface", ["21 Pilots"], "Twenty One Pilots", "Blurryface"),
+        ("Artist - Live - EP", ["Artist", "Artist - Live"], "Artist - Live", "EP"),
     ],
 )
 async def test_compound_search_resolves_artist_before_fuzzy_title_matching(
-    query: str, artist_queries: list[str], title_query: str
+    query: str, artist_queries: list[str], artist_name: str, title_query: str
 ) -> None:
     """Each spaced-dash boundary is validated through its related artist and title."""
-    artist = Artist(
-        item_id="42", provider="library", name="Twenty One Pilots", provider_mappings=set()
-    )
+    artist = Artist(item_id="42", provider="library", name=artist_name, provider_mappings=set())
     related_album = Album(
         item_id="related", provider="library", name="Fuzzy title", provider_mappings=set()
     )
@@ -342,7 +340,9 @@ async def test_compound_search_resolves_artist_before_fuzzy_title_matching(
     controller.media_type = MediaType.ALBUM
     controller.library_items = AsyncMock()
     controller.mass = Mock()
-    controller.mass.music.artists.search_library_items = AsyncMock(
+    artist_controller = controller.mass.music.artists
+    artist_controller.library_items = AsyncMock(return_value=[])
+    artist_controller.search_library_items = AsyncMock(
         side_effect=lambda value, *_args: [artist] if value == artist_queries[-1] else []
     )
     controller._search_library_items_by_artists = AsyncMock(
@@ -354,14 +354,88 @@ async def test_compound_search_resolves_artist_before_fuzzy_title_matching(
     results = await controller.search_library_items(query, 5)
 
     assert [item.item_id for item in results] == ["related"]
-    assert (
-        controller.mass.music.artists.search_library_items.await_args_list[-1].args[0]
-        == (artist_queries[-1])
-    )
+    assert artist_controller.search_library_items.await_args_list[-1].args[0] == artist_queries[-1]
     assert any(
         call.args[0] == title_query and call.args[1] == [artist]
         for call in controller._search_library_items_by_artists.await_args_list
     )
+    controller.library_items.assert_not_awaited()
+
+
+async def test_compound_search_uses_literal_artist_matches_only() -> None:
+    """A fuzzy partial artist cannot contribute unrelated title matches beside a literal match."""
+    coldplay = Artist(
+        item_id="coldplay", provider="library", name="Coldplay", provider_mappings=set()
+    )
+    cold = Artist(item_id="cold", provider="library", name="Cold", provider_mappings=set())
+    related_track = Track(
+        item_id="track", provider="library", name="Yellow", provider_mappings=set()
+    )
+    controller = cast("Any", TracksController.__new__(TracksController))
+    controller.media_type = MediaType.TRACK
+    controller.library_items = AsyncMock()
+    controller.mass = Mock()
+    artist_controller = controller.mass.music.artists
+    artist_controller.library_items = AsyncMock(return_value=[coldplay])
+    artist_controller.search_library_items = AsyncMock(return_value=[coldplay, cold])
+    controller._search_library_items_by_artists = AsyncMock(return_value=[related_track])
+
+    results = await controller.search_library_items("Coldplay - Yellow", 5)
+
+    assert results == [related_track]
+    artist_controller.library_items.assert_awaited_once_with(
+        search="Coldplay", limit=5, provider=None, summary=False
+    )
+    artist_controller.search_library_items.assert_not_awaited()
+    controller._search_library_items_by_artists.assert_awaited_once_with(
+        "Yellow", [coldplay], 5, None
+    )
+
+
+async def test_compound_search_prefers_longest_artist_prefix() -> None:
+    """The longest artist prefix is tried first and takes priority when it has title matches."""
+    artist = Artist(item_id="artist", provider="library", name="Artist", provider_mappings=set())
+    live_artist = Artist(
+        item_id="live-artist", provider="library", name="Artist - Live", provider_mappings=set()
+    )
+    intended_album = Album(
+        item_id="intended", provider="library", name="EP", provider_mappings=set()
+    )
+    ambiguous_album = Album(
+        item_id="ambiguous", provider="library", name="Live - EP", provider_mappings=set()
+    )
+    controller = cast("Any", AlbumsController.__new__(AlbumsController))
+    controller.media_type = MediaType.ALBUM
+    controller.library_items = AsyncMock()
+    controller.mass = Mock()
+    artist_controller = controller.mass.music.artists
+    artist_controller.library_items = AsyncMock(
+        side_effect=lambda *, search, **_kwargs: {
+            "Artist": [artist],
+            "Artist - Live": [live_artist],
+        }[search]
+    )
+    artist_controller.search_library_items = AsyncMock()
+    controller._search_library_items_by_artists = AsyncMock(
+        side_effect=lambda title, matched, *_args: (
+            [intended_album]
+            if title == "EP" and matched == [live_artist]
+            else [ambiguous_album]
+            if title == "Live - EP" and matched == [artist]
+            else []
+        )
+    )
+
+    results = await controller.search_library_items("Artist - Live - EP", 5)
+
+    assert results == [intended_album]
+    assert controller._search_library_items_by_artists.await_args_list == [
+        call("EP", [live_artist], 5, None)
+    ]
+    artist_controller.library_items.assert_awaited_once_with(
+        search="Artist - Live", limit=5, provider=None, summary=False
+    )
+    artist_controller.search_library_items.assert_not_awaited()
     controller.library_items.assert_not_awaited()
 
 
@@ -533,13 +607,18 @@ async def test_track_artist_title_search_resolves_artist_before_title_lookup() -
     controller.media_type = MediaType.TRACK
     controller.db_table = "tracks"
     controller.mass = Mock()
-    controller.mass.music.artists.search_library_items = AsyncMock(return_value=[])
+    artist_controller = controller.mass.music.artists
+    artist_controller.library_items = AsyncMock(return_value=[])
+    artist_controller.search_library_items = AsyncMock(return_value=[])
     controller._search_library_items_by_artists = AsyncMock(return_value=[])
     controller.library_items = AsyncMock(return_value=[])
 
     assert await controller.search_library_items("Coldplay - Yellow", 5) == []
 
-    controller.mass.music.artists.search_library_items.assert_awaited_once_with("Coldplay", 5, None)
+    artist_controller.library_items.assert_awaited_once_with(
+        search="Coldplay", limit=5, provider=None, summary=False
+    )
+    artist_controller.search_library_items.assert_awaited_once_with("Coldplay", 25, None)
     controller._search_library_items_by_artists.assert_awaited_once_with("Yellow", [], 5, None)
     controller.library_items.assert_awaited_once_with(
         search="Coldplay - Yellow", limit=5, provider=None, summary=False

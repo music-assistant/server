@@ -951,23 +951,45 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 separators.append(separator_index)
                 search_from = separator_index + 3
             matches: dict[str, ItemCls] = {}
-            for separator_index in separators:
+            for separator_index in reversed(separators):
                 if len(matches) >= limit:
                     break
                 artist_query = search_query[:separator_index].strip()
                 title_query = search_query[separator_index + 3 :].strip()
                 if not artist_query or not title_query:
                     continue
-                artists = await self.mass.music.artists.search_library_items(
-                    artist_query, limit, provider_filter
+                artist_controller = self.mass.music.artists
+                artists = await artist_controller.library_items(
+                    search=artist_query,
+                    limit=limit,
+                    provider=provider_filter,
+                    summary=False,
                 )
+                if not artists:
+                    artist_search_limit = min(max(limit, 25), MAX_FUZZY_SEARCH_CANDIDATES)
+                    artist_candidates = await artist_controller.search_library_items(
+                        artist_query, artist_search_limit, provider_filter
+                    )
+                    fuzzy_artists = await asyncio.to_thread(
+                        fuzzy_search_items,
+                        artist_query,
+                        artist_candidates,
+                        limit,
+                        normalize_numbers=True,
+                        whole_name_match=True,
+                        score_cutoff=80,
+                    )
+                    artists = [artist for artist in fuzzy_artists if isinstance(artist, Artist)]
                 artist_matches = [artist for artist in artists if isinstance(artist, Artist)]
-                for item in await self._search_library_items_by_artists(
+                related_items = await self._search_library_items_by_artists(
                     title_query, artist_matches, limit - len(matches), provider_filter
-                ):
+                )
+                for item in related_items:
                     matches.setdefault(item.item_id, item)
                     if len(matches) >= limit:
                         break
+                if related_items:
+                    break
             if not matches:
                 return await self.library_items(
                     search=search_query,
