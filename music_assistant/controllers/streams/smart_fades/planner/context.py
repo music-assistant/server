@@ -151,10 +151,8 @@ class TransitionContext:
     # the kick-folded, downbeat-snapped anchor: the tier keyed on it, and it is
     # where a candidate with no explicit anchor cues the tail
     default_anchor: float
-    # the pure full-band mix-out anchor, kept as a diagnostic fact only: no
-    # generator anchors here (a full-band variant would defeat the kick fold;
-    # trim-closing may still anchor later when >=8s of audible tail would
-    # otherwise be stranded)
+    # The full-band anchor estimates when the outgoing music stops masking a
+    # new vocal. Generators still use the kick-aware default anchor.
     mix_out_anchor: float | None
     kick_anchor: float | None
     fade_onset: float | None

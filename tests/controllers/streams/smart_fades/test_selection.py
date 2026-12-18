@@ -582,6 +582,21 @@ class TestOverlapChoice:
             is late
         )
 
+    def test_recovering_a_pickup_cannot_leave_the_cut_in_a_pause(self) -> None:
+        """An earlier cue can expose silence even when the fade length stays the same."""
+        ctx = dataclasses.replace(
+            _overlap_context(),
+            tier=TransitionTier.QUICK_FADE,
+            vocal_in_scoring=VocalMask([(0.1, 2.0)]),
+            natural_entry=7.0,
+        )
+        ctx.incoming.analysis.duration = 60.0
+        ctx.incoming.analysis.rms_energy = [1.0] * 2 + [0.0] * 5 + [1.0] * 53
+        late = build_test_candidate(duration=4.0, fade_end=45.0, fadein_trim=3.5, tier=ctx.tier)
+        early = build_test_candidate(duration=4.0, fade_end=45.0, fadein_trim=0.0, tier=ctx.tier)
+
+        assert _pick(ctx, late, early).candidate is late
+
     @pytest.mark.parametrize(
         ("phrase", "cue", "restore"),
         [((1.85, 5.0), 2.6, True), ((0.1, 1.9), 2.6, False), ((0.1, 5.0), 1.8, False)],
@@ -727,6 +742,19 @@ class TestOverlapChoice:
         ctx.incoming.analysis.duration = 60.0
         ctx.incoming.analysis.rms_energy = [0.2] * 2 + [0.5] * 3 + [0.2] * 8 + [1.0] * 47
         long, short = _segue(15.0), _segue(9.0)
+
+        assert _pick(ctx, long, short).candidate is long
+
+    def test_segue_keeps_its_support_through_a_break_with_no_groove(self) -> None:
+        """The first few notes and a later rise can both fall inside the shorter segue."""
+        ctx = dataclasses.replace(
+            _overlap_context("F#"),
+            tier=TransitionTier.QUICK_FADE,
+            segue=SegueFacts(quiet_tail=4.0, quiet_head=2.0, snapped_out=True, overlap=6.0),
+        )
+        ctx.incoming.analysis.duration = 60.0
+        ctx.incoming.analysis.rms_energy = [0.1] * 2 + [0.5] * 2 + [0.02] * 6 + [1.0] * 50
+        long, short = _segue(15.0), _segue(11.0)
 
         assert _pick(ctx, long, short).candidate is long
 

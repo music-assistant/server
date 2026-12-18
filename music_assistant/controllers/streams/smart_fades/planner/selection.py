@@ -338,29 +338,45 @@ def _comparable_overlap(
 def _supports_handover(
     plan: TransitionPlan, alt: TransitionPlan, ctx: TransitionContext, rise: float
 ) -> bool:
-    """Check what would carry the music at the end of a shorter overlap."""
+    """Check what would carry the music at an earlier handover."""
     duration = alt.crossfade_duration
-    if duration >= plan.crossfade_duration:
-        return True
     cue = plan.fadein_trim_start or 0.0
     start = alt.fadein_trim_start or 0.0
     original = cue + plan.crossfade_duration
     finish = start + duration
-    if plan.style is TransitionStyle.SEGUE:
-        return finish >= rise or not _quiet_over(
-            ctx.incoming.analysis, finish - duration / 3, finish
-        )
-    if plan.style is TransitionStyle.FILTER_OUT:
-        return start != cue or not _supports_last_line(plan, ctx, start + duration / 3)
+    if finish >= original:
+        return True
 
     incoming = ctx.incoming
     bar = incoming.beats_per_bar * 60.0 / incoming.bpm
     # A loud opening can precede the groove by several bars.
-    if finish + bar < ctx.natural_entry <= original + bar:
+    if (
+        plan.style in (TransitionStyle.BLEND, TransitionStyle.CUT)
+        and finish + bar < ctx.natural_entry <= original + bar
+    ):
+        return False
+    if (
+        plan.style is TransitionStyle.FILTER_OUT
+        and start == cue
+        and _supports_last_line(plan, ctx, start + duration / 3)
+    ):
         return False
     rms = incoming.analysis.rms_energy
     length = incoming.analysis.duration
-    if plan.style is not TransitionStyle.BLEND or not rms or not length:
+    if not rms or not length:
+        return True
+    # A loud pickup can be followed by a pause. Check the last third, when
+    # the outgoing gain is low, and the bar around the handover itself.
+    if _quiet_over(incoming.analysis, finish - duration / 3, finish):
+        assert ctx.segue is not None
+        tail = ctx.segue.quiet_tail if plan.style is TransitionStyle.SEGUE else 0.0
+        if finish - tail < rise:
+            return False
+        if _quiet_over(incoming.analysis, finish - bar / 2, finish + bar / 2) and not _quiet_over(
+            incoming.analysis, original - bar / 2, original + bar / 2
+        ):
+            return False
+    if plan.style is not TransitionStyle.BLEND:
         return True
 
     # Compare the same song at full gain, including the first beats it plays alone.
