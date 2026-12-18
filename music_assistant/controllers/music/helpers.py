@@ -312,7 +312,7 @@ def normalize_number_words(value: str) -> str:
                 index += 1
 
             if not has_hundred:
-                return "".join(str(number) for number in values)
+                return "".join(str(number) for number in values) or "0"
 
             group_value = 0
             for number in values:
@@ -322,16 +322,26 @@ def normalize_number_words(value: str) -> str:
                     group_value += number
             return str(group_value)
 
-        digits = ""
+        if not any(word in _NUMBER_WORD_SCALES or word == "hundred" for word in number_words):
+            return normalize_group(number_words)
+
+        total = 0
         group_words: list[str] = []
+        has_scale = False
         for word in number_words:
             if word not in _NUMBER_WORD_SCALES:
                 group_words.append(word)
                 continue
-            group_digits = normalize_group(group_words) or "1"
-            digits += group_digits + "0" * (len(str(_NUMBER_WORD_SCALES[word])) - 1)
+            total += int(normalize_group(group_words or ["one"])) * _NUMBER_WORD_SCALES[word]
             group_words = []
-        return digits + normalize_group(group_words)
+            has_scale = True
+        if (
+            has_scale
+            and len(group_words) > 1
+            and all(word == "zero" or word in _NUMBER_WORD_UNITS for word in group_words)
+        ):
+            return f"{total}{''.join(str(_NUMBER_WORD_VALUES[word]) for word in group_words)}"
+        return str(total + int(normalize_group(group_words)))
 
     return _NUMBER_WORD_PATTERN.sub(replace_number_words, value)
 

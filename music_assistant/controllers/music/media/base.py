@@ -985,7 +985,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
         if len(exact_items) >= limit:
             return exact_items
-        normalize_numbers = self.media_type in (MediaType.ARTIST, MediaType.ALBUM)
+        normalize_numbers = self.media_type in (MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK)
         candidate_terms = [search_query]
         if not exact_items and normalize_numbers:
             candidate_terms.extend(number_search_variants(search_query))

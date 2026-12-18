@@ -134,6 +134,7 @@ def test_fuzzy_search_supports_typos_and_number_forms() -> None:
         ("five seconds of summer", "5 Seconds of Summer", True),
         ("blink one eighty two", "Blink 182", True),
         ("blink one", "Blink-182", True),
+        ("nineteen seventy", "1970", True),
     )
     for query, name, normalize_numbers in examples:
         artist = Artist(item_id="1", provider="library", name=name, provider_mappings=set())
@@ -189,6 +190,8 @@ def test_number_search_variants_cover_both_directions() -> None:
         ("nineteen sixty nine", "1969"),
         ("nineteen fourteen", "1914"),
         ("nineteen sixty four", "1964"),
+        ("zero zero seven", "007"),
+        ("two thousand seventeen", "2017"),
         ("one eightytwo", "182"),
         ("one eighty-two", "182"),
         ("one two thousand", "12000"),
@@ -196,13 +199,16 @@ def test_number_search_variants_cover_both_directions() -> None:
         ("one hundred twenty three", "123"),
         ("one hundred eighty two", "182"),
         ("one hundred eighty two thousand", "182000"),
-        ("one hundred twenty three thousand four", "1230004"),
-        ("one thousand two hundred three", "1000203"),
+        ("one hundred twenty three thousand four", "123004"),
+        ("one thousand two hundred three", "1203"),
+        ("one million six thousand eight hundred seventy two", "1006872"),
+        ("one million six eight seven two", "10000006872"),
+        ("one million zero six eight seven two", "100000006872"),
         (
             "one million two thousand three",
-            "100000020003",
+            "1002003",
         ),
-        ("one billion two million three thousand four", "1000000000200000030004"),
+        ("one billion two million three thousand four", "1002003004"),
         ("one trillion", "1000000000000"),
     ],
 )
@@ -540,24 +546,26 @@ async def test_track_artist_title_search_resolves_artist_before_title_lookup() -
     )
 
 
-async def test_number_variants_are_not_added_for_track_search() -> None:
-    """Only artist and album matching adds number-normalized candidate terms."""
+async def test_spoken_year_search_matches_numeric_track_title() -> None:
+    """Spoken year queries add digit candidates and normalize track names for scoring."""
     controller = cast("Any", TracksController.__new__(TracksController))
     controller.media_type = MediaType.TRACK
     controller.db_table = "tracks"
-    candidate = Track(
-        item_id="1", provider="library", name="Twenty One Pilots", provider_mappings=set()
-    )
+    candidate = Track(item_id="1", provider="library", name="1970", provider_mappings=set())
     controller.library_items = AsyncMock(return_value=[])
     controller.get_library_items_by_query = AsyncMock(return_value=[candidate])
-    controller.get_library_item = AsyncMock(return_value=candidate)
+    controller._get_library_items_by_ids = AsyncMock(return_value=[candidate])
     controller._ensure_provider_filter = Mock(return_value=None)
     controller.listing_filter = Mock(return_value=[])
-    controller.mass = Mock()
-    controller.mass.music.artists.search_library_items = AsyncMock(return_value=[])
     clause_builder = Mock(return_value="candidate_clause")
+    fuzzy_search = Mock(return_value=[candidate])
 
-    with patch("music_assistant.controllers.music.media.base.fuzzy_search_clause", clause_builder):
-        await controller.search_library_items("21 pilots", 5)
+    with (
+        patch("music_assistant.controllers.music.media.base.fuzzy_search_clause", clause_builder),
+        patch("music_assistant.controllers.music.media.base.fuzzy_search_items", fuzzy_search),
+    ):
+        results = await controller.search_library_items("nineteen seventy", 5)
 
-    assert clause_builder.call_args.args[1] == ["21 pilots"]
+    assert results == [candidate]
+    assert clause_builder.call_args.args[1] == ["nineteen seventy", "1970"]
+    assert fuzzy_search.call_args.kwargs["normalize_numbers"] is True
