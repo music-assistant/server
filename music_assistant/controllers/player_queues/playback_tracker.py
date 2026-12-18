@@ -31,6 +31,7 @@ from music_assistant_models.media_items import (
     Audiobook,
     ItemMapping,
     MediaItemType,
+    Playlist,
     PodcastEpisode,
 )
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
@@ -64,9 +65,10 @@ from music_assistant.controllers.streams.inband_titles import apply_heard_inband
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
     set_impersonated_user,
+    user_auth_context,
 )
 from music_assistant.helpers.compare import compare_item_ids
-from music_assistant.helpers.provider_access import exact_provider
+from music_assistant.helpers.provider_access import exact_provider, playback_user_or_stand_in
 from music_assistant.helpers.util import get_changed_keys, percentage
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player import Player
@@ -774,6 +776,33 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     if queue_data.userid
                     else None
                 )
+                if isinstance(dynamic_source, Playlist):
+                    with user_auth_context(playback_user_or_stand_in(playback_user)):
+                        album_result = await self._append_dynamic_album(
+                            queue.queue_id, dynamic_source
+                        )
+                    if album_result is not None:
+                        set_current_user(playback_user)
+                        set_impersonated_user(None)
+                        if not await self._still_at_its_end(queue, queue_data, session_id):
+                            return True
+                        if (
+                            album_result
+                            and queue.current_index is not None
+                            and (
+                                next_item := self.get_next_item(queue.queue_id, queue.current_index)
+                            )
+                            and (
+                                next_index := self.index_by_id(
+                                    queue.queue_id, next_item.queue_item_id
+                                )
+                            )
+                            is not None
+                        ):
+                            with self.mass.players.without_member_power_on():
+                                await self.play_index(queue.queue_id, next_index)
+                            return True
+                        return False
                 set_current_user(playback_user)
                 # the refill runs as the owner, not as a user the scheduling call impersonated
                 set_impersonated_user(None)

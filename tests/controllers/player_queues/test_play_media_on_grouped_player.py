@@ -203,6 +203,7 @@ class _Setup:
         ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
         ctrl.logger = Mock()
         ctrl.mass = mass
+        ctrl.mass.music.playlists.has_dynamic_album_feed = AsyncMock(return_value=False)
         ctrl._queue_data = {
             queue_id: PlayerQueueData(
                 queue=PlayerQueue(
@@ -230,6 +231,7 @@ class _Setup:
         ctrl._smart_shuffle = Mock()
         ctrl._smart_shuffle.is_enabled = Mock(return_value=False)
         ctrl._media_resolver = Mock()
+        ctrl._media_resolver.get_dynamic_album_items = AsyncMock(return_value=None)
         ctrl._media_resolver._resolve_media_items = AsyncMock(
             side_effect=lambda media_item, *_args, **_kwargs: [ResolvedItem(media_item)]
         )

@@ -611,7 +611,7 @@ class PlayerQueuesController(
         :param queue: The queue to evaluate.
         """
         if queue.is_dynamic:
-            return True
+            return queue.shuffle_enabled
         return queue.shuffle_enabled and self._smart_shuffle.is_enabled(queue.queue_id)
 
     @api_command(

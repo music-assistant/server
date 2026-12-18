@@ -289,6 +289,21 @@ async def test_an_album_plays_in_the_order_its_listing_shows(
     assert _ids(played) == _ids(listed) == expected
 
 
+async def test_default_album_playback_preserves_disc_order_and_origin(
+    mass: MusicAssistant,
+) -> None:
+    """Default album playback keeps disc order and attributes every track to the album."""
+    album = _album()
+
+    played = await _resolver(mass)._resolve_media_items(album)
+
+    assert _ids(played) == ["a1", "a2", "a4", "a3"]
+    assert all(
+        item.origin is not None and item.origin.container == ItemMapping.from_item(album)
+        for item in played
+    )
+
+
 @pytest.mark.parametrize(
     ("keep_preceding_items", "expected"),
     [(False, ["p4", "p1", "p3"]), (True, ["p4", "p1", "p3", "p2"])],

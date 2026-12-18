@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     from music_assistant_models.enums import QueueOption
-    from music_assistant_models.media_items import MediaItemType
+    from music_assistant_models.media_items import MediaItemType, Playlist
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
@@ -142,3 +142,4 @@ class _PlayerQueuesBase(CoreController):
         # implemented on QueueLoaderMixin; declared here for the cross-mixin call in PlaybackTracker
         def _apply_probed_duration(self, queue_item: QueueItem) -> None: ...
         async def _fill_dynamic_tracks(self, queue_id: str) -> None: ...
+        async def _append_dynamic_album(self, queue_id: str, playlist: Playlist) -> bool | None: ...

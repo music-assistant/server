@@ -102,6 +102,27 @@ class MediaCatalogMixin(Provider):
         """
         raise NotImplementedError
 
+    async def has_dynamic_playlist_album_feed(self, prov_playlist_id: str) -> bool:
+        """
+        Return whether a dynamic playlist selects whole albums instead of individual tracks.
+
+        This must not advance the playlist's selection.
+
+        :param prov_playlist_id: Provider-scoped dynamic playlist id.
+        """
+        return False
+
+    async def get_dynamic_playlist_album(self, prov_playlist_id: str) -> Album | None:
+        """
+        Return the next album selected by a dynamic playlist, or None if none is available.
+
+        Only called for playlists whose album feed is enabled. Each call makes a fresh
+        selection; failures must be raised rather than returned as an empty selection.
+
+        :param prov_playlist_id: Provider-scoped dynamic playlist id.
+        """
+        raise NotImplementedError
+
     async def get_radio(self, prov_radio_id: str) -> Radio:
         """
         Return full details of a single radio station owned by this provider.

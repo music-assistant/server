@@ -200,6 +200,42 @@ async def test_a_library_track_in_a_playlist_is_not_pinned() -> None:
     assert _pin(resolved[0]) == (None, None)
 
 
+async def test_dynamic_album_feed_uses_normal_album_resolution() -> None:
+    """A selected album is resolved with the queue and user that will play it."""
+    resolver = _resolver()
+    playlist = _playlist("builtin")
+    playlist.is_dynamic = True
+    album = _album()
+    resolved = [ResolvedItem(_track("t1", TIDAL))]
+    with (
+        patch.object(
+            resolver.mass.music.playlists,
+            "dynamic_album",
+            new_callable=AsyncMock,
+            return_value=(True, album),
+        ),
+        patch.object(resolver, "_resolve_media_items", return_value=resolved) as resolve,
+    ):
+        assert (
+            await resolver.get_dynamic_album_items(playlist, userid="u1", queue_id="q1") == resolved
+        )
+        resolve.assert_awaited_once_with(album, userid="u1", queue_id="q1")
+
+
+async def test_dynamic_album_feed_keeps_track_and_empty_feeds_distinct() -> None:
+    """A track feed does not select an album; an empty album feed resolves to an empty batch."""
+    resolver = _resolver()
+    playlist = _playlist("builtin")
+    playlist.is_dynamic = True
+    with patch.object(
+        resolver.mass.music.playlists, "dynamic_album", new_callable=AsyncMock
+    ) as feed:
+        feed.return_value = (False, None)
+        assert await resolver.get_dynamic_album_items(playlist, userid=None, queue_id="q1") is None
+        feed.return_value = (True, None)
+        assert await resolver.get_dynamic_album_items(playlist, userid=None, queue_id="q1") == []
+
+
 @pytest.fixture(name="loaded_sources")
 async def loaded_sources_fixture() -> AsyncGenerator[None]:
     """Load the album's sources, so its tracks are available to play."""
@@ -303,6 +339,31 @@ def _in_library_album() -> Album:
     for mapping in album.provider_mappings:
         mapping.in_library = True
     return album
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_dynamic_album_feed_preserves_album_origin_and_source() -> None:
+    """A selected album uses the ordinary album playback path and source selection."""
+    tracks = [_track("t1", TIDAL), _track("t2", TIDAL)]
+    resolver = _album_resolver(mapped_album_listing(tracks))
+    album = _album(TIDAL)
+    playlist = _playlist("builtin")
+    playlist.is_dynamic = True
+    with (
+        patch.object(
+            resolver.mass.music.playlists,
+            "dynamic_album",
+            new_callable=AsyncMock,
+            return_value=(True, album),
+        ),
+        _sources(),
+    ):
+        resolved = await resolver.get_dynamic_album_items(playlist, userid=None, queue_id="q1")
+
+    assert resolved is not None
+    assert [item.item for item in resolved] == tracks
+    assert [_container(item) for item in resolved] == [ItemMapping.from_item(album)] * 2
+    assert [_pin(item) for item in resolved] == [(TIDAL, "t1"), (TIDAL, "t2")]
 
 
 def _two_sources_and_a_bonus() -> AlbumListing:

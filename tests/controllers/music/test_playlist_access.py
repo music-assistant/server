@@ -27,6 +27,7 @@ from music_assistant_models.errors import (
     ProviderUnavailableError,
 )
 from music_assistant_models.media_items import (
+    Album,
     Genre,
     MediaItemImage,
     Playlist,
@@ -239,6 +240,65 @@ async def test_get_and_tracks_hide_a_playlist_the_caller_may_not_see(
             await playlists.tracks(item_id, provider)
         with _as_user(MEMBER), pytest.raises(MediaNotFoundError):
             _ = [x async for x in playlists.iter_tracks(item_id, provider)]
+
+
+async def test_dynamic_album_feed_resolves_library_id_and_checks_access(
+    playlists: PlaylistController,
+) -> None:
+    """Only a user allowed to see the playlist may request its album feed."""
+    playlist = _playlist("Album feed", PlaylistAccess(owner=OWNER.user_id))
+    playlist.is_dynamic = True
+    added = await _add(playlists, playlist)
+    provider_id = next(iter(added.provider_mappings)).item_id
+    album = Album(item_id="a1", provider="library", name="Album", provider_mappings=set())
+    provider = MagicMock()
+    provider.has_dynamic_playlist_album_feed = AsyncMock(return_value=True)
+    provider.get_dynamic_playlist_album = AsyncMock(return_value=album)
+
+    with (
+        patch.object(playlists, "_playlist_provider", return_value=provider) as lookup,
+        patch("music_assistant.controllers.music.media.base.exact_provider", return_value=provider),
+    ):
+        with _as_user(OWNER):
+            assert await playlists.has_dynamic_album_feed(added)
+            provider.get_dynamic_playlist_album.assert_not_awaited()
+            assert await playlists.dynamic_album(added) == (True, album)
+        assert provider.has_dynamic_playlist_album_feed.await_count == 2
+        provider.get_dynamic_playlist_album.assert_awaited_once_with(provider_id)
+        assert lookup.call_count == 2
+        lookup.assert_called_with("builtin", True)
+        with _as_user(MEMBER), pytest.raises(MediaNotFoundError):
+            await playlists.dynamic_album(added)
+
+
+async def test_dynamic_album_feed_distinguishes_modes_and_errors(
+    playlists: PlaylistController,
+) -> None:
+    """Track feeds, empty album feeds and provider failures stay distinct."""
+    playlist = _playlist("Album feed")
+    playlist.is_dynamic = True
+    album = Album(item_id="a1", provider="library", name="Album", provider_mappings=set())
+    provider = MagicMock()
+    mode = provider.has_dynamic_playlist_album_feed = AsyncMock()
+    feed = provider.get_dynamic_playlist_album = AsyncMock()
+    with patch.object(playlists, "_playlist_provider", return_value=provider), _as_user(None):
+        mode.return_value = False
+        assert not await playlists.has_dynamic_album_feed(playlist)
+        assert await playlists.dynamic_album(playlist) == (False, None)
+        feed.assert_not_awaited()
+        mode.return_value = True
+        assert await playlists.has_dynamic_album_feed(playlist)
+        feed.return_value = None
+        assert await playlists.dynamic_album(playlist) == (True, None)
+        feed.return_value = album
+        assert await playlists.dynamic_album(playlist) == (True, album)
+        feed.side_effect = ProviderUnavailableError("unavailable")
+        with pytest.raises(ProviderUnavailableError, match="unavailable"):
+            await playlists.dynamic_album(playlist)
+        playlist.is_dynamic = False
+        assert not await playlists.has_dynamic_album_feed(playlist)
+        with pytest.raises(InvalidDataError, match="Only dynamic playlists"):
+            await playlists.dynamic_album(playlist)
 
 
 async def test_internal_callers_see_every_playlist(playlists: PlaylistController) -> None:

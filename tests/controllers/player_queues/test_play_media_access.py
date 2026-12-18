@@ -75,6 +75,7 @@ def _controller() -> Any:
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
+    ctrl.mass.music.playlists.has_dynamic_album_feed = AsyncMock(return_value=False)
     ctrl.mass.players.get_player = Mock(
         return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
@@ -317,6 +318,13 @@ async def test_an_added_source_must_be_playable_for_the_queue_owner(
     )
     ctrl.mass.music.get_item = AsyncMock()
     rebuilt_as: list[User | None] = []
+    checked_as: list[User | None] = []
+
+    async def check_album_feed(_playlist: Playlist) -> bool:
+        checked_as.append(get_current_user())
+        return False
+
+    ctrl.mass.music.playlists.has_dynamic_album_feed.side_effect = check_album_feed
     ctrl._enter_dynamic_mode = AsyncMock(
         side_effect=lambda *_args: rebuilt_as.append(get_current_user())
     )
@@ -344,6 +352,8 @@ async def test_an_added_source_must_be_playable_for_the_queue_owner(
 
     assert (added in queue_data.source_items) is not refused
     assert queue_data.userid == USER_ID
+    if not dynamic_playlist:
+        assert checked_as == [listener]
     # the pool is built for the owner, not for the one adding
     assert rebuilt_as == ([] if refused else [listener])
 

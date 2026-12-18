@@ -12,6 +12,7 @@ the parts that must survive a restart; the wire model itself carries no cache lo
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -89,6 +90,8 @@ class PlayerQueueData:
     play_next_item_ids: set[str] = field(default_factory=set)
 
     # runtime-only fields below; not persisted, reset to these defaults on restart
+    album_refill_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    album_start_task: asyncio.Task[Any] | None = None
     prev_state: CompareState | None = None
     transitioning: bool = False
     # the queue's own play action runs (a skip, a seek, a resume, a replace, a play now): it

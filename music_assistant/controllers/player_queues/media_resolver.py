@@ -338,6 +338,25 @@ class MediaResolver:
             return [track for track in tracks if isinstance(track, Track)]
         return []
 
+    async def get_dynamic_album_items(
+        self, playlist: Playlist, *, userid: str | None, queue_id: str
+    ) -> list[ResolvedItem] | None:
+        """
+        Resolve the next album selected by a dynamic playlist for playback.
+
+        Return None for a track-based playlist or an empty list when no album is available.
+
+        :param playlist: The dynamic playlist to request an album from.
+        :param userid: The user the playback is attributed to.
+        :param queue_id: The queue the playback is requested for.
+        """
+        is_album_feed, album = await self.mass.music.playlists.dynamic_album(playlist)
+        if not is_album_feed:
+            return None
+        if album is None:
+            return []
+        return await self._resolve_media_items(album, userid=userid, queue_id=queue_id)
+
     async def get_playlist_tracks(
         self,
         playlist: Playlist,

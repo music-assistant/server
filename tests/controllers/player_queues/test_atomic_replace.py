@@ -68,6 +68,7 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
+    ctrl.mass.music.playlists.has_dynamic_album_feed = AsyncMock(return_value=False)
     ctrl.mass.players.get_player = Mock(
         return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
@@ -87,6 +88,7 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl._smart_shuffle = Mock()
     ctrl._smart_shuffle.is_enabled = Mock(return_value=False)
     ctrl._media_resolver = Mock()
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(return_value=None)
     ctrl._media_resolver._resolve_media_items = AsyncMock(
         side_effect=lambda *_a, **_kw: [ResolvedItem(_track(item_id)) for item_id in NEW_TRACKS]
     )
