@@ -805,8 +805,8 @@ class LocalFileSystemProvider(MusicProvider):
                     CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS.key
                 ):
                     # before the CUE companion filter: a CUE sheet's audio file counts as a track
-                    items_to_process = self._without_album_folder_playlists(
-                        items_to_process, cur_filenames
+                    items_to_process = await asyncio.to_thread(
+                        self._without_album_folder_playlists, items_to_process, cur_filenames
                     )
             # drop CUE companion audio: absorbed into CUE tracks and not tracked in
             # provider_mappings, so they would otherwise flag as changed every sync
