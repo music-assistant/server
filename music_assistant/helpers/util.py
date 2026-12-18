@@ -462,7 +462,7 @@ async def verify_cpu_supports_ml_inference() -> None:
         the required instructions.
     """
     if platform.machine().lower() not in ("x86_64", "amd64", "i386", "i686", "x86"):
-        # non-x86 (ARM) machines run quantized inference via QNNPACK instead of FBGEMM
+        # AVX2 and x86 VM CPU-passthrough faults apply only to x86 hosts
         return
     from music_assistant.helpers import _ml_inference_probe  # noqa: PLC0415
 
