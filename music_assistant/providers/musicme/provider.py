@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import re
 import time
 import urllib.parse
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-from aiohttp import ClientConnectionError, ClientResponseError
+from aiohttp import ClientResponseError
 from music_assistant_models.enums import (
     ContentType,
     ImageType,
@@ -57,7 +56,8 @@ from .constants import (
     DATASERVICE_BASE,
     PARTNER_ID,
     STREAM_BASE,
-    VALID_ID_RE,
+    STREAMABLE_FULL,
+    STREAMABLE_LIBRARY,
     WEB_BASE,
 )
 from .helpers import decrypt
@@ -72,6 +72,7 @@ class MusicMeProvider(MusicProvider):
     """Provider for the MusicMe streaming service."""
 
     _user_id: str | None = None
+    _is_library_account: bool = False
     http_session: aiohttp.ClientSession
     # on the class, so a wait MusicMe asked for still holds after a reload
     throttler = ThrottlerManager(rate_limit=1, period=1)
@@ -115,9 +116,6 @@ class MusicMeProvider(MusicProvider):
         """
         Perform search on MusicMe.
 
-        Uses a two-pass strategy: the dataservice API first (fast, popular matches),
-        then a web search fallback for niche queries.
-
         :param search_query: Search query.
         :param media_types: A list of media_types to include.
         :param limit: Number of items to return in the search (per type).
@@ -149,12 +147,6 @@ class MusicMeProvider(MusicProvider):
                     result.tracks = [
                         self._parse_track(t, available=True) for t in tracks if t.get("barcode")
                     ]
-
-        if not result.artists and not result.albums and not result.tracks:
-            self.logger.debug("API search empty, trying web search fallback")
-            web_result = await self._web_search_fallback(search_query, media_types, limit)
-            if web_result:
-                result = web_result
 
         return result
 
@@ -315,7 +307,6 @@ class MusicMeProvider(MusicProvider):
             raise MediaNotFoundError(msg)
         return self._parse_album(data["item"])
 
-    @use_cache(3600 * 24 * 30)
     async def get_track(self, prov_track_id: str) -> Track:
         """
         Get full track details by id.
@@ -323,13 +314,10 @@ class MusicMeProvider(MusicProvider):
         MusicMe doesn't have a single-track endpoint, so we fetch the parent album.
         """
         album_barcode = prov_track_id.split("-", maxsplit=1)[0]
-        data = await self._api_get(f"/album/{album_barcode}?resources=tracks")
-        if not data:
-            msg = f"Track {prov_track_id} not found"
-            raise MediaNotFoundError(msg)
-        for track_obj in data.get("results", {}).get("tracks", []):
-            if track_obj.get("barcode") == prov_track_id:
-                return self._parse_track(track_obj)
+        # from the cached album listing, which playing the album has usually loaded already
+        for track in await self.get_album_tracks(album_barcode):
+            if track.item_id == prov_track_id:
+                return track
         msg = f"Track {prov_track_id} not found in album {album_barcode}"
         raise MediaNotFoundError(msg)
 
@@ -347,9 +335,12 @@ class MusicMeProvider(MusicProvider):
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Get all album tracks for given album id."""
         data = await self._api_get(f"/album/{prov_album_id}?resources=tracks")
-        if not data:
-            return []
-        tracks = data.get("results", {}).get("tracks", [])
+        results = data.get("results") if data else None
+        tracks = results.get("tracks") if isinstance(results, dict) else None
+        if not isinstance(tracks, list):
+            # raised rather than returned, so the cache does not keep the album empty
+            msg = f"Album {prov_album_id} not found"
+            raise MediaNotFoundError(msg)
         return [self._parse_track(t) for t in tracks if t.get("barcode")]
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
@@ -365,7 +356,7 @@ class MusicMeProvider(MusicProvider):
             return []
         albums = data.get("results", {}).get("albums", [])
         streamable_barcodes = [
-            a["barcode"] for a in albums if a.get("barcode") and a.get("streamable", 0) == 2
+            a["barcode"] for a in albums if a.get("barcode") and self._is_streamable(a)
         ]
         album_results = await asyncio.gather(
             *(self._api_get(f"/album/{bc}?resources=tracks") for bc in streamable_barcodes)
@@ -375,7 +366,7 @@ class MusicMeProvider(MusicProvider):
             if not album_data:
                 continue
             for t in album_data.get("results", {}).get("tracks", []):
-                if t.get("barcode") and t.get("streamable", 0) == 2:
+                if t.get("barcode") and self._is_streamable(t):
                     top_tracks.append(self._parse_track(t))
                 if len(top_tracks) >= 20:
                     break
@@ -483,7 +474,7 @@ class MusicMeProvider(MusicProvider):
                     )
 
         for album_obj in data.get("results", {}).get("albums", []):
-            if album_obj.get("barcode") and album_obj.get("streamable", 0) == 2:
+            if album_obj.get("barcode") and self._is_streamable(album_obj):
                 results.append(self._parse_album(album_obj))
         return results
 
@@ -543,7 +534,7 @@ class MusicMeProvider(MusicProvider):
             raise MediaNotFoundError(msg)
         tracks = data.get("results", {}).get("tracks", [])
         for t in tracks:
-            if t.get("barcode") and t.get("streamable", 0) == 2:
+            if t.get("barcode") and self._is_streamable(t):
                 return str(t["barcode"])
         msg = f"No streamable tracks in radio {radio_id}"
         raise MediaNotFoundError(msg)
@@ -590,7 +581,7 @@ class MusicMeProvider(MusicProvider):
                     item_id=barcode,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
-                    available=album_obj.get("streamable", 0) == 2,
+                    available=self._is_streamable(album_obj),
                     audio_format=AudioFormat(
                         content_type=ContentType.MP4,
                         codec_type=ContentType.AAC,
@@ -627,7 +618,7 @@ class MusicMeProvider(MusicProvider):
         """
         barcode = str(track_obj.get("barcode", ""))
         if available is None:
-            available = track_obj.get("streamable", 0) == 2
+            available = self._is_streamable(track_obj)
         track = Track(
             item_id=barcode,
             provider=self.instance_id,
@@ -739,71 +730,6 @@ class MusicMeProvider(MusicProvider):
 
     # ---- private helpers ----
 
-    async def _web_search_fallback(
-        self,
-        search_query: str,
-        media_types: list[MediaType],
-        limit: int = 10,
-    ) -> SearchResults | None:
-        """
-        Fall back to MusicMe's PHP web search when the dataservice API returns nothing.
-
-        :param search_query: Search query.
-        :param media_types: A list of media_types to include.
-        :param limit: Number of items to return.
-        """
-        encoded = urllib.parse.quote_plus(search_query)
-        url = f"{WEB_BASE}/search.php?ambsearch={encoded}&mmz=all"
-
-        try:
-            async with self.http_session.get(url, allow_redirects=True) as resp:
-                if resp.status != 200:
-                    return None
-                raw_bytes = await resp.read()
-                content = raw_bytes.decode("latin-1", errors="replace")
-        except (ClientConnectionError, ClientResponseError) as err:
-            self.logger.debug("Web search fallback failed: %s", err)
-            return None
-
-        result = SearchResults()
-
-        match = re.search(r"window\.playerInit\s*=\s*(\{.*?\});", content, re.DOTALL)
-        if not match:
-            return None
-
-        player_init = json_loads(match.group(1))
-        content_on_load = player_init.get("contentOnLoad", {})
-        content_type = content_on_load.get("type", "")
-        content_id = content_on_load.get("id")
-
-        if not content_id or not VALID_ID_RE.match(str(content_id)):
-            return None
-
-        if content_type == "artist" and MediaType.ARTIST in media_types:
-            artist_data = await self._api_get(
-                f"/artist/{content_id}"
-                f"?resources=albums{{maxResults:{limit}}},related-artists{{maxResults:0}}"
-            )
-            if artist_data and "item" in artist_data:
-                result.artists = [self._parse_artist(artist_data["item"])]
-                if MediaType.ALBUM in media_types:
-                    albums = artist_data.get("results", {}).get("albums", [])
-                    result.albums = [self._parse_album(a) for a in albums if a.get("barcode")]
-
-        elif content_type == "album" and MediaType.ALBUM in media_types:
-            album_data = await self._api_get(f"/album/{content_id}?resources=tracks")
-            if album_data and "item" in album_data:
-                result.albums = [self._parse_album(album_data["item"])]
-                if MediaType.TRACK in media_types:
-                    tracks = album_data.get("results", {}).get("tracks", [])
-                    result.tracks = [
-                        self._parse_track(t)
-                        for t in tracks[:limit]
-                        if t.get("barcode") and t.get("streamable") == 2
-                    ]
-
-        return result if (result.artists or result.albums or result.tracks) else None
-
     async def _login(self) -> None:
         """Sign in to the MusicMe API and store the user id the other calls need."""
         # the API only reads the credentials from the query string
@@ -819,12 +745,26 @@ class MusicMeProvider(MusicProvider):
             raise ResourceTemporarilyUnavailable(msg)
         # a refusal holds no user, so nothing here can be taken for granted
         results = data.get("results")
-        user = results.get("user") if isinstance(results, dict) else None
+        if not isinstance(results, dict):
+            results = {}
+        user = results.get("user")
         if not isinstance(user, dict) or not user.get("id"):
             msg = f"MusicMe refused the sign-in: {data.get('message', 'no user in the response')}"
             raise LoginFailed(msg)
         self._user_id = str(user["id"])
+        self._is_library_account = bool(results.get("library"))
         self.logger.info("Successfully logged in to MusicMe")
+
+    def _is_streamable(self, item_obj: dict[str, Any]) -> bool:
+        """
+        Return whether the account may play an album or track in full.
+
+        :param item_obj: The album or track object from the MusicMe API.
+        """
+        streamable = item_obj.get("streamable")
+        return streamable == STREAMABLE_FULL or (
+            self._is_library_account and streamable == STREAMABLE_LIBRARY
+        )
 
     def _build_base_params(self) -> str:
         """Build the common query string for dataservice API calls."""
@@ -854,7 +794,7 @@ class MusicMeProvider(MusicProvider):
                     except ValueError, TypeError:
                         backoff = 10
                     raise RateLimited("Rate limited", backoff_time=backoff)
-                if response.status in (502, 503):
+                if response.status >= 500:
                     raise ResourceTemporarilyUnavailable(
                         "Server temporarily unavailable", backoff_time=30
                     )
@@ -937,7 +877,7 @@ class MusicMeProvider(MusicProvider):
         items: list[MediaItemType | ItemMapping | BrowseFolder] = [
             self._parse_album(album_obj)
             for album_obj in data.get("results", {}).get("albums", [])
-            if album_obj.get("barcode") and album_obj.get("streamable", 0) == 2
+            if album_obj.get("barcode") and self._is_streamable(album_obj)
         ]
         if not items:
             return None

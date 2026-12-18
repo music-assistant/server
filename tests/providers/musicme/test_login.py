@@ -31,6 +31,9 @@ from music_assistant.providers.musicme.provider import MusicMeProvider
 EMAIL = "someone+music@example.com"
 PASSWORD = "p&ss=w%rd #+é"
 SIGNED_IN = {"results": {"user": {"id": "0123456789abcdef"}}}
+LIBRARY_SIGNED_IN = {
+    "results": {"user": {"id": "0123456789abcdef"}, "library": {"id": 1, "name": "Library"}}
+}
 UNKNOWN_USER = {"code": 201, "type": "ResourceNotFound", "message": "User not found"}
 
 
@@ -92,6 +95,30 @@ async def test_sign_in_sends_the_credentials_unaltered(provider: MusicMeProvider
     assert url.query["password"] == PASSWORD
 
 
+@pytest.mark.parametrize(
+    ("signed_in", "streamable", "available"),
+    [
+        (SIGNED_IN, 0, False),
+        (SIGNED_IN, 1, False),
+        (SIGNED_IN, 2, True),
+        (LIBRARY_SIGNED_IN, 0, False),
+        (LIBRARY_SIGNED_IN, 1, True),
+        (LIBRARY_SIGNED_IN, 2, True),
+    ],
+)
+async def test_only_library_accounts_play_the_library_catalogue(
+    provider: MusicMeProvider, signed_in: dict[str, Any], streamable: int, available: bool
+) -> None:
+    """Test that what other accounts only get a sample of is available to a library account."""
+    await _init_provider(provider, _mock_session(body=_encrypt(signed_in)))
+
+    album = provider._parse_album({"barcode": "001", "name": "Album", "streamable": streamable})
+    track = provider._parse_track({"barcode": "001-01_01", "streamable": streamable})
+
+    assert album.available is available
+    assert track.available is available
+
+
 async def test_refused_sign_in_tells_why(provider: MusicMeProvider) -> None:
     """Test that a refused sign-in fails the login with the reason MusicMe gives."""
     session = _mock_session(body=_encrypt(UNKNOWN_USER))
@@ -146,6 +173,13 @@ async def test_rate_limit_outlives_a_reload(provider: MusicMeProvider) -> None:
         await _init_provider(provider, reloaded)
 
     reloaded.get.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [500, 502, 504, 520])
+async def test_server_error_is_temporary(provider: MusicMeProvider, status: int) -> None:
+    """Test that loading is retried when MusicMe has a server error."""
+    with pytest.raises(RetriesExhausted):
+        await _init_provider(provider, _mock_session(status=status))
 
 
 async def test_cancelled_sign_in_closes_the_session(provider: MusicMeProvider) -> None:
