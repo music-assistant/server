@@ -8,6 +8,7 @@ import logging
 import numpy as np
 import pytest
 
+from music_assistant.controllers.streams.smart_fades.bands import build_band_profile
 from music_assistant.controllers.streams.smart_fades.models import (
     Deck,
     TempoPlan,
@@ -30,7 +31,10 @@ from music_assistant.controllers.streams.smart_fades.planner.selection import (
 )
 from music_assistant.controllers.streams.smart_fades.vocal import VocalMask
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.planner_rig import build_test_candidate
+from tests.controllers.streams.smart_fades.planner_rig import (
+    analysis_with_bands,
+    build_test_candidate,
+)
 
 
 class _FixedPenaltyPolicy(Policy):
@@ -432,6 +436,28 @@ def _segue(seconds: float) -> Candidate:
     )
 
 
+def _filter_pair() -> tuple[Candidate, Candidate]:
+    long = build_test_candidate(
+        duration=8.0,
+        fade_end=45.0,
+        bars=4,
+        ideal=4,
+        tier=TransitionTier.QUICK_FADE,
+        style=TransitionStyle.FILTER_OUT,
+        rhythm_clash=1.3,
+    )
+    short = build_test_candidate(
+        duration=4.0,
+        fade_end=45.0,
+        bars=2,
+        ideal=4,
+        tier=TransitionTier.QUICK_FADE,
+        style=TransitionStyle.FILTER_OUT,
+        rhythm_clash=0.6,
+    )
+    return long, short
+
+
 def _pick(ctx: TransitionContext, *choices: Candidate) -> ScoredCandidate:
     result = CandidateSelector(default_policies(), logging.getLogger(__name__)).select(choices, ctx)
     assert result is not None
@@ -484,6 +510,19 @@ class TestOverlapChoice:
         assert _pick(ctx, long, short).candidate is long
         ctx.incoming.analysis.rms_energy = [0.3] * 60
         assert _pick(ctx, long, short).candidate is short
+
+    def test_blend_can_land_at_the_sustained_level_before_a_peak(self) -> None:
+        """A loud accent at the original handover need not bury a full-level opening."""
+        ctx = _overlap_context("F#")
+        ctx.incoming.analysis.duration = 60.0
+        ctx.incoming.analysis.rms_energy = [0.5] * 15 + [1.0] * 2 + [0.5] * 43
+        long = build_test_candidate(duration=16.0, fade_end=45.0)
+        short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4)
+
+        assert _pick(ctx, long, short).candidate is short
+
+        ctx.incoming.analysis.rms_energy[7:9] = [0.35, 0.35]
+        assert _pick(ctx, long, short).candidate is long
 
     def test_count_only_the_loud_part_of_a_distant_key_overlap(self) -> None:
         """Either track can be quiet for much of the overlap."""
@@ -631,24 +670,7 @@ class TestOverlapChoice:
             kick_out=((37.0, 45.0),),
         )
         cut = build_test_candidate(duration=8.0, fade_end=45.0, tier=ctx.tier, rhythm_clash=1.5)
-        long = build_test_candidate(
-            duration=8.0,
-            fade_end=45.0,
-            bars=4,
-            ideal=4,
-            tier=ctx.tier,
-            style=TransitionStyle.FILTER_OUT,
-            rhythm_clash=1.3,
-        )
-        short = build_test_candidate(
-            duration=4.0,
-            fade_end=45.0,
-            bars=2,
-            ideal=4,
-            tier=ctx.tier,
-            style=TransitionStyle.FILTER_OUT,
-            rhythm_clash=0.6,
-        )
+        long, short = _filter_pair()
 
         result = _pick(ctx, cut, long, short)
 
@@ -657,12 +679,12 @@ class TestOverlapChoice:
 
     @pytest.mark.parametrize(
         ("end", "quiet_head", "shorten"),
-        [(44.0, 0.0, False), (45.0, 0.0, True), (45.0, 1.5, False)],
+        [(41.0, 0.0, True), (44.0, 0.0, False), (45.0, 0.0, True), (45.0, 1.5, False)],
     )
     def test_short_filter_under_a_lone_closing_line(
         self, end: float, quiet_head: float, shorten: bool
     ) -> None:
-        """Keep a gradual sweep unless the singer and incoming music reach the handover."""
+        """Only a vocal that reaches the shorter sweep needs room to finish."""
         ctx = dataclasses.replace(
             _overlap_context(),
             tier=TransitionTier.QUICK_FADE,
@@ -674,26 +696,40 @@ class TestOverlapChoice:
                 quiet_tail=0.0, quiet_head=quiet_head, snapped_out=False, overlap=quiet_head
             ),
         )
-        long = build_test_candidate(
-            duration=8.0,
-            fade_end=45.0,
-            bars=4,
-            ideal=4,
-            tier=ctx.tier,
-            style=TransitionStyle.FILTER_OUT,
-            rhythm_clash=1.3,
-        )
-        short = build_test_candidate(
-            duration=4.0,
-            fade_end=45.0,
-            bars=2,
-            ideal=4,
-            tier=ctx.tier,
-            style=TransitionStyle.FILTER_OUT,
-            rhythm_clash=0.6,
-        )
+        long, short = _filter_pair()
 
         assert _pick(ctx, long, short).candidate is (short if shorten else long)
+
+    def test_a_lone_line_does_not_extend_two_busy_rhythms(self) -> None:
+        """Use the outgoing tail in media time and require evidence from both tracks."""
+        times = np.arange(1800) * 240.0 / 1800
+        ending = np.where(times >= 232.0, 0.5, np.where(times < 60.0, 0.0, 0.2))
+        opening = np.where(times < 8.0, 0.5, 0.1)
+        ctx = dataclasses.replace(
+            _overlap_context(),
+            buffer_offset=195.0,
+            tier=TransitionTier.QUICK_FADE,
+            vocal_out_scoring=VocalMask([(38.0, 44.0)]),
+            vocal_in_scoring=VocalMask([]),
+            kick_out=((37.0, 45.0),),
+            kick_in=((0.0, 8.0),),
+            outgoing_profile=build_band_profile(analysis_with_bands(ending, 0.1, 0.1, ending)),
+            incoming_profile=build_band_profile(analysis_with_bands(opening, 0.1, 0.1, opening)),
+        )
+        long, short = _filter_pair()
+
+        assert _pick(ctx, long, short).candidate is short
+
+        for low, high in (
+            (0.0, opening),
+            (opening, 0.0),
+            (opening, np.where(times < 8.0, 0.0, 0.1)),
+        ):
+            sparse = build_band_profile(analysis_with_bands(low, 0.1, 0.1, high))
+            assert (
+                _pick(dataclasses.replace(ctx, incoming_profile=sparse), long, short).candidate
+                is long
+            )
 
     def test_a_shorter_segue_must_still_cover_the_cut(self) -> None:
         """A clashing key cannot reopen a segue below the replacement floor."""
