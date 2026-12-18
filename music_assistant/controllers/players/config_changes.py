@@ -213,7 +213,12 @@ class ConfigChangesMixin(_PlayerControllerBase):
             return
         # in a task of its own, so a follow-up that replaces the one running this cannot cancel
         # it between stop and play
-        self.mass.call_later(0, self._restart_player_after_dsp_change, player_id)
+        self.mass.call_later(
+            0,
+            self._restart_player_after_dsp_change,
+            player_id,
+            self.get_playback_owner(player).stop_called,
+        )
 
     async def _restart_playback_after_config_change(
         self, player: Player, requires_restart: bool
@@ -360,20 +365,37 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 )
                 return
             player = self.get_player(player_id)
-            if player is None or player.playback_state != PlaybackState.PLAYING:
-                # a stop or pause that held the lock is not undone
+            queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+            if (
+                player is None
+                or player.playback_state != PlaybackState.PLAYING
+                or (queue_data is not None and queue_data.halted_by_command)
+            ):
+                # a stop or pause that held the lock is not undone, also while the player
+                # does not report the state it left yet
                 self.logger.debug(
                     "Not restarting queue %s after DSP change: it no longer plays", queue_id
                 )
                 return
             await self.mass.player_queues.resume(queue_id, False)
 
-    async def _restart_player_after_dsp_change(self, player_id: str) -> None:
-        """Stop and start a player without a queue to apply a DSP change, unless it stopped."""
+    async def _restart_player_after_dsp_change(self, player_id: str, stop_called: bool) -> None:
+        """
+        Stop and start a player without a queue to apply a DSP change, unless it stopped.
+
+        :param player_id: The player to restart.
+        :param stop_called: Whether a stop was called on the owner of its playback when the
+            restart was planned.
+        """
         # a running command (e.g. a stop) may end the playback meanwhile, which stays ended
         async with self.get_group_and_player_lock(player_id):
             player = self.get_player(player_id)
-            if player is None or player.playback_state != PlaybackState.PLAYING:
+            if (
+                player is None
+                or player.playback_state != PlaybackState.PLAYING
+                # a stop since, also while the player does not report the state it left yet
+                or (self.get_playback_owner(player).stop_called and not stop_called)
+            ):
                 self.logger.debug(
                     "Not restarting %s after DSP change: it no longer plays", player_id
                 )

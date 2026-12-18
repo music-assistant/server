@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -57,6 +58,7 @@ def _player(
     player.active_group = None
     player.active_source = player_id
     player.supported_features = set()
+    player.stop_called = False
     return player
 
 
@@ -318,12 +320,66 @@ class TestDspChangeRestart:
 
         # in a task of its own, which a later follow-up of the same player cannot cancel
         mock_mass.call_later.assert_called_once_with(
-            0, controller._restart_player_after_dsp_change, "player_1"
+            0, controller._restart_player_after_dsp_change, "player_1", False
         )
         stop, play = _stop_and_play(controller)
         stop.assert_not_awaited()
         _delay, target, *args = mock_mass.call_later.call_args.args
         await target(*args)
+        stop.assert_awaited_once_with("player_1")
+        play.assert_awaited_once_with("player_1")
+
+    async def test_a_stop_the_restart_waited_for_stays_while_the_player_reports_playing(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A stop of a player without a queue that held its lock is not undone."""
+        player = _player()
+        player.offline_by_power_control = False
+        controller = PlayerController(mock_mass)
+        mock_mass.players = controller
+        controller._players = {player.player_id: player}
+        controller.get_active_queue = MagicMock(return_value=None)  # type: ignore[method-assign]
+        play = AsyncMock()
+        controller.cmd_play = play  # type: ignore[method-assign]
+        stopping = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def _stop(_player_id: str) -> None:
+            player.stop_called = True
+            stopping.set()
+            await stopped.wait()
+
+        handle_stop = AsyncMock(side_effect=_stop)
+        controller._handle_cmd_stop = handle_stop  # type: ignore[method-assign]
+
+        stop = asyncio.create_task(controller.cmd_stop("player_1"))
+        await stopping.wait()
+        restart = asyncio.create_task(
+            controller._restart_player_after_dsp_change("player_1", False)
+        )
+        await asyncio.sleep(0)
+        stopped.set()
+        await asyncio.gather(stop, restart)
+
+        # the player reports the state the stop left it in only later
+        assert player.playback_state == PlaybackState.PLAYING
+        handle_stop.assert_awaited_once_with("player_1")
+        play.assert_not_awaited()
+
+    async def test_a_stop_from_before_the_change_does_not_hold_the_restart_back(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A player that plays again without going idle after a stop still restarts."""
+        player = _player()
+        player.stop_called = True
+        controller = _controller(mock_mass, player)
+        mock_mass.player_queues.get = MagicMock(return_value=None)
+
+        await controller.on_player_dsp_change("player_1")
+        _delay, target, *args = mock_mass.call_later.call_args.args
+        await target(*args)
+
+        stop, play = _stop_and_play(controller)
         stop.assert_awaited_once_with("player_1")
         play.assert_awaited_once_with("player_1")
 
@@ -452,6 +508,31 @@ class TestDspChangeRestart:
 
         mock_mass.player_queues.resume.assert_not_awaited()
         _stop_and_play(controller)[1].assert_not_awaited()
+
+    async def test_restart_skips_a_queue_halted_while_waiting_for_the_lock(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A queue a stop or pause holding the lock halted is not resumed, though it still plays."""
+        controller = _controller(mock_mass, _player())
+        queue = MagicMock(queue_id="player_1", items=3)
+        mock_mass.player_queues.get = MagicMock(return_value=queue)
+        mock_mass.player_queues.resume = AsyncMock()
+        queue_data = mock_mass.player_queues.queue_data_or_none.return_value
+
+        @asynccontextmanager
+        async def _lock_held_by_pause(*_args: object, **_kwargs: object) -> AsyncIterator[None]:
+            # the player does not report the pause yet
+            queue_data.halted_by_command = True
+            yield
+
+        controller.get_group_and_player_lock = _lock_held_by_pause  # type: ignore[method-assign]
+
+        await controller.on_player_dsp_change("player_1")
+        for scheduled in mock_mass.call_later.call_args_list:
+            _delay, target, *args = scheduled.args
+            await target(*args)
+
+        mock_mass.player_queues.resume.assert_not_awaited()
 
 
 class TestGroupDspChange:

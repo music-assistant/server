@@ -476,7 +476,11 @@ while the restarted player does not report playing yet (at most 30 seconds), res
 once. One follow-up checks once that time is over, and restarts again only when the restarted
 stream read the DSP setting before that save. So a run of saves during a restart costs at most
 one more restart. A player whose queue a stop or pause command halted after the restart is not
-taken for one that still starts: a save then waits for nothing, and the next play reads it.
+taken for one that still starts: a save then waits for nothing, and the next play reads it. The
+restart itself leaves alone a queue that a stop or pause command halted before it, also while
+the player still reports playing. For a player without a queue it does so for a stop command
+only: a pause before it is still undone, and so is a stop made while a save waits for its
+follow-up, if the player still reports playing when the follow-up comes.
 
 The edge lives on the protocol record and nowhere else: a player finds its protocols through the
 records that name it.
