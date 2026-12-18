@@ -466,6 +466,7 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
     session = _session()
     ctrl, _provider, player, _store = _controller(session)
     ctrl.audio = MagicMock()
+    pass_live_dsp_through(ctrl.audio)
     bit_depth = 24 if pcm_content_type == ContentType.PCM_S24LE else 32
     pcm_format = AudioFormat(content_type=pcm_content_type, sample_rate=48000, bit_depth=bit_depth)
     output_format = AudioFormat(
