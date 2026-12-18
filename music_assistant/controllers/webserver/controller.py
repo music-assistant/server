@@ -17,7 +17,7 @@ import os
 import secrets
 import socket
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from concurrent import futures
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
@@ -224,8 +224,8 @@ class WebserverController(CoreController):
         """Initialize instance."""
         super().__init__(mass)
         self._server = Webserver(self.logger, enable_dynamic_routes=True)
-        self.register_dynamic_route = self._server.register_dynamic_route
-        self.unregister_dynamic_route = self._server.unregister_dynamic_route
+        # WebRTC channel name -> (path, method) of the dynamic route it is bridged to
+        self._webrtc_channel_routes: dict[str, tuple[str, str]] = {}
         self.clients: set[WebsocketClientHandler] = set()
         # The Sendspin connections this webserver forwards, keyed on the socket address
         # each was dialed from
@@ -606,6 +606,67 @@ class WebserverController(CoreController):
         await self._server.close()
         self.provider_pages.close()
         await self.auth.close()
+
+    def register_dynamic_route(
+        self,
+        path: str,
+        handler: Callable[[web.Request], Coroutine[Any, Any, web.Response | web.StreamResponse]],
+        method: str = "*",
+        *,
+        webrtc_channel: str | None = None,
+    ) -> Callable[[], None]:
+        """
+        Register a dynamic route on the webserver, returns a callback that unregisters it.
+
+        :param path: The fixed path to serve.
+        :param handler: The request handler.
+        :param method: The HTTP method to serve, or ``*`` for all methods.
+        :param webrtc_channel: Name under which remote access clients may open this WebSocket
+            route, with data channel label ``ws:<name>:<unique id>``. The route then must serve
+            GET on a fixed path, and the name must be unique and must not contain a colon.
+        """
+        if webrtc_channel is None:
+            return self._server.register_dynamic_route(path, handler, method)
+        if not webrtc_channel or ":" in webrtc_channel:
+            msg = f"Invalid WebRTC channel name {webrtc_channel!r}"
+            raise ValueError(msg)
+        if method not in ("GET", "*") or path.endswith("*"):
+            msg = f"WebRTC channel {webrtc_channel} needs a fixed GET route, got {method} {path}"
+            raise ValueError(msg)
+        if webrtc_channel in self._webrtc_channel_routes:
+            msg = f"WebRTC channel {webrtc_channel} already registered."
+            raise RuntimeError(msg)
+        remove_route = self._server.register_dynamic_route(path, handler, method)
+        route = (path, method)
+        self._webrtc_channel_routes[webrtc_channel] = route
+
+        def _remove() -> None:
+            remove_route()
+            if self._webrtc_channel_routes.get(webrtc_channel) == route:
+                del self._webrtc_channel_routes[webrtc_channel]
+
+        return _remove
+
+    def unregister_dynamic_route(self, path: str, method: str = "*") -> None:
+        """
+        Unregister a dynamic route from the webserver, along with its WebRTC channel (if any).
+
+        :param path: The path the route was registered on.
+        :param method: The HTTP method the route was registered for.
+        """
+        self._server.unregister_dynamic_route(path, method)
+        for name, route in list(self._webrtc_channel_routes.items()):
+            if route == (path, method):
+                del self._webrtc_channel_routes[name]
+
+    def get_webrtc_channel_route(self, name: str) -> str | None:
+        """
+        Return the local path of the WebSocket route registered under a WebRTC channel name.
+
+        :param name: The channel name from a ``ws:<name>:<unique id>`` data channel label.
+        """
+        route = self._webrtc_channel_routes.get(name)
+        return route[0] if route else None
 
     def register_websocket_client(self, client: WebsocketClientHandler) -> None:
         """Register a WebSocket client for tracking."""

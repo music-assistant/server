@@ -352,6 +352,14 @@ two kinds of handlers:
   - `live_announcement`: the live announcement route on the local webserver
 - **Served in-process**: handled by the gateway itself, without a local WebSocket
   - `http_proxy`: proxied HTTP requests (album art and other assets)
+- **Registered by a provider**: a `ws:<name>:<unique id>` channel is bridged to the WebSocket
+  route registered with `register_dynamic_route(..., webrtc_channel=<name>)`. The MilkDrop
+  visualizer registers `milkdrop_visualizer` this way. The registration lives on the webserver,
+  so it holds whether remote access is on or not and survives a gateway restart; the gateway
+  looks the name up each time a channel opens. Only the name picks the route, the unique id
+  lets one session hold several of these channels at once. A label with an unknown name or no
+  id is refused, also when it is the first channel of the session. The route authenticates
+  the client itself, as it does for a local connection.
 
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.
@@ -397,7 +405,8 @@ session on any chunk frame, so a client should only chunk what the channel could
 **Adding a new label** is not backwards compatible by itself: servers from before the routing
 table mistake an unknown label for the API channel, which breaks the entire remote session
 instead of just the new feature. A client must therefore feature-detect on `schema_version`
-from `server_info` before opening one: `http_proxy` requires `API_SCHEMA_VERSION >= 49`. Bump
+from `server_info` before opening one: `http_proxy` requires `API_SCHEMA_VERSION >= 49`, `ws:`
+channels `>= 134`. Bump
 `API_SCHEMA_VERSION` ([constants.py](../../constants.py)) when adding a label and gate the
 client on the new value.
 
