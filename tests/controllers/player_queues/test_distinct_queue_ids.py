@@ -1,7 +1,7 @@
 """
-Tests for the ``--distinct-queue-ids`` test mode itself: its two detectors.
+Tests for the two detectors that watch where queue and player ids end up.
 
-They run without the option, on stand-ins, so the mode is checked in every run.
+They run on stand-ins, with hits of their own, apart from the detectors of the test session.
 """
 
 from __future__ import annotations
@@ -122,7 +122,7 @@ def test_a_hand_built_queue_gets_an_id_of_its_own() -> None:
 
 
 def test_the_plugin_puts_its_detectors_on_the_classes_until_it_is_unconfigured() -> None:
-    """The mode puts its detectors on the classes, and takes them off again."""
+    """The plugin puts its detectors on the classes, and takes them off again."""
     patched = {
         PlayerQueuesController: ("__init__",),
         PlayerController: ("holds_player_lock", "_players", "_player_command_locks"),

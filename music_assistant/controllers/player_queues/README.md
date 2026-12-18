@@ -106,13 +106,12 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   [State and Persistence](#state-and-persistence). Code that skips the binding passes a queue id
   where a player id belongs, or the other way round.
 
-  Two detectors in the test suite (`tests/distinct_queue_ids.py`) catch that; run the tests that
-  reach the code with `pytest --distinct-queue-ids` to turn them on. A test then fails when a key
-  shaped like a queue id reaches the player registry or a player lock of the players controller,
-  or when server code asks the queue controller for a queue by a player id. The summary at the
-  end of the run lists the places of both. A few places take a player id on purpose
-  (`queue_data_or_none`, `_resolve_queue_id` and the play action), so such a lookup for a call
-  traced to a test is only counted. A test that builds a queue by hand, without a player that
+  Two detectors in the test suite (`tests/distinct_queue_ids.py`) catch that in every test. A test
+  fails when a key shaped like a queue id reaches the player registry or a player lock of the
+  players controller, or when server code asks the queue controller for a queue by a player id.
+  The summary at the end of the run lists the places of both. A few places take a player id on
+  purpose (`queue_data_or_none`, `_resolve_queue_id` and the play action), so such a lookup for a
+  call traced to a test is only counted. A test that builds a queue by hand, without a player that
   registers, gives it an id of its own with `bind_queue_id` (`tests/common.py`), on the controller
   or on a stand-in that has the binding (`use_queue_id_binding`, as `bare_queue_controller` and
   `mock_player_mass` give it). A stand-in that only copies the lookups (`UnlinkedQueueIds`) keeps
