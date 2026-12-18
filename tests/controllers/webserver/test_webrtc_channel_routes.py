@@ -58,6 +58,7 @@ async def test_a_duplicate_channel_name_registers_nothing(
     assert webserver.get_webrtc_channel_route(_SESSION, "viz") == "/viz"
 
 
+@pytest.mark.usefixtures("signed_in")
 async def test_a_taken_route_leaves_no_channel_behind(webserver: WebserverController) -> None:
     """A channel name is only recorded once its route registered."""
     webserver.register_dynamic_route("/viz", _handler, "GET")
