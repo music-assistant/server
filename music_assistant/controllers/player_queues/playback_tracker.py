@@ -902,7 +902,11 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     if queue_data.userid
                     else None
                 )
-                if isinstance(dynamic_source, Playlist):
+                if (
+                    isinstance(dynamic_source, Playlist)
+                    and len(queue_data.source_items) == 1
+                    and queue_data.source_items[0] is dynamic_source
+                ):
                     with user_auth_context(playback_user_or_stand_in(playback_user)):
                         album_result = await self._append_dynamic_album(
                             queue.queue_id, dynamic_source
@@ -913,8 +917,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                         if not await self._still_at_its_end(queue, queue_data, session_id):
                             return True
                         if (
-                            album_result
-                            and queue.current_index is not None
+                            queue.current_index is not None
                             and (
                                 next_item := self.get_next_item(queue.queue_id, queue.current_index)
                             )

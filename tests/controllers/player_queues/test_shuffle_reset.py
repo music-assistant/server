@@ -572,6 +572,31 @@ async def test_dynamic_album_source_starts_first_album_in_order() -> None:
     ctrl._managed_pool.fill.assert_not_awaited()
 
 
+@pytest.mark.parametrize("requested_index", [None, 1])
+async def test_dynamic_album_play_replaces_old_upcoming_items(requested_index: int | None) -> None:
+    """Starting an album feed removes the old upcoming tail but keeps queue history."""
+    ctrl = _controller()
+    _load_dynamic_pool(ctrl)
+    if requested_index is not None:
+        ctrl._queue_data["q1"].session_id = "session"
+        requested = ctrl._queue_data["q1"].items[requested_index]
+        ctrl.mass.streams.requested_item_ids.return_value = {requested.queue_item_id}
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+
+    await ctrl.play_media("q1", playlist, QueueOption.PLAY)
+
+    kept = 1 if requested_index is None else requested_index + 1
+    assert _played_order(ctrl) == [*POOL_TRACKS[:kept], *ALBUM_TRACKS]
+    ctrl.play_index.assert_awaited_once_with("q1", kept)
+
+
 async def test_album_start_and_pending_refill_do_not_select_two_albums() -> None:
     """A pending refill cannot consume an album while the first one is loading."""
     ctrl = _controller()
@@ -678,9 +703,11 @@ async def test_dynamic_album_source_rejects_another_source() -> None:
     await ctrl.play_media("q1", playlist, QueueOption.REPLACE)
     before = _played_order(ctrl)
 
-    with pytest.raises(InvalidDataError, match="only source"):
+    with pytest.raises(InvalidDataError, match="only source") as err:
         await ctrl.play_media("q1", _album(), QueueOption.ADD)
 
+    assert err.value.translation_key == "dynamic_album_source_plays_alone"
+    assert err.value.translation_owner == ctrl.translation_owner
     assert _played_order(ctrl) == before
     assert ctrl._queue_data["q1"].source_items == [playlist]
 

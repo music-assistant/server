@@ -183,6 +183,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         option: QueueOption | None,
         pin_first: bool = False,
         requested_shuffle: bool | None = None,
+        keep_remaining_on_play: bool = True,
     ) -> None:
         """
         Load queue items into the queue according to the given enqueue option.
@@ -195,6 +196,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         :param requested_shuffle: The shuffle the play command asked for, None if it asked for
             none. A play next batch is only shuffled on request; the other options follow the
             queue's shuffle setting.
+        :param keep_remaining_on_play: Keep upcoming items behind a new play batch.
         """
         queue = self._queue_data[queue_id].queue
         # A queue that played to its end is finished, so anything enqueued onto it starts a fresh
@@ -305,13 +307,23 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             # an idle/empty queue has no current item to insert after, so insert at and
             # start from the very first index instead of skipping past it
             play_at_index = 0 if queue.current_index is None else insert_at_index
+            if not keep_remaining_on_play:
+                play_at_index = max(play_at_index, self._first_unheld_index(queue_id))
+            queue_data = self._queue_data[queue_id]
+            if not keep_remaining_on_play and queue_data.next_item_id_preparing in {
+                item.queue_item_id for item in queue_data.items[play_at_index:]
+            }:
+                self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
             if pin_first:
-                await self._load_pinned_first(queue_id, queue_items, play_at_index)
+                await self._load_pinned_first(
+                    queue_id, queue_items, play_at_index, keep_remaining=keep_remaining_on_play
+                )
             else:
                 await self.load(
                     queue_id,
                     queue_items=queue_items,
                     insert_at_index=play_at_index,
+                    keep_remaining=keep_remaining_on_play,
                     shuffle=shuffle,
                 )
             next_index = min(play_at_index, len(self._queue_data[queue_id].items) - 1)
@@ -1243,7 +1255,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         new_is_album_feed and (existing or source_items or len(media_list) > 1)
                     ) or (existing_album_feed and adding):
                         raise _MixedDynamicAlbumSources(  # noqa: TRY301
-                            "A dynamic album playlist must be the queue's only source"
+                            "A dynamic album playlist must be the queue's only source",
+                            translation_key="dynamic_album_source_plays_alone",
+                            translation_owner=self.translation_owner,
                         )
 
                     # the pool builds the tracks of a source for the queue's owner, which an add
@@ -1822,7 +1836,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         )
         if queue_data.queue.ended and option == QueueOption.PLAY:
             option = QueueOption.REPLACE
-        await self._enqueue_with_option(queue_id, items, option or QueueOption.REPLACE)
+        await self._enqueue_with_option(
+            queue_id, items, option or QueueOption.REPLACE, keep_remaining_on_play=False
+        )
 
     async def _fill_rebuilt_pool(
         self, queue_id: str, preceding_items: list[QueueItem], start_playing: bool
