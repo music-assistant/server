@@ -1304,6 +1304,9 @@
     "speaker_b": {
       "name": "Speaker B"
     },
+    "speaker_pattern": {
+      "name": "Speaker pattern"
+    },
     "speech_enhancement": {
       "name": "Speech enhancement"
     },
