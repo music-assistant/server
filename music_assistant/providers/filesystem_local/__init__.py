@@ -147,24 +147,24 @@ from .constants import (
     CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
     CONF_ENTRY_PROPAGATE_GENRES,
-    CONF_ENTRY_REREAD_ALL_FILES,
-    CONF_FILE_NAME_ORDER_REPARSE_DONE,
-    CONF_FILE_NAMES_REREAD_DUE,
-    CONF_FOLDER_NAMES_REREAD_DUE,
-    CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
-    CONF_REREAD_ALL_FILES,
-    CONF_REREAD_ALL_FILES_DUE,
     CONF_ENTRY_RATING_DISLIKE_THRESHOLD,
     CONF_ENTRY_RATING_FAVORITE_THRESHOLD,
     CONF_ENTRY_RATING_IMPORT_ENABLED,
     CONF_ENTRY_RATING_POPM_SCALE,
     CONF_ENTRY_RATING_TAG_SCALE,
+    CONF_ENTRY_REREAD_ALL_FILES,
+    CONF_FILE_NAME_ORDER_REPARSE_DONE,
+    CONF_FILE_NAMES_REREAD_DUE,
+    CONF_FOLDER_NAMES_REREAD_DUE,
+    CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
     CONF_RATING_DISLIKE_THRESHOLD,
     CONF_RATING_FAVORITE_THRESHOLD,
     CONF_RATING_IMPORT_BACKFILL_DONE,
     CONF_RATING_IMPORT_ENABLED,
     CONF_RATING_POPM_SCALE,
     CONF_RATING_TAG_SCALE,
+    CONF_REREAD_ALL_FILES,
+    CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
     CONF_VARIOUS_ARTISTS_REREAD_DUE,
     CUE_EXTENSIONS,
@@ -3005,9 +3005,11 @@ class LocalFileSystemProvider(MusicProvider):
                 finally:
                     self._album_tracks.processed(item.relative_path)
                 await self._add_track_to_library(track, changed=prev_checksum is not None)
-                if (library_track := await self.mass.music.tracks.get_library_item_by_prov_id(
-                    track.item_id, self.instance_id
-                )) is not None:
+                if (
+                    library_track := await self.mass.music.tracks.get_library_item_by_prov_id(
+                        track.item_id, self.instance_id
+                    )
+                ) is not None:
                     await self._record_rating_favorite(tags, int(library_track.item_id))
                 return True
 

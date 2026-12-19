@@ -1312,7 +1312,7 @@ def _parse_id3_artist_tags(tags: ID3Tags, result: dict[str, Any]) -> None:
         result["albumartists"] = albumartists
 
 
-def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:  # noqa: PLR0912, PLR0915, C901
+def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
     """
     Parse ID3 tags (MP3 files) from mutagen ID3Tags object.
 
@@ -1472,7 +1472,7 @@ def _parse_vorbis_artist_tags(tags: VCommentDict, result: dict[str, Any]) -> Non
         result["albumartists"] = albumartists
 
 
-def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:
+def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:  # noqa: PLR0915
     """
     Parse Vorbis comment tags (FLAC, OGG Vorbis, OGG Opus, etc.).
 
