@@ -399,8 +399,10 @@ class AIRadioQueueDJMixin:
                 armed = self._dj_queues[queue_id]
                 player_id = self.mass.player_queues.player_id_for(queue_id)
                 if armed.player_id != player_id:
-                    # the queue moved to another player, so the DJ shows on that one now
+                    # the queue moved to another player, so the DJ shows on that one now, which
+                    # is kept as an arm keeps its player
                     armed.player_id = player_id
+                    self.mass.players.keep_player(player_id)
                     self.signal_provider_event({"event": EVENT_QUEUE_DJ_UPDATED})
                 self._stamp_airing_dj_clip(queue_id)
                 self._schedule_replan(queue_id)

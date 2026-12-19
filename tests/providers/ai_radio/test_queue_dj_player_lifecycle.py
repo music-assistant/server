@@ -249,3 +249,44 @@ def _stored_queue_djs(tmp_path: Path) -> dict[str, Any]:
     """
     queues: dict[str, Any] = json.loads((tmp_path / "queue_dj.json").read_text())["queues"]
     return queues
+
+
+async def test_a_dj_whose_queue_moved_to_a_browser_player_keeps_that_player(
+    scenario: Scenario, tmp_path: Path
+) -> None:
+    """
+    A DJ picked for Living's queue stays with it once its music moved to a browser player.
+
+    The browser player has no stored config. Its queue is cleared and its client disconnects:
+    the player stays, unavailable, and the queue it holds keeps its DJ.
+    """
+    wiim = await scenario.add_provider("wiim")
+    living = wiim.protocol("wiim_living", "Living", identifiers=LIVING)
+    await scenario.register(living)
+    sendspin = await scenario.add_provider("sendspin")
+    browser = sendspin.protocol("sendspin_web_3f2a", "Web Browser", session_only=True)
+    await scenario.register(browser)
+    player_id = scenario.single_player(living).player_id
+    queues = scenario.mass.player_queues
+    queue_id = queues.queue_id_for(player_id)
+    dj = _queue_dj(scenario, tmp_path)
+    await scenario.play(player_id)
+    await dj.set_queue_dj(queue_id, "rick")
+    await scenario.idle()
+
+    await queues.transfer_queue(player_id, "sendspin_web_3f2a", auto_play=False)
+    await scenario.idle()
+    queues.clear(queue_id)
+    await scenario.unregister(browser)
+    await scenario.idle()
+
+    assert queue_id in dj._dj_queues
+    assert dj._dj_queues[queue_id].host_id == "rick"
+    assert await dj.get_queue_dj_status() == {
+        "sendspin_web_3f2a": {"host_id": "rick", "station_id": ""}
+    }
+    assert queues.queue_id_for("sendspin_web_3f2a") == queue_id
+    away = scenario.player("sendspin_web_3f2a")
+    assert away is not None
+    assert away.available is False
+    assert scenario.removals() == []
