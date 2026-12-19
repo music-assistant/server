@@ -477,6 +477,44 @@ class TestOverlapChoice:
 
         assert result.candidate is (short if shorten else long)
 
+    def test_matched_bass_parts_can_share_the_beat(self) -> None:
+        """A lyric before the incoming deck reaches half gain leaves room to blend."""
+        times = np.arange(1800) * 240.0 / 1800
+        ending = np.where(times >= 224.0, 0.6, 0.0)
+        opening = np.where(times < 16.0, 0.6, 0.0)
+        mids = np.where(times < 16.0, 0.02, 0.2)
+        ctx = dataclasses.replace(
+            _overlap_context("F#"),
+            buffer_offset=195.0,
+            outgoing_profile=build_band_profile(analysis_with_bands(ending, 0.2, 0.1, 0.1)),
+            incoming_profile=build_band_profile(analysis_with_bands(opening, 0.2, mids, 0.1)),
+            kick_out=((29.0, 45.0),),
+            kick_in=((0.0, 16.0),),
+            vocal_out_scoring=VocalMask([(29.0, 32.0)]),
+            vocal_in_scoring=VocalMask([]),
+        )
+        long = build_test_candidate(duration=16.0, fade_end=45.0)
+        short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4)
+
+        assert _pick(ctx, long, short).candidate is long
+
+        for other in (
+            dataclasses.replace(ctx, incoming_profile=None),
+            dataclasses.replace(ctx, kick_in=()),
+            dataclasses.replace(
+                ctx,
+                incoming_profile=build_band_profile(analysis_with_bands(opening, 0.2, 0.2, 0.1)),
+            ),
+            dataclasses.replace(ctx, outgoing_profile=ctx.incoming_profile),
+            dataclasses.replace(ctx, vocal_in_scoring=VocalMask([(7.0, 9.0)])),
+            dataclasses.replace(ctx, vocal_out_scoring=VocalMask([(35.0, 37.0)])),
+            dataclasses.replace(ctx, vocal_collision_reliable=False),
+        ):
+            assert _pick(other, long, short).candidate is short
+
+        long.plan.tempo_plan = short.plan.tempo_plan = TempoPlan([(0.0, 1.03)])
+        assert _pick(ctx, long, short).candidate is short
+
     def test_keep_a_quiet_prelude_until_the_music_builds(self) -> None:
         """The first strong notes need support even after the initial quiet head."""
         ctx = _overlap_context("F#")

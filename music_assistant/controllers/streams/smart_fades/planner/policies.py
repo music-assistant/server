@@ -14,6 +14,7 @@ import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+from music_assistant.controllers.streams.smart_fades.bands import window_duty, window_fraction
 from music_assistant.controllers.streams.smart_fades.helpers import CLASH_AFFINITY, camelot_affinity
 from music_assistant.controllers.streams.smart_fades.models import (
     DRESSED_STYLES,
@@ -31,6 +32,7 @@ from .candidates import (
     RUNG_LADDER,
     Candidate,
     VocalOnsetEntryGenerator,
+    _both_decks_kick,
     _choose_fadeout_curve,
     _covered_seconds,
 )
@@ -46,6 +48,8 @@ _TIER_ORDER: tuple[TransitionTier, ...] = (
 # A step down the blend ladder costs 10 points. A couple of loud, clashing
 # bars can outweigh that step, while a brief pickup still fits in the fade.
 _BLEND_CLASH_BARS = 4
+_BASS_DOMINANCE = 0.5
+_MID_DUTY = 0.5
 _BLEND_PENALTY_PER_BAR = 6.0
 _SEGUE_CLASH_BARS = 2
 _SEGUE_PENALTY_PER_BAR = 4.0
@@ -301,7 +305,8 @@ def overlap_penalty(candidate: Candidate, ctx: TransitionContext, rise: float) -
             loud_bars = ((duration - head) * ratio - tail) / bar
             if plan.style is TransitionStyle.SEGUE:
                 return _SEGUE_PENALTY_PER_BAR * max(0.0, loud_bars - _SEGUE_CLASH_BARS)
-            penalty = _BLEND_PENALTY_PER_BAR * max(0.0, loud_bars - _BLEND_CLASH_BARS)
+            if loud_bars > _BLEND_CLASH_BARS and not _bass_led_blend(plan, ctx, entry):
+                penalty = _BLEND_PENALTY_PER_BAR * (loud_bars - _BLEND_CLASH_BARS)
     elif plan.style is TransitionStyle.FILTER_OUT:
         penalty = _FILTER_PENALTY_PER_BAR * max(
             0.0, candidate.metrics.rhythm_clash_bars - _FILTER_CLASH_BARS
@@ -316,6 +321,37 @@ def overlap_penalty(candidate: Candidate, ctx: TransitionContext, rise: float) -
     if plan.style in (TransitionStyle.BLEND, TransitionStyle.CUT):
         penalty += _TRIM_PENALTY_PER_SECOND * max(0.0, trim - _TRIM_GRACE_S)
     return penalty
+
+
+def _bass_led_blend(plan: TransitionPlan, ctx: TransitionContext, entry: float) -> bool:
+    """Check whether the bass swap can carry a naturally matched beat across distant keys."""
+    out, inc = ctx.outgoing_profile, ctx.incoming_profile
+    if (
+        plan.tempo_plan
+        or out is None
+        or inc is None
+        or not ctx.vocal_collision_reliable
+        or not ctx.vocal_out_scoring
+        or not ctx.vocal_in_scoring
+        or not _both_decks_kick(ctx, plan)
+    ):
+        return False
+    end = plan.outgoing_end
+    duration = plan.crossfade_duration
+    # Check each phrase while the other deck has at least half gain.
+    span = 2 * duration / 3
+    tail = ctx.buffer_offset + end
+    return (
+        _covered_seconds(ctx.vocal_out_scoring.windows, end - span, end) <= VOCAL_PICKUP_SECONDS
+        and _covered_seconds(ctx.vocal_in_scoring.windows, entry, entry + span)
+        <= VOCAL_PICKUP_SECONDS
+        and window_fraction(out, "low", tail - duration, tail) > _BASS_DOMINANCE
+        and window_fraction(inc, "low", entry, entry + duration) > _BASS_DOMINANCE
+        and (
+            window_duty(out, "mid", tail - duration, tail) < _MID_DUTY
+            or window_duty(inc, "mid", entry, entry + duration) < _MID_DUTY
+        )
+    )
 
 
 def skipped_opening_vocals(ctx: TransitionContext, start: float, cue: float) -> float:
