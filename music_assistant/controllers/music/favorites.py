@@ -89,6 +89,7 @@ class FavoritesStore:
                     # what stops a later source re-import from replacing it
                     "source": None,
                     "source_favorite": None,
+                    "source_mtime": None,
                 }
                 for user_id in user_ids
             ],
