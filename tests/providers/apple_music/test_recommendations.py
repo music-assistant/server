@@ -344,6 +344,22 @@ async def test_recommended_albums_and_playlists_are_kept(provider: AppleMusicPro
 
 
 @pytest.mark.asyncio
+async def test_only_the_first_two_sections_are_enabled_by_default(
+    provider: AppleMusicProvider,
+) -> None:
+    """The first two sections Apple returns are on by default, the rest off."""
+    cast("AsyncMock", provider.api_client.get_data).return_value = _fixture_response()
+
+    rows = await provider.get_recommendations()
+
+    assert [(row.name, row.enabled_by_default) for row in rows] == [
+        ("Made for You", True),
+        ("Recommended for You", True),
+        ("Stations for You", False),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_browse_stations_skips_recommended_albums_and_playlists(
     provider: AppleMusicProvider,
 ) -> None:

@@ -24,6 +24,7 @@ from music_assistant_models.enums import (
     ExternalID,
     ImageType,
     MediaType,
+    PlayerType,
     ProviderFeature,
     ProviderSharing,
     ProviderType,
@@ -55,8 +56,6 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.music import MusicController
-from music_assistant.controllers.music.constants import CACHE_CATEGORY_EXTERNAL_IDS
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
@@ -81,7 +80,7 @@ from music_assistant.providers.musicbrainz.models import (
     MusicBrainzRelation,
     MusicBrainzUrl,
 )
-from tests.common import set_music_source_access
+from tests.common import bare_queue_controller, set_music_source_access
 from tests.controllers.music.helpers import ISRC, create_album
 from tests.providers.musicbrainz.helpers import RADIOHEAD_MBID, answer_listenbrainz, own_throttler
 
@@ -315,7 +314,7 @@ def _controller(music: MusicController, userid: str | None = None) -> Any:
     :param music: The music controller the queue looks its tracks up with.
     :param userid: The user the queue plays for; None for anonymous playback.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.music = music
@@ -326,7 +325,7 @@ def _controller(music: MusicController, userid: str | None = None) -> Any:
     ctrl.mass.webserver.auth.get_user = AsyncMock(side_effect=USERS.get)
     ctrl.mass.streams.audio.get_stream_details = AsyncMock(return_value=MagicMock(duration=None))
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)
@@ -421,13 +420,26 @@ async def _artist_ranked_by_listenbrainz(music: MusicController) -> Artist:
     )
 
 
-async def _remembered(music: MusicController, recording_id: str = RECORDING_ID) -> Any:
-    """Return what is kept as the track a recording was found as."""
-    return await music.mass.cache.get(
-        music.tracks._external_id_cache_key(recording_id, ExternalID.MB_RECORDING),
-        provider=music.domain,
-        category=CACHE_CATEGORY_EXTERNAL_IDS,
+async def _stored(music: MusicController, recording_id: str = RECORDING_ID) -> Track | None:
+    """Return the track a recording was found as, stored under its recording id."""
+    stored = await music.tracks.get_library_items_by_external_id_batch(
+        ExternalID.MB_RECORDING, [recording_id]
     )
+    return stored.get(recording_id)
+
+
+def _found_on(media_item: Any) -> tuple[str, str]:
+    """
+    Return the provider track a track found by its recording id is, as instance and item id.
+
+    Such a track is stored, so the queue plays its database row.
+
+    :param media_item: The media item of the queue item.
+    """
+    assert isinstance(media_item, Track)
+    assert media_item.provider == "library"
+    (mapping,) = media_item.provider_mappings
+    return mapping.provider_instance, mapping.item_id
 
 
 def _isrc(recording_id: str) -> str:
@@ -686,7 +698,7 @@ async def test_playing_a_list_looks_nothing_up_until_an_item_is_loaded(
     spotify.get_track.assert_awaited_once_with(SPOTIFY_TRACK_ID)
     assert _requests(spotify) == 1
     assert [track.provider for track in _media_items(ctrl)] == [
-        "spotify--1" if index == 3 else EXTERNAL_ID_PROVIDER for index in range(LIST_LENGTH)
+        "library" if index == 3 else EXTERNAL_ID_PROVIDER for index in range(LIST_LENGTH)
     ]
 
 
@@ -836,7 +848,7 @@ async def test_found_track_replaces_the_external_track(music: MusicController) -
 
     await ctrl._load_item(item)
 
-    assert item.media_item is found
+    assert _found_on(item.media_item) == ("spotify--1", SPOTIFY_TRACK_ID)
     assert item.queue_item_id == queue_item_id
     assert item.origin is origin
     assert item.name == "Test Artist - Test Track"
@@ -844,12 +856,12 @@ async def test_found_track_replaces_the_external_track(music: MusicController) -
     assert item.image is not None
     assert item.image.path == f"https://covers.example/{SPOTIFY_TRACK_ID}.jpg"
     # the play of it still counts as picked by the user, and clients get the changed item
-    assert ctrl._queue_data[QUEUE_ID].enqueued_media_items == [found]
+    assert ctrl._queue_data[QUEUE_ID].enqueued_media_items == [item.media_item]
     ctrl.signal_update.assert_called_with(QUEUE_ID, items_changed=True)
     # the stream is asked for the track that was found
     stream_details = cast("AsyncMock", ctrl.mass.streams.audio.get_stream_details)
     stream_details.assert_awaited_once()
-    assert stream_details.await_args_list[0].kwargs["queue_item"].media_item is found
+    assert stream_details.await_args_list[0].kwargs["queue_item"].media_item is item.media_item
     # one lookup and one fetch of the track, none of its album or artists
     musicbrainz.get_recording_details.assert_awaited_once_with(RECORDING_ID)
     spotify.get_track.assert_awaited_once_with(SPOTIFY_TRACK_ID)
@@ -914,7 +926,7 @@ async def test_track_no_service_has_is_skipped(music: MusicController) -> None:
     next_item = await ctrl.load_next_queue_item(QUEUE_ID, current.queue_item_id)
 
     assert next_item is available
-    assert next_item.media_item is found
+    assert _found_on(next_item.media_item) == ("spotify--1", "s9")
     assert missing.available is False
     assert cast("Track", missing.media_item).provider == EXTERNAL_ID_PROVIDER
 
@@ -947,14 +959,14 @@ async def test_service_that_could_not_answer_leaves_the_track_available(
     assert limited.available is True
     assert cast("Track", limited.media_item).provider == EXTERNAL_ID_PROVIDER
     assert cast("Track", following.media_item).provider == EXTERNAL_ID_PROVIDER
-    assert await _remembered(music, RECORDING_IDS[1]) is None
-    assert await _remembered(music, RECORDING_IDS[2]) is None
+    assert await _stored(music, RECORDING_IDS[1]) is None
+    assert await _stored(music, RECORDING_IDS[2]) is None
 
     # once the provider answers again the track is found and plays
     found = _provider_track("spotify--1", "s9")
     spotify.get_track_by_external_id = AsyncMock(return_value=found)
     assert await ctrl.load_next_queue_item(QUEUE_ID, current.queue_item_id) is limited
-    assert limited.media_item is found
+    assert _found_on(limited.media_item) == ("spotify--1", "s9")
 
 
 @pytest.mark.parametrize(
@@ -984,7 +996,7 @@ async def test_service_that_could_not_be_reached_leaves_the_track_available(
 
     assert unanswered.available is True
     assert cast("Track", unanswered.media_item).provider == EXTERNAL_ID_PROVIDER
-    assert await _remembered(music, RECORDING_IDS[1]) is None
+    assert await _stored(music, RECORDING_IDS[1]) is None
 
 
 @pytest.mark.parametrize("acting_as_owner", [False, True], ids=["as itself", "acting as"])
@@ -1018,7 +1030,7 @@ async def test_track_is_looked_up_on_the_sources_of_the_queue_user(
     await ctrl._load_item(item)
 
     assert get_current_user() is OWNER
-    assert item.media_item is found
+    assert _found_on(item.media_item) == (MINE, "t9")
     assert _requests(theirs) == 0
     assert _requests(mine) == 1
 
@@ -1049,7 +1061,13 @@ async def test_queue_without_a_user_is_looked_up_on_the_sources_its_stream_may_u
 
     await ctrl._load_item(item)
 
-    assert item.media_item is found
+    # the copy found joins the row of the same track, whose other copy the stream may not use
+    assert isinstance(item.media_item, Track)
+    assert item.media_item.provider == "library"
+    assert (SHARED, "t9") in {
+        (mapping.provider_instance, mapping.item_id)
+        for mapping in item.media_item.provider_mappings
+    }
     assert _requests(theirs) == 0
     assert _requests(shared) == 1
     # and whoever had the item loaded is the caller it was before
@@ -1078,7 +1096,7 @@ async def test_looked_up_track_is_not_fetched_again(
     ) as get_item_by_uri:
         await ctrl._load_item(item)
 
-    assert item.media_item is found
+    assert _found_on(item.media_item) == (instance_id, "x9")
     get_item_by_uri.assert_not_awaited()
     provider.get_track.assert_not_awaited()
     provider.get_album.assert_not_awaited()
@@ -1106,7 +1124,7 @@ async def test_load_by_another_user_than_the_queues_fetches_nothing_as_that_user
     with user_auth_context(OWNER):
         await ctrl._load_item(item)
 
-    assert item.media_item is found
+    assert _found_on(item.media_item) == (MINE, "t9")
     assert _requests(mine) == 1
 
 
@@ -1128,9 +1146,9 @@ async def test_looked_up_track_is_loaded_again_by_another_user(music: MusicContr
             assert get_current_user() is OWNER
 
     # its details are fetched for the user the queue plays for
-    assert fetches == [(f"{MINE}://track/t9", MEMBER)]
+    assert fetches == [(cast("Track", item.media_item).uri, MEMBER)]
     assert item.available is True
-    assert cast("Track", item.media_item).provider == MINE
+    assert _found_on(item.media_item) == (MINE, "t9")
 
 
 async def test_details_of_a_track_are_fetched_as_the_queue_user(music: MusicController) -> None:
@@ -1243,7 +1261,7 @@ async def test_loads_of_the_same_item_at_once_share_one_lookup(music: MusicContr
 
     await asyncio.gather(ctrl._load_item(item), ctrl._load_item(item))
 
-    assert item.media_item is found
+    assert _found_on(item.media_item) == ("spotify--1", "s9")
     musicbrainz.get_recording_details.assert_awaited_once_with(RECORDING_ID)
     spotify.get_track_by_external_id.assert_awaited_once()
     assert _requests(spotify) == 1
@@ -1331,9 +1349,9 @@ async def test_external_track_is_looked_up_after_a_restart(music: MusicControlle
 
     await ctrl._load_item(item)
 
-    assert item.media_item is found
+    assert _found_on(item.media_item) == ("spotify--1", "s9")
     # the enqueued item is another object than the queue's since the restart
-    assert restored.enqueued_media_items == [found]
+    assert restored.enqueued_media_items == [item.media_item]
 
 
 async def test_external_track_stays_a_source_of_a_dynamic_queue(music: MusicController) -> None:
@@ -1354,12 +1372,12 @@ async def test_external_track_stays_a_source_of_a_dynamic_queue(music: MusicCont
     ctrl._set_transitioning = Mock()
     ctrl.update_next_item_on_player = Mock()
     ctrl.is_smart_shuffle_active = Mock(return_value=False)
-    ctrl._managed_pool.fill = AsyncMock(return_value=[first, gone])
+    ctrl._managed_pool.fill = AsyncMock(return_value=[ResolvedItem(first), ResolvedItem(gone)])
     await ctrl._enter_dynamic_mode(QUEUE_ID, QueueOption.ADD)
     assert _media_items(ctrl) == [playing, first]
 
     # and when the mix is topped up
-    ctrl._managed_pool.fill = AsyncMock(return_value=[gone, second])
+    ctrl._managed_pool.fill = AsyncMock(return_value=[ResolvedItem(gone), ResolvedItem(second)])
     await ctrl._fill_dynamic_tracks(QUEUE_ID)
     assert _media_items(ctrl) == [playing, first, second]
 
@@ -1464,14 +1482,14 @@ async def test_saved_queue_holds_the_tracks_found_in_queue_order(
         f"lookup {RECORDING_IDS[3]}",
         f"found {RECORDING_IDS[3]}",
     ]
-    # the queue keeps its items, and finds them again in what the save remembered
+    # the queue keeps its items, and finds them again in what the save stored
     assert [item.uri for item in (items[1], items[3], items[4])] == [
         _uri(RECORDING_IDS[1]),
         _uri(RECORDING_IDS[2]),
         _uri(RECORDING_IDS[3]),
     ]
-    assert await _remembered(music, RECORDING_IDS[1]) is not None
-    assert await _remembered(music, RECORDING_IDS[3]) is not None
+    assert await _stored(music, RECORDING_IDS[1]) is not None
+    assert await _stored(music, RECORDING_IDS[3]) is not None
 
 
 @pytest.mark.parametrize("target", ["builtin", SERVICE])

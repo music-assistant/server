@@ -36,11 +36,11 @@ from music_assistant.constants import (
     ATTR_FAKE_POWER,
     CONF_CACHED_ARP_MAC,
     CONF_PLAYER_DSP,
-    CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
     CONF_REPORTED_MAC,
     CONF_SESSION_ONLY,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.util import enrich_device_mac_address, is_valid_mac_address
 from music_assistant.models.player import Player
@@ -148,7 +148,12 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             (player := protocol.player) is not None
             and player.session_only
             and player.attached_protocols.keys() == {protocol_id}
-            and (queue := self.mass.player_queues.get(player.player_id)) is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
+            )
+            is not None
             and queue.items
         ):
             # a player that was played on is kept like one the user changed, before its
@@ -487,11 +492,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         player.add_protocol(protocol, role)
         protocol.set_player(player)
         protocol.set_config(await self._get_protocol_config(protocol))
-        # call hooks after the protocol is bound and its config is set
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_config_updated()
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_attach(player)
+        # call hooks after the protocol is bound and its config is set, as the server: what a
+        # provider starts in them outlives the call that attaches the protocol
+        with system_auth_context():
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_config_updated()
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_attach(player)
         if self._attach_aborted(protocol, attach):
             # a hook may have finished after the detach that stopped this attach, which
             # also left a player nobody saw yet to it
@@ -816,6 +823,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         if self._players.get(player_id) is not player:
             # removed while the awaits above ran
             return
+        # the first state of the player is calculated with the id of its queue
+        self.mass.player_queues.ensure_queue_id(player_id)
         player.set_config(config)
         player.update_state(signal_event=False)
         # now we're ready to signal the player is added
@@ -843,7 +852,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             await self._unregister_player(player)
             self.mass.player_queues.on_player_remove(player_id, permanent=True)
         else:
-            self.mass.player_queues.purge_saved_queue(player_id)
+            self.mass.player_queues.purge_saved_queue_of_player(player_id)
         # a live player nobody was told about yet goes unannounced
         if (player is None or player.initialized.is_set()) and not self.mass.closing:
             self.mass.signal_event(EventType.PLAYER_REMOVED, player_id)
@@ -972,12 +981,9 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._update_group_memberships(player_id)
         for protocol_id in protocol_ids:
             self.mass.config.remove_protocol_record(protocol_id)
-        for key in (
-            f"{CONF_PLAYERS}/{player_id}",
-            f"{CONF_PLAYER_DSP}/{player_id}",
-            f"{CONF_PLAYER_QUEUES}/{player_id}",
-        ):
+        for key in (f"{CONF_PLAYERS}/{player_id}", f"{CONF_PLAYER_DSP}/{player_id}"):
             self.mass.config.remove(key)
+        self.mass.player_queues.forget_queue_config(player_id)
         self._build_legacy_id_index()
         # a user access filter is an allow-list of player ids, so it must not be left
         # pointing at a player whose config was just wiped

@@ -596,6 +596,15 @@ class WiimPlayer(PlayerProtocol):
                     PlayingStatus.LOADING,
                 ):
                     self.mass.create_task(self._sync_position())
+                if (
+                    sdk_status == PlayingStatus.PAUSED
+                    and self._attr_playback_state != PlaybackState.PAUSED
+                    and not self._loaded_uri()
+                ):
+                    # A session without a URI is one an app runs on the device. The events
+                    # report it as paused once it stopped (a Cast session after its stop),
+                    # where the polled status says stopped, so don't wait for the next poll.
+                    self.mass.create_task(self._refresh_device_status())
         self._update_ma_state_from_sdk_cache()
 
     def _handle_sdk_rendering_control_event(
@@ -621,7 +630,11 @@ class WiimPlayer(PlayerProtocol):
     @property
     def _queue_id(self) -> str | None:
         """Return the id of the queue of the player this protocol is attached to."""
-        return self.player.player_id if self.player is not None else None
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else None
+        )
 
     async def _connect(self) -> None:
         """Set up the SDK device and follow its events."""
@@ -720,8 +733,7 @@ class WiimPlayer(PlayerProtocol):
             return
 
         media = self.device.current_media
-        # "unknown" is the device's placeholder for no URI, as in its track fields
-        device_uri = media.uri if media and media.uri and media.uri != "unknown" else ""
+        device_uri = self._loaded_uri()
         play_mode = self.device.play_mode
         polled_status = self._polled_player_status()
         session_vendor = self._external_session_vendor(device_uri, polled_status.get("vendor"))
@@ -1027,7 +1039,12 @@ class WiimPlayer(PlayerProtocol):
         if self.player is None:
             return None
         queue = self.mass.players.get_active_queue(self.player)
-        if not queue or queue.queue_id != self.player.active_source:
+        active_source = self.player.active_source
+        if (
+            not queue
+            or not active_source
+            or queue.queue_id != self.mass.player_queues.queue_id_for(active_source)
+        ):
             return None
         if not queue.active or not queue.current_item:
             return None
@@ -1080,7 +1097,9 @@ class WiimPlayer(PlayerProtocol):
     async def _seek_after_join_restart(self, watch: _JoinRestartWatch, position: int) -> None:
         """Play the queue's item again from a position, in a new stream the firmware keeps."""
         try:
-            async with self.mass.players.get_group_and_player_lock(watch.queue_id):
+            async with self.mass.players.get_group_and_player_lock(
+                self.mass.player_queues.player_id_for(watch.queue_id)
+            ):
                 # a command that waited behind the join ran first and dropped the resume
                 if self._pending_join_resume is not watch:
                     return
@@ -1121,6 +1140,12 @@ class WiimPlayer(PlayerProtocol):
         if publish_ip := getattr(self.mass.streams, "publish_ip", None):
             hosts.add(str(publish_ip))
         return hosts
+
+    def _loaded_uri(self) -> str:
+        """Return the URI the device has loaded ("" if none)."""
+        media = self.device.current_media
+        # "unknown" is the device's placeholder for no URI, as in its track fields
+        return media.uri if media and media.uri and media.uri != "unknown" else ""
 
     def _polled_player_status(self) -> dict[str, str]:
         """Return the player status the SDK keeps from its last poll (vendor and track fields)."""

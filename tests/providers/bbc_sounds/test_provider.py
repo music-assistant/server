@@ -464,6 +464,29 @@ class TestMenuActionsListenFromStart:
         )
         assert episode.item_id == programme.item_id
 
+    async def test_programme_is_played_from_its_service(
+        self, provider: BBCSoundsProvider, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression test for live rewind for stations whose service ID differs from their network ID."""
+        play_media = _open_radio_four(provider, monkeypatch)
+        start = datetime.now(UTC) - timedelta(minutes=30)
+        _mock(provider.client.schedules).on_air.return_value = ScheduleItem(
+            id="p0p6m2kp",
+            urn="urn:bbc:radio:episode:m0031hzl",
+            titles=Titles(primary="Today"),
+            network=Network(id="bbc_radio_four"),
+            service_id=RADIO_FOUR_SERVICE_ID,
+            start=start,
+            end=start + timedelta(hours=1),
+        )
+
+        await provider.handle_menu_action("listen_from_start", "library://radio/1", "player")
+
+        assert play_media.await_args is not None
+        programme_id = LiveProgrammeId.parse(play_media.await_args.args[1].item_id)
+        assert programme_id is not None
+        assert programme_id.station_id == RADIO_FOUR_SERVICE_ID
+
     async def test_nothing_on_air_is_an_error(
         self, provider: BBCSoundsProvider, monkeypatch: pytest.MonkeyPatch
     ) -> None:

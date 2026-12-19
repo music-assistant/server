@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.errors import ProviderUnavailableError
+from zvuk_music.exceptions import BotDetectedError
 
 from music_assistant.providers.zvuk_music.api_client import ZvukMusicClient
 from music_assistant.providers.zvuk_music.parsers import parse_playlist
@@ -31,6 +32,24 @@ class TestConnectWithBlockedProfile:
             await client.connect()
 
         assert client.user_id is None
+
+    @pytest.mark.asyncio
+    async def test_connect_reports_bot_detection_as_provider_unavailable(self) -> None:
+        """A blocked GraphQL fallback during setup raises a typed MA error."""
+        client = ZvukMusicClient(token="valid")
+        inner = MagicMock()
+        inner.init = AsyncMock(
+            side_effect=BotDetectedError("Request blocked by Zvuk anti-bot protection (HTTP 418)")
+        )
+
+        with (
+            patch(
+                "music_assistant.providers.zvuk_music.api_client.ClientAsync",
+                return_value=inner,
+            ),
+            pytest.raises(ProviderUnavailableError, match="Bot detected by Zvuk"),
+        ):
+            await client.connect()
 
     def test_user_id_is_none_before_connect(self) -> None:
         """user_id reports an unknown user instead of raising."""

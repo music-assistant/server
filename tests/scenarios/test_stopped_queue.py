@@ -6,14 +6,20 @@ import asyncio
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from music_assistant_models.enums import EventType, PlaybackState, QueueOption, SleepTimerMode
+from music_assistant_models.enums import (
+    EventType,
+    PlaybackState,
+    PlayerFeature,
+    QueueOption,
+    SleepTimerMode,
+)
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import Playlist
 
 from music_assistant.controllers.player_queues.constants import PLAYBACK_START_TIMEOUT
 from music_assistant.controllers.players.constants import PLAYER_LOCK_TIMEOUT
 
-from .harness import TEST_TRACK_URI
+from .harness import DEFAULT_FEATURES, TEST_TRACK_URI
 from .test_paused_queue import (
     OTHER_TRACK_URI,
     PLAYED_SECONDS,
@@ -65,7 +71,7 @@ async def _play_track_by_track(scenario: Scenario, speaker: FakeProtocol, player
     queue = _queue(scenario, player_id)
     assert queue.current_item is not None
     assert not queue.flow_mode
-    scenario.mass.player_queues.mark_item_served(player_id, queue.current_item.queue_item_id)
+    scenario.mass.player_queues.mark_item_served(queue.queue_id, queue.current_item.queue_item_id)
     await scenario.report(speaker, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time())
 
 
@@ -525,7 +531,7 @@ async def test_a_play_that_looks_up_its_music_as_the_queue_would_end_plays(
     unsubscribe = scenario.mass.subscribe(
         lambda event: shown_ended.append(event.data.ended),
         EventType.QUEUE_UPDATED,
-        player_id,
+        queues.queue_id_for(player_id),
     )
     speaker.commands.clear()
     monkeypatch.setattr(queues, "_resolve_play_media_entry", _slow_lookup)
@@ -768,6 +774,51 @@ async def test_a_queue_stopped_by_its_sleep_timer_at_the_end_is_taken_for_ended(
     position = _position(scenario, player_id)
     assert (position.state, position.ended) == (PlaybackState.IDLE, True)
     assert not scenario.mass.player_queues.queue_data(player_id).halted_by_command
+
+
+async def test_a_sleep_timer_stops_a_speaker_before_it_plays_the_track_it_holds(
+    scenario: Scenario,
+) -> None:
+    """
+    A sleep timer to the end of a track stops the speaker before it starts the next track.
+
+    The speaker was handed that next track ahead of time and starts it on its own at the end of
+    the track it plays, before it reports that end. The queue waits on the next track at its start.
+    """
+    sendspin = await scenario.add_provider("sendspin")
+    speaker = sendspin.protocol(
+        "sendspin-kitchen", "Kitchen", supported_features={*DEFAULT_FEATURES, PlayerFeature.ENQUEUE}
+    )
+    await scenario.register(speaker)
+    await scenario.idle()
+    player_id = scenario.single_player(speaker).player_id
+    queues = scenario.mass.player_queues
+    await _play_track_by_track(scenario, speaker, player_id)
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    items = queues.items(player_id)
+    queues.track_loaded_in_buffer(queues.queue_id_for(player_id), items[0].queue_item_id)
+    await scenario.advance(PLAYED_SECONDS)
+    enqueued = [command[1] for command in speaker.commands if command[0] == "enqueue_next_media"]
+    assert [media.queue_item_id for media in enqueued] == [items[1].queue_item_id]
+    scenario.mass.players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
+    await scenario.settle()
+    speaker.commands.clear()
+
+    await scenario.advance(TRACK_SECONDS - PLAYED_SECONDS - 2)
+    assert speaker.commands == []
+    await scenario.advance(1)
+    assert speaker.commands == [("stop",)]
+
+    await scenario.advance(SETTLE_SECONDS + 1)
+    position = _position(scenario, player_id)
+    assert (position.state, position.ended, position.current_index, position.uri) == (
+        PlaybackState.IDLE,
+        False,
+        1,
+        OTHER_TRACK_URI,
+    )
+    assert position.elapsed_time == 0
+    assert scenario.mass.players.get_sleep_timer(player_id) is None
 
 
 async def test_a_queue_that_played_out_is_refilled_from_its_dynamic_source(

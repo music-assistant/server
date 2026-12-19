@@ -21,9 +21,11 @@ from .constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_CLOCK_READY_TIMEOUT_MS,
     AIRPLAY_COLD_GROUP_START_LEAD_MS,
+    AIRPLAY_FEED_SLICE_MS,
     AIRPLAY_FEED_START_TIMEOUT,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
+    AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS,
     AIRPLAY_LATE_JOIN_RING_MARGIN_SECONDS,
     AIRPLAY_LATE_JOIN_RING_MAX_BYTES,
     AIRPLAY_LATE_JOIN_RING_MIN_SECONDS,
@@ -804,17 +806,24 @@ class AirPlayStreamSession:
                 # the instant it acks, so the anchor is commanded first and the
                 # content mapped onto the ack afterwards. It sits just past the
                 # instant the receiver's clock becomes usable; the floor is only a
-                # lower bound, and carries the whole anchor when no projection came.
-                min_headroom = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS / 1000
+                # lower bound, and a deeper one carries the whole anchor when no
+                # projection came.
+                min_headroom = (
+                    AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS
+                    if ready_at_unix_ms
+                    else AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS
+                ) / 1000
                 anchor_at = now + min_headroom
                 if ready_at_unix_ms:
                     anchor_at = max(
                         anchor_at,
                         (ready_at_unix_ms + AIRPLAY_CLOCK_READY_LEAD_MS) / 1000,
                     )
+                adjust_ms = airplay_player.sync_offset_ms
+                # a negative sync offset commands the joiner that much earlier than its anchor
+                anchor_at -= min(0, adjust_ms) / 1000
                 requested_at, fed_pos_due = map_to(anchor_at, committed=False)[:2]
                 start_unix_ms = int(requested_at * 1000)
-                adjust_ms = airplay_player.sync_offset_ms
                 position_ms = int(((self.media.elapsed_time or 0) + fed_pos_due) * 1000)
             # Anchor the joiner BEFORE feeding the prime: pre-START the binary
             # only buffers stdin into its bounded ring and sends nothing, so a
@@ -1087,11 +1096,19 @@ class AirPlayStreamSession:
     async def _audio_streamer(self, audio_source: AsyncGenerator[bytes]) -> None:
         """Stream audio to all players."""
         stream_error: BaseException | None = None
+        slice_size = self._pcm_byte_rate * AIRPLAY_FEED_SLICE_MS // 1000
+        slice_size -= slice_size % self._pcm_frame_size
+        # each slice is a write round of its own, so the session lock comes free between them
+        feed = (
+            source_chunk[start : start + slice_size]
+            async for source_chunk in audio_source
+            for start in range(0, len(source_chunk), slice_size)
+        )
         try:
             # the loop below leaves early once the clients are gone; closing the source
             # from here releases its decoders instead of waiting on the garbage collector
-            async with aclosing(audio_source):
-                async for chunk in audio_source:
+            async with aclosing(audio_source), aclosing(feed):
+                async for chunk in feed:
                     if not self.sync_clients:
                         break
 
@@ -1543,31 +1560,27 @@ class AirPlayStreamSession:
             # Cold group start: cover the members' receiver-side clock
             # acquisition (see AIRPLAY_COLD_GROUP_START_LEAD_MS).
             lead_ms = AIRPLAY_COLD_GROUP_START_LEAD_MS
-        anchor = int(cli_clock_time(self.mass.timeline_clock) * 1000) + lead_ms
+        now_ms = int(cli_clock_time(self.mass.timeline_clock) * 1000)
+        anchor = now_ms + lead_ms
         if ready_at_unix_ms:
             anchor = max(anchor, ready_at_unix_ms + AIRPLAY_CLOCK_READY_LEAD_MS)
         if not warm:
             return anchor
         # Splice-timeline members honor the commanded instant only when that
         # instant (plus their sync offset) lands beyond their queued audio.
-        # A NEGATIVE sync offset moves a member's commanded instant earlier,
+        # A NEGATIVE sync offset moves any member's commanded instant earlier,
         # eating into the lead, so it must be added to that member's
         # requirement — otherwise the first round can never succeed for that
         # member and every group start pays a corrective round.
-        member_requirement = 0
         for player in audible:
-            stream = player.stream
-            if stream is None or stream.warm_lead_ms <= 0:
+            if (stream := player.stream) is None:
                 continue
-            adjust_ms = player.sync_offset_ms
-            member_requirement = max(member_requirement, stream.warm_lead_ms - min(0, adjust_ms))
-        if member_requirement > 0:
-            anchor = max(
-                anchor,
-                int(cli_clock_time(self.mass.timeline_clock) * 1000)
-                + member_requirement
-                + AIRPLAY_SPLICE_LEAD_MARGIN_MS,
-            )
+            member_lead_ms = lead_ms
+            if stream.warm_lead_ms > 0:
+                member_lead_ms = max(
+                    member_lead_ms, stream.warm_lead_ms + AIRPLAY_SPLICE_LEAD_MARGIN_MS
+                )
+            anchor = max(anchor, now_ms + member_lead_ms - min(0, player.sync_offset_ms))
         for player in audible:
             stream = player.stream
             if stream is None or stream.flushed_head_unix_ms <= 0:
@@ -2163,6 +2176,9 @@ class AirPlayStreamSession:
             output_format=handoff_format,
             filter_params=filter_params,
             audio_output=audio_output,
+            # without a write buffer a write waits until its slice reached the pipe, so a
+            # feed round holds the session lock for about one slice
+            buffer_stdin=False,
         )
         await ffmpeg.start()
         self._player_ffmpeg[player.protocol_id] = ffmpeg

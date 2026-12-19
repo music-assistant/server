@@ -31,9 +31,9 @@ from music_assistant.constants import (
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
 )
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.mass import MusicAssistant
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
@@ -262,7 +262,7 @@ def test_album_play_is_credited_once() -> None:
     y1 = _played(_track("y1", album_y), album_y)
     data = _queue_data([x1, x2, y1])
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     assert tracker._claim_album_credit(data, x1) is album_x
     # crediting another album in between keeps the credit of one still on the queue
     assert tracker._claim_album_credit(data, y1) is album_y
@@ -277,7 +277,7 @@ def test_album_tracks_not_played_from_the_album_credit_nothing() -> None:
     from_autoplay = _played(_track("x2", album))
     data = _queue_data([from_playlist, from_autoplay])
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     assert tracker._claim_album_credit(data, from_playlist) is None
     assert tracker._claim_album_credit(data, from_autoplay) is None
     assert data.credited_albums == set()
@@ -290,7 +290,7 @@ def test_album_play_credited_once_however_its_tracks_are_ordered() -> None:
     # a track of another album the user picked to play next, so played on its own
     play_next = _played(_track("y1", _library_album("ay", "Y")))
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     # 'play next' on a track from another album splits the album's run in two
     played = [x_items[0], x_items[1], play_next, x_items[2], x_items[3]]
     data = _queue_data(played)
@@ -328,7 +328,7 @@ def test_provider_album_play_credits_the_library_album_its_tracks_carry() -> Non
     second = _played(_track("t2", library_album), provider_album)
     data = _queue_data([first, second])
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     # under the library identity, so it shares the row an explicit library play writes
     assert tracker._claim_album_credit(data, first) is library_album
     assert tracker._claim_album_credit(data, second) is None
@@ -340,7 +340,7 @@ def test_track_carrying_another_album_credits_the_album_it_was_played_from() -> 
     item = _played(_track("t1", _library_album("8", "Sketches of Spain")), played_album)
     data = _queue_data([item])
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     assert tracker._claim_album_credit(data, item) == ItemMapping.from_item(played_album)
 
 
@@ -364,7 +364,7 @@ def test_album_outside_the_library_is_credited_as_the_provider_album() -> None:
     item = _played(track, provider_album)
     data = _queue_data([item])
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     assert tracker._claim_album_credit(data, item) == ItemMapping.from_item(provider_album)
 
 
@@ -376,6 +376,6 @@ def test_credits_of_albums_that_left_the_queue_are_dropped() -> None:
     data = _queue_data([y1])
     data.credited_albums.add(cast("str", album_x.uri))
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     assert tracker._claim_album_credit(data, y1) is album_y
     assert data.credited_albums == {album_y.uri}

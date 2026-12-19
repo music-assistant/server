@@ -770,3 +770,53 @@ async def test_a_bluesound_failure_leaves_the_marker_for_a_retry(
     await migrate_bluesound_playback_method(mass)
 
     assert _method(mass, "blu_1") == CONTINUOUS
+
+
+async def test_the_queue_under_the_queue_id_of_a_player_and_its_group_counts(
+    mass: MusicAssistant,
+) -> None:
+    """A queue saved under its own id counts, before what an older server saved for the player."""
+    _prepare(
+        mass,
+        {
+            "syncgroup_1": _group("syncgroup_1", ["player_a"]),
+            "sonos_a": _record("player_a", "sonos"),
+            "cast_b": _record("player_b", "chromecast"),
+            "cast_c": _record("player_c", "chromecast"),
+        },
+        crossfade_default=False,
+    )
+    for player_id, queue_id in (
+        ("syncgroup_1", "mq_000000000000000a"),
+        ("player_b", "mq_000000000000000b"),
+        ("player_c", "mq_000000000000000c"),
+    ):
+        mass.player_queues._bind_queue_id(player_id, queue_id)
+    await _cache_queue(
+        mass,
+        "mq_000000000000000a",
+        _queue_state(overlay_enabled=True, overlay_source=OVERLAY_SOURCE),
+    )
+    await _cache_queue(mass, "mq_000000000000000b", _queue_state(crossfade_override=True))
+    # under its player id: what an older server saved, which the queue under its id overrules
+    await _cache_queue(mass, "mq_000000000000000c", _queue_state(crossfade_override=False))
+    await _cache_queue(mass, "player_c", _queue_state(crossfade_override=True))
+
+    await migrate_crossfade_overlay_playback_method(mass)
+
+    assert _method(mass, "sonos_a") == CONTINUOUS
+    assert _method(mass, "cast_b") == CONTINUOUS
+    assert _method(mass, "cast_c") is None
+
+
+async def test_a_bluesound_player_with_crossfade_under_its_queue_id_keeps_the_stream(
+    mass: MusicAssistant,
+) -> None:
+    """The queue of a Bluesound player saved under its own id counts for the step."""
+    _prepare(mass, {"blu_1": _record("player_blu", "bluesound")}, crossfade_default=False)
+    mass.player_queues._bind_queue_id("player_blu", "mq_000000000000000a")
+    await _cache_queue(mass, "mq_000000000000000a", _queue_state(crossfade_override=True))
+
+    await migrate_bluesound_playback_method(mass)
+
+    assert _method(mass, "blu_1") == CONTINUOUS

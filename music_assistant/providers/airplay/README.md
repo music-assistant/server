@@ -10,7 +10,7 @@ The AirPlay provider enables Music Assistant to stream audio to AirPlay-enabled 
 - **Pairing**: Supports pairing with Apple devices (Apple TV, HomePod, Mac) using HAP/HomeKit pair-setup (via the cliairplay binary) or legacy RAOP pairing (native)
 - **Multi-Room Audio**: Synchronizes playback across multiple AirPlay devices from a single start instant, with a shared PTP clock daemon for native AirPlay 2 timing
 - **Now-Playing Metadata**: Sends title/artist/album/artwork/progress — as DMAP over the stream for speakers, and additionally as MediaRemote over the native AirPlay 2 flow so an Apple TV renders the now-playing screen
-- **Hi-Res Audio**: 24-bit playback (44.1/48 kHz) over the AirPlay 2 flow, enabled automatically for receivers that advertise 24-bit ALAC and switchable per player
+- **Hi-Res Audio**: 24-bit playback (44.1/48 kHz) over the AirPlay 2 flow, enabled automatically for receivers that advertise 24-bit ALAC (except HomePods and sets of them) and switchable per player
 - **DACP Remote Control**: Receives remote control commands (play/pause/volume/next/previous) from devices while streaming
 - **Late Join Support**: Allows adding players to an existing playback session without interrupting other players
 - **Flow Mode Streaming**: Provides gapless playback and crossfade support by streaming the queue as one continuous audio stream
@@ -100,7 +100,9 @@ airplay/
     stream only while rendering it fine on the realtime stream. Only the 24-bit
     sample rates the receiver lists are used (Shairport Sync lists, and decodes, 48 kHz
     only). The per-player 24-bit toggle switches it on by hand for a receiver that
-    lists no 24-bit format.
+    lists no 24-bit format. HomePods, and the sets of devices that play on them as one
+    player, default to 16-bit: their 24-bit packets exceed the network MTU and crackle on
+    a lossy WiFi link. The toggle of a set switches 24-bit for all of its HomePods.
 - **Binary**: `cliairplay --protocol airplay2` (native implementation, no OwnTone dependency)
 
 ### Automatic Selection
@@ -172,6 +174,11 @@ replay of the cached mDNS records (when the provider loads, and on every discove
 players controller, such as when a player is enabled or removed) offers exactly the devices that
 have no attached protocol. A device whose services
 disappear from mDNS is unregistered: its player stays, unavailable, until the device returns.
+Before that, the device is asked for its `_raop._tcp` record at its own address
+(`mass.discovery.async_confirm_mdns_service()`): a record can run out without a goodbye when
+multicast between the server and the device gets lost, as happens over Wi-Fi. A device that
+answers keeps its player, and its answer brings the record back to the mDNS browser. While
+multicast stays lost, this repeats each time the record runs out again, about every 19 minutes.
 
 ### Device Address
 
@@ -220,15 +227,18 @@ pair), and the HomePods are fed directly as its speakers.
   answers, whether or not the Apple TV itself is paired: each HomePod reports and sets the one
   volume of the whole set (measured). Over it the set follows changes made elsewhere, also while
   it plays, and while it is idle its volume and mute go to the HomePods.
+- The set has the 24-bit toggle, off by default as for a HomePod, and its HomePods follow it.
+  The Apple TV is fed 16-bit in a session of the set, and the format of the bridge in a
+  Sendspin group.
 - The player option "Play on HomePods only" leaves the Apple TV out: no session to it, no
   wake and no power control (the players controller powers a player on before it plays), and
   no pairing needed.
 - A set plays on all of its speakers or not at all: a speaker whose stream ends, or that stops
   taking audio, stops its set, or takes it out of the group it plays in. A set that joins a group
   that plays and one of whose speakers fails to join does so too, without a return to that group,
-  as a start of the set fails as a whole. A speaker that was away or not found yet when its set
-  started is added to the session once it is there; if it cannot join then, the set plays on what
-  is there.
+  as a start of the set fails as a whole; its speakers that were not started yet are left alone. A
+  speaker that was away or not found yet when its set started is added to the session once it is
+  there; if it cannot join then, the set plays on what is there.
 - When the set protocol is attached and both current records name a speaker, the player that
   speaker had before is removed (`mass.players.remove_absorbed_players()`).
 - While the player of the Apple TV is disabled, its HomePods are players of their own. Without
@@ -363,7 +373,10 @@ The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manag
 
 3. **Audio Streaming** (`_audio_streamer()` method)
    - Receives PCM audio chunks from Music Assistant core
-   - Distributes chunks to all players via FFmpeg
+   - Distributes chunks to all players via FFmpeg, in pieces of at most
+     `AIRPLAY_FEED_SLICE_MS` of audio, one write round each: a round holds the session
+     lock until every member took its piece, so a late joiner waits for one round
+     rather than a whole source chunk
    - Tracks elapsed time based on bytes sent
    - Handles silence padding if audio source is slow
 
@@ -435,7 +448,7 @@ When adding a player to an already-playing session (`add_client()` in [stream_se
 3. **Anchor first, then prime**: The joiner's START is sent before the buffered chunks; pre-START the binary only buffers its bounded ring and sends nothing, so anchoring first lets it drain the prime as it streams in
 4. **Content mapped onto the acked instant**: The stream position due at that instant is primed from the ring tail (when it is at or behind the write head) or skipped off the head of the live feed (when it is ahead). There is no catch-up: the binary makes the first post-START stdin byte audible exactly at the acked instant and freezes the anchor there
 
-**Note**: The projection can only push a joiner's anchor later, never earlier — `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS` is the floor, and the one the anchor rests on whenever no projection arrives or the projection does not clear it. The binary also runs a post-commit clock verification that can pull an anchor forward, but it only arms when the receiver has still not probed by the time it reads the START, and only for an anchor that clears the receiver queue depth plus 500 ms. The deeper defaults in `AIRPLAY_BUFFER_DEPTH_DEFAULTS` ([constants.py](constants.py)) reach past ~2 s of effective depth, where a joiner's anchor no longer clears that — by design: the queue starts releasing frames one depth *before* the anchor, and a line with audio on the wire cannot move.
+**Note**: A joiner's anchor never comes closer than a floor: `AIRPLAY_LATE_JOIN_PROJECTED_HEADROOM_MS` when its binary reported a projection, which governs the anchor wherever it lands later, and the deeper `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS` when none arrived, which then carries the whole anchor. A negative sync offset commands the joiner that much earlier, so its anchor moves that much later. The binary also runs a post-commit clock verification that can pull an anchor forward, but it only arms when the receiver has still not probed by the time it reads the START, and only for an anchor that clears the receiver queue depth plus 500 ms. The deeper defaults in `AIRPLAY_BUFFER_DEPTH_DEFAULTS` ([constants.py](constants.py)) reach past ~2 s of effective depth, where a joiner's anchor no longer clears that — by design: the queue starts releasing frames one depth *before* the anchor, and a line with audio on the wire cannot move.
 
 **Stalled joiners**: A joiner whose receiver never answers the server's PTP clock renders silence, so it is removed from the session again (`remove_stalled_joiner()`) and the group plays on without it. The binary only reports that stall (`state=stalled`) at least five seconds after the join's START, well after the join is in place, so the removal follows the report rather than holding up the join.
 
@@ -476,12 +489,13 @@ for the player: each of those plays a new stream from the source's position anyw
 When the binary of a playing player exits unexpectedly, a group member leaves its group and
 gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
 stream that never connected leaves its group the same way but lines up no re-join of its own,
-so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A
-solo player that played its own queue asks the queue to restart where it played
-(`player_queues.restart_lost_flow_stream()`); the queue skips that once a command halted or
-moved it on, or when it restarted too often already, and a restart that fails leaves the player
-idle. Neither happens for a stream that ended cleanly or was superseded, nor after another
-sender or source took the receiver over (`[STATUS] receiver_closed`, `device-prevent-playback`).
+so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A set
+is back only once all of its speakers play in the group's session. A solo player that played its
+own queue asks the queue to restart where it played (`player_queues.restart_lost_flow_stream()`);
+the queue skips that once a command halted or moved it on, or when it restarted too often
+already, and a restart that fails leaves the player idle. Neither happens for a stream that ended
+cleanly or was superseded, nor after another sender or source took the receiver over
+(`[STATUS] receiver_closed`, `device-prevent-playback`).
 
 ## DACP (Digital Audio Control Protocol)
 
@@ -532,11 +546,15 @@ An Apple receiver (a HomePod, an Apple TV, a HomeView, the card for it in an iPh
 
 A receiver can echo a command Music Assistant just sent, so play and play/pause are not acted on while Music Assistant's own stream to it starts. A stop is always acted on. MediaRemote also re-sends a command it sees unfulfilled at about 10 Hz, a stop about every 200 ms for as long as playback goes on, and an Apple TV sends one press of repeat as four of the same command about 105 ms apart: a command repeated within a short window counts once (two seconds for next/previous and stop, half a second for the others), but a seek to another position, or a shuffle or repeat asking another state, is a new command, and every skip counts.
 
+The binary names the Music Assistant iOS app as the app that plays (`--client-app-id`): an iPhone opens it when its Control Center card for the receiver is tapped, and opens nothing where it is not installed.
+
 ### Volume Ownership
 
 An AirPlay volume command sets the receiver's own volume, and that level stays behind on the device after the session ends. Music Assistant therefore only sends one when nothing else owns the volume of this output: on a device that is also reachable through a native provider or another protocol (a Sonos speaker, an AV receiver), the stream simply plays at the level the device is already set to, and volume stays with that provider.
 
 A volume is still sent when the AirPlay output itself is the resolved volume control, and when a mute has to travel with the stream.
+
+A WiiM, a Bose SoundTouch or a generic LinkPlay speaker such as an Edifier MS50A can set a level of its own when a session starts without one: an Edifier returns to the level it had when it last left AirPlay, which is 100% after a power cut. While the protocol of its own provider owns the volume, its session therefore starts with the level that protocol had before connecting, sent once more after 2 seconds. That protocol reads the level of its device afresh first (waiting up to 1 second), as a generic LinkPlay speaker is only polled every 30 seconds and may have been turned down on the device itself since. The level goes out as it sits on the device's AirPlay scale (`AIRPLAY_NATIVE_START_VOLUME_PROVIDERS`): on a WiiM or an Edifier a whole percent is the border between two of its levels, of which it mostly takes the higher one, so its level is sent just below that.
 
 ### Volume Feedback
 
@@ -595,6 +613,10 @@ and verify it against that release's `SHA256SUMS`. For local source development,
   sample audible at the start instant. A seek/next flushes the ring in place and
   refills it — the stdin connection is never closed between tracks (only the
   per-seek ffmpeg feeding it is restarted).
+- What MA writes itself (the Sendspin bridge) is not held in a write buffer of
+  ours: a write returns once its audio is in the pipe. A binary parked in standby
+  reads no stdin and a flush can only clear what reached the binary, so a standby
+  or flush first sees all written audio through, which then takes one write at most.
 
 **Commands** (named pipe):
 - Interactive commands sent via `AsyncNamedPipeWriter`
@@ -650,7 +672,9 @@ protocol path (RAOP, AirPlay 2 RAOP-compat and native).
    stops feeding old audio, kills the per-seek ffmpeg (never the persistent
    stdin), sends `ACTION=FLUSH` to every member and awaits `[STATUS] flushed`,
    then feeds a fresh ffmpeg into the same stdin, awaits `[STATUS] audio` and
-   sends one shared `START`.
+   sends one shared `START`. That `START` gives every member the full start lead on
+   its own instant, so a positive `sync_adjust`, which commands that member earlier,
+   moves the shared instant out by as much.
    Standby keeps each protocol connection alive for the same flush-refill resume.
    The park is sent with `STANDBY_TIMEOUT_MS` set to the pause timeout plus 90 s,
    so the binary's own 120 s idle timeout never ends a park before the pause
@@ -870,7 +894,7 @@ When the Sendspin provider is enabled, an AirPlay player is registered as an ext
           │ rides on the AirPlay protocol
           │                            │
 ┌─────────▼───────────┐     ┌──────────▼──────────┐
-│ Sendspin PushStream │────▶│ BridgePlayerRole    │
+│ Sendspin PushStream │────▶│ AirPlayBridgeRole   │
 │  (timing/sync)      │     │      │              │
 └─────────────────────┘     │      ▼              │
                             │ AirPlay CLI Process │
@@ -881,11 +905,26 @@ When the Sendspin provider is enabled, an AirPlay player is registered as an ext
 
 The bridge consists of:
 
-- **`BridgePlayerRole`**: A custom Sendspin role that receives audio chunks from PushStream
+- **`AirPlayBridgeRole`**: A custom Sendspin role that receives audio chunks from PushStream
 - **`SendspinAirPlayBridge`**: Manages the bridge for a single AirPlay player
 - **`_BridgeTransport`**: The stream the bridge feeds one AirPlay device: the player itself, or
   each speaker and the Apple TV of a home theater set, each with its own anchor and writer
 - **`SendspinBridgeManager`**: Manages bridges for all AirPlay players
+
+### Audio format
+
+The role lists the PCM formats the CLI takes for all devices the player is heard on (`AirPlayPlayer.stream_pcm_formats` of the player itself, or of the HomePods of its set; the Apple TV of a set is not heard): 24-bit at each sample rate they all list while 24-bit playback is on, else 44.1 kHz / 16-bit. The list is read again whenever Sendspin asks for it, so the formats of a receiver probed after the bridge registered and a changed 24-bit setting count from the next session on. Sendspin picks one of them for each session, as it does for a native player that follows the sample rate of what it plays, and hands the role a 24-bit sample in 32 bits, which is what the CLI takes at 24-bit. Every device of the bridge is fed that one format; a kept CLI only takes the next stream in the format it was started with, so a session in another format starts it over.
+
+### Start leads
+
+Sendspin schedules the first chunk of a stream as far ahead of now as the lead the bridge reports, and each device is anchored on that chunk. A lead shorter than what an anchor needs cuts the start of every new item on that device.
+
+- **Cold start**: a fresh CLI connects and anchors as a late joiner, no closer than `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS`, the floor for a joiner without a readiness projection: the lead is reported before any projection exists. So the bridge reports `BRIDGE_COLD_START_LEAD_MS`: that floor plus the connect budget.
+- **Warm restart** (a seek or next on a connected CLI, or the resume after a pause): the CLI is flushed and re-anchored with one `START` on its locked clock, like a warm native group start, no closer than `AIRPLAY_GROUP_START_LEAD_MS`. A realtime stream first plays out the audio it queued, so it anchors no closer than its warm lead plus `AIRPLAY_SPLICE_LEAD_MARGIN_MS`, and a negative sync offset commands the device earlier and adds to that. The bridge reports that anchor lead plus `BRIDGE_REPLACE_MARGIN_MS` for the flush and the command (`_BridgeTransport.warm_start_lead_ms`).
+
+A bridge that plays on several devices reports what its most demanding speaker needs; the device of a set joins after its speakers and never holds them up. Sendspin also cuts no closer than this lead, so it follows the CLIs while a stream plays: the cold lead again whenever one of them starts over.
+
+A pause on a Sendspin player that ends its stream for it (`SendspinPlayer.hold()`) parks the CLIs with a standby, as a native pause does, so the resume is a warm restart: the audio still queued for the CLI is dropped, what was already written is seen through to the binary before the standby (`AirPlayStream.standby`), and a speaker that is not connected, is still starting or misses the standby is stopped instead. The stop that ends a pause does not always reach the bridge, so without a resume the bridge tears the parked CLIs down by itself once the pause timeout has passed.
 
 ### Replacing audio sent ahead
 

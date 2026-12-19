@@ -1,11 +1,13 @@
 """Tests for the core Music Assistant server object."""
 
 import asyncio
+import gc
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import EventType
 from music_assistant_models.player_queue import PlayerQueue
 
@@ -15,14 +17,22 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.storage import StorageController
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
+from tests.common import bind_queue_id
 
 if TYPE_CHECKING:
     import pytest
     from aiohttp import ClientSession
     from music_assistant_models.config_entries import CoreConfig
     from music_assistant_models.event import MassEvent
+
+# the real freeze, before the test harness stubs it out
+_FREEZE_STARTUP_OBJECTS = MusicAssistant._freeze_startup_objects
 
 
 async def test_start_and_stop_server(mass: MusicAssistant) -> None:
@@ -66,6 +76,25 @@ async def test_runtime_dir_lives_while_the_server_runs(tmp_path: Path) -> None:
         runtime_path = Path(mass.runtime_path)
         assert runtime_path.is_dir()
     assert not runtime_path.exists()
+
+
+async def test_startup_objects_are_frozen_until_a_startup_provider_unloads(
+    tmp_path: Path,
+) -> None:
+    """The start leaves its objects out of garbage collection, until one of its providers unloads."""
+    async with full_mass_context(tmp_path) as mass:
+        # the test harness stubs the freeze out of every boot, so the real one runs here
+        cast("MagicMock", MusicAssistant._freeze_startup_objects).assert_called_once_with(mass)
+        startup_provider_id = mass.providers[0].instance_id
+        _FREEZE_STARTUP_OBJECTS(mass)
+        assert gc.get_freeze_count() > 0
+        assert not any(obj is mass for obj in gc.get_objects())
+        # a provider loaded after the start holds no frozen objects
+        later_provider = await mass.config._create_provider_instance("profiler", {})
+        await mass.unload_provider(later_provider.instance_id)
+        assert gc.get_freeze_count() > 0
+        await mass.unload_provider(startup_provider_id)
+        assert gc.get_freeze_count() == 0
 
 
 async def test_server_info(mass: MusicAssistant) -> None:
@@ -126,6 +155,34 @@ async def test_events(mass: MusicAssistant) -> None:
         mass.signal_event(EventType.UNKNOWN)
         await asyncio.sleep(0)
         assert flag is False
+
+
+async def test_subscribers_do_not_act_as_the_user_who_signalled_the_event(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A subscriber runs as the server, also for an event that a user's action signalled."""
+    subscriber_users: list[User | None] = []
+
+    def _on_event(_event: MassEvent) -> None:
+        subscriber_users.append(get_current_user())
+
+    async def _on_event_async(_event: MassEvent) -> None:
+        subscriber_users.append(get_current_user())
+
+    remove_callbacks = [
+        mass_minimal.subscribe(_on_event, EventType.UNKNOWN),
+        mass_minimal.subscribe(_on_event_async, EventType.UNKNOWN),
+    ]
+    user = User(user_id="user-a", username="a", role=UserRole.USER)
+    with user_auth_context(user):
+        mass_minimal.signal_event(EventType.UNKNOWN)
+        # the call that signalled the event goes on as its own user
+        assert get_current_user() is user
+    await asyncio.sleep(0)
+    for remove_callback in remove_callbacks:
+        remove_callback()
+
+    assert subscriber_users == [None, None]
 
 
 async def test_create_task_failure_logged(
@@ -222,7 +279,8 @@ async def test_stop_persists_a_recent_queue_change(
     mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A queue change still waiting out the save delay is persisted when the server stops."""
-    queue_id = "shutdown_queue"
+    player_id = "shutdown_player"
+    queue_id = bind_queue_id(mass.player_queues, player_id)
     queue = PlayerQueue(
         queue_id=queue_id, active=False, display_name="Queue", available=True, items=0
     )
@@ -234,7 +292,7 @@ async def test_stop_persists_a_recent_queue_change(
 
     async def unload_provider_removing_the_player(instance_id: str) -> None:
         # unloading a player provider unregisters its players, which removes their queues
-        mass.player_queues.on_player_remove(queue_id, permanent=False)
+        mass.player_queues.on_player_remove(player_id, permanent=False)
         await unload_provider(instance_id)
 
     saved: list[dict[str, Any]] = []

@@ -33,7 +33,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import BYPASS_CACHE, use_cache
 from music_assistant.helpers.podcast_parsers import (
     enrich_episode_chapters,
     get_cached_podcast,
@@ -125,12 +125,7 @@ class PodcastMusicprovider(MusicProvider):
         only one podcast.
         """
         # on sync we renew
-        assert self.feed_url is not None
-        self.parsed_podcast = await refresh_cached_podcast(
-            mass=self.mass,
-            provider_instance_id=self.instance_id,
-            feed_url=self.feed_url,
-        )
+        await self._refresh_feed()
         yield self._parse_podcast()
 
     @use_cache(3600 * 24 * 7)  # Cache for 7 days
@@ -138,6 +133,9 @@ class PodcastMusicprovider(MusicProvider):
         """Get full artist details by id."""
         if prov_podcast_id != self.podcast_id:
             raise MediaNotFoundError(f"Podcast id not in provider: {prov_podcast_id}")
+        if BYPASS_CACHE.get():
+            # a refresh of the podcast also lists the episodes the feed gained since the sync
+            await self._refresh_feed()
         return self._parse_podcast()
 
     @use_cache(3600)  # Cache for 1 hour
@@ -163,6 +161,8 @@ class PodcastMusicprovider(MusicProvider):
         """List all episodes for the podcast."""
         if prov_podcast_id != self.podcast_id:
             raise MediaNotFoundError(f"Podcast id not in provider: {prov_podcast_id}")
+        if BYPASS_CACHE.get():
+            await self._refresh_feed()
         # yield newest-first like the other providers, so callers after the latest episode
         # only have to take the first one
         episodes: list[dict[str, Any]] = self.parsed_podcast["episodes"]
@@ -277,6 +277,15 @@ class PodcastMusicprovider(MusicProvider):
     async def _cache_get_podcast(self) -> dict[str, Any]:
         assert self.feed_url is not None
         return await get_cached_podcast(
+            mass=self.mass,
+            provider_instance_id=self.instance_id,
+            feed_url=self.feed_url,
+        )
+
+    async def _refresh_feed(self) -> None:
+        """Retrieve the feed again and serve the podcast and its episodes from it."""
+        assert self.feed_url is not None
+        self.parsed_podcast = await refresh_cached_podcast(
             mass=self.mass,
             provider_instance_id=self.instance_id,
             feed_url=self.feed_url,

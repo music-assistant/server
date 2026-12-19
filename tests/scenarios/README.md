@@ -18,7 +18,9 @@ tests use too.
   `restart()` boots a new one on the same `settings.json` and cache, `seed_config()` does the
   same with values merged into (or, for a None value, deleted from) the stored config, and
   `seed_pre_split_config()` with player configs as a version from before the player split
-  stored them, which the boot then migrates.
+  stored them, which the boot then migrates. Autoplay is stored off at the start, so a queue
+  holds only what a scenario put in it; `seed_config()` with a None `autoplay_enabled` under
+  `core/player_queues/values` brings back the default.
 - **Providers**: every player provider domain except `universal_group` and `sync_group` loads
   as a `FakePlayerProvider`. It keeps its real domain, as protocol linking keys on it (priority,
   one protocol per domain), with as many instances as the real domain allows.
@@ -85,19 +87,35 @@ tests use too.
 | `players_carrying(*protocols)` | the visible players carrying these protocols |
 | `single_player(*protocols)` | the one visible player carrying them, a precondition (raises `ScenarioError`) |
 | `player_of(protocol)` | the id of the player a protocol is attached to, None when none |
-| `player(id)`, `queue(id)`, `await player_config(id)` | a player state, a queue, a stored player config |
-| `await saved_queue(queue_id)` | the URIs of the saved items of a queue, None when none were ever saved; a pending (debounced) save is written first |
+| `player(id)`, `queue(id)`, `await player_config(id)` | a player state as the server holds it (a queue it plays by the id of the queue), the queue of a player (by the id of the player, a legacy one, or the id of the queue), a stored player config |
+| `player_as_sent(id)` | a player state as the API sends it to a client (a queue it plays by the id of its player) |
+| `await saved_queue(id)` | the URIs of the saved items of the queue of a player (by the id of the player or of the queue), None when none were ever saved; a pending (debounced) save is written first |
 | `await player_configs()` | the stored player configs as the settings page lists them, disabled ones included |
 | `protocol_config(protocol_id)` | the stored config values of a protocol object, None when none is stored |
 | `await stored_config_mentioning(text)` | every key and value of the stored config (settings.json) that mentions the text, e.g. a protocol id |
 | `wall_time()` | the wall clock time as the server reads it (`time.time()`), e.g. for an `elapsed_time_last_updated` a device reports |
 | `timeline` | every command any device received, in order, as (protocol id, command), as each protocol records it in `protocol.commands` |
-| `events(*types)`, `clear_events()` | the emitted events in order, from the boot on; repeats of an update event collapsed |
+| `events(*types)`, `clear_events()` | the emitted events in order, from the boot on, as a client gets them (a queue event names the queue by the id of its player); repeats of an update event collapsed |
 | `removals()` | the player id and the data of every `PLAYER_REMOVED` event in order, from the boot on |
 | `provider(domain_or_id)`, `protocol(protocol_id)` | the loaded fake provider, the current protocol object of a device |
 
 For a client command the DSL does not wrap, call the server's own API on `scenario.mass` (e.g.
 `await scenario.mass.players.cmd_power(player_id, True)`) and `await scenario.settle()` after it.
+
+**Queue ids.** A client names a queue by the id of its player, and so does the harness: `queue()`
+and `saved_queue()` take the id of the player, `events()` and `player_as_sent()` name the queue by
+it. `player()` and the queue `queue()` returns hold the queue's own id. Inside the server a queue
+can have an id of its own (`mq_` and 16 hex characters): the suite also runs with
+`pytest --distinct-queue-ids`, which gives every queue such an id (see "Ids cross through the
+binding" in the [queue controller README](../../music_assistant/controllers/player_queues/README.md)).
+Where a scenario reaches the server past what a client uses (a method of the queue controller that
+takes a queue id, a subscription on the event bus, a stored queue setting, a cache key), it names
+the queue by `queue_id = scenario.mass.player_queues.queue_id_for(player_id)`. For a player that
+goes (it is removed, merged or disconnects), take that id while the player is there, show that
+something is stored under it, and check that id afterwards: after a restart the server no longer
+knows it. A test that builds a queue by hand, without a player that registers, calls
+`bind_queue_id` from `tests/common.py` before it builds the queue and its items; a stand-in for the
+queue controller gets the binding from `use_queue_id_binding` first.
 
 What `Scenario._patch_environment()` patches:
 

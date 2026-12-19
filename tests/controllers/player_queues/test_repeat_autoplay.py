@@ -17,11 +17,13 @@ from music_assistant_models.errors import InvalidCommand
 from music_assistant_models.media_items import Podcast, PodcastEpisode, Track
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
 from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import use_queue_id_binding
 
 
 def _mappings(item_id: str, provider: str) -> set[ProviderMapping]:
@@ -114,6 +116,7 @@ def _controller(*, global_autoplay: bool = True) -> tuple[Any, dict[str, bool]]:
         "_put_content_state",
     ):
         setattr(queues, name, getattr(PlayerQueuesController, name).__get__(queues))
+    use_queue_id_binding(queues)
     return queues, defaults
 
 
@@ -337,7 +340,11 @@ async def test_repeating_queue_is_transferred_with_locked_autoplay_override() ->
     )
     target_queue.sources = []
     queues._queue_data = {
-        "src": PlayerQueueData(queue=source_queue, autoplay_override=True),
+        "src": PlayerQueueData(
+            queue=source_queue,
+            items=[QueueItem.from_media_item("src", _track())],
+            autoplay_override=True,
+        ),
         "tgt": PlayerQueueData(queue=target_queue, autoplay_override=False),
     }
     queues.load = AsyncMock()

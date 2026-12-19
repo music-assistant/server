@@ -841,7 +841,7 @@ async def test_verify_cpu_supports_ml_inference_x86(
 
 
 async def test_verify_cpu_supports_ml_inference_arm() -> None:
-    """ARM machines pass without spawning the probe (QNNPACK backend works there)."""
+    """ARM machines pass without spawning the x86 AVX2 probe."""
     with (
         patch("music_assistant.helpers.util.platform.machine", return_value="aarch64"),
         patch("music_assistant.helpers.util._run_ml_inference_probe", AsyncMock()) as probe,

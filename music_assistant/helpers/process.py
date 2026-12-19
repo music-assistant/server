@@ -159,6 +159,7 @@ class AsyncProcess:
         name: str | None = None,
         env: dict[str, str] | None = None,
         pass_fds: tuple[int, ...] = (),
+        buffer_stdin: bool = True,
     ) -> None:
         """
         Initialize AsyncProcess.
@@ -171,6 +172,9 @@ class AsyncProcess:
         :param env: Environment variables for the subprocess (None inherits parent env).
         :param pass_fds: Extra file descriptors kept open in the child (e.g. an
             input pipe the command reads as ``pipe:<fd>``); the caller owns them.
+        :param buffer_stdin: Let :meth:`write` return while part of what it wrote still
+            waits in a buffer of ours (up to 64 KiB); False returns only once all of it
+            is in the pipe to the process.
         """
         self.proc: asyncio.subprocess.Process | None = None
         if name is None:
@@ -183,6 +187,7 @@ class AsyncProcess:
         self._stderr = asyncio.subprocess.DEVNULL if stderr is False else stderr
         self._env = get_subprocess_env(env)
         self._pass_fds = pass_fds
+        self._buffer_stdin = buffer_stdin
         self._stderr_lock = asyncio.Lock()
         self._stdout_lock = asyncio.Lock()
         self._stdin_lock = asyncio.Lock()
@@ -192,6 +197,8 @@ class AsyncProcess:
         # set by close() or kill() when a reader still held stdout: that reader then
         # stays in charge of the stream until EOF
         self._stdout_left_to_reader = False
+        # the same for stderr, where close() also leaves the stream to an attached reader task
+        self._stderr_left_to_reader = False
         self._returncode: int | None = None
 
     @property
@@ -254,6 +261,10 @@ class AsyncProcess:
             bufsize=0,
             pass_fds=self._pass_fds,
         )
+        if not self._buffer_stdin and self.proc.stdin is not None:
+            # a zero high-water mark pauses the transport whenever anything is buffered,
+            # so the drain in write() waits until all of it reached the pipe
+            self.proc.stdin.transport.set_write_buffer_limits(high=0)
         self.logger.log(
             VERBOSE_LOG_LEVEL, "Process %s started with PID %s", self.name, self.proc.pid
         )
@@ -378,7 +389,8 @@ class AsyncProcess:
 
     async def read_stderr(self) -> bytes:
         """Read line from stderr."""
-        if self.returncode is not None:
+        # keyed on the close flag rather than the returncode, like read_stdout()
+        if self._close_called and not self._stderr_left_to_reader:
             return b""
         assert self.proc is not None  # for type checking
         assert self.proc.stderr is not None  # for type checking
@@ -422,7 +434,7 @@ class AsyncProcess:
             stdout, stderr = await asyncio.wait_for(self.proc.communicate(input), timeout)
         return (stdout, stderr)
 
-    async def close(self) -> None:
+    async def close(self) -> None:  # noqa: PLR0915
         """
         Close/terminate the process and wait for exit.
 
@@ -443,6 +455,9 @@ class AsyncProcess:
         # so only the first call may leave stdout to a reader
         first_close = not self._close_called
         self._close_called = True
+        if first_close and self._stderr_reader_task:
+            # set before the first await, so the attached reader reads on until it is waited for
+            self._stderr_left_to_reader = True
         if not self.proc:
             return
 
@@ -471,8 +486,6 @@ class AsyncProcess:
             self._stdout_left_to_reader = stdout_left_to_reader
         if self.proc.stdout and not stdout_left_to_reader and not self.proc.stdout.at_eof():
             cancelled = await self._drain_pipe(self.proc.stdout, cancelled)
-        # stderr needs no flag of its own: read_stderr() keys on the returncode and
-        # a reader left there reads on until the exit anyway
         stderr_left_to_reader = False
         # if we have a stderr task active, allow it to finish
         if self._stderr_reader_task:
@@ -484,6 +497,8 @@ class AsyncProcess:
                 await asyncio.wait_for(self._stderr_reader_task, release_timeout)
         elif self.proc.stderr and not self.proc.stderr.at_eof():
             stderr_left_to_reader = not await self._acquire_stream_lock(self._stderr_lock)
+            if first_close:
+                self._stderr_left_to_reader = stderr_left_to_reader
             if not stderr_left_to_reader:
                 # drain stderr
                 cancelled = await self._drain_pipe(self.proc.stderr, cancelled)
@@ -579,6 +594,7 @@ class AsyncProcess:
         # read), so it is left to that reader, which reads on through EOF
         if first_close:
             self._stdout_left_to_reader = self._stdout_lock.locked()
+            self._stderr_left_to_reader = self._stderr_lock.locked()
         drains = [
             self._drain_under_lock(stream, lock)
             for stream, lock in (

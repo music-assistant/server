@@ -36,6 +36,7 @@ from .aggregate import (
 from .breaker import CircuitBreaker
 from .client import ProxyClient, ProxyUnavailableError
 from .constants import (
+    AGGREGATE_REFUSALS_TO_STOP,
     AGGREGATE_TIMEOUT,
     DEFAULT_RETRY_AFTER,
     DOMAIN,
@@ -111,6 +112,7 @@ class ProviderProxyController(CoreController):
         # by route key: until when the proxy does not serve it, and whether the proxy refused it
         self._not_served_until: dict[str, float] = {}
         self._refused_routes: set[str] = set()
+        self._aggregate_refusals_in_a_row = 0
         self._counters: defaultdict[str, Counter[str]] = defaultdict(Counter)
         self._invalid_aggregate_logged = False
 
@@ -205,6 +207,7 @@ class ProviderProxyController(CoreController):
             # counted as budget_limited
             return None
         self._record_success(AGGREGATE_ROUTE)
+        self._aggregate_refusals_in_a_row = 0
         try:
             answer = parse_aggregate_answer(kind, json_loads(body))
         except (InvalidAggregateError, ValueError) as err:
@@ -450,6 +453,13 @@ class ProviderProxyController(CoreController):
         if status == 429:
             self._wait_for_budget(route, headers)
         if status == 400:
+            if route is AGGREGATE_ROUTE:
+                # an aggregate's query holds an item's own values, so a refusal is usually one
+                # item with a value the proxy does not take; only a row of them is a mistake
+                self._aggregate_refusals_in_a_row += 1
+                if self._aggregate_refusals_in_a_row < AGGREGATE_REFUSALS_TO_STOP:
+                    self.logger.debug("The provider proxy refused an aggregate query")
+                    raise ProxyUnavailableError("refused")
             # the request carries something the proxy refuses: a mistake in the routing table
             self._refused_routes.add(route.key)
             self.logger.warning(

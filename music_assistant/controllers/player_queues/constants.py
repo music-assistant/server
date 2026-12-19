@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 
 from music_assistant_models.enums import AlbumType, MediaType
@@ -66,7 +67,7 @@ CONF_AUTOPLAY_ENABLED = "autoplay_enabled"
 CONF_CROSSFADE_ENABLED = "crossfade_enabled"
 
 # global defaults the per-queue autoplay/crossfade toggles follow when not overridden
-DEFAULT_AUTOPLAY_ENABLED = False
+DEFAULT_AUTOPLAY_ENABLED = True
 DEFAULT_CROSSFADE_ENABLED = False
 
 # seconds a queue may stay paused before it is stopped. Capped a minute below the time after
@@ -141,6 +142,10 @@ CACHE_CATEGORY_PLAYER_QUEUE_STATE = 0
 CACHE_CATEGORY_PLAYER_QUEUE_ITEMS = 1
 # the saved state and items of a queue are user data, not a disposable cache: keep them for years
 QUEUE_CACHE_EXPIRATION = 86400 * 3650
+# A queue that has an id of its own, rather than its player's, has the prefix and 16 random
+# hex characters.
+QUEUE_ID_PREFIX = "mq_"
+QUEUE_ID_PATTERN = re.compile(rf"{QUEUE_ID_PREFIX}[0-9a-f]{{16}}")
 
 # A play command is only complete once the player actually reports playback: several player
 # implementations return from play_media as soon as the start command is out while the device
@@ -179,6 +184,11 @@ SKIP_END_MARGIN = 1
 # are rounded and position reports lag, so an item that changed within this many seconds of the
 # point a sleep timer stops at ended there. One that changed earlier was skipped on the device.
 SLEEP_TIMER_NATURAL_END_MARGIN = 5
+
+# A player that holds its next item starts it at the end of the current one before any report
+# says it got there. A sleep timer that stops at the end of the item stops such a player this many
+# seconds before that end.
+SLEEP_TIMER_STOP_LEAD = 1.5
 
 # An item no command cut off counts as played to its end once its last reported position is
 # this close to its duration: the last report lags the end and is truncated to whole seconds.

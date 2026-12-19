@@ -403,14 +403,18 @@ class GroupCommandsMixin(_PlayerControllerBase):
         # is the server's choice, so these steps run as the server.
         with system_auth_context():
             await self.mass.player_queues.transfer_queue(
-                leader.player_id, new_leader_id, auto_play=False
+                self.mass.player_queues.queue_id_for(leader.player_id),
+                self.mass.player_queues.queue_id_for(new_leader_id),
+                auto_play=False,
             )
             # regroup the other remaining members under the new leader
             other_members = [m for m in remaining_members if m != new_leader_id]
             if other_members:
                 await self.cmd_set_members(new_leader_id, player_ids_to_add=other_members)
             if was_playing:
-                await self.mass.player_queues.resume(new_leader_id)
+                await self.mass.player_queues.resume(
+                    self.mass.player_queues.queue_id_for(new_leader_id)
+                )
 
     async def _release_group_session(self, group_id: str) -> None:
         """
@@ -426,5 +430,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         async with self.get_player_lock(group.player_id, PlayerLockPurpose.PLAYBACK):
             if group.power_control != PLAYER_CONTROL_NONE:
                 await self._handle_cmd_power(group.player_id, False)
+            elif group.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+                # as at a power off, a group that plays stops along with its queue
+                await self._stop_player_or_its_queue(group)
             else:
                 await self._handle_cmd_stop(group.player_id)

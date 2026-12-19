@@ -65,7 +65,13 @@ from music_assistant.controllers.streams.audio_processing import (
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.dsp import ComplexFilter
 from music_assistant.models.player_protocol import PlayableFormat
-from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    attach_mock,
+    mock_player_mass,
+    use_queue_id_binding,
+)
 from tests.controllers.streams.route_rig import (
     OutputPlanRequested,
     codec_audio_format,
@@ -1555,6 +1561,31 @@ async def test_output_format_ignores_source_depth_for_full_range_media(
     fmt = await audio.get_output_format("flac", player, 96000, 32, media_type, source_bit_depth=16)
 
     assert fmt.bit_depth == 24
+
+
+@pytest.mark.parametrize(
+    ("reads_wav_header", "content_type", "output_format_str"),
+    [
+        (True, ContentType.WAV, "wav;rate=96000;bitrate=24;channels=2"),
+        (False, ContentType.PCM_S24LE, "pcm;codec=pcm;rate=96000;bitrate=24;channels=2"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_output_format_sends_wav_as_raw_pcm_to_a_player_that_does_not_read_its_header(
+    reads_wav_header: bool,
+    content_type: ContentType,
+    output_format_str: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Such a player gets the PCM in the chosen format, which the Content-Type states."""
+    audio, player = _hires_capable_audio()
+    monkeypatch.setattr(type(player), "reads_wav_header", property(lambda _self: reads_wav_header))
+
+    fmt = await audio.get_output_format("wav", player, 96000, 32, MediaType.FLOW_STREAM)
+
+    assert fmt.content_type == content_type
+    assert (fmt.sample_rate, fmt.bit_depth, fmt.channels) == (96000, 24, 2)
+    assert fmt.output_format_str == output_format_str
 
 
 @pytest.mark.asyncio
@@ -3112,6 +3143,7 @@ def _manager_context(
 ]:
     """Return one prepared queue item and two output plan templates."""
     mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     streamdetails = hi_res_stream_details()
     queue_item = SimpleNamespace(queue_item_id="item-1", streamdetails=streamdetails)
     queue = SimpleNamespace(
@@ -3162,6 +3194,7 @@ def _source_manager_context() -> tuple[
 ]:
     """Return one active live source and a lossless output plan for it."""
     mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     streamdetails = StreamDetails(
         provider="source-provider",
         item_id="main",

@@ -70,6 +70,7 @@ from music_assistant.providers.universal_group.player import UniversalGroupPlaye
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     attach_mock,
     make_player_state,
     mock_player_mass,
@@ -1873,7 +1874,7 @@ class TestMemberStream:
         assert [plan.output_details.source_channel for plan in plans] == [AudioChannel.FL]
 
 
-class _MemberQueue:
+class _MemberQueue(UnlinkedQueueIds):
     """Queue controller stand-in with one queue, whose play action is the real decorated one."""
 
     mass: MusicAssistant

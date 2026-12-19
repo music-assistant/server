@@ -28,7 +28,11 @@ from music_assistant_models.enums import (
     ProtocolRole,
     QueueOption,
 )
-from music_assistant_models.errors import InsufficientPermissions, MediaNotFoundError
+from music_assistant_models.errors import (
+    InsufficientPermissions,
+    MediaNotFoundError,
+    PlayerCommandFailed,
+)
 from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemType,
@@ -47,7 +51,6 @@ from music_assistant.constants import (
     CONF_POWER_CONTROL,
     CONF_POWER_CONTROL_CUTS_POWER,
 )
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
@@ -57,6 +60,8 @@ from tests.common import (
     MockProvider,
     as_user,
     attach_mock,
+    bare_queue_controller,
+    bind_queue_id,
 )
 
 ADDING_OPTIONS = [QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT]
@@ -94,6 +99,7 @@ class _Setup:
         overrides_group: bool,
         track_default: str,
         radio_default: str = QueueOption.REPLACE.value,
+        member_type: PlayerType = PlayerType.PLAYER,
     ) -> None:
         """
         Build players a and b (and group g), each with an empty queue.
@@ -104,8 +110,10 @@ class _Setup:
         :param track_default: The enqueue option a track uses when a request names none.
         :param radio_default: The enqueue option a radio station uses when a request names none;
             any other media type uses REPLACE.
+        :param member_type: The type of player a.
         """
         self.played: list[tuple[str, str | None]] = []
+        self.queue_ids: dict[str, str] = {}
         self.released: list[str] = []
         mass = MagicMock()
         mass.closing = False
@@ -124,7 +132,11 @@ class _Setup:
         devices = MockProvider("test", instance_id="test", mass=mass)
         for player_id in ("a", "b"):
             _, protocol = attach_mock(
-                devices, PROTOCOL_IDS[player_id], f"Player {player_id.upper()}", player_id=player_id
+                devices,
+                PROTOCOL_IDS[player_id],
+                f"Player {player_id.upper()}",
+                player_id=player_id,
+                player_type=member_type if player_id == "a" else PlayerType.PLAYER,
             )
             protocol._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
             # devices of one provider name each other by protocol id
@@ -164,8 +176,9 @@ class _Setup:
             member = players._players["a"].state
             assert (member.synced_to or member.active_group) == OWNER[kind]
 
-    def hold(self, queue_id: str, state: PlaybackState) -> None:
-        """Give the queue an earlier track "e0" as its current item, in the given state."""
+    def hold(self, player_id: str, state: PlaybackState) -> None:
+        """Give the queue of the player an earlier track "e0" as its current item, in a state."""
+        queue_id = self.queue_ids[player_id]
         queue_data = self.queues._queue_data[queue_id]
         queue_data.items = [
             QueueItem(
@@ -180,30 +193,33 @@ class _Setup:
         queue_data.queue.current_index = 0
         queue_data.queue.state = state
 
-    def items(self, queue_id: str) -> list[str]:
-        """Return the item ids in the given queue."""
+    def items(self, player_id: str) -> list[str]:
+        """Return the item ids in the queue of the given player."""
         return [
             item.media_item.item_id
-            for item in self.queues._queue_data[queue_id].items
+            for item in self.queues._queue_data[self.queue_ids[player_id]].items
             if item.media_item is not None
         ]
 
     def _queue_controller(self, mass: MagicMock, track_default: str, radio_default: str) -> Any:
         """Build the queue controller over the players, its play_index starting the player."""
-        ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        ctrl: Any = bare_queue_controller()
         ctrl.logger = Mock()
         ctrl.mass = mass
+        self.queue_ids = {
+            player_id: bind_queue_id(ctrl, player_id) for player_id in ("a", "b", "g")
+        }
         ctrl._queue_data = {
             queue_id: PlayerQueueData(
                 queue=PlayerQueue(
                     queue_id=queue_id,
                     active=True,
-                    display_name=queue_id.upper(),
+                    display_name=player_id.upper(),
                     available=True,
                     items=0,
                 )
             )
-            for queue_id in ("a", "b", "g")
+            for player_id, queue_id in self.queue_ids.items()
         }
         ctrl.signal_update = Mock()
         ctrl.on_player_update = Mock()
@@ -235,7 +251,8 @@ class _Setup:
             # what play_index does: check the caller's access, then the queue's player plays it
             ctrl._check_player_permission(queue_id)
             await self.players.play_media(
-                queue_id, PlayerMedia(uri=f"queue://{queue_id}", source_id=queue_id)
+                ctrl.player_id_for(queue_id),
+                PlayerMedia(uri=f"queue://{queue_id}", source_id=queue_id),
             )
 
         ctrl.play_index = _play_index
@@ -310,7 +327,7 @@ async def test_adding_goes_to_the_queue_the_player_plays(
     setup = _Setup(kind, overrides_group, QueueOption.PLAY.value)
 
     with _caller(user, kind):
-        await setup.queues.play_media("a", _track(), option)
+        await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
 
     assert setup.items(OWNER[kind]) == ["t1"]
     assert setup.items("a") == []
@@ -328,11 +345,11 @@ async def test_new_content_plays_on_the_player_alone_with_the_setting_on(
     setup = _Setup(kind, True, QueueOption.PLAY.value)
 
     with _caller(user, kind):
-        await setup.queues.play_media("a", _track(), option)
+        await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
 
     assert setup.items("a") == ["t1"]
     assert setup.items(OWNER[kind]) == []
-    assert setup.played == [("a", "a")]
+    assert setup.played == [("a", setup.queue_ids["a"])]
     assert setup.released == [RELEASE[kind]]
 
 
@@ -346,11 +363,11 @@ async def test_new_content_plays_on_the_owner_with_the_setting_off(
     setup = _Setup(kind, False, QueueOption.PLAY.value)
 
     with _caller(user, kind):
-        await setup.queues.play_media("a", _track(), option)
+        await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
 
     assert setup.items(OWNER[kind]) == ["t1"]
     assert setup.items("a") == []
-    assert setup.played == [(OWNER[kind], OWNER[kind])]
+    assert setup.played == [(OWNER[kind], setup.queue_ids[OWNER[kind]])]
     assert setup.released == []
 
 
@@ -375,7 +392,7 @@ async def test_a_request_for_the_owner_queue_needs_access_to_the_owner(
             InsufficientPermissions, match=f"limited does not have access to player {OWNER[kind]}"
         ),
     ):
-        await setup.queues.play_media("a", _track(), option)
+        await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
 
     assert setup.items(OWNER[kind]) == []
     assert setup.items("a") == []
@@ -388,7 +405,7 @@ async def test_a_request_without_option_that_adds_goes_to_the_owner(kind: str) -
     """A track defaulting to ADD is added to the owner's queue, nothing starts playing."""
     setup = _Setup(kind, True, QueueOption.ADD.value)
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items(OWNER[kind]) == ["t1"]
     assert setup.items("a") == []
@@ -401,11 +418,11 @@ async def test_a_request_without_option_that_plays_follows_the_setting(kind: str
     """A track defaulting to PLAY makes the player leave its group with the setting on."""
     setup = _Setup(kind, True, QueueOption.PLAY.value)
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items("a") == ["t1"]
     assert setup.items(OWNER[kind]) == []
-    assert setup.played == [("a", "a")]
+    assert setup.played == [("a", setup.queue_ids["a"])]
     assert setup.released == [RELEASE[kind]]
 
 
@@ -418,11 +435,11 @@ async def test_a_request_without_option_that_plays_goes_to_the_owner_with_the_se
     setup = _Setup(kind, False, QueueOption.PLAY.value)
 
     with _caller(user, kind):
-        await setup.queues.play_media("a", _track())
+        await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items(OWNER[kind]) == ["t1"]
     assert setup.items("a") == []
-    assert setup.played == [(OWNER[kind], OWNER[kind])]
+    assert setup.played == [(OWNER[kind], setup.queue_ids[OWNER[kind]])]
     assert setup.released == []
 
 
@@ -439,7 +456,7 @@ async def test_a_request_without_option_that_plays_needs_the_owner_with_the_sett
             InsufficientPermissions, match=f"limited does not have access to player {OWNER[kind]}"
         ),
     ):
-        await setup.queues.play_media("a", _track())
+        await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items(OWNER[kind]) == []
     assert setup.items("a") == []
@@ -470,7 +487,7 @@ async def test_a_request_without_option_that_adds_leaves_a_switched_off_owner_of
     power_on = AsyncMock()
     setup.players._power_on_switched_off_player = power_on  # type: ignore[method-assign]
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     power_on.assert_not_awaited()
     assert setup.items("b") == ["t1"]
@@ -487,13 +504,15 @@ async def test_a_radio_mode_request_follows_the_playlist_default(kind: str) -> N
     leaves its group and plays the radio playlist's tracks on its own queue.
     """
     setup = _Setup(kind, True, QueueOption.ADD.value)
-    setup.queues._managed_pool.fill = AsyncMock(return_value=[_track("p1"), _track("p2")])
+    setup.queues._managed_pool.fill = AsyncMock(
+        return_value=[ResolvedItem(_track("p1")), ResolvedItem(_track("p2"))]
+    )
 
-    await setup.queues.play_media("a", _track(), radio_mode=True)
+    await setup.queues.play_media(setup.queue_ids["a"], _track(), radio_mode=True)
 
     assert setup.items("a") == ["p1", "p2"]
     assert setup.items(OWNER[kind]) == []
-    assert setup.played == [("a", "a")]
+    assert setup.played == [("a", setup.queue_ids["a"])]
     assert setup.released == [RELEASE[kind]]
 
 
@@ -520,11 +539,13 @@ async def test_the_first_played_entry_decides_a_default_that_plays(
     setup = _Setup(kind, True, QueueOption.ADD.value, QueueOption.REPLACE.value)
 
     with _caller(user, kind):
-        await setup.queues.play_media("a", [SKIPPED_FIRST[first], "test://radio/r"])
+        await setup.queues.play_media(
+            setup.queue_ids["a"], [SKIPPED_FIRST[first], "test://radio/r"]
+        )
 
     assert setup.items("a") == ["r"]
     assert setup.items(OWNER[kind]) == []
-    assert setup.played == [("a", "a")]
+    assert setup.played == [("a", setup.queue_ids["a"])]
     assert setup.released == [RELEASE[kind]]
 
 
@@ -543,7 +564,9 @@ async def test_the_first_played_entry_decides_a_default_that_adds(
     setup = _Setup(kind, True, QueueOption.PLAY.value, QueueOption.ADD.value)
 
     with _caller(user, kind):
-        await setup.queues.play_media("a", [SKIPPED_FIRST[first], "test://radio/r"])
+        await setup.queues.play_media(
+            setup.queue_ids["a"], [SKIPPED_FIRST[first], "test://radio/r"]
+        )
 
     assert setup.items(OWNER[kind]) == ["r"]
     assert setup.items("a") == []
@@ -565,7 +588,9 @@ async def test_the_first_played_entry_decides_the_access_a_default_needs(
             InsufficientPermissions, match=f"limited does not have access to player {OWNER[kind]}"
         ),
     ):
-        await setup.queues.play_media("a", [SKIPPED_FIRST[first], "test://radio/r"])
+        await setup.queues.play_media(
+            setup.queue_ids["a"], [SKIPPED_FIRST[first], "test://radio/r"]
+        )
 
     assert setup.items(OWNER[kind]) == []
     assert setup.items("a") == []
@@ -579,7 +604,7 @@ async def test_a_request_of_which_nothing_plays_stays_on_the_named_queue(kind: s
     setup = _Setup(kind, True, QueueOption.ADD.value)
 
     with _caller("member-only", kind), pytest.raises(MediaNotFoundError):
-        await setup.queues.play_media("a", list(SKIPPED_FIRST.values()))
+        await setup.queues.play_media(setup.queue_ids["a"], list(SKIPPED_FIRST.values()))
 
     assert setup.items(OWNER[kind]) == []
     assert setup.items("a") == []
@@ -600,7 +625,7 @@ async def test_a_request_naming_the_owner_queue_is_unchanged(
     await setup.queues.play_media(owner, _track(), option)
 
     assert setup.items(owner) == ["t1"]
-    assert setup.played == ([(owner, owner)] if option in STARTING_OPTIONS else [])
+    assert setup.played == ([(owner, setup.queue_ids[owner])] if option in STARTING_OPTIONS else [])
     assert setup.released == []
 
 
@@ -609,10 +634,55 @@ async def test_a_player_that_is_not_captured_is_untouched(option: QueueOption) -
     """A player playing on its own handles the request on its own queue."""
     setup = _Setup(None, False, QueueOption.PLAY.value)
 
-    await setup.queues.play_media("a", _track(), option)
+    await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
 
     assert setup.items("a") == ["t1"]
-    assert setup.played == ([("a", "a")] if option in STARTING_OPTIONS else [])
+    assert setup.played == ([("a", setup.queue_ids["a"])] if option in STARTING_OPTIONS else [])
+    assert setup.released == []
+
+
+@pytest.mark.parametrize("option", [*ADDING_OPTIONS, *STARTING_OPTIONS])
+async def test_a_light_on_its_own_is_refused(option: QueueOption) -> None:
+    """A player that plays no audio refuses media for its own queue."""
+    setup = _Setup(None, True, QueueOption.PLAY.value, member_type=PlayerType.LIGHT)
+
+    with pytest.raises(PlayerCommandFailed, match="Player A is not capable of playback"):
+        await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
+
+    assert setup.items("a") == []
+    assert setup.played == []
+
+
+@pytest.mark.parametrize("option", STARTING_OPTIONS)
+@pytest.mark.parametrize("kind", KINDS)
+async def test_new_content_on_a_grouped_light_is_refused(kind: str, option: QueueOption) -> None:
+    """A light keeps following its group instead of leaving it for media it can not play."""
+    setup = _Setup(kind, True, QueueOption.PLAY.value, member_type=PlayerType.LIGHT)
+
+    with pytest.raises(PlayerCommandFailed, match="Player A is not capable of playback"):
+        await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
+
+    assert setup.items("a") == []
+    assert setup.items(OWNER[kind]) == []
+    assert setup.played == []
+    assert setup.released == []
+    member = setup.players._players["a"].state
+    assert (member.synced_to or member.active_group) == OWNER[kind]
+
+
+@pytest.mark.parametrize("option", ADDING_OPTIONS)
+@pytest.mark.parametrize("kind", KINDS)
+async def test_media_added_on_a_grouped_light_goes_to_the_owner(
+    kind: str, option: QueueOption
+) -> None:
+    """Media added on a light lands in the queue of the player it follows."""
+    setup = _Setup(kind, True, QueueOption.PLAY.value, member_type=PlayerType.LIGHT)
+
+    await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
+
+    assert setup.items(OWNER[kind]) == ["t1"]
+    assert setup.items("a") == []
+    assert setup.played == []
     assert setup.released == []
 
 
@@ -622,10 +692,10 @@ async def test_an_automatic_track_default_keeps_a_queue_in_use(state: PlaybackSt
     setup = _Setup(None, False, "auto")
     setup.hold("a", state)
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items("a") == ["e0", "t1"]
-    assert setup.played == [("a", "a")]
+    assert setup.played == [("a", setup.queue_ids["a"])]
 
 
 async def test_an_automatic_track_default_replaces_an_idle_queue() -> None:
@@ -633,10 +703,10 @@ async def test_an_automatic_track_default_replaces_an_idle_queue() -> None:
     setup = _Setup(None, False, "auto")
     setup.hold("a", PlaybackState.IDLE)
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items("a") == ["t1"]
-    assert setup.played == [("a", "a")]
+    assert setup.played == [("a", setup.queue_ids["a"])]
 
 
 async def test_a_stored_play_default_keeps_an_idle_queue() -> None:
@@ -644,7 +714,7 @@ async def test_a_stored_play_default_keeps_an_idle_queue() -> None:
     setup = _Setup(None, False, QueueOption.PLAY.value)
     setup.hold("a", PlaybackState.IDLE)
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items("a") == ["e0", "t1"]
 
@@ -663,7 +733,7 @@ async def test_an_explicit_option_ignores_the_automatic_track_default(
     setup = _Setup(None, False, "auto")
     setup.hold("a", state)
 
-    await setup.queues.play_media("a", _track(), option)
+    await setup.queues.play_media(setup.queue_ids["a"], _track(), option)
 
     assert setup.items("a") == expected
 
@@ -677,11 +747,11 @@ async def test_an_automatic_track_default_keeps_the_owner_queue_in_use(
     setup = _Setup(kind, False, "auto")
     setup.hold(OWNER[kind], state)
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items(OWNER[kind]) == ["e0", "t1"]
     assert setup.items("a") == []
-    assert setup.played == [(OWNER[kind], OWNER[kind])]
+    assert setup.played == [(OWNER[kind], setup.queue_ids[OWNER[kind]])]
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -689,12 +759,12 @@ async def test_an_automatic_track_default_replaces_an_idle_owner_queue(kind: str
     """With the setting off, an idle owner's queue is replaced, the player's own queue in use."""
     setup = _Setup(kind, False, "auto")
     setup.hold(OWNER[kind], PlaybackState.IDLE)
-    setup.queues._queue_data["a"].queue.state = PlaybackState.PLAYING
+    setup.queues._queue_data[setup.queue_ids["a"]].queue.state = PlaybackState.PLAYING
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items(OWNER[kind]) == ["t1"]
-    assert setup.played == [(OWNER[kind], OWNER[kind])]
+    assert setup.played == [(OWNER[kind], setup.queue_ids[OWNER[kind]])]
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -706,9 +776,9 @@ async def test_an_automatic_track_default_follows_the_own_queue_with_the_setting
     setup.hold(OWNER[kind], PlaybackState.PLAYING)
     setup.hold("a", PlaybackState.IDLE)
 
-    await setup.queues.play_media("a", _track())
+    await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items("a") == ["t1"]
     assert setup.items(OWNER[kind]) == ["e0"]
-    assert setup.played == [("a", "a")]
+    assert setup.played == [("a", setup.queue_ids["a"])]
     assert setup.released == [RELEASE[kind]]

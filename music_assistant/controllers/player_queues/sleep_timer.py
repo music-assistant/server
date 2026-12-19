@@ -12,11 +12,14 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
-from music_assistant_models.enums import PlaybackState, SleepTimerMode
+from music_assistant_models.enums import PlaybackState, RepeatMode, SleepTimerMode
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
-from music_assistant.controllers.player_queues.constants import SLEEP_TIMER_NATURAL_END_MARGIN
+from music_assistant.controllers.player_queues.constants import (
+    SLEEP_TIMER_NATURAL_END_MARGIN,
+    SLEEP_TIMER_STOP_LEAD,
+)
 from music_assistant.controllers.player_queues.helpers import get_sleep_timer_stop_position
 from music_assistant.controllers.player_queues.state import SleepTimerTarget
 
@@ -181,7 +184,11 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
         self._update_player_sleep_timer(queue)
 
     def _update_player_sleep_timer(self, queue: PlayerQueue) -> float | None:
-        """Show the queue's sleep timer target on its player, returns the estimated stop."""
+        """
+        Show the queue's sleep timer target on its player and time its stop.
+
+        Returns the estimated unix (utc) timestamp of the stop, None while the target does not play.
+        """
         target = self._queue_data[queue.queue_id].sleep_timer_target
         if target is None:
             return None
@@ -194,8 +201,49 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
             # the next item it moves to
             mode = SleepTimerMode.END_OF_ITEM
         expires_at = self._sleep_timer_expires_at(queue)
-        self.mass.players.update_sleep_timer(queue.queue_id, mode, expires_at)
+        self.mass.players.update_sleep_timer(self.player_id_for(queue.queue_id), mode, expires_at)
+        self._schedule_stop_before_next_item(queue, expires_at)
         return expires_at
+
+    def _schedule_stop_before_next_item(self, queue: PlayerQueue, expires_at: float | None) -> None:
+        """
+        Time a stop just before the sleep timer target ends, on a player that holds its next item.
+
+        :param queue: The queue whose sleep timer target to time.
+        :param expires_at: The estimated stop, None while the queue does not play the target.
+        """
+        queue_data = self._queue_data[queue.queue_id]
+        target = queue_data.sleep_timer_target
+        task_id = f"sleep_timer_stop_{queue.queue_id}"
+        if (
+            expires_at is None
+            or target is None
+            or (item := queue.current_item) is None
+            or target.stop_position < (item.duration or 0)
+            or queue_data.next_item_id_enqueued is None
+            # the player already moved on to the item it was handed, so it holds nothing after
+            # it, unless that item repeats itself
+            or (
+                queue_data.next_item_id_enqueued == item.queue_item_id
+                and queue.repeat_mode != RepeatMode.ONE
+            )
+            or not self._hands_over_next_item(queue)
+        ):
+            self.mass.cancel_timer(task_id)
+            return
+        delay = max(0.0, expires_at - time.time() - SLEEP_TIMER_STOP_LEAD)
+        self.mass.call_later(delay, self._stop_before_next_item, queue.queue_id, task_id=task_id)
+
+    def _stop_before_next_item(self, queue_id: str) -> None:
+        """Stop the queue for its sleep timer if it still plays the target."""
+        queue_data = self._queue_data.get(queue_id)
+        if (
+            queue_data is not None
+            # an announcement holds the queue: its first report after the clip times the stop again
+            and queue_data.announcement_position is None
+            and self._sleep_timer_expires_at(queue_data.queue) is not None
+        ):
+            self._stop_for_sleep_timer(queue_id)
 
     def _forget_sleep_timer_target(self, queue_id: str) -> bool:
         """Drop the sleep timer target and give the queue its next item back, False if none."""
@@ -203,6 +251,7 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
         if queue_data is None or queue_data.sleep_timer_target is None:
             return False
         queue_data.sleep_timer_target = None
+        self.mass.cancel_timer(f"sleep_timer_stop_{queue_id}")
         queue = queue_data.queue
         if queue.current_index is not None:
             queue.next_item = self.get_next_item(queue_id, queue.current_index)
@@ -213,7 +262,7 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
         if not self._forget_sleep_timer_target(queue_id):
             return
         # the player itself, not its sync leader: the queue's player is the one with the timer
-        if (player := self.mass.players.get_player(queue_id)) is not None:
+        if (player := self.mass.players.get_player(self.player_id_for(queue_id))) is not None:
             self.mass.players.reset_sleep_timer(player)
 
     def _stop_for_sleep_timer(self, queue_id: str) -> None:

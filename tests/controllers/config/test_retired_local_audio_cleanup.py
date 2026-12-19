@@ -27,6 +27,7 @@ from music_assistant.constants import (
     DB_TABLE_MEDIA_PROGRESS,
 )
 from music_assistant.controllers.config.retired_local_audio import cleanup_retired_local_audio
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import (
     CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
     CACHE_CATEGORY_PLAYER_QUEUE_STATE,
@@ -363,6 +364,29 @@ async def test_cleanup_runs_before_the_tombstone_loads(tmp_path: pathlib.Path) -
             assert mass.config.get(f"{CONF_PROVIDERS}/local_audio") is None
             assert mass.config.get(f"{CONF_PLAYERS}/{ANALOG_ID}") is None
             assert mass.get_provider("local_audio", return_unavailable=True) is None
+
+
+async def test_a_saved_queue_under_the_queue_id_of_the_player_keeps_the_config(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A saved queue that moved to the queue id of its player still proves the player was used.
+
+    The start restores the stored players before the cleanup runs; once a queue has an id of
+    its own, its saved queue has moved under that id by then.
+    """
+    async with full_mass_context(tmp_path) as mass:
+        _store_install(mass)
+        await _store_queue_cache(
+            mass, ANALOG_ID, _empty_queue_state(ANALOG_ID), [{"queue_item_id": "qi_1"}]
+        )
+    monkeypatch.setattr(PlayerQueuesController, "_mint_queue_ids", True)
+
+    async with full_mass_context(tmp_path) as mass:
+        queue_id = mass.player_queues.queue_id_for(ANALOG_ID)
+        assert queue_id != ANALOG_ID
+        assert await _read_queue_cache(mass, ANALOG_ID) == [None, None]
+        _assert_kept(mass)
 
 
 async def test_playback_on_the_legacy_universal_player_keeps_the_config(

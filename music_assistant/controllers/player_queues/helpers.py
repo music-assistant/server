@@ -20,7 +20,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
-from music_assistant.constants import EXTERNAL_ID_PROVIDER
+from music_assistant.constants import ATTR_MIXED_IN, EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.constants import (
     PLAY_REQUEST_RESOLVE_TIMEOUT,
     RUNNING_LOW_ITEMS,
@@ -77,6 +77,10 @@ class _PlayActionHost(Protocol):
 
     mass: MusicAssistant
     _queue_data: dict[str, PlayerQueueData]
+
+    def queue_id_for(self, player_id: str) -> str: ...
+
+    def player_id_for(self, queue_id: str) -> str: ...
 
     def signal_update(self, queue_id: str, items_changed: bool = False) -> None: ...
 
@@ -154,7 +158,7 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
             queue_data = self._queue_data.get(queue_id)
             if queue_data is None:
                 # a legacy id of the queue's player: the action works on the queue's own id
-                queue_id = self.mass.players.resolve_player_id(queue_id)
+                queue_id = self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
                 if (queue_data := self._queue_data.get(queue_id)) is None:
                     return await fn(self, *args, **kwargs)
                 if "queue_id" in kwargs:
@@ -169,7 +173,7 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
             # players to start up; once it holds the locks it shows by itself
             with ExitStack() as waiting:
                 if (
-                    player := self.mass.players.get_player(queue_id)
+                    player := self.mass.players.get_player(self.player_id_for(queue_id))
                 ) is not None and player.offline_by_power_control:
                     if switched_off == SwitchedOffAction.REFUSE:
                         msg = f"Player {player.name} is switched off"
@@ -183,7 +187,9 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                         return None
                     if switched_off == SwitchedOffAction.POWER_ON:
                         waiting.enter_context(self._show_play_action(queue_id))
-                        await self.mass.players._power_on_switched_off_player(queue_id)
+                        await self.mass.players._power_on_switched_off_player(
+                            self.player_id_for(queue_id)
+                        )
                 elif player is not None and (
                     switched_off == SwitchedOffAction.POWER_ON
                     or (
@@ -201,7 +207,9 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                 # a play action on the queue of a player captured by a (sync)group releases the
                 # player from it first, which takes the group's lock - so that one is taken
                 # before the player's own (see PlayerController.get_group_and_player_lock)
-                async with self.mass.players.get_group_and_player_lock(queue_id):
+                async with self.mass.players.get_group_and_player_lock(
+                    self.player_id_for(queue_id)
+                ):
                     # the queue can register anew while its player starts up: the action
                     # shows on the queue that is registered by now
                     with self._show_play_action(queue_id, while_playing=True):
@@ -387,6 +395,20 @@ def played_from_album(queue_item: QueueItem) -> ItemMapping | None:
     return container
 
 
+def played_as_part_of_album(queue_item: QueueItem) -> ItemMapping | None:
+    """
+    Return the album a queue item plays as part of, if it plays as part of one.
+
+    That is the album it was played from, unless a mix (a dynamic queue) picked it from that
+    album: the mix spreads the songs it picks among its other songs, so those play on their own.
+
+    :param queue_item: The queue item to check.
+    """
+    if queue_item.extra_attributes.get(ATTR_MIXED_IN):
+        return None
+    return played_from_album(queue_item)
+
+
 def album_release_order(album: Album) -> tuple[bool, int, str, str]:
     """
     Return the sort key for release order: oldest first, albums without a year last.
@@ -429,6 +451,20 @@ def is_running_low(queue: PlayerQueue) -> bool:
     """Return True when the queue has few items left from its current item onward."""
     return (
         queue.current_index is not None and (queue.items - queue.current_index) < RUNNING_LOW_ITEMS
+    )
+
+
+def first_autoplay_index(items: list[QueueItem], start: int) -> int:
+    """
+    Return the index of the first item Autoplay added, from the given index on.
+
+    :param items: The queue's items.
+    :param start: The first index to look at.
+    :return: That index, or the number of items when no such item follows.
+    """
+    return next(
+        (index for index in range(start, len(items)) if items[index].added_by_autoplay),
+        len(items),
     )
 
 

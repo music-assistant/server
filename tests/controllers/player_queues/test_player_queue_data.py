@@ -17,9 +17,14 @@ from music_assistant_models.media_items import (
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.constants import ATTR_MIXED_IN
 from music_assistant.controllers.player_queues.constants import CACHE_FORMAT_VERSION
+from music_assistant.controllers.player_queues.helpers import (
+    played_as_part_of_album,
+    played_from_album,
+)
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 
 def _track(item_id: str) -> Track:
@@ -150,8 +155,34 @@ def test_album_play_credited_before_a_restart_is_not_credited_again() -> None:
 
     restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     assert tracker._claim_album_credit(restored, restored.items[0]) is None
+
+
+def test_cache_round_trip_keeps_an_album_song_a_mix_picked_on_its_own() -> None:
+    """An album song a mix picked still plays on its own after a restart."""
+    item = QueueItem.from_media_item("q1", _track("t1"))
+    item.origin = QueueItemOrigin(container=ItemMapping.from_item(_album("a1")))
+    item.extra_attributes[ATTR_MIXED_IN] = True
+    data = PlayerQueueData(queue=_queue(), items=[item])
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+
+    assert restored.items[0].extra_attributes[ATTR_MIXED_IN] is True
+    assert played_from_album(restored.items[0]) is not None
+    assert played_as_part_of_album(restored.items[0]) is None
+
+
+def test_cache_round_trip_restores_the_used_up_sources() -> None:
+    """The sources a mix used up survive a restart, apart from the sources it still picks from."""
+    data = _data_with_dynamic_source()
+    data.retired_source_items = [_album("a1")]
+
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+
+    assert [type(item) for item in restored.retired_source_items] == [Album]
+    assert [item.uri for item in restored.retired_source_items] == ["library://album/a1"]
+    assert [item.uri for item in restored.source_items] == [_dynamic_playlist().uri]
 
 
 def test_cache_round_trip_non_dynamic_has_no_sources() -> None:

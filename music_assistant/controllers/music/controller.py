@@ -160,6 +160,7 @@ from music_assistant.helpers.compare import (
     ALBUM_RETAIL_SUFFIX_KEYS,
     album_retail_suffix_sql_match,
     compare_album_name,
+    compare_artist_credit,
     compare_strings,
     compare_track,
     compare_version,
@@ -197,6 +198,7 @@ from music_assistant.models.music_provider import (
     LIBRARY_FEATURE_BY_MEDIA_TYPE,
     MusicProvider,
     NothingToSync,
+    provider_fetch_log_level,
 )
 
 if TYPE_CHECKING:
@@ -1345,8 +1347,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             query += "AND p.userid = :userid "
             params["userid"] = user.user_id
         if queue_id:
+            # the playlog names the player a queue belongs to
             query += "AND p.queue_id = :queue_id "
-            params["queue_id"] = queue_id
+            params["queue_id"] = self.mass.player_queues.player_id_for(queue_id)
         if played_after_timestamp is not None:
             query += "AND p.timestamp >= :played_after_timestamp "
             params["played_after_timestamp"] = played_after_timestamp
@@ -1998,7 +2001,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # optionally import all album tracks into the library, mirroring the behavior
         # of the library sync (which only triggers on a (scheduled) full sync run)
         if full_item.media_type == MediaType.ALBUM:
-            self._import_album_tracks_if_enabled(cast("Album", library_item))
+            await self._import_album_tracks_if_enabled(cast("Album", library_item))
         # perform full metadata scan
         await self.mass.metadata.update_metadata(library_item, overwrite_existing)
         if isinstance(library_item, Artist):
@@ -2061,8 +2064,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     source.instance_id,
                     force_refresh=True,
                 )
-                provider = media_item.provider
-                item_id = media_item.item_id
                 break
         else:
             # try to find a substitute using search
@@ -2092,12 +2093,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             else:
                 # raise if we didn't find a substitute
                 raise MediaNotFoundError(f"Could not find a substitute for {media_item.name}")
-        # fetch full (provider) item
-        media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
+            # fetch full (provider) item
+            media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
         # update library item if needed (including refresh of the metadata etc.)
         if library_id is None:
             # the item's listings (album tracks, ...) are assembled anew from here on
             await invalidate_listings(self.mass, media_item)
+            if isinstance(media_item, Podcast):
+                await self._refresh_podcast_episodes(media_item)
             return media_item
         # restore in_library state from before the refresh
         for prov_mapping in media_item.provider_mappings:
@@ -2132,6 +2135,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # the item's listings (album tracks, ...) are assembled anew from here on, after
         # every change the refresh made
         await invalidate_listings(self.mass, library_item)
+        if isinstance(library_item, Podcast):
+            await self._refresh_podcast_episodes(library_item)
         return library_item
 
     @api_command("music/mark_played", required_scope=Scope.LIBRARY_WRITE)
@@ -2184,6 +2189,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # the playlog is keyed by the identity the caller referenced, not the resolved one
         reference = media_item
         media_item = await self._resolve_playlog_item(media_item)
+        # the playlog and the play history name the player a queue belongs to
+        if queue_id is not None:
+            queue_id = self.mass.player_queues.player_id_for(queue_id)
 
         params = {
             "item_id": reference.item_id,
@@ -2425,13 +2433,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 if not compare_version(version, search_track.version):
                     continue
                 # check optional artist(s)
-                if artist_name and isinstance(search_track, Track):
-                    for artist in search_track.artists:
-                        if compare_strings(artist_name, artist.name, False):
-                            break
-                    else:
-                        # no artist match found: abort
-                        continue
+                if (
+                    artist_name
+                    and isinstance(search_track, Track)
+                    and not (
+                        any(
+                            compare_strings(artist_name, artist.name, False)
+                            for artist in search_track.artists
+                        )
+                        # a station credits several artists as one name
+                        or compare_artist_credit(artist_name, search_track.artists)
+                    )
+                ):
+                    # no artist match found: abort
+                    continue
                 # check optional album
                 if album_name and isinstance(search_track, Track):
                     track_album = search_track.album
@@ -2524,15 +2539,27 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         else:
             preferred_provider_instances = provider_instances
 
+        library_copies = {
+            (x.provider_domain, x.item_id)
+            for x in media_item.provider_mappings
+            if media_item.media_type == MediaType.AUDIOBOOK
+            and x.provider_instance in preferred_provider_instances
+            and x.in_library
+            and x.available
+            and exact_provider(self.mass, x.provider_instance) is not None
+        }
         preferred_providers = sorted(
             (
                 x
                 for x in media_item.provider_mappings
                 if x.provider_instance in preferred_provider_instances
             ),
-            # the copy the item plays from first, then the others in a fixed order
+            # Keep the pinned source first. Prefer a library account over a discovered
+            # copy of the same edition, without changing the order of unrelated editions.
             key=lambda x: (
                 (x.provider_instance, x.item_id) != pinned,
+                not (x.in_library and x.available)
+                and (x.provider_domain, x.item_id) in library_copies,
                 x.provider_instance,
                 x.item_id,
             ),
@@ -3750,8 +3777,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
 
-    def _import_album_tracks_if_enabled(self, album: Album) -> None:
-        """Import all album tracks into the library for providers that have this enabled."""
+    async def _import_album_tracks_if_enabled(self, album: Album) -> None:
+        """Import all album tracks for providers that have this enabled and wait until done."""
+        tasks: list[asyncio.Task[None]] = []
         for prov_mapping in album.provider_mappings:
             # only consider mappings the album was actually added on; additional
             # mappings auto-created for other instances of the same provider
@@ -3763,7 +3791,25 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 continue
             if not provider.library_sync_album_tracks_enabled():
                 continue
-            self.mass.create_task(provider.import_album_tracks(prov_mapping.item_id, album))
+            tasks.append(
+                self.mass.create_task(provider.import_album_tracks(prov_mapping.item_id, album))
+            )
+        if tasks:
+            await asyncio.wait(tasks)
+
+    async def _refresh_podcast_episodes(self, podcast: Podcast) -> None:
+        """Fetch the episodes of a podcast anew from its provider, past every cache."""
+        try:
+            await self.podcasts.episodes(
+                podcast.item_id, podcast.provider, limit=0, force_refresh=True
+            )
+        except REFRESH_FETCH_ERRORS as err:
+            self.logger.log(
+                provider_fetch_log_level(err),
+                "Unable to refresh the episodes of podcast %s: %s",
+                podcast.name,
+                err,
+            )
 
     async def _shortcut_library_uri(
         self, media_type: MediaType, item_id: str, provider_instance: str

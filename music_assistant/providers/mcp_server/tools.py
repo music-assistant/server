@@ -8,6 +8,8 @@ from music_assistant_models.auth import Scope
 from music_assistant_models.enums import MediaType, PlayerType, QueueOption, RepeatMode
 from music_assistant_models.media_items import Playlist
 
+from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
+
 from .registry import ToolError, mcp_tool
 
 if TYPE_CHECKING:
@@ -90,7 +92,9 @@ async def play(
     target = _resolve_player(mass, player)
     item = await _resolve_media(mass, media, media_type)
     to_play = f"radio_playlist://playlist/{item.uri}" if radio_mode else item
-    await mass.player_queues.play_media(target.player_id, to_play, QueueOption(mode))
+    await mass.player_queues.play_media(
+        mass.player_queues.queue_id_for(target.player_id), to_play, QueueOption(mode)
+    )
     return {"player": target.name, "playing": _compact_item(item)}
 
 
@@ -388,10 +392,13 @@ async def group_players(mass: MusicAssistant, player: str, members: list[str]) -
     Group players so they play the same audio in sync, with the first player as the leader.
 
     :param player: The name or id of the player that leads the group.
-    :param members: The names or ids of the players to add to the group.
+    :param members: The names or ids of the players to add to the group, which can also be
+        lights or screens that follow the music.
     """
     target = _resolve_player(mass, player)
-    member_ids = [_resolve_player(mass, member).player_id for member in members]
+    member_ids = [
+        _resolve_player(mass, member, include_group_only=True).player_id for member in members
+    ]
     mass.players.check_grouping_access(target.player_id, player_ids_to_add=member_ids)
     await mass.players.cmd_set_members(target.player_id, player_ids_to_add=member_ids)
     return _compact_player(mass, target)
@@ -404,19 +411,34 @@ async def ungroup_player(mass: MusicAssistant, player: str) -> dict[str, Any]:
 
     :param player: The name or id of the player.
     """
-    target = _resolve_player(mass, player)
+    target = _resolve_player(mass, player, include_group_only=True)
     await mass.players.cmd_ungroup(target.player_id)
     return _compact_player(mass, target)
 
 
-def _players(mass: MusicAssistant) -> list[Player]:
-    """Return the players the current user may use."""
-    return [player for player in mass.players.all_players() if not player.hide_in_ui]
+def _players(mass: MusicAssistant, include_group_only: bool = False) -> list[Player]:
+    """
+    Return the players the current user may use.
+
+    :param include_group_only: Also return the players that play no audio and can only join
+        a group, such as lights and screens.
+    """
+    return [
+        player
+        for player in mass.players.all_players()
+        if not player.hide_in_ui and (include_group_only or player.type in PLAYBACK_TARGET_TYPES)
+    ]
 
 
-def _resolve_player(mass: MusicAssistant, player: str) -> Player:
-    """Return the player the current user may use with the given id or name."""
-    players = _players(mass)
+def _resolve_player(mass: MusicAssistant, player: str, include_group_only: bool = False) -> Player:
+    """
+    Return the player the current user may use with the given id or name.
+
+    :param player: The id or name of the player.
+    :param include_group_only: Also accept a player that plays no audio and can only join a
+        group, such as a light or a screen.
+    """
+    players = _players(mass, include_group_only)
     # an id can be a legacy id of a player that answers to another id now
     player_id = mass.players.resolve_player_id(player)
     for candidate in players:

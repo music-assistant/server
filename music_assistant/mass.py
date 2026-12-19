@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
 import os
@@ -105,6 +106,7 @@ from music_assistant.controllers.webserver import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
+    system_auth_context,
 )
 from music_assistant.helpers.action_result import without_insecure_open_url
 from music_assistant.helpers.aiohttp_client import create_clientsession
@@ -323,6 +325,8 @@ class MusicAssistant:
         self._catalog_new_domains: frozenset[str] = frozenset()
         self._provider_icons: dict[str, dict[ProviderIconVariant, tuple[str, bytes]]] = {}
         self._providers: dict[str, ProviderInstanceType] = {}
+        # the providers among the startup objects that are left out of garbage collection
+        self._frozen_provider_ids: set[str] = set()
         self._tracked_tasks: dict[str, asyncio.Task[Any]] = {}
         self._tracked_timers: dict[str, asyncio.TimerHandle] = {}
         self._provider_ready_events: dict[str, asyncio.Event] = {}
@@ -475,6 +479,7 @@ class MusicAssistant:
         if not self.safe_mode:
             await self._load_providers()
             self.create_task(self.community_catalog.start(), task_name="community_catalog_start")
+        self._freeze_startup_objects()
         # at this point we are fully up and running,
         # set state to running to signal we're ready
         self._set_state(CoreState.RUNNING)
@@ -960,19 +965,22 @@ class MusicAssistant:
             LOGGER.getChild("event").log(VERBOSE_LOG_LEVEL, "%s %s", event.value, object_id or "")
 
         event_obj = MassEvent(event=event, object_id=object_id, data=data)
-        for cb_func, event_filter, id_filter, is_coro in list(self._subscribers):
-            if not (event_filter is None or event in event_filter):
-                continue
-            if not (id_filter is None or object_id in id_filter):
-                continue
-            if is_coro:
-                if TYPE_CHECKING:
-                    cb_func = cast("Callable[[MassEvent], Coroutine[Any, Any, None]]", cb_func)
-                self.create_task(cb_func(event_obj))
-            else:
-                if TYPE_CHECKING:
-                    cb_func = cast("Callable[[MassEvent], None]", cb_func)
-                self.loop.call_soon(cb_func, event_obj)
+        # subscribers act as the server, not as the user whose action signalled the event: a
+        # task or callback keeps the context it is created in, and so does what it starts
+        with system_auth_context():
+            for cb_func, event_filter, id_filter, is_coro in list(self._subscribers):
+                if not (event_filter is None or event in event_filter):
+                    continue
+                if not (id_filter is None or object_id in id_filter):
+                    continue
+                if is_coro:
+                    if TYPE_CHECKING:
+                        cb_func = cast("Callable[[MassEvent], Coroutine[Any, Any, None]]", cb_func)
+                    self.create_task(cb_func(event_obj))
+                else:
+                    if TYPE_CHECKING:
+                        cb_func = cast("Callable[[MassEvent], None]", cb_func)
+                    self.loop.call_soon(cb_func, event_obj)
 
     def subscribe(
         self,
@@ -1266,7 +1274,10 @@ class MusicAssistant:
             existing.cancel()
 
         try:
-            await self._load_provider(prov_conf, auto_setup=auto_setup)
+            # a provider loads as the server, also when a user (re)loads it: what it starts
+            # here (listeners, servers, discovery) outlives that user's call
+            with system_auth_context():
+                await self._load_provider(prov_conf, auto_setup=auto_setup)
         except Exception as exc:
             # persist the failure so the provider surfaces a clear status (e.g. auth_required)
             # to the UI instead of appearing stuck loading, then propagate to the caller
@@ -1311,7 +1322,8 @@ class MusicAssistant:
                 # config was removed while we were scanning
                 continue
             try:
-                await self._load_provider(dep_conf)
+                with system_auth_context():
+                    await self._load_provider(dep_conf)
             except Exception as exc:
                 # record the failure against the provider that hit it: attributing it to the
                 # provider we just loaded (which is fine) flags the wrong one in the UI
@@ -1476,6 +1488,11 @@ class MusicAssistant:
                 self._providers.pop(instance_id, None)
                 self.discovery.on_provider_unload(instance_id)
                 self.webserver.provider_pages.drop_instance(instance_id)
+                if instance_id in self._frozen_provider_ids:
+                    # give the frozen startup objects back, so the cycles of this provider
+                    # are collected
+                    self._frozen_provider_ids.clear()
+                    gc.unfreeze()
                 await self._update_available_providers_cache()
                 self.signal_event(EventType.PROVIDERS_UPDATED, data=self.providers)
 
@@ -1505,7 +1522,10 @@ class MusicAssistant:
             raise KeyError(f"Provider with instance ID {instance_id} not found")
         await self.discovery.run_provider_discovery(provider)
         if isinstance(provider, PlayerProvider):
-            await provider.discover_players()
+            # a provider looks for its devices as the server, also when a user's action asked
+            # for it: the players and listeners it sets up outlive that action
+            with system_auth_context():
+                await provider.discover_players()
 
     def verify_event_loop_thread(self, what: str) -> None:
         """Report and raise if we are not running in the event loop thread."""
@@ -2019,6 +2039,17 @@ class MusicAssistant:
         for timer in self._tracked_timers.values():
             timer.cancel()
         self._tracked_timers.clear()
+
+    def _freeze_startup_objects(self) -> None:
+        """Leave the objects that exist once the server has started out of garbage collection."""
+        # A full garbage collection holds the GIL, and so the event loop, while it walks every
+        # object it tracks: several hundred milliseconds on a slow host for the modules, classes
+        # and providers of the start. Frozen objects are skipped, but their cycles are not
+        # collected until the unload of a frozen provider gives them back.
+        gc.collect()
+        gc.freeze()
+        self._frozen_provider_ids = set(self._providers)
+        LOGGER.debug("Left %s startup objects out of garbage collection", gc.get_freeze_count())
 
     def _set_state(self, new_state: CoreState) -> None:
         """Set new state and signal state change."""

@@ -22,9 +22,9 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 # the queue as the user loaded it, its first track playing
 ORIGINAL = ["A", "B", "C", "D", "E", "F", "G", "H"]
@@ -71,7 +71,7 @@ def ctrl(monkeypatch: pytest.MonkeyPatch) -> Any:
     Starting playback is stubbed: the queue only moves onto the item it was asked to play.
     """
     monkeypatch.setattr(random, "sample", _scramble)
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = Mock()
     controller.mass = MagicMock()
     controller.mass.players.get_player = Mock(

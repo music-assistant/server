@@ -149,6 +149,8 @@ class GroupSnapshot:
     :param is_active_session: Whether it is holding its members.
     :param counts_in: Whether the player belongs to its session, also while it fell out of it.
     :param state: The state it publishes.
+    :param is_device: Whether it is a device that reports its own playback, as a speaker group
+        of its own does, not a group Music Assistant forms from its members.
     """
 
     player_id: str
@@ -156,6 +158,7 @@ class GroupSnapshot:
     is_active_session: bool
     counts_in: bool
     state: PlayerState
+    is_device: bool = False
 
 
 @dataclass(slots=True, kw_only=True)
@@ -236,6 +239,8 @@ class StateInputs:
     :param active_output_protocol: Id of the active output: an audio protocol,
         "native" or None.
     :param active_mass_source: Id of the last active Music Assistant source.
+    :param own_queue_id: Id of the player's own queue, its active source when nothing
+        else is.
     :param fake_paused: Show the player as paused while its output is idle.
     :param fake_pause_ending: Playback started since, the pause ends once the player plays.
     :param sleep_timer_expires_at: Timestamp the sleep timer stops playback at.
@@ -309,6 +314,7 @@ class StateInputs:
     protocols: list[PlayerProtocolInfo]
     active_output_protocol: str | None
     active_mass_source: str | None
+    own_queue_id: str
     fake_paused: bool
     fake_pause_ending: bool
     sleep_timer_expires_at: float | None
@@ -759,6 +765,21 @@ def _active_group(inputs: StateInputs, synced_to: str | None) -> str | None:
     return fell_out_of
 
 
+def _device_group(inputs: StateInputs, active_group: str | None) -> GroupSnapshot | None:
+    """Return the group that plays on the player, if that is a speaker group of its own."""
+    return next(
+        (
+            group
+            for group in inputs.groups
+            if group.player_id == active_group
+            and group.is_device
+            # a member that fell out of a fixed group does not hear it
+            and inputs.player_id in group.state.group_members
+        ),
+        None,
+    )
+
+
 def _shown_foreign_app(
     inputs: StateInputs, synced_to: str | None, active_group: str | None
 ) -> ProtocolSnapshot | None:
@@ -808,6 +829,13 @@ def _playback_position(
         playback_state = sync_parent.state.playback_state
         elapsed_time = sync_parent.state.elapsed_time
         elapsed_time_last_updated = sync_parent.state.elapsed_time_last_updated
+    # A speaker group of its own (a Cast group) plays on its members by itself, so a
+    # member without an output of its own plays what that group reports. A group that
+    # Music Assistant forms derives its state from its members, so those keep their own.
+    elif device_group := _device_group(inputs, active_group):
+        playback_state = device_group.state.playback_state
+        elapsed_time = device_group.state.elapsed_time
+        elapsed_time_last_updated = device_group.state.elapsed_time_last_updated
     else:
         playback_state = own.playback_state
         elapsed_time = own.elapsed_time
@@ -911,7 +939,7 @@ def _active_source(
         return own.active_source
 
     # return the (last) known MA source - fallback to player's own queue source if none
-    return inputs.active_mass_source or inputs.player_id
+    return inputs.active_mass_source or inputs.own_queue_id
 
 
 def _reports_source_takeover(inputs: StateInputs) -> bool:
@@ -1190,8 +1218,8 @@ def _plays_external_source(inputs: StateInputs, active_source: str | None) -> bo
     if active_source is None:
         return False
 
-    # Player's own ID means MA queue is (or was) active
-    if active_source == inputs.player_id:
+    # the own queue, by its own id or by the player's, means MA queue is (or was) active
+    if active_source in (inputs.player_id, inputs.own_queue_id):
         return False
 
     return active_source not in inputs.mass_sources

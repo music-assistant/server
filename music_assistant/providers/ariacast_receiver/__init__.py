@@ -924,7 +924,9 @@ class AriaCastReceiver(PluginProvider):
         uri = str(self._audio_source.uri)
         self.logger.debug("play_media %s → %s", uri, target)
         try:
-            await self.mass.player_queues.play_media(target, uri)
+            await self.mass.player_queues.play_media(
+                self.mass.player_queues.queue_id_for(target), uri
+            )
         except MusicAssistantError as exc:
             self.logger.warning("play_media failed for player %s: %s", target, exc)
             if self._in_use_by_player == target:

@@ -248,12 +248,17 @@ class PowerMixin(_PlayerControllerBase):
             # only the player's own queue: get_active_queue resolves to another player's
             # queue as soon as this one is hearing someone else's audio
             active_queue = self.get_active_queue(player)
-            if active_queue is None or active_queue.queue_id != player_id:
+            if (
+                active_queue is None
+                or active_queue.queue_id != self.mass.player_queues.queue_id_for(player_id)
+            ):
                 return
             # a player gone unavailable along with its power cannot be told to stop,
             # but the queue teardown that matters here runs regardless
             with suppress(PlayerUnavailableError):
-                await self.mass.player_queues._handle_stop(player_id)
+                await self.mass.player_queues._handle_stop(
+                    self.mass.player_queues.queue_id_for(player_id)
+                )
 
     def _schedule_power_cut(self, player: Player) -> None:
         """
@@ -543,10 +548,11 @@ class PowerMixin(_PlayerControllerBase):
             and not player_state.synced_to
             and powered
             and player.config.get_value(CONF_AUTO_PLAY)
-            and player_state.active_source in (None, player_id)
+            and player_state.active_source
+            in (None, player_id, self.mass.player_queues.queue_id_for(player_id))
             and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         ):
-            await self.mass.player_queues.resume(player_id)
+            await self.mass.player_queues.resume(self.mass.player_queues.queue_id_for(player_id))
 
     async def _power_off_at_control(self, player: Player, player_control: PlayerControl) -> None:
         """

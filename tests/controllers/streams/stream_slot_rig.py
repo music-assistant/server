@@ -34,7 +34,6 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
@@ -42,6 +41,7 @@ from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import bare_queue_controller
 from tests.controllers.streams.transition_rig import install_lossless_mixer
 
 if TYPE_CHECKING:
@@ -228,7 +228,7 @@ class SlotRig:
         mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
         mass.streams.source_normalizes_audio.return_value = False
         mass.players.get_player.return_value.fake_paused = False
-        self.queues = PlayerQueuesController.__new__(PlayerQueuesController)
+        self.queues = bare_queue_controller()
         self.queues.mass = mass
         self.queues.logger = MagicMock()
         self.queues._queue_data = {}

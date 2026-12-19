@@ -1620,7 +1620,7 @@ async def test_a_stream_cancelled_again_during_its_release_frees_the_run(
     finish_release = asyncio.Event()
     tasks: list[asyncio.Task[Any]] = []
 
-    async def _stop() -> None:
+    async def _stop(start_error: BaseException | None = None) -> None:  # noqa: ARG001
         release_started.set()
         await finish_release.wait()
 
@@ -2013,3 +2013,329 @@ async def test_what_is_dropped_leaves_the_burst_of_a_start_to_the_audio_after_it
     assert fifo.read_s(2.0, 3.0) == pytest.approx(
         (_PACE_BURST_S + 1.0) * _PACE_RATE, abs=2 * _CHUNK_S
     )
+
+
+def _install_build(monkeypatch: pytest.MonkeyPatch, version: str = "1.2.3") -> MagicMock:
+    """Replace the shared binary manager with one that reports the given installed build."""
+    manager = MagicMock()
+    manager.diagnostics = MagicMock(return_value={"installed": True, "version": version})
+    manager.ensure_fresh = AsyncMock(return_value=Path("/nonexistent/soloist"))
+    monkeypatch.setattr(soloist_backend, "SoloistBinaryManager", MagicMock(return_value=manager))
+    return manager
+
+
+def _run_that_got_to(
+    tmp_path: Path,
+    stage: str,
+    *,
+    waited: float = 30.0,
+    exit_code: int | None = None,
+    backend: SoloistBackend | None = None,
+) -> _SingleTrackRun:
+    """
+    Return a run spawned `waited` seconds ago that reached the given startup stage.
+
+    :param stage: The last stage reached: spawned, endpoint, signed_in, started or audio.
+    """
+    run = _make_run(tmp_path, backend=backend)
+    run.logger = MagicMock()
+    spawned = asyncio.get_running_loop().time() - waited
+    run._spawned_at = spawned
+    stages = ["spawned", "endpoint", "signed_in", "started", "audio"]
+    reached = stages.index(stage)
+    if reached >= 1:
+        run._endpoint_at = spawned + 0.05
+    if reached >= 2:
+        run._login_at = spawned + 0.4
+    if reached >= 3:
+        run._started_at = spawned + 0.6
+        run._engine_status = "buffering"
+    if reached >= 4:
+        run._first_audio_at = spawned + 0.7
+        run._engine_status = "playing"
+    if exit_code is not None:
+        run._proc = MagicMock(returncode=exit_code)
+        run._engine_exited = True
+    return run
+
+
+def _no_audio_warnings(run: _SingleTrackRun) -> list[str]:
+    """Return the warnings the run logged about ending without audio, formatted."""
+    logger = cast("MagicMock", run.logger)
+    return [
+        call.args[0] % call.args[1:]
+        for call in logger.warning.call_args_list
+        if "gave no audio" in call.args[0]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("stage", "exit_code", "progress"),
+    [
+        ("spawned", None, "no response from the engine within 30.0 s"),
+        ("spawned", 1, "exited right after starting (exit code 1)"),
+        ("endpoint", None, "did not sign in to Spotify within 30.0 s"),
+        ("endpoint", 1, "exited before it signed in to Spotify (exit code 1)"),
+        ("signed_in", None, "signed in but did not start the track within 30.0 s"),
+        ("signed_in", 1, "signed in but exited before it started the track (exit code 1)"),
+        (
+            "started",
+            None,
+            "started the track but delivered no audio within 30.0 s (engine status: buffering)",
+        ),
+        ("started", 1, "started the track but exited before any audio (exit code 1)"),
+    ],
+)
+async def test_a_run_ending_without_audio_warns_how_far_it_got(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    exit_code: int | None,
+    progress: str,
+) -> None:
+    """The queue gives up with a plain timeout; the run's own warning says where it stuck."""
+    _install_build(monkeypatch)
+    run = _run_that_got_to(tmp_path, stage, exit_code=exit_code)
+    await run.stop()
+    assert _no_audio_warnings(run) == [
+        f"Spotify Soloist gave no audio for {TRACK_A}: {progress} (Soloist build 1.2.3)"
+    ]
+
+
+async def test_the_warning_names_the_known_engine_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's own known lines are named, never the lines themselves."""
+    _install_build(monkeypatch)
+    run = _run_that_got_to(tmp_path, "endpoint", waited=1.0)
+    _swallow_tasks(run)
+    await run._log_output(
+        _daemon_saying(
+            "restoring session",
+            'waiting for login - connect to "Music Assistant" from your Spotify app',
+            "login failed: make sure --api-key is valid",
+        )
+    )
+    await run.stop()
+    assert _no_audio_warnings(run) == [
+        f"Spotify Soloist gave no audio for {TRACK_A}: did not sign in to Spotify within 1.0 s "
+        '(engine reported "waiting for login", "login failed"; Soloist build 1.2.3)'
+    ]
+
+
+async def test_a_start_that_failed_early_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure is reported however soon it came."""
+    _install_build(monkeypatch)
+    run = _run_that_got_to(tmp_path, "spawned", waited=0.5, exit_code=1)
+    await run.stop(start_error=AudioError("Spotify stopped right after it started (exit code 1)"))
+    assert len(_no_audio_warnings(run)) == 1
+    assert run.backend._finished_runs[-1]["error"] == (
+        "Spotify stopped right after it started (exit code 1)"
+    )
+
+
+@pytest.mark.parametrize("returncode", [0, 1, None])
+async def test_an_item_that_ended_without_audio_soon_after_its_start_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int | None
+) -> None:
+    """A refused item, or an engine that died or gave up on it, failed however soon it ended."""
+    _install_build(monkeypatch)
+    run = _run_that_got_to(tmp_path, "started", waited=1.0)
+    _end_with(run, b"", returncode=returncode)
+    with pytest.raises(AudioError) as raised:
+        await _collect(run)
+    await run.stop()
+    assert len(_no_audio_warnings(run)) == 1
+    assert run.backend._finished_runs[-1]["outcome"] == "failed"
+    assert run.backend._finished_runs[-1]["error"] == str(raised.value)
+
+
+@pytest.mark.parametrize("start_error", [None, asyncio.CancelledError()])
+async def test_a_run_stopped_soon_after_its_spawn_does_not_warn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start_error: BaseException | None
+) -> None:
+    """A skip or a stop right after the spawn is no failure, also when it cut the start short."""
+    _install_build(monkeypatch)
+    run = _run_that_got_to(tmp_path, "signed_in", waited=1.0)
+    await run.stop(start_error=start_error)
+    assert _no_audio_warnings(run) == []
+    assert run.backend._finished_runs[-1]["outcome"] == "stopped early"
+
+
+async def test_a_run_that_played_does_not_warn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audio arrived: whatever ended the run afterwards is not a failed start."""
+    _install_build(monkeypatch)
+    run = _run_that_got_to(tmp_path, "audio", waited=200.0, exit_code=0)
+    await run.stop()
+    assert _no_audio_warnings(run) == []
+    assert run.backend._finished_runs[-1]["outcome"] == "played"
+
+
+async def test_the_first_audio_is_recorded_when_it_arrives(tmp_path: Path) -> None:
+    """The first delivered audio marks the run as played."""
+    run = _live_run(tmp_path)
+    await _capture(run, _audio(0.1))
+    assert run._first_audio_at is not None
+
+
+async def test_a_second_teardown_records_the_run_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A teardown cut short is finished by a second stop, which reports nothing again."""
+    _install_build(monkeypatch)
+    run = _run_that_got_to(tmp_path, "endpoint")
+    _sink(run).unload.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await run.stop()
+    _sink(run).unload.side_effect = None
+    await run.stop()
+    assert len(run.backend._finished_runs) == 1
+
+
+async def test_the_diagnostics_describe_the_last_runs_without_uris_or_engine_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Diagnostics land on public issues: how each run went, never what played or the log."""
+    _install_build(monkeypatch)
+    backend = _make_backend(tmp_path)
+    for _ in range(5):
+        await _run_that_got_to(tmp_path, "audio", exit_code=0, backend=backend).stop()
+    run = _run_that_got_to(tmp_path, "started", backend=backend)
+    run._error = "Spotify stopped sending audio"
+    _swallow_tasks(run)
+    await run._log_output(_daemon_saying("login failed: make sure --api-key is valid"))
+    await run.stop()
+
+    diagnostics = await backend.get_diagnostics()
+
+    recent = cast("list[dict[str, Any]]", diagnostics["recent_runs"])
+    assert len(recent) == 5
+    assert [entry["outcome"] for entry in recent] == ["played"] * 4 + ["failed"]
+    last = recent[-1]
+    del last["ended_at"]
+    assert last == {
+        "outcome": "failed",
+        "progress": (
+            "started the track but delivered no audio within 30.0 s (engine status: buffering)"
+        ),
+        "seconds_from_spawn": {
+            "endpoint": 0.05,
+            "signed_in": 0.4,
+            "track_started": 0.6,
+            "first_audio": None,
+            "ended": 30.0,
+        },
+        "exit_code": None,
+        "engine_status": "buffering",
+        "engine_messages": ["login failed"],
+        "error": "Spotify stopped sending audio",
+    }
+    assert "spotify:" not in repr(recent)
+    assert "api-key" not in repr(recent)
+
+
+def _engine_exiting_at_start(
+    monkeypatch: pytest.MonkeyPatch, exit_code: int, *lines: str
+) -> _FakeEngine:
+    """Return an engine that exits right at its spawn and never publishes its endpoint."""
+    engine = _FakeEngine(monkeypatch)
+    engine.proc.returncode = exit_code
+    engine.proc.wait = AsyncMock(return_value=exit_code)
+    engine.proc.iter_stdout = _daemon_saying(*lines).iter_stdout
+    # the endpoint wait polls for its whole budget when nothing is ever published
+    engine.client.wait_until_ready = AsyncMock(side_effect=_never_ready)
+    return engine
+
+
+async def _never_ready(*_args: Any) -> bool:
+    """Stand in for an endpoint wait whose engine never publishes it."""
+    await asyncio.Event().wait()
+    return False
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "lines", "error"),
+    [
+        (1, (), r"Spotify stopped right after it started \(exit code 1\)"),
+        (1, ("another session is running",), "Another Spotify Soloist session is still running"),
+        (10, (), "Spotify Soloist build expired; a replacement was installed"),
+    ],
+)
+async def test_an_engine_exiting_at_its_start_fails_the_start_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+    lines: tuple[str, ...],
+    error: str,
+) -> None:
+    """Nothing is left to wait for, and the most specific reason is the one reported."""
+    manager = _install_build(monkeypatch)
+    backend = _streamable_backend(tmp_path)
+    run = _SingleTrackRun(backend, TRACK_A, 0, _streamdetails_for(uri=TRACK_A))
+    _engine_exiting_at_start(monkeypatch, exit_code, *lines)
+    try:
+        with pytest.raises(AudioError, match=error):
+            async with asyncio.timeout(5):
+                await run.start()
+    finally:
+        await run.stop()
+    if exit_code == 10:
+        manager.ensure_fresh.assert_awaited_once_with(False, force=True)
+    else:
+        manager.ensure_fresh.assert_not_called()
+
+
+async def test_an_engine_without_a_stored_login_sends_the_user_back_through_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine erased a refused login: the per-user folder it left does not count as a pairing."""
+    _install_build(monkeypatch)
+    backend = _streamable_backend(tmp_path)
+    (backend._data_dir / "settings" / "Users" / "alice-user").mkdir(parents=True)
+    backend.provider.unload_with_error = MagicMock()  # type: ignore[method-assign]
+    run = _SingleTrackRun(backend, TRACK_A, 0, _streamdetails_for(uri=TRACK_A))
+    _swallow_tasks(run)
+    _engine_exiting_at_start(
+        monkeypatch, 1, "--single-track requires stored credentials — run with --pair first"
+    )
+    try:
+        with pytest.raises(LoginFailed) as err:
+            async with asyncio.timeout(5):
+                await run.start()
+    finally:
+        await run.stop()
+    assert err.value.translation_key == "soloist_pairing_required"
+    backend.provider.unload_with_error.assert_called_once()
+    # setup then pairs again instead of offering to keep a pairing that is gone
+    assert backend._has_stored_session() is False
+    assert (backend._data_dir / "settings").is_dir()
+
+
+async def test_an_expired_build_is_named_in_the_warning_not_its_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The warning names the build that failed, not the one installed in its place."""
+    manager = _install_build(monkeypatch, version="1.2.3")
+
+    async def _install_replacement(*_args: Any, **_kwargs: Any) -> Path:
+        manager.diagnostics.return_value = {"installed": True, "version": "1.2.4"}
+        return Path("/nonexistent/soloist")
+
+    manager.ensure_fresh.side_effect = _install_replacement
+    run = _SingleTrackRun(
+        _streamable_backend(tmp_path), TRACK_A, 0, _streamdetails_for(uri=TRACK_A)
+    )
+    run.logger = MagicMock()
+    _engine_exiting_at_start(monkeypatch, 10)
+    with pytest.raises(AudioError, match="build expired") as raised:
+        async with asyncio.timeout(5):
+            await run.start()
+    await run.stop(start_error=raised.value)
+    assert _no_audio_warnings(run) == [
+        f"Spotify Soloist gave no audio for {TRACK_A}: "
+        "exited right after starting (exit code 10) (Soloist build 1.2.3)"
+    ]

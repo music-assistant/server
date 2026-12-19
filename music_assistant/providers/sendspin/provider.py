@@ -26,6 +26,7 @@ from aiosendspin.models.types import (
     PairingCodeFormat,
     PairMethod,
     PlayerCommand,
+    has_role_family,
     role_family,
 )
 from aiosendspin.noise.driver import HandshakeAbortedError
@@ -986,7 +987,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Store the static delay of a Sendspin output without pushing it to a device.
 
-        The client of the output is given it when it registers again.
+        A bridge is given it when it registers again. A Sendspin client of its own keeps
+        its own delay, which replaces this one when it registers again.
 
         :param protocol_id: Id of the Sendspin protocol the delay belongs to.
         :param delay_ms: Delay to keep, in whole milliseconds, within 0-5000 inclusive.
@@ -1422,11 +1424,17 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     def is_silent_client(self, client_id: str) -> bool:
         """
-        Return whether a client renders no audio: a virtual or a multi-channel player.
+        Return whether a client renders no audio.
+
+        That is a virtual or a multi-channel player, or a client without the player role,
+        such as a display or a visualizer.
 
         :param client_id: The client id.
         """
-        return client_id in self._virtual_players or client_id.startswith(MULTI_CHANNEL_ID_PREFIX)
+        if client_id in self._virtual_players or client_id.startswith(MULTI_CHANNEL_ID_PREFIX):
+            return True
+        client = self.server_api.get_client(client_id)
+        return client is not None and not has_role_family("player", client.negotiated_role_ids)
 
     def speaker_output(self, client_id: str) -> tuple[str, SpeakerChannel | None, bool]:
         """
@@ -2606,7 +2614,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
         def _registered() -> Player | None:
             player = self.mass.players.get_player_by_protocol(protocol_id)
-            if player is not None and self.mass.player_queues.get(player.player_id) is not None:
+            if (
+                player is not None
+                and self.mass.player_queues.get(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
+                is not None
+            ):
                 return player
             return None
 

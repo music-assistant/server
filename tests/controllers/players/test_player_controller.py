@@ -79,7 +79,6 @@ from music_assistant.constants import (
     DEFAULT_POWER_ON_STARTUP_TIME,
 )
 from music_assistant.controllers.music import MusicController
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players import group_commands as players_group_commands
@@ -102,7 +101,9 @@ from tests.common import (
     MockProtocol,
     MockProvider,
     attach_mock,
+    bare_queue_controller,
     record_lock_waits,
+    use_queue_id_binding,
     use_real_create_task,
     use_real_timers,
     virtual_loop_clock,
@@ -276,6 +277,7 @@ def mock_mass() -> Iterator[MagicMock]:
     mass.config.set = MagicMock()
     mass.signal_event = MagicMock()
     mass.get_providers = MagicMock(return_value=[])
+    use_queue_id_binding(mass.player_queues)
     yield mass
     # a mocked create_task never runs what it is handed, so close what no test started
     for scheduled in create_task.call_args_list:
@@ -3048,6 +3050,7 @@ class TestProtocolOutputPlayPause:
         audio._attr_playback_state = playback_state
 
         mock_mass.player_queues = MagicMock()
+        use_queue_id_binding(mock_mass.player_queues)
         # a non-empty queue, so the MA queue source advertises play/pause support
         queue = MagicMock()
         queue.items = [MagicMock()]
@@ -3983,7 +3986,7 @@ class TestOfflinePowerControl:
         :param ending: How the wait for the player ends.
         """
         controller, _player, _protocol, _control = self._setup(mock_mass)
-        queues: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        queues: Any = bare_queue_controller()
         queues.mass = mock_mass
         queue = _stub_queue("player_1")
         queues._queue_data = {"player_1": PlayerQueueData(queue=queue)}
@@ -4095,7 +4098,7 @@ class TestOfflinePowerControl:
     ) -> None:
         """A queue action that powers the player on is refused before the control is switched."""
         _ctrl, _player, _protocol, control = self._setup(mock_mass)
-        queues: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        queues: Any = bare_queue_controller()
         queues.mass = mock_mass
         queue = cast("PlayerQueue", MagicMock(extra_attributes={}))
         queues._queue_data = {"player_1": PlayerQueueData(queue=queue)}
@@ -4114,7 +4117,7 @@ class TestOfflinePowerControl:
     ) -> None:
         """A queue stop or pause calls off the power on of a starting player, and its play."""
         _ctrl, player, _protocol, control = self._setup(mock_mass, comes_online=False)
-        queues: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        queues: Any = bare_queue_controller()
         queues.mass = mock_mass
         queue = cast("PlayerQueue", MagicMock(extra_attributes={}))
         queues._queue_data = {"player_1": PlayerQueueData(queue=queue)}

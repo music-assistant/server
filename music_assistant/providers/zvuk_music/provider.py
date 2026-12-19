@@ -91,7 +91,8 @@ class ZvukMusicProvider(MusicProvider):
         if not token:
             raise LoginFailed("No Zvuk Music token provided")
 
-        self._client = ZvukMusicClient(str(token))
+        self.logger.debug("Initializing Zvuk Music provider client")
+        self._client = ZvukMusicClient(str(token), logger=self.logger.getChild("api"))
         await self._client.connect()
         self.logger.info("Successfully connected to Zvuk Music")
 
@@ -138,6 +139,12 @@ class ZvukMusicProvider(MusicProvider):
         :param limit: Maximum number of results per type.
         :return: SearchResults with found items.
         """
+        self.logger.debug(
+            "Zvuk search: query=%r media_types=%s limit=%s",
+            search_query,
+            [media_type.value for media_type in media_types],
+            limit,
+        )
         result = SearchResults()
 
         search_result = await self.client.search(
@@ -149,6 +156,7 @@ class ZvukMusicProvider(MusicProvider):
             search_playlists=MediaType.PLAYLIST in media_types,
         )
         if not search_result:
+            self.logger.debug("Zvuk search returned no results for %r", search_query)
             return result
 
         # Parse tracks
@@ -183,6 +191,14 @@ class ZvukMusicProvider(MusicProvider):
                 except InvalidDataError as err:
                     self.logger.debug("Error parsing playlist: %s", err)
 
+        self.logger.debug(
+            "Zvuk search results for %r: tracks=%d albums=%d artists=%d playlists=%d",
+            search_query,
+            len(result.tracks),
+            len(result.albums),
+            len(result.artists),
+            len(result.playlists),
+        )
         return result
 
     # Get single items
@@ -266,6 +282,12 @@ class ZvukMusicProvider(MusicProvider):
                 tracks.append(parsed_track)
             except InvalidDataError as err:
                 self.logger.debug("Error parsing album track: %s", err)
+        self.logger.debug(
+            "Album %s: parsed %d/%d track(s)",
+            prov_album_id,
+            len(tracks),
+            len(release.tracks),
+        )
         return tracks
 
     @use_cache(3600 * 3, allow_expired_cache=True)
@@ -297,6 +319,12 @@ class ZvukMusicProvider(MusicProvider):
                     continue
                 track.position = index
                 tracks.append(track)
+        self.logger.debug(
+            "Playlist %s: parsed %d/%d track(s)",
+            prov_playlist_id,
+            len(tracks),
+            len(all_ids),
+        )
         return tracks
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
@@ -318,6 +346,7 @@ class ZvukMusicProvider(MusicProvider):
                     result.append(parse_album(self, release))
                 except InvalidDataError as err:
                     self.logger.debug("Error parsing artist album: %s", err)
+        self.logger.debug("Artist %s: %d album(s) returned", prov_artist_id, len(result))
         return result
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
@@ -339,6 +368,7 @@ class ZvukMusicProvider(MusicProvider):
                     result.append(parse_track(self, track))
                 except InvalidDataError as err:
                     self.logger.debug("Error parsing artist track: %s", err)
+        self.logger.debug("Artist %s: %d top track(s) returned", prov_artist_id, len(result))
         return result
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
@@ -378,6 +408,7 @@ class ZvukMusicProvider(MusicProvider):
                 if len(result) >= limit:
                     break
 
+        self.logger.debug("Similar tracks for %s: %d track(s) returned", prov_track_id, len(result))
         return result[:limit]
 
     # Library methods
@@ -386,8 +417,10 @@ class ZvukMusicProvider(MusicProvider):
         """Retrieve library artists from Zvuk Music."""
         collection = await self.client.get_collection()
         if not collection or not collection.artists:
+            self.logger.debug("Zvuk library: no artists to sync")
             return
         ids = [str(item.id) for item in collection.artists if item.id]
+        self.logger.debug("Zvuk library: syncing %d artist(s)", len(ids))
         async for artist in self._iter_batched(
             ids, self.client.get_artists, parse_artist, MediaType.ARTIST
         ):
@@ -397,8 +430,10 @@ class ZvukMusicProvider(MusicProvider):
         """Retrieve library albums from Zvuk Music."""
         collection = await self.client.get_collection()
         if not collection or not collection.releases:
+            self.logger.debug("Zvuk library: no albums to sync")
             return
         ids = [str(item.id) for item in collection.releases if item.id]
+        self.logger.debug("Zvuk library: syncing %d album(s)", len(ids))
         async for album in self._iter_batched(
             ids, self.client.get_releases, parse_album, MediaType.ALBUM
         ):
@@ -408,8 +443,10 @@ class ZvukMusicProvider(MusicProvider):
         """Retrieve library tracks from Zvuk Music."""
         collection = await self.client.get_collection()
         if not collection or not collection.tracks:
+            self.logger.debug("Zvuk library: no tracks to sync")
             return
         ids = [str(item.id) for item in collection.tracks if item.id]
+        self.logger.debug("Zvuk library: syncing %d track(s)", len(ids))
         async for track in self._iter_batched(
             ids, self.client.get_tracks, parse_track, MediaType.TRACK
         ):
@@ -425,13 +462,19 @@ class ZvukMusicProvider(MusicProvider):
         collection_items = await self.client.get_user_playlists()
         if collection_items:
             ids = [str(item.id) for item in collection_items if item.id]
+            self.logger.debug("Zvuk library: syncing %d user playlist(s)", len(ids))
             async for playlist in self._iter_batched(
                 ids, self.client.get_playlists, parse_playlist, MediaType.PLAYLIST
             ):
                 yield playlist
+        else:
+            self.logger.debug("Zvuk library: no user playlists to sync")
 
         # Synthesis playlists — personalized AI playlists («Плейлисты для вас»)
         synthesis_playlists = await self.client.get_short_playlists(SYNTHESIS_PLAYLIST_IDS)
+        self.logger.debug(
+            "Zvuk library: %d synthesis playlist(s) available", len(synthesis_playlists)
+        )
         for simple_pl in synthesis_playlists:
             try:
                 yield parse_playlist(self, simple_pl)
@@ -453,6 +496,7 @@ class ZvukMusicProvider(MusicProvider):
                 name="Made for you",
                 translation_key="made_for_you",
                 icon="mdi-playlist-music",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="editorial",
@@ -461,6 +505,7 @@ class ZvukMusicProvider(MusicProvider):
                 subtitle="Editorial playlists from Zvuk by genre",
                 translation_key="editorial",
                 icon="mdi-music-box-multiple",
+                enabled_by_default=False,
             ),
         ]
 
@@ -473,9 +518,14 @@ class ZvukMusicProvider(MusicProvider):
         :param item_id: The item_id of the row, as returned by get_recommendations.
         """
         if item_id == "for_you":
-            return UniqueList(await self._get_for_you_playlists())
+            items = await self._get_for_you_playlists()
+            self.logger.debug("Recommendation row %s: %d item(s)", item_id, len(items))
+            return UniqueList(items)
         if item_id == "editorial":
-            return UniqueList(await self._get_editorial_playlists())
+            items = await self._get_editorial_playlists()
+            self.logger.debug("Recommendation row %s: %d item(s)", item_id, len(items))
+            return UniqueList(items)
+        self.logger.debug("Unknown recommendation row requested: %r", item_id)
         return UniqueList()
 
     async def browse(self, path: str) -> list[MediaItemType | ItemMapping | BrowseFolder]:
@@ -498,11 +548,18 @@ class ZvukMusicProvider(MusicProvider):
             if after_scheme:
                 subpath = after_scheme.split("/", 1)[0]
 
+        self.logger.debug("Zvuk browse: path=%r subpath=%r", path, subpath)
         if subpath == "for_you":
-            return list(await self._get_for_you_playlists())
+            for_you_items: list[MediaItemType | ItemMapping | BrowseFolder] = []
+            for_you_items.extend(await self._get_for_you_playlists())
+            self.logger.debug("Zvuk browse %r: %d playlist(s)", path, len(for_you_items))
+            return for_you_items
 
         if subpath == "editorial":
-            return list(await self._get_editorial_playlists())
+            editorial_items: list[MediaItemType | ItemMapping | BrowseFolder] = []
+            editorial_items.extend(await self._get_editorial_playlists())
+            self.logger.debug("Zvuk browse %r: %d playlist(s)", path, len(editorial_items))
+            return editorial_items
 
         if subpath is not None:
             raise KeyError(f"Unsupported browse path: {path}")
@@ -551,6 +608,7 @@ class ZvukMusicProvider(MusicProvider):
             )
             return None
         if not result or not result.lyrics:
+            self.logger.debug("Zvuk lyrics: no lyrics returned for track %s", track_id)
             return None
 
         metadata = MediaItemMetadata()
@@ -558,6 +616,11 @@ class ZvukMusicProvider(MusicProvider):
             metadata.lrc_lyrics = result.lyrics
         else:
             metadata.lyrics = result.lyrics
+        self.logger.debug(
+            "Zvuk lyrics: loaded %s lyrics for track %s",
+            "synced" if result.is_synced else "plain",
+            track_id,
+        )
         return metadata
 
     async def resolve_image(self, path: str) -> str | bytes:
@@ -595,6 +658,7 @@ class ZvukMusicProvider(MusicProvider):
         if is_zvuk:
             token = self.get_setup_value(CONF_TOKEN)
             if not token:
+                self.logger.debug("Image request for %s skipped: no token configured", hostname)
                 return str(path)
             headers["X-Auth-Token"] = str(token)
             headers["Referer"] = "https://zvuk.com/"
@@ -602,9 +666,27 @@ class ZvukMusicProvider(MusicProvider):
         try:
             async with self.mass.http_session.get(path, headers=headers) as resp:
                 if resp.status == 200:
-                    return bytes(await resp.read())
+                    data = bytes(await resp.read())
+                    self.logger.debug(
+                        "Resolved image from %s%s (%d bytes)",
+                        hostname,
+                        parsed.path,
+                        len(data),
+                    )
+                    return data
+                self.logger.debug(
+                    "Image request to %s%s returned HTTP %s",
+                    hostname,
+                    parsed.path,
+                    resp.status,
+                )
         except (aiohttp.ClientError, TimeoutError) as err:
-            self.logger.debug("Failed to resolve image %s: %s", path, err)
+            self.logger.debug(
+                "Failed to resolve image from %s%s: %s",
+                hostname,
+                parsed.path,
+                err,
+            )
         return str(path)
 
     # Library edit methods
@@ -618,8 +700,19 @@ class ZvukMusicProvider(MusicProvider):
         """
         prov_item_id = self._get_provider_item_id(item)
         if not prov_item_id:
+            self.logger.debug(
+                "Library add skipped: no Zvuk id for %s %s",
+                item.media_type,
+                item.item_id,
+            )
             return False
 
+        self.logger.debug(
+            "Library add: %s %s (Zvuk id=%s)",
+            item.media_type,
+            item.item_id,
+            prov_item_id,
+        )
         if item.media_type == MediaType.TRACK:
             return await self.client.like_track(prov_item_id)
         if item.media_type == MediaType.ALBUM:
@@ -628,6 +721,7 @@ class ZvukMusicProvider(MusicProvider):
             return await self.client.like_artist(prov_item_id)
         if item.media_type == MediaType.PLAYLIST:
             return await self.client.like_playlist(prov_item_id)
+        self.logger.debug("Library add unsupported for media type %s", item.media_type)
         return False
 
     async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
@@ -646,6 +740,7 @@ class ZvukMusicProvider(MusicProvider):
             return await self.client.unlike_artist(prov_item_id)
         if media_type == MediaType.PLAYLIST:
             return await self.client.unlike_playlist(prov_item_id)
+        self.logger.debug("Library remove unsupported for media type %s", media_type)
         return False
 
     # Playlist management
@@ -658,7 +753,9 @@ class ZvukMusicProvider(MusicProvider):
         :param media_types: Ignored — Zvuk playlists are always track-based.
         :return: The created Playlist object.
         """
+        self.logger.debug("Creating Zvuk playlist %r", name)
         playlist_id = await self.client.create_playlist(name)
+        self.logger.debug("Created Zvuk playlist id=%s", playlist_id)
         playlist = await self.client.get_playlist(playlist_id)
         if not playlist:
             raise MediaNotFoundError(f"Created playlist {playlist_id} not found")
@@ -671,6 +768,11 @@ class ZvukMusicProvider(MusicProvider):
         :param prov_playlist_id: The provider playlist ID.
         :param prov_track_ids: List of track IDs to add.
         """
+        self.logger.debug(
+            "Adding %d track(s) to Zvuk playlist %s",
+            len(prov_track_ids),
+            prov_playlist_id,
+        )
         await self.client.add_tracks_to_playlist(prov_playlist_id, prov_track_ids)
 
     async def remove_playlist_tracks(
@@ -682,6 +784,12 @@ class ZvukMusicProvider(MusicProvider):
         :param prov_playlist_id: The provider playlist ID.
         :param positions_to_remove: Tuple of 1-based track positions to remove.
         """
+        self.logger.debug(
+            "Removing %d track(s) from Zvuk playlist %s at positions %s",
+            len(positions_to_remove),
+            prov_playlist_id,
+            positions_to_remove,
+        )
         all_ids = await self._get_playlist_track_ids(prov_playlist_id)
         remove_positions = set(positions_to_remove)
         remaining_ids = [
@@ -689,6 +797,12 @@ class ZvukMusicProvider(MusicProvider):
             for position, track_id in enumerate(all_ids, start=1)
             if position not in remove_positions
         ]
+        self.logger.debug(
+            "Zvuk playlist %s: %d -> %d track(s) after removal",
+            prov_playlist_id,
+            len(all_ids),
+            len(remaining_ids),
+        )
         await self.client.update_playlist(prov_playlist_id, remaining_ids)
 
     async def move_playlist_track(
@@ -703,11 +817,19 @@ class ZvukMusicProvider(MusicProvider):
         :raises InvalidDataError: If either position is outside the playlist.
         """
         all_ids = await self._get_playlist_track_ids(prov_playlist_id)
+        self.logger.debug(
+            "Moving Zvuk playlist %s track from %s to %s (%d track(s) total)",
+            prov_playlist_id,
+            from_position,
+            to_position,
+            len(all_ids),
+        )
         if not (1 <= from_position <= len(all_ids) and 1 <= to_position <= len(all_ids)):
             raise InvalidDataError(
                 f"Position out of range for a playlist of {len(all_ids)} track(s)"
             )
         if from_position == to_position:
+            self.logger.debug("Zvuk playlist %s move is a no-op", prov_playlist_id)
             return
         reordered = list(all_ids)
         reordered.insert(to_position - 1, reordered.pop(from_position - 1))
@@ -726,8 +848,16 @@ class ZvukMusicProvider(MusicProvider):
         """
         all_ids = await self._get_playlist_track_ids(prov_playlist_id)
         target = len(all_ids) - len(positions) + 1 if to_position is None else to_position
+        self.logger.debug(
+            "Moving Zvuk playlist %s block positions=%s target=%s (%d track(s) total)",
+            prov_playlist_id,
+            positions,
+            target,
+            len(all_ids),
+        )
         reordered = move_playlist_block(all_ids, positions, target)
         if reordered == all_ids:
+            self.logger.debug("Zvuk playlist %s block move is a no-op", prov_playlist_id)
             return
         await self.client.update_playlist(prov_playlist_id, reordered)
 
@@ -758,6 +888,12 @@ class ZvukMusicProvider(MusicProvider):
         # One GraphQL request returns every available quality. FLAC is a
         # progressive FLAC-in-MP4 file without DRM.
         streams = await self.client.get_stream_urls(item_id)
+        self.logger.debug(
+            "Stream lookup for track %s: quality_pref=%s options=%d",
+            item_id,
+            quality_str,
+            len(streams),
+        )
         stream = streams[0] if streams else None
         candidates: list[tuple[str | None, AudioFormat]] = []
         if quality_str == QUALITY_LOSSLESS:
@@ -782,13 +918,19 @@ class ZvukMusicProvider(MusicProvider):
             (None, AudioFormat()),
         )
         if not url:
+            self.logger.debug(
+                "No playable stream URL for track %s (quality_pref=%s)",
+                item_id,
+                quality_str,
+            )
             raise MediaNotFoundError(f"No stream URL available for track {item_id}")
         self.logger.debug(
-            "Stream for track %s (quality_pref=%s): %s/%s",
+            "Stream for track %s (quality_pref=%s): %s/%s bit_rate=%s",
             item_id,
             quality_str,
             audio_format.content_type,
             audio_format.codec_type,
+            audio_format.bit_rate,
         )
 
         return StreamDetails(
@@ -817,7 +959,16 @@ class ZvukMusicProvider(MusicProvider):
         :param parser: Callable(provider, raw_item) → MA media item.
         :param media_type: Media type of the items, for skip reporting.
         """
-        for i in range(0, len(ids), DEFAULT_LIMIT):
+        if not ids:
+            return
+        total_batches = (len(ids) + DEFAULT_LIMIT - 1) // DEFAULT_LIMIT
+        self.logger.debug(
+            "Fetching %d %s item(s) from Zvuk in %d batch(es)",
+            len(ids),
+            media_type.value,
+            total_batches,
+        )
+        for batch_index, i in enumerate(range(0, len(ids), DEFAULT_LIMIT), start=1):
             batch = ids[i : i + DEFAULT_LIMIT]
             items = await fetcher(batch)
             fetched_ids: set[str] = set()
@@ -829,13 +980,22 @@ class ZvukMusicProvider(MusicProvider):
                     self.report_skipped_sync_item(media_type, str(item.id), err)
             # the id's come from the user's own collection, so anything the fetch left out
             # (a whole batch is dropped when it raises NotFound) is still in the library
-            for missing_id in batch:
-                if missing_id not in fetched_ids:
-                    self.report_skipped_sync_item(
-                        media_type,
-                        missing_id,
-                        MediaNotFoundError(f"Zvuk did not return {media_type.value} {missing_id}"),
-                    )
+            missing_ids = [missing_id for missing_id in batch if missing_id not in fetched_ids]
+            for missing_id in missing_ids:
+                self.report_skipped_sync_item(
+                    media_type,
+                    missing_id,
+                    MediaNotFoundError(f"Zvuk did not return {media_type.value} {missing_id}"),
+                )
+            self.logger.debug(
+                "%s batch %d/%d: requested=%d returned=%d missing=%d",
+                media_type.value,
+                batch_index,
+                total_batches,
+                len(batch),
+                len(items),
+                len(missing_ids),
+            )
 
     async def _get_for_you_playlists(self) -> list[Playlist]:
         """Fetch and parse Zvuk's personalized synthesis playlists («Плейлисты для вас»)."""
@@ -846,6 +1006,11 @@ class ZvukMusicProvider(MusicProvider):
                 result.append(parse_playlist(self, simple_pl))
             except InvalidDataError as err:
                 self.logger.debug("Error parsing synthesis playlist: %s", err)
+        self.logger.debug(
+            "For-you recommendations: parsed %d/%d playlist(s)",
+            len(result),
+            len(synthesis_playlists),
+        )
         return result
 
     async def _get_editorial_playlists(self) -> list[Playlist]:
@@ -856,6 +1021,7 @@ class ZvukMusicProvider(MusicProvider):
             self.logger.debug("Editorial playlists unavailable: %s", err)
             return []
         if not editorial_ids:
+            self.logger.debug("Editorial playlist grid returned no playlist ids")
             return []
         full_playlists = await self.client.get_playlists(editorial_ids[:DEFAULT_LIMIT])
         result: list[Playlist] = []
@@ -864,14 +1030,23 @@ class ZvukMusicProvider(MusicProvider):
                 result.append(parse_playlist(self, full_pl))
             except InvalidDataError as err:
                 self.logger.debug("Error parsing editorial playlist: %s", err)
+        self.logger.debug(
+            "Editorial recommendations: parsed %d/%d playlist(s) from %d id(s)",
+            len(result),
+            len(full_playlists),
+            len(editorial_ids),
+        )
         return result
 
     async def _get_playlist_track_ids(self, prov_playlist_id: str) -> list[str]:
         """Return the playlist's track IDs in playlist order."""
         playlist = await self.client.get_playlist(prov_playlist_id)
         if playlist is None:
+            self.logger.debug("Zvuk playlist %s not found", prov_playlist_id)
             return []
-        return [str(t.id) for t in playlist.tracks or [] if t.id]
+        ids = [str(t.id) for t in playlist.tracks or [] if t.id]
+        self.logger.debug("Zvuk playlist %s: %d track id(s)", prov_playlist_id, len(ids))
+        return ids
 
     def _get_provider_item_id(self, item: MediaItemType) -> str | None:
         """Get provider item ID from media item."""

@@ -13,6 +13,7 @@ from music_assistant_models.enums import AlbumType, PlaybackState, PlayerType
 from music_assistant_models.errors import (
     PlayerCommandFailed,
     PlayerUnavailableError,
+    QueueEmpty,
     ResourceBusyError,
 )
 from music_assistant_models.media_items import Album, ItemMapping, Radio, Track
@@ -21,13 +22,17 @@ from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.helpers import handle_play_action
+from music_assistant.controllers.player_queues.helpers import (
+    handle_play_action,
+    played_as_part_of_album,
+    played_from_album,
+)
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
-from tests.common import bare_player_controller, virtual_loop_clock
+from tests.common import bare_player_controller, use_queue_id_binding, virtual_loop_clock
 
-from .test_queue_snapshot import QUEUE_ID, _track
+from .test_queue_snapshot import QUEUE_ID, _mix_in_a_used_up_album, _track
 from .test_queue_snapshot import _controller as _content_controller
 
 
@@ -67,6 +72,7 @@ def _fake_controller(source_id: str, target_player: MagicMock) -> MagicMock:
     fake.mass.players.cmd_ungroup = AsyncMock()
     fake.mass.players.wait_for_player_update = MagicMock(return_value=_DummyACM())
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    use_queue_id_binding(fake)
     _bind_transfer_steps(fake)
     return fake
 
@@ -185,6 +191,12 @@ def _shuffle_controller(
     fake._queue_data = {
         "src": PlayerQueueData(
             queue=source_queue,
+            items=[
+                QueueItem.from_media_item(
+                    "src",
+                    Track(item_id="t0", provider="library", name="T0", provider_mappings=set()),
+                )
+            ],
             crossfade_override=source_crossfade_override,
             autoplay_override=source_autoplay_override,
         ),
@@ -215,6 +227,7 @@ def _shuffle_controller(
     target_player.offline_by_power_control = False
     fake.mass.players.get_player = MagicMock(return_value=target_player)
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    use_queue_id_binding(fake)
     _bind_transfer_steps(fake)
     return fake
 
@@ -1071,6 +1084,27 @@ async def test_transfer_queue_moves_the_whole_content_and_empties_the_source() -
     assert source_data.play_next_item_ids == set()
 
 
+async def test_transfer_queue_carries_a_used_up_source_whose_song_is_still_to_play() -> None:
+    """A source the mix used up stays listed on the target, as a song from it is still to play."""
+    ctrl, _ = _content_transfer()
+    album = _mix_in_a_used_up_album(ctrl)
+
+    await ctrl.transfer_queue(QUEUE_ID, "tgt", auto_play=False)
+
+    target_data = ctrl._queue_data["tgt"]
+    assert [item.uri for item in target_data.retired_source_items] == [album.uri]
+    assert [source.uri for source in target_data.queue.sources] == [
+        "test://playlist/radio",
+        album.uri,
+    ]
+    # the song still plays on its own, as the mix picked it
+    assert played_from_album(target_data.items[2]) is not None
+    assert played_as_part_of_album(target_data.items[2]) is None
+    source_data = ctrl._queue_data[QUEUE_ID]
+    assert source_data.retired_source_items == []
+    assert source_data.queue.sources == []
+
+
 async def test_transfer_queue_moves_a_queue_that_played_to_its_end() -> None:
     """A queue that had played to its end arrives finished, on its last item, without a position."""
     ctrl, source_items = _content_transfer()
@@ -1084,3 +1118,28 @@ async def test_transfer_queue_moves_a_queue_that_played_to_its_end() -> None:
     assert target_queue.current_item is source_items[2]
     assert target_queue.resume_pos == 0
     assert target_queue.elapsed_time == 0
+
+
+async def test_transfer_queue_from_an_empty_queue_leaves_the_target_as_it_is() -> None:
+    """
+    A source without items fails the transfer before the target or its group changes.
+
+    A group that plays the queue of one of its members has an empty queue of its own: a
+    transfer from it must not empty the target, nor take the target out of the group.
+    """
+    ctrl, _ = _content_transfer()
+    ctrl._queue_data[QUEUE_ID].items = []
+    target_data = ctrl._queue_data["tgt"]
+    target_items = list(target_data.items)
+    players = cast("MagicMock", ctrl.mass.players)
+    players.get_player.return_value.active_group = "group"
+    players.cmd_ungroup = AsyncMock()
+    players.wait_for_player_update = MagicMock(return_value=_DummyACM())
+
+    with pytest.raises(QueueEmpty):
+        await ctrl.transfer_queue(QUEUE_ID, "tgt", auto_play=False)
+
+    assert target_data.items == target_items
+    assert target_data.queue.current_item is target_items[0]
+    assert target_data.queue.resume_pos == 7
+    players.cmd_ungroup.assert_not_awaited()

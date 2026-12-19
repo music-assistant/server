@@ -19,6 +19,7 @@ from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import use_queue_id_binding
 from tests.controllers.player_queues.saved_queue_rows import STATE_2_10, STATE_2_10_1
 
 
@@ -46,6 +47,7 @@ def _controller(
     queues._resolve_default_toggles = lambda queue_data: (
         PlayerQueuesController._resolve_default_toggles(queues, queue_data)
     )
+    use_queue_id_binding(queues)
     return queues
 
 
@@ -66,6 +68,20 @@ def _player(queues: Any, player_id: str = "p1") -> Any:
 async def test_new_queue_follows_the_global_defaults() -> None:
     """A queue created for a newly registered player follows the global autoplay/crossfade defaults."""
     queues = _controller(global_autoplay=True, global_crossfade=False)
+
+    await PlayerQueuesController.on_player_register(queues, _player(queues))
+
+    queue = queues._queue_data["p1"].queue
+    assert queue.autoplay_enabled is True
+    assert queue.crossfade_enabled is False
+
+
+async def test_new_queue_without_stored_defaults_has_autoplay_on() -> None:
+    """A queue on an install that never saved the global defaults has Autoplay on, crossfade off."""
+    queues = _controller()
+    queues.mass.config.get_raw_core_config_value.side_effect = lambda _core_module, _key, default: (
+        default
+    )
 
     await PlayerQueuesController.on_player_register(queues, _player(queues))
 
