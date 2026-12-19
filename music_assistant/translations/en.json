@@ -1402,6 +1402,7 @@
   "provider.alexa.config_entries.url.label": "URL",
   "provider.alexa.config_entries.username.label": "E-Mail",
   "provider.alexa.manifest.description": "Stream to Amazon Alexa (Echo) devices.",
+  "provider.alexa.setup_flow.abort.provider_retired": "The Alexa provider built into Music Assistant has been retired. Add the Alexa Devices provider from the Community Catalog instead.",
   "provider.alexa.setup_flow.amazon_login.description": "Complete the Amazon sign-in in the window that opens, including any CAPTCHA or two-step verification.",
   "provider.alexa.setup_flow.amazon_login.title": "Sign in to Amazon",
   "provider.alexa.setup_flow.credentials.description": "Provide your Amazon sign-in details and the address of the companion API. You will complete any CAPTCHA or two-step verification on Amazon's own page in the next step.",
