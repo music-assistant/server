@@ -85,6 +85,10 @@ class FavoritesStore:
                     "item_id": item_id,
                     "favorite": favorite,
                     "timestamp": timestamp,
+                    # a user choice is not owned by any source: clearing the provenance is
+                    # what stops a later source re-import from replacing it
+                    "source": None,
+                    "source_favorite": None,
                 }
                 for user_id in user_ids
             ],
@@ -119,17 +123,99 @@ class FavoritesStore:
             return
         timestamp = int(time.time())
         rows = ", ".join(
-            f"(:user_{idx}, :media_type, :item_id, :favorite, :timestamp)"
+            f"(:user_{idx}, :media_type, :item_id, :favorite, :timestamp, :source, :source_favorite)"
             for idx in range(len(user_ids))
         )
         await self.mass.music.database.execute_write(
             f"INSERT OR IGNORE INTO {DB_TABLE_FAVORITES}"
-            f"(user_id, media_type, item_id, favorite, timestamp) VALUES {rows}",
+            f"(user_id, media_type, item_id, favorite, timestamp, source, source_favorite) VALUES {rows}",
             {
                 "media_type": media_type.value,
                 "item_id": item_id,
                 "favorite": favorite,
                 "timestamp": timestamp,
+                "source": provider_instance_id,
+                "source_favorite": favorite,
+                **{f"user_{idx}": user_id for idx, user_id in enumerate(user_ids)},
+            },
+        )
+
+    async def record_rating_import(
+        self,
+        provider_instance_id: str,
+        media_type: MediaType,
+        item_id: int,
+        favorite: bool | None,
+        file_mtime: int | None,
+        *,
+        force: bool = False,
+    ) -> None:
+        """
+        Record a favorite state imported from a file rating, newest change wins.
+
+        The state goes to the owner of the source, or to every user the source serves
+        when it has no owner, like :meth:`record_from_provider`. Unlike that method
+        this one may replace a state the import itself wrote before, because a retagged
+        file is newer information than the import that preceded it. A state the user
+        set themselves (no source provenance) is replaced only when the file change
+        behind this import is newer than the user change; a state another source
+        wrote is never replaced. With ``force`` (a settings change re-reads the
+        library) the timestamp check is skipped for rows this source wrote, still
+        never for rows the user or another source wrote.
+
+        :param provider_instance_id: The music source reporting the state.
+        :param media_type: Media type of the library item.
+        :param item_id: Library (database) id of the item.
+        :param favorite: True to like, False to dislike, None to clear to neutral.
+        :param file_mtime: Last modification time of the file the rating came from,
+            or None when unknown (treated as now, so a first import lands).
+        :param force: Re-apply even when the file change predates the current state,
+            for rows this source wrote (settings-change re-reads).
+        """
+        access = source_access(self.mass, provider_instance_id)
+        if access and access.owner:
+            user_ids = [access.owner]
+        else:
+            users = await self._recent_users()
+            user_ids = [user.user_id for user in users if _holds_favorites_for(access, user)]
+        if not user_ids:
+            return
+        timestamp = int(time.time())
+        file_time = file_mtime if file_mtime is not None else timestamp
+        rows = ", ".join(
+            f"(:user_{idx}, :media_type, :item_id, :favorite, :timestamp, :source, "
+            ":source_favorite, :source_mtime)"
+            for idx in range(len(user_ids))
+        )
+        # Insert-or-replace guarded per row. Compared against the file change that
+        # produced this import (not wall-clock write times): replace this source own
+        # row when the file changed since it last imported it (or on a forced
+        # settings re-read); replace a user row only when the file change is newer
+        # than the user change; never replace another source row.
+        await self.mass.music.database.execute_write(
+            f"INSERT INTO {DB_TABLE_FAVORITES}"
+            f"(user_id, media_type, item_id, favorite, timestamp, source, source_favorite, "
+            "source_mtime) "
+            f"VALUES {rows} "
+            "ON CONFLICT(user_id, media_type, item_id) DO UPDATE SET "
+            "favorite = excluded.favorite, timestamp = excluded.timestamp, "
+            "source = excluded.source, source_favorite = excluded.source_favorite, "
+            "source_mtime = excluded.source_mtime "
+            f"WHERE ({DB_TABLE_FAVORITES}.source IS NULL "
+            f"AND :file_time >= {DB_TABLE_FAVORITES}.timestamp) "
+            f"OR ({DB_TABLE_FAVORITES}.source = :source "
+            f"AND {DB_TABLE_FAVORITES}.favorite IS {DB_TABLE_FAVORITES}.source_favorite "
+            f"AND (:file_time > COALESCE({DB_TABLE_FAVORITES}.source_mtime, 0) OR :force = 1))",
+            {
+                "media_type": media_type.value,
+                "item_id": item_id,
+                "favorite": favorite,
+                "timestamp": timestamp,
+                "source": provider_instance_id,
+                "source_favorite": favorite,
+                "source_mtime": file_time,
+                "file_time": file_time,
+                "force": 1 if force else 0,
                 **{f"user_{idx}": user_id for idx, user_id in enumerate(user_ids)},
             },
         )
