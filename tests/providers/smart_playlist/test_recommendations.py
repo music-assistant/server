@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 from music_assistant_models.enums import EventType
@@ -23,6 +24,7 @@ def _make_plugin() -> tuple[SmartPlaylistProvider, MagicMock]:
     plugin._rules_store = {}
     plugin._names_store = {}
     plugin._descriptions_store = {}
+    plugin._rules_update_lock = asyncio.Lock()
     # the only backend touchpoint of the items path (playlist artwork lookup)
     mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=None)
     return plugin, mass
