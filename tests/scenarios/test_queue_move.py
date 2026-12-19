@@ -23,7 +23,8 @@ from music_assistant.controllers.player_queues.constants import CONF_AUTOPLAY_MO
 from .harness import TEST_TRACK_URI, Scenario
 from .players import WEB_PLAYER
 from .test_commands import OTHER_TRACK_URI, THIRD_TRACK_URI, _names, _plays, _slow, _two_speakers
-from .test_grouping import _player_id, _speakers
+from .test_grouping import _group, _player_id, _speakers
+from .test_paused_live_source import INSTANCE_ID, SOURCE_ID, LiveSource
 
 if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
@@ -442,3 +443,82 @@ async def test_a_restart_for_the_dsp_of_the_leader_does_not_start_the_music_move
         [TEST_TRACK_URI],
     )
     assert _names(den).count("play_media") == 1
+
+
+async def test_a_play_on_a_former_member_of_a_moved_group_does_not_play_on_the_target(
+    scenario: Scenario,
+) -> None:
+    """
+    A play on Kitchen right after the music of its universal group moved to Den does not reach Den.
+
+    Kitchen and Office played the group's music, and are on their own once it moves to Den.
+    For a few seconds after it stopped, Kitchen would still name the group's queue as its source;
+    a play on Kitchen in that time does not start Den again, but finds Kitchen's own queue empty.
+    """
+    _, (kitchen, office, den) = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen_id, office_id, den_id = (_player_id(scenario, s) for s in (kitchen, office, den))
+    group_id = await _group(scenario, "universal_group", kitchen_id, office_id)
+    await scenario.play(group_id)
+    queues = scenario.mass.player_queues
+    group_queue_id = queues.queue_id_for(group_id)
+
+    await queues.transfer_queue(group_id, den_id)
+    await scenario.advance(1)
+    play = await scenario.command(scenario.mass.players.cmd_play(kitchen_id))
+    await scenario.advance(1)
+
+    assert queues.queue_id_for(den_id) == group_queue_id
+    assert _names(den).count("play_media") == 1
+    with pytest.raises(QueueEmpty):
+        await play
+    await scenario.idle()
+    assert _plays(scenario, den_id) == (PlaybackState.PLAYING, [TEST_TRACK_URI])
+    assert _plays(scenario, kitchen_id) == (PlaybackState.IDLE, [])
+
+
+async def test_a_target_that_plays_a_live_source_during_a_move_plays_the_moved_music_after_it(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Kitchen plays a live source while Den's paused music moves to it, and plays that music after.
+
+    The move starts nothing, so the live source plays on. Right after it ended, a play on Kitchen
+    resumes the moved music where Den paused it, not the queue Kitchen held before the move.
+    """
+    live_source = LiveSource(scenario, monkeypatch)
+    _den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
+    queues = scenario.mass.player_queues
+    await scenario.play(den_id)
+    await scenario.advance(15)
+    await queues.pause(den_id)
+    await scenario.advance(1)
+    await live_source.play(kitchen_id)
+    den_queue_id = queues.queue_id_for(den_id)
+
+    await queues.transfer_queue(den_id, kitchen_id)
+    await scenario.advance(1)
+    players = scenario.mass.players
+    session = players.audio_sources.get(kitchen_id)
+    assert session is not None
+    await players.deselect_source(
+        kitchen_id,
+        stop_playback=True,
+        provider_instance_id=INSTANCE_ID,
+        source_id=SOURCE_ID,
+        playback_session_id=session.playback_session_id,
+    )
+    await scenario.advance(1)
+    kitchen.commands.clear()
+
+    await players.cmd_play(kitchen_id)
+    await scenario.advance(1)
+
+    assert queues.queue_id_for(kitchen_id) == den_queue_id
+    assert _names(kitchen).count("play_media") == 1
+    queue = scenario.queue(kitchen_id)
+    assert queue is not None
+    assert queue.state == PlaybackState.PLAYING
+    assert queue.current_item is not None
+    assert queue.current_item.uri == TEST_TRACK_URI
+    assert 15 <= queue.elapsed_time < 17
+    await scenario.idle()

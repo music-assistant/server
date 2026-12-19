@@ -4151,13 +4151,13 @@ class PlayerQueuesController(
         # the first signals, now that both queues are complete
         self._clear(target_queue_id, skip_stop=True)
         self.signal_update(source_queue_id, items_changed=True)
-        # a player that went idle names the queue it played for a while: each player shows its
-        # own queue instead, which publishes the player at once
-        for player_id in (source_player_id, target_player_id):
-            if (player := self.mass.players.get_player(player_id)) is not None and (
-                player.active_source in (source_queue_id, target_queue_id)
-            ):
-                player.set_active_mass_source(None)
+        # a player remembers the queue it played for a while, also a former member of a group and
+        # a player that plays a live source meanwhile: it forgets the two queues and shows its own
+        # queue instead. The two players publish theirs at once
+        for player in self.mass.players.iter_players(return_disabled=True):
+            player.forget_active_mass_source(source_queue_id, target_queue_id)
+            if player.player_id in (source_player_id, target_player_id):
+                player.update_state()
 
     def _exchange_queue_settings(self, first_queue_id: str, second_queue_id: str) -> None:
         """

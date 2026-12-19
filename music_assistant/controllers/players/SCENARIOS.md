@@ -3346,3 +3346,22 @@ when the move asked for no start, and plays the music once when it did.
 - End-to-end: **possible with** two speakers in the lab that group and can not apply DSP to a
   group.
 - Proven by: `test_queue_move.py::test_a_restart_for_the_dsp_of_the_leader_does_not_start_the_music_moved_to_its_follower`
+
+### MOVE-11 · A play on a former member of a moved group does not play on the target
+
+Kitchen and Office play the music of a universal group, which moves to Den. Kitchen and Office
+stop and are on their own. For a few seconds after a stop a player still names the queue it
+played; a play on Kitchen within that time does not start Den again, but finds Kitchen's own queue
+empty.
+
+- End-to-end: **yes**. Send the play within five seconds of the move.
+- Proven by: `test_queue_move.py::test_a_play_on_a_former_member_of_a_moved_group_does_not_play_on_the_target`
+
+### MOVE-12 · A target that plays a live source during a move plays the moved music after it
+
+Kitchen plays a live source of a plugin while Den's paused music moves to it. The move starts
+nothing, so the live source plays on. Right after the live source ended, a play on Kitchen resumes
+the moved music where Den paused it, not the queue Kitchen held before the move.
+
+- End-to-end: **possible with** a plugin source (such as Spotify Connect) in the lab.
+- Proven by: `test_queue_move.py::test_a_target_that_plays_a_live_source_during_a_move_plays_the_moved_music_after_it`
