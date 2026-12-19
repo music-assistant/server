@@ -285,8 +285,8 @@ class MusicQuizPlugin(PluginProvider):
         self._upcoming_track_task: asyncio.Task[None] | None = None
         # queue item of the first round's track, staged on the playback target in the lobby
         self._staged_item_id: str | None = None
-        # the venue queue's own content from before the quiz first took it over
-        self._venue_snapshot: QueueSnapshot | None = None
+        # the venue player and its queue's own content from before the quiz first took it over
+        self._venue_snapshot: tuple[str, QueueSnapshot] | None = None
         # latest item the quiz staged or started on its playback queue; the venue queue is only
         # restored while it still holds this item, so content played there since is left alone
         self._quiz_item_id: str | None = None
@@ -1807,17 +1807,23 @@ class MusicQuizPlugin(PluginProvider):
         if session.mode != SharedPlaybackMode.VENUE:
             return
         if self._venue_snapshot is None or self._venue_played_on(session.queue_id):
-            self._venue_snapshot = self.mass.player_queues.snapshot(session.queue_id)
+            snapshot = self.mass.player_queues.snapshot(session.queue_id)
+            self._venue_snapshot = (session.player_id, snapshot)
 
     async def _restore_venue_queue(self) -> None:
         """Put the venue queue's own content back, unless something else was played there since."""
-        snapshot = self._venue_snapshot
-        played_on = snapshot is not None and self._venue_played_on(snapshot.queue_id)
+        if (venue_snapshot := self._venue_snapshot) is None:
+            self._quiz_item_id = None
+            return
+        venue_player_id, snapshot = venue_snapshot
+        # the queue the venue player holds now, not always the one the snapshot was taken from
+        queue_id = self.mass.player_queues.queue_id_for(venue_player_id)
+        played_on = self._venue_played_on(queue_id)
         self._venue_snapshot = self._quiz_item_id = None
-        if snapshot is None or played_on:
+        if played_on:
             return
         try:
-            await self.mass.player_queues.restore(snapshot.queue_id, snapshot)
+            await self.mass.player_queues.restore(queue_id, snapshot)
         except Exception as err:  # noqa: BLE001 - player code, cleanup must carry on
             self.logger.warning("Could not restore the queue of the Music Quiz venue: %s", err)
 
