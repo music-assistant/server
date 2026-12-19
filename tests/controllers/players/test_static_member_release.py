@@ -391,10 +391,10 @@ async def test_static_member_release_restarts_nothing_beyond_the_user(
     restarts: list[str | None] = []
     resume_after_dsp_change = controller._resume_queue_after_dsp_change
 
-    async def _record_restart(queue_id: str) -> None:
+    async def _record_restart(queue_id: str, restarted: asyncio.Future[float]) -> None:
         user = get_current_user()
         restarts.append(user.username if user else None)
-        await resume_after_dsp_change(queue_id)
+        await resume_after_dsp_change(queue_id, restarted)
 
     controller._resume_queue_after_dsp_change = _record_restart  # type: ignore[method-assign]
     queues._play_index = AsyncMock()  # type: ignore[method-assign]

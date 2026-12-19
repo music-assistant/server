@@ -499,7 +499,10 @@ class LiveSources:
             audio_bytes = _pcm_passthrough_stream(audio_input, output_format)
         else:
             audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
-                audio_input, output_plan, get_output_plan
+                audio_input,
+                output_plan,
+                get_output_plan,
+                heard_at=partial(self.streams._heard_at, player, None),
             )
             audio_bytes = get_ffmpeg_stream(
                 audio_input=audio_input,
