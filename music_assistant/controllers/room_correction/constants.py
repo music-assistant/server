@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 ROOM_CORRECTION_DIRNAME: Final = "room_correction"
 SESSIONS_DIRNAME: Final = "sessions"
+CALIBRATIONS_DIRNAME: Final = "calibrations"
 PROFILES_DIRNAME: Final = "profiles"
 PROFILE_FILENAME: Final = "profile.json"
 # the taps a profile plays, at the rate they were designed at
@@ -30,6 +31,9 @@ ROOM_FORMAT_VERSION: Final = 1
 PROFILE_FORMAT_VERSION: Final = 1
 # edit sessions design and preview in a folder of their own under the cache
 EDITS_DIRNAME: Final = "edits"
+# a calibration file with a point per Hz stays far below this
+CALIBRATION_MAX_CHARS: Final = 1_000_000
+CALIBRATION_NAME_MAX_CHARS: Final = 100
 
 # the client pushes microphone audio here, on the authenticated webserver
 CAPTURE_ROUTE: Final = "/room_correction/capture"
@@ -186,6 +190,7 @@ ERROR_MESSAGES: Final[dict[ErrorCode, str]] = {
     ErrorCode.UNKNOWN_VARIANT: "This room correction version is not offered.",
     ErrorCode.TOO_FEW_SPOTS: "Measure at least one spot first.",
     ErrorCode.SESSION_EXISTS: "This player already has a room correction measurement.",
+    ErrorCode.INVALID_CALIBRATION: "The microphone calibration file cannot be read.",
     ErrorCode.NO_PAIR_CANCEL: "The speaker pair has no bass mode it can cancel.",
     ErrorCode.NOT_ADJUSTABLE: "This room correction profile cannot be changed.",
     ErrorCode.UNSAVED_RESULT: "Save or discard the unsaved measurement of this player first.",
