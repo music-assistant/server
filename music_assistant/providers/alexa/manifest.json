@@ -1,5 +1,5 @@
 {
-  "stage": "experimental",
+  "stage": "deprecated",
   "type": "player",
   "domain": "alexa",
   "name": "Alexa",
