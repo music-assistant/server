@@ -561,6 +561,26 @@ class MusicCastPlayer(PlayerProtocol):
                     )
                 )
 
+        if (signal_info := zone_data.signal_info) is not None:
+            self._attr_options.append(
+                PlayerOption(
+                    key="audio_input_format",
+                    translation_key="audio_input_format",
+                    name="Audio input format",
+                    type=PlayerOptionType.STRING,
+                    value=", ".join(
+                        x
+                        for x in (
+                            signal_info.format,
+                            signal_info.sample_rate,
+                            signal_info.bit_depth,
+                        )
+                        if x
+                    ),
+                    read_only=True,
+                )
+            )
+
         if update_state:
             self.update_state()
 
