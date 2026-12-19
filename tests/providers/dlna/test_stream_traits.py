@@ -25,3 +25,10 @@ def test_a_renderer_defaults_to_lossless_uncompressed() -> None:
     player = DLNAPlayer.__new__(DLNAPlayer)
 
     assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+
+def test_a_renderer_shows_the_titles_in_a_stream() -> None:
+    """A radio station carries its titles for a renderer that asks for them (Icy-MetaData: 1)."""
+    player = DLNAPlayer.__new__(DLNAPlayer)
+
+    assert player.shows_stream_titles is True

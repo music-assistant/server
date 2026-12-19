@@ -131,6 +131,11 @@ class DLNAPlayer(PlayerProtocol):
         return self.device is not None and self.device.can_seek_rel_time
 
     @property
+    def shows_stream_titles(self) -> bool:
+        """Return True: a renderer that asks for the titles in a radio stream shows them."""
+        return True
+
+    @property
     def requires_complete_files(self) -> bool:
         """Return whether the renderer needs every file to reach the length it declared."""
         # a LinkPlay renderer takes a file that ends early as the end of the track and plays on
