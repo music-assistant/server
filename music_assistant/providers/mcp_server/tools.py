@@ -264,7 +264,7 @@ async def search_history_candidates(
     Results follow the input order. Each result contains compact tracks, or is null when no
     candidate was found in incomplete results. Candidate lists may be incomplete, and a single
     candidate is not proof of identity. For imports, use a provider mapping whose item_id
-    matches the track's item_id.
+    matches the track's item_id. Candidates are temporary; search again if one is unavailable.
     Unmatched tracks may be searched by artist and title when an artist search may be truncated.
 
     :param titles: Track titles.
@@ -295,24 +295,19 @@ async def import_track_play(
     dry_run: bool = True,
     allow_duplicate: bool = False,
     provider: str = "library",
-    search_artist: str | None = None,
-    search_title: str | None = None,
-    fallback_title: str | None = None,
 ) -> dict[str, str]:
     """
     Preview or import one historical play of a library or provider track.
 
     An exact track and timestamp match is reported as a possible duplicate. Other duplicates
-    cannot be detected automatically.
+    cannot be detected automatically. Provider tracks must come from a recent candidate search;
+    search again if the candidate is unavailable.
 
     :param track_id: Track ID on the selected provider.
     :param played_at: The play time in Unix seconds.
     :param dry_run: Preview without changing history; defaults to True.
     :param allow_duplicate: Import a possible duplicate after explicit user approval.
     :param provider: Provider instance or domain, or ``library`` for a library track.
-    :param search_artist: Artist from a prior candidate search, required for provider imports.
-    :param search_title: Title from a prior single-track search, if applicable.
-    :param fallback_title: Title for a prior automatic fallback search, if applicable.
     """
     return {
         "status": await mass.statistics.import_track_play(
@@ -321,9 +316,6 @@ async def import_track_play(
             dry_run=dry_run,
             allow_duplicate=allow_duplicate,
             provider=provider,
-            search_artist=search_artist,
-            search_title=search_title,
-            fallback_title=fallback_title,
         )
     }
 
