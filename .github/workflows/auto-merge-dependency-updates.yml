@@ -1,5 +1,5 @@
 # Auto approve and merge dependency update PRs
-# for the frontend and models packages.
+# for the frontend and models packages and the base image.
 
 name: Auto-merge dependency updates
 
@@ -8,6 +8,8 @@ on:
     types: [opened, synchronize, reopened]
     branches:
       - dev
+      # only base image bumps, from the Refresh base images workflow
+      - stable
   push:
     branches:
       - dev
@@ -36,10 +38,12 @@ jobs:
     if: |
       github.event_name == 'pull_request' && (
         startsWith(github.event.pull_request.head.ref, 'auto-update-frontend-') ||
-        startsWith(github.event.pull_request.head.ref, 'auto-update-models-')
+        startsWith(github.event.pull_request.head.ref, 'auto-update-models-') ||
+        startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-')
       )
 
     permissions:
+      checks: read
       contents: write
       pull-requests: write
 
@@ -91,8 +95,16 @@ jobs:
             exit 1
           fi
 
-          if [[ "$BRANCH" != auto-update-frontend-* && "$BRANCH" != auto-update-models-* ]]; then
+          if [[ "$BRANCH" == auto-update-base-image-* ]]; then
+            if [[ "$BRANCH" != "auto-update-base-image-$BASE_BRANCH-"* ]]; then
+              echo "❌ Base image branch $BRANCH does not target $BASE_BRANCH"
+              exit 1
+            fi
+          elif [[ "$BRANCH" != auto-update-frontend-* && "$BRANCH" != auto-update-models-* ]]; then
             echo "❌ Branch name does not match expected pattern: $BRANCH"
+            exit 1
+          elif [ "$BASE_BRANCH" != "dev" ]; then
+            echo "❌ Package updates only go into dev, not $BASE_BRANCH"
             exit 1
           fi
 
@@ -103,6 +115,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
 
       # NOTE: The PR is intentionally never checked out. All validation below
       # uses the GitHub API, so no untrusted code ever reaches this privileged
@@ -160,6 +173,7 @@ jobs:
 
       # Security check 5: Verify only dependency files were changed
       - name: Verify only dependency files were changed
+        if: ${{ !startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-') }}
         run: |
           # Only pyproject.toml and requirements_all.txt should be modified
           CHANGED_FILES=$(gh api "/repos/${{ github.repository }}/pulls/${{ steps.pr.outputs.number }}/files" --paginate --jq '.[].filename')
@@ -186,6 +200,7 @@ jobs:
 
       # Security check 6: Verify changes are only version bumps
       - name: Verify changes are version bumps
+        if: ${{ !startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-') }}
         run: |
           DIFF=$(gh pr diff "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}")
 
@@ -216,6 +231,7 @@ jobs:
 
       - name: Determine bumped package
         id: package
+        if: ${{ !startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-') }}
         run: |
           # Extract the package name and version from the added lines of the diff
           DIFF=$(gh pr diff "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" | grep '^+' || true)
@@ -326,12 +342,88 @@ jobs:
           echo "  - The version number in the PR is incorrect"
           exit 1
 
+      # Security check 8: A base image bump moves only the pin in the Dockerfile, to a later
+      # patch of the same X.Y that the Refresh base images workflow has already pushed.
+      - name: Verify base image bump
+        if: startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          CHANGED_FILES=$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')
+          if [ "$CHANGED_FILES" != "Dockerfile" ]; then
+            echo "❌ Only the Dockerfile may change, found:"
+            echo "$CHANGED_FILES"
+            exit 1
+          fi
+
+          DIFF_LINES=$(gh pr diff "$PR_NUMBER" -R "$REPOSITORY" \
+            | grep -E '^[+-]' \
+            | grep -vE '^(\+\+\+|---)' \
+            || true)
+          OLD_PATTERN='^-ARG BASE_IMAGE_VERSION=([0-9]+\.[0-9]+)\.([0-9]+)$'
+          NEW_PATTERN='^\+ARG BASE_IMAGE_VERSION=([0-9]+\.[0-9]+)\.([0-9]+)$'
+          if [ "$(wc -l <<< "$DIFF_LINES")" -ne 2 ] || \
+             ! [[ "$(head -n 1 <<< "$DIFF_LINES")" =~ $OLD_PATTERN ]]; then
+            echo "❌ The diff is not a single base image pin change:"
+            echo "$DIFF_LINES"
+            exit 1
+          fi
+          OLD_MINOR=${BASH_REMATCH[1]}
+          OLD_PATCH=${BASH_REMATCH[2]}
+          if ! [[ "$(tail -n 1 <<< "$DIFF_LINES")" =~ $NEW_PATTERN ]] || \
+             [ "${BASH_REMATCH[1]}" != "$OLD_MINOR" ] || \
+             [ "${BASH_REMATCH[2]}" -le "$OLD_PATCH" ]; then
+            echo "❌ The new pin is not a later patch of $OLD_MINOR:"
+            echo "$DIFF_LINES"
+            exit 1
+          fi
+          VERSION="$OLD_MINOR.${BASH_REMATCH[2]}"
+
+          if [ "$BRANCH" != "auto-update-base-image-$BASE_BRANCH-$VERSION" ]; then
+            echo "❌ Branch $BRANCH does not match the new pin $VERSION"
+            exit 1
+          fi
+          if ! docker buildx imagetools inspect "ghcr.io/music-assistant/base:$VERSION" > /dev/null; then
+            echo "❌ Base image $VERSION does not exist"
+            exit 1
+          fi
+          echo "✅ The pin moves to the existing base image $VERSION"
+
       # All security checks passed - approve the PR
       - name: Auto-approve PR
         run: |
           gh pr review "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" --approve --body "✅ Automated dependency update - all security checks passed"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # stable has no required checks or merge queue, so this waits for the tests itself
+      - name: Wait for the tests on stable
+        if: github.event.pull_request.base.ref == 'stable'
+        timeout-minutes: 120
+        env:
+          # not the merge token: an App token expires after an hour
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for CHECK in lint test; do
+            while true; do
+              RESULT=$(gh api "repos/$REPOSITORY/commits/$HEAD_SHA/check-runs?check_name=$CHECK" \
+                --jq '.check_runs | sort_by(.started_at) | last | "\(.status) \(.conclusion)"')
+              case "$RESULT" in
+                "completed success") break ;;
+                completed*)
+                  echo "❌ $CHECK ended as $RESULT"
+                  exit 1
+                  ;;
+              esac
+              sleep 60
+            done
+          done
 
       # Enqueue with the App token: GitHub never triggers workflows for events caused by
       # GITHUB_TOKEN, so neither the queue's checks nor the discover-stale job below would run.
@@ -359,13 +451,24 @@ jobs:
 
       # The merge queue sets the merge method, and --auto enqueues once required checks pass
       - name: Add to merge queue
+        if: github.event.pull_request.base.ref == 'dev'
         run: |
           gh pr merge "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" --auto
         env:
           GH_TOKEN: ${{ steps.merge_token.outputs.token }}
 
+      - name: Merge into stable
+        if: github.event.pull_request.base.ref == 'stable'
+        env:
+          GH_TOKEN: ${{ steps.merge_token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr merge "$PR_NUMBER" -R "$REPOSITORY" --squash --match-head-commit "$HEAD_SHA"
+
       - name: Comment on success
-        if: success()
+        if: success() && github.event.pull_request.base.ref == 'dev'
         run: |
           gh pr comment "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" --body "🤖 This PR has been automatically approved and will be added to the merge queue once all checks pass."
         env:

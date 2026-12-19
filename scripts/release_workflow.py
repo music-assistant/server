@@ -49,6 +49,15 @@ PROVIDERS_PATH = "music_assistant/providers"
 # which a server only loads in dev mode
 PROVIDER_MANIFEST_PATTERN = re.compile(rf"^{PROVIDERS_PATH}/(?P<domain>[^/_][^/]*)/manifest\.json$")
 FRONTEND_VERSION_PATTERN = re.compile(r"^(?P<base>\d+(?:\.\d+)+)(?:\.post(?P<post>\d+))?$")
+BASE_IMAGE_PIN_DIFF_PATTERN = re.compile(
+    r"diff --git a/Dockerfile b/Dockerfile\n"
+    r"index [0-9a-f]+\.\.[0-9a-f]+ \d+\n"
+    r"--- a/Dockerfile\n"
+    r"\+\+\+ b/Dockerfile\n"
+    r"@@ .* @@.*\n"
+    r"-ARG BASE_IMAGE_VERSION=.*\n"
+    r"\+ARG BASE_IMAGE_VERSION=.*"
+)
 RELEASE_URL = "https://github.com/music-assistant/server/releases/tag/{version}"
 PULL_REQUEST_URL = "https://github.com/music-assistant/server/pull/{number}"
 WEBSITE_URL = "https://www.music-assistant.io"
@@ -175,6 +184,15 @@ class GitRepository:
         )
         return output.splitlines()
 
+    def diff(self, since: str, source_sha: str) -> str:
+        """
+        Return the zero-context patch from an earlier commit to the source commit.
+
+        :param since: Tag or commit to compare with.
+        :param source_sha: Exact release source commit.
+        """
+        return self._run("diff-tree", "-p", "--unified=0", since, source_sha)
+
     def _run(self, *args: str) -> str:
         result = self._run_result(*args)
         if result.returncode:
@@ -250,8 +268,11 @@ def resolve_release_source(
         if repository.is_ancestor(source_sha, stable_sha):
             return ReleaseSource(source_sha, stable_sha=None)
         previous_stable = previous_release_tag(repository, channel, version)
-        if previous_stable is not None and (
-            unreleased := repository.commits_since(previous_stable, stable_sha)
+        if (
+            previous_stable is not None
+            and (unreleased := repository.commits_since(previous_stable, stable_sha))
+            # a moved base image pin may go: the new line brings its own
+            and not _changes_only_base_image_pin(repository.diff(previous_stable, stable_sha))
         ):
             msg = (
                 f"stable has {unreleased} commit(s) after {previous_stable} that no release "
@@ -822,6 +843,11 @@ def _newest_rc_tag(repository: GitRepository, version: str) -> str:
     if not rc_tags:
         raise ReleaseWorkflowError(f"{version} ships from an RC: cut {version}rc1 first")
     return max(rc_tags, key=_release_version_key)
+
+
+def _changes_only_base_image_pin(diff: str) -> bool:
+    """Return whether a zero-context diff changes nothing but the Dockerfile's base image pin."""
+    return not diff or BASE_IMAGE_PIN_DIFF_PATTERN.fullmatch(diff) is not None
 
 
 def _next_stable(latest_stable: str | None) -> str:
