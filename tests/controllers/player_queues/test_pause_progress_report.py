@@ -140,7 +140,11 @@ async def test_pause_keeps_the_last_played_position(
         ctrl._queue_data["target"] = PlayerQueueData(queue=target)
         ctrl.mass.players.get_player = Mock(  # type: ignore[method-assign]
             return_value=SimpleNamespace(
-                type=PlayerType.PLAYER, active_group=None, synced_to=None, active_source=None
+                type=PlayerType.PLAYER,
+                active_group=None,
+                synced_to=None,
+                active_source=None,
+                fake_paused=False,
             )
         )
         ctrl.stop = AsyncMock()  # type: ignore[method-assign]

@@ -487,7 +487,11 @@ async def test_transfer_keeps_the_play_next_picks() -> None:
     ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
     ctrl.mass.players.get_player = Mock(  # type: ignore[method-assign]
         return_value=SimpleNamespace(
-            type=PlayerType.PLAYER, active_group=None, synced_to=None, active_source=None
+            type=PlayerType.PLAYER,
+            active_group=None,
+            synced_to=None,
+            active_source=None,
+            fake_paused=False,
         )
     )
     ctrl.stop = AsyncMock()  # type: ignore[method-assign]
