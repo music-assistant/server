@@ -337,7 +337,8 @@ async def test_a_listener_sees_both_queues_complete_at_the_first_event_of_a_move
     A listener inside the server reads both players' queues as they end up, from the first event.
 
     Den plays with repeat on, Kitchen had shuffle on. At the first queue event that shows
-    the swap, both queues already hold their final content and play settings.
+    the swap, both queues already hold their final content and play settings, and the last item
+    a client can no longer move.
     """
     _den, den_id, _kitchen, kitchen_id = await _two_speakers(scenario)
     queues = scenario.mass.player_queues
@@ -358,6 +359,7 @@ async def test_a_listener_sees_both_queues_complete_at_the_first_event_of_a_move
                 queue.repeat_mode,
                 queue.shuffle_enabled,
                 queue.display_name,
+                queue.last_locked_index,
             ]
         return tuple(state)
 
@@ -373,8 +375,15 @@ async def test_a_listener_sees_both_queues_complete_at_the_first_event_of_a_move
     swapped = [state for state in seen if state[0] == den_queue_id]
     assert swapped
     assert swapped[0] == _both_queues()
-    assert swapped[0][2:7] == ([TEST_TRACK_URI], TEST_TRACK_URI, RepeatMode.ALL, False, "Kitchen")
-    assert swapped[0][7:] == ([], None, RepeatMode.ALL, False, "Den")
+    assert swapped[0][2:8] == (
+        [TEST_TRACK_URI],
+        TEST_TRACK_URI,
+        RepeatMode.ALL,
+        False,
+        "Kitchen",
+        0,
+    )
+    assert swapped[0][8:] == ([], None, RepeatMode.ALL, False, "Den", None)
 
 
 async def test_each_player_names_its_own_queue_as_its_source_after_a_move(

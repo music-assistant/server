@@ -3322,7 +3322,8 @@ nothing of Kitchen's track to follow up on.
 
 Den plays with repeat on, and Kitchen had shuffle on. A listener inside the server reads both
 players' queues at every queue event. At the first event that shows the swap, both queues already
-hold their final content, current track, repeat, shuffle and name.
+hold their final content, current track, repeat, shuffle and name, and the last item a client can
+no longer move.
 
 - End-to-end: **no**: it reads the server from the inside, at each event.
 - Proven by: `test_queue_move.py::test_a_listener_sees_both_queues_complete_at_the_first_event_of_a_move`

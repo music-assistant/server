@@ -4148,6 +4148,7 @@ class PlayerQueuesController(
             )
             queue.smart_fades_active = self.mass.streams.is_smart_fades_active(queue)
             queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
+            queue.last_locked_index = self._locked_index(queue.queue_id)
         # the first signals, now that both queues are complete
         self._clear(target_queue_id, skip_stop=True)
         self.signal_update(source_queue_id, items_changed=True)
