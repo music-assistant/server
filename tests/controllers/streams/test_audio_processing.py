@@ -333,6 +333,40 @@ def test_an_output_with_a_hidden_transform_is_not_bit_perfect(alters_audio: bool
     assert chain.outputs[0].fidelity.bit_perfect is not alters_audio
 
 
+@pytest.mark.parametrize(("loudness_bass_db", "bit_perfect"), [(None, True), (0.0, False)])
+def test_an_output_that_plays_loudness_is_not_bit_perfect(
+    loudness_bass_db: float | None, bit_perfect: bool
+) -> None:
+    """Loudness alters the samples also at no boost, though it is not one of the DSP filters."""
+    manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    headroom = codec_audio_format(ContentType.PCM_F32LE, 44100, 32)
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=headroom,
+        pcm_format=headroom,
+        normalization=None,
+        playback_speed=1.0,
+    )
+    lossless_plan.input_format = headroom
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    lossless_plan.output_details.dsp = AudioDSPDetails(
+        state=DSPState.ENABLED, loudness_bass_db=loudness_bass_db
+    )
+    manager.update_output(
+        "player-1",
+        lossless_plan,
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
+
+
 def test_shared_output_destinations_are_registered_atomically() -> None:
     """One shared output publishes all destinations in a single queue update."""
     manager, mass, _queue_data, streamdetails, output_plan, _lossy_plan = _manager_context()
