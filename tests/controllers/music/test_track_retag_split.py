@@ -33,7 +33,7 @@ RECORDING_B = "9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c33"
 class _FilesStub(MusicProvider):
     """A music provider whose library holds the given files, its own unless told otherwise."""
 
-    def __init__(self, mass: MusicAssistant, streaming: bool) -> None:
+    def __init__(self, mass: MusicAssistant, streaming: bool, instance: str = INSTANCE) -> None:
         manifest = ProviderManifest(
             type=ProviderType.MUSIC,
             domain="opensubsonic",
@@ -45,7 +45,7 @@ class _FilesStub(MusicProvider):
             values={},
             type=ProviderType.MUSIC,
             domain="opensubsonic",
-            instance_id=INSTANCE,
+            instance_id=instance,
             name="OpenSubsonic",
         )
         self._streaming = streaming
@@ -159,6 +159,9 @@ async def test_sync_splits_a_retagged_file(mass: MusicAssistant) -> None:
     assert by_file["file-1"].item_id == shared.item_id
     assert _file_ids(by_file["file-2"]) == {"file-2"}
     assert _recording_ids(by_file["file-2"]) == {RECORDING_B}
+    # the kept file is back at its own position, not at the one the merge stored
+    assert by_file["file-1"].track_number == 1
+    assert by_file["file-2"].track_number == 2
 
     # the next sync finds every file on its own track and changes nothing
     await _sync(mass, {1: RECORDING_A, 2: RECORDING_B})
@@ -200,3 +203,29 @@ async def test_sync_keeps_a_retagged_file_that_has_its_track_alone(mass: MusicAs
     (after,) = await _library_tracks(mass)
     assert after.item_id == before.item_id
     assert _file_ids(after) == {"file-1"}
+
+
+async def test_sync_keeps_a_lone_file_that_shares_its_track_with_a_streaming_match(
+    mass: MusicAssistant,
+) -> None:
+    """A streaming match is no other file: the lone own file keeps its track when retagged."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    mass._providers["spotify--test"] = _FilesStub(mass, streaming=True, instance="spotify--test")
+    await _sync(mass, {1: RECORDING_A})
+    (before,) = await _library_tracks(mass)
+    await mass.music.tracks.set_provider_mappings(
+        before.item_id,
+        {
+            ProviderMapping(
+                item_id="spotify-1",
+                provider_domain="opensubsonic",
+                provider_instance="spotify--test",
+            )
+        },
+    )
+
+    await _sync(mass, {1: RECORDING_B})
+
+    (after,) = await _library_tracks(mass)
+    assert after.item_id == before.item_id
+    assert _file_ids(after) == {"file-1", "spotify-1"}

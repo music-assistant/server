@@ -1011,7 +1011,14 @@ class TracksController(MediaControllerBase[Track]):
         shared_keys = {
             (x.provider_instance, x.item_id) for x in sync_details.provider_mappings
         } & own_keys
-        if not shared_keys or len(sync_details.provider_mappings) == len(shared_keys):
+        # a streaming match is no file of its own: a lone file stays with it
+        kept_files = [
+            x
+            for x in sync_details.provider_mappings
+            if (x.provider_instance, x.item_id) not in shared_keys
+            and self._serves_own_files(x.provider_instance)
+        ]
+        if not shared_keys or not kept_files:
             return False
         prov_recordings = self._recording_ids(prov_track)
         if not prov_recordings or not sync_details.recording_ids:
@@ -1028,6 +1035,20 @@ class TracksController(MediaControllerBase[Track]):
                 sync_details.item_id,
             )
             await self.remove_provider_mapping(sync_details.item_id, instance, file_id)
+        # the merge stored the detached file's position on the track, put the kept file's back
+        if len(kept_files) == 1:
+            kept = await self.get_provider_item(
+                kept_files[0].item_id, kept_files[0].provider_instance
+            )
+            if kept.album:
+                await self._set_track_album(
+                    db_id=int(sync_details.item_id),
+                    album=kept.album,
+                    disc_number=kept.disc_number,
+                    track_number=kept.track_number,
+                    disc_subtitle=kept.disc_subtitle,
+                    overwrite=True,
+                )
         return True
 
     async def get_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
@@ -2293,7 +2314,7 @@ class TracksController(MediaControllerBase[Track]):
             ) AS has_artists
             , (
                 SELECT JSON_GROUP_ARRAY(external_id_lookup.external_id)
-                FROM external_id_lookup
+                FROM external_id_lookup INDEXED BY external_id_lookup_item_id_idx
                 WHERE external_id_lookup.media_type = 'track'
                 AND external_id_lookup.item_id = tracks.item_id
                 AND external_id_lookup.external_id_type = :recording_id_type
