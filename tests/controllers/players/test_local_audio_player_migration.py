@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from music_assistant.constants import (
+    CONF_DSP_GAINS_MIGRATED,
     CONF_EXPOSE_PLAYER_TO_HA,
     CONF_HIDE_IN_UI,
     CONF_PLAYER_DSP,
@@ -21,6 +22,7 @@ UNIVERSAL_ID = "upaabbccdd11223344556677889900aabb"
 def _make_data() -> dict[str, Any]:
     """Build a settings dict as persisted by the previous local_audio setup."""
     return {
+        CONF_DSP_GAINS_MIGRATED: True,
         CONF_PLAYERS: {
             DEVICE_UUID: {
                 "player_id": DEVICE_UUID,
