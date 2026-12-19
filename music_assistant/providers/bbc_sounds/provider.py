@@ -292,9 +292,7 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
 
         if media_types is None or MediaType.PODCAST in media_types:
             podcasts = [await self.adaptor.new_object(show) for show in search_result.shows]
-            results.podcasts = [
-                podcast for podcast in podcasts if isinstance(podcast, (Podcast, RadioShow))
-            ]
+            results.podcasts = [podcast for podcast in podcasts if isinstance(podcast, Podcast)]
 
         return results
 
