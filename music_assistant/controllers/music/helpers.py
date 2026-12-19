@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from datetime import datetime
@@ -24,6 +25,8 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.media_items.metadata import LifeSpan
 from music_assistant_models.unique_list import UniqueList
+from num2words import num2words
+from rapidfuzz import fuzz, process, utils
 
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.external_ids import is_valid_isrc
@@ -46,6 +49,7 @@ if TYPE_CHECKING:
 # the trigram tokenizer of the FTS5 search index cannot match
 # search terms shorter than 3 characters
 MIN_FTS_TERM_LENGTH: Final[int] = 3
+MAX_FUZZY_SEARCH_CANDIDATES: Final[int] = 500
 
 _GENRE_LOOKUP_TABLE: Final[str] = "temp.genre_lookup"
 # the TEMP table is shared by everything on the library connection, so one user at a time
@@ -128,6 +132,243 @@ def search_name_match_clause(
         f"{db_table}.item_id IN "
         f"(SELECT rowid FROM {db_table}_fts WHERE {db_table}_fts MATCH :{param_name})"
     )
+
+
+_NUMBER_WORD_TENS = ("twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_NUMBER_WORD_UNITS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+_NUMBER_WORD_TENS_PATTERN = "|".join(_NUMBER_WORD_TENS)
+_NUMBER_WORD_UNITS_PATTERN = "|".join(_NUMBER_WORD_UNITS)
+_NUMBER_WORD_TOKENS = (
+    "zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|"
+    "fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|"
+    "eighty|ninety|hundred|thousand|million|billion|trillion|and"
+)
+_NUMBER_WORD_COMPONENT = (
+    rf"(?:(?:{_NUMBER_WORD_TENS_PATTERN})(?:{_NUMBER_WORD_UNITS_PATTERN})?|{_NUMBER_WORD_TOKENS})"
+)
+_NUMBER_WORD_PATTERN = re.compile(
+    rf"\b{_NUMBER_WORD_COMPONENT}(?:[\s-]+{_NUMBER_WORD_COMPONENT})*\b",
+    re.IGNORECASE,
+)
+_NUMBER_WORD_VALUES = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_NUMBER_WORD_SCALES = {
+    "thousand": 1_000,
+    "million": 1_000_000,
+    "billion": 1_000_000_000,
+    "trillion": 1_000_000_000_000,
+}
+
+
+def fuzzy_search_clause(
+    db_table: str,
+    search_terms: list[str],
+    query_params: dict[str, Any],
+    candidate_filter_parts: list[str] | None = None,
+) -> str | None:
+    """Return an overlap-filtered FTS candidate condition for fuzzy library matching."""
+    clauses: list[str] = []
+    for term_index, search_term in enumerate(search_terms):
+        normalized_term = create_safe_string(search_term, True, True)
+        if len(normalized_term) < MIN_FTS_TERM_LENGTH:
+            if normalized_term.isdigit():
+                like_clause = search_name_match_clause(
+                    db_table, normalized_term, f"fuzzy_{term_index}_short", query_params
+                )
+                candidate_filters = " AND ".join(candidate_filter_parts or [])
+                if candidate_filters:
+                    candidate_filters = f" AND ({candidate_filters})"
+                clauses.append(
+                    f"{db_table}.item_id IN (SELECT {db_table}.item_id FROM {db_table} "
+                    f"WHERE {like_clause}{candidate_filters} "
+                    f"LIMIT {MAX_FUZZY_SEARCH_CANDIDATES})"
+                )
+            continue
+        trigrams = list(
+            dict.fromkeys(
+                normalized_term[index : index + 3] for index in range(len(normalized_term) - 2)
+            )
+        )
+        param_prefix = f"fuzzy_{term_index}"
+        query_params[f"{param_prefix}_fts"] = " OR ".join(f'"{gram}"' for gram in trigrams)
+        query_params.update(
+            {f"{param_prefix}_gram_{index}": gram for index, gram in enumerate(trigrams)}
+        )
+        overlap_terms = [
+            f"(instr({db_table}_fts.search_name, :{param_prefix}_gram_{index}) > 0)"
+            for index in range(len(trigrams))
+        ]
+        overlap_score = " + ".join(overlap_terms)
+        minimum_overlap = max(1, (len(trigrams) + 2) // 3)
+        candidate_filters = " AND ".join(candidate_filter_parts or [])
+        if candidate_filters:
+            candidate_filters = f" AND ({candidate_filters})"
+        clauses.append(
+            f"{db_table}.item_id IN (SELECT {db_table}_fts.rowid FROM {db_table}_fts "
+            f"JOIN {db_table} ON {db_table}.item_id = {db_table}_fts.rowid "
+            f"WHERE {db_table}_fts MATCH :{param_prefix}_fts "
+            f"AND ({overlap_score}) >= {minimum_overlap}{candidate_filters} "
+            f"ORDER BY ({overlap_score}) DESC, {db_table}_fts.rowid "
+            f"LIMIT {MAX_FUZZY_SEARCH_CANDIDATES})"
+        )
+    return f"({' OR '.join(clauses)})" if clauses else None
+
+
+def fuzzy_search_items(
+    search_query: str,
+    items: Sequence[MediaItemType],
+    limit: int,
+    *,
+    normalize_numbers: bool = False,
+    whole_name_match: bool = False,
+    score_cutoff: int = 80,
+) -> list[MediaItemType]:
+    """Return fuzzy matches sorted by RapidFuzz score, subject to the per-type limit."""
+    if not items or limit <= 0:
+        return []
+    query = normalize_number_words(search_query) if normalize_numbers else search_query
+    item_names = [
+        normalize_number_words(item.name) if normalize_numbers else item.name for item in items
+    ]
+    matches = process.extract(
+        query,
+        item_names,
+        scorer=fuzz.ratio if whole_name_match else fuzz.WRatio,
+        processor=utils.default_process,
+        score_cutoff=score_cutoff,
+        limit=limit,
+    )
+    return [items[index] for _, _, index in matches]
+
+
+def normalize_number_words(value: str) -> str:
+    """Normalize spoken number words as a sequence of digits."""
+
+    def replace_number_words(match: re.Match[str]) -> str:
+        number_words = []
+        for word in re.split(r"[\s-]+", match.group().casefold()):
+            if word == "and":
+                continue
+            if word in _NUMBER_WORD_VALUES or word in _NUMBER_WORD_SCALES or word == "hundred":
+                number_words.append(word)
+                continue
+            for tens in _NUMBER_WORD_TENS:
+                unit = word.removeprefix(tens)
+                if unit in _NUMBER_WORD_UNITS:
+                    number_words.extend((tens, unit))
+                    break
+            else:
+                return match.group()
+        if not number_words:
+            return match.group()
+
+        def normalize_group(words: list[str]) -> str:
+            has_hundred = "hundred" in words
+            values: list[int] = []
+            index = 0
+            while index < len(words):
+                word = words[index]
+                if word == "hundred":
+                    values.append(-1)
+                    index += 1
+                    continue
+                number = _NUMBER_WORD_VALUES[word]
+                if (
+                    number in range(20, 100, 10)
+                    and index + 1 < len(words)
+                    and 0 <= _NUMBER_WORD_VALUES.get(words[index + 1], -1) < 10
+                ):
+                    number += _NUMBER_WORD_VALUES[words[index + 1]]
+                    index += 1
+                values.append(number)
+                index += 1
+
+            if not has_hundred:
+                return "".join(str(number) for number in values) or "0"
+
+            group_value = 0
+            for number in values:
+                if number == -1:
+                    group_value = max(group_value, 1) * 100
+                else:
+                    group_value += number
+            return str(group_value)
+
+        if not any(word in _NUMBER_WORD_SCALES or word == "hundred" for word in number_words):
+            return normalize_group(number_words)
+
+        total = 0
+        group_words: list[str] = []
+        has_scale = False
+        for word in number_words:
+            if word not in _NUMBER_WORD_SCALES:
+                group_words.append(word)
+                continue
+            total += int(normalize_group(group_words or ["one"])) * _NUMBER_WORD_SCALES[word]
+            group_words = []
+            has_scale = True
+        if (
+            has_scale
+            and len(group_words) > 1
+            and all(word == "zero" or word in _NUMBER_WORD_UNITS for word in group_words)
+        ):
+            return f"{total}{''.join(str(_NUMBER_WORD_VALUES[word]) for word in group_words)}"
+        return str(total + int(normalize_group(group_words)))
+
+    return _NUMBER_WORD_PATTERN.sub(replace_number_words, value)
+
+
+def number_search_variants(value: str) -> list[str]:
+    """Return distinct English word and digit variants of a search query."""
+    variants: set[str] = set()
+    normalized = normalize_number_words(value)
+    if normalized.casefold() != value.casefold():
+        variants.add(normalized)
+    if not re.search(r"\d+", value):
+        return sorted(variants)
+
+    def replace_numbers(*, colloquial: bool) -> str:
+        def replace_number(match: re.Match[str]) -> str:
+            number = int(match.group())
+            if colloquial and 100 < number < 1000 and number % 100:
+                hundreds, remainder = divmod(number, 100)
+                return f"{num2words(hundreds, lang='en')} {num2words(remainder, lang='en')}"
+            return str(num2words(number, lang="en"))
+
+        return re.sub(r"\d+", replace_number, value)
+
+    for variant in (replace_numbers(colloquial=False), replace_numbers(colloquial=True)):
+        if variant.casefold() != value.casefold():
+            variants.add(variant)
+    return sorted(variants)
 
 
 def copy_search_providers(
