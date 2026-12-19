@@ -28,7 +28,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_PASSWORD, CONF_PORT
+from music_assistant.constants import CONF_PASSWORD, CONF_PORT, DB_TABLE_PROVIDER_MAPPINGS
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.process import open_in_thread
 from music_assistant.helpers.security import open_real_path
@@ -81,6 +81,8 @@ class MPDLibraryProvider(MusicProvider):
     _watch_task: asyncio.Task[None] | None
     _pending_sync_types: set[MediaType]
     _synced_db_update: str | None
+    # the Last-Modified of each song as the library stores it, while a track sync runs
+    _stored_song_versions: dict[str, str | None] | None
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -93,6 +95,7 @@ class MPDLibraryProvider(MusicProvider):
         self._watch_task = None
         self._pending_sync_types = set()
         self._synced_db_update = None
+        self._stored_song_versions = None
         self._music_directory = None
         self._real_music_directory = None
         self._http_base_url = None
@@ -138,9 +141,13 @@ class MPDLibraryProvider(MusicProvider):
         """Return all songs of the MPD database."""
         async for song in self._walk_songs(MediaType.TRACK):
             try:
-                yield self._parser.track(song)
+                track = self._parser.track(song)
             except (MusicAssistantError, ValueError, KeyError) as err:
                 self.report_skipped_sync_item(MediaType.TRACK, song.get("file"), err)
+                continue
+            if self._stored_song_versions is not None:
+                await self._refresh_changed_track(track)
+            yield track
 
     async def get_library_albums(self) -> AsyncGenerator[Album]:
         """Return all albums of the MPD database."""
@@ -500,6 +507,45 @@ class MPDLibraryProvider(MusicProvider):
         if self._real_music_directory is None:
             raise MediaNotFoundError(f"{path} is not a local file of this source")
         return open_real_path(self._real_music_directory, path, flags)
+
+    async def _sync_library_tracks(self) -> set[int]:
+        """Sync the songs of MPD to the library, with the new tags of songs that changed."""
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT provider_item_id, details FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE provider_instance = :instance AND media_type = :media_type",
+            {"instance": self.instance_id, "media_type": MediaType.TRACK.value},
+            limit=0,
+        )
+        self._stored_song_versions = {row["provider_item_id"]: row["details"] for row in rows}
+        try:
+            return await super()._sync_library_tracks()
+        finally:
+            self._stored_song_versions = None
+
+    async def _refresh_changed_track(self, track: Track) -> None:
+        """
+        Write a library track again, from scratch, when its song changed since the last sync.
+
+        The library sync only adds new tracks and merges into stored ones, which keeps their
+        old name, version and artists: a song MPD reports changed replaces them instead.
+
+        :param track: The track, as MPD reports it now.
+        """
+        assert self._stored_song_versions is not None
+        mapping = next(iter(track.provider_mappings))
+        if track.item_id not in self._stored_song_versions or (
+            self._stored_song_versions[track.item_id] == mapping.details
+        ):
+            return
+        for prov_map in track.provider_mappings:
+            prov_map.in_library = True  # an overwrite stores the mappings again
+        try:
+            await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=True)
+        except MusicAssistantError as err:
+            # the sync goes on with this track as it is, and tries again next time
+            self.logger.warning("Updating the changed song %s failed: %s", track.item_id, err)
+        else:
+            self._stored_song_versions[track.item_id] = mapping.details
 
     async def _walk_songs(self, media_type: MediaType) -> AsyncGenerator[dict[str, Any]]:
         """

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 from tests.common import wait_for_sync_completion
+
+from .conftest import _ffmpeg
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -76,6 +79,28 @@ async def test_an_unchanged_library_is_not_written_again(
     assert not add.called
 
 
+async def test_new_tags_of_a_song_reach_the_library(
+    e2e_mass: MusicAssistant, provider: MPDLibraryProvider, mpd_server: MPDServer
+) -> None:
+    """A song whose tags changed in MPD shows its new title and artists after the next sync."""
+    await _sync(e2e_mass, provider)
+    _retag(mpd_server, "Pictures/embedded.mp3", title="Retitled")
+    # both artists stay in the library (Art'ist as the album artist): only the track changes
+    _retag(mpd_server, "Art'ist/Al bum/02.flac", artist="Guest")
+    await mpd_server.update()
+
+    await _sync(e2e_mass, provider)
+
+    library = await _library(e2e_mass, provider)
+    assert "Retitled" in library["track"]
+    assert "Embedded" not in library["track"]
+    track = await e2e_mass.music.tracks.get_library_item_by_prov_id(
+        "Art'ist/Al bum/02.flac", provider.instance_id
+    )
+    assert track is not None
+    assert [artist.name for artist in track.artists] == ["Guest"]
+
+
 async def test_a_database_update_of_mpd_starts_a_sync(
     e2e_mass: MusicAssistant, provider: MPDLibraryProvider, mpd_server: MPDServer
 ) -> None:
@@ -91,3 +116,21 @@ async def test_a_database_update_of_mpd_starts_a_sync(
             await asyncio.sleep(0.1)
 
     assert "new song" in (await _library(e2e_mass, provider))["track"]
+
+
+def _retag(mpd_server: MPDServer, uri: str, **tags: str) -> None:
+    """
+    Change tags of a song of the music directory, and its modification time with them.
+
+    :param mpd_server: The MPD whose music directory holds the song.
+    :param uri: The song's uri.
+    :param tags: The tags to set, by their ffmpeg names.
+    """
+    song = mpd_server.music_directory / uri
+    retagged = song.with_name(f"retagged{song.suffix}")
+    metadata = [arg for key, value in tags.items() for arg in ("-metadata", f"{key}={value}")]
+    _ffmpeg("-i", str(song), "-map", "0", "-c", "copy", *metadata, str(retagged))
+    retagged.replace(song)
+    # MPD tells changes by the modification time, which counts whole seconds
+    modified = song.stat().st_mtime + 10
+    os.utime(song, (modified, modified))

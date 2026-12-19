@@ -43,7 +43,8 @@ MPD knows songs by their uri and nothing else, so the other IDs are made from ta
   playlist is a track with the URL as ID, streamed as is. Any other URL in a
   playlist, such as `file:///etc/passwd`, is left out: streamed as is, it
   would read a file outside the music directory.
-- album: album artist (else the first artist) and album name, each
+- album: album artist (else the first of the parsed artists, so
+  `Singer feat. Guest` is on Singer's album) and album name, each
   percent-encoded, joined by `/`. This is how MPD clients group albums;
   albums are not split by folder. A lookup finds the songs with the album
   name and keeps those that make the same ID.
@@ -60,7 +61,10 @@ The base sync of `MusicProvider` does the work. The library listings walk
 the database with `find` and `window`, a page of `SYNC_PAGE_SIZE` songs at
 a time (`listallinfo` can overflow MPD's output buffer on large libraries).
 Each track mapping carries the song's `Last-Modified` in `details`, so an
-unchanged song is not written again. When `db_update` changes during a
+unchanged song is not written again. The library sync only adds new tracks
+and merges into stored ones, which keeps their old name and artists, so a
+track sync first reads the stored `details` (one query) and writes a song
+whose `Last-Modified` changed again from scratch (`overwrite_existing`). When `db_update` changes during a
 walk, the walk reports itself incomplete, so the sync removes nothing, and
 a new sync is planned.
 

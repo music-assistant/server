@@ -84,6 +84,18 @@ def test_artists_in_several_tag_values_stay_apart() -> None:
     )
 
 
+def test_a_guest_does_not_split_an_album_without_album_artist() -> None:
+    """Without an album artist, songs of an album with and without a guest share its id."""
+    solo = album_id({"file": "1.flac", "artist": "Singer", "album": "Duets"})
+    with_guest = album_id({"file": "2.flac", "artist": "Singer feat. Guest", "album": "Duets"})
+
+    assert solo == with_guest == "Singer/Duets"
+    track = PARSER.track({"file": "2.flac", "artist": "Singer feat. Guest", "album": "Duets"})
+    assert isinstance(track.album, Album)
+    assert track.album.item_id == solo
+    assert [artist.name for artist in track.album.artists] == ["Singer"]
+
+
 @pytest.mark.parametrize(
     ("artist", "album"),
     [("AC/DC", "Back/In Black"), ("", "No artist"), ('Q"uote', "50% off")],

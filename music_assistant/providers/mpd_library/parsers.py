@@ -275,15 +275,18 @@ def album_id(song: dict[str, Any]) -> str | None:
     """
     Return the provider id of the album a song belongs to, None if it has no album tag.
 
-    The album is identified by the album artist (or else the first artist) and the album name,
-    the way MPD clients group albums.
+    The album is identified by the album artist (or else the first of the artists) and the
+    album name, the way MPD clients group albums.
 
     :param song: The song, as MPD reports it.
     """
     if not (album := _first(song, "album")):
         return None
-    artist = _first(song, "albumartist") or _first(song, "artist") or ""
-    return f"{quote(artist, safe='')}/{quote(album, safe='')}"
+    artist = _first(song, "albumartist")
+    if not artist and _first(song, "artist"):
+        # the first of the artists the tag names: "Singer feat. Guest" is on Singer's album
+        artist = (song_tags(song).artists or ("",))[0]
+    return f"{quote(artist or '', safe='')}/{quote(album, safe='')}"
 
 
 def split_album_id(prov_album_id: str) -> tuple[str, str]:
