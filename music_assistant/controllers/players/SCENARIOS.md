@@ -3335,3 +3335,14 @@ each source by the id of its player.
 
 - End-to-end: **yes**.
 - Proven by: `test_queue_move.py::test_each_player_names_its_own_queue_as_its_source_after_a_move`
+
+### MOVE-10 · A restart for the DSP of the source does not start the music on the target
+
+Den leads Kitchen in a group and has DSP on, on speakers that can not apply DSP to a group. Den's
+music moves to Kitchen, which leaves Den on its own, so Den applies its DSP anew and would restart
+what it plays. That restart leaves the music that moved to Kitchen alone: Kitchen stays stopped
+when the move asked for no start, and plays the music once when it did.
+
+- End-to-end: **possible with** two speakers in the lab that group and can not apply DSP to a
+  group.
+- Proven by: `test_queue_move.py::test_a_restart_for_the_dsp_of_the_leader_does_not_start_the_music_moved_to_its_follower`

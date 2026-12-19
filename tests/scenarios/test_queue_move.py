@@ -6,6 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from music_assistant_models.dsp import DSPConfig
 from music_assistant_models.enums import (
     EventType,
     IdentifierType,
@@ -22,6 +23,7 @@ from music_assistant.controllers.player_queues.constants import CONF_AUTOPLAY_MO
 from .harness import TEST_TRACK_URI, Scenario
 from .players import WEB_PLAYER
 from .test_commands import OTHER_TRACK_URI, THIRD_TRACK_URI, _names, _plays, _slow, _two_speakers
+from .test_grouping import _player_id, _speakers
 
 if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
@@ -396,3 +398,47 @@ async def test_each_player_names_its_own_queue_as_its_source_after_a_move(
         assert sent is not None
         assert state.active_source == queues.queue_id_for(player_id)
         assert sent.active_source == player_id
+
+
+@pytest.mark.parametrize("auto_play", [False, True])
+async def test_a_restart_for_the_dsp_of_the_leader_does_not_start_the_music_moved_to_its_follower(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, auto_play: bool
+) -> None:
+    """
+    Den leads Kitchen with DSP on, and its music moves to Kitchen, which leaves Den on its own.
+
+    Den on its own applies its DSP anew, which restarts what Den plays. That restart does not
+    start the music that moved to Kitchen: without a start asked for Kitchen stays stopped, with
+    one Kitchen plays the music once.
+
+    :param auto_play: Whether the move asks Kitchen to play.
+    """
+    _, (den, kitchen) = await _speakers(scenario, "Den", "Kitchen")
+    den_id, kitchen_id = _player_id(scenario, den), _player_id(scenario, kitchen)
+    await scenario.mass.config.save_dsp_config(den_id, DSPConfig(enabled=True))
+    await scenario.mass.players.cmd_set_members(den_id, player_ids_to_add=[kitchen_id])
+    await scenario.idle()
+    await scenario.play(den_id)
+    queues = scenario.mass.player_queues
+    den_queue_id = queues.queue_id_for(den_id)
+    players = scenario.mass.players
+    restarts: list[tuple[str, str]] = []
+    restart = players._resume_queue_after_dsp_change
+
+    async def _record_restart(player_id: str, queue_id: str) -> None:
+        restarts.append((player_id, queue_id))
+        await restart(player_id, queue_id)
+
+    monkeypatch.setattr(players, "_resume_queue_after_dsp_change", _record_restart)
+
+    await queues.transfer_queue(den_id, kitchen_id, auto_play=auto_play)
+    await scenario.idle()
+
+    assert restarts == [(den_id, den_queue_id)]
+    assert queues.queue_id_for(kitchen_id) == den_queue_id
+    assert _names(kitchen).count("play_media") == (1 if auto_play else 0)
+    assert _plays(scenario, kitchen_id) == (
+        PlaybackState.PLAYING if auto_play else PlaybackState.IDLE,
+        [TEST_TRACK_URI],
+    )
+    assert _names(den).count("play_media") == 1
