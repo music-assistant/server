@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import hashlib
 import logging
 import os
 import os.path
@@ -104,6 +105,8 @@ from music_assistant.helpers.playlists import (
 from music_assistant.helpers.podcast_parsers import get_publisher_number
 from music_assistant.helpers.process import open_in_thread
 from music_assistant.helpers.rating import (
+    POPM_SCALE_WINDOWS,
+    TAG_SCALE_PERCENT,
     favorite_from_rating,
     popm_to_rating,
     tag_value_to_rating,
@@ -159,8 +162,8 @@ from .constants import (
     CONF_MULTI_BOOK_FOLDER_REPARSE_DONE,
     CONF_RATING_DISLIKE_THRESHOLD,
     CONF_RATING_FAVORITE_THRESHOLD,
-    CONF_RATING_IMPORT_BACKFILL_DONE,
     CONF_RATING_IMPORT_ENABLED,
+    CONF_RATING_IMPORT_FINGERPRINT,
     CONF_RATING_POPM_SCALE,
     CONF_RATING_TAG_SCALE,
     CONF_REREAD_ALL_FILES,
@@ -283,6 +286,16 @@ async def setup(
     return LocalFileSystemProvider(mass, manifest, config)
 
 
+def _checksum_mtime(checksum: str | None) -> int | None:
+    """Return the file modification time encoded in a filesystem checksum, if any."""
+    if checksum is None:
+        return None
+    try:
+        return int(checksum)
+    except ValueError:
+        return None
+
+
 class LocalFileSystemProvider(MusicProvider):
     """
     Implementation of a musicprovider for (local) files.
@@ -312,8 +325,9 @@ class LocalFileSystemProvider(MusicProvider):
     # set for the single sync that has to reorder the chapters of the books an earlier
     # version ordered by the plain names of their files (Part 10 before Part 2)
     _reparse_file_name_order_folders: bool = False
-    # a one-time re-read is owed after rating import is switched on
+    # a one-time re-read is owed after the rating import settings changed
     _rating_backfill_pending: bool = False
+    _rating_import_fingerprint: str = ""
 
     def __init__(
         self,
@@ -678,12 +692,24 @@ class LocalFileSystemProvider(MusicProvider):
             )
             if not self._sync_tracks and not self._sync_playlists:
                 return
-            # re-read once so a library indexed before the option existed is imported
-            if self._sync_tracks and self.config.get_value(CONF_RATING_IMPORT_ENABLED):
-                self._rating_backfill_pending = not self.mass.config.get_raw_provider_config_value(
-                    self.instance_id, CONF_RATING_IMPORT_BACKFILL_DONE, False
+            # re-read once when the rating import settings changed since the last
+            # completed sync, so enabling it (or retuning thresholds/scales)
+            # re-imports a library indexed before the option existed
+            if self._sync_tracks:
+                self._rating_import_fingerprint = self._current_rating_import_fingerprint()
+                try:
+                    stored_fingerprint = self.mass.config.get_raw_provider_config_value(
+                        self.instance_id, CONF_RATING_IMPORT_FINGERPRINT, ""
+                    )
+                except KeyError:
+                    # unregistered instance (tests): treat as never synced
+                    stored_fingerprint = ""
+                self._rating_backfill_pending = (
+                    stored_fingerprint != self._rating_import_fingerprint
                 )
-                if self._rating_backfill_pending:
+                if self._rating_backfill_pending and self.config.get_value(
+                    CONF_RATING_IMPORT_ENABLED
+                ):
                     self._force_full_reparse = True
         elif self.media_content_type == "audiobooks":
             if not self.config.get_value(CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS.key):
@@ -988,7 +1014,14 @@ class LocalFileSystemProvider(MusicProvider):
             self._update_config_value(CONF_CHAPTER_FOLDER_REPARSE_DONE, True, immediate=True)
         if self._rating_backfill_pending and not scan_errors.incomplete:
             self._rating_backfill_pending = False
-            self._update_config_value(CONF_RATING_IMPORT_BACKFILL_DONE, True, immediate=True)
+            # unregistered instance (tests): nothing to persist, the next
+            # sync simply owes the re-read again
+            with contextlib.suppress(KeyError):
+                self._update_config_value(
+                    CONF_RATING_IMPORT_FINGERPRINT,
+                    self._rating_import_fingerprint,
+                    immediate=True,
+                )
         if self._reparse_multi_book_folders and not scan_errors.incomplete:
             self._reparse_multi_book_folders = False
             self._update_config_value(CONF_MULTI_BOOK_FOLDER_REPARSE_DONE, True, immediate=True)
@@ -3010,7 +3043,9 @@ class LocalFileSystemProvider(MusicProvider):
                         track.item_id, self.instance_id
                     )
                 ) is not None:
-                    await self._record_rating_favorite(tags, int(library_track.item_id))
+                    await self._record_rating_favorite(
+                        tags, int(library_track.item_id), _checksum_mtime(item.checksum)
+                    )
                 return True
 
             if item.ext in AUDIOBOOK_EXTENSIONS and self.media_content_type == "audiobooks":
@@ -3651,18 +3686,53 @@ class LocalFileSystemProvider(MusicProvider):
             dislike_threshold=cast("float", self.config.get_value(CONF_RATING_DISLIKE_THRESHOLD)),
         )
 
-    async def _record_rating_favorite(self, tags: AudioTags, db_id: int) -> None:
+    def _current_rating_import_fingerprint(self) -> str:
+        """
+        Return a fingerprint of the current rating import settings.
+
+        Any change to enabling the import, its thresholds or its scales changes
+        the fingerprint, which is how the next sync knows a library re-read is owed.
+        """
+
+        def _value(key: str, fallback: object) -> object:
+            # a partially built config (tests, early init) may not resolve every
+            # entry yet; fall back to the entry default instead of failing the sync
+            value = self.config.get_value(key)
+            return fallback if value is None else value
+
+        parts = (
+            str(bool(_value(CONF_RATING_IMPORT_ENABLED, False))),
+            str(float(cast("float", _value(CONF_RATING_FAVORITE_THRESHOLD, 8.0)))),
+            str(float(cast("float", _value(CONF_RATING_DISLIKE_THRESHOLD, 2.0)))),
+            str(_value(CONF_RATING_POPM_SCALE, POPM_SCALE_WINDOWS)),
+            str(_value(CONF_RATING_TAG_SCALE, TAG_SCALE_PERCENT)),
+        )
+        return hashlib.sha256("|".join(parts).encode()).hexdigest()
+
+    async def _record_rating_favorite(
+        self, tags: AudioTags, db_id: int, file_mtime: int | None = None
+    ) -> None:
         """
         Record the favorite state for the rating embedded in the file's tags.
 
+        Goes through the favorites controller newest-wins recording: a state this
+        source wrote before is replaced when the file changed after it, a state the
+        user set is replaced only by a file change newer than the user change, and
+        during a settings-change re-read this source own rows are re-evaluated.
+
         :param tags: The parsed tags of the file.
         :param db_id: The database id of the library track.
+        :param file_mtime: Last modification time of the file, if known.
         """
         if (favorite := self._favorite_from_tags(tags)) is None:
             return
-        # through the controller, so a favorite the user set is never overridden
-        await self.mass.music.favorites.record_from_provider(
-            self.instance_id, MediaType.TRACK, db_id, favorite
+        await self.mass.music.favorites.record_rating_import(
+            self.instance_id,
+            MediaType.TRACK,
+            db_id,
+            favorite,
+            file_mtime,
+            force=self._rating_backfill_pending,
         )
 
     async def _parse_track(

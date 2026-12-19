@@ -354,9 +354,17 @@ async def test_reading_all_files_again_is_done_after_the_sync(failed_dirs: int) 
     await provider.sync_library(MediaType.TRACK)
 
     provider._drop_stale_album_artist_caches.assert_awaited_once()
-    cast("MagicMock", provider.mass.config).set_raw_provider_config_value.assert_called_once_with(
-        provider.instance_id, CONF_REREAD_ALL_FILES_DUE, False, encrypted=False, immediate=True
-    )
+    # the rating fingerprint may be written alongside; filter to the reread flag
+    calls = [
+        call
+        for call in cast(
+            "MagicMock", provider.mass.config
+        ).set_raw_provider_config_value.call_args_list
+        if len(call.args) > 1 and call.args[1] == CONF_REREAD_ALL_FILES_DUE
+    ]
+    assert len(calls) == 1
+    assert calls[0].args[2] is False
+    assert calls[0].kwargs == {"encrypted": False, "immediate": True}
 
 
 @pytest.mark.parametrize(
@@ -376,6 +384,7 @@ async def test_reading_all_files_again_stays_due_after_an_aborted_sync(
 
     await provider.sync_library(MediaType.TRACK)
 
+    # no config value is persisted after an aborted sync (fingerprint included)
     cast("MagicMock", provider.mass.config).set_raw_provider_config_value.assert_not_called()
 
 

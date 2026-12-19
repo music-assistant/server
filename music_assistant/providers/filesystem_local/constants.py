@@ -26,8 +26,9 @@ CONF_RATING_DISLIKE_THRESHOLD = "rating_dislike_threshold"
 CONF_RATING_POPM_SCALE = "rating_popm_scale"
 CONF_RATING_TAG_SCALE = "rating_tag_scale"
 
-# Hidden conf: has the one-time re-read after enabling rating import completed?
-CONF_RATING_IMPORT_BACKFILL_DONE = "rating_import_backfill_done"
+# Hidden conf: fingerprint of the rating import settings as last fully synced.
+# A change (enable, thresholds, scales) mismatches and owes one library re-read.
+CONF_RATING_IMPORT_FINGERPRINT = "rating_import_fingerprint"
 
 # Hidden conf: Do we still need to promote authors/ narrators to full artists?
 CONF_AUTHOR_NARRATOR_REPARSE_DONE = "author_narrator_reparse_done"

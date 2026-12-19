@@ -59,13 +59,13 @@ def _create_provider(
 
     provider.config = mock_config
     provider.mass = MagicMock()
-    provider.mass.music.favorites.record_from_provider = AsyncMock()
+    provider.mass.music.favorites.record_rating_import = AsyncMock()
     return provider
 
 
 def _record_mock(provider: LocalFileSystemProvider) -> AsyncMock:
     """Return the favorites recorder mock, typed so the mock assertions type check."""
-    return cast("AsyncMock", provider.mass.music.favorites.record_from_provider)
+    return cast("AsyncMock", provider.mass.music.favorites.record_rating_import)
 
 
 def _tags(**extra_tags: object) -> AudioTags:
@@ -158,13 +158,17 @@ class TestRecordingTheFavorite:
         """A five star file reports a like for the database id of the library track."""
         provider = _create_provider(import_enabled=True)
         await provider._record_rating_favorite(_tags(popm=255), 42)
-        _record_mock(provider).assert_awaited_once_with(INSTANCE_ID, MediaType.TRACK, 42, True)
+        _record_mock(provider).assert_awaited_once_with(
+            INSTANCE_ID, MediaType.TRACK, 42, True, None, force=False
+        )
 
     async def test_dislike_is_recorded_for_the_library_item(self) -> None:
         """A one star file reports a dislike."""
         provider = _create_provider(import_enabled=True)
         await provider._record_rating_favorite(_tags(popm=1), 7)
-        _record_mock(provider).assert_awaited_once_with(INSTANCE_ID, MediaType.TRACK, 7, False)
+        _record_mock(provider).assert_awaited_once_with(
+            INSTANCE_ID, MediaType.TRACK, 7, False, None, force=False
+        )
 
     async def test_nothing_is_recorded_for_an_unrated_file(self) -> None:
         """An unrated file reports nothing, so an existing state is left alone."""
@@ -177,3 +181,42 @@ class TestRecordingTheFavorite:
         provider = _create_provider(import_enabled=True)
         await provider._record_rating_favorite(_tags(popm=128), 42)
         _record_mock(provider).assert_not_called()
+
+
+class TestRatingImportFingerprint:
+    """The backfill re-read is owed exactly when the import settings changed."""
+
+    def test_fingerprint_stable_for_same_settings(self) -> None:
+        """Unchanged settings fingerprint identically across provider instances."""
+        one = _create_provider(import_enabled=True)
+        two = _create_provider(import_enabled=True)
+        assert one._current_rating_import_fingerprint() == two._current_rating_import_fingerprint()
+
+    def test_fingerprint_changes_with_thresholds(self) -> None:
+        """A threshold change is what owes the re-read after a settings change."""
+        base = _create_provider(import_enabled=True)
+        retuned = _create_provider(import_enabled=True, favorite_threshold=6.0)
+        assert base._current_rating_import_fingerprint() != (
+            retuned._current_rating_import_fingerprint()
+        )
+
+    def test_fingerprint_changes_with_scales_and_enable(self) -> None:
+        """Scale or enable changes also owe a re-read."""
+        base = _create_provider(import_enabled=True)
+        rescaled = _create_provider(import_enabled=True, popm_scale=POPM_SCALE_ITUNES)
+        disabled = _create_provider(import_enabled=False)
+        assert base._current_rating_import_fingerprint() != (
+            rescaled._current_rating_import_fingerprint()
+        )
+        assert base._current_rating_import_fingerprint() != (
+            disabled._current_rating_import_fingerprint()
+        )
+
+    async def test_backfill_re_read_records_with_force(self) -> None:
+        """While a settings-change re-read is pending, recording passes force=True."""
+        provider = _create_provider(import_enabled=True)
+        provider._rating_backfill_pending = True
+        await provider._record_rating_favorite(_tags(popm=255), 42, file_mtime=123)
+        _record_mock(provider).assert_awaited_once_with(
+            INSTANCE_ID, MediaType.TRACK, 42, True, 123, force=True
+        )
