@@ -20,6 +20,10 @@
         "linear": "Punchy",
         "logarithmic": "Smooth"
       }
+    },
+    "peak_threshold": {
+      "label": "Beat threshold",
+      "description": "How strong a beat must be before peak effects such as Ripple Peak react. Decrease if those effects rarely fire, increase if they fire on everything."
     }
   },
   "setup_flow": {

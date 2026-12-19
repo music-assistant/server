@@ -15,9 +15,11 @@ from .bridge import WledBridge
 from .constants import (
     CONF_GAIN_DB,
     CONF_LATENCY_MS,
+    CONF_PEAK_THRESHOLD,
     CONF_SCALING_MODE,
     DEFAULT_GAIN_DB,
     DEFAULT_LATENCY_MS,
+    DEFAULT_PEAK_THRESHOLD,
     DEFAULT_PORT,
     DEFAULT_SCALING_MODE,
     ScalingMode,
@@ -31,7 +33,8 @@ if TYPE_CHECKING:
 
 # changed_keys arrive namespaced as 'values/<key>'.
 _IMMEDIATE_APPLY_KEYS = {
-    f"values/{key}" for key in (CONF_LATENCY_MS, CONF_GAIN_DB, CONF_SCALING_MODE)
+    f"values/{key}"
+    for key in (CONF_LATENCY_MS, CONF_GAIN_DB, CONF_SCALING_MODE, CONF_PEAK_THRESHOLD)
 }
 
 
@@ -67,6 +70,14 @@ class WledProvider(PluginProvider):
                 immediate_apply=True,
                 category="settings",
             ),
+            ConfigEntry(
+                key=CONF_PEAK_THRESHOLD,
+                type=ConfigEntryType.INTEGER,
+                default_value=DEFAULT_PEAK_THRESHOLD,
+                range=(1, 255),
+                immediate_apply=True,
+                category="settings",
+            ),
         )
 
     async def handle_async_init(self) -> None:
@@ -90,6 +101,7 @@ class WledProvider(PluginProvider):
             gain_db=settings.gain_db,
             scaling_mode=settings.scaling_mode,
             latency_ms=settings.latency_ms,
+            peak_threshold=settings.peak_threshold,
         )
         await bridge.start()
         self._bridge = bridge
