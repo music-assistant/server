@@ -3365,3 +3365,22 @@ the moved music where Den paused it, not the queue Kitchen held before the move.
 
 - End-to-end: **possible with** a plugin source (such as Spotify Connect) in the lab.
 - Proven by: `test_queue_move.py::test_a_target_that_plays_a_live_source_during_a_move_plays_the_moved_music_after_it`
+
+### MOVE-13 · Music found for a queue that played to its end does not start where it moved to
+
+Den played its last track to its end with Autoplay on, and Autoplay still looks for what follows
+it. Within the seconds the server waits before it takes the queue for ended, Den's music moves to
+Kitchen without a start. What Autoplay finds lands on the queue Kitchen holds now, and Kitchen
+stays stopped.
+
+- End-to-end: **no**: it needs an Autoplay lookup that takes long.
+- Proven by: `test_queue_move.py::test_music_found_for_a_queue_that_played_to_its_end_does_not_start_where_it_moved_to`
+
+### MOVE-14 · A paused track that moves without a start is reported on its source only
+
+Den paused its track at 15 s, and its music moves to Kitchen without a start. Den's play of the
+track is reported as played and to the music provider that streamed it. Nothing reports a play of
+it on Kitchen, for a track of 60 s and for one of 22 s, shorter than the interval of the reports.
+
+- End-to-end: **possible with** a scrobbler or a music provider that shows what was reported.
+- Proven by: `test_queue_move.py::test_a_paused_track_that_moves_without_a_start_is_reported_on_its_source_only`

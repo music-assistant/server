@@ -20,14 +20,16 @@ from music_assistant.constants import CONF_PLAYER_QUEUE_IDS, CONF_PLAYERS
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.constants import CONF_AUTOPLAY_MODE, REFILL_DELAY
 
-from .harness import TEST_TRACK_URI, Scenario
+from .harness import MUSIC_PROVIDER, TEST_TRACK_URI, Scenario
 from .players import WEB_PLAYER
 from .test_commands import OTHER_TRACK_URI, THIRD_TRACK_URI, _names, _plays, _slow, _two_speakers
 from .test_grouping import _group, _player_id, _speakers
 from .test_paused_live_source import INSTANCE_ID, SOURCE_ID, LiveSource
+from .test_paused_queue import SETTLE_SECONDS, TRACK_SECONDS
 
 if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
+    from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
 
 OFFICE = {
     IdentifierType.MAC_ADDRESS: "00:11:22:33:44:77",
@@ -522,3 +524,102 @@ async def test_a_target_that_plays_a_live_source_during_a_move_plays_the_moved_m
     assert queue.current_item.uri == TEST_TRACK_URI
     assert 15 <= queue.elapsed_time < 17
     await scenario.idle()
+
+
+async def test_music_found_for_a_queue_that_played_to_its_end_does_not_start_where_it_moved_to(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Den played its last track to its end, and its music moves to Kitchen without a start.
+
+    Autoplay still looked for what follows that track. What it finds lands on the queue Kitchen
+    holds now, and Kitchen stays stopped: the end of Den's playback does not play it on.
+    """
+    den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
+    queues = scenario.mass.player_queues
+    found = asyncio.Event()
+    looking = asyncio.Event()
+
+    async def _slow_lookup(queue_id: str) -> None:
+        looking.set()
+        await found.wait()
+        await queues.play_media(queue_id, THIRD_TRACK_URI, QueueOption.ADD)
+
+    monkeypatch.setattr(queues, "_fill_autoplay_music_tracks", _slow_lookup)
+    await scenario.play(den_id)
+    queues.set_autoplay(den_id, True)
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    queues.mark_item_served(queue.queue_id, queue.current_item.queue_item_id)
+    await scenario.report(den, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time())
+    await scenario.advance(TRACK_SECONDS)
+    assert looking.is_set()
+    await scenario.report(den, playback_state=PlaybackState.IDLE, current_media=None)
+    for _ in range(16):
+        if queue.state == PlaybackState.IDLE:
+            break
+        # the queue follows its player with a short delay
+        await scenario.advance(0.125)
+    assert queue.state == PlaybackState.IDLE
+
+    await queues.transfer_queue(den_id, kitchen_id, auto_play=False)
+    found.set()
+    await scenario.advance(SETTLE_SECONDS + 1)
+
+    assert "play_media" not in _names(kitchen)
+    await scenario.idle()
+    state, uris = _plays(scenario, kitchen_id)
+    assert state == PlaybackState.IDLE
+    assert set(uris) == {TEST_TRACK_URI, THIRD_TRACK_URI}
+    assert _plays(scenario, den_id) == (PlaybackState.IDLE, [])
+
+
+@pytest.mark.parametrize("track_seconds", [22, TRACK_SECONDS])
+async def test_a_paused_track_that_moves_without_a_start_is_reported_on_its_source_only(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, track_seconds: int
+) -> None:
+    """
+    Den paused its track at 15 s, and its music moves to Kitchen without a start.
+
+    Den's play of the track is reported, as played and to the music provider that streamed it.
+    Nothing reports a play of it on Kitchen, which played none of it, also for a track shorter
+    than the interval of the reports, which is reported after a pause too.
+
+    :param track_seconds: How long the track lasts.
+    """
+    _den, den_id, _kitchen, kitchen_id = await _two_speakers(scenario)
+    queues = scenario.mass.player_queues
+    await scenario.play(den_id)
+    played: list[str | None] = []
+    reported: list[str | None] = []
+
+    async def _on_played(event: MassEvent) -> None:
+        played.append(event.data.player_id)
+
+    async def _on_playback_progress(
+        report: MediaItemPlaybackProgressReport, _item_id: str, _state: PlaybackState
+    ) -> None:
+        reported.append(report.player_id)
+
+    unsubscribe = scenario.mass.subscribe(_on_played, EventType.MEDIA_ITEM_PLAYED)
+    monkeypatch.setattr(
+        scenario.mass.get_provider(MUSIC_PROVIDER), "on_playback_progress", _on_playback_progress
+    )
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    item = queue.current_item
+    assert item is not None
+    assert item.streamdetails is not None
+    item.duration = item.streamdetails.duration = track_seconds
+    queues.mark_item_served(queue.queue_id, item.queue_item_id)
+    await scenario.advance(15)
+    await queues.pause(den_id)
+    await scenario.advance(1)
+
+    await queues.transfer_queue(den_id, kitchen_id)
+    await scenario.idle()
+    unsubscribe()
+
+    assert set(played) == {den_id}
+    assert set(reported) == {den_id}
