@@ -10,8 +10,22 @@ import pytest
 from aiohttp import StreamReader, web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import AuthProviderType, UserRole
-from music_assistant_models.enums import PlaybackState, PlayerType, QueueOption, RepeatMode
-from music_assistant_models.media_items import Playlist, SearchResults, Track
+from music_assistant_models.enums import (
+    ExternalID,
+    MediaType,
+    PlaybackState,
+    PlayerType,
+    QueueOption,
+    RepeatMode,
+)
+from music_assistant_models.media_items import (
+    ItemMapping,
+    Playlist,
+    ProviderMapping,
+    SearchResults,
+    Track,
+)
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import HASSIO_SUPERVISOR_IP, INGRESS_SERVER_PORT
 from music_assistant.controllers.discovery import controller as discovery_module
@@ -174,6 +188,80 @@ async def test_history_candidates_tool_forwards_results(
         )
     assert _body(response)["result"]["structuredContent"] == {"results": [None]}
     search.assert_awaited_once_with(["Title"], ["Artist"], ["Album"], [""], ["test-provider"], True)
+
+
+async def test_history_candidates_tool_returns_compact_track_details(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """Return matching and import details without full track metadata."""
+    track = Track(
+        item_id="track-1",
+        provider="test-provider",
+        name="Title",
+        version="Live",
+        duration=180,
+        artists=UniqueList(
+            [ItemMapping(item_id="artist-1", provider="test-provider", name="Artist")]
+        ),
+        album=ItemMapping(
+            item_id="album-1", provider="test-provider", name="Album", media_type=MediaType.ALBUM
+        ),
+        external_ids={(ExternalID.MB_RECORDING, "recording-id")},
+        provider_mappings={
+            ProviderMapping(
+                item_id="track-1",
+                provider_domain="test",
+                provider_instance="test-provider",
+                details="unnecessary metadata",
+            ),
+            ProviderMapping(
+                item_id="other-id", provider_domain="other", provider_instance="other-provider"
+            ),
+        },
+    )
+    arguments = {
+        "titles": ["Title", "Absent", "Incomplete"],
+        "artists": ["Artist", "Artist", "Artist"],
+        "albums": ["Album", "", ""],
+        "recording_mbids": ["", "", ""],
+    }
+    with patch.object(
+        mass.statistics,
+        "search_history_candidates",
+        AsyncMock(return_value=[SearchResults(tracks=[track]), SearchResults(), None]),
+    ):
+        response = await _post(
+            mass,
+            _call("search_history_candidates", arguments),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+
+    assert _body(response)["result"]["structuredContent"] == {
+        "results": [
+            {
+                "tracks": [
+                    {
+                        "uri": track.uri,
+                        "name": "Title",
+                        "media_type": "track",
+                        "artists": ["Artist"],
+                        "album": "Album",
+                        "duration": 180,
+                        "item_id": "track-1",
+                        "provider": "test-provider",
+                        "version": "Live",
+                        "recording_mbid": "recording-id",
+                        "provider_mappings": [
+                            {"item_id": "track-1", "provider_instance": "test-provider"}
+                        ],
+                    }
+                ]
+            },
+            {"tracks": []},
+            None,
+        ]
+    }
 
 
 @pytest.mark.parametrize("title_field", ["search_title", "fallback_title"])

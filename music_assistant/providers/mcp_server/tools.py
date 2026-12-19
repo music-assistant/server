@@ -261,8 +261,10 @@ async def search_history_candidates(
     """
     Find historical track candidates using bounded searches on selected providers.
 
-    Results follow the input order. Null means no candidate was found in incomplete results.
-    Candidate lists may be incomplete, and a single candidate is not proof of identity.
+    Results follow the input order. Each result contains compact tracks, or is null when no
+    candidate was found in incomplete results. Candidate lists may be incomplete, and a single
+    candidate is not proof of identity. For imports, use a provider mapping whose item_id
+    matches the track's item_id.
     Unmatched tracks may be searched by artist and title when an artist search may be truncated.
 
     :param titles: Track titles.
@@ -275,7 +277,14 @@ async def search_history_candidates(
     results = await mass.statistics.search_history_candidates(
         titles, artists, albums, recording_mbids, providers, search_by_title
     )
-    return {"results": [result.to_dict() if result is not None else None for result in results]}
+    return {
+        "results": [
+            {"tracks": [_compact_history_candidate(track) for track in result.tracks]}
+            if result is not None
+            else None
+            for result in results
+        ]
+    }
 
 
 @mcp_tool("import_track_play", Scope.LIBRARY_WRITE)
@@ -520,6 +529,22 @@ def _compact_item(item: MediaItemType | ItemMapping) -> dict[str, Any]:
         "artists": [artist.name for artist in getattr(item, "artists", None) or []],
         "album": album.name if album else None,
         "duration": getattr(item, "duration", None) or None,
+    }
+
+
+def _compact_history_candidate(item: MediaItemType | ItemMapping) -> dict[str, Any]:
+    """Return matching and import details for a historical track candidate."""
+    return {
+        **_compact_item(item),
+        "item_id": item.item_id,
+        "provider": item.provider,
+        "version": item.version,
+        "recording_mbid": item.mbid,
+        "provider_mappings": [
+            {"item_id": mapping.item_id, "provider_instance": mapping.provider_instance}
+            for mapping in getattr(item, "provider_mappings", ())
+            if mapping.item_id == item.item_id
+        ],
     }
 
 
