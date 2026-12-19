@@ -65,6 +65,8 @@ async def test_a_start_position_needs_one_item_it_can_start(
     """A position plays one audiobook, podcast or episode, a chapter of an audiobook aside."""
     ctrl: Any = bare_queue_controller()
     ctrl.mass = MagicMock()
+    ctrl._queue_data = {}
+    ctrl.mass.players.resolve_player_id = lambda player_id: player_id
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.mass.players.get_playback_owner = lambda player: player  # plays on its own

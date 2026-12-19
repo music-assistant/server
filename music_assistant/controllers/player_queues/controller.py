@@ -1017,6 +1017,9 @@ class PlayerQueuesController(
         self._check_player_permission(queue_id)
         if not self.get(queue_id):
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
+        # the request plays on the queue's player, with the queue that player holds after the
+        # waits below
+        player_id = self.player_id_for(self._resolve_queue_id(queue_id))
         # a request with a sort that is not offered is rejected before anything is played
         sort_field, sort_direction = await _resolve_play_sort(
             media, sort_field, sort_direction, sort_by
@@ -1033,19 +1036,22 @@ class PlayerQueuesController(
         ) is not None:
             # selecting a source takes the player out of its group, so a player that plays no
             # audio is refused first
-            self._check_plays_audio(self.player_id_for(queue_id))
-            await self.mass.players.select_source(self.player_id_for(queue_id), source_uri)
+            self._check_plays_audio(player_id)
+            await self.mass.players.select_source(player_id, source_uri)
             return
-        queue_id, option = await self._get_play_media_target(queue_id, media, option, radio_mode)
+        queue_id, option = await self._get_play_media_target(
+            self.queue_id_for(player_id), media, option, radio_mode
+        )
+        # the player whose queue the request goes to: the player itself or the owner of its group
+        player_id = self.player_id_for(queue_id)
         # a player that plays no audio is refused before its queue is loaded or it is taken
         # out of its group
-        self._check_plays_audio(self.player_id_for(queue_id))
+        self._check_plays_audio(player_id)
         # a queue that does not play shows the play from the start of the power on
         with ExitStack() as showing:
             if (
                 option not in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
-                and (player := self.mass.players.get_player(self.player_id_for(queue_id)))
-                is not None
+                and (player := self.mass.players.get_player(player_id)) is not None
             ):
                 # media that starts to play takes the place of a step (next, previous) that has
                 # not played yet
@@ -1061,14 +1067,12 @@ class PlayerQueuesController(
                 ) and not await self._only_enqueues_by_default(queue_id, media, option, radio_mode):
                     showing.enter_context(self._show_play_action(queue_id))
                     if player.offline_by_power_control:
-                        await self.mass.players._power_on_switched_off_player(
-                            self.player_id_for(queue_id)
-                        )
+                        await self.mass.players._power_on_switched_off_player(player_id)
                     else:
                         await self.mass.players._power_on_members(player)
             # Lock is acquired by the @handle_play_action decorator on the internal handler
             await self._handle_play_media(
-                queue_id,
+                self.queue_id_for(player_id),
                 media,
                 option,
                 radio_mode,
