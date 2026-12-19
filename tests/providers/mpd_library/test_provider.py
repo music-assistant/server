@@ -139,6 +139,34 @@ async def test_an_artist_is_found_behind_many_longer_names(
     assert artist.name == "Air"
 
 
+async def test_an_artist_named_only_in_a_shared_album_artist_tag_is_found(
+    provider: MPDLibraryProvider, mpd_server: MPDServer
+) -> None:
+    """An artist found in an album artist tag naming two ("A; B") is found with its album."""
+    target = mpd_server.music_directory / "Shared/song.mp3"
+    target.parent.mkdir()
+    _ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=1",
+        "-metadata",
+        "artist=Lead",
+        "-metadata",
+        "album_artist=Lead; Visitor",
+        "-metadata",
+        "album=Shared",
+        str(target),
+    )
+    await mpd_server.update()
+
+    artist = await provider.get_artist("Visitor")
+    albums = await provider.get_artist_albums("Visitor")
+
+    assert artist.name == "Visitor"
+    assert [album.name for album in albums] == ["Shared"]
+
+
 async def test_a_song_streams_from_the_base_url(
     e2e_mass: MusicAssistant, mpd_server: MPDServer
 ) -> None:

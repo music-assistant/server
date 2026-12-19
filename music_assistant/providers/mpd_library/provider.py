@@ -575,15 +575,12 @@ class MPDLibraryProvider(MusicProvider):
         :param limit: The most songs to return, None for all.
         """
         songs: dict[str, dict[str, Any]] = {}
-        # an artist may be one of several named in one tag ("A feat. B"), which only
-        # a search finds; the parsed artists tell whether the song really is theirs
-        for command, expression in (
-            ("find", tag_equals("albumartist", name)),
-            ("search", tag_contains("artist", name)),
-        ):
+        # an artist may be one of several named in one tag ("A feat. B", "A; B"), which
+        # only a search finds; the parsed artists tell whether the song really is theirs
+        for expression in (tag_contains("albumartist", name), tag_contains("artist", name)):
             # a short name ("Air") is part of many others ("Air Supply"): page through all
             # matches until the artist is found, not only the first few
-            async for song in self._paged_songs(command, expression):
+            async for song in self._paged_songs("search", expression):
                 if song["file"] in songs:
                     continue
                 track = self._parser.track(song)

@@ -23,8 +23,8 @@ from two places:
   - a folder Music Assistant can see (`local`): the same machine or a mount
     of the directory. Streams are `LOCAL_FILE`, opened through
     `open_local_file`, which refuses anything that resolves outside the
-    folder (`open_real_path` of `helpers/security.py`). Like Local
-    files, such tracks can be analysed in the background.
+    folder (`open_real_path` of `helpers/security.py`). Unlike Local
+    files tracks, they are not analysed in the background.
   - a web server that serves the directory (`http`): streams are `HTTP`, at
     the base URL plus the percent-encoded song uri. That URL only goes into
     `StreamDetails`, never into a media

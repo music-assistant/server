@@ -49,6 +49,38 @@ async def test_changes_missed_while_disconnected_are_synced(
     assert schedule_sync.called
 
 
+async def test_the_watch_survives_a_server_not_answering_yet(
+    provider: MPDLibraryProvider, mpd_server: MPDServer
+) -> None:
+    """When MPD can not answer right after a reconnect, the watch tries again."""
+    command = provider._connection.command
+    failed: list[str] = []
+
+    async def command_failing_once(name: str, *args: str) -> object:
+        if name == "stats" and not failed:
+            failed.append(name)
+            raise ProviderUnavailableError("MPD is still starting")
+        return await command(name, *args)
+
+    with (
+        patch("music_assistant.providers.mpd_library.connection.RECONNECT_DELAY", 0.1),
+        patch.object(provider._connection, "command", command_failing_once),
+        patch.object(provider, "_schedule_sync") as schedule_sync,
+    ):
+        await mpd_server.stop()
+        await asyncio.sleep(0.3)
+        await mpd_server.start()
+        for _ in range(100):
+            if schedule_sync.called:
+                break
+            await asyncio.sleep(0.05)
+
+    assert failed
+    assert schedule_sync.called
+    assert provider._watch_task is not None
+    assert not provider._watch_task.done()
+
+
 async def test_unloading_stops_watching(
     e2e_mass: MusicAssistant, provider: MPDLibraryProvider
 ) -> None:

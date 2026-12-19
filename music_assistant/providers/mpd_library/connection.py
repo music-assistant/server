@@ -111,6 +111,8 @@ class MPDLibraryConnection:
 
         Runs on a connection of its own, which is opened again whenever it is lost. After
         such a reconnect, on_change is called with an empty list: changes may have been missed.
+        When on_change can not reach MPD, the connection is opened again too, and on_change
+        called with an empty list once it is.
 
         :param subsystems: The MPD idle subsystems to report, e.g. ("database",).
         :param on_change: Called with the subsystems that changed.
@@ -131,7 +133,13 @@ class MPDLibraryConnection:
                 reconnect = True
                 async for changed in client.idle(subsystems):
                     await on_change(changed)
-            except (MPDError, OSError, LoginFailed, SetupFailedError) as err:
+            except (
+                MPDError,
+                OSError,
+                LoginFailed,
+                SetupFailedError,
+                ProviderUnavailableError,  # on_change could not reach MPD (yet)
+            ) as err:
                 self.logger.debug(
                     "Watching MPD at %s failed: %s", self.address, err or type(err).__name__
                 )
