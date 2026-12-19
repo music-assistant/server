@@ -67,6 +67,7 @@ class FakeMusicCastDevice:
             group_client_list=[],
             group_server_zone="main",
             group_update_lock=asyncio.Lock(),
+            capabilities=[],
         )
 
     @staticmethod
