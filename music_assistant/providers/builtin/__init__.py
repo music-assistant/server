@@ -839,12 +839,20 @@ class BuiltinProvider(MusicProvider):
         """
         Parse a plain URL to a Track, Radio, or SoundEffect item.
 
-        Without an explicitly requested media type, a URL resolves to a sound effect when it is
-        shorter than 30 seconds or lacks an artist, title or album tag: a notification or TTS
-        clip is a one-off, not music to build a queue around.
+        A URL of unknown media type resolves to a radio station only when its stream shows it
+        is live: it sends an ICY name, or it is an HLS or DASH playlist without a length. Any
+        other such URL resolves to a sound effect when it has no length, is shorter than 30
+        seconds or lacks an artist, title or album tag: a notification or TTS clip is a one-off,
+        not music to build a queue around.
+
+        :param url: The stream URL.
+        :param force_refresh: Probe the stream again instead of using its cached details.
+        :param force_radio: Return a radio station, unless another media type was requested.
+        :param requested_media_type: The media type the caller asks for; MediaType.UNKNOWN lets
+            the stream decide.
         """
         media_info = await self._get_media_info(url, force_refresh)
-        is_radio = media_info.get("icyname") or not media_info.duration
+        is_live = _is_live_stream(media_info)
         provider_mappings = {
             ProviderMapping(
                 item_id=url,
@@ -860,7 +868,7 @@ class BuiltinProvider(MusicProvider):
         }
         media_item: Track | Radio | SoundEffect
         if requested_media_type == MediaType.SOUND_EFFECT or (
-            requested_media_type == MediaType.UNKNOWN and not is_radio and not _is_song(media_info)
+            requested_media_type == MediaType.UNKNOWN and not is_live and not _is_song(media_info)
         ):
             media_item = SoundEffect(
                 item_id=url,
@@ -870,7 +878,7 @@ class BuiltinProvider(MusicProvider):
             )
             if media_info.duration:
                 media_item.duration = int(media_info.duration or 0)
-        elif (is_radio or force_radio) and requested_media_type != MediaType.TRACK:
+        elif (is_live or force_radio) and requested_media_type != MediaType.TRACK:
             # treat as radio, unless a track was explicitly requested: such a track
             # stays a track, also when its stream carries an ICY name or no duration
             media_item = Radio(
@@ -2235,6 +2243,14 @@ def _is_song(media_info: AudioTags) -> bool:
         and bool(media_info.get("title"))
         and bool(media_info.get("album"))
         and any(media_info.get(tag) for tag in ("artist", "artists", "albumartist", "albumartists"))
+    )
+
+
+def _is_live_stream(media_info: AudioTags) -> bool:
+    """Return True if the stream shows it is live: an ICY name, or a playlist without a length."""
+    # a missing length alone proves nothing: a TTS reply streams without one too
+    return bool(media_info.get("icyname")) or (
+        not media_info.duration and media_info.format in ("hls", "dash")
     )
 
 
