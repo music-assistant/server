@@ -1231,10 +1231,9 @@ class WiimPlayer(PlayerProtocol):
         return None
 
     def _native_queue_enabled(self) -> bool:
-        """Enable the experiment only for explicitly opted-in standalone players."""
+        """Enable native queue playback for non-follower players."""
         return (
             self.get_config_value(CONF_NATIVE_PLAYQUEUE, False) is True
             and bool(self.native_ip)
-            and len(self._native_groups.members_of(self.protocol_id)) <= 1
             and self._native_groups.role_of(self.protocol_id) != NativeGroupRole.FOLLOWER
         )
