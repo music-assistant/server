@@ -37,6 +37,15 @@ CALIBRATION_NAME_MAX_CHARS: Final = 100
 
 # the client pushes microphone audio here, on the authenticated webserver
 CAPTURE_ROUTE: Final = "/room_correction/capture"
+# kept sessions are downloaded as a zip here, on the authenticated webserver
+RECORDINGS_ROUTE_PREFIX: Final = "/room_correction/sessions"
+RECORDINGS_CHUNK_BYTES: Final = 1 << 20
+# the test signal a measurement plays, kept in its session folder while it plays
+PLAYING_SIGNAL_FILENAME: Final = "playing.wav"
+# a kept measurement that ended without a saved profile stays this long, the newest per player
+UNSAVED_RECORDINGS_SECONDS: Final = 7 * 24 * 3600
+# names the player of such a measurement and when it ended
+ENDED_FILENAME: Final = "ended.json"
 # the files of a profile are downloaded here, on the authenticated webserver
 PROFILES_ROUTE_PREFIX: Final = "/room_correction/profiles"
 EQUALIZER_APO_FILENAME: Final = "equalizer_apo.txt"

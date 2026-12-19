@@ -50,12 +50,12 @@ from music_assistant_models.room_correction import (
 from music_assistant.constants import CONF_PLAYERS, CONF_ROOM_CORRECTION_MONO
 from music_assistant.controllers.room_correction import audio_utils
 from music_assistant.controllers.room_correction import controller as controller_module
-from music_assistant.controllers.room_correction import player_control as player_control_module
 from music_assistant.controllers.room_correction import result as result_module
 from music_assistant.controllers.room_correction.audio_utils import fir_response_db, peq_response_db
 from music_assistant.controllers.room_correction.capture import CaptureConnection
 from music_assistant.controllers.room_correction.constants import (
     ERROR_MESSAGES,
+    PLAYING_SIGNAL_FILENAME,
     VARIANTS,
     ErrorCode,
     SessionState,
@@ -1723,7 +1723,7 @@ async def test_real_engine_session_corrects_a_simulated_room(
         "play_media",
         AsyncMock(
             side_effect=lambda *_: phone.play(
-                str(Path(session.session_dir) / player_control_module.PLAYING_SIGNAL_FILENAME)
+                str(Path(session.session_dir) / PLAYING_SIGNAL_FILENAME)
             )
         ),
     )

@@ -59,6 +59,10 @@ class ProfileStore:
         """Return a profile, None when there is no such profile."""
         return self._index.get(profile_id) if profile_id else None
 
+    def session_ids(self) -> set[str]:
+        """Return the measurements the profiles were saved from."""
+        return {profile.session_id for profile in self._index.values()}
+
     def player_profiles(self, player_id: str) -> list[StoredProfile]:
         """Return the profiles of a player, newest first."""
         return sorted(
