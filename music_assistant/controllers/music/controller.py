@@ -446,6 +446,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self.bookmarks = BookmarksController(self.mass)
         self._database: DatabaseConnection | None = None
         self._sync_lock = asyncio.Lock()
+        self._audiobook_progress_lock = asyncio.Lock()
         # a sync ran that MUSIC_SYNC_COMPLETED has not announced yet
         self._sync_completion_pending = False
         self.manifest.name = "Music controller"
@@ -2139,6 +2140,42 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             await self._refresh_podcast_episodes(library_item)
         return library_item
 
+    async def import_audiobook_progress(
+        self,
+        book: Audiobook,
+        *,
+        userid: str,
+        provider_instance_id: str,
+        fully_played: bool,
+        seconds_played: int,
+        progress_timestamp: int,
+    ) -> None:
+        """
+        Import progress into the listener's most recent library or folder entry.
+
+        :param book: Library audiobook with the provider mappings to consider.
+        :param userid: Listener who owns the progress.
+        :param provider_instance_id: Source reporting the position.
+        :param fully_played: Whether the listener finished the book.
+        :param seconds_played: Reported position in seconds.
+        :param progress_timestamp: Time of the report in epoch seconds.
+        """
+        async with self._audiobook_progress_lock:
+            reference = await self._audiobook_progress_reference(
+                book, userid, seconds_played, fully_played
+            )
+            if reference is None:
+                return
+            await self.mark_item_played(
+                reference,
+                fully_played=fully_played,
+                seconds_played=seconds_played,
+                userid=userid,
+                provider_instance_id=provider_instance_id,
+                progress_timestamp=progress_timestamp,
+                user_initiated=False,
+            )
+
     @api_command("music/mark_played", required_scope=Scope.LIBRARY_WRITE)
     async def mark_item_played(  # noqa: PLR0913
         self,
@@ -2222,6 +2259,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if userid:
             # userid overridden by parameter
             user = await self.mass.webserver.auth.get_user(userid)
+            if provider_instance_id and (user is None or not user.enabled):
+                # Never turn a report for a removed listener into a report for all users.
+                return
         elif provider_instance_id:
             # an item merged from several accounts must not be guessed from its first mapping
             user = await self._get_user_for_provider(provider_instance_id)
@@ -4425,6 +4465,32 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             f"ON CONFLICT({', '.join(PLAYLOG_CONFLICT_KEYS)}) DO UPDATE SET {', '.join(updates)}",
             entry,
         )
+
+    async def _audiobook_progress_reference(
+        self, book: Audiobook, userid: str, seconds_played: int, fully_played: bool
+    ) -> Audiobook | None:
+        """Return the listener's latest library or folder reference, or None if unchanged."""
+        params = {"userid": userid, "library_id": book.item_id}
+        matches = ["(provider = 'library' AND item_id = :library_id)"]
+        for index, mapping in enumerate(book.provider_mappings):
+            params[f"provider{index}"] = mapping.provider_instance
+            params[f"item{index}"] = mapping.item_id
+            matches.append(f"(provider = :provider{index} AND item_id = :item{index})")
+        rows = await self.database.get_rows_from_query(
+            f"SELECT provider, item_id, seconds_played, fully_played FROM {DB_TABLE_MEDIA_PROGRESS} "
+            "WHERE userid = :userid AND media_type = 'audiobook' "
+            f"AND ({' OR '.join(matches)}) ORDER BY timestamp DESC, id DESC",
+            params=params,
+            limit=1,
+        )
+        if not rows:
+            return book
+        row = rows[0]
+        if row["seconds_played"] == seconds_played and bool(row["fully_played"]) == fully_played:
+            return None
+        if row["provider"] == "library":
+            return book
+        return replace(book, provider=row["provider"], item_id=row["item_id"], uri=None)
 
     async def _store_progress(
         self,

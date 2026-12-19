@@ -172,3 +172,40 @@ async def test_older_provider_report_keeps_newer_progress(
 
     row = await mass.music.database.get_row(DB_TABLE_MEDIA_PROGRESS, row_key)
     assert (row and (row["seconds_played"], row["timestamp"])) == expected_row
+
+
+async def test_audiobookshelf_sync_keeps_the_library_row(mass: MusicAssistant) -> None:
+    """A newer entry from the provider folder must not redirect a library sync."""
+    listener = await mass.webserver.auth.create_user("library_listener")
+    book = await _add_audiobook(mass, "folder_book")
+    for provider, item_id, timestamp in (
+        ("library", book.item_id, 1000),
+        (PROVIDER_INSTANCE, "folder_book", 2000),
+    ):
+        await mass.music.database.insert(
+            DB_TABLE_MEDIA_PROGRESS,
+            {
+                "userid": listener.user_id,
+                "media_type": MediaType.AUDIOBOOK.value,
+                "provider": provider,
+                "item_id": item_id,
+                "name": book.name,
+                "seconds_played": 120,
+                "fully_played": False,
+                "timestamp": timestamp,
+            },
+        )
+    await mass.music.mark_item_played(
+        book,
+        userid=listener.user_id,
+        provider_instance_id=PROVIDER_INSTANCE,
+        fully_played=False,
+        seconds_played=300,
+        progress_timestamp=3000,
+        user_initiated=False,
+    )
+    rows = await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": listener.user_id})
+    assert {(row["provider"], row["item_id"], row["seconds_played"]) for row in rows} == {
+        ("library", book.item_id, 300),
+        (PROVIDER_INSTANCE, "folder_book", 120),
+    }
