@@ -251,6 +251,142 @@ async def test_a_queue_whose_content_went_is_not_one_a_command_halted(
     assert not queues.queue_data(player_id).halted_by_command
 
 
+@pytest.mark.parametrize("discard", ["clear", "transfer"])
+@pytest.mark.parametrize("halt", ["none", "pause", "stop"])
+async def test_a_track_added_to_an_emptied_queue_plays_from_its_start(
+    scenario: Scenario, halt: str, discard: str
+) -> None:
+    """
+    A track added to a queue that was emptied part way through a track plays from its start.
+
+    :param halt: How the playback was halted before the queue was emptied; none empties the
+        queue while it plays.
+    :param discard: How the queue is emptied.
+    """
+    speaker, player_id = await _speaker(scenario, can_pause=True)
+    target = scenario.provider("sendspin").protocol("sendspin-hall", "Hall")
+    if discard == "transfer":
+        await scenario.register(target)
+        await scenario.idle()
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    if halt == "pause":
+        await scenario.mass.players.cmd_pause(player_id)
+        await scenario.advance(1)
+    elif halt == "stop":
+        await _stop(scenario, speaker, player_id)
+    queues = scenario.mass.player_queues
+    if discard == "clear":
+        queues.clear(player_id)
+    else:
+        target_id = scenario.single_player(target).player_id
+        await queues.transfer_queue(player_id, target_id, auto_play=False)
+    await scenario.settle()
+    if halt != "stop":
+        # the speaker was stopped as the queue was emptied
+        await _forget_position(scenario, speaker)
+    await scenario.advance(SETTLE_SECONDS + 1)
+    assert _queue(scenario, player_id).resume_pos == 0
+
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await scenario.mass.players.cmd_play(player_id)
+    await scenario.settle()
+
+    assert speaker.commands[-1][0] == "play_media"
+    assert _position(scenario, player_id) == Position(
+        state=PlaybackState.PLAYING,
+        ended=False,
+        current_index=0,
+        uri=OTHER_TRACK_URI,
+        elapsed_time=0,
+        resume_pos=0,
+    )
+
+
+@pytest.mark.parametrize("delay", ["late report", "stop behind a command"])
+async def test_a_track_added_to_a_queue_cleared_while_it_played_plays_from_its_start(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, delay: str
+) -> None:
+    """
+    A track added to a queue that was cleared while it played plays from its start.
+
+    :param delay: What holds the stop of the clear back: the speaker takes a second to stop
+        and reports its position in the cleared stream meanwhile, or another command holds the
+        player for a second while the speaker plays on.
+    """
+    speaker, player_id = await _speaker(scenario, can_pause=True)
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    queues = scenario.mass.player_queues
+    if delay == "late report":
+        stop = speaker.stop
+
+        async def _stop_slowly() -> None:
+            await asyncio.sleep(1)
+            await stop()
+
+        monkeypatch.setattr(speaker, "stop", _stop_slowly)
+        queues.clear(player_id)
+        await scenario.report(
+            speaker, elapsed_time=PLAYED_SECONDS, elapsed_time_last_updated=scenario.wall_time()
+        )
+        await scenario.advance(1)
+    else:
+        async with scenario.mass.players.get_group_and_player_lock(player_id):
+            queues.clear(player_id)
+            await scenario.advance(1)
+        await scenario.settle()
+    await _forget_position(scenario, speaker)
+    await scenario.advance(SETTLE_SECONDS + 1)
+
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await scenario.mass.players.cmd_play(player_id)
+    await scenario.settle()
+
+    assert speaker.commands[-1][0] == "play_media"
+    assert _position(scenario, player_id) == Position(
+        state=PlaybackState.PLAYING,
+        ended=False,
+        current_index=0,
+        uri=OTHER_TRACK_URI,
+        elapsed_time=0,
+        resume_pos=0,
+    )
+
+
+async def test_a_track_added_to_an_empty_queue_that_kept_a_position_plays_from_its_start(
+    scenario: Scenario,
+) -> None:
+    """
+    A track added to an empty queue that still holds a position plays from its start.
+
+    The queue was stopped part way through a track and cleared, and was saved with the position
+    of that track, which it gets back at a start of the server.
+    """
+    speaker, player_id = await _speaker(scenario, can_pause=True)
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    await _stop(scenario, speaker, player_id)
+    queues = scenario.mass.player_queues
+    queues.clear(player_id)
+    await scenario.settle()
+    _queue(scenario, player_id).resume_pos = PLAYED_SECONDS
+
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await scenario.mass.players.cmd_play(player_id)
+    await scenario.settle()
+
+    assert speaker.commands[-1][0] == "play_media"
+    assert _position(scenario, player_id) == Position(
+        state=PlaybackState.PLAYING,
+        ended=False,
+        current_index=0,
+        uri=OTHER_TRACK_URI,
+        elapsed_time=0,
+        resume_pos=0,
+    )
+
+
 @pytest.mark.parametrize("halt", ["pause", "stop"])
 @pytest.mark.parametrize("seconds_idle", [0.2, 1.2, 2.2, 3.2, 4.2])
 async def test_a_queue_halted_in_a_new_playback_is_not_ended_for_the_one_before(
