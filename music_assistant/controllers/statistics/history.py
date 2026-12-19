@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ExternalID, MediaType, ProviderFeature, ProviderType
@@ -37,12 +37,24 @@ from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.models.music_provider import MusicProvider
 
+if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
+
 MAX_CONCURRENT_HISTORY_FALLBACK_PROVIDERS = 3
 MIN_POSSIBLY_CAPPED_HISTORY_RESULTS = 20
+HISTORY_CANDIDATE_CACHE_TTL = 3600
+MAX_HISTORY_CANDIDATES = 10_000
 
 
 class HistoryMixin(_StatisticsBase):
     """Completed-play history and recency membership queries."""
+
+    def __init__(self, mass: MusicAssistant) -> None:
+        """Initialize the temporary history candidate cache."""
+        super().__init__(mass)
+        self._history_candidates: OrderedDict[tuple[str, str, str], tuple[float, Track]] = (
+            OrderedDict()
+        )
 
     @api_command("statistics/search_history_candidates", required_scope=Scope.LIBRARY_READ)
     async def search_history_candidates(
@@ -62,6 +74,7 @@ class HistoryMixin(_StatisticsBase):
         result means no sufficiently supported candidate was found. Candidate lists may
         be incomplete and do not prove that no other matches exist. When an artist search
         may have been truncated, unmatched tracks are also searched by artist and title.
+        Candidates are temporarily cached for import and may need to be searched again.
 
         :param titles: Track titles.
         :param artists: Corresponding credited artists, at most five distinct artists.
@@ -172,6 +185,8 @@ class HistoryMixin(_StatisticsBase):
             matched.append(
                 None if not candidates and key in incomplete else SearchResults(tracks=candidates)
             )
+        if user := get_current_user():
+            await self._cache_history_candidates(user.user_id, matched, set(providers))
         return matched
 
     @api_command("statistics/play_history", required_scope=Scope.LIBRARY_READ)
@@ -267,9 +282,6 @@ class HistoryMixin(_StatisticsBase):
         dry_run: bool = True,
         allow_duplicate: bool = False,
         provider: str = "library",
-        search_artist: str | None = None,
-        search_title: str | None = None,
-        fallback_title: str | None = None,
     ) -> Literal["would_import", "imported", "possible_duplicate"]:
         """
         Preview or import one completed play of a library or provider track.
@@ -280,15 +292,15 @@ class HistoryMixin(_StatisticsBase):
         can have the same timestamp.
         The import does not update playback progress, library play counts, or last-played
         fields, and does not send play reports to providers.
+        Provider tracks must come from a candidate search by the current user within the
+        last hour. If the candidate has expired, been evicted or the server has restarted,
+        search again.
 
         :param track_id: Track ID on the selected provider.
         :param played_at: The play timestamp in Unix seconds.
         :param dry_run: Preview without changing history; defaults to True.
         :param allow_duplicate: Import a possible duplicate after explicit user approval.
         :param provider: Provider instance or domain, or ``library`` for a library track.
-        :param search_artist: Artist from a prior candidate search, required for provider imports.
-        :param search_title: Title from a prior single-track search, if applicable.
-        :param fallback_title: Title for a prior automatic fallback search, if applicable.
         """
         user = get_current_user()
         if user is None:
@@ -298,49 +310,21 @@ class HistoryMixin(_StatisticsBase):
         if not math.isfinite(played_at) or played_at <= 0 or played_at > time.time():
             raise InvalidDataError("Play timestamp must be in the past")
         if provider == "library":
-            if search_artist is not None or search_title is not None or fallback_title is not None:
-                raise InvalidDataError("Candidate imports require a provider instance")
             track = await self.mass.music.tracks.get_visible_library_item_by_prov_id(
                 track_id, "library"
             )
             if track is None:
                 raise MediaNotFoundError(f"Track not found in library: {track_id}")
         else:
-            if search_artist is None or not search_artist.strip():
-                raise InvalidDataError("Provider imports require a prior artist search")
-            if search_title is not None and not search_title.strip():
-                raise InvalidDataError("Search title must not be empty")
-            if fallback_title is not None and (
-                not fallback_title.strip() or search_title is not None
-            ):
-                raise InvalidDataError("Provide either a search title or a fallback title")
             provider = self.mass.music.resolve_visible_provider(provider, strict=True).instance_id
-            search_query = search_artist.strip()
-            if search_title is not None:
-                search_query = f"{search_query} {search_title.strip()}"
-            results = await self.mass.music.search_provider(
-                search_query,
-                provider,
-                [MediaType.TRACK],
-                limit=50,
-                allowed_provider_instances={provider},
-            )
-            track = _find_provider_track(results, provider, track_id)
-            if (
-                track is None
-                and fallback_title is not None
-                and len(results.tracks) >= MIN_POSSIBLY_CAPPED_HISTORY_RESULTS
-            ):
-                results = await self.mass.music.search_provider(
-                    f"{search_artist.strip()} {fallback_title.strip()}",
-                    provider,
-                    [MediaType.TRACK],
-                    limit=50,
-                    allowed_provider_instances={provider},
+            cache_key = (user.user_id, provider, track_id)
+            cached = self._history_candidates.get(cache_key)
+            if cached is None or time.monotonic() - cached[0] >= HISTORY_CANDIDATE_CACHE_TTL:
+                self._history_candidates.pop(cache_key, None)
+                raise ResourceTemporarilyUnavailable(
+                    "History candidate is unavailable or expired; search again in a smaller batch"
                 )
-                track = _find_provider_track(results, provider, track_id)
-            if track is None:
-                raise MediaNotFoundError("Track not found in provider search results")
+            track = cached[1]
         if track.provider == "library":
             provider = "library"
 
@@ -413,6 +397,33 @@ class HistoryMixin(_StatisticsBase):
             await cursor.close()
         await self.mass.music.database.commit()
         return "imported" if inserted else "possible_duplicate"
+
+    async def _cache_history_candidates(
+        self, user_id: str, results: list[SearchResults | None], providers: set[str]
+    ) -> None:
+        """Retain matched provider candidates for subsequent imports."""
+        candidates: dict[tuple[str, str, str], Track] = {}
+        for result in results:
+            await asyncio.sleep(0)
+            if result is None:
+                continue
+            for track in result.tracks:
+                if not isinstance(track, Track):
+                    continue
+                for mapping in track.provider_mappings:
+                    if mapping.provider_instance in providers and mapping.item_id == track.item_id:
+                        candidates[(user_id, mapping.provider_instance, mapping.item_id)] = track
+        now = time.monotonic()
+        while self._history_candidates:
+            oldest = next(iter(self._history_candidates.values()))
+            if now - oldest[0] < HISTORY_CANDIDATE_CACHE_TTL:
+                break
+            self._history_candidates.popitem(last=False)
+        for cache_key, track in candidates.items():
+            self._history_candidates[cache_key] = (now, track)
+            self._history_candidates.move_to_end(cache_key)
+        while len(self._history_candidates) > MAX_HISTORY_CANDIDATES:
+            self._history_candidates.popitem(last=False)
 
     async def _search_history_fallbacks(
         self,
@@ -551,21 +562,4 @@ def _matches_history_candidate(
                 )
             )
         )
-    )
-
-
-def _find_provider_track(results: SearchResults, provider: str, track_id: str) -> Track | None:
-    """Find a track belonging to the selected provider in search results."""
-    return next(
-        (
-            candidate
-            for candidate in results.tracks
-            if isinstance(candidate, Track)
-            and candidate.item_id == track_id
-            and any(
-                mapping.provider_instance == provider and mapping.item_id == track_id
-                for mapping in candidate.provider_mappings
-            )
-        ),
-        None,
     )
