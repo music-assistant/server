@@ -48,6 +48,7 @@ from music_assistant_models.media_items import (
     MediaCollection,
     MediaCollectionMetadata,
     MediaItem,
+    MediaItemCollection,
     MediaItemImage,
     MediaItemMetadata,
     MediaItemMetadataSummary,
@@ -87,6 +88,7 @@ from music_assistant.controllers.music.constants import (
 from music_assistant.controllers.music.helpers import (
     ResumePoint,
     mappings_within_sources,
+    merge_audiobook_collections,
     preferred_thumb,
     provider_mappings_from_urls,
     search_name_match_clause,
@@ -277,6 +279,24 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
     fully_played: bool | None
     resume_position_ms: int | None
     resume_position_timestamp: datetime | None
+    collections: frozenset[MediaItemCollection] = frozenset()
+
+    def collections_changed(self, audiobook: Audiobook) -> bool:
+        """
+        Return whether the provider reports different audiobook collections.
+
+        :param audiobook: The audiobook as the provider currently reports it.
+        """
+        incoming = audiobook.metadata.collections
+        if incoming is None:
+            return False
+        merged = merge_audiobook_collections(
+            self.collections,
+            incoming,
+            replace_existing={x.provider_instance for x in self.provider_mappings}
+            == {audiobook.provider},
+        )
+        return frozenset(merged) != self.collections
 
     def resume_point_changed(self, incoming_audiobook: Audiobook) -> bool:
         """
