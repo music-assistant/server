@@ -386,6 +386,8 @@ async def test_receiver_options_belong_to_the_main_zone(
     assert speaker_a["on"] is False
     await main.set_option("SPEAKER_A", True)
     assert speaker_a["on"] is True
+
+
 @pytest.mark.parametrize(
     ("signal_info", "expected_options"),
     [
