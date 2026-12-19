@@ -15,12 +15,12 @@ A profile holds:
 | `variant` | The version of the correction: `parametric`, `detailed`, `bass_timing` or `full_timing`. |
 | `level_match_db` | The gain the profile plays with. |
 | `peq` | For a parametric profile, its `bands` (channel, type, frequency, q, gain), `preamp_db` and `channel_gain_db` per speaker, null for other versions. |
-| `correction` | The sample rate, channel count and delay in samples of the taps in `correction.wav`. |
+| `correction` | The sample rate, channel count and delay in samples of the profile's taps, in `correction.wav` or, after a change, `correction_<N>.wav` (see [Changing a profile](#changing-a-profile)). |
 | `format_version` | The profile file format. |
 
 The taps hold the whole correction, also that of the bands in `peq`. They have 1 channel for one speaker, 2 channels (one per speaker) for a stereo pair, or 4 channels for true stereo (L, R, R, L).
 
-**Downloading a profile.** `GET /room_correction/profiles/<profile id>/correction.wav` returns a profile's taps, `GET /room_correction/profiles/<profile id>/equalizer_apo.txt` the bands of a parametric profile without true stereo taps as an Equalizer APO configuration (its preamp without `level_match_db`, then the bands of every speaker, then a `Channel: L` and `Channel: R` block with that speaker's cut and bands). Both need a bearer token or a Home Assistant Ingress login (401 without) of a user with the `config.players.read` scope (403 without), and answer 404 for an unknown profile or a file it does not have.
+**Downloading a profile.** `GET /room_correction/profiles/<profile id>/correction.wav` returns a profile's taps, the current ones also after a change, `GET /room_correction/profiles/<profile id>/equalizer_apo.txt` the bands of a parametric profile without true stereo taps as an Equalizer APO configuration (its preamp without `level_match_db`, then the bands of every speaker, then a `Channel: L` and `Channel: R` block with that speaker's cut and bands). Both need a bearer token or a Home Assistant Ingress login (401 without) of a user with the `config.players.read` scope (403 without), and answer 404 for an unknown profile or a file it does not have.
 
 The commands:
 
@@ -51,10 +51,10 @@ Everything lives under `room_correction/` in the Music Assistant storage folder.
 | Path | Content |
 |---|---|
 | `profiles/<profile id>/profile.json` | A profile, as listed above. |
-| `profiles/<profile id>/correction.wav` | The profile's taps at their own rate, as 32 bit float. |
+| `profiles/<profile id>/correction.wav` | The profile's taps at their own rate, as 32 bit float, until their first change (see [Changing a profile](#changing-a-profile)). |
 | `profiles/<profile id>/room.json` | What the profile can be designed again from. |
 
-The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its `correction.wav` is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers.
+The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its taps file (`correction.wav`, or `correction_<N>.wav` after a change) is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers.
 
 ## Measurement sessions
 
@@ -370,7 +370,7 @@ The result's `design.options` change how every version is designed. They start a
 
 **Preview.** `room_correction/session/preview(session_id, variant, options)` lets the player play its normal audio through a version without storing it, and with `variant` null ends the preview. The version plays in place of the player's room correction, in memory only (`set_room_correction_preview`), also while the player's DSP is switched off, and the user's own DSP filters play as they do without the preview. The session's `preview` names the version that plays.
 
-**The selected version plays by itself.** Once a result exists, the session previews `selected` on its own: on the music that resumes after measuring, and on music that starts while the result shows and no preview plays. `session/preview` with no version ends that until the next preview command, and a player that is grouped gets none. The session names as `selected` what such a preview plays: a design that finishes late, or a preview that a newer one overtook, never changes the selection.
+**The selected version plays by itself.** Once a result exists, the session previews `selected` on its own: on the music that resumes after measuring, on music that already plays when `profiles/edit` opens a profile, and on music that starts while the result shows and no preview plays. `session/preview` with no version ends that until the next preview command, and a player that is grouped gets none. The session names as `selected` what such a preview plays: a design that finishes late, or a preview that a newer one overtook, never changes the selection.
 
 Every preview, design change or option override reaches playback as a change of the room correction does (`follow_dsp_change`): the clients get `player_dsp_config_updated` with the unchanged DSP config and then `player_dsp_applied` with the seconds until the switch is heard. A stream with the live DSP stage hands over to the new version without a restart (see [Changing the DSP while a stream plays](../streams/README.md#changing-the-dsp-while-a-stream-plays)). A stage cancels its own delay (see [The room correction stage](#the-room-correction-stage)), so the versions line up at the exact sample: a switch between a version without delay and a timing version with its 60 ms keeps every sound at its place and the stream at its length. Ending the preview gives the player its stored room correction back the same way.
 
@@ -387,6 +387,15 @@ Every preview, design change or option override reaches playback as a change of 
 ### Saving a version
 
 `room_correction/profiles/save(session_id, variant, name, options)` stores a version of a session's result, with the result's sound setting and options (and option overrides like a preview), as a profile of the session's player under a name, and turns the player's room correction on with it. It returns the profile as a `RoomCorrectionProfile` model. Saving closes the session: it is sent once more with state `applied`, and every later command on it fails with `unknown_session`. When playback fails to follow the new profile, the profile is stored and chosen all the same and its session closes, and the command returns the error of the playback. Without a name, or with a blank one, the profile is named after its mode and day in the server's time zone, such as `Seat, 5 Mar`, with the time added (`Seat, 5 Mar, 14:30`) when the player has a profile of that name. There is no limit on the number of profiles. A profile saved from a result also holds the `sound` setting and the design `options` that were chosen.
+## Changing a profile
+
+**Changing a profile.** Next to the taps, `room.json` holds what the versions are designed from: the combined room with its IRs, the modes, the pair cancel designs and the all-passes designed so far (the engine's part, with its own `format_version`), the result without its designs, the measured speakers and the loudness reference. `room_correction/profiles/edit(profile_id)` opens it as a new session in state `result`, with the profile's sound, options and version, its mode and speakers, its `profile_id` and no recordings. The session offers the same design and preview commands, its previews play on the profile's player. `profiles/save` on it changes the profile in place, keeping its name unless a new one is given, and keeps room correction on or off as it was, then the session closes with state `applied` as after any save. That also holds when playback fails to follow the change: the profile keeps it and the command returns the error of the playback. While an edit opens, which waits for its first design, only commands that start a session on the same player wait for it. Changed taps are stored under a new file name, so a stream that plays the profile takes them at once. Saving without changes writes the same taps at the same level. A `room.json` that does not read back in full refuses the edit with `not_adjustable`, as does a profile without `room.json`.
+
+An edit session keeps its previews under `room_correction/edits/<session id>/` in the cache folder, removed when the session ends and on every start. The taps of each change are stored with the profile:
+
+| Path | Content |
+|---|---|
+| `profiles/<profile id>/correction_<N>.wav` | The profile's taps after the N-th change through `profiles/edit` (N is `correction.revision` in `profile.json`). The file before it stays until the next change. |
 ## Limits
 
 - **Dips.** Boosts stay small (+3 dB in the bass, +2 dB above, +6 dB for a broad dip with `dip_lift`) while cuts may go deep (-12 dB in the bass), so a dip is only partly filled.

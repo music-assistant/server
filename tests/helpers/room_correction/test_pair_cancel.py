@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from typing import Any
+
 import numpy as np
 import pytest
 import scipy.signal as sig
@@ -324,3 +327,38 @@ def test_ringing_list_shows_a_mode_both_speakers_share_once() -> None:
 
     (at_mode,) = [entry for entry in ringing if abs(entry.freq_hz - MODE_HZ) <= 2]
     assert sorted(at_mode.channels) == ["FL", "FR"]
+
+
+def test_stored_room_state_designs_what_the_result_designed() -> None:
+    """A room state written to JSON and read back designs every version as before."""
+    room, _ = _pair_room(1.0)
+    engine = RoomCorrectionEngine()
+    state = engine._result(room, "native", []).state
+    options = DesignOptions(pair_cancel=True)
+
+    stored = engine.dump_room(state, options)
+    loaded = engine.load_room(json.loads(json.dumps(stored)))
+
+    # the result designed the all-passes of the defaults too, only those of the options are kept
+    assert {tuple(item["key"][:-1]) for item in stored["allpasses"]} == {
+        state.allpass_prefix(options)
+    }
+
+    for variant in (PARAMETRIC, DETAILED, BASS_TIMING, FULL_TIMING):
+        before = engine.design_versions(state, [variant], TargetCurve(), options)[variant]
+        after = engine.design_versions(loaded, [variant], TargetCurve(), options)[variant]
+        for channel in ("FL", "FR"):
+            np.testing.assert_allclose(after.after_db[channel], before.after_db[channel], atol=0.01)
+
+
+@pytest.mark.parametrize(
+    ("part", "broken"), [("pairs", [{"freq_hz": "x"}]), ("room", {"freq_hz": "f8:AAAA"})]
+)
+def test_stored_room_state_with_an_unreadable_part_is_refused_whole(part: str, broken: Any) -> None:
+    """A room state that does not read back in full is not designed from."""
+    room, _ = _pair_room(1.0)
+    engine = RoomCorrectionEngine()
+    stored = engine.dump_room(engine._result(room, "native", []).state, DesignOptions())
+
+    with pytest.raises(ValueError, match=part):
+        engine.load_room({**stored, part: broken})
