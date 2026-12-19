@@ -1,0 +1,9 @@
+{
+  "manifest": {
+    "name": "Room correction",
+    "description": "Corrects how a player sounds in its room."
+  },
+  "errors": {
+    "unknown_profile": "This room correction profile does not exist."
+  }
+}

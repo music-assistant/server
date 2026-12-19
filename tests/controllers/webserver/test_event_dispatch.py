@@ -163,6 +163,24 @@ async def test_player_events_honor_the_user_player_filter(
     assert client._to_write.empty()
 
 
+@pytest.mark.parametrize(
+    "event_type",
+    [EventType.ROOM_CORRECTION_SETTING_UPDATED, EventType.ROOM_CORRECTION_PROFILES_UPDATED],
+)
+async def test_room_correction_events_honor_the_user_player_filter(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+    event_type: EventType,
+) -> None:
+    """A restricted user receives no room correction of a player outside their filter."""
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+
+    mass_minimal.signal_event(event_type, "living_room", {"player_id": "living_room"})
+    await drain_event_callbacks()
+
+    assert client._to_write.empty()
+
+
 async def test_own_private_client_player_events_are_delivered(
     mass_minimal: MusicAssistant,
     webserver: WebserverController,

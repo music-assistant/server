@@ -1,7 +1,12 @@
 """Tests for the DSP helpers."""
 
 import math
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
 
+import numpy as np
+import soundfile as sf
 from music_assistant_models.dsp import (
     AudioChannel,
     BalanceFilter,
@@ -26,9 +31,11 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.helpers.dsp import (
     ComplexFilter,
     ComplexFilterInput,
+    RoomCorrectionStage,
     filter_to_ffmpeg_params,
+    room_correction_params,
 )
-from music_assistant.helpers.ffmpeg import get_ffmpeg_args
+from music_assistant.helpers.ffmpeg import _build_filtergraph_args, get_ffmpeg_args
 
 INPUT_FORMAT = AudioFormat(sample_rate=48000)
 MONO_INPUT_FORMAT = AudioFormat(sample_rate=48000, channels=1)
@@ -434,3 +441,79 @@ def test_convolution_filter_unsafe_ir_id_skipped() -> None:
     for ir_id in ("../../etc/passwd", "ABC123", "abc\xe9", "\uff11\uff12\uff13"):
         dsp_filter = ConvolutionFilter(enabled=True, ir_id=ir_id)
         assert filter_to_ffmpeg_params(dsp_filter, INPUT_FORMAT, ir_dir=IR_DIR) == []
+
+
+def _run_ffmpeg(
+    params: Sequence[str | ComplexFilter], audio: np.ndarray, tmp_path: Path
+) -> np.ndarray:
+    """Run audio at 48 kHz through a filter chain with the real ffmpeg and return the result."""
+    source, result = tmp_path / "in.wav", tmp_path / "out.wav"
+    sf.write(source, audio, 48000, subtype="FLOAT")
+    input_args, filter_args = _build_filtergraph_args(list(params))
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(source),
+            *input_args,
+            *filter_args,
+            "-c:a",
+            "pcm_f32le",
+            str(result),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    output, _ = sf.read(result, dtype="float32", always_2d=True)
+    return np.asarray(output)
+
+
+def test_room_correction_cancels_its_delay_and_keeps_the_stream_length(tmp_path: Path) -> None:
+    """An impulse comes out at its own sample, and the last one still plays out at the end."""
+    delay, length = 2880, 48000
+    taps = np.zeros((delay + 200, 2), dtype=np.float32)
+    taps[delay] = 1.0
+    taps[delay + 100] = 0.25
+    sf.write(tmp_path / "ir.wav", taps, 48000, subtype="FLOAT")
+    audio = np.zeros((length, 2), dtype=np.float32)
+    audio[0] = audio[length - 200] = 1.0
+    stage = RoomCorrectionStage(str(tmp_path / "ir.wav"), 48000, 2, delay=delay)
+
+    output = _run_ffmpeg(room_correction_params(stage, INPUT_FORMAT), audio, tmp_path)
+
+    expected = np.zeros(length, dtype=np.float32)
+    expected[[0, length - 200]] = 1.0
+    expected[[100, length - 100]] = 0.25
+    assert output.shape == (length, 2)
+    np.testing.assert_allclose(output[:, 0], expected, atol=1e-6)
+
+
+def test_mono_room_correction_keeps_both_sides_of_a_stereo_stream(tmp_path: Path) -> None:
+    """One channel of taps plays on each side separately, at its own level."""
+    taps = np.zeros((200, 1), dtype=np.float32)
+    taps[0] = 1.0
+    sf.write(tmp_path / "ir.wav", taps, 48000, subtype="FLOAT")
+    audio = np.zeros((4800, 2), dtype=np.float32)
+    audio[100, 0] = 1.0
+    stage = RoomCorrectionStage(str(tmp_path / "ir.wav"), 48000, 1)
+
+    output = _run_ffmpeg(room_correction_params(stage, INPUT_FORMAT), audio, tmp_path)
+
+    np.testing.assert_allclose(output, audio, atol=1e-6)
+
+
+def test_true_stereo_room_correction_mixes_each_side_into_the_other() -> None:
+    """Four channel taps convolve L, R, R, L and sum each side's direct and cross path."""
+    stage = RoomCorrectionStage("/rc/correction.wav", 48000, 4)
+
+    assert room_correction_params(stage, INPUT_FORMAT) == [
+        "pan=4c|c0=c0|c1=c1|c2=c1|c3=c0",
+        ComplexFilter(
+            body="afir=irnorm=-1", inputs=[ComplexFilterInput(path="/rc/correction.wav")]
+        ),
+        "pan=stereo|c0=c0+c2|c1=c1+c3",
+    ]
