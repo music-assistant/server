@@ -251,6 +251,57 @@ async def test_a_queue_whose_content_went_is_not_one_a_command_halted(
     assert not queues.queue_data(player_id).halted_by_command
 
 
+@pytest.mark.parametrize("discard", ["clear", "transfer"])
+@pytest.mark.parametrize("halt", ["none", "pause", "stop"])
+async def test_a_track_added_to_an_emptied_queue_plays_from_its_start(
+    scenario: Scenario, halt: str, discard: str
+) -> None:
+    """
+    A track added to a queue that was emptied part way through a track plays from its start.
+
+    :param halt: How the playback was halted before the queue was emptied; none empties the
+        queue while it plays.
+    :param discard: How the queue is emptied.
+    """
+    speaker, player_id = await _speaker(scenario, can_pause=True)
+    target = scenario.provider("sendspin").protocol("sendspin-hall", "Hall")
+    if discard == "transfer":
+        await scenario.register(target)
+        await scenario.idle()
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    if halt == "pause":
+        await scenario.mass.players.cmd_pause(player_id)
+        await scenario.advance(1)
+    elif halt == "stop":
+        await _stop(scenario, speaker, player_id)
+    queues = scenario.mass.player_queues
+    if discard == "clear":
+        queues.clear(player_id)
+    else:
+        target_id = scenario.single_player(target).player_id
+        await queues.transfer_queue(player_id, target_id, auto_play=False)
+    await scenario.settle()
+    if halt != "stop":
+        # the speaker was stopped as the queue was emptied
+        await _forget_position(scenario, speaker)
+    await scenario.advance(SETTLE_SECONDS + 1)
+
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await scenario.mass.players.cmd_play(player_id)
+    await scenario.settle()
+
+    assert speaker.commands[-1][0] == "play_media"
+    assert _position(scenario, player_id) == Position(
+        state=PlaybackState.PLAYING,
+        ended=False,
+        current_index=0,
+        uri=OTHER_TRACK_URI,
+        elapsed_time=0,
+        resume_pos=0,
+    )
+
+
 @pytest.mark.parametrize("halt", ["pause", "stop"])
 @pytest.mark.parametrize("seconds_idle", [0.2, 1.2, 2.2, 3.2, 4.2])
 async def test_a_queue_halted_in_a_new_playback_is_not_ended_for_the_one_before(
