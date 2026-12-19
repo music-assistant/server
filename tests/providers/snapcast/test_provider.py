@@ -15,6 +15,7 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant.constants import CONF_LOG_LEVEL, VERBOSE_LOG_LEVEL
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.snapcast.constants import MASS_STREAM_PREFIX
+from music_assistant.providers.snapcast.ma_stream import SnapcastMAStream
 from music_assistant.providers.snapcast.provider import SnapCastProvider
 from tests.common import bind_queue_id, use_queue_id_binding
 
@@ -174,3 +175,103 @@ async def test_other_media_of_a_group_gets_a_stream_of_its_own() -> None:
 
     stream_name = create_safe_string(media.source_id or "", lowercase=False)
     assert stream_name not in stream_class.call_args.kwargs["stream_name"]
+
+
+_DSP_GAIN_DB = {"snap_a": -3, "snap_b": 2}
+
+
+def _queue_stream_provider() -> tuple[SnapCastProvider, MagicMock]:
+    """Return a provider whose players each have a DSP gain of their own, and its mass."""
+    provider = _provider_with_log_level(logging.INFO)
+    provider.mass = mass = MagicMock(closing=True)
+    mass.create_task.side_effect = asyncio.ensure_future
+    mass.players.get_player.return_value = None
+    use_queue_id_binding(mass.player_queues)
+    mass.streams.audio.get_player_output_plan.side_effect = lambda player_id, *_, **__: MagicMock(
+        filter_params=[f"volume={_DSP_GAIN_DB[player_id]}dB"]
+    )
+    provider._snapcast_ma_streams = {}
+    provider._snapcast_ma_streams_lock = asyncio.Lock()
+    provider._controlscript_available = False
+    provider._use_builtin_server = True
+    provider._snapcast_server_transport_codec = "flac"
+    provider._snapcast_server_buffer_size = 1000
+    provider._snapcast_server_host = "127.0.0.1"
+    provider._snapserver = MagicMock(groups=[])
+    return provider, mass
+
+
+def _queue_media(queue_id: str, queue_item_id: str) -> PlayerMedia:
+    """Return the media of an item of the given queue."""
+    return PlayerMedia(
+        uri=f"http://ma.local/{queue_item_id}.flac",
+        media_type=MediaType.TRACK,
+        source_id=queue_id,
+        queue_item_id=queue_item_id,
+    )
+
+
+async def _play(
+    provider: SnapCastProvider, media: PlayerMedia, player_id: str
+) -> tuple[SnapcastMAStream, list[str]]:
+    """Play the media on a player as its play_media does; return the stream and its filters."""
+    ffmpeg = MagicMock()
+    ffmpeg.return_value.__aenter__.return_value.wait = AsyncMock(return_value=0)
+    with (
+        patch.object(SnapcastMAStream, "setup", AsyncMock()),
+        patch("music_assistant.providers.snapcast.ma_stream.FFMpeg", ffmpeg),
+    ):
+        stream = await provider.get_snapcast_media_stream(media, filter_settings_owner=player_id)
+        assert stream is not None
+        stream.snap_stream = MagicMock(identifier="queue-stream", path="tcp://0.0.0.0:4953")
+        await stream._streamer_task_impl()
+    filter_params: list[str] = ffmpeg.call_args.kwargs["filter_params"]
+    return stream, filter_params
+
+
+async def test_a_reused_queue_stream_plays_with_the_settings_of_the_player_that_plays_it() -> None:
+    """The stream of a queue takes the DSP settings of each player that plays the queue."""
+    provider, mass = _queue_stream_provider()
+    queue_id = bind_queue_id(mass.player_queues, "pl_a")
+
+    stream, filter_params = await _play(provider, _queue_media(queue_id, "item-1"), "snap_a")
+    assert filter_params == ["volume=-3dB"]
+
+    reused, filter_params = await _play(provider, _queue_media(queue_id, "item-2"), "snap_b")
+    assert reused is stream
+    assert filter_params == ["volume=2dB"]
+    assert mass.streams.get_stream.call_args.args[2] == "snap_b"
+
+    _, filter_params = await _play(provider, _queue_media(queue_id, "item-3"), "snap_a")
+    assert filter_params == ["volume=-3dB"]
+    assert mass.streams.get_stream.call_args.args[2] == "snap_a"
+
+
+async def test_a_queue_stream_reused_by_its_own_player_changes_nothing() -> None:
+    """The player a queue's stream plays for reuses it without a new output plan or a restart."""
+    provider, mass = _queue_stream_provider()
+    media = _queue_media(bind_queue_id(mass.player_queues, "pl_a"), "item-1")
+    stream, _ = await _play(provider, media, "snap_a")
+    stream._streamer_task = asyncio.ensure_future(asyncio.sleep(10))
+    mass.streams.audio.get_player_output_plan.reset_mock()
+
+    with patch.object(SnapcastMAStream, "setup", AsyncMock()):
+        reused = await provider.get_snapcast_media_stream(media, filter_settings_owner="snap_a")
+
+    assert reused is stream
+    mass.streams.audio.get_player_output_plan.assert_not_called()
+    assert not stream._restart_requested
+    stream._streamer_task.cancel()
+
+
+async def test_a_shared_stream_keeps_the_settings_of_the_player_that_started_it() -> None:
+    """Another member joining the shared stream of a group leaves its DSP settings as they are."""
+    provider, media = _group_media(shared=True)
+
+    with patch.object(SnapcastMAStream, "setup", AsyncMock()):
+        stream = await provider.get_snapcast_media_stream(media, filter_settings_owner="snap_a")
+        reused = await provider.get_snapcast_media_stream(media, filter_settings_owner="snap_b")
+
+    assert stream is not None
+    assert reused is stream
+    assert stream.filter_settings_owner == "snap_a"

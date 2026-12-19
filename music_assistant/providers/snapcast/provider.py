@@ -578,7 +578,8 @@ class SnapCastProvider(PlayerProvider):
         Behavior:
         - Announcement and generic media streams use a hashed name.
         - Plugin and queue-backed sources reuse a stable stream name.
-        - Queue-backed streams may persist across playback sessions.
+        - Queue-backed streams may persist across playback sessions; a reused one plays
+          with the DSP settings of `filter_settings_owner`.
         - If `existing_only` is True, no new stream will be created.
 
         Newly created streams are registered with the Snapcast server and fully
@@ -644,6 +645,9 @@ class SnapCastProvider(PlayerProvider):
                 self._snapcast_ma_streams[stream_name] = stream
             else:
                 stream.update_media(media)
+                # a stream shared by players at once (group, announcement) keeps its first settings
+                if queue_id and filter_settings_owner != stream.filter_settings_owner:
+                    stream.update_filter_settings(from_player=filter_settings_owner)
         await stream.setup()
         return stream
 
