@@ -288,6 +288,7 @@ class AIRadioQueueDJMixin:
             queue_id=queue_id,
             host_id=host_id,
             dj_session_id=f"dj{uuid4().hex[:12]}",
+            player_id=self.mass.player_queues.player_id_for(queue_id),
             station_id=station_id,
         )
         self._dj_queues[queue_id] = state
@@ -395,6 +396,12 @@ class AIRadioQueueDJMixin:
                     await self._write_queue_dj()
                 self.logger.debug("Dropped queue DJ for removed player %s", queue_id)
             else:
+                armed = self._dj_queues[queue_id]
+                player_id = self.mass.player_queues.player_id_for(queue_id)
+                if armed.player_id != player_id:
+                    # the queue moved to another player, so the DJ shows on that one now
+                    armed.player_id = player_id
+                    self.signal_provider_event({"event": EVENT_QUEUE_DJ_UPDATED})
                 self._stamp_airing_dj_clip(queue_id)
                 self._schedule_replan(queue_id)
                 await self._maybe_detach_show_dj(queue_id)
