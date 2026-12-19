@@ -230,7 +230,7 @@ async def test_queue_selected_as_source_by_a_legacy_id_is_active_under_its_own_i
     assert not reply.refused
     kitchen_state = scenario.player(kitchen)
     assert kitchen_state is not None
-    assert kitchen_state.active_source == kitchen
+    assert kitchen_state.active_source == scenario.mass.player_queues.queue_id_for(kitchen)
 
 
 @TRANSPORTS

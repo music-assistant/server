@@ -28,6 +28,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.metadata import controller as metadata_controller
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant.providers.musicbrainz.models import (
     MusicBrainzArtist,
     MusicBrainzMedia,
@@ -41,7 +42,7 @@ from music_assistant.providers.musicbrainz.models import (
 from music_assistant.providers.musicbrainz.provider import IdentifiedArtist, MusicbrainzProvider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterator
 
     from music_assistant.mass import MusicAssistant
 
@@ -53,6 +54,13 @@ BARCODE = "0634904032463"
 TIDAL_INSTANCE = "tidal--test"
 TIDAL_ALBUM_ID = "79280548"
 ARTIST_MBID = "0fe841c1-0d1a-4d2c-9a4e-3b7a1f6c2e10"
+
+
+@pytest.fixture(autouse=True)
+def _musicbrainz_knows_nothing() -> Iterator[None]:
+    """Answer every MusicBrainz request a test does not fake itself as not found."""
+    with patch.object(MusicBrainzAPIClient, "_request", AsyncMock(return_value=None)):
+        yield
 
 
 class _TidalStub(MusicProvider):
@@ -811,3 +819,24 @@ async def test_turning_on_album_track_import_links_the_tracks_of_an_identified_a
         {"spotify", "tidal"},
         {"spotify", "tidal"},
     ]
+
+
+async def test_set_identifiers_keeps_a_live_version_apart(mass: MusicAssistant) -> None:
+    """A live take given the studio track's recording id stays a track of its own."""
+    album = await _add_spotify_album(mass)
+    spotify_track = (await mass.music.albums.get_library_album_tracks(int(album.item_id)))[0]
+    await _set_recording_id(mass, spotify_track, RECORDING_IDS[0])
+    await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="Track 1 (Live)",
+            duration=203,
+            artists=UniqueList(album.artists),
+            provider_mappings={_tidal("td-live")},
+        )
+    )
+
+    await mass.music.tracks.set_identifiers("td-live", TIDAL_INSTANCE, mbid=RECORDING_IDS[0])
+
+    assert sorted(map(sorted, await _track_domains(mass))) == [["spotify"], ["spotify"], ["tidal"]]

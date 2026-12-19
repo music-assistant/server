@@ -55,6 +55,20 @@ class SleepTimerTarget(NamedTuple):
     stop_position: float
 
 
+class RunningPlay(NamedTuple):
+    """A play of a queue's current item that runs on while the item's next play is loaded."""
+
+    session_id: str
+    queue_item_id: str
+    # the position in the item the play started at, and how far it got, in seconds
+    start: float
+    reached: float = 0
+    # the position from the start of the play a seek in it went to, while the player can still
+    # report from before it, and the monotonic time of the seek
+    seek_target: float | None = None
+    seek_time: float = 0
+
+
 @dataclass(slots=True)
 class PlayerQueueData:
     """The complete server-side record for a queue: the wire `PlayerQueue` plus all server-only state."""
@@ -127,6 +141,9 @@ class PlayerQueueData:
     # the play log entry the player's flow stream position was last found in; each pass of a
     # repeating item has an entry of its own
     flow_log_entry_playing: PlayLogEntry | None = None
+    # the play of the current item that runs on while the stream details of an item that repeats
+    # itself already start its next play
+    running_play: RunningPlay | None = None
     # queue_item_id most recently handed to the player as the next item
     next_item_id_enqueued: str | None = None
     # the player can still replace the next item it was handed, until shortly before it plays
@@ -221,13 +238,18 @@ class PlayerQueueData:
 
     @classmethod
     def from_cache(
-        cls, state_data: dict[str, Any], items_data: list[dict[str, Any]]
+        cls,
+        state_data: dict[str, Any],
+        items_data: list[dict[str, Any]],
+        queue_id: str | None = None,
     ) -> PlayerQueueData:
         """
         Rebuild a `PlayerQueueData` from its cached state and items.
 
         :param state_data: The cached state dict (as written by `to_cache`).
         :param items_data: The cached queue items (as written by `items_to_cache`).
+        :param queue_id: The id the queue and its items get, in place of the one stored with
+            them; the stored one when omitted.
         """
         stored_version = state_data.get("cache_format_version")
         if stored_version is not None and stored_version != CACHE_FORMAT_VERSION:
@@ -250,6 +272,8 @@ class PlayerQueueData:
         raw_sources = queue_data.get("sources", queue_data.get("radio_source", []))
         wire = {k: v for k, v in queue_data.items() if k not in ("sources", "radio_source")}
         queue = PlayerQueue.from_dict(wire)
+        if queue_id is not None:
+            queue.queue_id = queue_id
         # reset the play-action-in-progress flag on restore (MA may have been killed mid-action)
         queue.extra_attributes[ATTR_PLAY_ACTION_IN_PROGRESS] = False
         # the hold of an announcement ended with the restart, also in a cache that still has it
@@ -286,6 +310,8 @@ class PlayerQueueData:
                 continue
             if cached_without_user:
                 item.userid = state_data.get("userid")
+            if queue_id is not None:
+                item.queue_id = queue_id
             if item.media_type == MediaType.AUDIO_SOURCE:
                 # a live source plays when it is selected on a player, never from a queue: one
                 # that a stored queue still holds stays in its place as an unavailable item

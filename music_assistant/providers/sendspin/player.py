@@ -3091,8 +3091,8 @@ class SendspinPlayer(SendspinBasePlayer):
         # radio now-playing art differs from the queue item's own image.
         try:
             image_data = await self.mass.metadata.get_thumbnail(artwork_url, provider="builtin")
-        except MediaNotFoundError:
-            # artwork file was removed from disk; skip rather than crash the send
+        except MediaNotFoundError, ValueError:
+            # artwork file is gone or can't be decoded; skip rather than crash the send
             return None
         if not isinstance(image_data, bytes):
             return None
@@ -3256,8 +3256,8 @@ class SendspinPlayer(SendspinBasePlayer):
                     artist_image_data = await self.mass.metadata.get_thumbnail(
                         artist_artwork_url, provider="builtin"
                     )
-                except MediaNotFoundError:
-                    # artwork file was removed from disk; clear rather than crash the send
+                except MediaNotFoundError, ValueError:
+                    # artwork file is gone or can't be decoded; clear rather than crash the send
                     artist_image_data = None
                 if isinstance(artist_image_data, bytes):
                     artist_image = await self._decode_artwork(artist_image_data)
@@ -3282,7 +3282,7 @@ class SendspinPlayer(SendspinBasePlayer):
 
         try:
             return await asyncio.to_thread(_open)
-        except OSError as err:
+        except (OSError, ValueError) as err:
             self.logger.debug("Skipping undecodable artwork: %s", err)
             return None
 
@@ -3601,6 +3601,13 @@ class SendspinPlayer(SendspinBasePlayer):
             item_start_us = self.playback_session.item_start_us(queue_item.queue_item_id, now_us)
             if item_start_us is None or queue_item.streamdetails is None:
                 return None
+            if (
+                queue.current_item is not None
+                and queue.current_item.queue_item_id == queue_item.queue_item_id
+            ):
+                # the next play of an item that repeats itself moves the start of its stream
+                # details while the play before it runs on
+                return item_start_us, self.mass.player_queues.current_play_start(queue.queue_id)
             return item_start_us, queue_item.streamdetails.seek_position
         timeline_start_us = self.playback_session.flow_track_anchor_us(0)
         if timeline_start_us is None:

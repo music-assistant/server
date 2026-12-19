@@ -70,6 +70,7 @@ from music_assistant.providers.universal_group.player import UniversalGroupPlaye
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     attach_mock,
     make_player_state,
     mock_player_mass,
@@ -1873,7 +1874,7 @@ class TestMemberStream:
         assert [plan.output_details.source_channel for plan in plans] == [AudioChannel.FL]
 
 
-class _MemberQueue:
+class _MemberQueue(UnlinkedQueueIds):
     """Queue controller stand-in with one queue, whose play action is the real decorated one."""
 
     mass: MusicAssistant
@@ -1901,8 +1902,6 @@ class _MemberQueue:
     def _drop_pending_step(self, queue_id: str) -> None:
         """Hold no step to drop."""
 
-    queue_id_for = PlayerQueuesController.queue_id_for
-    player_id_for = PlayerQueuesController.player_id_for
     _show_play_action = PlayerQueuesController._show_play_action
 
 

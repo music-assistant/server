@@ -21,6 +21,7 @@ from music_assistant.helpers.audio import (
     calculate_content_length,
     create_streaming_wave_header,
     get_measured_duration,
+    get_mime_type,
     realtime_pcm_pacer,
     resolve_output_player_ids,
     store_measured_duration,
@@ -64,6 +65,22 @@ def test_wav_content_length_counts_its_header() -> None:
     assert calculate_content_length(wav, 10) == 44 + 10 * 48000 * 6
     assert calculate_content_length(pcm, 10) == 10 * 48000 * 6
     assert len(create_streaming_wave_header(wav)) == 44
+
+
+@pytest.mark.parametrize(
+    ("content_type", "mime_type"),
+    [
+        (ContentType.WAV, "audio/wav"),
+        (ContentType.PCM_S24LE, "audio/pcm;codec=pcm;rate=96000;bitrate=24;channels=2"),
+        (ContentType.FLAC, "audio/flac"),
+        (ContentType.MP3, "audio/mpeg"),
+    ],
+)
+def test_mime_type_of_a_stream_format(content_type: ContentType, mime_type: str) -> None:
+    """A WAV stream is named without its format, raw PCM states it for the player."""
+    fmt = AudioFormat(content_type=content_type, sample_rate=96000, bit_depth=24)
+
+    assert get_mime_type(fmt.output_format_str) == mime_type
 
 
 def test_uncompressed_length_of_a_duration_with_a_fraction_ends_on_a_frame() -> None:
@@ -509,6 +526,120 @@ def test_normalization_mode(
     expected: VolumeNormalizationMode,
 ) -> None:
     """The mode follows the preference, the measurement and the kind of stream."""
+    assert audio_helper.get_normalization_mode(preference, True, streamdetails) == expected
+
+
+_AUTOMATIC = VolumeNormalizationMode.FALLBACK_DYNAMIC
+_MEASURED = VolumeNormalizationMode.MEASUREMENT_ONLY
+_FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
+
+
+@pytest.mark.parametrize(
+    ("preference", "loudness", "loudness_album", "expected"),
+    [
+        # the album's value is the measurement, also for a track without one of its own
+        pytest.param(_AUTOMATIC, None, -9.0, _MEASURED, id="automatic, album known"),
+        pytest.param(_AUTOMATIC, -12.0, -9.0, _MEASURED, id="automatic, both known"),
+        pytest.param(
+            VolumeNormalizationMode.DYNAMIC, None, -9.0, _MEASURED, id="stored dynamic, album known"
+        ),
+        pytest.param(_MEASURED, None, -9.0, _MEASURED, id="measured, album known"),
+        pytest.param(_FALLBACK_FIXED, None, -9.0, _MEASURED, id="fallback fixed, album known"),
+        pytest.param(
+            VolumeNormalizationMode.DISABLED,
+            -12.0,
+            -9.0,
+            VolumeNormalizationMode.DISABLED,
+            id="disabled, album known",
+        ),
+        pytest.param(
+            VolumeNormalizationMode.FIXED_GAIN,
+            -12.0,
+            -9.0,
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fixed, album known",
+        ),
+        # until the album has a value, Automatic plays each track on its own
+        pytest.param(_AUTOMATIC, -12.0, None, _MEASURED, id="automatic, track known"),
+        pytest.param(
+            _AUTOMATIC, None, None, VolumeNormalizationMode.DYNAMIC, id="automatic, none known"
+        ),
+        pytest.param(
+            VolumeNormalizationMode.DYNAMIC,
+            -12.0,
+            None,
+            _MEASURED,
+            id="stored dynamic, track known",
+        ),
+        # the other methods treat the whole album alike, also a track with a value of its own
+        pytest.param(
+            _MEASURED, -12.0, None, VolumeNormalizationMode.DISABLED, id="measured, track known"
+        ),
+        pytest.param(
+            _MEASURED, None, None, VolumeNormalizationMode.DISABLED, id="measured, none known"
+        ),
+        pytest.param(
+            _FALLBACK_FIXED,
+            -12.0,
+            None,
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fallback fixed, track known",
+        ),
+        pytest.param(
+            _FALLBACK_FIXED,
+            None,
+            None,
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fallback fixed, none known",
+        ),
+        pytest.param(
+            VolumeNormalizationMode.DISABLED,
+            None,
+            None,
+            VolumeNormalizationMode.DISABLED,
+            id="disabled, none known",
+        ),
+        pytest.param(
+            VolumeNormalizationMode.FIXED_GAIN,
+            None,
+            None,
+            VolumeNormalizationMode.FIXED_GAIN,
+            id="fixed, none known",
+        ),
+    ],
+)
+def test_normalization_mode_of_a_track_played_as_part_of_an_album(
+    preference: VolumeNormalizationMode,
+    loudness: float | None,
+    loudness_album: float | None,
+    expected: VolumeNormalizationMode,
+) -> None:
+    """A track that plays as part of an album counts the album's loudness as its measurement."""
+    streamdetails = _stream(loudness=loudness)
+    streamdetails.loudness_album = loudness_album
+    streamdetails.prefer_album_loudness = True
+
+    assert audio_helper.get_normalization_mode(preference, True, streamdetails) == expected
+
+
+@pytest.mark.parametrize(
+    ("preference", "loudness", "expected"),
+    [
+        pytest.param(_MEASURED, None, VolumeNormalizationMode.DISABLED, id="measured, none known"),
+        pytest.param(_MEASURED, -12.0, _MEASURED, id="measured, track known"),
+        pytest.param(_AUTOMATIC, None, VolumeNormalizationMode.DYNAMIC, id="automatic"),
+        pytest.param(
+            _FALLBACK_FIXED, None, VolumeNormalizationMode.FIXED_GAIN, id="fallback fixed"
+        ),
+    ],
+)
+def test_normalization_mode_of_a_track_played_on_its_own_ignores_its_album(
+    preference: VolumeNormalizationMode, loudness: float | None, expected: VolumeNormalizationMode
+) -> None:
+    """A track that plays on its own goes by its own value, whatever its album's is."""
+    streamdetails = _stream(loudness=loudness)
+    streamdetails.loudness_album = -9.0
+
     assert audio_helper.get_normalization_mode(preference, True, streamdetails) == expected
 
 

@@ -19,6 +19,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import bare_queue_controller
 from tests.controllers.streams.route_rig import real_streams_controller
 
 if TYPE_CHECKING:
@@ -191,7 +192,7 @@ class _Harness:
 
 def _queues_controller(queue_data: PlayerQueueData) -> PlayerQueuesController:
     """Build a bare queue controller that holds the given queue and two providers."""
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.logger = MagicMock()
     queues._queue_data = {QUEUE_ID: queue_data}
     limited = MagicMock(spec=MusicProvider)

@@ -23,7 +23,6 @@ from music_assistant_models.errors import (
 from music_assistant_models.event import MassEvent
 
 from music_assistant.constants import PlaybackMethod
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import committed_index
 from music_assistant.providers.ai_radio import queue_dj
 from music_assistant.providers.ai_radio.constants import (
@@ -42,6 +41,7 @@ from music_assistant.providers.ai_radio.models import PlannedSection
 from music_assistant.providers.ai_radio.queue_dj import AIRadioQueueDJMixin
 from music_assistant.providers.ai_radio.runtime import AIRadioRuntimeMixin
 from music_assistant.providers.ai_radio.storage import AIRadioStorageMixin
+from tests.common import UnlinkedQueueIds, bind_queue_id, use_queue_id_binding
 
 from .events import ProviderEventRecorder
 from .playback import playback_protocol, queue_controller, sync_group
@@ -95,11 +95,8 @@ class FakeQueueItem:
         self.extra_attributes: dict[str, Any] = dict(extra or {})
 
 
-class FakePlayerQueues:
+class FakePlayerQueues(UnlinkedQueueIds):
     """Minimal PlayerQueues controller stand-in."""
-
-    queue_id_for = PlayerQueuesController.queue_id_for
-    player_id_for = PlayerQueuesController.player_id_for
 
     def __init__(self, queue: FakeQueue, items: list[FakeQueueItem]) -> None:
         """Initialize with one queue and its items."""
@@ -477,6 +474,140 @@ async def test_status_returns_mapping(tmp_path: Path) -> None:
     dummy = DummyQueueDJ(tmp_path)
     await dummy.set_queue_dj("queue-1", "rick")
     assert await dummy.get_queue_dj_status() == {"queue-1": {"host_id": "rick", "station_id": ""}}
+
+
+def _linked_dj(tmp_path: Path) -> DummyQueueDJ:
+    """Build a queue DJ harness whose queues get ids of their own as on a server that does that."""
+    dj = DummyQueueDJ(tmp_path)
+    queues = dj.mass.player_queues
+    use_queue_id_binding(queues)
+    # no player has a stored config
+    cast("Any", queues).mass = SimpleNamespace(config=SimpleNamespace(get=lambda *_args: None))
+    return dj
+
+
+def _store_queue_djs(dj: DummyQueueDJ, content: Any) -> None:
+    """
+    Write the stored DJ assignments.
+
+    :param dj: The harness whose file to write.
+    :param content: The assignments by key, or the whole file as text.
+    """
+    if not isinstance(content, str):
+        content = json.dumps({"version": 1, "queues": content})
+    dj._dj_file.write_text(content)
+
+
+def _stored_queue_djs(dj: DummyQueueDJ) -> dict[str, Any]:
+    """Return the stored DJ assignments of a harness, by key."""
+    queues: dict[str, Any] = json.loads(dj._dj_file.read_text())["queues"]
+    return queues
+
+
+async def test_a_dj_stored_under_the_id_of_a_player_moves_to_its_queue(tmp_path: Path) -> None:
+    """The first event of a queue that got its id moves the DJ stored under its player to it."""
+    dj = _linked_dj(tmp_path)
+    _store_queue_djs(dj, {"living": {"host_id": "rick", "show_last_track_id": "track-1"}})
+    await dj._load_queue_dj()
+    queue_id = bind_queue_id(dj.mass.player_queues, "living")
+
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_UPDATED, queue_id))
+
+    state = dj._dj_queues[queue_id]
+    assert list(dj._dj_queues) == [queue_id]
+    assert state.queue_id == queue_id
+    assert (state.host_id, state.show_last_track_id) == ("rick", "track-1")
+    assert list(_stored_queue_djs(dj)) == [queue_id]
+    assert dj.replanned == [queue_id]
+
+
+async def test_a_dj_file_of_queues_with_the_ids_of_their_players_is_not_written(
+    tmp_path: Path,
+) -> None:
+    """Where each queue has the id of its player, the events of the queues store nothing."""
+    dj = DummyQueueDJ(tmp_path)
+    _store_queue_djs(dj, {"queue-1": {"host_id": "rick"}})
+    stored = dj._dj_file.read_text()
+    await dj._load_queue_dj()
+
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_ADDED, "queue-1"))
+
+    assert list(dj._dj_queues) == ["queue-1"]
+    assert dj._dj_file.read_text() == stored
+    assert getattr(dj, "provider_events", []) == []
+
+
+async def test_the_dj_stored_under_the_queue_id_wins_over_the_one_under_its_player(
+    tmp_path: Path,
+) -> None:
+    """A file with a DJ under both ids of a queue keeps the one under the queue's own id."""
+    dj = _linked_dj(tmp_path)
+    dj._hosts["amy"] = {"id": "amy", "name": "Amy", "instructions": "x", "tts_engine": ""}
+    queue_id = bind_queue_id(dj.mass.player_queues, "living")
+    _store_queue_djs(dj, {"living": {"host_id": "rick"}, queue_id: {"host_id": "amy"}})
+    await dj._load_queue_dj()
+
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_ADDED, queue_id))
+
+    assert {key: state.host_id for key, state in dj._dj_queues.items()} == {queue_id: "amy"}
+    assert {key: entry["host_id"] for key, entry in _stored_queue_djs(dj).items()} == {
+        queue_id: "amy"
+    }
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"version": 1, "queues": {"living": ',
+        "[]",
+        '{"version": 1, "queues": ["living"]}',
+        '{"version": 1, "queues": {"living": "rick"}}',
+        '{"version": 1, "queues": {"living": {"station_id": "morning_show"}}}',
+    ],
+    ids=["cut_off", "no_mapping", "no_queues_mapping", "entry_no_mapping", "entry_without_host"],
+)
+async def test_a_broken_dj_file_is_left_as_it_is(tmp_path: Path, content: str) -> None:
+    """A DJ file that cannot be read starts no DJ and is not written by the move."""
+    dj = _linked_dj(tmp_path)
+    _store_queue_djs(dj, content)
+    await dj._load_queue_dj()
+    queue_id = bind_queue_id(dj.mass.player_queues, "living")
+
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_ADDED, queue_id))
+
+    assert dj._dj_queues == {}
+    assert dj._dj_file.read_text() == content
+
+
+async def test_a_dj_that_was_moved_is_not_stored_again_at_the_next_event(tmp_path: Path) -> None:
+    """Once the DJ is under the queue's id, the next event of the queue stores nothing."""
+    dj = _linked_dj(tmp_path)
+    _store_queue_djs(dj, {"living": {"host_id": "rick"}})
+    await dj._load_queue_dj()
+    queue_id = bind_queue_id(dj.mass.player_queues, "living")
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_ADDED, queue_id))
+    stored = dj._dj_file.read_text()
+    stores = getattr(dj, "provider_events", []).count({"event": EVENT_QUEUE_DJ_UPDATED})
+
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_UPDATED, queue_id))
+
+    assert list(dj._dj_queues) == [queue_id]
+    assert dj._dj_file.read_text() == stored
+    assert getattr(dj, "provider_events", []).count({"event": EVENT_QUEUE_DJ_UPDATED}) == stores
+
+
+async def test_the_dj_status_names_each_queue_by_its_player(tmp_path: Path) -> None:
+    """The status, also as the result of a change, names a queue by its player, and only so."""
+    dj = _linked_dj(tmp_path)
+    queue_id = bind_queue_id(dj.mass.player_queues, "living")
+    # a queue with an id of its own that no player has
+    dj._arm_dj_state("mq_00000000000000ff", "rick")
+
+    changed = await dj.set_queue_dj(queue_id, "rick")
+
+    expected = {"living": {"host_id": "rick", "station_id": ""}}
+    assert changed == expected
+    assert await dj.get_queue_dj_status() == expected
 
 
 async def test_ensure_show_dj_arms_host_for_show_queue(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player-1"
 SESSION_ID = "sess-1"
@@ -32,7 +33,7 @@ def _controller(
         QueueItem(queue_id=QUEUE_ID, queue_item_id=item_id, name=item_id, duration=track_s[item_id])
         for item_id in item_ids
     ]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.streams.is_smart_fades_active.return_value = False

@@ -173,6 +173,8 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                     self._ma_player_id, self._play_queue_params
                 )
             )
+            # no id filter: the queue of the player can get its id after this server started,
+            # so each handler matches the event to the player itself
             self._unsub_callbacks.append(
                 self.provider.mass.subscribe(
                     self._handle_state_event,
@@ -181,17 +183,11 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                         EventType.QUEUE_UPDATED,
                         EventType.QUEUE_TIME_UPDATED,
                     ),
-                    id_filter=(
-                        self._ma_player_id,
-                        self.provider.mass.player_queues.queue_id_for(self._ma_player_id),
-                    ),
                 )
             )
             self._unsub_callbacks.append(
                 self.provider.mass.subscribe(
-                    self._handle_queue_items_updated,
-                    EventType.QUEUE_ITEMS_UPDATED,
-                    id_filter=self.provider.mass.player_queues.queue_id_for(self._ma_player_id),
+                    self._handle_queue_items_updated, EventType.QUEUE_ITEMS_UPDATED
                 )
             )
 

@@ -57,6 +57,7 @@ every scenario test once and that every test it names exists.
 - [A pause, a stop and the end of a queue](#a-pause-a-stop-and-the-end-of-a-queue) (PAUSE)
 - [A pause on a player that can not pause](#a-pause-on-a-player-that-can-not-pause) (PAUSE)
 - [A live source that pauses](#a-live-source-that-pauses) (SOURCE)
+- [A player's own queue as its source](#a-players-own-queue-as-its-source) (SOURCE)
 
 ## A device appears
 
@@ -867,7 +868,9 @@ the AirPlay one. The kept player carries both receivers, also after a restart. W
 players have a name or a setting, the kept player's stays; a name, a setting, DSP and queue
 settings only the other one had are carried over, and nothing of it is stored under its own id
 any more. A group that listed it, and a user limited to it, name the kept player from then on.
-When it played, its device is stopped and its saved queue goes.
+The kept player keeps its own queue, and the saved queue of the other one goes. When that one
+played its own queue, its device is stopped; a group it played in keeps playing, with the kept
+player as its member.
 
 - End-to-end: **possible with** two players that may be one, such as an AirPlay and a DLNA
   receiver.
@@ -877,6 +880,8 @@ When it played, its device is stopped and its saved queue goes.
   - `tests/controllers/players/test_merge.py::test_merge_carries_over_what_only_the_absorbed_player_has`
   - `tests/controllers/players/test_merge.py::test_merge_moves_group_memberships_and_user_filters`
   - `tests/controllers/players/test_merge.py::test_merge_of_a_player_that_plays_stops_its_queue`
+  - `tests/controllers/players/test_merge.py::test_merge_of_a_group_member_keeps_it_in_its_group`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_a_merge_deletes_the_queue_of_the_absorbed_player_and_keeps_the_other`
 
 ### MERGE-9 · A merged player's old id keeps working for clients
 
@@ -906,7 +911,8 @@ too.
 An AirPlay receiver that reports only the address of its host joined the Kitchen speaker's
 player. The user takes it off: it gets a new player, Studio, available with its AirPlay output,
 and clients are told about it and its queue. Kitchen keeps its id, name and own output, and an
-output choice that named the receiver falls back to its default. Found again, also after a
+output choice that named the receiver falls back to its default. Kitchen also keeps its queue with
+what is in it, and Studio starts with an empty queue of its own. Found again, also after a
 restart, the receiver goes to its new player. When the user merges the two players, the receiver
 is back on Kitchen.
 
@@ -914,6 +920,7 @@ is back on Kitchen.
   shairport-sync next to Squeezelite.
 - Proven by:
   - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_gets_a_player_of_its_own`
+  - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_leaves_the_queue_with_its_player`
   - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_stays_on_its_player`
   - `tests/controllers/players/test_unlink.py::test_unlink_then_merge_back_puts_the_protocol_back`
 
@@ -1049,14 +1056,15 @@ its queue and its settings go, and clients are told it is removed.
 
 ### REMOVE-3 · A removed player whose device is still there comes back with its defaults
 
-The user named the Living player Kitchen, then removes it. Clients are told it is removed. Its
-provider finds the device again, and clients are told about a player added under a new
-id, available, with the default name Living.
+The user named the Living player Kitchen, then removes it. Clients are told it is removed, and
+its saved queue and its queue settings are gone. Its provider finds the device again, and clients
+are told about a player added under a new id, available, with the default name Living.
 
 - End-to-end: **yes**. Remove a virtual player whose container keeps running.
 - Proven by:
   - `test_lifecycle.py::test_removed_player_of_a_present_device_comes_back_as_new`
   - `test_lifecycle.py::test_a_player_the_user_removes_is_announced_as_removed`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_removing_a_player_deletes_its_saved_queue_settings_and_link`
 
 ### REMOVE-4 · A disabled player leaves the players and comes back with its id when enabled
 
@@ -1176,10 +1184,11 @@ attaches, and the player of Patio is removed.
 ## Browser and app players
 
 A browser or app player has the id of its client and is the same player in every session. Until
-it is used, nothing of it is stored and it exists only while it is connected. Once it is used (the
-user customised it, it played, or a plugin keeps it for something the user set up), it is stored
-and stays like the player of a device: unavailable while its client is away. The examples use a
-browser connected through Sendspin.
+it is used, nothing of it but the settings of its queue is stored and it exists only while it is
+connected. Once it is used (the user customised it, its queue still has items when its browser
+disconnects, or a plugin keeps it for something the user set up), it is stored and stays like the
+player of a device: unavailable while its client is away. The examples use a browser connected
+through Sendspin.
 
 ### WEB-1 · A browser player exists while it is connected and leaves nothing stored
 
@@ -1299,6 +1308,17 @@ stays saved.
 
 - End-to-end: **possible with** a Sendspin client that connects as a browser player.
 - Proven by: `test_lifecycle.py::test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_client_disconnects`
+
+### WEB-17 · A browser player that goes when its browser disconnects finds its queue settings again
+
+The user sets the queue of a browser player that has not played to repeat, and turns Smart
+Shuffle on for it. When the server stops abruptly (a crash) while the browser is connected, the
+browser finds its queue as it was. That does not keep the player: when the browser disconnects,
+its saved queue goes and nothing of the player stays stored (WEB-4). The settings of its queue
+stay: when the browser connects again, its queue has Smart Shuffle on.
+
+- End-to-end: **possible with** a Sendspin client that connects as a browser player.
+- Proven by: `tests/controllers/player_queues/test_queue_ids.py::test_a_browser_finds_its_queue_by_its_player_id_with_nothing_stored_for_it`
 
 ### WEB-14 · A browser player an older version stored without changes keeps its saved queue
 
@@ -1521,7 +1541,8 @@ source. It is still the source after the 5 s have passed.
 ## Grouping speakers
 
 Players are grouped through the protocol that can carry the group: their own protocol when they
-are of one make, else an audio protocol they share, such as AirPlay. Most examples use speakers of
+are of one make, else an audio protocol they share, such as AirPlay. Once one member needs that
+audio protocol, every member that has it joins on it. Most examples use speakers of
 one make that can all group with each other (Kitchen, Office, Den), and speakers of two makes that
 share an AirPlay receiver (Lounge, Study).
 
@@ -1625,6 +1646,25 @@ receiver, Study shows as synced to Lounge, and both have their AirPlay receiver 
   AirPlay receiver on their host.
 - Proven by: `test_grouping.py::test_speakers_of_different_makes_group_over_a_shared_audio_protocol`
 
+### GROUP-82 · Members join the audio protocol their group needs, whatever their order
+
+Kitchen and Office are Sonos speakers with an AirPlay receiver, Den is a Sonos speaker without
+one, and Study only has AirPlay. The user adds Office and Study to Kitchen, in either order: Study
+needs AirPlay, so Kitchen's AirPlay receiver takes Study and Office, and Kitchen's own protocol
+takes nobody. Den, added with them, has no AirPlay receiver and joins Kitchen on its own protocol.
+Office and Den alone need no AirPlay: they both join Kitchen on its own protocol. A sync group of
+Sonos speakers with a Sendspin bridge and a speaker that only has Sendspin plays them all over
+Sendspin the same way when it starts.
+
+- End-to-end: **possible with** two Sonos speakers with AirPlay, a Sonos speaker without it and an
+  AirPlay receiver; the sync group also needs a Sendspin bridge on the Sonos speakers and a Sendspin
+  client.
+- Proven by:
+  - `test_grouping.py::test_members_join_the_audio_protocol_the_group_needs_in_any_order`
+  - `test_grouping.py::test_a_member_without_the_groups_audio_protocol_joins_natively_beside_it`
+  - `test_grouping.py::test_members_that_all_group_natively_stay_on_the_leaders_own_protocol`
+  - `test_grouping.py::test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs`
+
 ### GROUP-10 · A playing leader moves to the protocol a new member needs
 
 Lounge plays through its own protocol. The user adds Study, which can only follow over AirPlay:
@@ -1643,16 +1683,22 @@ the playback there: the receiver gets no play, and Lounge does not play.
 - End-to-end: **no**: the pause has to fall within the group change.
 - Proven by: `test_grouping.py::test_a_leader_paused_during_the_join_moves_its_output_without_resuming`
 
-### GROUP-51 · Members on the leader's own stream follow it onto AirPlay, or leave
+### GROUP-51 · Native members follow their leader onto AirPlay when they have it
 
 Kitchen plays with Office and Den on HEOS, which can not pass AirPlay on to its members. The
 user adds Office again and Patio, which only has AirPlay. Kitchen's playback moves to its AirPlay
 receiver, which takes Patio and Office in one call. Den has no AirPlay receiver: it leaves the
-group, and that is logged as a warning.
+group, and that is logged as a warning. Speakers whose own group plays on beside AirPlay, such as
+Sonos, move the same way: when Study, which only has AirPlay, is added to a Sonos Kitchen that
+plays with Office and Den, Office follows over its AirPlay receiver and leaves the Sonos group, and
+Den, without one, stays in it. When the same call removes Office, Office leaves the group instead.
 
 - End-to-end: **possible with** two HEOS speakers with AirPlay, a HEOS speaker without it, and an
-  AirPlay receiver.
-- Proven by: `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
+  AirPlay receiver; for Sonos, the setup of GROUP-82.
+- Proven by:
+  - `test_grouping.py::test_members_on_the_leaders_own_stream_follow_it_onto_airplay`
+  - `test_grouping.py::test_native_members_with_airplay_follow_their_leader_onto_it`
+  - `test_grouping.py::test_a_native_member_removed_in_the_same_call_does_not_follow_onto_airplay`
 
 ### GROUP-11 · A member that would silence another member is refused
 
@@ -1691,7 +1737,8 @@ Den has a Cast and a DLNA receiver and no protocol of its own. The Cast group Do
 speaker group the Cast devices form themselves, plays on Den's Cast receiver. Den shows that it
 plays, and later that it is paused, at the position of Downstairs, as clients and Home Assistant
 read it. A group Music Assistant forms of the same member, which takes its state from its
-members, leaves Den with its own state.
+members, leaves Den with its own state. Either way clients see Downstairs as Den's source, by the
+id of Downstairs.
 
 - End-to-end: **possible with** a Cast group that holds a Cast receiver of another brand.
 - Proven by: `test_grouping.py::test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays`
@@ -1705,6 +1752,7 @@ it plays.
 
 The user creates the sync group Downstairs of Kitchen and Office and plays it. Kitchen leads,
 Office follows Kitchen, Kitchen shows Downstairs as the group it plays for, and Downstairs plays.
+Clients see both members play the queue of Downstairs, by the id of Downstairs.
 
 - End-to-end: **yes**. A sync group of two Squeezelite players.
 - Proven by: `test_grouping.py::test_a_sync_group_groups_its_members_on_a_leader_when_it_plays`
@@ -1989,6 +2037,28 @@ Office go first.
 - Proven by:
   - `test_group_stop.py::test_a_group_that_is_stopped_after_its_music_ended_frees_its_members`
   - `test_group_stop.py::test_a_member_of_a_fixed_group_whose_music_ended_plays_its_own_music_at_once`
+
+### GROUP-83 · A group that ends while it plays stops its queue
+
+Downstairs is a dynamic sync group that plays with Kitchen leading. When Kitchen is ungrouped as
+its last member, or all its members are removed at once, Kitchen stops and the queue of Downstairs
+stops as at a stop of Downstairs, without another command to a speaker. The queue then prepares no
+next track, so a music service such as Spotify streams no audio that nobody hears. Once Kitchen is
+a member again, a play on Downstairs plays on from where the music stopped. The queue also stops
+when a playing Downstairs, a sync group or a universal group, is ungrouped, or when a member of a
+sync group with a fixed member list is ungrouped. On a protocol that can not hand the session over,
+Downstairs forms anew two seconds after Kitchen left, with the members that are left: its queue
+stops as well when they leave before then, or when none of them can lead, as a screen that only
+follows the group.
+
+- End-to-end: **yes**. Two virtual Squeezelite players, and once more two AirPlay receivers, whose
+  session a member takes over; after the stop the server log shows no next track being prepared.
+- Proven by:
+  - `test_group_stop.py::test_a_sync_group_whose_last_member_leaves_while_it_plays_stops_its_queue`
+  - `test_group_stop.py::test_a_sync_group_whose_last_members_leave_before_it_plays_on_stops_its_queue`
+  - `test_group_stop.py::test_a_sync_group_left_without_a_member_that_can_lead_stops_its_queue`
+  - `test_group_stop.py::test_a_sync_group_whose_last_member_left_plays_on_from_there_when_it_is_played`
+  - `test_group_stop.py::test_a_group_whose_session_is_released_while_it_plays_stops_its_queue`
 
 ### GROUP-21 · A group comes back after a restart with its members
 
@@ -3090,3 +3160,54 @@ speakers are idle and free again; a stop also ends the session of Spotify.
   - `test_paused_live_source.py::test_a_paused_sync_group_lets_its_speakers_go_at_the_pause_timeout`
   - `test_paused_live_source.py::test_a_stop_of_a_paused_sync_group_lets_the_source_go`
   - `test_paused_live_source.py::test_a_sync_group_whose_source_ends_while_paused_goes_idle`
+
+## A player's own queue as its source
+
+Every player has a queue of its own, which is its source whenever nothing else is. Clients name
+that queue by the id of its player, as the player's source list does, while the player holds it by
+the id of the queue. A command that names the queue the way a client does reaches it. In the
+examples the Den speaker plays its own queue.
+
+### SOURCE-8 · A player that is handed the queue it plays keeps playing
+
+A client selects the own queue of the Den speaker as its source while the speaker plays it, by the
+id of the player or without naming a source. The speaker is not stopped and plays on from its
+queue. Clients see that queue as Den's source by the id of Den, as Den's source list names it.
+
+- End-to-end: **yes**.
+- Proven by: `test_own_queue_source.py::test_a_player_that_is_handed_its_own_queue_again_plays_on`
+
+### SOURCE-9 · The own queue selected again after an app took over is the one the player follows
+
+An app on the Den speaker takes it over from its queue, and a client selects the own queue again,
+by the id of the player or without naming a source. The player has its own queue as its source
+again, and the queue follows the player.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own.
+- Proven by:
+  `test_own_queue_source.py::test_a_player_that_selects_its_queue_back_holds_it_by_the_queue_id`
+
+### SOURCE-10 · A resume that names the own queue the way a client does plays the queue
+
+The queue of the Den speaker is stopped and a client resumes it by the id of the player. Or an app
+took the speaker over, and a client resumes it with the media it was shown for the player, which
+names the queue by the id of the player and has no playback session of its own to stream from.
+Either way the queue resumes on the speaker and is its source again.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own, for the
+  resume with the media.
+- Proven by:
+  - `test_own_queue_source.py::test_a_resume_of_the_queue_by_the_player_id_plays_the_queue`
+  - `test_own_queue_source.py::test_media_a_client_hands_back_plays_as_the_queue_it_came_from`
+
+### SOURCE-11 · Shuffle and repeat for the own queue reach it while it is the source
+
+A client turns shuffle or repeat on for the source of the Den speaker and names its own queue by
+the id of the player: the queue shuffles or repeats. Once an app on the speaker has taken it over,
+the command is refused because that source no longer plays there, and the queue is left as it was.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own, for the
+  refusal.
+- Proven by:
+  - `test_own_queue_source.py::test_a_queue_command_aimed_at_the_queue_by_the_player_id_reaches_it`
+  - `test_own_queue_source.py::test_a_queue_command_aimed_at_a_queue_that_lost_the_player_is_refused`

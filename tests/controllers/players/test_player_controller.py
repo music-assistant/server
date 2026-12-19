@@ -79,7 +79,6 @@ from music_assistant.constants import (
     DEFAULT_POWER_ON_STARTUP_TIME,
 )
 from music_assistant.controllers.music import MusicController
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players import group_commands as players_group_commands
@@ -102,6 +101,7 @@ from tests.common import (
     MockProtocol,
     MockProvider,
     attach_mock,
+    bare_queue_controller,
     record_lock_waits,
     use_queue_id_binding,
     use_real_create_task,
@@ -3986,7 +3986,7 @@ class TestOfflinePowerControl:
         :param ending: How the wait for the player ends.
         """
         controller, _player, _protocol, _control = self._setup(mock_mass)
-        queues: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        queues: Any = bare_queue_controller()
         queues.mass = mock_mass
         queue = _stub_queue("player_1")
         queues._queue_data = {"player_1": PlayerQueueData(queue=queue)}
@@ -4098,7 +4098,7 @@ class TestOfflinePowerControl:
     ) -> None:
         """A queue action that powers the player on is refused before the control is switched."""
         _ctrl, _player, _protocol, control = self._setup(mock_mass)
-        queues: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        queues: Any = bare_queue_controller()
         queues.mass = mock_mass
         queue = cast("PlayerQueue", MagicMock(extra_attributes={}))
         queues._queue_data = {"player_1": PlayerQueueData(queue=queue)}
@@ -4117,7 +4117,7 @@ class TestOfflinePowerControl:
     ) -> None:
         """A queue stop or pause calls off the power on of a starting player, and its play."""
         _ctrl, player, _protocol, control = self._setup(mock_mass, comes_online=False)
-        queues: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        queues: Any = bare_queue_controller()
         queues.mass = mock_mass
         queue = cast("PlayerQueue", MagicMock(extra_attributes={}))
         queues._queue_data = {"player_1": PlayerQueueData(queue=queue)}

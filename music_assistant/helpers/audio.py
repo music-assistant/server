@@ -59,6 +59,8 @@ WAVE_HEADER_SIZE: Final[int] = 44
 # Strict DLNA/UPnP devices reject non-standard MIME types (e.g. audio/mp3).
 _MIME_TYPE_OVERRIDES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
+    # its header holds its format; strict DLNA renderers refuse "audio/wav;rate=..."
+    "wav": "audio/wav",
     # the playlist of an HLS stream
     "m3u8": "application/vnd.apple.mpegurl",
 }
@@ -857,6 +859,9 @@ def get_normalization_mode(
     """
     Get the volume normalization mode for a given queue and stream.
 
+    For a stream that prefers its album's loudness, the album's value is the measurement; only
+    Automatic falls back to the stream's own value while the album has none.
+
     :param preference: The configured normalization preference for the stream's media type
         (tracks or radio), from the streams core config.
     :param volume_normalization_enabled: Whether normalization is enabled for the queue, already
@@ -883,23 +888,29 @@ def get_normalization_mode(
         # no target loudness set, disable normalization
         return VolumeNormalizationMode.DISABLED
 
-    # Automatic without a measurement: a gain from the best estimate
-    if streamdetails.loudness is None and preference in (
+    automatic = preference in (
         VolumeNormalizationMode.FALLBACK_DYNAMIC,
         VolumeNormalizationMode.DYNAMIC,
-    ):
+    )
+    measured = streamdetails.loudness is not None
+    if streamdetails.prefer_album_loudness:
+        # until the album's value is known, Automatic plays each track on its own
+        measured = streamdetails.loudness_album is not None or (measured and automatic)
+
+    # Automatic without a measurement: a gain from the best estimate
+    if not measured and automatic:
         return VolumeNormalizationMode.DYNAMIC
 
     # handle no measurement available and no fallback allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.MEASUREMENT_ONLY:
+    if not measured and preference == VolumeNormalizationMode.MEASUREMENT_ONLY:
         return VolumeNormalizationMode.DISABLED
 
     # handle no measurement available and fallback to fixed gain is allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.FALLBACK_FIXED_GAIN:
+    if not measured and preference == VolumeNormalizationMode.FALLBACK_FIXED_GAIN:
         return VolumeNormalizationMode.FIXED_GAIN
 
     # handle measurement available - chosen mode is measurement
-    if streamdetails.loudness is not None and preference not in (
+    if measured and preference not in (
         VolumeNormalizationMode.DISABLED,
         VolumeNormalizationMode.FIXED_GAIN,
     ):

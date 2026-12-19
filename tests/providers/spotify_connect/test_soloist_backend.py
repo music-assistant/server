@@ -2123,3 +2123,80 @@ def test_audio_prefs_corrupt_file_skips_only_that_store(tmp_path: Path) -> None:
     assert (settings / "prefs").read_bytes() == corrupt
     user_prefs = (settings / "Users" / "alice-user" / "prefs").read_text()
     assert "audio.crossfade.time_v2=8000" in user_prefs
+
+
+async def test_diagnostics_count_restarts_exit_codes_and_engine_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A daemon that exits is counted with its exit code and the known lines it printed."""
+    backend, _events = _runner_backend()
+    monkeypatch.setattr(soloist_backend, "RESTART_DELAY_S", 0)
+    _patch_spawn(
+        monkeypatch,
+        [
+            _FakeProc(
+                exit_code=1,
+                stdout_lines=[
+                    "restoring session",
+                    "login failed: make sure --api-key is valid",
+                    "login failed: make sure --api-key is valid",
+                ],
+            ),
+            # closed for a planned respawn, then stopped on purpose: their exit
+            # codes say nothing about the daemon
+            _FakeProc(exit_code=-15, on_close=lambda: setattr(backend, "_respawn_requested", True)),
+            _FakeProc(exit_code=-15, on_close=lambda: setattr(backend, "_stop_called", True)),
+        ],
+    )
+
+    await backend._daemon_runner()
+
+    assert backend.get_diagnostics() == {
+        "running": False,
+        "restarts": 2,
+        "last_exit_codes": [1],
+        "logged_in": None,
+        "active_device": None,
+        "last_status": None,
+        "engine_messages": ["login failed"],
+    }
+
+
+async def test_diagnostics_follow_the_daemons_own_reports() -> None:
+    """Sign-in, device and status are this device's own; another device's session is not."""
+    backend, _events = _make_backend()
+    backend._proc = _FakeProc()  # type: ignore[assignment]
+
+    await backend._handle_event(
+        _event("auth_state", SoloistAuthState(logged_in=True, is_active=True))
+    )
+    await backend._handle_event(_event("playback_state", _session_state("playing", is_active=True)))
+    await backend._handle_event(_event("device_changed", SoloistDeviceChanged(is_active=False)))
+    await backend._handle_event(_event("playback_changed", _session_state("paused")))
+
+    diagnostics = backend.get_diagnostics()
+    assert diagnostics["running"] is True
+    assert diagnostics["logged_in"] is True
+    assert diagnostics["active_device"] is False
+    assert diagnostics["last_status"] == "playing"
+    # diagnostics land on public issues: no names, uris or engine output
+    assert "spotify:" not in repr(diagnostics)
+    assert "Test Device" not in repr(diagnostics)
+
+
+async def test_a_respawned_daemon_reports_its_sign_in_afresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the previous daemon reported does not describe the one that replaced it."""
+    backend, _events = _runner_backend()
+    await backend._handle_event(
+        _event("auth_state", SoloistAuthState(logged_in=True, is_active=True))
+    )
+    _patch_spawn(
+        monkeypatch,
+        [_FakeProc(on_close=lambda: setattr(backend, "_stop_called", True))],
+    )
+
+    await backend._daemon_runner()
+
+    assert backend.get_diagnostics()["logged_in"] is None

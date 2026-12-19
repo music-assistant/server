@@ -19,6 +19,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 from .test_play_request_timeout import _locked, _with_player_locks
 
@@ -33,7 +34,7 @@ def _controller(
     load_error: MusicAssistantError,
 ) -> tuple[PlayerQueuesController, AsyncMock, AsyncMock]:
     """Build a bare controller whose queue items all fail to load with the given error."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=4)
     queue_data = PlayerQueueData(queue=queue)
     queue_data.items = [

@@ -67,6 +67,10 @@
     "soloist_api_key": {
       "title": "Create your Soloist API key",
       "description": "Soloist needs a personal API key, created with a Spotify **Premium** account:\n\n1. Open the [Soloist API key page](https://developer.spotify.com/dashboard/soloist) and sign in with your Spotify account.\n2. Accept Spotify's terms if you are asked to.\n3. Choose **Generate API Key**.\n4. Copy the key and paste it below.\n\nMusic Assistant stores the key encrypted and only shares it with the Soloist app. Your Spotify username and password are never asked for."
+    },
+    "players": {
+      "title": "Choose your speakers",
+      "description": "Pick the speakers you want to play to from the Spotify app. You can change this later in the Spotify Connect settings."
     }
   },
   "errors": {

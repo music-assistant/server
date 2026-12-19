@@ -312,13 +312,12 @@ class AirPlayPlayer(PlayerProtocol):
     def hires_playback_enabled(self) -> bool:
         """Return if 24-bit hi-res playback is possible and enabled for this player."""
         if self.carries_set:
-            # a set plays on its speakers, and a stereo pair also on the speaker that carries it
+            # the toggle of a set decides for all of its speakers, as far as their route allows
             endpoints = self.endpoints
-            return bool(endpoints) and all(
-                endpoint._hires_enabled_here
-                if endpoint is self
-                else endpoint.hires_playback_enabled
-                for endpoint in endpoints
+            return (
+                bool(endpoints)
+                and self._hires_enabled_here
+                and all(endpoint._hires_route for endpoint in endpoints)
             )
         return self._hires_enabled_here
 
@@ -685,7 +684,7 @@ class AirPlayPlayer(PlayerProtocol):
                 key=CONF_ENABLE_HIRES,
                 type=ConfigEntryType.BOOLEAN,
                 default_value=self._hires_default_enabled,
-                hidden=not self._hires_route or self.carries_set,
+                hidden=not self._hires_route,
                 category="protocol_generic",
                 requires_reload=True,
             )
@@ -1307,15 +1306,12 @@ class AirPlayPlayer(PlayerProtocol):
             self._attr_elapsed_time_last_updated = time.time()
         self.update_state()
 
-    def get_stream_pcm_format(self, session_pcm_format: AudioFormat) -> AudioFormat:
-        """
-        Return the PCM format to feed this player's cliairplay process.
-
-        :param session_pcm_format: The PCM format of the (shared) stream session.
-        """
-        # the speakers of a set decide whether it plays 24-bit; its own device is not heard
+    @property
+    def stream_pcm_formats(self) -> list[AudioFormat]:
+        """Return the PCM formats this player's cliairplay process takes, its default first."""
+        # the Apple TV of a set is not heard, so it keeps the base format
         if not self.hires_playback_enabled or not self.renders_audio:
-            return AIRPLAY_PCM_FORMAT
+            return [AIRPLAY_PCM_FORMAT]
         # 24-bit: the binary expects raw s32le input on stdin (--bitdepth 24)
         # and truncates to 24-bit ALAC internally.
         # only the 24-bit rates the receiver lists (Shairport Sync decodes 48 kHz
@@ -1325,16 +1321,22 @@ class AirPlayPlayer(PlayerProtocol):
             for bit, sample_rate in AIRPLAY_HIRES_FORMATS.items()
             if self.advertised_audio_formats & bit
         ] or list(AIRPLAY_HIRES_FORMATS.values())
+        return [
+            AudioFormat(content_type=ContentType.PCM_S32LE, sample_rate=sample_rate, bit_depth=24)
+            for sample_rate in listed_rates
+        ]
+
+    def get_stream_pcm_format(self, session_pcm_format: AudioFormat) -> AudioFormat:
+        """
+        Return the PCM format to feed this player's cliairplay process.
+
+        :param session_pcm_format: The PCM format of the (shared) stream session.
+        """
+        formats = self.stream_pcm_formats
         # an unlisted session rate falls back to the first listed one
-        sample_rate = (
-            session_pcm_format.sample_rate
-            if session_pcm_format.sample_rate in listed_rates
-            else listed_rates[0]
-        )
-        return AudioFormat(
-            content_type=ContentType.PCM_S32LE,
-            sample_rate=sample_rate,
-            bit_depth=24,
+        return next(
+            (fmt for fmt in formats if fmt.sample_rate == session_pcm_format.sample_rate),
+            formats[0],
         )
 
     @property
@@ -2327,6 +2329,9 @@ class AirPlayPlayer(PlayerProtocol):
     @property
     def _hires_default_enabled(self) -> bool:
         """Return the per-device default for the 24-bit toggle."""
+        # the speakers of a set are HomePods, which default to 16-bit
+        if self.carries_set:
+            return False
         return bool(self.advertised_audio_formats & AIRPLAY_HIRES_AUDIO_FORMATS) and (
             default_hires_enabled(self.device_info.manufacturer or "", self.device_info.model or "")
         )

@@ -60,3 +60,40 @@ def test_a_control_from_snapcast_runs_its_command(
     )
 
     send_request.assert_called_once_with(api_command, **args)
+
+
+@pytest.mark.parametrize(
+    ("image", "art_url"),
+    [
+        ({"image": None}, None),
+        ({}, None),
+        (
+            {"image": {"proxy_id": "cover-1"}},
+            "http://192.168.1.10:8097/imageproxy/cover-1?size=512",
+        ),
+    ],
+)
+def test_the_properties_of_an_item_have_its_artwork_if_it_has_any(
+    monkeypatch: pytest.MonkeyPatch, image: dict[str, Any], art_url: str | None
+) -> None:
+    """Snapcast gets the art url of an item with artwork, and no art url for one without."""
+    script, _ = _control(monkeypatch)
+    script.streamserver_ip = "192.168.1.10"
+    script.streamserver_port = 8097
+    track = {"uri": "test://track/1", "duration": 60, "name": "Tone", "artists": []}
+
+    properties = script._create_properties(
+        {
+            "state": "playing",
+            "repeat_mode": "off",
+            "shuffle_enabled": False,
+            "elapsed_time": 0,
+            "current_index": 0,
+            "current_item": {"queue_item_id": "item-1", "name": "Tone", "media_item": track}
+            | image,
+            "next_item": None,
+        }
+    )
+
+    assert properties["metadata"]["title"] == "Tone"
+    assert properties["metadata"]["artUrl"] == art_url

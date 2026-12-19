@@ -35,6 +35,7 @@ from music_assistant.controllers.player_queues.constants import MANAGED_POOL_TAR
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 NOW = 1_000_000
 DAY = 86_400
@@ -95,7 +96,7 @@ def _queue_item(queue_id: str, track: Track) -> QueueItem:
 
 def _controller(snapshot: RecencySnapshot) -> PlayerQueuesController:
     """Build a bare controller wired to drive ``_handle_play_media`` with a real ``ManagedPool``."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.music.recency.snapshot = AsyncMock(return_value=snapshot)

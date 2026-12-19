@@ -114,7 +114,7 @@
     },
     "ignore_album_playlists": {
       "label": "Ignore playlists with album tracks within album folders",
-      "description": "A digital album often comes with a playlist file (.m3u) that contains the tracks of the album. \nAdding all these playlists to the library, is not very practical so it's better to just ignore them.\n\nIf this option is enabled, all playlists will be ignored which are more than 1 level deep anywhere in the folder structure. E.g. /music/artistname/albumname/playlist.m3u"
+      "description": "A digital album often comes with a playlist file (.m3u) that contains the tracks of the album. \nAdding all these playlists to the library is not very practical, so it's better to just ignore them.\n\nIf this option is enabled, a playlist is ignored when it sits next to the tracks in an album folder (e.g. albumname/playlist.m3u), and so is every playlist two or more folders deep (e.g. artistname/albumname/playlist.m3u). Playlists in the top folder, or in a folder without tracks such as Playlists/, are kept."
     },
     "propagate_track_genres": {
       "label": "Propagate track genres to albums and artists",
@@ -510,6 +510,7 @@
     "troubleshoot_problem": {
       "label": "What do you notice?",
       "options": {
+        "no_sound": "Nothing plays, or only noise",
         "dropouts": "Playback stutters, drops out or stops after a few seconds",
         "pause_between_tracks": "A pause or stop between tracks",
         "out_of_sync": "Out of sync with other players or the TV",
@@ -520,6 +521,7 @@
         "not_listed": "My problem is not listed, or nothing helped"
       },
       "option_descriptions": {
+        "no_sound": "A track does not start, or you hear silence, static or noise instead of music.",
         "dropouts": "The music skips, has gaps or stops by itself while a track plays.",
         "pause_between_tracks": "There is silence between tracks, or the player stops after a track and does not continue right away.",
         "out_of_sync": "It plays a bit ahead of or behind the other players in its group, or the picture on the TV.",

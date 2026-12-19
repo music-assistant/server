@@ -13,6 +13,7 @@ are subclasses that replace how a folder is listed and how a file is read.
 - `folder_release.py`: the MusicBrainz release a folder or album is, as stored, and the gaps it
   fills in the tags of its files.
 - `file_names.py`: the title, artist and track number the names of a folder's files give.
+- `identifications.py`: the recordings the files were identified as by their sound.
 - `cue.py`: CUE sheets, which split one audio file into tracks.
 - `helpers.py`: folder walking, path handling and the matching of folder names to albums and
   artists.
@@ -179,3 +180,57 @@ MusicBrainz may be asked, and for a file of an album MusicBrainz was asked about
 a file without an album tag reads its folder only when the folder's cached summaries say it may
 give an album, so a folder of thousands of loose files is not read for each of them; a folder that
 gives an album since its last read gives it to its files in the next sync.
+
+## Files identified by their sound
+
+An audio analysis provider such as AcoustID can identify a music file by its sound and tells the
+source which MusicBrainz recording it is, with its title, artists and ids. The source keeps that per
+file path (persistent, so it survives a cache clear) and uses it every time it reads the file, to
+fill only what the file lacks. The order of trust is the tags, then the MusicBrainz release of the
+folder, then the identification, then what the file and folder names give:
+
+- the identified title is used when the file has no title tag and the release gives none; it
+  replaces a title taken from the file name, and keeps the version that name gives (`(Live)`);
+- the identified artists, with their MusicBrainz ids, only when the file would otherwise get no
+  artist at all (`[unknown]`);
+- the recording id and AcoustID id when the tags have none, and the ISRCs of the recording when
+  the file's recording id is the identified one.
+
+A title tag that names another song than the identified title (compared ignoring case, punctuation
+and versions) makes the file ignore its identification entirely, ids included. A file whose tags
+hold a title, an artist and a recording id has nothing to fill, so its identification is not read.
+
+A file whose library track had no artist when it was identified is read again in the next sync, so
+its track gets the identified title and artists; the files to read are stored, so this also holds
+after a restart, and each is read once for it. Any other identified file takes its identification
+the next time it is read for another reason. The identification of a removed file is dropped, and
+all of them are when the source is removed. CUE sheet tracks are named by their sheet and keep none.
+
+An identification is kept with the length of its file. Tags can change without the audio changing,
+but audio of another length at the same path is another file, so its identification is dropped.
+
+## How files become an audiobook
+
+A source with audiobooks reads a book from one file or from a folder of files. A single file with
+embedded chapters is a book of its own, stored with the checksum of that file.
+
+Any other book is a folder of chapter files. Its book folder is the folder that holds the files,
+together with its disc folders, the subfolders whose name starts with a numbered CD, disc, disk or
+DVD (`CD1`, `Disc 2`), so a book split over discs is one book. A volume or part folder (`Vol. 2`,
+`Part 1`) holds a book of its own, and so does a disc folder directly under the root. A file whose
+album tag differs from the book's and that has a title tag is another book in the same folder.
+
+The chapters follow the disc and track number tags when every pair is unique. Otherwise, when the
+track numbers start again without disc tags or the files have no track tags, they follow the file
+paths, with numbers in numeric order (`Part 2` before `Part 10`, `CD2` before `CD10`). The first
+file in that order that its own tags do not mark as a later chapter holds the book, and its path is
+the book's id. Every other file of the book raises `IsChapterFile` when it is read, so it is no
+book of its own and the sync removes a book stored for it before. The album tag names the book;
+without one, a file without a track tag gives its title, and otherwise the book folder its name.
+
+Such a book is stored with the signature of its book folder and disc folders, their audio files
+and artwork, so a change to any of them, on any disc, reads the book again. The chapters (position,
+start and end) are stored with the book, while playback takes the list of chapter files from the
+cache and makes it again when that has expired. So a change to the chapter order must read the
+stored books again, once: the hidden `*_reparse_done` config values of the source mark which of
+those one-time reads are done.

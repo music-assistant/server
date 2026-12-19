@@ -9,13 +9,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from bidict import bidict
 from music_assistant_models.enums import MediaType
+from music_assistant_models.helpers import create_safe_string
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import CONF_LOG_LEVEL, VERBOSE_LOG_LEVEL
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.snapcast.constants import MASS_STREAM_PREFIX
 from music_assistant.providers.snapcast.provider import SnapCastProvider
-from tests.common import use_queue_id_binding
+from tests.common import bind_queue_id, use_queue_id_binding
 
 
 def _provider_with_log_level(level: int) -> SnapCastProvider:
@@ -145,7 +146,7 @@ def _group_media(shared: bool) -> tuple[SnapCastProvider, PlayerMedia]:
     media = PlayerMedia(
         uri="http://ma.local/ugp/ugp_abc.mp3?player_id=member",
         media_type=MediaType.FLOW_STREAM,
-        source_id=group.player_id,
+        source_id=bind_queue_id(provider.mass.player_queues, group.player_id),
     )
     return provider, media
 
@@ -158,7 +159,8 @@ async def test_the_shared_stream_of_a_group_is_one_snapcast_stream() -> None:
         stream_class.return_value.setup = AsyncMock()
         await provider.get_snapcast_media_stream(media)
 
-    assert stream_class.call_args.kwargs["stream_name"] == f"{MASS_STREAM_PREFIX}pl0123456789ab"
+    stream_name = create_safe_string(media.source_id or "", lowercase=False)
+    assert stream_class.call_args.kwargs["stream_name"] == f"{MASS_STREAM_PREFIX}{stream_name}"
     assert stream_class.call_args.kwargs["destroy_on_stop"] is True
 
 
@@ -170,4 +172,5 @@ async def test_other_media_of_a_group_gets_a_stream_of_its_own() -> None:
         stream_class.return_value.setup = AsyncMock()
         await provider.get_snapcast_media_stream(media)
 
-    assert "pl0123456789ab" not in stream_class.call_args.kwargs["stream_name"]
+    stream_name = create_safe_string(media.source_id or "", lowercase=False)
+    assert stream_name not in stream_class.call_args.kwargs["stream_name"]

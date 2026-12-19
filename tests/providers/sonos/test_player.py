@@ -51,7 +51,7 @@ from music_assistant.providers.sonos.const import (
     UPNP_PORT,
 )
 from music_assistant.providers.sonos.player import SonosPlayer, _has_device_feature
-from tests.common import use_queue_id_binding
+from tests.common import bare_queue_controller, use_queue_id_binding
 from tests.providers.sonos.test_cloud_queue import _error_report, _make_cloud_queue
 
 if TYPE_CHECKING:
@@ -1085,7 +1085,7 @@ def _real_queues(queue_id: str, item_ids: list[str]) -> PlayerQueuesController:
         QueueItem(queue_id=queue_id, queue_item_id=x, name=x, duration=180) for x in item_ids
     ]
     queue.items = len(data.items)
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.mass = MagicMock()
     queues._queue_data = {queue_id: data}
     return queues

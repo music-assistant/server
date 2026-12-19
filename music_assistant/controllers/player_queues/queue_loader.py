@@ -520,6 +520,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 queue_item, seek_position_ms=int(seek_position * 1000)
             )
 
+        if not is_start:
+            # the next play of an item that repeats itself moves the start of the play that runs
+            self.keep_play_start(queue_item, seek_position)
         # Fetch streamdetails (reuses existing if buffer is still valid for the seek).
         queue_item.streamdetails = await self.mass.streams.audio.get_stream_details(
             queue_item=queue_item,
@@ -1024,7 +1027,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         self.mass.cancel_timer(f"queue_play_index_{queue_id}")
         self._set_transitioning(queue_id, False)
         if not (queue := self.get(queue_id)):
-            raise PlayerUnavailableError(f"Queue {queue_id} is not available")
+            raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
         queue_data = self._queue_data[queue_id]
         # always fetch the underlying player so we can raise early if its not available
         queue_player = self.mass.players.get_player(self.player_id_for(queue_id), True)

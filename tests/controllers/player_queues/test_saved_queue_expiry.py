@@ -25,6 +25,7 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant.controllers.cache import CacheController
@@ -73,7 +74,7 @@ def _controller(
 
     :param cache: The cache controller (or a stand-in) the queues are saved in.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.mass.cache = cache
     ctrl.logger = MagicMock()

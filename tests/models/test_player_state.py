@@ -69,6 +69,8 @@ from tests.common import (
 )
 
 PLAYER_ID = "player_1"
+# the own queue of a player, with an id of its own
+OWN_QUEUE_ID = "queue_1"
 NOW = 1000.0
 SOURCE_URI = "spotify_connect--test://audio_source/main"
 
@@ -154,10 +156,15 @@ def _queue(queue_id: str = PLAYER_ID, **values: Any) -> QueueSnapshot:
     )
 
 
-def _queue_item(**values: Any) -> QueueItem:
-    """Return an item of the player's queue."""
+def _queue_item(queue_id: str = PLAYER_ID, **values: Any) -> QueueItem:
+    """
+    Return an item of a queue.
+
+    :param queue_id: Id of the queue that holds the item.
+    :param values: Values of the item.
+    """
     item_values: dict[str, Any] = {"queue_item_id": "item_1", "name": "Item", "duration": 200}
-    return QueueItem(queue_id=PLAYER_ID, **(item_values | values))
+    return QueueItem(queue_id=queue_id, **(item_values | values))
 
 
 def _audio_source(**values: Any) -> AudioSource:
@@ -1115,6 +1122,64 @@ class TestActiveSource:
         state = _derive(active_mass_source="queue_x", trusts_reported_source=True, own=own)
 
         assert state.active_source == "queue_x"
+
+
+class TestOwnQueueWithAnIdOfItsOwn:
+    """A player whose own queue has another id than the player."""
+
+    def test_idle_player_has_the_id_of_its_own_queue_as_source(self) -> None:
+        """Without anything else going on, the source is the own queue, by the queue's id."""
+        assert _derive(own_queue_id=OWN_QUEUE_ID).active_source == OWN_QUEUE_ID
+
+    @pytest.mark.parametrize(
+        "own",
+        [
+            _own(active_source=PLAYER_ID, playback_state=PlaybackState.PLAYING),
+            _own(active_source="network", playback_state=PlaybackState.IDLE),
+        ],
+        ids=["device_reports_the_player", "idle_on_a_reported_source"],
+    )
+    def test_reported_source_that_is_no_other_source_gives_the_own_queue(
+        self, own: ProtocolSnapshot
+    ) -> None:
+        """A device that reports its player, or is idle, is on the own queue by its id."""
+        assert _derive(own_queue_id=OWN_QUEUE_ID, own=own).active_source == OWN_QUEUE_ID
+
+    def test_own_queue_shows_its_item(self) -> None:
+        """The own queue is found under its id, and its item is the media of the player."""
+        queue = _queue(OWN_QUEUE_ID, current_item=_queue_item(OWN_QUEUE_ID, name="Mine"))
+
+        state = _derive(own_queue_id=OWN_QUEUE_ID, queues={OWN_QUEUE_ID: queue})
+
+        assert state.current_media is not None
+        assert state.current_media.title == "Mine"
+        assert state.current_media.source_id == OWN_QUEUE_ID
+
+    def test_source_list_names_the_own_queue_by_the_player_id(self) -> None:
+        """Clients select the own queue by the id of the player, also when it has another id."""
+        queue = _queue(OWN_QUEUE_ID, items=5)
+
+        state = _derive(own_queue_id=OWN_QUEUE_ID, queues={PLAYER_ID: queue, OWN_QUEUE_ID: queue})
+
+        source = _source(state, PLAYER_ID)
+        assert source is not None
+        assert source.can_play_pause is True
+        assert _source(state, OWN_QUEUE_ID) is None
+
+    @pytest.mark.parametrize(
+        "active_mass_source", [None, OWN_QUEUE_ID, PLAYER_ID], ids=["fallback", "by_id", "legacy"]
+    )
+    def test_own_queue_keeps_the_protocol_candidates(self, active_mass_source: str | None) -> None:
+        """The own queue is audio MA produces itself, whichever id it is held by."""
+        state = _derive(
+            own_queue_id=OWN_QUEUE_ID,
+            active_mass_source=active_mass_source,
+            linked=(make_protocol_snapshot("airplay_1"),),
+            protocol_can_group_with={"player_3"},
+            peers={"player_3": _peer("player_3")},
+        )
+
+        assert state.can_group_with == {"player_3"}
 
 
 class TestActiveSourceAudio:
@@ -2154,7 +2219,7 @@ class TestCurrentMedia:
         state = _derive(
             active_mass_source="queue_x",
             queues={
-                "queue_x": _queue("queue_x", current_item=_queue_item(name="Theirs")),
+                "queue_x": _queue("queue_x", current_item=_queue_item("queue_x", name="Theirs")),
                 PLAYER_ID: _queue(current_item=_queue_item(name="Mine")),
             },
         )
@@ -2299,7 +2364,7 @@ class TestMediaQueue:
         queues = {
             queue_id: _queue(
                 queue_id,
-                current_item=_queue_item(),
+                current_item=_queue_item(queue_id),
                 item_image_url=f"http://img/{queue_id}.jpg",
             )
             for queue_id in (PLAYER_ID, "queue_x")

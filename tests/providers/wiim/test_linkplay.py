@@ -448,6 +448,17 @@ class TestVolume:
 
         assert (player.volume_level, player.volume_muted) == (26, False)
 
+    async def test_poll_shows_a_level_reported_as_text_as_a_number(
+        self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
+    ) -> None:
+        """A legacy LinkPlay device, such as an Arylic, whose level comes as text shows a number."""
+        player = _make_shell(mock_provider, mock_client, mock_upnp_device)
+        mock_client.get_player_status.return_value = {"volume": "26", "mute": False}
+
+        await player.poll()
+
+        assert player.volume_level == 26
+
     async def test_poll_reads_no_volume_while_the_api_is_unreachable(
         self, mock_provider: MagicMock, mock_client: MagicMock, mock_upnp_device: MagicMock
     ) -> None:

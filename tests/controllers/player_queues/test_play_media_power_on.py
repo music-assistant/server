@@ -11,13 +11,13 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 
 def _controller() -> Any:
     """Build a bare controller whose queue "q1" belongs to a switched off player."""
-    ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl: Any = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl._queue_data = {}
     ctrl.mass.players.resolve_player_id = lambda player_id: player_id

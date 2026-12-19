@@ -60,6 +60,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_as_part_of_album,
     played_from_album,
 )
+from music_assistant.controllers.player_queues.state import RunningPlay
 from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
@@ -85,6 +86,18 @@ if TYPE_CHECKING:
 # ended would strand a later resume)
 UNENDABLE_MEDIA_TYPES = (MediaType.RADIO, MediaType.AUDIO_SOURCE)
 
+# the last seconds of a play in which its player can go on to the next play of its item: a
+# standard crossfade into that play starts up to 15 seconds before the end, and a player reports
+# every few seconds
+NEXT_PLAY_WINDOW = 20
+# how far the time a player reports can move back, or past the end of its item, within one play
+ELAPSED_MARGIN = 2
+# how close to the position a seek went to the first report of the player from after it is
+SEEK_ARRIVAL_MARGIN = 5
+# how long after a seek the player can still report from before it; a seek into the last
+# seconds of a play can go on into its next play before the player reports
+SEEK_ARRIVAL_TIMEOUT = 10
+
 
 class PlaybackTrackerMixin(_PlayerQueuesBase):
     """Reconcile a queue's state against its player and drive playback-progress reporting."""
@@ -108,6 +121,51 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # player with a delay and can still read idle on the first playing update
             return reported == queue_id
         return queue_data.queue.state == PlaybackState.PLAYING
+
+    def current_play_start(self, queue_id: str) -> float:
+        """
+        Return the position in the queue's current item that the play its player is in started at.
+
+        :param queue_id: The queue.
+        """
+        queue_data = self._queue_data[queue_id]
+        current_item = queue_data.queue.current_item
+        if current_item is None or current_item.streamdetails is None:
+            return 0
+        if (running_play := self._running_play(queue_data)) is not None:
+            return running_play.start
+        return current_item.streamdetails.seek_position
+
+    def keep_play_start(self, queue_item: QueueItem, next_start: float) -> None:
+        """
+        Keep where the play of the queue's current item started, before its next play moves it.
+
+        The plays of an item that repeats itself share its stream details: those start the
+        next play once it loads, while the play before it runs on.
+
+        :param queue_item: The item whose stream details move to its next play.
+        :param next_start: The position the next play starts at, in seconds.
+        """
+        queue_data = self._queue_data[queue_item.queue_id]
+        current_item = queue_data.queue.current_item
+        streamdetails = queue_item.streamdetails
+        if (
+            queue_data.session_id is None
+            or current_item is None
+            or current_item.queue_item_id != queue_item.queue_item_id
+            or streamdetails is None
+            or streamdetails.seek_position == next_start
+            # kept already, when the next play loaded before
+            or self._running_play(queue_data) is not None
+        ):
+            return
+        queue_data.running_play = RunningPlay(
+            queue_data.session_id,
+            queue_item.queue_item_id,
+            streamdetails.seek_position,
+            # the play can have got to its last seconds before its next play loaded
+            reached=max(0, queue_data.queue.elapsed_time - streamdetails.seek_position),
+        )
 
     def _update_current_index_from_player(self, queue: PlayerQueue, player: Player) -> bool:
         """
@@ -165,15 +223,83 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         speed = get_current_playback_speed(queue)
         if not queue.flow_mode:
             elapsed_time *= speed
-            if (
-                (current_item := queue.current_item)
-                and current_item.streamdetails
-                and current_item.streamdetails.seek_position
-            ):
-                elapsed_time += current_item.streamdetails.seek_position
+            self._follow_running_play(self._queue_data[queue.queue_id], elapsed_time)
+            elapsed_time += self.current_play_start(queue.queue_id)
         queue.elapsed_time = elapsed_time
         queue.elapsed_time_last_updated = time.time()
         queue.playback_speed = speed
+
+    def _running_play(self, queue_data: PlayerQueueData) -> RunningPlay | None:
+        """
+        Return the play that runs on while the next play of its item loaded, if it still plays.
+
+        :param queue_data: The data of the queue.
+        """
+        running_play = queue_data.running_play
+        current_item = queue_data.queue.current_item
+        if (
+            running_play is None
+            or running_play.session_id != queue_data.session_id
+            or current_item is None
+            or running_play.queue_item_id != current_item.queue_item_id
+        ):
+            return None
+        return running_play
+
+    def _seek_running_play(self, queue_data: PlayerQueueData, position_in_play: float) -> None:
+        """
+        Let a seek within the play that runs on set how far that play got.
+
+        Until the player reports the position the seek went to, or some seconds passed, its
+        reports can be from before the seek: those do not end the play.
+
+        :param queue_data: The data of the queue.
+        :param position_in_play: The position the seek goes to, from the start of the play.
+        """
+        if (running_play := self._running_play(queue_data)) is not None:
+            queue_data.running_play = running_play._replace(
+                reached=position_in_play,
+                seek_target=position_in_play,
+                seek_time=time.monotonic(),
+            )
+
+    def _follow_running_play(self, queue_data: PlayerQueueData, elapsed_time: float) -> None:
+        """
+        Follow the play that runs on while the next play of its item loaded, until that one plays.
+
+        The player counts the time of every play from 0: once it counts back from the last
+        seconds of the play, it plays the next one.
+
+        :param queue_data: The data of the queue.
+        :param elapsed_time: The time the player reports in its current play, in media time.
+        """
+        if queue_data.running_play is None:
+            return
+        current_item = queue_data.queue.current_item
+        if (running_play := self._running_play(queue_data)) is None or current_item is None:
+            queue_data.running_play = None
+            return
+        duration = current_item.duration or 0
+        if running_play.start + elapsed_time > duration + ELAPSED_MARGIN:
+            queue_data.running_play = None
+            return
+        if running_play.seek_target is not None:
+            if abs(elapsed_time - running_play.seek_target) <= SEEK_ARRIVAL_MARGIN:
+                # the player got to where the seek went; it can land a bit before it
+                queue_data.running_play = running_play._replace(
+                    reached=min(elapsed_time, running_play.reached), seek_target=None
+                )
+                return
+            if time.monotonic() - running_play.seek_time <= SEEK_ARRIVAL_TIMEOUT:
+                # a report from before the seek
+                return
+            running_play = running_play._replace(seek_target=None)
+            queue_data.running_play = running_play
+        reached_its_end = running_play.reached >= duration - running_play.start - NEXT_PLAY_WINDOW
+        if reached_its_end and elapsed_time < running_play.reached - ELAPSED_MARGIN:
+            queue_data.running_play = None
+        elif elapsed_time > running_play.reached:
+            queue_data.running_play = running_play._replace(reached=elapsed_time)
 
     def _update_queue_from_player(
         self,

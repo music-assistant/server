@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from functools import partial
 from itertools import batched
-from math import isfinite
+from math import isfinite, log10
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -33,11 +33,14 @@ from music_assistant_models.media_items import PodcastEpisode, Track
 
 from music_assistant.constants import (
     CONF_BACKGROUND_SCAN_CONCURRENCY,
+    DB_TABLE_ARTISTS,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_TRACK_ARTISTS,
     DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
     FILESYSTEM_PROVIDER_DOMAINS,
     LOUDNESS_MEASUREMENT_MIN_LUFS,
     MASS_LOGGER_NAME,
+    UNKNOWN_ARTIST,
 )
 from music_assistant.controllers.streams.audio_analysis_codec import (
     decode,
@@ -51,6 +54,7 @@ from music_assistant.controllers.streams.constants import (
     AA_TABLE_FAILURES,
     AA_TABLE_RELATIONS,
     AA_TABLE_SETTINGS,
+    ALBUM_LOUDNESS_MIN_COVERAGE,
 )
 from music_assistant.controllers.streams.stream_sources import rank_provider_mappings
 from music_assistant.helpers.api import api_command
@@ -171,6 +175,34 @@ class RelatedLoudness:
     basis: RelatedLoudnessBasis
     # number of items the estimate is the mean of
     sample_count: int
+
+
+def album_loudness_from_tracks(
+    tracks: Iterable[tuple[float | None, float | None]],
+) -> float | None:
+    """
+    Return the integrated loudness of an album from the loudness of its tracks.
+
+    The tracks with a value must cover at least ALBUM_LOUDNESS_MIN_COVERAGE of the album's
+    playing time. A track without a duration does not count.
+
+    :param tracks: The integrated loudness in LUFS (None when unknown) and the duration in
+        seconds of each track of the album.
+    :returns: The loudness of the album in LUFS, or None when too little of it is known.
+    """
+    total_seconds = known_seconds = energy = 0.0
+    for loudness, duration in tracks:
+        if not duration or duration <= 0:
+            continue
+        total_seconds += duration
+        if loudness is not None:
+            known_seconds += duration
+            energy += duration * 10 ** (loudness / 10)
+    if not known_seconds or known_seconds / total_seconds < ALBUM_LOUDNESS_MIN_COVERAGE:
+        return None
+    # the mean energy, weighted by duration, comes close to a measurement of the whole album,
+    # where a plain mean of the values can be off by several dB
+    return round(10 * log10(energy / known_seconds), 2)
 
 
 def _get_row_value(row: Mapping[str, Any], key: str) -> Any:
@@ -982,80 +1014,37 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param tracks: The tracks to look up stored analysis data for.
         :returns: One entry per given track, in the same order; None where no analysis exists.
         """
-        results: list[AudioMetadata | None] = [None] * len(tracks)
-        if not self._database_ready or not tracks:
-            return results
-        available_aa_domains = self._available_aa_domains()
-        wanted_domains = [d for d in TRACK_EXPORT_AA_PRIORITY if d in available_aa_domains]
-        if not wanted_domains:
-            return results
-
-        prov_keys: dict[str, str | None] = {}
-        ranked_keys: list[list[tuple[str, str]]] = []
-        item_ids_by_prov_key: dict[str, set[str]] = defaultdict(set)
-        for track in tracks:
-            track_keys: list[tuple[str, str]] = []
-            for mapping in rank_provider_mappings(track.provider_mappings):
-                instance = mapping.provider_instance
-                if instance not in prov_keys:
-                    prov_keys[instance] = self._analysis_provider_key(instance)
-                if (prov_key := prov_keys[instance]) is None:
-                    continue
-                track_keys.append((prov_key, mapping.item_id))
-                item_ids_by_prov_key[prov_key].add(mapping.item_id)
-            ranked_keys.append(track_keys)
-
-        domain_params = {f"domain{i}": domain for i, domain in enumerate(wanted_domains)}
-        domain_placeholders = ",".join(f":{name}" for name in domain_params)
-        # rows arrive lowest priority first, so folding them in order lets the
-        # first-listed domain win each field, as in _merged_from_rows
-        priority_order = " ".join(f"WHEN :{name} THEN {i}" for i, name in enumerate(domain_params))
-        analysis_by_key: dict[tuple[str, str], AudioAnalysisData] = defaultdict(AudioAnalysisData)
-        for prov_key, item_ids in item_ids_by_prov_key.items():
-            for chunk in batched(item_ids, _AUDIO_METADATA_BATCH_SIZE, strict=False):
-                params: dict[str, Any] = {f"id{i}": item_id for i, item_id in enumerate(chunk)}
-                id_placeholders = ",".join(f":id{i}" for i in range(len(chunk)))
-                rows = await self.database.get_rows_from_query(
-                    "SELECT item_id, json_extract(header, '$.bpm') AS bpm, "
-                    "json_extract(header, '$.key') AS key, json_extract(header, '$.mode') AS mode, "
-                    "json_extract(header, '$.brightness') AS brightness, "
-                    "json_extract(header, '$.arousal') AS arousal, "
-                    "json_extract(header, '$.loudness_integrated') AS loudness_integrated "
-                    f"FROM {AA_TABLE_ANALYSIS} "
-                    "WHERE provider = :provider AND media_type = :media_type "
-                    f"AND aa_provider_domain IN ({domain_placeholders}) "
-                    f"AND item_id IN ({id_placeholders}) AND json_valid(header) "
-                    f"ORDER BY CASE aa_provider_domain {priority_order} END DESC",
-                    {
-                        **params,
-                        **domain_params,
-                        "provider": prov_key,
-                        "media_type": MediaType.TRACK.value,
-                    },
-                    limit=0,
-                )
-                for row in rows:
-                    analysis_by_key[(prov_key, row["item_id"])].update(
-                        AudioAnalysisData(
-                            bpm=_float_or_none(row["bpm"]),
-                            key=row["key"],
-                            mode=row["mode"],
-                            brightness=_float_or_none(row["brightness"]),
-                            arousal=_float_or_none(row["arousal"]),
-                            loudness_integrated=_float_or_none(row["loudness_integrated"]),
-                        )
-                    )
-
-        metadata_by_key: dict[tuple[str, str], AudioMetadata | None] = {}
-        for index, track_keys in enumerate(ranked_keys):
-            for key in track_keys:
-                if key not in metadata_by_key:
-                    analysis = analysis_by_key.get(key)
-                    metadata_by_key[key] = analysis.as_audio_metadata() if analysis else None
-                if (metadata := metadata_by_key[key]) is not None:
-                    results[index] = metadata
+        results: list[AudioMetadata | None] = []
+        for analyses in await self._get_tracks_analysis(tracks, TRACK_EXPORT_AA_PRIORITY):
+            metadata: AudioMetadata | None = None
+            for analysis in analyses:
+                if (metadata := analysis.as_audio_metadata()) is not None:
                     break
+            results.append(metadata)
         return results
+
+    async def get_album_loudness(self, tracks: Sequence[Track]) -> float | None:
+        """
+        Return the integrated loudness of an album from the stored loudness of its tracks.
+
+        Per track the value from tags or its provider wins over the measured one, as in
+        playback. See album_loudness_from_tracks for how much of the album must be known.
+
+        :param tracks: All tracks of the album.
+        :returns: The loudness of the album in LUFS, or None when too little of it is known.
+        """
+        track_loudness: list[tuple[float | None, float | None]] = []
+        for track, analyses in zip(
+            tracks,
+            await self._get_tracks_analysis(tracks, LOUDNESS_PROVIDER_PRIORITY),
+            strict=True,
+        ):
+            loudness = next(
+                (a.loudness_integrated for a in analyses if a.loudness_integrated is not None),
+                None,
+            )
+            track_loudness.append((loudness, track.duration))
+        return album_loudness_from_tracks(track_loudness)
 
     async def get_vocal_onset(
         self,
@@ -1841,6 +1830,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """
         Return tracks that need (re)analysis for one or more AA providers.
 
+        Tracks without a known artist (their only artist is ``UNKNOWN_ARTIST``) come first.
+
         A track is a candidate for a given AA provider domain when it has no analysis row for
         that domain, when its stored row predates the provider's current analysis_version (a
         NULL stored version, from pre-versioning rows, is also treated as stale), and when no
@@ -1904,7 +1895,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             f"      AND f.analysis_version >= possible.current_version "
             f"      AND (f.next_retry IS NULL OR f.next_retry > :now)"
             f"  ) "
-            f"GROUP BY pm.provider_item_id, pm.provider_instance"
+            f"GROUP BY pm.provider_item_id, pm.provider_instance "
+            f"ORDER BY pm.unknown_artist DESC, pm.provider_item_id, pm.provider_instance"
         )
         async with self._filesystem_track_keys(filesystem_domains):
             rows = await self.database.get_rows_from_query(query, params, limit=limit)
@@ -1977,15 +1969,24 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             await database.execute(
                 f"CREATE TEMP TABLE IF NOT EXISTS {_CANDIDATE_TRACKS_TABLE}("
                 "provider_item_id TEXT NOT NULL, provider_instance TEXT NOT NULL, "
+                "unknown_artist INTEGER NOT NULL, "
                 "PRIMARY KEY(provider_item_id, provider_instance))"
             )
             await database.execute(f"DELETE FROM temp.{_CANDIDATE_TRACKS_TABLE}")
             batch: list[dict[str, Any]] = []
+            # unknown_artist: the track has artists and every one of them is UNKNOWN_ARTIST
+            track_artist = (
+                f"SELECT 1 FROM {DB_TABLE_TRACK_ARTISTS} ta "
+                f"JOIN {DB_TABLE_ARTISTS} a ON a.item_id = ta.artist_id "
+                "WHERE ta.track_id = pm.item_id"
+            )
             async for row in self.mass.music.database.iter_rows_from_query(
-                "SELECT provider_item_id, provider_instance "
-                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-                f"WHERE media_type = :media_type AND provider_domain IN ({fs_inline})",
-                {"media_type": MediaType.TRACK.value},
+                "SELECT pm.provider_item_id, pm.provider_instance, "
+                f"EXISTS({track_artist} AND a.name = :unknown_artist) "
+                f"AND NOT EXISTS({track_artist} AND a.name != :unknown_artist) AS unknown_artist "
+                f"FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
+                f"WHERE pm.media_type = :media_type AND pm.provider_domain IN ({fs_inline})",
+                {"media_type": MediaType.TRACK.value, "unknown_artist": UNKNOWN_ARTIST},
             ):
                 batch.append(dict(row))
                 if len(batch) >= _CANDIDATE_KEYS_BATCH_SIZE:
@@ -2561,6 +2562,78 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             live.source_session, live.reported
         )
         live.reported = live.reported_by = None
+
+    async def _get_tracks_analysis(
+        self, tracks: Sequence[Track], priority: tuple[str, ...]
+    ) -> list[list[AudioAnalysisData]]:
+        """Return the stored scalar analysis of each track's copies, in playback order."""
+        results: list[list[AudioAnalysisData]] = [[] for _ in tracks]
+        if not self._database_ready or not tracks:
+            return results
+        available_aa_domains = self._available_aa_domains()
+        wanted_domains = [d for d in priority if d in available_aa_domains]
+        if not wanted_domains:
+            return results
+
+        prov_keys: dict[str, str | None] = {}
+        ranked_keys: list[list[tuple[str, str]]] = []
+        item_ids_by_prov_key: dict[str, set[str]] = defaultdict(set)
+        for track in tracks:
+            track_keys: list[tuple[str, str]] = []
+            for mapping in rank_provider_mappings(track.provider_mappings):
+                instance = mapping.provider_instance
+                if instance not in prov_keys:
+                    prov_keys[instance] = self._analysis_provider_key(instance)
+                if (prov_key := prov_keys[instance]) is None:
+                    continue
+                track_keys.append((prov_key, mapping.item_id))
+                item_ids_by_prov_key[prov_key].add(mapping.item_id)
+            ranked_keys.append(track_keys)
+
+        domain_params = {f"domain{i}": domain for i, domain in enumerate(wanted_domains)}
+        domain_placeholders = ",".join(f":{name}" for name in domain_params)
+        # rows arrive lowest priority first, so folding them in order lets the
+        # first-listed domain win each field, as in _merged_from_rows
+        priority_order = " ".join(f"WHEN :{name} THEN {i}" for i, name in enumerate(domain_params))
+        analysis_by_key: dict[tuple[str, str], AudioAnalysisData] = defaultdict(AudioAnalysisData)
+        for prov_key, item_ids in item_ids_by_prov_key.items():
+            for chunk in batched(item_ids, _AUDIO_METADATA_BATCH_SIZE, strict=False):
+                params: dict[str, Any] = {f"id{i}": item_id for i, item_id in enumerate(chunk)}
+                id_placeholders = ",".join(f":id{i}" for i in range(len(chunk)))
+                rows = await self.database.get_rows_from_query(
+                    "SELECT item_id, json_extract(header, '$.bpm') AS bpm, "
+                    "json_extract(header, '$.key') AS key, json_extract(header, '$.mode') AS mode, "
+                    "json_extract(header, '$.brightness') AS brightness, "
+                    "json_extract(header, '$.arousal') AS arousal, "
+                    "json_extract(header, '$.loudness_integrated') AS loudness_integrated "
+                    f"FROM {AA_TABLE_ANALYSIS} "
+                    "WHERE provider = :provider AND media_type = :media_type "
+                    f"AND aa_provider_domain IN ({domain_placeholders}) "
+                    f"AND item_id IN ({id_placeholders}) AND json_valid(header) "
+                    f"ORDER BY CASE aa_provider_domain {priority_order} END DESC",
+                    {
+                        **params,
+                        **domain_params,
+                        "provider": prov_key,
+                        "media_type": MediaType.TRACK.value,
+                    },
+                    limit=0,
+                )
+                for row in rows:
+                    analysis_by_key[(prov_key, row["item_id"])].update(
+                        AudioAnalysisData(
+                            bpm=_float_or_none(row["bpm"]),
+                            key=row["key"],
+                            mode=row["mode"],
+                            brightness=_float_or_none(row["brightness"]),
+                            arousal=_float_or_none(row["arousal"]),
+                            loudness_integrated=_float_or_none(row["loudness_integrated"]),
+                        )
+                    )
+
+        for index, track_keys in enumerate(ranked_keys):
+            results[index] = [analysis_by_key[key] for key in track_keys if key in analysis_by_key]
+        return results
 
     def _stream_item_key(self, streamdetails: StreamDetails) -> tuple[MediaType, str, str] | None:
         """Return the media type, item id and provider key analysis rows of a stream use."""

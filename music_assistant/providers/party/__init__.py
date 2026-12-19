@@ -433,7 +433,7 @@ class PartyPlugin(PluginProvider):
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/player", self.get_party_player, required_scope=Scope.PLAYERS_READ
+                "party/player", self.get_party_player_for_api, required_scope=Scope.PLAYERS_READ
             )
         )
         self._unregister_handles.append(
@@ -581,6 +581,16 @@ class PartyPlugin(PluginProvider):
                 best_priority = 0
         return best_queue
 
+    async def get_party_player_for_api(self) -> str | None:
+        """
+        Get the party player the way an API client names it.
+
+        :returns: The id of the player whose queue the party plays on, or None if no player
+            is available.
+        """
+        queue_id = await self.get_party_player()
+        return self.mass.player_queues.player_id_for(queue_id) if queue_id else None
+
     async def get_party_config(self) -> PartyConfig:
         """
         Get the party configuration for guest rate limiting.
@@ -654,7 +664,9 @@ class PartyPlugin(PluginProvider):
 
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
 
         # Handle different scenarios based on queue state and boost mode
         started_playback = False
@@ -709,7 +721,7 @@ class PartyPlugin(PluginProvider):
 
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
             "boosted": boost,
             "started_playback": started_playback,
         }
@@ -735,7 +747,9 @@ class PartyPlugin(PluginProvider):
 
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
 
         started_playback = False
 
@@ -808,7 +822,7 @@ class PartyPlugin(PluginProvider):
 
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
             "started_playback": started_playback,
         }
 
@@ -859,7 +873,7 @@ class PartyPlugin(PluginProvider):
             )
             return {
                 "success": True,
-                "queue_id": queue_id,
+                "queue_id": player_id,
                 "skipped": False,
                 "vote_counted": False,
                 "song_changed": True,
@@ -896,7 +910,7 @@ class PartyPlugin(PluginProvider):
 
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": player_id,
             "skipped": skipped,
             "vote_counted": vote_counted,
             "song_changed": False,
@@ -928,7 +942,7 @@ class PartyPlugin(PluginProvider):
         self.logger.info("Guest player %s is now listening in", web_player_id)
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
         }
 
     async def stop_listen_in(self, web_player_id: str) -> dict[str, Any]:
@@ -1138,7 +1152,9 @@ class PartyPlugin(PluginProvider):
         """
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
         if queue.state != PlaybackState.PLAYING or not queue.current_item:
             raise InvalidDataError("Nothing is currently playing")
         return queue.current_item
