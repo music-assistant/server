@@ -1645,10 +1645,11 @@ class PlayerQueuesController(
         """
         Move the music of a player to another player, by swapping the queues of the two players.
 
-        Both players are stopped first. The target player then holds the source's queue, with its
-        items, position and play settings; the source player holds the queue the target had,
-        emptied, with the play settings the source had. Each player keeps its own queue
-        settings, name and overlay.
+        Each of the two queues that is not idle is stopped first; a target player that plays
+        another source plays on until the moved music starts. The target player then holds the
+        source's queue, with its items, position and play settings; the source player holds the
+        queue the target had, emptied, with the play settings the source had. Each player keeps
+        its own queue settings, name and overlay.
 
         :param source_queue_id: The queue to move, or the id of its player.
         :param target_queue_id: The queue of the player to move it to, or the id of that player.
@@ -4095,10 +4096,11 @@ class PlayerQueuesController(
         """
         Give the player of the target queue the source queue, and the source's player the target's.
 
-        Both players were stopped. The source queue keeps its content and play settings, at the
-        given position; the target queue is emptied and gets the play settings of the source
-        queue. Each player keeps its queue settings and what mirrors the player
-        (`FIELDS_OF_THE_PLAYER`). Clients are signalled only once both queues are complete.
+        Neither queue plays (a target player may still play another source). The source queue
+        keeps its content and play settings, at the given position; the target queue is emptied
+        and gets the play settings of the source queue. Each player keeps its queue settings and
+        what mirrors the player (`FIELDS_OF_THE_PLAYER`). Clients are signalled only once both
+        queues are complete.
 
         :param source_queue_id: The queue that holds the music.
         :param target_queue_id: The queue of the player the music moves to.
