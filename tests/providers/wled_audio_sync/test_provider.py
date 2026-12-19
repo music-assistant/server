@@ -12,6 +12,7 @@ from music_assistant.constants import CONF_PORT
 from music_assistant.providers.wled_audio_sync.constants import (
     CONF_GAIN_DB,
     CONF_LATENCY_MS,
+    CONF_PEAK_THRESHOLD,
     CONF_SCALING_MODE,
     ScalingMode,
 )
@@ -59,10 +60,17 @@ async def test_immediate_apply_keys_update_in_place() -> None:
     provider = _make_provider()
     provider._bridge = MagicMock()
     config = MagicMock()
-    values: dict[str, Any] = {CONF_LATENCY_MS: 250, CONF_GAIN_DB: 0, CONF_SCALING_MODE: "linear"}
+    values: dict[str, Any] = {
+        CONF_LATENCY_MS: 250,
+        CONF_GAIN_DB: 0,
+        CONF_SCALING_MODE: "linear",
+        CONF_PEAK_THRESHOLD: 60,
+    }
     config.get_value = MagicMock(side_effect=lambda key, _default=None: values[key])
-    await provider.update_config(config, {f"values/{CONF_GAIN_DB}"})
-    provider._bridge.update_settings.assert_called_once_with(250, 0.0, ScalingMode.LINEAR)
+    await provider.update_config(
+        config, {f"values/{CONF_GAIN_DB}", f"values/{CONF_PEAK_THRESHOLD}"}
+    )
+    provider._bridge.update_settings.assert_called_once_with(250, 0.0, ScalingMode.LINEAR, 60)
 
 
 async def test_other_changes_reload() -> None:
