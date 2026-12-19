@@ -134,6 +134,8 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
     for players to start up. The action waits for a running one to finish and fails
     with ResourceBusyError when that takes too long, rather than run alongside it.
     Uses an internal refcount so nested actions don't clear the flag prematurely.
+    The action belongs to the queue's player: it runs on the queue that player holds once
+    the locks are held.
 
     :param func: The function to wrap (when used without parentheses).
     :param switched_off: What the action does with a queue whose player is switched off at
@@ -153,18 +155,18 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
         @functools.wraps(fn)
         async def wrapper(self: PlayActionHostT, /, *args: P.args, **kwargs: P.kwargs) -> R | None:
             """Execute function with playback lock and play action flag set."""
-            queue_id = kwargs.get("queue_id") or args[0]
-            assert isinstance(queue_id, str)  # for type checking
+            requested_queue_id = kwargs.get("queue_id") or args[0]
+            assert isinstance(requested_queue_id, str)  # for type checking
+            queue_id = requested_queue_id
             queue_data = self._queue_data.get(queue_id)
             if queue_data is None:
                 # a legacy id of the queue's player: the action works on the queue's own id
                 queue_id = self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
                 if (queue_data := self._queue_data.get(queue_id)) is None:
                     return await fn(self, *args, **kwargs)
-                if "queue_id" in kwargs:
-                    kwargs["queue_id"] = queue_id
-                else:
-                    args = (queue_id, *args[1:])  # type: ignore[assignment]
+            # the action waits on the queue's player (power on, locks) and then runs on the
+            # queue that player holds
+            player_id = self.player_id_for(queue_id)
             if switched_off == SwitchedOffAction.POWER_ON or starts_unless_playing:
                 # the action takes the place of a step (next, previous) that has not played
                 # yet, from the moment it arrives
@@ -173,7 +175,7 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
             # players to start up; once it holds the locks it shows by itself
             with ExitStack() as waiting:
                 if (
-                    player := self.mass.players.get_player(self.player_id_for(queue_id))
+                    player := self.mass.players.get_player(player_id)
                 ) is not None and player.offline_by_power_control:
                     if switched_off == SwitchedOffAction.REFUSE:
                         msg = f"Player {player.name} is switched off"
@@ -187,9 +189,7 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                         return None
                     if switched_off == SwitchedOffAction.POWER_ON:
                         waiting.enter_context(self._show_play_action(queue_id))
-                        await self.mass.players._power_on_switched_off_player(
-                            self.player_id_for(queue_id)
-                        )
+                        await self.mass.players._power_on_switched_off_player(player_id)
                 elif player is not None and (
                     switched_off == SwitchedOffAction.POWER_ON
                     or (
@@ -207,9 +207,12 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                 # a play action on the queue of a player captured by a (sync)group releases the
                 # player from it first, which takes the group's lock - so that one is taken
                 # before the player's own (see PlayerController.get_group_and_player_lock)
-                async with self.mass.players.get_group_and_player_lock(
-                    self.player_id_for(queue_id)
-                ):
+                async with self.mass.players.get_group_and_player_lock(player_id):
+                    if (queue_id := self.queue_id_for(player_id)) != requested_queue_id:
+                        if "queue_id" in kwargs:
+                            kwargs["queue_id"] = queue_id
+                        else:
+                            args = (queue_id, *args[1:])  # type: ignore[assignment]
                     # the queue can register anew while its player starts up: the action
                     # shows on the queue that is registered by now
                     with self._show_play_action(queue_id, while_playing=True):
