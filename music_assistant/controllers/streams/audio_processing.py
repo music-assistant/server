@@ -51,6 +51,8 @@ class AudioOutputPlan:
     dsp_config_id: str | None = None
     # an intentionally hidden transform alters the samples
     alters_audio: bool = False
+    # the number of filter params of the player's DSP, which lead the list
+    dsp_param_count: int = 0
 
 
 @dataclass(slots=True)
