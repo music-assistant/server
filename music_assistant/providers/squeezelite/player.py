@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from aioslimproto.models import ButtonCode, RemoteCode, SlimEvent
 from aioslimproto.models import EventType as SlimEventType
+from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import Preset as SlimPreset
 from aioslimproto.models import VisualisationType as SlimVisualisationType
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
@@ -101,6 +102,8 @@ class SqueezelitePlayer(PlayerProtocol):
     # set once the saved mute has been restored: the mute a player starts with is not a choice made
     # by the user, so it is not saved
     _mute_tracking: bool = False
+    # set by a new stream: the player's first heartbeat once it plays gives its position
+    _awaiting_stream_position: bool = False
 
     def __init__(
         self,
@@ -355,6 +358,7 @@ class SqueezelitePlayer(PlayerProtocol):
             auto_play=False,
         )
         self._sync_elapsed_after_flush()
+        self._awaiting_stream_position = True
         # the client's event for the new stream comes after the queue reads this media
         self._update_current_media()
 
@@ -572,6 +576,12 @@ class SqueezelitePlayer(PlayerProtocol):
             return
         self._attr_elapsed_time = self.client.elapsed_seconds
         self._attr_elapsed_time_last_updated = time.time()
+        if self._awaiting_stream_position and self.client.state == SlimPlayerState.PLAYING:
+            # the position published at the play command runs ahead by the start-up time of
+            # the stream, also when that stays under the jump threshold
+            self._awaiting_stream_position = False
+            self.update_state(force_update=True)
+            return
         # only involve the state machine when the reported position diverged (e.g. buffering/seek)
         published_position = self.player.corrected_elapsed_time if self.player is not None else None
         if (

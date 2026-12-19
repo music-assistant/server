@@ -474,6 +474,52 @@ async def test_play_media_drops_heartbeat_from_before_the_flush() -> None:
     assert player._attr_elapsed_time == 0
 
 
+async def test_the_position_follows_the_player_once_the_new_stream_plays() -> None:
+    """A stream that starts after the play command reports the player's own position."""
+    player, mass = _player_with_mocked_mass()
+    player.client = client = MagicMock(elapsed_seconds=40.0, state=SlimPlayerState.PLAYING)
+    player._provider = MagicMock(mass=mass)
+    player._player = published = MagicMock(corrected_elapsed_time=0.05)
+    player._attr_playback_state = PlaybackState.PLAYING
+
+    async def _resolve_with_old_heartbeat(*_args: object) -> str:
+        # a heartbeat of the stream that is replaced
+        player._handle_player_heartbeat()
+        return "http://127.0.0.1:8097/x.flac"
+
+    async def _flush(**_kwargs: object) -> None:
+        client.state = SlimPlayerState.BUFFERING
+        client.elapsed_seconds = 0.0
+
+    mass.streams.resolve_stream_url = _resolve_with_old_heartbeat
+    with (
+        patch.object(player, "_handle_play_url_for_slimplayer", new=AsyncMock(side_effect=_flush)),
+        patch.object(player, "update_attributes"),
+        patch.object(player, "update_state") as update_state,
+    ):
+        await player.play_media(
+            PlayerMedia(uri="fake://x", media_type=MediaType.TRACK, source_id="queue_1")
+        )
+        update_state.reset_mock()
+        # still buffering: the player has no position of the new stream yet
+        player._handle_player_heartbeat()
+        update_state.assert_not_called()
+
+        # the stream started 0.25 s after the play command, less than a position jump
+        client.state = SlimPlayerState.PLAYING
+        client.elapsed_seconds = 0.9
+        published.corrected_elapsed_time = 1.15
+        player._handle_player_heartbeat()
+        update_state.assert_called_once_with(force_update=True)
+        assert player._attr_elapsed_time == 0.9
+
+        update_state.reset_mock()
+        client.elapsed_seconds = 1.9
+        published.corrected_elapsed_time = 1.9
+        player._handle_player_heartbeat()
+        update_state.assert_not_called()
+
+
 def _player_for_volume_restore(
     stored: dict[str, object], legacy_cache: list[object] | None, *, known: bool = True
 ) -> tuple[SqueezelitePlayer, MagicMock]:
