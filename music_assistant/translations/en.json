@@ -759,6 +759,7 @@
   "common.player_options.sleep.name": "Sleep timer",
   "common.player_options.speaker_a.name": "Speaker A",
   "common.player_options.speaker_b.name": "Speaker B",
+  "common.player_options.speaker_pattern.name": "Speaker pattern",
   "common.player_options.speech_enhancement.name": "Speech enhancement",
   "common.player_options.status_light.name": "Status light",
   "common.player_options.sub_crossover.name": "Subwoofer crossover",
