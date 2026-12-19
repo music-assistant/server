@@ -233,7 +233,7 @@ async def test_the_client_shows_repeat_and_shuffle_of_its_queue(scenario: Scenar
     client = _client(AMP_ONE, "Pi amp 1")
     client.extra_data = {"playlist repeat": 0, "playlist shuffle": 0}
     amp = await _connect(scenario, client)
-    queue_id = _player(amp).player_id
+    queue_id = scenario.mass.player_queues.queue_id_for(_player(amp).player_id)
     client.signal_update.reset_mock()
 
     await scenario.mass.player_queues.set_repeat(queue_id, RepeatMode.ALL)

@@ -336,13 +336,13 @@ The routes keep a few records of the requests they serve, each for the playback 
 - The open requests of a queue, for an item and for the flow stream (`_open_streams`). They tell which items its players still fetch (`requested_item_ids()`), which sources a player left behind when it asks for another track (see [Buffer Lifecycle](#buffer-lifecycle)), and whether a player that dropped its stream asked for it again (below). When the queue moves on to another session, `close_superseded_streams()` aborts the open responses of the old one: some players (Sonos) sit out their old stream before they load the new session, and a response blocked in a write never notices that its session is gone.
 - The items whose requests ended since the player last asked for another one (`_ended_item_streams`), whose sources that next request releases, and the items whose audio went out to a player in full (`served_to_end()`).
 - What the first request settled for an item: whether its source counts as lossy and how it goes out, see above and [A Track as a File](#a-track-as-a-file).
-- Per player, the flow stream it got last and the bytes sent of it (`_flow_bytes_sent`).
+- Per player, the flow or radio stream it got last and the bytes sent of it (`_stream_bytes_sent`).
 
 `QueueStreamRequests` (`queue_stream_requests.py`) keeps these records, apart from what the first request settled for an item, which `ItemDelivery` keeps.
 
 A player can close a stream that does not end by itself: the flow stream before it went out to its end, or the stream of a radio station. Unless the player was stopped or the queue moved on to another session, the player then has `LOST_STREAM_GRACE` seconds to ask for a stream of the session again. A polled player is polled first, and gets `LOST_STREAM_POLL_SETTLE` seconds more to report what that poll found. When it asked for none and still plays the queue, the queue restarts where it plays now, a radio station only while it is still the current item (`restart_lost_flow_stream()`, once per session and at most `LOST_FLOW_RESTART_LIMIT` times within `LOST_FLOW_RESTART_WINDOW` seconds).
 
-- A player that asks to continue a flow stream after the bytes it holds (a `Range` request, as a Cast receiver sends after it lost the connection) gets a `416`, and the queue restarts: a new stream can not continue the old one.
+- A player that asks to continue the flow stream or the stream of a radio station after the bytes it holds (a `Range` request) gets a `416`, and the queue restarts: a new stream can not continue the old one. A Cast receiver sends such a request after it lost the connection; an Android player (such as Fully Kiosk) sends one when it reopens a radio station, and gives up on a `200`.
 - A flow stream that already went out to its end gets a `404`, as a player that opens it again (Sonos reconnects to a stream url that ended) would replay the current track. A range request gets a `416` instead, which lets a Cast receiver play out what it holds and finish.
 - A Cast receiver that reports a playback error has its queue restart the flow stream through `restart_lost_stream()`.
 
@@ -393,6 +393,7 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 - A track gets the length an earlier stream measured: every stream that decodes a track from its start to its end keeps what it measured for a year, under the uri of the provider's item (`store_measured_duration` in `helpers/audio.py`). It is looked up while the source is opened and never waited for, and it stands over the length ffmpeg reads, which can be rounded to whole seconds or a little off.
 - Only a length ffmpeg reads that is more than `MEASURED_LENGTH_TOLERANCE_SECONDS` (in `source_length.py`) from the measured one stands over it: the audio behind the item is another then (a replaced file, another version of the track), and the stream that decodes it to its end replaces the measured length.
 - A stream that starts at a position its seek only lands near (a seek by byte offset, or one the source takes itself) gets neither the length ffmpeg reads nor a measured one: such a stream may hold more audio than the length of the whole item leaves from that position.
+- A source that ffmpeg loops (`-stream_loop` in its input args: an ambient sound, an HLS station) gets no length from ffmpeg, which reports the length of one pass of its input (`FFMpeg.parsed_duration` stays None).
 
 ### A Track as a File
 

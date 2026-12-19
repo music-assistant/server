@@ -1967,7 +1967,7 @@ class StreamsAudio:
                             )
                     # trigger pre-buffering of the next item well before end
                     # to ensure the raw PCM is ready when the next item needs to be streamed.
-                    # tracks and sound effects are finite files that fill and close immediately;
+                    # tracks and sound effects are files that fill their buffer right away;
                     # live sources (radio, audio_source) open an upstream connection that would
                     # sit idle and likely time out before the player actually consumes it.
                     # For a realtime source the fill-complete signal usually prepares the next

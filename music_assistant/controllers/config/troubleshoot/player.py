@@ -63,7 +63,7 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
 
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
 
@@ -73,12 +73,14 @@ if TYPE_CHECKING:
     from music_assistant.models.plugin import AIEngine
     from music_assistant.models.setup_flow import SetupSession
 
+PROBLEM_NO_SOUND: Final[str] = "no_sound"
 PROBLEM_DROPOUTS: Final[str] = "dropouts"
 PROBLEM_PAUSE_BETWEEN_TRACKS: Final[str] = "pause_between_tracks"
 # the problem of a player that is not found, reported when no provider explains it
 PROBLEM_PLAYER_NOT_FOUND: Final[str] = "player_not_found"
 
 CONF_VIA: Final[str] = "troubleshoot_via"
+CONF_NO_SOUND_HINT: Final[str] = "troubleshoot_no_sound_hint"
 CONF_DROPOUTS_HINT: Final[str] = "troubleshoot_dropouts_hint"
 CONF_CONTINUOUS_STREAM_HINT: Final[str] = "troubleshoot_continuous_stream_hint"
 CONF_PLAYER_PROVIDER: Final[str] = "troubleshoot_player_provider"
@@ -154,7 +156,10 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     values = await session.form(entries, step_id="problem")
     problem = str(values[CONF_PROBLEM])
     declared_problem = next((p for p in declared if p.id == problem), None)
-    if problem == PROBLEM_DROPOUTS and (changes := _get_dropout_changes(settings)):
+    if problem == PROBLEM_NO_SOUND and (changes := _get_no_sound_changes(settings)):
+        hint = ConfigEntry(key=CONF_NO_SOUND_HINT, type=ConfigEntryType.LABEL)
+        await _offer_player_changes(session, player, changes, PROBLEM_NO_SOUND, hint)
+    elif problem == PROBLEM_DROPOUTS and (changes := _get_dropout_changes(settings)):
         hint = ConfigEntry(key=CONF_DROPOUTS_HINT, type=ConfigEntryType.LABEL)
         await _offer_player_changes(session, player, changes, PROBLEM_DROPOUTS, hint)
     elif problem == PROBLEM_PAUSE_BETWEEN_TRACKS and (
@@ -380,7 +385,8 @@ def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bo
     :param declared: The ids of the problems the protocol it plays through declares.
     :param describe: Whether to offer to describe the problem to an AI engine.
     """
-    problems = [PROBLEM_DROPOUTS]
+    problems = [PROBLEM_NO_SOUND] if _get_no_sound_changes(settings) else []
+    problems.append(PROBLEM_DROPOUTS)
     # a protocol that offers no other method than the continuous stream plays the queue as one
     # stream already
     playback_method = settings.entries.get(CONF_PLAYBACK_METHOD)
@@ -394,6 +400,30 @@ def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bo
         problems.append(PROBLEM_DESCRIBE)
     problems.append(PROBLEM_NOT_LISTED)
     return problems
+
+
+def _get_no_sound_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
+    """
+    Return the playback quality entries, set to the next level down that the player can play.
+
+    Radio and live sources on the level in effect, or a higher one, are set to follow it. Empty
+    when the player has no lower level to go to.
+
+    :param settings: The playback settings of the player.
+    """
+    quality = settings.entries.get(CONF_PLAYBACK_QUALITY)
+    if quality is None:
+        return []
+    # PlaybackQuality lists the levels from high to low
+    levels = list(PlaybackQuality)
+    below_in_effect = levels.index(PlaybackQuality(str(get_effective_value(quality)))) + 1
+    next_level = first_offered(quality, *(level.value for level in levels[below_in_effect:]))
+    if next_level is None:
+        return []
+    return [
+        replace(quality, value=next_level),
+        *_get_radio_and_live_changes(settings, levels[:below_in_effect], next_level),
+    ]
 
 
 def _get_dropout_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
@@ -414,14 +444,29 @@ def _get_dropout_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
         changes.append(replace(quality, value=compressed))
     # radio and live sources follow the playback quality, unless they are set to a lossless
     # level of their own (or default to one)
+    changes.extend(_get_radio_and_live_changes(settings, LOSSLESS_LEVELS, compressed))
+    return changes
+
+
+def _get_radio_and_live_changes(
+    settings: _PlaybackSettings, levels: Collection[PlaybackQuality], level: ConfigValueType
+) -> list[ConfigEntry]:
+    """
+    Return the radio and live source entries on one of the levels, set to follow playback quality.
+
+    :param settings: The playback settings of the player.
+    :param levels: The playback quality levels to move radio and live sources off.
+    :param level: The level live sources take when they cannot follow the playback quality.
+    """
+    changes: list[ConfigEntry] = []
     radio = settings.entries.get(CONF_RADIO_PLAYBACK_QUALITY)
-    if radio is not None and get_effective_value(radio) in LOSSLESS_LEVELS:
+    if radio is not None and get_effective_value(radio) in levels:
         changes.append(replace(radio, value=FOLLOW_THE_STATION))
     live = settings.entries.get(CONF_LIVE_SOURCE_PLAYBACK_QUALITY)
     if (
         live is not None
-        and get_effective_value(live) in LOSSLESS_LEVELS
-        and (live_value := first_offered(live, SAME_AS_PLAYBACK_QUALITY, compressed)) is not None
+        and get_effective_value(live) in levels
+        and (live_value := first_offered(live, SAME_AS_PLAYBACK_QUALITY, level)) is not None
     ):
         changes.append(replace(live, value=live_value))
     return changes

@@ -17,6 +17,7 @@ from music_assistant.helpers.player import (
     can_start_playback,
     get_active_queue_or_source,
     get_available_player,
+    get_source_list_entry,
     served_duration,
 )
 from tests.common import use_queue_id_binding
@@ -243,9 +244,13 @@ def test_a_track_played_from_its_start_gets_its_duration(url: str) -> None:
     assert served_duration(media, url) == 198
 
 
-def test_media_without_a_duration_has_none() -> None:
+@pytest.mark.parametrize("url", [_FLOW_URL, _SINGLE_URL], ids=["flow", "single_item"])
+@pytest.mark.parametrize("duration", [None, 0], ids=["none", "zero"])
+def test_media_without_a_duration_has_none(url: str, duration: float | None) -> None:
     """A radio station or other endless stream has no duration to tell."""
-    assert served_duration(PlayerMedia(uri="library://radio/1"), _FLOW_URL) is None
+    media = PlayerMedia(uri="library://radio/1", duration=duration)
+
+    assert served_duration(media, url) is None
 
 
 @pytest.mark.parametrize(
@@ -328,3 +333,53 @@ def test_the_own_queue_of_a_registering_player_is_not_known() -> None:
     )
 
     assert get_active_queue_or_source(_make_players(player), player) is None
+
+
+def test_the_own_queue_by_its_id_of_a_registering_player_is_not_known() -> None:
+    """A player that holds its own queue by the queue's id before that queue exists plays nothing known."""
+    player = _player(
+        "player",
+        active_source="queue_of_player",
+        source_list=[PlayerSource(id="player", name="Music Assistant Queue")],
+    )
+    mass = _make_players(player)
+    mass.player_queues.queue_id_for = MagicMock(side_effect=lambda pid: f"queue_of_{pid}")
+    mass.player_queues.player_id_for = MagicMock(
+        side_effect=lambda queue_id: queue_id.removeprefix("queue_of_")
+    )
+
+    assert get_active_queue_or_source(mass, player) is None
+
+
+# what a player lists: its own queue under the id of the player, and an input of its device
+QUEUE_ENTRY = PlayerSource(id="kitchen", name="Music Assistant Queue")
+INPUT_ENTRY = PlayerSource(id="hdmi", name="HDMI")
+
+
+def _mass_with_queue_ids() -> Any:
+    """Return a mass mock that gives the queue of a player an id of its own."""
+    mass = MagicMock()
+    mass.player_queues.player_id_for = MagicMock(
+        side_effect=lambda queue_id: queue_id.removeprefix("queue_of_")
+    )
+    return mass
+
+
+@pytest.mark.parametrize("source", ["queue_of_kitchen", "kitchen"])
+def test_the_own_queue_finds_the_entry_listed_under_the_players_id(source: str) -> None:
+    """The own queue is listed by the id of the player, and its own id finds that entry."""
+    player = _player("kitchen", source_list=[QUEUE_ENTRY, INPUT_ENTRY])
+
+    assert get_source_list_entry(_mass_with_queue_ids(), player, source) is QUEUE_ENTRY
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"), [("hdmi", INPUT_ENTRY), ("tv", None), (None, None)]
+)
+def test_a_source_that_is_no_queue_finds_the_entry_with_its_own_id(
+    source: str | None, expected: PlayerSource | None
+) -> None:
+    """Any other source is looked up as it is, and no source has no entry."""
+    player = _player("kitchen", source_list=[QUEUE_ENTRY, INPUT_ENTRY])
+
+    assert get_source_list_entry(_mass_with_queue_ids(), player, source) is expected

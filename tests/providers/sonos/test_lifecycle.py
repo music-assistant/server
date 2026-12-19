@@ -203,10 +203,11 @@ async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
     assert protocol.player is not None
     group = cast("MagicMock", protocol.client.player.group)
     group.play_cloud_queue = AsyncMock()
+    queue_id = scenario.mass.player_queues.queue_id_for(protocol.player.player_id)
     media = PlayerMedia(
         uri="library://track/1",
         media_type=MediaType.TRACK,
-        source_id=protocol.player.player_id,
+        source_id=queue_id,
         queue_item_id="item_a",
         queue_session_id="session_a",
     )
@@ -216,7 +217,7 @@ async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
     cloud_queue_url = group.play_cloud_queue.call_args.args[0]
     assert cloud_queue_url.endswith(f"/sonos_queue/{UID}/v2.3/")
     # the queue it plays is the queue of its player
-    assert protocol.cloud_queue_id == protocol.player.player_id
+    assert protocol.cloud_queue_id == queue_id
 
 
 async def test_a_speaker_listens_to_its_events_only_while_attached(scenario: Scenario) -> None:

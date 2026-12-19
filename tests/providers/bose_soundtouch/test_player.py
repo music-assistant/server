@@ -25,7 +25,7 @@ from music_assistant.providers.bose_soundtouch.client.schema.models import (
 )
 from music_assistant.providers.bose_soundtouch.helpers import extract_skip_error
 from music_assistant.providers.bose_soundtouch.player import BoseSoundTouchPlayer
-from tests.common import MockProvider, mock_player_mass
+from tests.common import MockProvider, bind_queue_id, mock_player_mass
 
 
 def _make_player() -> tuple[Player, BoseSoundTouchPlayer]:
@@ -60,9 +60,10 @@ def _make_player() -> tuple[Player, BoseSoundTouchPlayer]:
 def test_pause_withheld_while_music_assistant_streams() -> None:
     """Resuming a paused UPnP stream stalls on the speaker, so pause is only offered natively."""
     player, protocol = _make_player()
+    queue_id = bind_queue_id(protocol.mass.player_queues, player.player_id)
     queue = MagicMock(current_item=MagicMock())
     protocol.mass.player_queues.get = MagicMock(  # type: ignore[method-assign]
-        side_effect=lambda queue_id: queue if queue_id == player.player_id else None
+        side_effect=lambda id_: queue if id_ == queue_id else None
     )
 
     protocol._update_state_from_now_playing(
@@ -80,11 +81,12 @@ def test_pause_withheld_while_music_assistant_streams() -> None:
 async def test_music_assistant_stream_names_its_queue_item_from_the_start() -> None:
     """A started stream names the queue item it plays at position 0, until a native source."""
     player, protocol = _make_player()
+    queue_id = bind_queue_id(protocol.mass.player_queues, player.player_id)
     queue = MagicMock(current_item=MagicMock())
     protocol.mass.player_queues.get = MagicMock(  # type: ignore[method-assign]
-        side_effect=lambda queue_id: queue if queue_id == player.player_id else None
+        side_effect=lambda id_: queue if id_ == queue_id else None
     )
-    stream_url = f"http://mass.local:8097/single/session_a/{player.player_id}/item_a/kitchen.mp3"
+    stream_url = f"http://mass.local:8097/single/session_a/{queue_id}/item_a/kitchen.mp3"
     protocol.mass.streams.resolve_stream_url = AsyncMock(  # type: ignore[method-assign]
         return_value=stream_url
     )
@@ -93,7 +95,7 @@ async def test_music_assistant_stream_names_its_queue_item_from_the_start() -> N
     media = PlayerMedia(
         uri="library://track/1",
         media_type=MediaType.TRACK,
-        source_id=player.player_id,
+        source_id=queue_id,
         queue_item_id="item_a",
     )
     avt = MagicMock(stop=AsyncMock(), set_url=AsyncMock(), play=AsyncMock())
@@ -107,7 +109,7 @@ async def test_music_assistant_stream_names_its_queue_item_from_the_start() -> N
     assert protocol.playback_state == PlaybackState.PLAYING
     assert protocol.current_media is not None
     assert protocol.current_media.uri == stream_url
-    assert protocol.current_media.source_id == player.player_id
+    assert protocol.current_media.source_id == queue_id
     assert protocol.current_media.queue_item_id == "item_a"
     assert protocol.elapsed_time == 0
 

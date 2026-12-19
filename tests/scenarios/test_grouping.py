@@ -257,7 +257,9 @@ async def test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member(
     assert office_queue is not None
     assert office_queue.current_item is not None
     assert office_queue.current_item.uri == TEST_TRACK_URI
-    assert _state(scenario, office_id).active_source == office_id
+    assert _state(scenario, office_id).active_source == scenario.mass.player_queues.queue_id_for(
+        office_id
+    )
     assert kitchen_queue is not None
     assert kitchen_queue.items == 0
 
@@ -716,6 +718,9 @@ async def test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays
             assert den.elapsed_time_last_updated == position_at
         else:
             assert (den.playback_state, den.elapsed_time) == (PlaybackState.IDLE, None)
+        sent = scenario.player_as_sent(den_id)
+        assert sent is not None
+        assert sent.active_source == group_id
 
 
 async def _sync_group(scenario: Scenario, *member_ids: str) -> str:
@@ -831,6 +836,11 @@ async def test_a_sync_group_groups_its_members_on_a_leader_when_it_plays(
     assert _state(scenario, office_id).synced_to == kitchen_id
     assert _state(scenario, kitchen_id).active_group == group_id
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    # a client sees both members play the queue of the group, by the id of the group
+    for member_id in (kitchen_id, office_id):
+        sent = scenario.player_as_sent(member_id)
+        assert sent is not None
+        assert sent.active_source == group_id
     await _stop(scenario, group_id)
 
 

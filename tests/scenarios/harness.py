@@ -32,6 +32,7 @@ from music_assistant_models.enums import (
     ProviderType,
 )
 from music_assistant_models.player import DeviceInfo
+from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.queue_item import QueueItem
 
@@ -47,6 +48,8 @@ from music_assistant.controllers.player_queues.constants import (
     PLAYBACK_START_TIMEOUT,
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
+from music_assistant.controllers.webserver.websocket_client import QUEUE_EVENTS
 from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.util import load_provider_module
 from music_assistant.mass import MusicAssistant
@@ -63,7 +66,6 @@ if TYPE_CHECKING:
     import pytest
     from music_assistant_models.config_entries import PlayerConfig, ProviderConfig
     from music_assistant_models.event import MassEvent
-    from music_assistant_models.player import Player as PlayerState
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.provider import ProviderManifest
 
@@ -143,9 +145,10 @@ class ScenarioError(Exception):
 
 
 class Event(NamedTuple):
-    """An event the server emitted."""
+    """An event the server emitted, as a client gets it."""
 
     type: EventType
+    # a queue event names the queue by the id of its player
     object_id: str | None
 
 
@@ -693,7 +696,7 @@ class Scenario:
         plays, and raises ScenarioError when it does not get there. The clock runs while the
         player gets there, at most PLAYBACK_START_TIMEOUT.
 
-        :param player_id: ID of the player, which is the id of its queue.
+        :param player_id: ID of the player.
         """
         if self.mass.get_provider(MUSIC_PROVIDER) is None:
             await self.mass.config._create_provider_instance(MUSIC_PROVIDER, {})
@@ -909,11 +912,29 @@ class Scenario:
 
     def player(self, player_id: str) -> PlayerState | None:
         """
-        Return the state of a player as clients see it.
+        Return the state of a player as the server holds it.
+
+        A queue it plays goes by the id of the queue; player_as_sent() gives the state as a
+        client gets it.
 
         :param player_id: ID of the player.
         """
         return self.mass.players.get_player_state(player_id)
+
+    def player_as_sent(self, player_id: str) -> PlayerState | None:
+        """
+        Return the state of a player as the API sends it to a client.
+
+        A queue it plays (the active source, the source of the current media) goes by the id of
+        its player, as the queue is listed in the source list.
+
+        :param player_id: ID of the player.
+        """
+        if (state := self.player(player_id)) is None:
+            return None
+        with api_output_context(self.mass, None):
+            sent = state.to_dict()
+        return PlayerState.from_dict(sent)
 
     async def player_config(self, player_id: str) -> PlayerConfig | None:
         """
@@ -952,28 +973,31 @@ class Scenario:
         await self.mass.config.async_save()
         return _mentions(json.loads(self._settings_file.read_text()), text)
 
-    def queue(self, queue_id: str) -> PlayerQueue | None:
+    def queue(self, player_id: str) -> PlayerQueue | None:
         """
         Return the queue of a player.
 
-        :param queue_id: ID of the queue, which is the id of its player.
+        :param player_id: ID of the player (also a legacy one), or of its queue.
         """
-        return self.mass.player_queues.get(queue_id)
+        return self.mass.player_queues.get(player_id)
 
-    async def saved_queue(self, queue_id: str) -> list[str] | None:
+    async def saved_queue(self, player_id: str) -> list[str] | None:
         """
-        Return the URIs of the saved items of a queue, None when none were ever saved.
+        Return the URIs of the saved items of the queue of a player, None when none were saved.
 
         The saved items are what the queue is restored from after a restart; a queue that never
         held an item has none. A pending (debounced) save is written first.
 
-        :param queue_id: ID of the queue, which is the id of its player.
+        :param player_id: ID of the player, or of its queue. For a player that goes, take the
+            id of its queue while the player is there: the server forgets it at a restart.
         """
+        queues = self.mass.player_queues
+        queue_id = queues.queue_id_for(player_id)
         self.mass.cancel_timer(f"save_queue_cache_{queue_id}")
-        await self.mass.player_queues._save_queue_to_cache(queue_id)
+        await queues._save_queue_to_cache(queue_id)
         items = await self.mass.cache.get(
             queue_id,
-            provider=self.mass.player_queues.domain,
+            provider=queues.domain,
             category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
         )
         if items is None:
@@ -989,7 +1013,8 @@ class Scenario:
         transitions; other events are all listed.
 
         :param event_types: Only return events of these types (all when omitted).
-        :param object_id: Only return events for this object (player id, queue id, ...).
+        :param object_id: Only return events for this object, such as a player (also the events
+            of its queue).
         """
         result: list[Event] = []
         for event in self._events:
@@ -1153,7 +1178,10 @@ class Scenario:
 
     def _on_event(self, event: MassEvent) -> None:
         """Capture an event the server emitted."""
-        self._events.append(Event(event.event, event.object_id))
+        object_id = event.object_id
+        if object_id is not None and event.event in QUEUE_EVENTS:
+            object_id = self.mass.player_queues.player_id_for(object_id)
+        self._events.append(Event(event.event, object_id))
         if event.event == EventType.PLAYER_REMOVED:
             self._removals.append((event.object_id, event.data))
         elif event.event == EventType.PLAYER_UPDATED:
