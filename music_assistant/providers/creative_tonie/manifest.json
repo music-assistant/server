@@ -1,0 +1,17 @@
+{
+  "type": "plugin",
+  "stage": "alpha",
+  "domain": "creative_tonie",
+  "name": "Creative Tonie",
+  "description": "Put tracks of your own music files on official Creative Tonies (Toniebox) through your mytonies account and the Tonie Cloud; not meant for TeddyCloud. Manage the chapters in two lists side by side: add, rename, remove and reorder them, then save. New tracks can play up to 15 % faster without changing the pitch, so a little more fits on a tonie. Open Creative Tonies from the main menu.",
+  "codeowners": ["@redeye86"],
+  "requirements": [],
+  "documentation": "https://music-assistant.io/plugins/creative-tonie",
+  "multi_instance": false,
+  "builtin": false,
+  "has_setup_flow": true,
+  "icon": "toy-brick",
+  "credits": [
+    "Tonie Cloud endpoints after [tonie-api](https://github.com/Wilhelmsson177/tonie-api)"
+  ]
+}
