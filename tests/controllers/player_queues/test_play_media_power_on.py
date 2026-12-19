@@ -35,7 +35,7 @@ def _controller() -> Any:
     ctrl.mass.players._power_on_switched_off_player = AsyncMock()
     ctrl._check_player_permission = MagicMock()
     ctrl._get_default_play_option = AsyncMock(return_value=QueueOption.PLAY)
-    ctrl.get = MagicMock(return_value=MagicMock())
+    ctrl.get = MagicMock(side_effect=lambda queue_id: MagicMock(queue_id=queue_id))
     ctrl._handle_play_media = AsyncMock()
     return ctrl
 

@@ -411,8 +411,6 @@ def _controller() -> Any:
     """Build a bare controller with a queue, whose play requests stop at the queue loader."""
     ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
-    ctrl._queue_data = {}
-    ctrl.mass.players.resolve_player_id = lambda player_id: player_id
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.logger = MagicMock()

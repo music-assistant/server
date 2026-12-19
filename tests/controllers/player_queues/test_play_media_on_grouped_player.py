@@ -201,6 +201,25 @@ class _Setup:
             if item.media_item is not None
         ]
 
+    def exchange_queues_during_lookup(self, player_id: str, other_player_id: str) -> None:
+        """
+        Let two players exchange their queues while the first media lookup of a request waits.
+
+        :param player_id: One of the two players.
+        :param other_player_id: The other player.
+        """
+        lookup = self.queues.mass.music.get_item_by_uri
+
+        def _exchange_and_look_up(uri: str) -> MediaItemType:
+            lookup.side_effect = _lookup
+            queue_id, other_queue_id = self.queue_ids[player_id], self.queue_ids[other_player_id]
+            self.queues._bind_queue_id(player_id, other_queue_id)
+            self.queues._bind_queue_id(other_player_id, queue_id)
+            self.queue_ids[player_id], self.queue_ids[other_player_id] = other_queue_id, queue_id
+            return _lookup(uri)
+
+        lookup.side_effect = _exchange_and_look_up
+
     def _queue_controller(self, mass: MagicMock, track_default: str, radio_default: str) -> Any:
         """Build the queue controller over the players, its play_index starting the player."""
         ctrl: Any = bare_queue_controller()
@@ -299,6 +318,8 @@ def _lookup(uri: str) -> MediaItemType:
     """Return the media item a uri names; the "missing" track is not found."""
     if uri == "test://track/missing":
         raise MediaNotFoundError("Track missing not found")
+    if uri == "test://track/t1":
+        return _track()
     if uri == "test://radio/r":
         return Radio(item_id="r", provider="test", name="Station", provider_mappings=_mappings("r"))
     if uri == "radio_playlist://playlist/test://track/t1":
@@ -423,6 +444,29 @@ async def test_a_request_without_option_that_plays_follows_the_setting(kind: str
     assert setup.items("a") == ["t1"]
     assert setup.items(OWNER[kind]) == []
     assert setup.played == [("a", setup.queue_ids["a"])]
+    assert setup.released == [RELEASE[kind]]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_request_without_option_that_plays_stays_on_its_player_as_queues_move(
+    kind: str,
+) -> None:
+    """
+    A track defaulting to PLAY plays on the player it was sent to with the setting on.
+
+    The player exchanges its queue with b while the track is looked up, so it plays on the
+    queue it holds then, and b does not play.
+    """
+    setup = _Setup(kind, True, QueueOption.PLAY.value)
+    setup.exchange_queues_during_lookup("a", "b")
+
+    await setup.queues.play_media(setup.queue_ids["a"], "test://track/t1")
+
+    assert setup.played == [("a", setup.queue_ids["a"])], (
+        f"the request did not play on the player it was sent to: {setup.played}"
+    )
+    assert setup.items("a") == ["t1"]
+    assert setup.items("b") == []
     assert setup.released == [RELEASE[kind]]
 
 
@@ -764,6 +808,29 @@ async def test_an_automatic_track_default_replaces_an_idle_owner_queue(kind: str
     await setup.queues.play_media(setup.queue_ids["a"], _track())
 
     assert setup.items(OWNER[kind]) == ["t1"]
+    assert setup.played == [(OWNER[kind], setup.queue_ids[OWNER[kind]])]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_automatic_track_default_follows_the_owner_queue_as_queues_move(
+    kind: str,
+) -> None:
+    """
+    With the setting off, the queue the owner holds once the track is looked up decides.
+
+    The owner exchanges its idle queue with the player's queue in use while the track is
+    looked up, so the queue in use the owner holds then is kept.
+    """
+    setup = _Setup(kind, False, "auto")
+    setup.hold("a", PlaybackState.PLAYING)
+    setup.exchange_queues_during_lookup("a", OWNER[kind])
+
+    await setup.queues.play_media(setup.queue_ids["a"], "test://track/t1")
+
+    assert setup.items(OWNER[kind]) == ["e0", "t1"], (
+        f"the owner's queue in use was not kept: {setup.items(OWNER[kind])}"
+    )
+    assert setup.items("a") == []
     assert setup.played == [(OWNER[kind], setup.queue_ids[OWNER[kind]])]
 
 
