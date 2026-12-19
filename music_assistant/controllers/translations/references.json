@@ -67,6 +67,7 @@
   "provider.musicme.config_entries.username.label": "common.config_entries.email.label",
   "provider.neteasecloudmusic.media.recommendations.recommended_new_tracks.name": "common.media.recommendations.recommended_new_tracks.name",
   "provider.neteasecloudmusic.media.recommendations.recommended_playlists.name": "common.media.recommendations.recommended_playlists.name",
+  "provider.oidc.config_entries.verify_ssl.label": "common.config_entries.verify_ssl.label",
   "provider.opensubsonic.config_entries.password.label": "common.config_entries.password.label",
   "provider.opensubsonic.config_entries.username.label": "common.config_entries.username.label",
   "provider.overcast.config_entries.max_num_episodes.description": "common.config_entries.max_num_episodes.description",
