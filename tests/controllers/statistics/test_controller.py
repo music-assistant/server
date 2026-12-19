@@ -881,6 +881,48 @@ async def test_history_events_filter_and_paginate_independently(mass: MusicAssis
     assert [event.item_id for event in older_page] == ["track-0"]
 
 
+async def test_history_events_default_to_playable_media_types(mass: MusicAssistant) -> None:
+    """Default event history excludes containers without changing the existing history."""
+    user = await mass.webserver.auth.create_user("history-event-media-types")
+    media_types = (
+        MediaType.TRACK,
+        MediaType.RADIO,
+        MediaType.AUDIOBOOK,
+        MediaType.PODCAST_EPISODE,
+        MediaType.ALBUM,
+        MediaType.ARTIST,
+        MediaType.PLAYLIST,
+    )
+    for timestamp, media_type in enumerate(media_types, start=1):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": media_type.value,
+                "provider": "test-provider",
+                "media_type": media_type.value,
+                "userid": user.user_id,
+                "name": media_type.value,
+                "timestamp": timestamp,
+            },
+        )
+
+    with _as_user(user):
+        events = await mass.statistics.get_play_history_events()
+        page = await mass.statistics.get_play_history_events(limit=2, offset=1)
+        albums = await mass.statistics.get_play_history_events(media_types=[MediaType.ALBUM])
+        old_history = await mass.statistics.get_play_history()
+
+    assert [event.media_type for event in events] == [
+        MediaType.PODCAST_EPISODE,
+        MediaType.AUDIOBOOK,
+        MediaType.RADIO,
+        MediaType.TRACK,
+    ]
+    assert [event.media_type for event in page] == [MediaType.AUDIOBOOK, MediaType.RADIO]
+    assert [event.media_type for event in albums] == [MediaType.ALBUM]
+    assert {item.media_type for item in old_history} == set(media_types)
+
+
 async def test_import_history_preview_duplicates_and_user_isolation(mass: MusicAssistant) -> None:
     """Import only an explicitly confirmed play, and recognize exact provider matches."""
     user = await mass.webserver.auth.create_user("history-import")
