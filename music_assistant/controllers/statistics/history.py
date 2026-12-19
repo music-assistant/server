@@ -29,7 +29,10 @@ from music_assistant.controllers.statistics.base import (
     MAX_STATISTICS_RESULT_LIMIT,
     _StatisticsBase,
 )
-from music_assistant.controllers.statistics.queries import PROVIDER_MAPPING_JOIN
+from music_assistant.controllers.statistics.queries import (
+    PLAY_HISTORY_EVENT_TYPES,
+    PROVIDER_MAPPING_JOIN,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.compare import compare_strings
@@ -244,13 +247,15 @@ class HistoryMixin(_StatisticsBase):
         Get completed plays with their event IDs and timestamps for the current user.
 
         :param limit: Maximum number of items to return.
-        :param media_types: Optional media types to include.
+        :param media_types: Media types to include, defaulting to playable types.
         :param played_after_timestamp: Optional earliest timestamp, in Unix seconds.
         :param offset: Number of matching items to skip.
         """
         user = get_current_user()
         if not user:
             return []
+        if media_types is None:
+            media_types = [MediaType(media_type) for media_type in PLAY_HISTORY_EVENT_TYPES]
         rows = await self._get_play_history_rows(
             user.user_id, limit, media_types, played_after_timestamp, offset
         )
