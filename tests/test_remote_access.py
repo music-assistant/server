@@ -1747,6 +1747,158 @@ async def test_unknown_channel_label_cannot_replace_the_api_channel(
         await gateway._close_session("unknown-session")
 
 
+VIZ_URL = "ws://127.0.0.1:8095/milkdrop_visualizer"
+
+
+def _websocket_route_gateway(
+    cert_pems: tuple[str, str], http_session: _FakeHttpSession
+) -> WebRTCGateway:
+    """Create a routing gateway with one registered WebSocket route, milkdrop_visualizer."""
+    gateway = _routing_gateway(cert_pems, http_session)
+    routes = {"milkdrop_visualizer": "/milkdrop_visualizer"}
+    gateway._websocket_route_callback = lambda _session_id, name: routes.get(name)
+    return gateway
+
+
+async def test_a_registered_websocket_route_channel_bridges_text_and_binary(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A ws:<name>:<id> channel reaches the route registered under name, in both directions."""
+    http_session = _FakeHttpSession()
+    gateway = _websocket_route_gateway(cert_pems, http_session)
+    session, pc = _register_routed_session(gateway, "viz-session")
+    api_channel = _FakeBidiChannel()
+    viz_channel = _FakeBidiChannel(label="ws:milkdrop_visualizer:3f1c")
+    pc.offer_channel(api_channel)
+    pc.offer_channel(viz_channel)
+    try:
+        await _wait_for(lambda: VIZ_URL in http_session.websockets)
+        local_ws = http_session.websockets[VIZ_URL]
+        assert http_session.dial_kwargs[-1] == {"ssl": False}
+
+        auth = json.dumps({"type": "auth", "token": "t", "player": "player1"})
+        viz_channel.feed(auth)
+        await _wait_for(lambda: local_ws.sent == [auth])
+        local_ws.feed_text('{"type": "auth_ok"}')
+        local_ws.feed_bytes(b"\x16frame")
+        await _wait_for(lambda: viz_channel.sent == ['{"type": "auth_ok"}', b"\x16frame"])
+        assert session.data_channel is cast("DataChannel", api_channel)
+    finally:
+        await gateway._close_session("viz-session")
+
+
+async def test_websocket_route_channels_with_their_own_ids_run_side_by_side(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A player switch opens the next channel before the old one is gone; both are served."""
+    http_session = _FakeHttpSession()
+    dialed: list[_FakeLocalWS] = []
+    connect = http_session.ws_connect
+
+    async def ws_connect(url: str, **kwargs: Any) -> _FakeLocalWS:
+        dialed.append(await connect(url, **kwargs))
+        return dialed[-1]
+
+    http_session.ws_connect = ws_connect  # type: ignore[method-assign]
+    gateway = _websocket_route_gateway(cert_pems, http_session)
+    session, pc = _register_routed_session(gateway, "switch-session")
+    old_channel = _FakeBidiChannel(label="ws:milkdrop_visualizer:old")
+    new_channel = _FakeBidiChannel(label="ws:milkdrop_visualizer:new")
+    pc.offer_channel(_FakeBidiChannel())
+    pc.offer_channel(old_channel)
+    pc.offer_channel(new_channel)
+    try:
+        await _wait_for(lambda: len(dialed) == 3)
+        assert set(session.channels) == {old_channel.label, new_channel.label}
+
+        old_channel.close()
+        await _wait_for(lambda: set(session.channels) == {new_channel.label})
+        assert dialed[1].closed is True
+        assert dialed[2].closed is False
+        assert new_channel.closed is False
+    finally:
+        await gateway._close_session("switch-session")
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["ws:unregistered:1", "ws:milkdrop_visualizer", "ws:milkdrop_visualizer:", "ws:"],
+)
+@pytest.mark.parametrize("opened_first", [True, False])
+async def test_an_unroutable_websocket_route_channel_is_refused(
+    cert_pems: tuple[str, str], label: str, opened_first: bool
+) -> None:
+    """A ws: label without a registered name or an id is closed and never taken for the API."""
+    http_session = _FakeHttpSession()
+    gateway = _websocket_route_gateway(cert_pems, http_session)
+    session, pc = _register_routed_session(gateway, "refused-session")
+    api_channel = _FakeBidiChannel()
+    channel = _FakeBidiChannel(label=label)
+    if not opened_first:
+        pc.offer_channel(api_channel)
+        await _wait_for(lambda: session.local_ws is not None)
+    pc.offer_channel(channel)
+    if opened_first:
+        pc.offer_channel(api_channel)
+    try:
+        await _wait_for(lambda: channel.closed and session.local_ws is not None)
+        assert session.data_channel is cast("DataChannel", api_channel)
+        assert "refused-session" in gateway.sessions
+        assert http_session.dialed == [f"{LOCAL_WS_URL}?webrtc_session_id=refused-session"]
+    finally:
+        await gateway._close_session("refused-session")
+
+
+async def test_a_reused_websocket_route_label_is_refused(cert_pems: tuple[str, str]) -> None:
+    """A second channel with a label still in use is refused, leaving the first one bridged."""
+    http_session = _FakeHttpSession()
+    gateway = _websocket_route_gateway(cert_pems, http_session)
+    session, pc = _register_routed_session(gateway, "reuse-session")
+    first = _FakeBidiChannel(label="ws:milkdrop_visualizer:1")
+    second = _FakeBidiChannel(label="ws:milkdrop_visualizer:1")
+    pc.offer_channel(_FakeBidiChannel())
+    pc.offer_channel(first)
+    try:
+        await _wait_for(lambda: VIZ_URL in http_session.websockets)
+        pc.offer_channel(second)
+        await _wait_for(lambda: second.closed)
+        assert session.channels[first.label].channel is cast("DataChannel", first)
+        assert first.closed is False
+    finally:
+        await gateway._close_session("reuse-session")
+
+
+async def test_remote_access_gateway_looks_up_websocket_routes_on_the_webserver(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A restarted gateway resolves routes from the webserver's live registrations."""
+    manager = _create_remote_access_manager()
+    manager._remote_id = "TEST-REMOTE-ID"
+    webserver = cast("Mock", manager.webserver)
+    webserver.internal_base_url = "http://127.0.0.1:8095"
+    webserver.get_webrtc_channel_route = Mock(return_value="/milkdrop_visualizer")
+
+    with (
+        patch(
+            "music_assistant.controllers.webserver.remote_access"
+            ".get_or_create_webrtc_certificate_pems",
+            return_value=cert_pems,
+        ),
+        patch.object(manager, "_get_ha_cloud_status", new=AsyncMock(return_value=(False, None))),
+        patch.object(WebRTCGateway, "start", new=AsyncMock()),
+        patch.object(WebRTCGateway, "stop", new=AsyncMock()),
+    ):
+        await manager._start_gateway_locked()
+        await manager._start_gateway_locked()
+
+    assert manager.gateway is not None
+    assert manager.gateway._websocket_route_callback is not None
+    assert manager.gateway._websocket_route_callback("session-a", "milkdrop_visualizer") == (
+        "/milkdrop_visualizer"
+    )
+    webserver.get_webrtc_channel_route.assert_called_once_with("session-a", "milkdrop_visualizer")
+
+
 def _proxy_request(request_id: str, path: str) -> str:
     """Build the http-proxy-request message a client sends for a proxied path."""
     return json.dumps(

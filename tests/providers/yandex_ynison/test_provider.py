@@ -43,6 +43,7 @@ from music_assistant_models.player import DeviceInfo
 from music_assistant_models.streamdetails import StreamDetails
 from ya_passport_auth import SecretStr
 
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players.controller import PlayerController
 from music_assistant.controllers.streams.constants import STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT
 from music_assistant.helpers.throttle_retry import (
@@ -86,10 +87,21 @@ from music_assistant.providers.yandex_ynison.ynison_client import (
 )
 
 try:
-    from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+    from tests.common import (
+        MockProtocol,
+        MockProvider,
+        attach_mock,
+        mock_player_mass,
+        use_queue_id_binding,
+    )
 except ImportError:
     # Standalone provider repository fallback when music-assistant/server's tests.common
     # is not installed. Wires real Player / PlayerProtocol / PlayerController lookups.
+
+    def use_queue_id_binding(queues: Any) -> None:
+        """Give a stand-in for the queue controller the real binding between queue and player ids."""
+        queues.queue_id_for = MethodType(PlayerQueuesController.queue_id_for, queues)
+        queues.player_id_for = MethodType(PlayerQueuesController.player_id_for, queues)
 
     def mock_player_mass() -> MagicMock:
         """Return a mocked MusicAssistant whose players controller does real lookups."""
@@ -107,6 +119,7 @@ except ImportError:
         config.get_protocol_ids_of_player = MagicMock(return_value=[])
         config.get_primary_protocol_id = MagicMock(return_value=None)
         mass.player_queues.get = MagicMock(return_value=None)
+        use_queue_id_binding(mass.player_queues)
 
         players = MagicMock()
         players.mass = mass
@@ -328,6 +341,7 @@ def _make_mock_mass() -> MagicMock:
     mass.players.audio_sources.get.return_value = MagicMock(playback_session_id="playback-session")
 
     # Player queues
+    use_queue_id_binding(mass.player_queues)
     mass.player_queues.play_media = AsyncMock()
     mass.player_queues.pause = AsyncMock()
     mass.player_queues.play = AsyncMock()

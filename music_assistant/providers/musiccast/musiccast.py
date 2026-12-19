@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, cast
 from aiomusiccast.exceptions import MusicCastConnectionException, MusicCastGroupException
 
 from .constants import (
+    MC_CAPABILITIES,
     MC_DEFAULT_ZONE,
     MC_NULL_GROUP,
     MC_PLAY_TITLE,
@@ -72,6 +73,17 @@ class MusicCastZoneDevice:
         self.physical_device = physical_device
 
         self.physical_device.register_group_update_callback(self._group_update)
+
+    @property
+    def capabilities(self) -> list[MC_CAPABILITIES]:
+        """Capabilities of this zone, for the main zone also those of the whole receiver."""
+        if self.zone_data is None:
+            return []
+        # the type hint of the lib's capabilities is wrong (_not_ list[str])
+        capabilities = cast("list[MC_CAPABILITIES]", self.zone_data.capabilities)
+        if self.zone_name == MC_DEFAULT_ZONE:
+            return [*capabilities, *cast("list[MC_CAPABILITIES]", self.device.data.capabilities)]
+        return capabilities
 
     @property
     def sound_mode_id(self) -> str | None:

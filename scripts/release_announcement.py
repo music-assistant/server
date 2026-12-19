@@ -19,15 +19,21 @@ import re
 import sys
 import urllib.error
 import urllib.request
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
-from scripts.release_workflow import CHANNEL_PATTERNS, ReleaseWorkflowError, validate_version
+from scripts.release_workflow import (
+    BETA_WEBSITE_URL,
+    CHANNEL_PATTERNS,
+    RELEASE_URL,
+    ReleaseWorkflowError,
+    fetch_blog_post_url,
+    stable_blog_post_url,
+    validate_version,
+)
 
 
 class ReleaseKind(StrEnum):
@@ -71,11 +77,6 @@ NOTES_LINK_TEXT = "Read all about it in the release notes: {url}"
 # the angle brackets keep Discord from adding an embed: only the release link gets one
 DRAFT_BLOG_LINK_TEXT = "Get a sneak peek of what's coming in our [draft release blog](<{url}>)"
 
-RELEASE_URL = "https://github.com/music-assistant/server/releases/tag/{version}"
-WEBSITE_URL = "https://www.music-assistant.io"
-# the beta website has the release blog post before the release, from its rc phase on
-BETA_WEBSITE_URL = "https://beta.music-assistant.io"
-BLOG_FEED_PATH = "/blog/rss.xml"
 # Discord refuses requests without a bot-style user agent
 USER_AGENT = "DiscordBot (https://github.com/music-assistant/server, 1)"
 REQUEST_TIMEOUT = 15
@@ -231,25 +232,6 @@ def highlights(notes: str) -> list[str]:
     ]
 
 
-def blog_post_url(feed: str, line: str, website: str) -> str | None:
-    """
-    Return the link of a release line's blog post, or ``None`` when the feed has none.
-
-    :param feed: RSS feed of the blog of a Music Assistant website.
-    :param line: Release line, such as ``2.11``.
-    :param website: Website the link points to, such as ``https://beta.music-assistant.io``.
-    """
-    slug = f"/music-assistant-{line.replace('.', '-')}/"
-    title = re.compile(rf"Music Assistant {re.escape(line)}(?!\d)")
-    # the feed comes from our own site
-    for item in ET.fromstring(feed).iter("item"):  # noqa: S314
-        link = (item.findtext("link") or "").strip()
-        if slug in link or title.match((item.findtext("title") or "").strip()):
-            # the beta website's feed links its posts on the main website
-            return website + urlsplit(link).path
-    return None
-
-
 def write_with_claude(release: Release, notes: str) -> ClaudeText | None:
     """
     Let Claude write the highlights of a beta, or the summary of a stable patch or later rc.
@@ -383,11 +365,9 @@ def main() -> int:
             role_id = os.environ.get(BETA_TESTERS_ROLE_ENV_VAR, "").strip()
         blog_url = None
         if release.kind is ReleaseKind.STABLE_MAJOR:
-            blog_url = _fetch_blog_post_url(release.line, WEBSITE_URL) or _fetch_blog_post_url(
-                release.line, BETA_WEBSITE_URL
-            )
+            blog_url = stable_blog_post_url(release.line)
         elif release.kind in (ReleaseKind.FIRST_RC, ReleaseKind.RC):
-            blog_url = _fetch_blog_post_url(release.line, BETA_WEBSITE_URL)
+            blog_url = fetch_blog_post_url(release.line, BETA_WEBSITE_URL)
         message = build_announcement(
             release,
             notes,
@@ -544,18 +524,6 @@ def _webhook_url(discord_channel: str) -> str:
     if not (webhook_url := os.environ.get(env_var, "").strip()):
         raise AnnouncementError(f"{env_var} is not set")
     return webhook_url
-
-
-def _fetch_blog_post_url(line: str, website: str) -> str | None:
-    feed_url = f"{website}{BLOG_FEED_PATH}"
-    request = urllib.request.Request(feed_url, headers={"User-Agent": USER_AGENT})  # noqa: S310
-    try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:  # noqa: S310
-            return blog_post_url(response.read().decode(), line, website)
-    except (OSError, http.client.HTTPException, ET.ParseError, ValueError) as err:
-        # the message then leaves the blog post out
-        print(f"Unable to read the blog feed of {website}: {type(err).__name__}", file=sys.stderr)
-        return None
 
 
 if __name__ == "__main__":

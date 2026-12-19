@@ -194,6 +194,7 @@ class CommunityCatalogController(CoreController):
         Runs once, after the server's own providers are loaded; never in safe mode.
         """
         async with self._lock:
+            await self._remove_shipped()
             if self._needs_index():
                 await self._index_client.fetch()
                 self._schedule_check()
@@ -251,10 +252,12 @@ class CommunityCatalogController(CoreController):
         ]
         if not self.config.get_value(CONF_ENABLED) or (index := self._gate.own_index()) is None:
             return providers
+        taken = self._taken_domains()
         providers.extend(
             provider
             for domain, entry in index.providers.items()
             if domain not in installed
+            and domain not in taken
             and (provider := available_provider(domain, entry, self.logger)) is not None
         )
         return providers
@@ -316,22 +319,9 @@ class CommunityCatalogController(CoreController):
         """
         self._raise_in_safe_mode()
         async with self._lock:
-            state = self._store.state
-            if domain not in state.installed:
+            if domain not in self._store.state.installed:
                 raise _error("not_installed", domain)
-            # dropped from the state first: files that cannot be removed then never load
-            await self._store.save_state(
-                replace(state, installed={d: i for d, i in state.installed.items() if d != domain})
-            )
-            self._decisions.pop(domain, None)
-            self._folder_hashes.pop(domain, None)
-            if not self._needs_index():
-                self._stop_checks()
-            try:
-                await self._loader.stop(domain)
-                await self._installer.remove(domain)
-            finally:
-                self.mass.signal_event(EventType.COMMUNITY_CATALOG_UPDATED)
+            await self._remove(domain)
             self.logger.info("Removed community provider %s", domain)
 
     @api_command("community_catalog/dismiss_notice", required_scope=Scope.SYSTEM_MANAGE)
@@ -406,11 +396,23 @@ class CommunityCatalogController(CoreController):
         """Return the moved providers that the server is to install from the catalog by itself."""
         state = self._store.state
         configured = {conf["domain"] for conf in self.mass.config.get(CONF_PROVIDERS, {}).values()}
-        taken = {manifest.domain for manifest in self.mass.get_provider_manifests()}
+        taken = self._taken_domains()
         return {
             domain
             for domain in MOVED_PROVIDER_DOMAINS & configured
             if domain not in state.installed and domain not in state.moved and domain not in taken
+        }
+
+    def _taken_domains(self) -> set[str]:
+        """Return the domains that already have a registered provider, such as the server's own."""
+        return {manifest.domain for manifest in self.mass.get_provider_manifests()}
+
+    def _builtin_domains(self) -> set[str]:
+        """Return the domains of the providers the server ships itself."""
+        return {
+            manifest.domain
+            for manifest in self.mass.get_provider_manifests()
+            if manifest.tier != ProviderTier.COMMUNITY
         }
 
     async def _check_index(self) -> None:
@@ -446,13 +448,48 @@ class CommunityCatalogController(CoreController):
         self.mass.cancel_task(_INDEX_CHECK)
         self.mass.cancel_timer(_UPDATE_RETRY)
 
+    async def _remove_shipped(self) -> None:
+        """Remove each installed provider that the server now ships itself; its settings entries stay."""
+        for domain in sorted(self._store.state.installed.keys() & self._builtin_domains()):
+            self.logger.info(
+                "Removing community provider %s: Music Assistant now ships it itself", domain
+            )
+            try:
+                await self._remove(domain)
+            except (InstallError, OSError) as err:
+                self.logger.warning(
+                    "Could not remove community provider %s, it does not load: %s", domain, err
+                )
+
+    async def _remove(self, domain: str) -> None:
+        """
+        Remove an installed provider; its settings entries stay.
+
+        :param domain: The domain of the provider.
+        :raises InstallError: Its files could not be removed; it no longer loads all the same.
+        """
+        state = self._store.state
+        # dropped from the state first: files that cannot be removed then never load
+        await self._store.save_state(
+            replace(state, installed={d: i for d, i in state.installed.items() if d != domain})
+        )
+        self._decisions.pop(domain, None)
+        self._folder_hashes.pop(domain, None)
+        if not self._needs_index():
+            self._stop_checks()
+        try:
+            await self._loader.stop(domain)
+            await self._installer.remove(domain)
+        finally:
+            self.mass.signal_event(EventType.COMMUNITY_CATALOG_UPDATED)
+
     async def _gate_installed(self) -> dict[str, ProviderManifest]:
         """
         Decide for every installed provider whether it may load, installing it again first where needed.
 
         Returns the manifest of each provider that may load, by provider folder.
         """
-        taken = {manifest.domain for manifest in self.mass.get_provider_manifests()}
+        taken = self._taken_domains()
         providers: dict[str, ProviderManifest] = {}
         for domain, installed in self._store.state.installed.items():
             folder = self._installer.live_folder(domain)
@@ -461,7 +498,8 @@ class CommunityCatalogController(CoreController):
             if decision.verdict == Verdict.REINSTALL:
                 decision, folder_hash = await self._reinstall(domain, installed, folder_hash)
             if decision.verdict in (Verdict.LOAD, Verdict.SWITCH) and domain in taken:
-                # the server has a provider of its own by this name
+                # a provider by this name is registered already, such as the server's own one
+                # whose copy could not be removed
                 decision = Decision(Verdict.NOT_FOR_THIS_VERSION)
             self._decisions[domain] = decision
             self._folder_hashes[domain] = folder_hash
@@ -683,7 +721,7 @@ class CommunityCatalogController(CoreController):
             raise _error("not_offered", domain)
         if domain in self._store.state.installed:
             raise _error("already_installed", domain)
-        if any(manifest.domain == domain for manifest in self.mass.get_provider_manifests()):
+        if domain in self._taken_domains():
             raise _error("name_taken", domain)
         return entry
 

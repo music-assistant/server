@@ -153,6 +153,16 @@ class SonosPlayer(PlayerProtocol):
         return True
 
     @property
+    def requires_complete_files(self) -> bool:
+        """Return True: a WAV file that ends short of its length makes a speaker beep."""
+        return True
+
+    @property
+    def shows_stream_titles(self) -> bool:
+        """Return True: a speaker shows the titles in an endless MP3 stream it plays as radio."""
+        return True
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED

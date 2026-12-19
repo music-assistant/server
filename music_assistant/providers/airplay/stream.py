@@ -36,6 +36,7 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_DEFAULT_PORT,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
     AIRPLAY_PCM_FORMAT,
+    AIRPLAY_QUEUED_VOLUME_COMMAND_S,
     AIRPLAY_RAOP_SEND_AHEAD_MS,
     AIRPLAY_REPLACE_ANSWER_TIMEOUT,
     AIRPLAY_STANDARD_BUFFER_MS,
@@ -234,6 +235,10 @@ class AirPlayStream:
         # connecting (None when the device keeps its own level, see
         # AirPlayPlayer.native_start_volume).
         self._native_start_volume: float | None = None
+        # When that level was read (time.monotonic()), taken before its protocol read the
+        # device afresh: a volume command given since then, or shortly before and still
+        # queued (AIRPLAY_QUEUED_VOLUME_COMMAND_S), wins over it.
+        self._native_start_volume_read_at: float = 0.0
         # Receiver storm guard state: last-honored monotonic time per remote
         # command, with its arguments (the position of a seek, the state a
         # shuffle or repeat asks for), plus a counter of suppressed repeats.
@@ -411,11 +416,19 @@ class AirPlayStream:
         # its members' clock readiness.
         self.start_pending = True
         # Read before the receiver is reached: a device that sets a level of its own when
-        # a session starts may have reported it by the time the session is connected.
+        # a session starts may have reported it by the time the session is connected. A
+        # protocol that only polls the device reads its level afresh first.
+        self._native_start_volume_read_at = time.monotonic()
+        await self.player.refresh_native_start_volume()
         self._native_start_volume = self.player.native_start_volume
         args = await self._build_cli_args(use_shared_ptp)
         self.player.logger.debug("Starting cliairplay for player %s", self.player.protocol_id)
-        self._cli_proc = AsyncProcess(args, stdin=True, stdout=True, stderr=True, name="cliairplay")
+        # Without a write buffer of ours a write returns once its audio is in the pipe.
+        # A parked binary reads no stdin, so a standby or flush first sees all written
+        # audio through, and a stopped feed then holds that up by one write at most.
+        self._cli_proc = AsyncProcess(
+            args, stdin=True, stdout=True, stderr=True, name="cliairplay", buffer_stdin=False
+        )
         try:
             await self.commands_pipe.create()
             await self._cli_proc.start()
@@ -492,13 +505,25 @@ class AirPlayStream:
             # the level when it fires, so it never replays a value that changed since.
             await self._send_current_volume()
             self.mass.call_later(2, self._send_current_volume)
-        elif self.player.renders_audio and (volume := self._native_start_volume) is not None:
+        elif (
+            self.player.renders_audio
+            and (volume := self._native_start_volume) is not None
+            # still applies: a mute given through the native control meanwhile holds it back,
+            # as the native control holds back a level set while muted
+            and self.player.native_start_volume is not None
+        ):
             # A device that sets a level of its own when a session starts without one is
-            # handed the native level it had before connecting. The repeat also corrects a
-            # level the device only sets after this first command, but never undoes a
-            # volume command given through Music Assistant meanwhile.
+            # handed the native level it had before connecting, or the level of a volume
+            # command given through Music Assistant since that was read. The repeat also
+            # corrects a level the device only sets after this first command, but never
+            # undoes a volume command given after the level it repeats.
+            level_at = self._native_start_volume_read_at
+            if commanded := self.player.commanded_start_volume(
+                level_at - AIRPLAY_QUEUED_VOLUME_COMMAND_S
+            ):
+                volume, level_at = commanded
             await self.send_cli_command(f"VOLUME_DB={volume:.6f}")
-            self.mass.call_later(2, self._resend_native_start_volume, volume, time.monotonic())
+            self.mass.call_later(2, self._resend_native_start_volume, volume, level_at)
         # settle the position and any artwork that missed the bundle budget
         # on top of the identity push above
         self.player.on_player_media_updated()
@@ -639,6 +664,33 @@ class AirPlayStream:
             )
             return False
         return True
+
+    async def standby(self, timeout_ms: int) -> bool:
+        """
+        Park the stream: its content stops, its connection stays for a resume.
+
+        A :meth:`flush` and a :meth:`start` resume it. The caller must have stopped
+        feeding audio; what it already wrote is seen through to the binary first: a
+        parked binary reads no stdin, and the flush of the resume can only clear what
+        reached it.
+
+        :param timeout_ms: How long the binary keeps the parked connection before it
+            ends the session by itself.
+        :return: True once the standby is delivered; False when audio we already wrote
+            cannot be seen through or the command is not delivered, so the caller can
+            stop the stream instead.
+        """
+        if (cli_proc := self._cli_proc) is None:
+            return False
+        async with cli_proc.stdin_quiesced(_STDIN_DRAIN_TIMEOUT) as quiesced:
+            if not quiesced:
+                self.player.logger.warning(
+                    "Queued audio for %s did not clear within %.1fs, so it cannot be parked",
+                    self.player.display_name,
+                    _STDIN_DRAIN_TIMEOUT,
+                )
+                return False
+            return await self.send_cli_command(f"STANDBY_TIMEOUT_MS={timeout_ms}\nACTION=STANDBY")
 
     async def announce(self, file_path: str, at_unix_ms: int, duck_db: float) -> bool:
         """
@@ -1839,7 +1891,7 @@ class AirPlayStream:
             media is None
             or not media.queue_session_id
             or player.player is None
-            or media.source_id != player.player.player_id
+            or media.source_id != self.mass.player_queues.queue_id_for(player.player.player_id)
         ):
             # the stream of a group plays the queue of the group or its leader, which the
             # group re-join covers; a Sendspin bridge stream has no session
@@ -2194,16 +2246,18 @@ class AirPlayStream:
         volume = 0 if self.player.volume_muted else self.player.volume_level
         await self.send_cli_command(f"VOLUME={volume}")
 
-    async def _resend_native_start_volume(self, volume: float, sent_at: float) -> None:
+    async def _resend_native_start_volume(self, volume: float, level_at: float) -> None:
         """
         Send the native start volume again, unless it no longer applies or was overruled.
 
-        It is overruled by a volume command given through Music Assistant since it was sent.
+        It is overruled by a volume command given through Music Assistant after the level
+        it repeats was read or commanded.
 
         :param volume: The AirPlay volume (dB) the session started at.
-        :param sent_at: When that volume was first sent, as a time.monotonic() timestamp.
+        :param level_at: When that level was read or commanded, as a time.monotonic()
+            timestamp.
         """
-        if self.player.native_start_volume is None or self.player.volume_commanded_since(sent_at):
+        if self.player.native_start_volume is None or self.player.volume_commanded_since(level_at):
             return
         await self.send_cli_command(f"VOLUME_DB={volume:.6f}")
 

@@ -34,10 +34,9 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.helpers.external_ids import external_item_id
 from music_assistant.models.music_provider import MusicProvider
-from tests.common import set_music_source_access
+from tests.common import bare_queue_controller, set_music_source_access
 from tests.providers.musicbrainz.helpers import (
     RADIOHEAD_MBID,
     answer_listenbrainz,
@@ -186,6 +185,29 @@ async def _add_track(
             artists=UniqueList([artist]),
             external_ids={(ExternalID.MB_RECORDING, recording_mbid)} if recording_mbid else set(),
             provider_mappings={_mapping(instance_id, name)},
+        )
+    )
+
+
+async def _store_track(
+    mass: MusicAssistant, artist: Artist, name: str, available: bool = True
+) -> Track:
+    """Store a track of the artist found on Spotify by its recording id, outside the library."""
+    return await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id=name,
+            provider=SPOTIFY,
+            name=name,
+            artists=UniqueList([artist]),
+            external_ids={(ExternalID.MB_RECORDING, _recording(name)["recording_mbid"])},
+            provider_mappings={
+                ProviderMapping(
+                    item_id=name,
+                    provider_domain="spotify",
+                    provider_instance=SPOTIFY,
+                    available=available,
+                )
+            },
         )
     )
 
@@ -373,6 +395,26 @@ async def test_library_track_on_a_hidden_source_does_not_count(mass: MusicAssist
     assert user_listing.items[2].provider == EXTERNAL_ID_PROVIDER
 
 
+async def test_a_track_found_before_takes_the_place_of_its_recording(
+    mass: MusicAssistant,
+) -> None:
+    """A track found on a music service before is listed as that track while a copy is available."""
+    artist = await _add_artist(mass)
+    found_before = await _store_track(mass, artist, "No Surprises")
+    await _store_track(mass, artist, "Creep", available=False)
+    _load_providers(mass, _source(FILES), _source(SPOTIFY))
+    answer_listenbrainz(mass)
+
+    listing = await mass.music.artists.get_library_artist_toptracks(artist.item_id)
+
+    by_name = {track.name: track for track in listing.items}
+    assert by_name["No Surprises"].uri == found_before.uri
+    # once its copies are gone, the recording is listed to be looked up again
+    assert by_name["Creep"].item_id == _external_item_id("Creep")
+    assert by_name["Creep"].provider == EXTERNAL_ID_PROVIDER
+    assert len(listing.items) == 50
+
+
 @pytest.mark.parametrize(
     ("source", "features", "lists_external_tracks"),
     [
@@ -458,7 +500,7 @@ async def test_listed_form_names_no_library_artist_the_user_may_not_see(
     _load_providers(mass, _source(FILES), _source(SPOTIFY), _source(PRIVATE))
     answer_listenbrainz(mass)
     item_id = _external_item_id("This Mess We\u2019re In")
-    queue = PlayerQueuesController.__new__(PlayerQueuesController)
+    queue = bare_queue_controller()
     queue.mass = mass
 
     with _as_user(OWNER_B):

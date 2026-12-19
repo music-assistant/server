@@ -836,6 +836,64 @@ async def test_a_repeat_from_the_start_after_a_play_from_a_position_is_the_whole
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_play_from_a_position_keeps_its_file_when_its_repeat_loads() -> None:
+    """The repeat starts the track at 0 while the play from 5 s still asks for parts of its file."""
+    rig = SingleItemRig(make_tone(12), duration=12, seek_position=5)
+    set_repeat(rig, RepeatMode.ONE, crossfade=False)
+    await rig.decode()
+    rest = rig.pcm[5 * BYTES_PER_SECOND :]
+    await rig.fetch(wanted=HEADER_SIZE + BYTES_PER_SECOND)
+    # the repeat that follows is loaded from the start of the track
+    rig.queue_item.streamdetails.seek_position = 0  # type: ignore[union-attr]
+
+    _, part = await rig.fetch(f"bytes={HEADER_SIZE + 4 * BYTES_PER_SECOND + 2}-")
+    resp, body = await rig.fetch()
+
+    assert part == rest[4 * BYTES_PER_SECOND + 2 :]
+    assert resp.content_length == HEADER_SIZE + len(rig.pcm)
+    assert body[HEADER_SIZE:] == rig.pcm
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_probe_after_the_repeat_loads_is_of_the_repeat_and_leaves_the_play_that_runs() -> (
+    None
+):
+    """A probe from the first byte asks for the repeat: the play from 5 s goes on with its file."""
+    rig = await _repeat_loaded_while_a_play_from_5_s_runs()
+    rest = rig.pcm[5 * BYTES_PER_SECOND :]
+
+    head, _ = await rig.fetch(method="HEAD")
+    _, part = await rig.fetch(f"bytes={HEADER_SIZE + 4 * BYTES_PER_SECOND + 2}-")
+
+    assert head.content_length == HEADER_SIZE + len(rig.pcm)
+    assert part == rest[4 * BYTES_PER_SECOND + 2 :]
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_seek_in_the_play_that_runs_stays_in_its_file_once_the_repeat_has_its_own() -> None:
+    """The repeat fetched its file from the first byte: a part past it is of the play from 5 s."""
+    rig = await _repeat_loaded_while_a_play_from_5_s_runs()
+    rest = rig.pcm[5 * BYTES_PER_SECOND :]
+    await rig.fetch(wanted=HEADER_SIZE + BYTES_PER_SECOND)
+
+    _, part = await rig.fetch(f"bytes={HEADER_SIZE + 4 * BYTES_PER_SECOND + 2}-")
+
+    assert part == rest[4 * BYTES_PER_SECOND + 2 :]
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_part_is_of_the_repeat_once_the_player_plays_it() -> None:
+    """The player counts from 0 again: the play from 5 s ended, and a part is of the repeat."""
+    rig = await _repeat_loaded_while_a_play_from_5_s_runs()
+    await rig.fetch(wanted=HEADER_SIZE + BYTES_PER_SECOND)
+    rig.running_play_start = None
+
+    _, part = await rig.fetch(f"bytes={HEADER_SIZE + 4 * BYTES_PER_SECOND + 2}-")
+
+    assert part == rig.pcm[4 * BYTES_PER_SECOND + 2 :]
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_from_a_position_of_a_track_that_is_longer_than_its_item_lists() -> None:
     """After a seek by Music Assistant the file is what the source has left of the track."""
     rig = SingleItemRig(make_tone(12.4), duration=8, seek_position=5)
@@ -2323,3 +2381,22 @@ async def test_parts_of_an_mp3_join_into_one_download(case: str) -> None:
     for offset in (100001, 3 * len(download) // 4, len(download) - 5000):
         _, part = await wiim.fetch(f"bytes={offset}-")
         assert part == download[offset:]
+
+
+async def _repeat_loaded_while_a_play_from_5_s_runs() -> SingleItemRig:
+    """
+    Return a rig whose track repeats itself, with its repeat loaded while a play from 5 s runs.
+
+    The player fetched the first second of the file of that play.
+    """
+    rig = SingleItemRig(make_tone(12), duration=12, seek_position=5)
+    set_repeat(rig, RepeatMode.ONE, crossfade=False)
+    await rig.decode()
+    await rig.fetch(wanted=HEADER_SIZE + BYTES_PER_SECOND)
+    # the repeat that follows is loaded from the start of the track, and the queue keeps the
+    # start of the play that runs
+    assert rig.queue_item.streamdetails is not None
+    rig.queue_item.streamdetails.seek_position = 0
+    rig.queue_data.queue.current_item = rig.queue_item
+    rig.running_play_start = 5
+    return rig

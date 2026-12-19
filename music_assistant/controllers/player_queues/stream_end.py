@@ -77,7 +77,7 @@ class StreamEndMixin(_PlayerQueuesBase):
             if queue.state != PlaybackState.IDLE or queue_data.session_id != original_session_id:
                 return
             if (
-                player := self.mass.players.get_player(queue_id)
+                player := self.mass.players.get_player(self.player_id_for(queue_id))
             ) and player.offline_by_power_control:
                 # it went idle because it was switched off, which is no cue to play on
                 return
@@ -243,14 +243,14 @@ class StreamEndMixin(_PlayerQueuesBase):
         ):
             # the queue moved on from the lost item, for example by a skip at the device
             return False
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         return player is not None and not player.offline_by_power_control
 
     def _player_plays_queue(self, queue_id: str) -> bool:
         """Return whether the player of a queue is available and plays the queue now."""
         # read from the player: the queue takes over its state with a delay, which misses
         # what a poll of the player just before reported
-        player = self.mass.players.get_player(queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
         return (
             player is not None
             and player.available
@@ -275,7 +275,7 @@ class StreamEndMixin(_PlayerQueuesBase):
         :param only_while_playing: Resume only while the player still plays the queue.
         :param queue_item_id: Resume only while this item is the current item of the queue.
         """
-        async with self.mass.players.get_group_and_player_lock(queue_id):
+        async with self.mass.players.get_group_and_player_lock(self.player_id_for(queue_id)):
             # a command that held or waited for the lock (stop, next, play) went first
             if not self._lost_flow_stream_restartable(queue_id, session_id, queue_item_id):
                 return

@@ -1680,7 +1680,7 @@ class RaumfeldPlayer(PlayerProtocol):
             if (
                 player is not None
                 and queue is not None
-                and queue.queue_id == player.player_id
+                and queue.queue_id == self.mass.player_queues.queue_id_for(player.player_id)
                 and queue.state != PlaybackState.IDLE
             ):
                 # The other rooms play on in a zone of their own, from this room's queue.
@@ -2721,7 +2721,11 @@ class RaumfeldPlayer(PlayerProtocol):
     @property
     def _queue_id(self) -> str | None:
         """Return the id of the queue of the player this room is attached to."""
-        return self.player.player_id if self.player is not None else None
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else None
+        )
 
     def _queue_is_source(self) -> bool:
         """Return whether the active source is the queue of this room's player."""

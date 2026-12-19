@@ -12,7 +12,7 @@ aiohttp-fast-zlib==0.3.0
 aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
 aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@950e7f0fef33000e701bae48e4872913cebbcc9a
-aiomusiccast==0.15.0
+aiomusiccast==0.16.0
 aiosendspin[server]==14.0.0
 aioslimproto==3.6.14
 aiosonos==0.5.2
@@ -53,8 +53,8 @@ mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.402/music_assistant_frontend-2.17.402-py3-none-any.whl#sha256=c2ebd348273f384583d250ef57d0547da7cdf7451dacf7f2128617d2e55f947c
-music-assistant-models==1.1.263
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.408/music_assistant_frontend-2.17.408-py3-none-any.whl#sha256=8603fd76ba2f0f2f46c14eeba5306a44dba087d0f78de92abbd874ffef067946
+music-assistant-models==1.1.269
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
@@ -113,4 +113,4 @@ yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b59
 yoto-api==4.6.1
 ytmusicapi==1.12.3
 zeroconf==0.151.5
-zvuk-music[async]==0.6.3
+zvuk-music[async]==0.6.6

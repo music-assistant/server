@@ -30,7 +30,7 @@ from music_assistant.controllers.player_queues.helpers import (
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
-from tests.common import bare_player_controller, virtual_loop_clock
+from tests.common import bare_player_controller, use_queue_id_binding, virtual_loop_clock
 
 from .test_queue_snapshot import QUEUE_ID, _mix_in_a_used_up_album, _track
 from .test_queue_snapshot import _controller as _content_controller
@@ -72,6 +72,7 @@ def _fake_controller(source_id: str, target_player: MagicMock) -> MagicMock:
     fake.mass.players.cmd_ungroup = AsyncMock()
     fake.mass.players.wait_for_player_update = MagicMock(return_value=_DummyACM())
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    use_queue_id_binding(fake)
     _bind_transfer_steps(fake)
     return fake
 
@@ -226,6 +227,7 @@ def _shuffle_controller(
     target_player.offline_by_power_control = False
     fake.mass.players.get_player = MagicMock(return_value=target_player)
     fake.mass.streams.is_smart_fades_active = MagicMock(return_value=False)
+    use_queue_id_binding(fake)
     _bind_transfer_steps(fake)
     return fake
 

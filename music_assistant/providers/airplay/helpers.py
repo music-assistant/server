@@ -43,6 +43,12 @@ _CLI_BINARY_CHECK_TIMEOUT = 15.0
 # Bound the /info probe: it runs in the discovery path, and a receiver
 # that is slow to answer must not hold up player registration.
 _INFO_PROBE_TIMEOUT = 5.0
+_PCM_SAMPLE_SIZES: dict[ContentType, int] = {
+    ContentType.PCM_S16LE: 2,
+    ContentType.PCM_S24LE: 3,
+    ContentType.PCM_S32LE: 4,
+    ContentType.PCM_F32LE: 4,
+}
 
 
 def cli_clock_time(clock: TimelineClock) -> float:
@@ -561,6 +567,17 @@ def serialize_txt_records(discovery_info: AsyncServiceInfo) -> str:
             continue
         pairs.append(f"{key}={value}")
     return " ".join(pairs)
+
+
+def cli_frame_size(pcm_format: AudioFormat) -> int:
+    """
+    Return the size in bytes of one frame of the PCM the cliairplay binary is fed.
+
+    :param pcm_format: The PCM format fed to the binary's stdin.
+    """
+    # at 24-bit the binary is fed s32le, so the size follows the content type, not the bit depth
+    sample_size = _PCM_SAMPLE_SIZES.get(pcm_format.content_type, pcm_format.bit_depth // 8)
+    return sample_size * pcm_format.channels
 
 
 def get_final_output_format(audio_format: AudioFormat) -> AudioFormat:

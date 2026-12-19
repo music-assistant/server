@@ -42,7 +42,6 @@ from music_assistant_models.unique_list import UniqueList
 import music_assistant.controllers.player_queues.stream_slots as slots_mod
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -54,7 +53,13 @@ from music_assistant.models.music_provider import (
     ProviderStreamLimitError,
 )
 from music_assistant.models.player import Player, PlayerMedia
-from tests.common import MockProtocol, MockProvider, attach_mock, grouping_player_controller
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    attach_mock,
+    bare_queue_controller,
+    grouping_player_controller,
+)
 
 INSTANCE = "svc--one"
 PCM = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16)
@@ -314,7 +319,7 @@ class _Setup:
 
     def _queue_controller(self) -> Any:
         """Build the queue controller over the players, with an empty queue for each."""
-        ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        ctrl: Any = bare_queue_controller()
         ctrl.logger = Mock()
         ctrl.mass = self.mass
         ctrl._queue_data = {

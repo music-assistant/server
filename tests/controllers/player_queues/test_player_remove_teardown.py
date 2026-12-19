@@ -19,6 +19,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
@@ -44,7 +45,7 @@ def _item(item_id: str) -> QueueItem:
 
 def _controller(items: list[QueueItem]) -> tuple[PlayerQueuesController, MagicMock]:
     """Build a bare controller holding one playing queue, and its mass mock."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl._queue_data = {
         QUEUE_ID: PlayerQueueData(queue=MagicMock(), items=items, session_id="sess-1")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -14,6 +15,7 @@ from music_assistant_models.errors import LoginFailed, MediaNotFoundError, Provi
 from yarl import URL
 
 from music_assistant.providers.bookorbit import BookOrbitProvider
+from music_assistant.providers.bookorbit.client import BookOrbitReadOnlyKeyError
 from music_assistant.providers.bookorbit.constants import STREAMDETAILS_EXPIRATION_S
 from music_assistant.providers.bookorbit.parsers import _audio_files
 from music_assistant.providers.bookorbit.progress import (
@@ -753,6 +755,165 @@ async def test_on_played_swallows_timeout(
         media_item=Mock(),
     )
     _client(provider).put_playback_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_on_played_read_only_api_key_warns_once_and_skips_further_writes(
+    provider: BookOrbitProvider,
+    book_multifile: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """BookOrbitReadOnlyKeyError logs one hint and stops further outbound progress writes."""
+    client = _client(provider)
+    client.api_key = "bok_readonly"
+    client.put_playback_state = AsyncMock(
+        side_effect=BookOrbitReadOnlyKeyError("PUT playback-state: HTTP 403 (API_KEY_READ_ONLY)")
+    )
+
+    with caplog.at_level(logging.WARNING, logger=provider.logger.name):
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_multifile["id"]),
+            fully_played=False,
+            position=10,
+            media_item=Mock(),
+            is_playing=True,
+        )
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_multifile["id"]),
+            fully_played=False,
+            position=40,
+            media_item=Mock(),
+            is_playing=True,
+        )
+
+    assert client.get_audiobook_manifest.await_count == 1
+    assert client.put_playback_state.await_count == 1
+    warnings = [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "API_KEY_READ_ONLY" in warnings[0]
+    assert "Read and write" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_on_played_read_only_api_key_on_legacy_write_warns_once(
+    provider: BookOrbitProvider,
+    book_audiobook: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """BookOrbitReadOnlyKeyError from legacy upsert_audio_progress also disables writes once."""
+    client = _client(provider)
+    client.api_key = "bok_readonly"
+    manifest = manifest_from_book(book_audiobook)
+    manifest["assets"][0]["durationMs"] = None
+    manifest["totalDurationMs"] = None
+    book = dict(book_audiobook)
+    book["files"] = [{**_audio_files(book)[0], "durationSeconds": None}]
+    client.get_audiobook_manifest = AsyncMock(return_value=manifest)
+    client.get_book = AsyncMock(return_value=book)
+    client.upsert_audio_progress = AsyncMock(
+        side_effect=BookOrbitReadOnlyKeyError("PATCH audio-progress: HTTP 403 (API_KEY_READ_ONLY)")
+    )
+
+    with caplog.at_level(logging.WARNING, logger=provider.logger.name):
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_audiobook["id"]),
+            fully_played=True,
+            position=12,
+            media_item=Mock(),
+            is_playing=False,
+        )
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_audiobook["id"]),
+            fully_played=True,
+            position=12,
+            media_item=Mock(),
+            is_playing=False,
+        )
+
+    assert client.upsert_audio_progress.await_count == 1
+    warnings = [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "API_KEY_READ_ONLY" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_on_played_read_403_with_api_key_does_not_disable_future_writes(
+    provider: BookOrbitProvider,
+    book_multifile: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 403 from a read call (manifest/playback-state) must not disable progress writes."""
+    forbidden = ClientResponseError(
+        request_info=Mock(real_url=URL("http://bo/manifest")),
+        history=(),
+        status=403,
+        message="forbidden",
+    )
+    client = _client(provider)
+    client.api_key = "bok_readwrite"
+    client.get_audiobook_manifest = AsyncMock(
+        side_effect=[forbidden, manifest_from_book(book_multifile)]
+    )
+
+    with caplog.at_level(logging.WARNING, logger=provider.logger.name):
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_multifile["id"]),
+            fully_played=False,
+            position=10,
+            media_item=Mock(),
+        )
+        await provider.on_played(
+            MediaType.AUDIOBOOK,
+            str(book_multifile["id"]),
+            fully_played=False,
+            position=25,
+            media_item=Mock(),
+        )
+
+    assert client.get_audiobook_manifest.await_count == 2
+    assert client.put_playback_state.await_count == 1
+    warnings = [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "API_KEY_READ_ONLY" not in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_on_played_non_read_only_write_403_does_not_disable_future_writes(
+    provider: BookOrbitProvider,
+    book_multifile: dict[str, Any],
+) -> None:
+    """An ordinary HTTP 403 on write (not API_KEY_READ_ONLY) does not disable future writes."""
+    forbidden = ClientResponseError(
+        request_info=Mock(real_url=URL("http://bo/playback-state")),
+        history=(),
+        status=403,
+        message="forbidden",
+    )
+    client = _client(provider)
+    client.api_key = "bok_readwrite"
+    client.put_playback_state = AsyncMock(side_effect=[forbidden, {"revision": 1}])
+
+    await provider.on_played(
+        MediaType.AUDIOBOOK,
+        str(book_multifile["id"]),
+        fully_played=False,
+        position=10,
+        media_item=Mock(),
+    )
+    await provider.on_played(
+        MediaType.AUDIOBOOK,
+        str(book_multifile["id"]),
+        fully_played=False,
+        position=25,
+        media_item=Mock(),
+    )
+
+    assert client.put_playback_state.await_count == 2
 
 
 @pytest.mark.asyncio

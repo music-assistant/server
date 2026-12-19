@@ -22,7 +22,7 @@ from music_assistant.controllers.players import locks as players_locks
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
-from tests.common import bare_player_controller
+from tests.common import bare_player_controller, bare_queue_controller
 from tests.controllers.player_queues import player_kinds
 from tests.controllers.streams.stream_slot_rig import (
     QUEUE_ID,
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 )
 async def test_enqueue_next_item_waits_for_playing_player_update(index_in_buffer: int) -> None:
     """Enqueue the expected next item after an update, even if its buffered index is stale."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
 
     wait_entered = asyncio.Event()
@@ -130,7 +130,7 @@ def _handover_controller() -> tuple[
     PlayerQueuesController, MagicMock, PlayerController, list[QueueItem]
 ]:
     """Build a bare controller whose player is playing, with the real playback lock in place."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     players = bare_player_controller()
     player = SimpleNamespace(
@@ -384,7 +384,7 @@ def _make_queue_item(queue_id: str, item_id: str) -> QueueItem:
 
 def _controller_with_next_item() -> tuple[PlayerQueuesController, SimpleNamespace, MagicMock]:
     """Build a bare controller whose streamed item is followed by an unprepared next item."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     current_item = SimpleNamespace(
         queue_item_id="current",

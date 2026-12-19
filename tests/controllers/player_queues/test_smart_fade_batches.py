@@ -27,6 +27,7 @@ from music_assistant.controllers.player_queues.constants import SMART_FADE_ORDER
 from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.audio_analysis import AudioAnalysisData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 NOW = 1_000_000_000
@@ -68,7 +69,7 @@ def _controller(
     count: int = 80, current_index: int = 0, snapshot: RecencySnapshot | None = None
 ) -> tuple[PlayerQueuesController, PlayerQueueData]:
     """Build a bare controller playing a shuffled queue with Smart Fades ordering enabled."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.config.get_effective_player_queue_config_value = Mock(return_value=CONF_VALUE_ENABLED)

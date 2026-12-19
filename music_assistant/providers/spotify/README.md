@@ -50,21 +50,36 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   and sends the user back through setup — but only once it is confirmed against the stored
   session: a daemon still restoring one can announce itself the same way, and acting on
   the line alone would fail playback on a perfectly good pairing.
-- **A pairing Spotify no longer accepts** — a password change, "sign out everywhere", a
-  revoked device — **is a blind spot.** What the engine does then has never been captured,
-  and the first thing to establish is whether it wipes the stored session — which the case
-  above catches only if the daemon announces itself for pairing afterwards, since that
-  line is what triggers the check — or keeps it, which nothing detects. `auth_state`
-  cannot carry that decision on its own: `logged_in=false` is also what a healthy daemon
-  reports before it finishes restoring, and nothing tells it apart from a daemon that
-  simply cannot reach Spotify. Nor can a guessed stdout marker, which would fail healthy
-  playback; the one line the engine is known to print, `login failed`, is handled below.
-  So playback fails with a plain `Timeout waiting for audio data`: the queue's
-  readiness budget (`BUFFER_READY_TIMEOUT`, plus any capacity wait) starts before the
-  session's own `_STARTUP_TIMEOUT_S` and runs out first, cancelling the producer where it
-  waits. Either budget running out fails only the item: a sign-in that never arrived is
-  never read as a lost pairing. The daemon's own output is logged at DEBUG behind the
-  `[soloist]` prefix; capturing a real revocation is what unblocks handling it.
+- **A login Spotify refuses for good is caught on the next run.** The engine keeps its
+  login in its cache (`cache/dbrts`), not in the per-user directory above, and erases it
+  when Spotify refuses it (measured with a refused API key). The run that met the refusal
+  prints `login failed` and fails only its item (below). Every later run prints
+  `--single-track requires stored credentials` and exits at once, and that line raises
+  `LoginFailed(soloist_pairing_required)` like a lost pairing, without the check against
+  the stored session: the engine has nothing left to log in with. The per-user directory
+  the engine left behind is removed then, so setup pairs again instead of offering to keep
+  a pairing that is gone. `auth_state` cannot carry that decision on its own:
+  `logged_in=false` is also what a healthy daemon reports before it finishes restoring,
+  and nothing tells it apart from a daemon that simply cannot reach Spotify. A sign-in
+  that never arrives prints neither line, so the queue
+  fails the item with a plain `Timeout waiting for audio data`, next to the run's own
+  warning of how far it got (below): the queue's readiness budget (`BUFFER_READY_TIMEOUT`,
+  plus any capacity wait) starts before the session's own `_STARTUP_TIMEOUT_S` and runs
+  out first, cancelling the producer where it waits. Either budget running out fails only
+  the item: a sign-in that never arrived is never read as a lost pairing. The daemon's own
+  output is logged at DEBUG behind the `[soloist]` prefix.
+- **A run that ends without audio says how far it got.** Whatever cut it short, the
+  queue's budget included, a run that failed before its first audio, or waited for it
+  longer than `_SLOW_START_S`, logs one warning: no response from the engine, exited
+  (with its exit code), did not sign in, signed in but did not start the track, or
+  started it without delivering audio (with the engine's last status), plus the known
+  engine lines that appeared and the Soloist build. A run stopped sooner without an error
+  is a skip, and stays quiet. The diagnostics keep the last `_DIAGNOSTICS_RUNS` runs the
+  same way (outcome, seconds from the spawn to each stage, exit code, engine status, known
+  engine lines, the run's own error), without engine output or uris. An engine that exits
+  during the start ends the wait at once and fails with its most specific error: the data
+  directory still busy, an expired build (exit code 10, replaced on the spot), or the exit
+  code.
 - **A sign-in Spotify turns down is a failed item, not a lost pairing.** The daemon then
   prints `login failed: make sure --api-key is valid`, keeps running and reports nothing
   else: no event, no exit. Seen in production as a one-off that the next daemon, with the
