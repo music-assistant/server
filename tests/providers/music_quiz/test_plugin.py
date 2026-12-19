@@ -7070,7 +7070,7 @@ def _queue_track(item_id: str, provider: str = "test") -> Track:
         provider=provider,
         name=f"Track {item_id}",
         provider_mappings={
-            ProviderMapping(item_id=item_id, provider_domain=provider, provider_instance=provider)
+            ProviderMapping(item_id=item_id, provider_domain="test", provider_instance="test")
         },
     )
 
