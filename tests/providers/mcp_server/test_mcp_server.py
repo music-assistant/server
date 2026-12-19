@@ -10,8 +10,22 @@ import pytest
 from aiohttp import StreamReader, web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import AuthProviderType, UserRole
-from music_assistant_models.enums import PlaybackState, PlayerType, QueueOption, RepeatMode
-from music_assistant_models.media_items import Playlist, SearchResults, Track
+from music_assistant_models.enums import (
+    ExternalID,
+    MediaType,
+    PlaybackState,
+    PlayerType,
+    QueueOption,
+    RepeatMode,
+)
+from music_assistant_models.media_items import (
+    ItemMapping,
+    Playlist,
+    ProviderMapping,
+    SearchResults,
+    Track,
+)
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import HASSIO_SUPERVISOR_IP, INGRESS_SERVER_PORT
 from music_assistant.controllers.discovery import controller as discovery_module
@@ -122,6 +136,159 @@ async def test_tools_list(mass: MusicAssistant, admin_token: str) -> None:
         for name, prop in schema["properties"].items():
             assert prop["type"] in ("string", "integer", "number", "boolean", "array"), name
             assert prop["description"], f"{tool['name']}.{name} has no description"
+
+
+async def test_import_history_tool_previews_by_default(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """The MCP tool forwards the track and timestamp without importing by default."""
+    with patch.object(
+        mass.statistics, "import_track_play", AsyncMock(return_value="would_import")
+    ) as importer:
+        response = await _post(
+            mass,
+            _call("import_track_play", {"track_id": "42", "played_at": 1_000.25}),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+
+    assert _body(response)["result"]["structuredContent"] == {"status": "would_import"}
+    importer.assert_awaited_once_with(
+        track_id="42",
+        played_at=1_000.25,
+        dry_run=True,
+        allow_duplicate=False,
+        provider="library",
+    )
+
+
+async def test_history_candidates_tool_forwards_results(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """The MCP tool forwards bounded search inputs and incomplete results."""
+    arguments = {
+        "titles": ["Title"],
+        "artists": ["Artist"],
+        "albums": ["Album"],
+        "recording_mbids": [""],
+        "providers": ["test-provider"],
+        "search_by_title": True,
+    }
+    with patch.object(
+        mass.statistics, "search_history_candidates", AsyncMock(return_value=[None])
+    ) as search:
+        response = await _post(
+            mass,
+            _call("search_history_candidates", arguments),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+    assert _body(response)["result"]["structuredContent"] == {"results": [None]}
+    search.assert_awaited_once_with(["Title"], ["Artist"], ["Album"], [""], ["test-provider"], True)
+
+
+async def test_history_candidates_tool_returns_compact_track_details(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """Return matching and import details without full track metadata."""
+    track = Track(
+        item_id="track-1",
+        provider="test-provider",
+        name="Title",
+        version="Live",
+        duration=180,
+        artists=UniqueList(
+            [ItemMapping(item_id="artist-1", provider="test-provider", name="Artist")]
+        ),
+        album=ItemMapping(
+            item_id="album-1", provider="test-provider", name="Album", media_type=MediaType.ALBUM
+        ),
+        external_ids={(ExternalID.MB_RECORDING, "recording-id")},
+        provider_mappings={
+            ProviderMapping(
+                item_id="track-1",
+                provider_domain="test",
+                provider_instance="test-provider",
+                details="unnecessary metadata",
+            ),
+            ProviderMapping(
+                item_id="other-id", provider_domain="other", provider_instance="other-provider"
+            ),
+        },
+    )
+    arguments = {
+        "titles": ["Title", "Absent", "Incomplete"],
+        "artists": ["Artist", "Artist", "Artist"],
+        "albums": ["Album", "", ""],
+        "recording_mbids": ["", "", ""],
+    }
+    with patch.object(
+        mass.statistics,
+        "search_history_candidates",
+        AsyncMock(return_value=[SearchResults(tracks=[track]), SearchResults(), None]),
+    ):
+        response = await _post(
+            mass,
+            _call("search_history_candidates", arguments),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+
+    assert _body(response)["result"]["structuredContent"] == {
+        "results": [
+            {
+                "tracks": [
+                    {
+                        "uri": track.uri,
+                        "name": "Title",
+                        "media_type": "track",
+                        "artists": ["Artist"],
+                        "album": "Album",
+                        "duration": 180,
+                        "item_id": "track-1",
+                        "provider": "test-provider",
+                        "version": "Live",
+                        "recording_mbid": "recording-id",
+                        "provider_mappings": [
+                            {"item_id": "track-1", "provider_instance": "test-provider"}
+                        ],
+                    }
+                ]
+            },
+            {"tracks": []},
+            None,
+        ]
+    }
+
+
+async def test_import_history_tool_forwards_provider(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """The MCP tool forwards the provider instance for candidate validation."""
+    with patch.object(
+        mass.statistics, "import_track_play", AsyncMock(return_value="would_import")
+    ) as importer:
+        response = await _post(
+            mass,
+            _call(
+                "import_track_play",
+                {
+                    "track_id": "42",
+                    "played_at": 1_000.25,
+                    "provider": "test-provider",
+                },
+            ),
+            admin_token,
+            headers={"MCP-Protocol-Version": "2025-06-18"},
+        )
+    assert _body(response)["result"]["structuredContent"] == {"status": "would_import"}
+    importer.assert_awaited_once_with(
+        track_id="42",
+        played_at=1_000.25,
+        dry_run=True,
+        allow_duplicate=False,
+        provider="test-provider",
+    )
 
 
 async def test_control_player(mass: MusicAssistant, admin_token: str) -> None:
@@ -305,6 +472,10 @@ async def test_guest_refused_on_write_tool(mass: MusicAssistant) -> None:
         response = await _post(mass, _call("add_favorite", {"uri": "library://track/1"}), token)
     assert _body(response)["error"]["message"] == "Unknown tool: add_favorite"
     set_favorite.assert_not_awaited()
+    response = await _post(
+        mass, _call("import_track_play", {"track_id": "1", "played_at": 1_000}), token
+    )
+    assert _body(response)["error"]["message"] == "Unknown tool: import_track_play"
 
 
 async def test_public_site_requires_token(mass: MusicAssistant) -> None:
