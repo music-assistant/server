@@ -49,6 +49,7 @@ from music_assistant.providers.snapcast.constants import (
     DEFAULT_SNAPSERVER_PORT,
     DEFAULT_SNAPSTREAM_IDLE_THRESHOLD,
     MASS_ANNOUNCEMENT_POSTFIX,
+    MASS_GROUP_POSTFIX,
     MASS_STREAM_PREFIX,
     SHIPPED_SNAPSERVER_CONFIG_FILE,
     SNAPCAST_BIT_DEPTHS,
@@ -618,6 +619,8 @@ class SnapCastProvider(PlayerProvider):
             source_id = media.source_id
         elif media.source_id and await self._is_shared_group_stream(media):
             stream_name += media.source_id
+            # apart from the stream of the queue itself, which a player of its own plays
+            name_suffix = MASS_GROUP_POSTFIX
         elif media.source_id and media.queue_item_id:
             stream_name += media.source_id
             queue_id = media.source_id

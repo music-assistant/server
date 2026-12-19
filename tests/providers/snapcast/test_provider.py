@@ -14,7 +14,7 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import CONF_LOG_LEVEL, VERBOSE_LOG_LEVEL
 from music_assistant.models.player_provider import PlayerProvider
-from music_assistant.providers.snapcast.constants import MASS_STREAM_PREFIX
+from music_assistant.providers.snapcast.constants import MASS_GROUP_POSTFIX, MASS_STREAM_PREFIX
 from music_assistant.providers.snapcast.ma_stream import SnapcastMAStream
 from music_assistant.providers.snapcast.provider import SnapCastProvider
 from tests.common import bind_queue_id, use_queue_id_binding
@@ -161,7 +161,10 @@ async def test_the_shared_stream_of_a_group_is_one_snapcast_stream() -> None:
         await provider.get_snapcast_media_stream(media)
 
     stream_name = create_safe_string(media.source_id or "", lowercase=False)
-    assert stream_class.call_args.kwargs["stream_name"] == f"{MASS_STREAM_PREFIX}{stream_name}"
+    assert (
+        stream_class.call_args.kwargs["stream_name"]
+        == f"{MASS_STREAM_PREFIX}{stream_name}{MASS_GROUP_POSTFIX}"
+    )
     assert stream_class.call_args.kwargs["destroy_on_stop"] is True
 
 
@@ -214,7 +217,7 @@ def _queue_media(queue_id: str, queue_item_id: str) -> PlayerMedia:
 async def _play(
     provider: SnapCastProvider, media: PlayerMedia, player_id: str
 ) -> tuple[SnapcastMAStream, list[str]]:
-    """Play the media on a player as its play_media does; return the stream and its filters."""
+    """Run the streamer once for a player; return the stream and its FFmpeg filters."""
     ffmpeg = MagicMock()
     ffmpeg.return_value.__aenter__.return_value.wait = AsyncMock(return_value=0)
     with (
@@ -248,7 +251,7 @@ async def test_a_reused_queue_stream_plays_with_the_settings_of_the_player_that_
 
 
 async def test_a_queue_stream_reused_by_its_own_player_changes_nothing() -> None:
-    """The player a queue's stream plays for reuses it without a new output plan or a restart."""
+    """Looking a queue's stream up for its own player asks for no new output plan or restart."""
     provider, mass = _queue_stream_provider()
     media = _queue_media(bind_queue_id(mass.player_queues, "pl_a"), "item-1")
     stream, _ = await _play(provider, media, "snap_a")
@@ -275,3 +278,23 @@ async def test_a_shared_stream_keeps_the_settings_of_the_player_that_started_it(
     assert stream is not None
     assert reused is stream
     assert stream.filter_settings_owner == "snap_a"
+
+
+async def test_the_shared_stream_of_a_group_is_not_the_stream_of_the_queue_it_holds() -> None:
+    """A group that holds a queue a player played before shares a stream of its own."""
+    provider, media = _group_media(shared=True)
+
+    with patch.object(SnapcastMAStream, "setup", AsyncMock()):
+        # the queue plays on a player of its own first
+        with patch.object(provider.mass.players, "get_player", return_value=None):
+            queue_stream = await provider.get_snapcast_media_stream(
+                _queue_media(media.source_id or "", "item-1"), filter_settings_owner="snap_a"
+            )
+        shared_stream = await provider.get_snapcast_media_stream(
+            media, filter_settings_owner="snap_b"
+        )
+
+    assert queue_stream is not None
+    assert shared_stream is not None
+    assert shared_stream is not queue_stream
+    assert shared_stream.filter_settings_owner == "snap_b"
