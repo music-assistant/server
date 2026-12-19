@@ -1,0 +1,147 @@
+# Rebuild the base images that dev and stable pin when Python or Debian has updates, then
+# open a pull request per branch that moves its pin. That pull request's tests run on the
+# new base image and gate the merge. rc picks up dev's pin at its next fast-forward.
+
+name: Refresh base images
+
+on:
+  schedule:
+    - cron: "0 22 * * 0"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: refresh-base-images
+  cancel-in-progress: false
+
+env:
+  EXPECTED_APP_SLUG: musicassistant-bot
+  EXPECTED_APP_INSTALLATION_ID: "146062122"
+
+jobs:
+  plan:
+    name: Check the pinned base images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+      bumps: ${{ steps.plan.outputs.bumps }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch dev and stable
+        run: |
+          git fetch --no-tags --depth=1 origin \
+            +refs/heads/dev:refs/remotes/origin/dev \
+            +refs/heads/stable:refs/remotes/origin/stable
+
+      - name: Plan the rebuilds
+        id: plan
+        run: python3 scripts/refresh_base_images.py plan --github-output "$GITHUB_OUTPUT"
+
+  build:
+    name: Build base image ${{ matrix.version }}
+    needs: plan
+    if: needs.plan.outputs.builds != '[]'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+    uses: ./.github/workflows/build-base-image.yml
+    with:
+      version: ${{ matrix.version }}
+      ref: ${{ matrix.ref }}
+    secrets:
+      MUSIC_ASSISTANT_BOT_PRIVATE_KEY: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+
+  pull-request:
+    name: Move ${{ matrix.branch }} to ${{ matrix.new }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.bumps) }}
+    steps:
+      - name: Create pull request token
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Verify GitHub App identity
+        env:
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.token.outputs.installation-id }}
+        run: |
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ] || \
+             [ "$INSTALLATION_ID" != "$EXPECTED_APP_INSTALLATION_ID" ]; then
+            echo "Unexpected GitHub App installation: $APP_SLUG/$INSTALLATION_ID" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.branch }}
+          persist-credentials: false
+
+      - name: Move the base image pin
+        env:
+          OLD: ${{ matrix.old }}
+          NEW: ${{ matrix.new }}
+        run: |
+          sed -i "s/^ARG BASE_IMAGE_VERSION=$OLD\$/ARG BASE_IMAGE_VERSION=$NEW/" Dockerfile
+          # the auto-merge accepts nothing but this one line
+          if [ "$(git diff --numstat)" != "$(printf '1\t1\tDockerfile')" ]; then
+            echo "::error::Expected to change only ARG BASE_IMAGE_VERSION=$OLD in Dockerfile"
+            git diff
+            exit 1
+          fi
+
+      - name: Close older base image pull requests
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          BRANCH: ${{ matrix.branch }}
+          NEW: ${{ matrix.new }}
+        run: |
+          # gh renders the App as app/<slug>
+          OLDER=$(gh pr list -R "$GITHUB_REPOSITORY" --base "$BRANCH" --state open --limit 100 \
+            --json number,headRefName,author,isCrossRepository \
+            | jq -r --arg prefix "auto-update-base-image-$BRANCH-" \
+              --arg current "auto-update-base-image-$BRANCH-$NEW" \
+              --arg author "app/$EXPECTED_APP_SLUG" '.[]
+              | select((.isCrossRepository | not) and .author.login == $author)
+              | select((.headRefName | startswith($prefix)) and .headRefName != $current)
+              | .number')
+          for NUMBER in $OLDER; do
+            gh pr close "$NUMBER" -R "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "Superseded by the rebuild to \`$NEW\`."
+          done
+
+      - name: Open the pull request
+        # commits through the API, so the author is the App bot the auto-merge trusts
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ steps.token.outputs.token }}
+          commit-message: ⬆️ Update base image to ${{ matrix.new }}
+          branch: auto-update-base-image-${{ matrix.branch }}-${{ matrix.new }}
+          base: ${{ matrix.branch }}
+          sign-commits: true
+          title: ⬆️ Update base image to ${{ matrix.new }}
+          body: ${{ matrix.body }}
+          labels: |
+            dependencies

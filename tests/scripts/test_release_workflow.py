@@ -67,6 +67,7 @@ PINNED_ACTION_FILES = (
     ROOT / ".github" / "workflows" / "release.yml",
     ROOT / ".github" / "workflows" / "auto-release.yml",
     ROOT / ".github" / "workflows" / "build-base-image.yml",
+    ROOT / ".github" / "workflows" / "refresh-base-images.yml",
     ROOT / ".github" / "workflows" / "dev-image.yml",
     ROOT / ".github" / "workflows" / "dependabot-sync-manifests.yml",
     ROOT / ".github" / "workflows" / "pr-labels.yaml",
@@ -415,6 +416,49 @@ def test_stable_minor_release_refuses_unreleased_stable_commits(
     _set_remote_branch(path, "stable", _commit(path, "unreleased backport"))
 
     with pytest.raises(ReleaseWorkflowError, match=r"1 commit\(s\) after 2\.10\.1"):
+        resolve_release_source(git_repository, "stable", "2.11.0")
+
+
+@pytest.mark.parametrize(
+    "pins",
+    [["1.7.4"], ["1.7.4", "1.7.5"], ["1.7.4", "latest"]],
+    ids=["moved", "moved twice", "moved back"],
+)
+def test_stable_minor_release_drops_base_image_pin_moves(
+    repository: tuple[Path, GitRepository], pins: list[str]
+) -> None:
+    """Moving stable to X.Y.0 may drop commits that only move the base image pin."""
+    path, git_repository = repository
+    _pin_base_image(path, "latest")
+    commits = _release_lines(path)
+    _git(path, "checkout", "stable")
+    for pin in pins:
+        _pin_base_image(path, pin)
+    stable_sha = _git(path, "rev-parse", "HEAD")
+    _set_remote_branch(path, "stable", stable_sha)
+
+    assert resolve_release_source(git_repository, "stable", "2.11.0") == ReleaseSource(
+        commits["rc2"], stable_sha=stable_sha
+    )
+
+
+@pytest.mark.parametrize("backport", ["another file", "another Dockerfile line"])
+def test_stable_minor_release_refuses_a_backport_next_to_a_base_image_pin_move(
+    repository: tuple[Path, GitRepository], backport: str
+) -> None:
+    """A base image pin move on stable does not let any other unreleased change be dropped."""
+    path, git_repository = repository
+    _pin_base_image(path, "latest")
+    _release_lines(path)
+    _git(path, "checkout", "stable")
+    _pin_base_image(path, "1.7.4")
+    if backport == "another file":
+        _commit(path, "unreleased backport")
+    else:
+        _pin_base_image(path, "1.7.4", "RUN echo backport\n")
+    _set_remote_branch(path, "stable", _git(path, "rev-parse", "HEAD"))
+
+    with pytest.raises(ReleaseWorkflowError, match=r"2 commit\(s\) after 2\.10\.1"):
         resolve_release_source(git_repository, "stable", "2.11.0")
 
 
@@ -1977,6 +2021,15 @@ def _commit(path: Path, message: str) -> str:
     _git(path, "add", "state")
     _git(path, "commit", "-m", message)
     return _git(path, "rev-parse", "HEAD")
+
+
+def _pin_base_image(path: Path, version: str, extra: str = "") -> None:
+    (path / "Dockerfile").write_text(
+        f"ARG BASE_IMAGE_VERSION={version}\nFROM ghcr.io/music-assistant/base:x\n{extra}",
+        encoding="utf-8",
+    )
+    _git(path, "add", "Dockerfile")
+    _git(path, "commit", "-m", f"pin base image {version}")
 
 
 def _git(path: Path, *args: str) -> str:
