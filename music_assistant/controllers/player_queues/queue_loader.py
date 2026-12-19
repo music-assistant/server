@@ -814,6 +814,16 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         if (queue_data := self._queue_data.get(queue_id)) is None:
             return False
         item_ids = tuple(item.queue_item_id for item in queue_data.items)
+
+        def queue_unchanged() -> bool:
+            """Return whether the refill still targets the same queue contents and source."""
+            return (
+                self._queue_data.get(queue_id) is queue_data
+                and len(queue_data.source_items) == 1
+                and queue_data.source_items[0] is playlist
+                and tuple(item.queue_item_id for item in queue_data.items) == item_ids
+            )
+
         lock = (
             nullcontext()
             if queue_data.album_start_task is not None
@@ -821,12 +831,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             else queue_data.album_refill_lock
         )
         async with lock:
-            if (
-                self._queue_data.get(queue_id) is not queue_data
-                or len(queue_data.source_items) != 1
-                or queue_data.source_items[0] is not playlist
-                or tuple(item.queue_item_id for item in queue_data.items) != item_ids
-            ):
+            if not queue_unchanged():
                 return False
             sources = queue_data.source_items
             items = queue_data.items
@@ -834,12 +839,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 playlist, userid=queue_data.userid, queue_id=queue_id
             )
             if (
-                self._queue_data.get(queue_id) is not queue_data
+                not queue_unchanged()
                 or queue_data.source_items is not sources
                 or queue_data.items is not items
-                or len(sources) != 1
-                or sources[0] is not playlist
-                or tuple(item.queue_item_id for item in items) != item_ids
             ):
                 return False
             if resolved is None:
