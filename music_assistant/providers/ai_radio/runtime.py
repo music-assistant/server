@@ -51,6 +51,10 @@ from .constants import (
     ATTR_WEATHER_REQUIRED,
     ATTR_WEB_SEARCH_MODE,
     CONF_AI_ENGINE,
+    CONF_SEARCH_MAX_RESULTS,
+    CONF_SEARCH_PROVIDER,
+    CONF_SEARCH_TIMEOUT,
+    CONF_SEARCH_URL,
     CONF_TIMEZONE,
     CONF_TTS_ENGINE,
     CONF_WEATHER_CITY,
@@ -58,6 +62,9 @@ from .constants import (
     CONF_WEATHER_PROVIDER,
     CONF_WEATHER_TIMEOUT,
     DEFAULT_LLM_INSTRUCTIONS,
+    DEFAULT_SEARCH_MAX_RESULTS,
+    DEFAULT_SEARCH_PROVIDER,
+    DEFAULT_SEARCH_TIMEOUT_SECONDS,
     DEFAULT_WEATHER_PROVIDER,
     DEFAULT_WEATHER_TIMEOUT_SECONDS,
     DEFERRED_PLACEHOLDERS,
@@ -81,6 +88,7 @@ from .models import (
     PlannedSection,
     Slot,
 )
+from .websearch import gather_search_block
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
@@ -898,6 +906,55 @@ class AIRadioRuntimeMixin:
             )
         return mode
 
+    async def _gather_search_block(self, prompt: str, web_mode: str) -> str:
+        """Collect a grounded <search_results> block for a web-enabled section.
+
+        Returns an empty string when the search provider is disabled, no
+        SearXNG URL is configured, or every fetch fails, so the caller falls
+        back to the plain web-mode hint. Never raises: a failing search must
+        not break a render.
+        """
+        provider = str(
+            self.config.get_value(CONF_SEARCH_PROVIDER) or DEFAULT_SEARCH_PROVIDER
+        )
+        if provider.strip().lower() != "searxng":
+            return ""
+        url = str(self.config.get_value(CONF_SEARCH_URL) or "").strip()
+        if not url:
+            self.logger.warning(
+                "AI Radio web search is enabled but no SearXNG URL is configured; "
+                "continuing without search results."
+            )
+            return ""
+        max_results = max(
+            1,
+            coerce_int(
+                self.config.get_value(CONF_SEARCH_MAX_RESULTS),
+                DEFAULT_SEARCH_MAX_RESULTS,
+            ),
+        )
+        timeout_seconds = max(
+            2,
+            coerce_int(
+                self.config.get_value(CONF_SEARCH_TIMEOUT),
+                DEFAULT_SEARCH_TIMEOUT_SECONDS,
+            ),
+        )
+        try:
+            return await gather_search_block(
+                prompt,
+                web_mode,
+                url=url,
+                session=self.mass.http_session,
+                max_results=max_results,
+                timeout=timeout_seconds,
+            )
+        except Exception as err:  # noqa: BLE001 - degrade, never break a render
+            self.logger.warning(
+                "AI Radio web search failed: %s: %s", type(err).__name__, err
+            )
+            return ""
+
     async def _generate_text(
         self, instructions: str, prompt: str, web_mode: str, language: str | None = None
     ) -> str:
@@ -912,14 +969,20 @@ class AIRadioRuntimeMixin:
             "Unless the program instructions ask for another language, write the output "
             f"in the language matching the locale '{language or self.mass.metadata.locale}'."
         )
-        if web_mode == "force":
-            query_parts.append(
-                "Web mode: force. Use current up-to-date information where relevant."
-            )
-        elif web_mode == "allow":
-            query_parts.append(
-                "Web mode: allow. Use current information if it improves the answer."
-            )
+        if web_mode in ("allow", "force"):
+            # a configured search backend grounds the section in real results;
+            # without one (or when the search fails) fall back to the plain hint
+            search_block = await self._gather_search_block(prompt, web_mode)
+            if search_block:
+                query_parts.append(search_block)
+            elif web_mode == "force":
+                query_parts.append(
+                    "Web mode: force. Use current up-to-date information where relevant."
+                )
+            else:
+                query_parts.append(
+                    "Web mode: allow. Use current information if it improves the answer."
+                )
         query_parts.append(
             f"Task: Write one concise spoken radio section.\n\n{prompt}\n\nReturn plain text only."
         )
