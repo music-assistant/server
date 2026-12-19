@@ -1187,4 +1187,7 @@ EXTERNAL_SOURCES: Final[set[str]] = {
     "external",
 }
 
+# object_id of the PROVIDER_EVENT that sends the blind block of a room correction session
+ROOM_CORRECTION_BLIND_EVENT_ID: Final[str] = "room_correction/blind"
+
 COLLECTION_ITEM_ID_SEPARATOR = "___"
