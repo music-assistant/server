@@ -25,6 +25,8 @@ from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
     ProviderUnavailableError,
+    RateLimited,
+    ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import (
     Album,
@@ -299,6 +301,84 @@ async def test_dynamic_album_feed_distinguishes_modes_and_errors(
         assert not await playlists.has_dynamic_album_feed(playlist)
         with pytest.raises(InvalidDataError, match="Only dynamic playlists"):
             await playlists.dynamic_album(playlist)
+
+
+@pytest.mark.parametrize("stage", ["provider", "capability"])
+@pytest.mark.parametrize(
+    "error", [MediaNotFoundError("missing"), ProviderUnavailableError("offline")]
+)
+async def test_dynamic_album_detection_error_can_fall_back_to_tracks(
+    playlists: PlaylistController, stage: str, error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A playback probe may fall back on an expected detection error, with a warning."""
+    playlist = _playlist("Dynamic")
+    playlist.is_dynamic = True
+    provider = MagicMock()
+    provider.has_dynamic_playlist_album_feed = AsyncMock(
+        side_effect=error if stage == "capability" else None
+    )
+    provider.get_dynamic_playlist_album = AsyncMock()
+    lookup = AsyncMock(
+        side_effect=error if stage == "provider" else None, return_value=("p", provider)
+    )
+
+    with patch.object(playlists, "_dynamic_album_provider", lookup):
+        assert await playlists.dynamic_album(playlist, fallback_to_tracks=True) == (False, None)
+
+    provider.get_dynamic_playlist_album.assert_not_awaited()
+    assert str(error) in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        InsufficientPermissions("denied"),
+        ResourceTemporarilyUnavailable("wait", backoff_time=60),
+        RateLimited("limited", backoff_time=60),
+        MediaNotFoundError("limited", translation_key="rate_limited"),
+    ],
+)
+async def test_dynamic_album_detection_does_not_fall_back_on_wait_or_permission(
+    playlists: PlaylistController, error: Exception
+) -> None:
+    """A playback probe never retries through tracks when access is denied or a service says wait."""
+    playlist = _playlist("Dynamic")
+    playlist.is_dynamic = True
+    with (
+        patch.object(playlists, "_dynamic_album_provider", AsyncMock(side_effect=error)),
+        pytest.raises(type(error)),
+    ):
+        await playlists.dynamic_album(playlist, fallback_to_tracks=True)
+
+
+async def test_dynamic_album_fallback_does_not_skip_playlist_access(
+    playlists: PlaylistController,
+) -> None:
+    """The ordinary track path checks visibility again after an inconclusive playback probe."""
+    playlist = _playlist("Hidden dynamic", PlaylistAccess(owner=OWNER.user_id))
+    playlist.is_dynamic = True
+    added = await _add(playlists, playlist)
+
+    with _as_user(MEMBER):
+        assert await playlists.dynamic_album(added, fallback_to_tracks=True) == (False, None)
+        with pytest.raises(MediaNotFoundError):
+            await playlists.tracks(added.item_id, "library", allow_dynamic_tracks=True)
+
+
+async def test_dynamic_album_selection_error_does_not_fall_back(
+    playlists: PlaylistController,
+) -> None:
+    """A confirmed album feed never becomes a track feed when album selection fails."""
+    playlist = _playlist("Dynamic")
+    playlist.is_dynamic = True
+    provider = MagicMock()
+    provider.has_dynamic_playlist_album_feed = AsyncMock(return_value=True)
+    provider.get_dynamic_playlist_album = AsyncMock(side_effect=MediaNotFoundError("album missing"))
+    with (
+        patch.object(playlists, "_dynamic_album_provider", AsyncMock(return_value=("p", provider))),
+        pytest.raises(MediaNotFoundError, match="album missing"),
+    ):
+        await playlists.dynamic_album(playlist, fallback_to_tracks=True)
 
 
 async def test_internal_callers_see_every_playlist(playlists: PlaylistController) -> None:

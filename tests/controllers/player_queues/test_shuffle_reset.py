@@ -39,6 +39,7 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant_models.unique_list import UniqueList
 
+from music_assistant.controllers.music.media.playlists import PlaylistController
 from music_assistant.controllers.player_queues.constants import (
     ORDERED_MEDIA_TYPES,
     ArtistOrder,
@@ -546,6 +547,27 @@ async def test_explicit_no_shuffle_wins_over_the_queue_shuffle(option: QueueOpti
     assert _played_order(ctrl) == ALBUM_TRACKS
 
 
+async def test_dynamic_playlist_starts_tracks_when_album_detection_fails() -> None:
+    """A missing album probe still starts a normal dynamic track pool."""
+    ctrl = _controller()
+    playlists = PlaylistController.__new__(PlaylistController)
+    playlists.logger = ctrl.logger
+    playlists._dynamic_album_provider = AsyncMock(side_effect=MediaNotFoundError("missing"))  # type: ignore[method-assign]
+    ctrl.mass.music.playlists.dynamic_album = playlists.dynamic_album
+    resolver = MediaResolver.__new__(MediaResolver)
+    resolver.mass = ctrl.mass
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        side_effect=resolver.get_dynamic_album_items
+    )
+
+    await ctrl.play_media("q1", _dynamic_playlist(), QueueOption.REPLACE)
+
+    assert _played_order(ctrl) == ALBUM_TRACKS
+    assert ctrl._queue_data["q1"].transitioning is False
+    ctrl._managed_pool.fill.assert_awaited_once()
+    ctrl.play_index.assert_awaited_once()
+
+
 async def test_dynamic_album_source_starts_first_album_in_order() -> None:
     """A dynamic album source starts its selected album without track shuffle."""
     ctrl = _controller(shuffle_enabled=True)
@@ -665,7 +687,8 @@ async def test_album_start_can_refill_when_first_album_cannot_play() -> None:
     assert selected_as == [playback_user_or_stand_in(None)] * 2
 
 
-async def test_dynamic_album_play_after_queue_end_keeps_source() -> None:
+@pytest.mark.parametrize("option", [QueueOption.PLAY, QueueOption.REPLACE_NEXT])
+async def test_dynamic_album_start_after_queue_end_keeps_source(option: QueueOption) -> None:
     """Starting an album feed on an ended queue keeps the source for later refills."""
     ctrl = _controller(ended=True, current_index=0)
     _load_dynamic_pool(ctrl)
@@ -679,7 +702,7 @@ async def test_dynamic_album_play_after_queue_end_keeps_source() -> None:
         ]
     )
 
-    await ctrl.play_media("q1", playlist, QueueOption.PLAY)
+    await ctrl.play_media("q1", playlist, option)
 
     assert _played_order(ctrl) == ALBUM_TRACKS
     assert _queue(ctrl).ended is False

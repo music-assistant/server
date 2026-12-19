@@ -213,13 +213,32 @@ async def test_dynamic_album_feed_uses_normal_album_resolution() -> None:
             "dynamic_album",
             new_callable=AsyncMock,
             return_value=(True, album),
-        ),
+        ) as feed,
         patch.object(resolver, "_resolve_media_items", return_value=resolved) as resolve,
     ):
         assert (
             await resolver.get_dynamic_album_items(playlist, userid="u1", queue_id="q1") == resolved
         )
+        feed.assert_awaited_once_with(playlist, fallback_to_tracks=True)
         resolve.assert_awaited_once_with(album, userid="u1", queue_id="q1")
+
+
+async def test_dynamic_album_resolution_failure_is_not_a_track_feed() -> None:
+    """A selected album that cannot be resolved surfaces its error instead of falling back."""
+    resolver = _resolver()
+    playlist = _playlist("builtin")
+    playlist.is_dynamic = True
+    with (
+        patch.object(
+            resolver.mass.music.playlists,
+            "dynamic_album",
+            new_callable=AsyncMock,
+            return_value=(True, _album()),
+        ),
+        patch.object(resolver, "_resolve_media_items", side_effect=MediaNotFoundError("missing")),
+        pytest.raises(MediaNotFoundError, match="missing"),
+    ):
+        await resolver.get_dynamic_album_items(playlist, userid=None, queue_id="q1")
 
 
 async def test_dynamic_album_feed_keeps_track_and_empty_feeds_distinct() -> None:

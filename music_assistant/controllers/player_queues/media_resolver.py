@@ -350,7 +350,9 @@ class MediaResolver:
         :param userid: The user the playback is attributed to.
         :param queue_id: The queue the playback is requested for.
         """
-        is_album_feed, album = await self.mass.music.playlists.dynamic_album(playlist)
+        is_album_feed, album = await self.mass.music.playlists.dynamic_album(
+            playlist, fallback_to_tracks=True
+        )
         if not is_album_feed:
             return None
         if album is None:

@@ -1834,7 +1834,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         queue_data.credited_albums.difference_update(
             album.uri for item in items if (album := played_from_album(item))
         )
-        if queue_data.queue.ended and option == QueueOption.PLAY:
+        if queue_data.queue.ended and option in (QueueOption.PLAY, QueueOption.REPLACE_NEXT):
             option = QueueOption.REPLACE
         await self._enqueue_with_option(
             queue_id, items, option or QueueOption.REPLACE, keep_remaining_on_play=False

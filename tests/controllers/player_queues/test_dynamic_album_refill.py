@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from music_assistant_models.errors import MediaNotFoundError, RateLimited
 from music_assistant_models.media_items import Album, ItemMapping, Playlist, ProviderMapping, Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
+from music_assistant.controllers.music.media.playlists import PlaylistController
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
+from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 
 
@@ -95,6 +98,82 @@ async def test_dynamic_queue_refill_appends_the_selected_album() -> None:
 
     assert len(controller._queue_data["q"].items) == 3
     cast("AsyncMock", controller._managed_pool.fill).assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", [MediaNotFoundError("missing"), RateLimited("wait")])
+async def test_dynamic_queue_refill_handles_detection_errors(error: Exception) -> None:
+    """A missing playlist tries the track pool; a rate limit never triggers another fetch."""
+    controller, _playlist, album = _setup()
+    playlists = PlaylistController.__new__(PlaylistController)
+    playlists.logger = controller.logger
+    playlists._dynamic_album_provider = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    resolver = MediaResolver.__new__(MediaResolver)
+    resolver.mass = controller.mass
+    fill = AsyncMock(return_value=_tracks(album, 1))
+    with (
+        patch.object(controller.mass.music.playlists, "dynamic_album", playlists.dynamic_album),
+        patch.object(
+            controller._media_resolver,
+            "get_dynamic_album_items",
+            AsyncMock(side_effect=resolver.get_dynamic_album_items),
+        ),
+        patch.object(controller._managed_pool, "fill", fill),
+    ):
+        if isinstance(error, RateLimited):
+            with pytest.raises(RateLimited):
+                await controller._fill_dynamic_tracks("q")
+            fill.assert_not_awaited()
+        else:
+            await controller._fill_dynamic_tracks("q")
+            fill.assert_awaited_once()
+            assert len(controller._queue_data["q"].items) == 1
+
+
+@pytest.mark.parametrize("error", [MediaNotFoundError("missing"), RateLimited("wait")])
+async def test_dynamic_queue_end_handles_detection_errors(error: Exception) -> None:
+    """At queue end a missing playlist tries tracks, but a rate limit stops the refill."""
+    controller, playlist, album = _setup()
+    queue_data = controller._queue_data["q"]
+    queue = queue_data.queue
+    queue.current_index = 0
+    playlists = PlaylistController.__new__(PlaylistController)
+    playlists.logger = controller.logger
+    playlists._dynamic_album_provider = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    resolver = MediaResolver.__new__(MediaResolver)
+    resolver.mass = controller.mass
+    track = cast("Track", _tracks(album, 1)[0].item)
+    track_feed = AsyncMock(return_value=[track])
+    play_index = AsyncMock()
+    with (
+        patch.object(controller.mass.music.playlists, "dynamic_album", playlists.dynamic_album),
+        patch.object(
+            controller._media_resolver,
+            "get_dynamic_album_items",
+            AsyncMock(side_effect=resolver.get_dynamic_album_items),
+        ),
+        patch.object(controller._media_resolver, "get_dynamic_source_tracks", track_feed),
+        patch.object(controller, "_still_at_its_end", AsyncMock(return_value=True)),
+        patch.object(
+            controller,
+            "get_next_item",
+            return_value=QueueItem(queue_id="q", queue_item_id="next", name="Next", duration=60),
+        ),
+        patch.object(controller, "index_by_id", return_value=1),
+        patch.object(controller, "play_index", play_index),
+        patch(
+            "music_assistant.controllers.player_queues.playback_tracker.without_disliked_tracks",
+            AsyncMock(return_value=[track]),
+        ),
+    ):
+        resumed = await controller._continue_from_dynamic_source(queue, queue_data, None)
+
+    if isinstance(error, RateLimited):
+        assert not resumed
+        track_feed.assert_not_awaited()
+    else:
+        assert resumed
+        track_feed.assert_awaited_once_with(playlist)
+        play_index.assert_awaited_once_with("q", 1)
 
 
 async def test_concurrent_refills_append_only_once() -> None:
