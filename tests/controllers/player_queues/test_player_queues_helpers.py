@@ -39,6 +39,7 @@ from music_assistant.controllers.player_queues.helpers import (
 )
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players.constants import SwitchedOffAction
+from tests.common import UnlinkedQueueIds
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -334,7 +335,7 @@ class _FakeQueue:
         self.active = True
 
 
-class _FakeController:
+class _FakeController(UnlinkedQueueIds):
     """Minimal stand-in exposing only what handle_play_action touches."""
 
     def __init__(self, queues: dict[str, _FakeQueue], with_players: bool = True) -> None:

@@ -38,9 +38,14 @@ OUTCOME_ONLY_NORMALIZATION_MODES: Final = (
 # Ceiling of the limiter that catches peaks a positive normalization gain pushes past full scale.
 NORMALIZATION_LIMITER_CEILING_DB: Final = -2.0
 
-# Seconds the first audio of an item waits at most for its loudness estimate once its buffer is
-# ready. Without the estimate by then, the item starts at the fixed gain.
+# Seconds the first audio of an item waits at most, once its buffer is ready, for the loudness of
+# its album and its loudness estimate together. Without the estimate by then, the item starts at
+# the fixed gain.
 LOUDNESS_ESTIMATE_WAIT_SECONDS: Final = 0.25
+# Part of an album's playing time its tracks with a loudness value must cover for the album to
+# get a loudness value. Below 1, so an unplayable track, an interlude too short to measure or a
+# silent hidden track does not keep an album from ever getting one.
+ALBUM_LOUDNESS_MIN_COVERAGE: Final = 0.9
 
 # The one correction Automatic volume normalization may make to the gain of an item while it
 # plays: how fast it moves the gain, in dB per second of audio.
@@ -106,6 +111,11 @@ LIVE_SOURCE_INPUT_BURST: Final[float] = 0.5
 # segment fetch at each boundary does not starve the player. A CDN can stall a segment for
 # about 9 seconds before it answers with an error. Must stay below RADIO_BUFFER_SIZE.
 HLS_RADIO_INPUT_BURST: Final[int] = 12
+
+# Pace, in times playback speed, at which an HLS radio input makes up the time a slow
+# playlist reload and segment fetch cost it. At ffmpeg's own 1.05x, an input that waits more
+# than about 0.75 seconds at every boundary falls further behind on each segment.
+HLS_RADIO_INPUT_CATCHUP: Final[int] = 2
 
 # Seconds behind the live edge where an HLS radio input starts. The burst can only read
 # segments that are already published, so this leaves room for it. It counts in time as a

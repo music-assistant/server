@@ -32,7 +32,10 @@
       "label": "Search"
     },
     "preset_search_result": {
-      "label": "Result"
+      "label": "Result",
+      "options": {
+        "select": "Select a result"
+      }
     },
     "preset_search_target": {
       "label": "Select for preset",

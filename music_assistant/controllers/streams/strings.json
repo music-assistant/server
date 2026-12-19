@@ -83,9 +83,9 @@
       },
       "option_descriptions": {
         "disabled": "Leave the volume level of every item as it is.",
-        "fallback_dynamic": "Use the measured loudness of an item. One that is not measured yet starts at the level of related audio, such as its album, artist, podcast or music service. Its level can then be corrected once, slowly, while it plays.",
-        "measurement_only": "Only adjust items whose loudness is known. Anything else plays at its own level.",
-        "fallback_fixed_gain": "Use the measured loudness of an item, and the fixed gain below for one that is not measured yet.",
+        "fallback_dynamic": "Use the measured loudness of an item. One that is not measured yet starts at the level of related audio, such as its album, artist, podcast or music service. Its level can then be corrected once, slowly, while it plays. When you play an album, all of its tracks get the same adjustment once the loudness of most of them is known, so they keep their balance.",
+        "measurement_only": "Only adjust items whose loudness is known. Anything else plays at its own level. When you play an album, its tracks are adjusted only once the loudness of most of them is known, all by the same amount.",
+        "fallback_fixed_gain": "Use the measured loudness of an item, and the fixed gain below for one that is not measured yet. When you play an album, its tracks get the fixed gain until the loudness of most of them is known, and from then on all the same adjustment.",
         "fixed_gain": "Apply the fixed gain below to everything, whatever its loudness."
       }
     },

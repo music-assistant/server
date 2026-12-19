@@ -659,7 +659,11 @@ class WiimPlayer(PlayerProtocol):
     @property
     def _queue_id(self) -> str | None:
         """Return the id of the queue of the player this protocol is attached to."""
-        return self.player.player_id if self.player is not None else None
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else None
+        )
 
     async def _connect(self) -> None:
         """Set up the SDK device and follow its events."""
@@ -1070,7 +1074,12 @@ class WiimPlayer(PlayerProtocol):
         if self.player is None:
             return None
         queue = self.mass.players.get_active_queue(self.player)
-        if not queue or queue.queue_id != self.player.active_source:
+        active_source = self.player.active_source
+        if (
+            not queue
+            or not active_source
+            or queue.queue_id != self.mass.player_queues.queue_id_for(active_source)
+        ):
             return None
         if not queue.active or not queue.current_item:
             return None
@@ -1123,7 +1132,9 @@ class WiimPlayer(PlayerProtocol):
     async def _seek_after_join_restart(self, watch: _JoinRestartWatch, position: int) -> None:
         """Play the queue's item again from a position, in a new stream the firmware keeps."""
         try:
-            async with self.mass.players.get_group_and_player_lock(watch.queue_id):
+            async with self.mass.players.get_group_and_player_lock(
+                self.mass.player_queues.player_id_for(watch.queue_id)
+            ):
                 # a command that waited behind the join ran first and dropped the resume
                 if self._pending_join_resume is not watch:
                     return

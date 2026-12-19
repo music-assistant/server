@@ -9,7 +9,6 @@ import logging
 from concurrent import futures
 from contextlib import suppress
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
@@ -32,8 +31,6 @@ from music_assistant_models.errors import (
 from music_assistant_models.event import MassEvent
 from music_assistant_models.favorite_update import FavoriteUpdate
 from music_assistant_models.media_items import MediaItem, Playlist
-from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
-from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.api import (
@@ -47,6 +44,7 @@ from music_assistant.helpers.api import (
 from music_assistant.helpers.provider_access import access_allows, with_derived_provider_filter
 from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 
+from .helpers.api_output import api_output_context, client_error_text
 from .helpers.auth_middleware import (
     INGRESS_CLIENT_KEY,
     has_scope,
@@ -68,6 +66,15 @@ if TYPE_CHECKING:
 
 MAX_PENDING_MSG = 512
 CANCELLATION_ERRORS: Final = (asyncio.CancelledError, futures.CancelledError)
+# the events whose object id is the id of a queue
+QUEUE_EVENTS: Final = frozenset(
+    {
+        EventType.QUEUE_ADDED,
+        EventType.QUEUE_ITEMS_UPDATED,
+        EventType.QUEUE_TIME_UPDATED,
+        EventType.QUEUE_UPDATED,
+    }
+)
 
 
 class WebsocketClientHandler:
@@ -404,7 +411,7 @@ class WebsocketClientHandler:
                 )
             else:
                 self._logger.error("Error handling message: %s: %s", msg.command, str(err))
-            err_msg = str(err) or err.__class__.__name__
+            err_msg = client_error_text(self.mass, err)
             await self._send_message(
                 ErrorResultMessage(msg.message_id, getattr(err, "error_code", 999), err_msg)
             )
@@ -435,20 +442,15 @@ class WebsocketClientHandler:
         Async friendly.
         """
         # Run JSON serialization in executor to avoid blocking for large messages.
-        # copy_context() propagates the IMAGE_PROXY_ID_RESOLVER and TRANSLATION_RESOLVER
-        # ContextVars into the executor thread so that nested models can inject `proxy_id`
-        # and localize human-readable fields via their `__post_serialize__` hooks.
+        # The resolvers of api_output_context are bound in the executor thread, inside a copy
+        # of this context, so that nested models can inject `proxy_id`, localize
+        # human-readable fields and name each queue by its player via their
+        # `__post_serialize__` hooks.
         loop = asyncio.get_running_loop()
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
-        token_loc = TRANSLATION_RESOLVER.set(
-            partial(self.mass.translations.get_translation, locale=self._locale)
+        ctx = contextvars.copy_context()
+        _message = await loop.run_in_executor(
+            None, ctx.run, self._to_client_json, message, self._locale
         )
-        try:
-            ctx = contextvars.copy_context()
-            _message = await loop.run_in_executor(None, ctx.run, message.to_json)
-        finally:
-            IMAGE_PROXY_ID_RESOLVER.reset(token)
-            TRANSLATION_RESOLVER.reset(token_loc)
 
         try:
             self._to_write.put_nowait(_message)
@@ -463,15 +465,7 @@ class WebsocketClientHandler:
 
         Serializes inline without executor overhead since events are typically small.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
-        token_loc = TRANSLATION_RESOLVER.set(
-            partial(self.mass.translations.get_translation, locale=self._locale)
-        )
-        try:
-            _message = message.to_json()
-        finally:
-            IMAGE_PROXY_ID_RESOLVER.reset(token)
-            TRANSLATION_RESOLVER.reset(token_loc)
+        _message = self._to_client_json(message, self._locale)
 
         try:
             self._to_write.put_nowait(_message)
@@ -600,7 +594,8 @@ class WebsocketClientHandler:
         receives its player's removal event. A bound player that is not private, such as a
         shared speaker, never counts, so it stays filtered.
 
-        :param object_id: The event's object id (a player or queue id), or None.
+        :param object_id: The id of the player an event is about (a queue event is about the
+            player of the queue), or the event's object id; None for an event without one.
         """
         if object_id is None or self._sendspin_player_id is None:
             return False
@@ -616,10 +611,16 @@ class WebsocketClientHandler:
             return
 
         def handle_event(event: MassEvent) -> None:
+            # a client knows a queue by the id of its player, and access goes by that player
+            if event.object_id and event.event in QUEUE_EVENTS:
+                player_id = self.mass.player_queues.player_id_for(event.object_id)
+                if player_id != event.object_id:
+                    event = replace(event, object_id=player_id)
+            object_id = event.object_id
             # Latch the bound player's private status on every event, before applying the
             # filter: the user may be unrestricted now and restricted later, and the flag
             # must already be set so the owner still receives the player's removal event.
-            own_private_player = self._is_own_private_player(event.object_id)
+            own_private_player = self._is_own_private_player(object_id)
             # filter events for objects the user has no access to
             player_filter = player_access_filter(self._authenticated_user)
             if (
@@ -635,8 +636,8 @@ class WebsocketClientHandler:
                     EventType.QUEUE_TIME_UPDATED,
                     EventType.QUEUE_UPDATED,
                 )
-                and event.object_id
-                and event.object_id not in player_filter
+                and object_id
+                and object_id not in player_filter
                 # the private client player bound to this connection is always allowed
                 and not own_private_player
             ):
@@ -755,3 +756,13 @@ class WebsocketClientHandler:
         if event.event == EventType.MEDIA_ITEM_UPDATED and self._authenticated_user:
             self._send_message_sync(MassEvent(event=EventType.MEDIA_ITEM_DELETED, object_id=uri))
         return False
+
+    def _to_client_json(self, message: MessageType, locale: str | None) -> str:
+        """
+        Serialize a message the way this client receives it.
+
+        :param message: The message to serialize.
+        :param locale: The UI locale of the client at the time the message was handed over.
+        """
+        with api_output_context(self.mass, locale):
+            return message.to_json()

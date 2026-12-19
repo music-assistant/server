@@ -133,6 +133,9 @@ JOIN_CODE_GLOBAL_FAILURE_CEILING = 1000
 JOIN_CODE_GLOBAL_COOLDOWN_SECONDS = 60
 
 
+type PreferencesChangedCallback = Callable[[str, dict[str, Any] | None, dict[str, Any]], None]
+
+
 class AuthenticationManager:
     """Manager for authentication and user management (part of webserver controller)."""
 
@@ -167,6 +170,7 @@ class AuthenticationManager:
         self._last_admin_lock = asyncio.Lock()
         self._custom_roles: dict[str, Role] = {}
         self._access_revoked_callbacks: list[Callable[[User], None]] = []
+        self._preferences_changed_callbacks: list[PreferencesChangedCallback] = []
 
     async def setup(self) -> None:
         """Initialize the authentication manager."""
@@ -631,6 +635,23 @@ class AuthenticationManager:
         self.webserver.update_active_user(updated_user)
         return updated_user
 
+    def subscribe_user_preferences_changed(
+        self, callback: PreferencesChangedCallback
+    ) -> Callable[[], None]:
+        """
+        Subscribe to changes in stored user preferences.
+
+        :param callback: Called with the user ID, previous preferences and saved preferences.
+        :return: Callable that removes the subscription.
+        """
+        self._preferences_changed_callbacks.append(callback)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._preferences_changed_callbacks.remove(callback)
+
+        return _unsubscribe
+
     async def update_user_preferences(
         self,
         user: User,
@@ -658,6 +679,9 @@ class AuthenticationManager:
         updated_user = await self.get_user(user.user_id)
         assert updated_user is not None  # User exists, so get_user must return it
         self.webserver.update_active_user(updated_user)
+        if current_user.preferences != preferences:
+            for callback in tuple(self._preferences_changed_callbacks):
+                callback(user.user_id, current_user.preferences, preferences)
         return updated_user
 
     async def update_provider_link(

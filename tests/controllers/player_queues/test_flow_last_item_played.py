@@ -13,6 +13,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player-1"
 FIRST_DURATION = 25
@@ -41,7 +42,7 @@ def _item(item_id: str, duration: int) -> QueueItem:
 def _controller() -> PlayerQueuesController:
     """Return a flow-mode queue of two items whose flow stream was streamed to its end."""
     items = [_item("a", FIRST_DURATION), _item("b", LAST_DURATION)]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.streams.is_smart_fades_active.return_value = False

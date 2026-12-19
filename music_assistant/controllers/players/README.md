@@ -131,6 +131,13 @@ The remembered MA source is cleared five seconds after the player went idle.
 Returning to playing or paused, or selecting a source, before that timeout cancels the reset,
 preserving the selected queue through transient device stops during playback transitions.
 
+A player holds a queue as its source by the id of the queue: its own queue when nothing else is
+its source, the queue it selected, or the queue of its group. The entry of its own queue in its
+source list has the id of the player, as that is how a client names the queue, and so has the
+media of a live source, which is keyed on the player it plays on. The source a player remembers
+after such media is its queue, so the queue is its source again as soon as the live source ends.
+`get_source_list_entry` finds the entry of a source by either id.
+
 ### PlayerState (API model)
 
 The `PlayerState` is a dataclass representing the final state of the player, and `player.state` is
@@ -456,8 +463,10 @@ its provider, the id of its player (the edge), its role, whether it is used as a
 player (`enabled`), the values of the entries it declares, the audio settings of its output, what
 the controller stores about its device (MAC addresses, identifiers, the protocol it rides on) and
 its setup data.
-DSP and queue settings stay per player under `player_dsp/` and `player_queues/`. A player id that
-is not minted can also be the id of one of its protocols; both records then have that id.
+DSP settings stay per player under `player_dsp/{player_id}`. Queue settings are kept under
+`player_queues/{queue_id}`, the id of the player's queue (see the queue controller's README). A
+player id that is not minted can also be the id of one of its protocols; both records then have
+that id.
 
 The edge lives on the protocol record and nowhere else: a player finds its protocols through the
 records that name it.
@@ -540,9 +549,10 @@ connects again is a new player under the same id, announced with `PLAYER_ADDED`.
 
 The queue of a player lives as long as the player object. It is created and restored from the
 saved queue right after `PLAYER_ADDED`, so a subscriber of that event can not count on the queue
-yet. When the protocol that rendered the audio of the player is detached, the queue releases its
-audio and pending work and keeps its items and position. It goes with the player object, and its
-saved state when the player is removed (not when it is disabled).
+yet; `QUEUE_ADDED` tells when it can. The id of the queue is known earlier: the player gets it
+before its first state is calculated. When the protocol that rendered the audio of the player is
+detached, the queue releases its audio and pending work and keeps its items and position. It goes
+with the player object, and its saved state when the player is removed (not when it is disabled).
 
 ## Commands, Outputs, Volume and Power
 
@@ -909,6 +919,13 @@ the only code of the controller that calls a protocol's grouping methods. The en
 use are `cmd_set_members`, `cmd_ungroup`, and `_handle_set_members` and `_detach_member` for a
 group provider or a protocol that changes the group of its leader itself.
 
+A member joins the leader's own protocol only when the group needs no audio protocol, or when it
+has no output of the one the group needs: once one member needs an audio protocol (AirPlay,
+Sendspin, ...), every member that has it joins on it, whatever the order the members were asked
+in, and the leader's native members move onto it when the leader switches to it. A leader whose
+native grouping works beside that protocol keeps the members without it natively grouped; one whose
+native grouping only works on its own stream lets them go.
+
 A plan stops at a step whose outcome decides what follows, and the change is planned again on a new
 snapshot from where it got to (`GroupProgress`). That is the admission of the members to add: it
 stops after a member is released from another leader, gives up a group of its own, or is powered
@@ -919,8 +936,8 @@ group's protocol runs first, and a failure later in the join aborts the takeover
 - each joining member's output moves to the group's protocol, then that protocol's join call adds
   and removes the members;
 - the members that left drop their output, and the leader's output moves to the protocol;
-- members that rode the leader's own stream are released from its own protocol, which stops when
-  the leader hands its output over;
+- the leader's native members that moved onto the protocol are released from its own protocol,
+  which stops when the leader hands its output over;
 - on a hand-over the protocol the leader rendered on before stops and lets its members go, the
   leader resumes when it played, and those members join it again;
 - the members of the leader's own protocol join last, those that leave it drop the audio

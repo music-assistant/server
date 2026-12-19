@@ -1286,6 +1286,29 @@ def test_has_numbered_disc(name: str, expected: bool) -> None:
     assert util.has_numbered_disc(name) is expected
 
 
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("CD1", 1),
+        ("Disc 2", 2),
+        ("CD 02", 2),
+        ("disk_3", 3),
+        ("Disc 1 - The Early Years", 1),
+        ("DVD1", 1),
+        ("Vol. 2", None),
+        ("Volume 2", None),
+        ("Album CD1", None),
+        ("Bonus Disc", None),
+        ("Disco 2000", None),
+        ("CD1a", None),
+        ("Album", None),
+    ],
+)
+def test_disc_folder_number(name: str, expected: int | None) -> None:
+    """Only a name that starts with a numbered CD, disc or DVD gives its number."""
+    assert util.disc_folder_number(name) == expected
+
+
 _V2_FLAGS = "fpu cx16 lahf_lm popcnt sse3 ssse3 sse4_1 sse4_2"
 _V2_FLAGS_WITH_PNI = "fpu cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2"
 

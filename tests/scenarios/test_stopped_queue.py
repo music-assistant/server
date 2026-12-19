@@ -71,7 +71,7 @@ async def _play_track_by_track(scenario: Scenario, speaker: FakeProtocol, player
     queue = _queue(scenario, player_id)
     assert queue.current_item is not None
     assert not queue.flow_mode
-    scenario.mass.player_queues.mark_item_served(player_id, queue.current_item.queue_item_id)
+    scenario.mass.player_queues.mark_item_served(queue.queue_id, queue.current_item.queue_item_id)
     await scenario.report(speaker, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time())
 
 
@@ -114,7 +114,7 @@ class _DynamicSource:
         Make the queue of a player one that was started from a dynamic playlist.
 
         :param scenario: The scenario the queue belongs to.
-        :param player_id: ID of the player, which is the id of its queue.
+        :param player_id: ID of the player whose queue it is.
         :param tracks: The tracks the playlist hands back when the queue asks for more.
         :param monkeypatch: Puts the playlist in the place of the music provider's.
         """
@@ -531,7 +531,7 @@ async def test_a_play_that_looks_up_its_music_as_the_queue_would_end_plays(
     unsubscribe = scenario.mass.subscribe(
         lambda event: shown_ended.append(event.data.ended),
         EventType.QUEUE_UPDATED,
-        player_id,
+        queues.queue_id_for(player_id),
     )
     speaker.commands.clear()
     monkeypatch.setattr(queues, "_resolve_play_media_entry", _slow_lookup)
@@ -796,7 +796,7 @@ async def test_a_sleep_timer_stops_a_speaker_before_it_plays_the_track_it_holds(
     await _play_track_by_track(scenario, speaker, player_id)
     await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
     items = queues.items(player_id)
-    queues.track_loaded_in_buffer(player_id, items[0].queue_item_id)
+    queues.track_loaded_in_buffer(queues.queue_id_for(player_id), items[0].queue_item_id)
     await scenario.advance(PLAYED_SECONDS)
     enqueued = [command[1] for command in speaker.commands if command[0] == "enqueue_next_media"]
     assert [media.queue_item_id for media in enqueued] == [items[1].queue_item_id]

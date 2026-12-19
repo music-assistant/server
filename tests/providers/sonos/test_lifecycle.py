@@ -183,7 +183,12 @@ async def test_a_speaker_on_mains_power_has_no_power_control_of_its_own(
     """A speaker that cannot sleep offers no power control, whatever was stored before."""
     protocol = await _attach_speaker(scenario, portable=False)
     assert protocol.player is not None
-    if setting is not None:
+    if setting == PLAYER_CONTROL_NATIVE:
+        # Native can be stored in an older config but cannot be selected on this speaker.
+        scenario.mass.config.set_player_value(
+            protocol.player.player_id, CONF_POWER_CONTROL, setting
+        )
+    elif setting is not None:
         await scenario.configure_player(protocol.player.player_id, **{CONF_POWER_CONTROL: setting})
 
     assert PlayerFeature.POWER not in protocol.supported_features
@@ -198,10 +203,11 @@ async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
     assert protocol.player is not None
     group = cast("MagicMock", protocol.client.player.group)
     group.play_cloud_queue = AsyncMock()
+    queue_id = scenario.mass.player_queues.queue_id_for(protocol.player.player_id)
     media = PlayerMedia(
         uri="library://track/1",
         media_type=MediaType.TRACK,
-        source_id=protocol.player.player_id,
+        source_id=queue_id,
         queue_item_id="item_a",
         queue_session_id="session_a",
     )
@@ -211,7 +217,7 @@ async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
     cloud_queue_url = group.play_cloud_queue.call_args.args[0]
     assert cloud_queue_url.endswith(f"/sonos_queue/{UID}/v2.3/")
     # the queue it plays is the queue of its player
-    assert protocol.cloud_queue_id == protocol.player.player_id
+    assert protocol.cloud_queue_id == queue_id
 
 
 async def test_a_speaker_listens_to_its_events_only_while_attached(scenario: Scenario) -> None:

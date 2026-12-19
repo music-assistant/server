@@ -29,6 +29,7 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
+from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
     CONF_CREATED_AT,
@@ -828,6 +829,7 @@ class PlayerConfigMixin:
             saved = await self._save_player_config(player_id, values)
         except Exception:
             self.remove(f"{CONF_PLAYERS}/{player_id}")
+            self.mass.player_queues.drop_stored_queue_id_link(player_id)
             for protocol_id, record in previous.items():
                 if record is None:
                     self.remove_protocol_record(protocol_id)
@@ -1145,6 +1147,8 @@ class PlayerConfigMixin:
             default_name=get_device_name(player.own_protocol, player.audio_protocols),
             values={CONF_SESSION_ONLY: True, CONF_CREATED_AT: time.time_ns()},
         )
+        # the player keeps its queue id, now that it has a stored config
+        self.mass.player_queues.store_queue_id_link(player_id)
         previous: dict[str, dict[str, Any] | None] = {}
         for protocol in player.attached_protocols.values():
             previous[protocol.protocol_id] = deepcopy(
@@ -1982,14 +1986,26 @@ class PlayerConfigMixin:
             resolve = self.mass.players.resolve_player_id
             if enabled == any(resolve(x) == player_id for x in connected_players):
                 continue
-            if enabled:
-                connected_players = [*connected_players, player_id]
-            else:
-                connected_players = [x for x in connected_players if resolve(x) != player_id]
             # the provider's config is the canonical store; updating it also
             # reloads the provider so it picks up the new player set
+            if not enabled:
+                connected_players = [x for x in connected_players if resolve(x) != player_id]
+                await self.mass.config._update_provider_config(
+                    instance_id, {CONF_CONNECTED_PLAYERS: connected_players}
+                )
+                continue
+            player = self.mass.players.get_player(player_id)
+            if player is None or key not in {
+                entry.key for entry in self._create_audio_source_config_entries(player)
+            }:
+                msg = f"{instance_id} offers no audio source to player {player_id}"
+                raise InvalidDataError(msg)
+            # the player picker of the provider leaves browser and offline players out
+            option = ConfigValueOption(player_id, title=player.name)
             await self.mass.config._update_provider_config(
-                instance_id, {CONF_CONNECTED_PLAYERS: connected_players}
+                instance_id,
+                {CONF_CONNECTED_PLAYERS: [*connected_players, player_id]},
+                also_offer={CONF_CONNECTED_PLAYERS: option},
             )
         return values
 

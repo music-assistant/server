@@ -25,6 +25,7 @@ from music_assistant.providers.airplay_receiver import (
     airplay_receiver_ports,
 )
 from music_assistant.providers.airplay_receiver.metadata import MdnsService
+from tests.common import use_queue_id_binding
 
 # --- Port derivation -----------------------------------------------------------
 
@@ -96,6 +97,7 @@ def _reconcile_provider(
     prov.logger = MagicMock()
     prov.config = MagicMock()
     prov.mass = mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     prov._daemons = {}
     prov._failed_player_ids = set()
     prov._reconcile_lock = asyncio.Lock()

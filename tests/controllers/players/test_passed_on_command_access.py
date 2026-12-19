@@ -30,14 +30,15 @@ from music_assistant_models.errors import InsufficientPermissions
 from music_assistant_models.player import PlayerSource
 from music_assistant_models.player_queue import PlayerQueue
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.models.player import Player, PlayerMedia
 from tests.common import (
     MockProtocol,
     MockProvider,
     as_user,
     attach_mock,
+    bare_queue_controller,
     grouping_player_controller,
+    use_queue_id_binding,
 )
 
 KINDS = ["synced", "dynamic", "static"]
@@ -231,9 +232,10 @@ class _Setup:
 
     def _queue_controller(self, queue_id: str | None) -> MagicMock:
         """Return a queue controller that serves the given queue and checks access like it."""
-        real = PlayerQueuesController.__new__(PlayerQueuesController)
+        real = bare_queue_controller()
         real.mass = self.mass
         queues = MagicMock()
+        use_queue_id_binding(queues)
         queue = (
             PlayerQueue(
                 queue_id=queue_id, active=True, display_name=queue_id, available=True, items=1

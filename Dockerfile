@@ -1,11 +1,12 @@
 # syntax=docker/dockerfile:1
 
-ARG BASE_IMAGE_VERSION=latest
+# CI runs the tests in this base image too, so raise it once a new base image is built.
+ARG BASE_IMAGE_VERSION=1.7.4
 FROM --platform=$BUILDPLATFORM ghcr.io/music-assistant/base:$BASE_IMAGE_VERSION AS cliairplay-download
 
 # Bump the version and checksum-manifest hash together.
-ARG CLIAIRPLAY_VERSION=v0.5.29
-ARG CLIAIRPLAY_CHECKSUMS_SHA256=3167c79b188a37ff5394086ba89d1870149751351270665de7c47e75fbe8cb99
+ARG CLIAIRPLAY_VERSION=v0.5.30
+ARG CLIAIRPLAY_CHECKSUMS_SHA256=245a180624baf645de29f0fc629851d9a1746a32261df15671bfbcb65b3c06f3
 ARG TARGETARCH
 
 # Download the cliairplay release asset for this image architecture.

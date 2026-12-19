@@ -59,6 +59,8 @@ WAVE_HEADER_SIZE: Final[int] = 44
 # Strict DLNA/UPnP devices reject non-standard MIME types (e.g. audio/mp3).
 _MIME_TYPE_OVERRIDES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
+    # its header holds its format; strict DLNA renderers refuse "audio/wav;rate=..."
+    "wav": "audio/wav",
     # the playlist of an HLS stream
     "m3u8": "application/vnd.apple.mpegurl",
 }
@@ -300,16 +302,17 @@ def get_parts_from_position(
     raise IndexError(f"Could not find any candidate part for position {seek_position}")
 
 
-def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
+def build_concat_filelist(paths: list[str], verify_ssl: bool = True, inpoint: int = 0) -> str:
     """
     Build the file list content for ffmpeg's concat demuxer.
 
     :param paths: The file paths to include, in playback order.
     :param verify_ssl: Whether the certificate of an https part must be verified.
+    :param inpoint: The position in seconds in the first part where the stream starts.
     :raises InvalidDataError: If a path contains a control character.
     """
     lines = []
-    for path in paths:
+    for index, path in enumerate(paths):
         # A line break would end the file directive early, and no valid part path holds
         # control characters, so refuse them instead of escaping.
         if _CONTROL_CHARS_RE.search(path):
@@ -318,6 +321,11 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
         # path must be written as '\'' to prevent the path being truncated at the quote.
         escaped_path = path.replace("'", "'\\''")
         lines.append(f"file '{escaped_path}'\n")
+        if index == 0 and inpoint:
+            lines.append(f"inpoint {inpoint}\n")
+        # the stream never uses embedded chapters; the MP4 demuxer otherwise seeks to every
+        # chapter title (a range request each for a remote part), other demuxers ignore it
+        lines.append("option ignore_chapters 1\n")
         if not verify_ssl and path.startswith("http"):
             # unlike the cli flag, the demuxer ignores this for a part that never uses TLS
             # and honours it when a part redirects from http to https
@@ -851,6 +859,9 @@ def get_normalization_mode(
     """
     Get the volume normalization mode for a given queue and stream.
 
+    For a stream that prefers its album's loudness, the album's value is the measurement; only
+    Automatic falls back to the stream's own value while the album has none.
+
     :param preference: The configured normalization preference for the stream's media type
         (tracks or radio), from the streams core config.
     :param volume_normalization_enabled: Whether normalization is enabled for the queue, already
@@ -877,23 +888,29 @@ def get_normalization_mode(
         # no target loudness set, disable normalization
         return VolumeNormalizationMode.DISABLED
 
-    # Automatic without a measurement: a gain from the best estimate
-    if streamdetails.loudness is None and preference in (
+    automatic = preference in (
         VolumeNormalizationMode.FALLBACK_DYNAMIC,
         VolumeNormalizationMode.DYNAMIC,
-    ):
+    )
+    measured = streamdetails.loudness is not None
+    if streamdetails.prefer_album_loudness:
+        # until the album's value is known, Automatic plays each track on its own
+        measured = streamdetails.loudness_album is not None or (measured and automatic)
+
+    # Automatic without a measurement: a gain from the best estimate
+    if not measured and automatic:
         return VolumeNormalizationMode.DYNAMIC
 
     # handle no measurement available and no fallback allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.MEASUREMENT_ONLY:
+    if not measured and preference == VolumeNormalizationMode.MEASUREMENT_ONLY:
         return VolumeNormalizationMode.DISABLED
 
     # handle no measurement available and fallback to fixed gain is allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.FALLBACK_FIXED_GAIN:
+    if not measured and preference == VolumeNormalizationMode.FALLBACK_FIXED_GAIN:
         return VolumeNormalizationMode.FIXED_GAIN
 
     # handle measurement available - chosen mode is measurement
-    if streamdetails.loudness is not None and preference not in (
+    if measured and preference not in (
         VolumeNormalizationMode.DISABLED,
         VolumeNormalizationMode.FIXED_GAIN,
     ):

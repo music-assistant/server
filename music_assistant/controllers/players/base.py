@@ -512,10 +512,26 @@ class _PlayerControllerBase(CoreController):
             if group_player := self.get_player(player.active_group):
                 return self.get_active_queue(group_player)
         # active_source may be filled queue id (or None)
-        active_source = player.active_source or player.player_id
-        if active_queue := self.mass.player_queues.get(active_source):
+        if active_queue := self.mass.player_queues.get(
+            self.queue_id_for_source(player.player_id, player.active_source)
+        ):
             return active_queue
         return None
+
+    def queue_id_for_source(self, player_id: str, source: str | None) -> str:
+        """
+        Return the id of the queue that a source of a player stands for.
+
+        No source, or the player's own id as its source, stands for the player's own queue.
+        Any other source is returned as it is: the id of a queue, or of a source that is no
+        queue.
+
+        :param player_id: The id of the player.
+        :param source: A source of the player, such as its active source.
+        """
+        if not source or source == player_id:
+            return self.mass.player_queues.queue_id_for(player_id)
+        return source
 
     def get_playback_owner(self, player: Player) -> Player:
         """

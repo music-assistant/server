@@ -89,7 +89,10 @@ status. A detach cancels a setup that is still running and releases the SDK devi
 
 **Generic device.** It is polled every 30 seconds: reachability of the LinkPlay API, volume and
 mute, and the live group topology. While the API does not answer, the protocol reports itself
-unavailable.
+unavailable. Volume and mute are also read on demand (`refresh_volume`) just before an AirPlay
+session starts at the device's own level, so a level changed on the speaker since the last poll is
+not lost. The AirPlay provider waits up to one second for that read and otherwise keeps the polled
+level.
 
 ## Playback
 
@@ -114,7 +117,9 @@ announcement support; the player controller's default announcement path is used.
 
 Volume and mute go to the device on both kinds. The firmware lifts the mute on any volume command,
 so a level set while muted is held and sent just before the unmute. A device unmuted on its own
-drops the held level and reports the level it plays at.
+drops the held level and reports the level it plays at. On a generic device, volume and mute
+commands and volume and mute reads take turns on one lock: a read started during a command waits for
+it, and a command given during a read is sent after it.
 
 ## Active Source
 
@@ -212,13 +217,13 @@ that did not take effect raises.
 
 Native grouping and audio-protocol grouping can both be possible for one device. A generic device
 sets `prefer_native_grouping` while its API is reachable, so it groups natively before its DLNA or
-AirPlay output does. A group that already plays over an audio protocol that groups members, such as
-AirPlay, takes it on that protocol instead: a LinkPlay follower stops advertising its AirPlay
-receiver, so a native follower could not stay in that session once its leader leaves. A group on
-DLNA, which does not group, or on no protocol yet takes it natively. An official speaker does not
-set it, so the player controller picks the grouping method by its usual order (see the
-[Player Controller README](../../controllers/players/README.md)). `is_native_group_compatible`
-limits native grouping to the peers `can_group_with` offers.
+AirPlay output does. A group that plays, or is about to play, over an audio protocol that groups
+members, such as AirPlay, takes it on that protocol instead: a LinkPlay follower stops advertising
+its AirPlay receiver, so a native follower could not stay in that session once its leader leaves. A
+group on DLNA, which does not group, or that needs no audio protocol takes it natively. An official
+speaker does not set it, so the player controller picks the grouping method by its usual order (see
+the [Player Controller README](../../controllers/players/README.md)).
+`is_native_group_compatible` limits native grouping to the peers `can_group_with` offers.
 
 ### Stereo Pairs
 

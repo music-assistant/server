@@ -27,13 +27,14 @@ from music_assistant.helpers.compare import set_keep_remasters_apart
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
 from tests.common import utf8_safe
+from tests.distinct_queue_ids import DistinctQueueIdsPlugin
 
 NUMBA_CACHE_DIR = pytest.StashKey[tempfile.TemporaryDirectory[str]]()
 
 
 def pytest_configure(config: pytest.Config) -> None:
     """
-    Give this test process its own numba kernel cache.
+    Give this test process its own numba kernel cache, and start the queue id detectors.
 
     librosa compiles its numba kernels with ``cache=True`` into a directory shared by
     every process on the machine. numba updates that cache's index non-atomically, so
@@ -45,6 +46,8 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[NUMBA_CACHE_DIR] = cache_dir
     # numba reads this once, when it is imported; nothing here imports it that early.
     os.environ["NUMBA_CACHE_DIR"] = cache_dir.name
+    # before collection, so a controller made at import is watched too
+    config.pluginmanager.register(DistinctQueueIdsPlugin(), "distinct-queue-ids")
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:

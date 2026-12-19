@@ -28,6 +28,7 @@ from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sonos.provider import SonosPlayerProvider
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
+from tests.common import UnlinkedQueueIds
 from tests.providers.sonos.test_cloud_queue import (
     QUEUE_ID,
     _FakeQueues,
@@ -128,7 +129,7 @@ def _own_item(item_id: str) -> QueueItem:
     return item
 
 
-class _Queues:
+class _Queues(UnlinkedQueueIds):
     """The queues the speakers read, by queue id."""
 
     def __init__(self, queues: dict[str, _FakeQueues]) -> None:

@@ -551,6 +551,78 @@ async def test_update_user_profile(auth_manager: AuthenticationManager) -> None:
     assert updated_user.username == user.username
 
 
+async def test_update_user_profile_notifies_preference_listeners(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that subscribers receive the old and new values until they unsubscribe.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(
+        username="prefsuser",
+        role=UserRole.USER,
+        preferences={"visualizer_preset": "one"},
+    )
+    set_current_user(user)
+    listener = MagicMock()
+    unsubscribe = auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "two"})
+    await auth_manager.update_user_preferences(user, {"visualizer_preset": "two"})
+    unsubscribe()
+    await auth_manager.update_user_preferences(user, {})
+
+    listener.assert_called_once_with(
+        user.user_id, {"visualizer_preset": "one"}, {"visualizer_preset": "two"}
+    )
+
+
+async def test_update_user_profile_diffs_against_stored_preferences(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a stale context user does not hide a revert to the login-time value.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(
+        username="revertuser",
+        role=UserRole.USER,
+        preferences={"visualizer_preset": "one"},
+    )
+    set_current_user(user)
+    listener = MagicMock()
+    auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "two"})
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "one"})
+
+    assert listener.call_args_list[-1].args == (
+        user.user_id,
+        {"visualizer_preset": "two"},
+        {"visualizer_preset": "one"},
+    )
+
+
+async def test_update_user_profile_skips_listeners_without_preferences(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a profile update touching no preferences signals nothing.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(username="nameonlyuser", role=UserRole.USER)
+    set_current_user(user)
+    listener = MagicMock()
+    auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(display_name="New Name")
+
+    listener.assert_not_called()
+
+
 async def test_change_password(auth_manager: AuthenticationManager) -> None:
     """
     Test changing user password.

@@ -787,6 +787,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     # nothing left to re-form for: dropping the pending re-form also
                     # ends the group's claim on the session
                     self._cancel_reform_timer()
+                    await self._stop_queue()
         else:
             # use _handle_set_members directly to avoid the redirect loop
             # (cmd_set_members redirects sync-leader targets back to this syncgroup)
@@ -841,6 +842,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     # the syncgroup. Use internal handler to stop the sync leader directly,
                     # bypassing group redirect that would loop back to this player.
                     await self._stop_and_dissolve(leader)
+                    await self._stop_queue()
                 else:
                     # just a regular member(s) added/removed action,
                     # we can simply update the syncgroup members on the sync leader.
@@ -912,6 +914,9 @@ class SyncGroupPlayer(PlayerProtocol):
         if member_player is self.sync_leader and ATTR_GROUP_MEMBERS in changed_values:
             self._take_joined_members(*changed_values[ATTR_GROUP_MEMBERS])
             self._note_left_members(*changed_values[ATTR_GROUP_MEMBERS])
+        # A member can reconnect before we judge why it left the leader.
+        if not _is_online(member_player):
+            self._left_member_ids.discard(member_player.player_id)
         self._update_attributes()
         super().on_group_member_updated(member_player, changed_values)
         if not self.is_dynamic and self.sync_leader is not None:
@@ -1693,6 +1698,8 @@ class SyncGroupPlayer(PlayerProtocol):
         if resume_playback and self._attr_group_members:
             self._reform_protocol_domain = preferred_protocol_domain
             self._schedule_reform_timer()
+        elif not self._attr_group_members:
+            await self._stop_queue()
 
     async def _stop_and_dissolve(self, leader: Player) -> None:
         """
@@ -1709,6 +1716,12 @@ class SyncGroupPlayer(PlayerProtocol):
             return
         await self._stop_departing_leader(leader)
         await self._dissolve_syncgroup()
+
+    async def _stop_queue(self) -> None:
+        """Stop the queue of the group, once the group is dissolved without a member to play on."""
+        # Stopping the devices leaves the session of the queue open, which keeps loading audio
+        # (a track ahead, too). With the group dissolved, this stop reaches no device anymore.
+        await self.mass.players._stop_player_or_its_queue(self._group_player)
 
     def _members_outside_session(self, leader: Player) -> list[str]:
         """
@@ -1913,6 +1926,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 old_leader.name,
             )
             await self._stop_and_dissolve(old_leader)
+            await self._stop_queue()
             return None
 
         # A seamless handoff requires the new leader to already be a sync_client of
@@ -2281,6 +2295,8 @@ class SyncGroupPlayer(PlayerProtocol):
             if player_id not in (current or [])
             and player_id != leader.player_id
             and player_id in self._attr_group_members
+            and (member := self.mass.players.get_player(player_id)) is not None
+            and _is_online(member)
         }
         if left:
             self._left_member_ids |= left
@@ -2599,6 +2615,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     self.display_name,
                     stuck_members,
                 )
+                await self._stop_queue()
                 return
             # serialize with (un)group and playback commands targeting this group.
             # A cancellation (another unjoin re-arming the window, an explicit
@@ -2628,6 +2645,7 @@ class SyncGroupPlayer(PlayerProtocol):
                         "Not re-forming syncgroup %s: none of its members can lead right now",
                         self.display_name,
                     )
+                    await self._stop_queue()
                     return
                 self.logger.info(
                     "Re-forming syncgroup %s with %s member(s) and resuming playback",

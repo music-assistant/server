@@ -1128,7 +1128,10 @@ class AirPlayReceiverProvider(PluginProvider):
             if daemon.pending_stop_task is pending_stop_task:
                 daemon.pending_stop_task = None
         try:
-            await self.mass.player_queues.play_media(target_player_id, str(daemon.audio_source.uri))
+            await self.mass.player_queues.play_media(
+                self.mass.player_queues.queue_id_for(target_player_id),
+                str(daemon.audio_source.uri),
+            )
         except PlayerUnavailableError, PlayerCommandFailed:
             if can_start_playback(self.mass, target_player_id):
                 raise
@@ -1210,7 +1213,7 @@ class AirPlayReceiverProvider(PluginProvider):
             )
             return
 
-        # Type check: ensure we have a valid player ID; queue_id == player_id by convention
+        # Type check: ensure we have a valid player ID
         player_id = daemon.in_use_by_player
         if not player_id:
             return

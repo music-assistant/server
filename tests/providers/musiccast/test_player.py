@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from aiomusiccast.capabilities import BinarySetter, EntityType
+from aiomusiccast.musiccast_data import MusicCastSignalInfo
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
 from music_assistant_models.player import PlayerMedia
 
@@ -352,3 +354,67 @@ async def test_inputs_of_the_receiver_are_marked_as_inputs(network: MusicCastNet
         "mc_link": False,
         "main_sync": False,
     }
+
+
+async def test_receiver_options_belong_to_the_main_zone(
+    network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Speaker A of the receiver is an option of the main zone only, and switches the speaker."""
+    main = network.player("A___main")
+    zone2 = network.player("A___zone2")
+    speaker_a = {"on": False}
+
+    async def set_speaker_a(value: bool) -> None:
+        speaker_a["on"] = value
+
+    main.physical_device.device.data.capabilities = [
+        BinarySetter(
+            "SPEAKER_A", "Speaker A", EntityType.CONFIG, lambda: speaker_a["on"], set_speaker_a
+        )
+    ]
+    for player in (main, zone2):
+        player.upnp_update_helper = UpnpUpdateHelper(
+            last_poll=time.time(), controlled_by_mass=False, current_uri=None
+        )
+        monkeypatch.setattr(player, "update_state", MagicMock())
+        await player.set_dynamic_attributes()
+
+    assert [x.translation_key for x in main._attr_options] == ["speaker_a"]
+    assert zone2._attr_options == []
+
+    await zone2.set_option("SPEAKER_A", True)
+    assert speaker_a["on"] is False
+    await main.set_option("SPEAKER_A", True)
+    assert speaker_a["on"] is True
+
+
+@pytest.mark.parametrize(
+    ("signal_info", "expected_options"),
+    [
+        pytest.param(
+            MusicCastSignalInfo(format="PCM", sample_rate="48 kHz", bit_depth="24 bit"),
+            {"audio_input_format": "PCM, 48 kHz, 24 bit"},
+            id="signal",
+        ),
+        pytest.param(MusicCastSignalInfo(), {"audio_input_format": ""}, id="standby"),
+        pytest.param(None, {}, id="no signal info"),
+    ],
+)
+async def test_the_audio_input_format_is_a_read_only_option(
+    network: MusicCastNetwork,
+    monkeypatch: pytest.MonkeyPatch,
+    signal_info: MusicCastSignalInfo | None,
+    expected_options: dict[str, str],
+) -> None:
+    """A zone that reports its audio signal shows the format as a read-only option."""
+    player = network.player("A___main")
+    player.zone_device.zone_data.signal_info = signal_info
+    player.upnp_update_helper = UpnpUpdateHelper(
+        last_poll=time.time(), controlled_by_mass=False, current_uri=None
+    )
+    monkeypatch.setattr(player, "update_state", MagicMock())
+
+    await player.set_dynamic_attributes()
+
+    assert {x.key: x.value for x in player._attr_options} == expected_options
+    assert all(x.read_only for x in player._attr_options)

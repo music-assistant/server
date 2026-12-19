@@ -21,6 +21,7 @@ from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues.constants import CACHE_FORMAT_VERSION
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bind_queue_id_for_registration, use_queue_id_binding
 from tests.controllers.player_queues.saved_queue_rows import (
     ITEMS_2_9,
     ITEMS_2_10,
@@ -258,14 +259,16 @@ async def test_a_saved_state_that_cannot_be_read_gives_a_fresh_queue(
 ) -> None:
     """A saved state the reader cannot use is discarded: the player gets a fresh, empty queue."""
     queues = MagicMock()
+    use_queue_id_binding(queues)
     queues._queue_data = {}
     queues.mass.cache.get = AsyncMock(side_effect=[saved_state, copy.deepcopy(ITEMS_2_11)])
     player: Any = SimpleNamespace(player_id="p1", name="Player A", available=True)
     queues.mass.players.get_player = MagicMock(return_value=player)
+    queue_id = bind_queue_id_for_registration(queues, "p1")
 
     await PlayerQueuesController.on_player_register(queues, player)
 
-    queue_data = queues._queue_data["p1"]
+    queue_data = queues._queue_data[queue_id]
     assert (queue_data.queue.items, queue_data.items) == (0, [])
     assert queue_data.queue.shuffle_enabled is False
     assert queue_data.enqueued_media_items == []

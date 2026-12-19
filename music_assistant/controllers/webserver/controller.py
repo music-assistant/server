@@ -17,7 +17,7 @@ import os
 import secrets
 import socket
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from concurrent import futures
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
@@ -54,8 +54,6 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
-from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
-from music_assistant_models.translations import TRANSLATION_RESOLVER
 from yarl import URL
 
 from music_assistant.constants import (
@@ -99,6 +97,7 @@ from music_assistant.models.core_controller import CoreController
 
 from .api_docs import generate_commands_json, generate_openapi_spec, generate_schemas_json
 from .auth import AuthenticationManager
+from .helpers.api_output import api_output_context
 from .helpers.auth_middleware import (
     get_authenticated_user,
     has_scope,
@@ -225,8 +224,8 @@ class WebserverController(CoreController):
         """Initialize instance."""
         super().__init__(mass)
         self._server = Webserver(self.logger, enable_dynamic_routes=True)
-        self.register_dynamic_route = self._server.register_dynamic_route
-        self.unregister_dynamic_route = self._server.unregister_dynamic_route
+        # WebRTC channel name -> (path, method) of the dynamic route it is bridged to
+        self._webrtc_channel_routes: dict[str, tuple[str, str]] = {}
         self.clients: set[WebsocketClientHandler] = set()
         # The Sendspin connections this webserver forwards, keyed on the socket address
         # each was dialed from
@@ -607,6 +606,72 @@ class WebserverController(CoreController):
         await self._server.close()
         self.provider_pages.close()
         await self.auth.close()
+
+    def register_dynamic_route(
+        self,
+        path: str,
+        handler: Callable[[web.Request], Coroutine[Any, Any, web.Response | web.StreamResponse]],
+        method: str = "*",
+        *,
+        webrtc_channel: str | None = None,
+    ) -> Callable[[], None]:
+        """
+        Register a dynamic route on the webserver, returns a callback that unregisters it.
+
+        :param path: The fixed path to serve.
+        :param handler: The request handler.
+        :param method: The HTTP method to serve, or ``*`` for all methods.
+        :param webrtc_channel: Name under which remote access clients may open this WebSocket
+            route, with data channel label ``ws:<name>:<unique id>``. The route then must serve
+            GET on a fixed path, and the name must be unique and must not contain a colon.
+        """
+        if webrtc_channel is None:
+            return self._server.register_dynamic_route(path, handler, method)
+        if not webrtc_channel or ":" in webrtc_channel:
+            msg = f"Invalid WebRTC channel name {webrtc_channel!r}"
+            raise ValueError(msg)
+        if method != "GET" or path.endswith("*"):
+            msg = f"WebRTC channel {webrtc_channel} needs a fixed GET route, got {method} {path}"
+            raise ValueError(msg)
+        if webrtc_channel in self._webrtc_channel_routes:
+            msg = f"WebRTC channel {webrtc_channel} already registered."
+            raise RuntimeError(msg)
+        remove_route = self._server.register_dynamic_route(path, handler, method)
+        route = (path, method)
+        self._webrtc_channel_routes[webrtc_channel] = route
+
+        def _remove() -> None:
+            remove_route()
+            if self._webrtc_channel_routes.get(webrtc_channel) == route:
+                del self._webrtc_channel_routes[webrtc_channel]
+
+        return _remove
+
+    def unregister_dynamic_route(self, path: str, method: str = "*") -> None:
+        """
+        Unregister a dynamic route from the webserver, along with its WebRTC channel (if any).
+
+        :param path: The path the route was registered on.
+        :param method: The HTTP method the route was registered for.
+        """
+        self._server.unregister_dynamic_route(path, method)
+        for name, route in list(self._webrtc_channel_routes.items()):
+            if route == (path, method):
+                del self._webrtc_channel_routes[name]
+
+    def get_webrtc_channel_route(self, session_id: str, name: str) -> str | None:
+        """
+        Return the local path of the WebSocket route a WebRTC session may open under a name.
+
+        :param session_id: The WebRTC gateway session opening the channel.
+        :param name: The channel name from a ``ws:<name>:<unique id>`` data channel label.
+        :return: The path, or None when no route is registered under that name or the
+            session's API channel has not signed in.
+        """
+        route = self._webrtc_channel_routes.get(name)
+        if route is None or self._webrtc_session_user(session_id) is None:
+            return None
+        return route[0]
 
     def register_websocket_client(self, client: WebsocketClientHandler) -> None:
         """Register a WebSocket client for tracking."""
@@ -1132,21 +1197,13 @@ class WebserverController(CoreController):
         headers: dict[str, str] | None = None,
     ) -> web.Response:
         """
-        Serialize a command result to a JSON response with the per-request resolvers bound.
+        Serialize a command result to a JSON response the way an API client receives it.
 
-        Sets the image-proxy resolver (for ``proxy_id`` injection) and the translation
-        resolver (to localize human-readable fields) for the given locale during dict
-        serialization, then resets them.
+        The result is serialized inside api_output_context for the given locale, which injects
+        ``proxy_id``, localizes human-readable fields and names each queue by its player.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
-        token_loc = TRANSLATION_RESOLVER.set(
-            partial(self.mass.translations.get_translation, locale=locale)
-        )
-        try:
+        with api_output_context(self.mass, locale):
             return web.json_response(result, status=status, headers=headers, dumps=json_dumps)
-        finally:
-            IMAGE_PROXY_ID_RESOLVER.reset(token)
-            TRANSLATION_RESOLVER.reset(token_loc)
 
     async def _handle_api_intro(self, request: web.Request) -> web.Response:
         """Handle request for API introduction/documentation page."""

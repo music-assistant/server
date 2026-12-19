@@ -47,7 +47,6 @@ from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_HANDLE_SOURCE_DISABLED,
     CONF_PLAYER_SWITCH_SOURCE_NON_NET,
     CONF_PLAYER_TURN_OFF_ON_LEAVE,
-    MC_CAPABILITIES,
     MC_CONTROL_SOURCE_IDS,
     MC_DEVICE_UPNP_CTRL_ENDPOINT,
     MC_DEVICE_UPNP_PORT,
@@ -474,12 +473,8 @@ class MusicCastPlayer(PlayerProtocol):
         # see https://github.com/vigonotion/aiomusiccast/blob/main/aiomusiccast/capabilities.py
         # capability can be any instance of OptionSetter, BinarySetter, NumberSetter, NumberSensor,
         # BinarySensor, TextSensor
-        # the type hint of the lib's zone_data.capabilities is wrong (_not_ list[str])
         self._attr_options = []
-        for capability in cast(
-            "list[MC_CAPABILITIES]",
-            zone_data.capabilities,
-        ):
+        for capability in self.zone_device.capabilities:
             if isinstance(capability, MCBinarySensor):
                 self._attr_options.append(
                     PlayerOption(
@@ -560,6 +555,26 @@ class MusicCastPlayer(PlayerProtocol):
                         options=UniqueList(options),
                     )
                 )
+
+        if (signal_info := zone_data.signal_info) is not None:
+            self._attr_options.append(
+                PlayerOption(
+                    key="audio_input_format",
+                    translation_key="audio_input_format",
+                    name="Audio input format",
+                    type=PlayerOptionType.STRING,
+                    value=", ".join(
+                        x
+                        for x in (
+                            signal_info.format,
+                            signal_info.sample_rate,
+                            signal_info.bit_depth,
+                        )
+                        if x
+                    ),
+                    read_only=True,
+                )
+            )
 
         if update_state:
             self.update_state()
@@ -735,12 +750,7 @@ class MusicCastPlayer(PlayerProtocol):
 
     async def set_option(self, option_key: str, option_value: PlayerOptionValueType) -> None:
         """Set player option."""
-        if self.zone_device.zone_data is None:
-            return
-        for capability in cast(
-            "list[MC_CAPABILITIES]",
-            self.zone_device.zone_data.capabilities,
-        ):
+        for capability in self.zone_device.capabilities:
             if str(capability.id) != option_key:
                 continue
             if not isinstance(capability, MCBinarySetter | MCNumberSetter | MCOptionSetter):
@@ -1208,4 +1218,8 @@ class MusicCastPlayer(PlayerProtocol):
     @property
     def _queue_id(self) -> str | None:
         """Return the id of the queue of the player this protocol is attached to."""
-        return self.player.player_id if self.player is not None else None
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else None
+        )

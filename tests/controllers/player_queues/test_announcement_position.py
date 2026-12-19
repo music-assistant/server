@@ -36,6 +36,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData, Sle
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.announcements import _RestorePoint
 from music_assistant.controllers.players.helpers import AnnounceData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player_1"
 TRACK_A = "track-a"
@@ -118,7 +119,7 @@ def _controller(queue: PlayerQueue, player: Any) -> PlayerQueuesController:
         PlayLogEntry(TRACK_A, seconds_streamed=0.0, seek_position=0),
         PlayLogEntry(TRACK_B, seconds_streamed=None, seek_position=None),
     ]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl._queue_data = {QUEUE_ID: data}
     ctrl.logger = MagicMock()
     ctrl.mass = _mass(player)

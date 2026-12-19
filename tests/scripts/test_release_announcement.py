@@ -16,16 +16,13 @@ from typing import Any
 import pytest
 
 from scripts.release_announcement import (
-    BETA_WEBSITE_URL,
     HIGHLIGHTS_TEXT,
     MAX_MESSAGE_LENGTH,
     NO_HIGHLIGHTS_TEXT,
     REQUEST_TIMEOUT,
-    WEBSITE_URL,
     ClaudeText,
     ReleaseKind,
     announcement_payload,
-    blog_post_url,
     build_announcement,
     highlights,
     important_notes,
@@ -33,7 +30,7 @@ from scripts.release_announcement import (
     parse_release,
     write_with_claude,
 )
-from scripts.release_workflow import ReleaseWorkflowError
+from scripts.release_workflow import BETA_WEBSITE_URL, WEBSITE_URL, ReleaseWorkflowError
 
 ROLE_ID = "123456789012345678"
 ANNOUNCEMENTS_WEBHOOK_URL = "https://discord.com/api/webhooks/1/announcements-token"
@@ -380,34 +377,6 @@ def test_beta_without_highlights_says_it_is_mostly_fixes() -> None:
 def test_important_notes(notes: str, expected: str) -> None:
     """The important notes end at their separator or at the next section."""
     assert important_notes(notes) == expected
-
-
-@pytest.mark.parametrize(
-    ("feed", "line", "website", "expected"),
-    [
-        (FEED, "2.11", WEBSITE_URL, BLOG_URL),
-        (FEED, "2.11", BETA_WEBSITE_URL, BETA_BLOG_URL),
-        (
-            FEED,
-            "2.10",
-            WEBSITE_URL,
-            "https://www.music-assistant.io/blog/2026/08/26/music-assistant-2-10/",
-        ),
-        # matched by title when the link has another slug
-        (
-            FEED.replace("music-assistant-2-11/", "party-time/"),
-            "2.11",
-            WEBSITE_URL,
-            "https://www.music-assistant.io/blog/2026/12/16/party-time/",
-        ),
-        # 2.1 never matches the 2.10 post
-        (FEED, "2.1", WEBSITE_URL, None),
-        (FEED, "2.12", WEBSITE_URL, None),
-    ],
-)
-def test_blog_post_url(feed: str, line: str, website: str, expected: str | None) -> None:
-    """The blog post of a release line is found by its link or title, on the given website."""
-    assert blog_post_url(feed, line, website) == expected
 
 
 def test_long_announcement_drops_highlights_before_notes() -> None:
