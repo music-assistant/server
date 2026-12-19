@@ -17,10 +17,10 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.player_queue import PlayerQueue
 
-from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import audio as audio_module
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
+from tests.common import bare_queue_controller
 from tests.controllers.streams.transition_rig import (
     CHUNK_SIZE,
     STANDARD_CROSSFADE_DURATION,
@@ -66,7 +66,7 @@ async def test_flow_repeat_preload_preserves_progress_and_duration(
     )
     queue.current_item = cast("Any", item)
     data = PlayerQueueData(queue=queue, items=[cast("Any", item)], session_id="session-1")
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.mass = mass
     controller.logger = MagicMock()
     controller._queue_data = {queue.queue_id: data}

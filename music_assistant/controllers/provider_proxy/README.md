@@ -102,7 +102,7 @@ While the proxy is active, Spotify's shared client makes the try for user action
 
 Besides relaying single requests, the proxy answers `GET /v1/aggregate/{artist|album|track}` with the MusicBrainz mirror's answers for one item: the proxy runs MA's own lookup order against the mirror, through its cache, and returns each answer unchanged under the request MA would have made. `ProviderProxyController.aggregate` asks for it; the MusicBrainz provider uses it.
 
-- The query holds the item's evidence (`AggregateEvidence`): its MusicBrainz id, up to three service URLs, and the barcodes and release group of an album or the ISRCs of a track, in the order MA's own lookup uses them, plus the domains of the install's streaming providers. A value the proxy would refuse is left out, so a bad tag never has the whole query refused. Background work adds `priority=low`, a forced refresh `refresh=1`.
+- The query holds the item's evidence (`AggregateEvidence`): its MusicBrainz id, up to three service URLs, and the barcodes and release group of an album or the ISRCs of a track, in the order MA's own lookup uses them, plus the domains of the install's streaming providers. A value MA can tell the proxy would refuse, such as a malformed barcode, is left out; a query the proxy refuses anyway costs only that item its aggregate. Background work adds `priority=low`, a forced refresh `refresh=1`.
 - An album also gets the first page of its release group's releases, which MA's "single official digital edition" rule reads. An album opened by its MusicBrainz release id asks without that page (`listing=0`), as that open reads only the release.
 - The MusicBrainz client asks for the aggregate lazily, on the first request within a lookup that MA's own cache does not answer and that the aggregate is built from: a lookup of the item's evidence (a URL, an album's barcode or release group, a track's ISRC) or the details of its own MusicBrainz id. MA's other requests, such as a name search, never ask for it. The client serves every request the aggregate holds from it, through `@use_cache` and without a throttler slot (`MusicBrainzAPIClient.aggregate_scope`). A request it lacks goes to the mirror as before, except in the two playback fallbacks: they only take what the aggregate and MA's own cache hold, so a user's wait never gains a mirror request. MA's checks decide every mapping as they did; the aggregate only spares requests. Its summary per service is only logged.
 - While the proxy is inactive, no aggregate is asked for and every lookup runs as before.
@@ -111,7 +111,7 @@ Besides relaying single requests, the proxy answers `GET /v1/aggregate/{artist|a
 | --- | --- |
 | 200, a version 1 aggregate of the kind asked | Used; a `retry_after` in it starts or extends the budget wait as a 429 does |
 | 200 that can not be read | MA looks the item up itself (`fallback_invalid`), with one warning until a restart |
-| 400 | MA looks items up itself until a restart (one warning): a bug on one side |
+| 400 | MA looks the item up itself (`fallback_refused`): usually one item with a value the proxy does not take. Ten in a row (`AGGREGATE_REFUSALS_TO_STOP`), without a 200 between them, are a bug on one side: MA then looks items up itself until a restart (one warning) |
 | 401, or a 400 naming the `authorization` header | A new token and one more try; refused again: MA looks the item up itself, and it counts towards the aggregate's breaker |
 | 404 | The proxy does not serve aggregates: MA looks items up itself for an hour |
 | 429 | As for any request above; MA looks the item up itself |
@@ -131,7 +131,7 @@ A missing or unreadable block counts as no identity, so a new key is made. That 
 
 - Registration happens once per key and proxy, a random part of ten minutes after the key is made, so a release does not register every install at once. Until then routed requests go directly. A failed registration is tried again after an hour (or the proxy's longer `Retry-After`) plus a random part of half an hour. There is never more than one registration scheduled or running, as the proxy allows only five an hour per address.
 - The token lives in memory only and is renewed a minute before it expires; concurrent requests share one token request.
-- `/token` answering "not registered" registers the same key again at once. "Not allowed" means the proxy revoked the key: that is stored, and requests go directly from then on, also after a restart, until another proxy address is used. Any other refusal pauses token requests for the proxy's `Retry-After`; without one for a minute after a 429 or 5xx, and for 15 minutes after anything else.
+- A `/token` refusal is read by its `reason` field, not by its text. `not_registered` registers the same key again at once. `revoked` means the proxy revoked the key: that is stored, and requests go directly from then on, also after a restart, until another proxy address is used. Any other refusal pauses token requests for the proxy's `Retry-After`; without one for a minute after a 429 or 5xx, and for 15 minutes after anything else.
 
 The controller logs neither the key, the token nor the proxy's address, and the diagnostics report holds none of them.
 

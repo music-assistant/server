@@ -42,6 +42,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.player import get_source_list_entry
 from music_assistant.helpers.provider_access import resolve_queue_item_user
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.player import Player, PlayerMedia
@@ -120,7 +121,11 @@ class PlaybackMixin(_PlayerControllerBase):
             # a player that is not paused resumes its queue, and so does one paused on a
             # stream its queue has since ended; any other paused player is unpaused
             source = player.active_source
-            if (active_queue := self.mass.player_queues.get(source or player_id)) and (
+            if (
+                active_queue := self.mass.player_queues.get(
+                    self.queue_id_for_source(player_id, source)
+                )
+            ) and (
                 player.playback_state != PlaybackState.PAUSED
                 or self.mass.player_queues.has_lost_paused_stream(active_queue.queue_id)
             ):
@@ -189,6 +194,27 @@ class PlaybackMixin(_PlayerControllerBase):
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
             self.check_player_access(self.get_playback_owner(player).player_id)
+            if source is not None:
+                source = self._held_source_id(source)
+            # media handed back as a client received it; a live source keeps its player's id
+            if (
+                media is not None
+                and media.source_id
+                and media.media_type != MediaType.AUDIO_SOURCE
+                and (held_source_id := self._held_source_id(media.source_id)) != media.source_id
+            ):
+                media = replace(media, source_id=held_source_id)
+            own_queue_id = self.mass.player_queues.queue_id_for(player.player_id)
+            if (
+                source is None
+                and media is not None
+                and media.source_id == own_queue_id
+                and media.queue_item_id is not None
+                and media.queue_session_id is None
+            ):
+                # an item of the own queue that a client hands back has no playback session,
+                # which its stream needs: the queue it names is what resumes
+                source, media = own_queue_id, None
             await self._handle_cmd_resume(player.player_id, source, media)
 
     @api_command("players/cmd/seek", required_scope=Scope.PLAYERS_CONTROL)
@@ -208,7 +234,7 @@ class PlaybackMixin(_PlayerControllerBase):
             await self.mass.player_queues.seek(active_queue.queue_id, position)
             return
         # handle command on player/source directly
-        active_source = next((x for x in player.source_list if x.id == player.active_source), None)
+        active_source = get_source_list_entry(self.mass, player, player.active_source)
         if active_source and not active_source.can_seek:
             source_name = self.get_audio_source_name(active_source, player.player_id)
             msg = (
@@ -289,7 +315,7 @@ class PlaybackMixin(_PlayerControllerBase):
         if active_queue := self.get_active_queue(player):
             await self.mass.player_queues.set_shuffle(active_queue.queue_id, shuffle_enabled)
             return
-        if active_source := next((x for x in player.source_list if x.id == active_source_id), None):
+        if active_source := get_source_list_entry(self.mass, player, active_source_id):
             # the source belongs to the player itself (its own Spotify Connect, a device input)
             if not active_source.can_shuffle:
                 msg = "This action is (currently) unavailable for this source."
@@ -337,7 +363,7 @@ class PlaybackMixin(_PlayerControllerBase):
         if active_queue := self.get_active_queue(player):
             await self.mass.player_queues.set_repeat(active_queue.queue_id, repeat_mode)
             return
-        if active_source := next((x for x in player.source_list if x.id == active_source_id), None):
+        if active_source := get_source_list_entry(self.mass, player, active_source_id):
             # the source belongs to the player itself (its own Spotify Connect, a device input)
             if not active_source.can_repeat:
                 msg = "This action is (currently) unavailable for this source."
@@ -371,7 +397,7 @@ class PlaybackMixin(_PlayerControllerBase):
             return
         if PlayerFeature.NEXT_PREVIOUS in player.supported_features:
             # player has some other source active and native next/previous support
-            active_source = next((x for x in player.source_list if x.id == active_source_id), None)
+            active_source = get_source_list_entry(self.mass, player, active_source_id)
             if active_source and active_source.can_next_previous:
                 await self._get_transport_protocol(player).next_track()
                 return
@@ -405,7 +431,7 @@ class PlaybackMixin(_PlayerControllerBase):
             return
         if PlayerFeature.NEXT_PREVIOUS in player.supported_features:
             # player has some other source active and native next/previous support
-            active_source = next((x for x in player.source_list if x.id == active_source_id), None)
+            active_source = get_source_list_entry(self.mass, player, active_source_id)
             if active_source and active_source.can_next_previous:
                 await self._get_transport_protocol(player).previous_track()
                 return
@@ -752,8 +778,10 @@ class PlaybackMixin(_PlayerControllerBase):
         # the server or has already checked that the user can address the player.
         if (
             active_queue := self.get_active_queue(player)
-        ) and active_queue.queue_id == player.player_id:
-            await self.mass.player_queues._handle_stop(player.player_id, pause=pause)
+        ) and active_queue.queue_id == self.mass.player_queues.queue_id_for(player.player_id):
+            await self.mass.player_queues._handle_stop(
+                self.mass.player_queues.queue_id_for(player.player_id), pause=pause
+            )
             return
         await self._handle_cmd_stop(player.player_id)
 
@@ -774,11 +802,11 @@ class PlaybackMixin(_PlayerControllerBase):
         # skip auto-play since we're about to start playback
         await self._power_on_for_playback(player, skip_auto_play=True)
         # Redirect to queue controller if it is active
-        if active_queue := self.mass.player_queues.get(source or player_id):
+        if active_queue := self.mass.player_queues.get(self.queue_id_for_source(player_id, source)):
             await self.mass.player_queues.resume(active_queue.queue_id)
             return
         # try to handle command on player directly
-        active_source = next((x for x in player.source_list if x.id == source), None)
+        active_source = get_source_list_entry(self.mass, player, source)
         if (
             player.playback_state in (PlaybackState.IDLE, PlaybackState.PAUSED)
             and active_source
@@ -796,7 +824,7 @@ class PlaybackMixin(_PlayerControllerBase):
             await self._handle_play_media(player.player_id, media)
             return
         # fallback: just try to resume queue playback
-        await self.mass.player_queues.resume(player.player_id)
+        await self.mass.player_queues.resume(self.mass.player_queues.queue_id_for(player.player_id))
 
     async def _handle_play_media(self, player_id: str, media: PlayerMedia) -> None:
         """
@@ -818,9 +846,10 @@ class PlaybackMixin(_PlayerControllerBase):
             player.end_fake_pause()
             # a player that does not get to play goes idle after all
             self._schedule_fake_pause_end(player_id)
-        # set active source if media has a source_id (e.g. plugin source or mass queue source)
+        # set active source if media has a source_id (e.g. plugin source or mass queue source);
+        # a live source names the player it plays on, whose source is its queue once it ends
         if media.source_id:
-            player.set_active_mass_source(media.source_id)
+            player.set_active_mass_source(self.mass.player_queues.queue_id_for(media.source_id))
 
         # Determine output protocol to use:
         # While a session is active (playing/paused), keep using the already active
@@ -1004,9 +1033,7 @@ class PlaybackMixin(_PlayerControllerBase):
                 return
         # handle unpause (=play if player is paused)
         if player.playback_state == PlaybackState.PAUSED:
-            active_source = next(
-                (x for x in player.source_list if x.id == player.active_source), None
-            )
+            active_source = get_source_list_entry(self.mass, player, player.active_source)
             # raise if active source does not support play/pause
             if active_source and not active_source.can_play_pause:
                 source_name = self.get_audio_source_name(active_source, player.player_id)
@@ -1041,7 +1068,7 @@ class PlaybackMixin(_PlayerControllerBase):
 
         # player is not paused: try to resume the player
         # Note: We handle resume inline here without calling _handle_cmd_resume
-        active_source = next((x for x in player.source_list if x.id == player.active_source), None)
+        active_source = get_source_list_entry(self.mass, player, player.active_source)
         media = player.current_media
         await self._power_on_for_playback(player)
         if active_source and not active_source.passive:
@@ -1075,7 +1102,7 @@ class PlaybackMixin(_PlayerControllerBase):
                 await plugin_prov.on_source_control(audio_source.item_id, SourceControl.PAUSE)
                 return
         # handle command on player/source directly
-        active_source = next((x for x in player.source_list if x.id == player.active_source), None)
+        active_source = get_source_list_entry(self.mass, player, player.active_source)
         if active_source and not active_source.can_play_pause:
             # raise if active source does not support play/pause
             source_name = self.get_audio_source_name(active_source, player.player_id)
@@ -1275,3 +1302,15 @@ class PlaybackMixin(_PlayerControllerBase):
                 ),
             )
         return None
+
+    def _held_source_id(self, source: str) -> str:
+        """
+        Return the id a player holds a source under as its active source.
+
+        A client names a queue by the id of its player, or by a legacy id of that player, where
+        the player holds the queue's own id. Any other source keeps the id it is named by.
+
+        :param source: The id of the source, as a client names it.
+        """
+        queue_id = self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
+        return queue_id if self.mass.player_queues.get(queue_id) is not None else source

@@ -19,6 +19,7 @@ from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import use_queue_id_binding
 from tests.controllers.player_queues.saved_queue_rows import STATE_2_10, STATE_2_10_1
 
 
@@ -46,6 +47,7 @@ def _controller(
     queues._resolve_default_toggles = lambda queue_data: (
         PlayerQueuesController._resolve_default_toggles(queues, queue_data)
     )
+    use_queue_id_binding(queues)
     return queues
 
 

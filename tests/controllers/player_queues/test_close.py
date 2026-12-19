@@ -11,6 +11,7 @@ from music_assistant_models.errors import PlayerUnavailableError
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
@@ -26,7 +27,7 @@ def _queue_data(
 
 def _controller() -> tuple[PlayerQueuesController, AsyncMock]:
     """Build a bare controller holding two queues we play, and its cache save mock."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.logger = MagicMock()
     ctrl._queue_data = {

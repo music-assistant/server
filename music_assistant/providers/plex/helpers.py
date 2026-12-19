@@ -251,11 +251,13 @@ def resolve_server_auth_token(
         resources = account.resources()
     except PlexApiException as err:
         raise PlexServerAccessError("plex.tv did not list the servers of this account") from err
+    # another app using the server's own token can make plex.tv list it as provides="sync"
     resource = next(
         (
             r
             for r in resources
-            if r.clientIdentifier == machine_id and "server" in (r.provides or "")
+            if r.clientIdentifier == machine_id
+            and ("server" in (r.provides or "") or (r.owned and r.product == "Plex Media Server"))
         ),
         None,
     )

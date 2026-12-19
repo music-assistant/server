@@ -29,6 +29,7 @@ from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import (
     HLS_RADIO_INPUT_BURST,
+    HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
     LIVE_SOURCE_INPUT_BURST,
     RADIO_BUFFER_SIZE,
@@ -853,10 +854,40 @@ async def test_get_multi_file_stream_starts_in_the_part_that_holds_the_position(
 
     await _drain(_make_audio_controller().get_multi_file_stream(_multi_part_streamdetails(), 2000))
 
-    # 2000 s into a book of two parts of 1800 s is 200 s into the second part
+    # 2000 s into a book of two parts of 1800 s is 200 s into the second part, which ffmpeg
+    # opens at that point
     [(parts, input_args)] = concat_inputs
-    assert parts == "file 'http://test.invalid/part-2.mp3'\n"
-    assert input_args[-2:] == ["-ss", "200"]
+    assert parts == (
+        "file 'http://test.invalid/part-2.mp3'\ninpoint 200\noption ignore_chapters 1\n"
+    )
+    assert "-ss" not in input_args
+
+
+@pytest.mark.asyncio
+async def test_get_multi_file_stream_reads_up_to_a_position_its_parts_cannot_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without part durations, ffmpeg reads the book up to the position instead."""
+    concat_inputs: list[tuple[str, list[str]]] = []
+
+    async def _ffmpeg_stream(
+        *, audio_input: str, extra_input_args: list[str], **_kwargs: Any
+    ) -> AsyncGenerator[bytes]:
+        concat_inputs.append((Path(audio_input).read_text(), extra_input_args))
+        yield b""
+
+    monkeypatch.setattr(audio_mod, "get_ffmpeg_stream", _ffmpeg_stream)
+    streamdetails = _multi_part_streamdetails()
+    assert isinstance(streamdetails.path, list)
+    for part in streamdetails.path:
+        part.duration = None
+
+    await _drain(_make_audio_controller().get_multi_file_stream(streamdetails, 2000))
+
+    # the position may lie past the first part, which an in point can't reach
+    [(parts, input_args)] = concat_inputs
+    assert "inpoint" not in parts
+    assert input_args[-2:] == ["-ss", "2000"]
 
 
 @pytest.mark.asyncio
@@ -2150,7 +2181,7 @@ async def test_radio_stream_keeps_its_station_title_over_a_restart(
 
 @pytest.mark.asyncio
 async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.MonkeyPatch) -> None:
-    """HLS radio is read at playback pace with a head start that rides out a segment reload."""
+    """HLS radio is read at playback pace with a head start, and makes up a slow segment reload."""
     audio = _make_audio_controller()
 
     async def _get_hls_substream(_url: str) -> SimpleNamespace:
@@ -2184,6 +2215,8 @@ async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.Monke
         "1",
         "-readrate_initial_burst",
         str(HLS_RADIO_INPUT_BURST),
+        "-readrate_catchup",
+        str(HLS_RADIO_INPUT_CATCHUP),
     ]
     assert HLS_RADIO_INPUT_BURST < RADIO_BUFFER_SIZE
 

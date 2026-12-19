@@ -27,8 +27,8 @@ dependencies = [
   "getmac==0.9.6",
   "hass-client==1.4.1",
   "mashumaro==3.23",
-  "music-assistant-models==1.1.263",
-  "music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.400/music_assistant_frontend-2.17.400-py3-none-any.whl#sha256=bf6347fc7fd878055bf4ef02b9f99e6e34aaa08d4b5e717aa52aeaf62cf9629a",
+  "music-assistant-models==1.1.269",
+  "music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.408/music_assistant_frontend-2.17.408-py3-none-any.whl#sha256=8603fd76ba2f0f2f46c14eeba5306a44dba087d0f78de92abbd874ffef067946",
   "mutagen==1.48.1",
   "orjson==3.11.6",
   # orjson has unpatched vulnerabilities; meteorjson-orjson redirects every `import orjson`

@@ -10,7 +10,7 @@ The AirPlay provider enables Music Assistant to stream audio to AirPlay-enabled 
 - **Pairing**: Supports pairing with Apple devices (Apple TV, HomePod, Mac) using HAP/HomeKit pair-setup (via the cliairplay binary) or legacy RAOP pairing (native)
 - **Multi-Room Audio**: Synchronizes playback across multiple AirPlay devices from a single start instant, with a shared PTP clock daemon for native AirPlay 2 timing
 - **Now-Playing Metadata**: Sends title/artist/album/artwork/progress — as DMAP over the stream for speakers, and additionally as MediaRemote over the native AirPlay 2 flow so an Apple TV renders the now-playing screen
-- **Hi-Res Audio**: 24-bit playback (44.1/48 kHz) over the AirPlay 2 flow, enabled automatically for receivers that advertise 24-bit ALAC and switchable per player
+- **Hi-Res Audio**: 24-bit playback (44.1/48 kHz) over the AirPlay 2 flow, enabled automatically for receivers that advertise 24-bit ALAC (except HomePods and sets of them) and switchable per player
 - **DACP Remote Control**: Receives remote control commands (play/pause/volume/next/previous) from devices while streaming
 - **Late Join Support**: Allows adding players to an existing playback session without interrupting other players
 - **Flow Mode Streaming**: Provides gapless playback and crossfade support by streaming the queue as one continuous audio stream
@@ -100,7 +100,9 @@ airplay/
     stream only while rendering it fine on the realtime stream. Only the 24-bit
     sample rates the receiver lists are used (Shairport Sync lists, and decodes, 48 kHz
     only). The per-player 24-bit toggle switches it on by hand for a receiver that
-    lists no 24-bit format.
+    lists no 24-bit format. HomePods, and the sets of devices that play on them as one
+    player, default to 16-bit: their 24-bit packets exceed the network MTU and crackle on
+    a lossy WiFi link. The toggle of a set switches 24-bit for all of its HomePods.
 - **Binary**: `cliairplay --protocol airplay2` (native implementation, no OwnTone dependency)
 
 ### Automatic Selection
@@ -225,6 +227,9 @@ pair), and the HomePods are fed directly as its speakers.
   answers, whether or not the Apple TV itself is paired: each HomePod reports and sets the one
   volume of the whole set (measured). Over it the set follows changes made elsewhere, also while
   it plays, and while it is idle its volume and mute go to the HomePods.
+- The set has the 24-bit toggle, off by default as for a HomePod, and its HomePods follow it.
+  The Apple TV is fed 16-bit in a session of the set, and the format of the bridge in a
+  Sendspin group.
 - The player option "Play on HomePods only" leaves the Apple TV out: no session to it, no
   wake and no power control (the players controller powers a player on before it plays), and
   no pairing needed.
@@ -549,7 +554,7 @@ An AirPlay volume command sets the receiver's own volume, and that level stays b
 
 A volume is still sent when the AirPlay output itself is the resolved volume control, and when a mute has to travel with the stream.
 
-A WiiM or Bose SoundTouch can set a level of its own when a session starts without one. While its native protocol owns the volume, its session therefore starts with the native level it had before connecting, sent once more after 2 seconds. The level goes out as it sits on the device's AirPlay scale (`AIRPLAY_NATIVE_START_VOLUME_PROVIDERS`): on a WiiM a whole percent is the border between two of its levels, of which it mostly takes the higher one, so its level is sent just below that.
+A WiiM, a Bose SoundTouch or a generic LinkPlay speaker such as an Edifier MS50A can set a level of its own when a session starts without one: an Edifier returns to the level it had when it last left AirPlay, which is 100% after a power cut. While the protocol of its own provider owns the volume, its session therefore starts with the level that protocol had before connecting, sent once more after 2 seconds. That protocol reads the level of its device afresh first (waiting up to 1 second), as a generic LinkPlay speaker is only polled every 30 seconds and may have been turned down on the device itself since. The level goes out as it sits on the device's AirPlay scale (`AIRPLAY_NATIVE_START_VOLUME_PROVIDERS`): on a WiiM or an Edifier a whole percent is the border between two of its levels, of which it mostly takes the higher one, so its level is sent just below that.
 
 ### Volume Feedback
 
@@ -608,6 +613,10 @@ and verify it against that release's `SHA256SUMS`. For local source development,
   sample audible at the start instant. A seek/next flushes the ring in place and
   refills it — the stdin connection is never closed between tracks (only the
   per-seek ffmpeg feeding it is restarted).
+- What MA writes itself (the Sendspin bridge) is not held in a write buffer of
+  ours: a write returns once its audio is in the pipe. A binary parked in standby
+  reads no stdin and a flush can only clear what reached the binary, so a standby
+  or flush first sees all written audio through, which then takes one write at most.
 
 **Commands** (named pipe):
 - Interactive commands sent via `AsyncNamedPipeWriter`
@@ -885,7 +894,7 @@ When the Sendspin provider is enabled, an AirPlay player is registered as an ext
           │ rides on the AirPlay protocol
           │                            │
 ┌─────────▼───────────┐     ┌──────────▼──────────┐
-│ Sendspin PushStream │────▶│ BridgePlayerRole    │
+│ Sendspin PushStream │────▶│ AirPlayBridgeRole   │
 │  (timing/sync)      │     │      │              │
 └─────────────────────┘     │      ▼              │
                             │ AirPlay CLI Process │
@@ -896,20 +905,26 @@ When the Sendspin provider is enabled, an AirPlay player is registered as an ext
 
 The bridge consists of:
 
-- **`BridgePlayerRole`**: A custom Sendspin role that receives audio chunks from PushStream
+- **`AirPlayBridgeRole`**: A custom Sendspin role that receives audio chunks from PushStream
 - **`SendspinAirPlayBridge`**: Manages the bridge for a single AirPlay player
 - **`_BridgeTransport`**: The stream the bridge feeds one AirPlay device: the player itself, or
   each speaker and the Apple TV of a home theater set, each with its own anchor and writer
 - **`SendspinBridgeManager`**: Manages bridges for all AirPlay players
+
+### Audio format
+
+The role lists the PCM formats the CLI takes for all devices the player is heard on (`AirPlayPlayer.stream_pcm_formats` of the player itself, or of the HomePods of its set; the Apple TV of a set is not heard): 24-bit at each sample rate they all list while 24-bit playback is on, else 44.1 kHz / 16-bit. The list is read again whenever Sendspin asks for it, so the formats of a receiver probed after the bridge registered and a changed 24-bit setting count from the next session on. Sendspin picks one of them for each session, as it does for a native player that follows the sample rate of what it plays, and hands the role a 24-bit sample in 32 bits, which is what the CLI takes at 24-bit. Every device of the bridge is fed that one format; a kept CLI only takes the next stream in the format it was started with, so a session in another format starts it over.
 
 ### Start leads
 
 Sendspin schedules the first chunk of a stream as far ahead of now as the lead the bridge reports, and each device is anchored on that chunk. A lead shorter than what an anchor needs cuts the start of every new item on that device.
 
 - **Cold start**: a fresh CLI connects and anchors as a late joiner, no closer than `AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS`, the floor for a joiner without a readiness projection: the lead is reported before any projection exists. So the bridge reports `BRIDGE_COLD_START_LEAD_MS`: that floor plus the connect budget.
-- **Warm restart** (a seek or next on a connected CLI): the CLI is flushed and re-anchored with one `START` on its locked clock, like a warm native group start, no closer than `AIRPLAY_GROUP_START_LEAD_MS`. A realtime stream first plays out the audio it queued, so it anchors no closer than its warm lead plus `AIRPLAY_SPLICE_LEAD_MARGIN_MS`, and a negative sync offset commands the device earlier and adds to that. The bridge reports that anchor lead plus `BRIDGE_REPLACE_MARGIN_MS` for the flush and the command (`_BridgeTransport.warm_start_lead_ms`).
+- **Warm restart** (a seek or next on a connected CLI, or the resume after a pause): the CLI is flushed and re-anchored with one `START` on its locked clock, like a warm native group start, no closer than `AIRPLAY_GROUP_START_LEAD_MS`. A realtime stream first plays out the audio it queued, so it anchors no closer than its warm lead plus `AIRPLAY_SPLICE_LEAD_MARGIN_MS`, and a negative sync offset commands the device earlier and adds to that. The bridge reports that anchor lead plus `BRIDGE_REPLACE_MARGIN_MS` for the flush and the command (`_BridgeTransport.warm_start_lead_ms`).
 
 A bridge that plays on several devices reports what its most demanding speaker needs; the device of a set joins after its speakers and never holds them up. Sendspin also cuts no closer than this lead, so it follows the CLIs while a stream plays: the cold lead again whenever one of them starts over.
+
+A pause on a Sendspin player that ends its stream for it (`SendspinPlayer.hold()`) parks the CLIs with a standby, as a native pause does, so the resume is a warm restart: the audio still queued for the CLI is dropped, what was already written is seen through to the binary before the standby (`AirPlayStream.standby`), and a speaker that is not connected, is still starting or misses the standby is stopped instead. The stop that ends a pause does not always reach the bridge, so without a resume the bridge tears the parked CLIs down by itself once the pause timeout has passed.
 
 ### Replacing audio sent ahead
 

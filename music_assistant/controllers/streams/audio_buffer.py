@@ -167,6 +167,7 @@ class AudioBuffer:
         mode: BufferMode = BufferMode.SEEKABLE,
         ready_threshold: int = 1,
         is_realtime: bool = False,
+        is_live_stream: bool = False,
     ) -> None:
         """
         Initialize AudioBuffer.
@@ -176,9 +177,12 @@ class AudioBuffer:
         :param mode: Buffer mode (SEEKABLE for tracks, ROLLING for radio).
         :param ready_threshold: Seconds of audio to buffer before signaling ready.
         :param is_realtime: Whether the source hands its audio over at playback pace.
+        :param is_live_stream: Whether the source is a live stream without a start, such as a
+            radio station, which a reader joins where it is rather than at a position.
         """
         self.pcm_format = pcm_format
         self.is_realtime = is_realtime
+        self.is_live_stream = is_live_stream
         self.max_size_seconds = (
             RADIO_BUFFER_SIZE if mode == BufferMode.ROLLING else BUFFER_SIZE_MAP[buffer_size]
         )
@@ -328,6 +332,9 @@ class AudioBuffer:
         """
         Check if the buffer can serve the given seek position.
 
+        A live stream serves any position, from where it is, while its source runs and
+        nobody else reads it.
+
         :param seek_position_ms: The position to seek to in milliseconds.
         """
         if self.cancelled:
@@ -335,6 +342,11 @@ class AudioBuffer:
 
         # reset inactivity timer — checking validity is activity
         self._last_access_time = time.time()
+
+        if self.is_live_stream:
+            # a rolling buffer hands each chunk to one reader, so a second reader would
+            # split the audio with the first
+            return not self._eof_received and not self.has_readers
 
         seek_chunk = seek_position_ms // 1000
 
@@ -1120,6 +1132,7 @@ def _new_buffer(
         mode,
         ready_threshold=ready_threshold,
         is_realtime=streamdetails.is_realtime,
+        is_live_stream=streamdetails.media_type == MediaType.RADIO and not streamdetails.duration,
     )
     audio_buffer.max_size_seconds = max_size
     # align chunk numbering with the actual stream start position so that

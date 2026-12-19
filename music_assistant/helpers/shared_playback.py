@@ -203,8 +203,7 @@ class SharedPlaybackSession:
     @property
     def queue_id(self) -> str:
         """Return the queue_id of the queue that hosts this session."""
-        # a player-owned queue always has the same id as the player
-        return self._player_id
+        return self.mass.player_queues.queue_id_for(self._player_id)
 
     def can_listen_in(self, web_player_id: str) -> bool:
         """

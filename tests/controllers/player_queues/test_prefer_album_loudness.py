@@ -16,8 +16,10 @@ from music_assistant_models.media_items import (
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
+from music_assistant.constants import ATTR_MIXED_IN
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue-1"
 
@@ -116,7 +118,7 @@ def _controller(
     :param enqueued: The parent media items the user enqueued on it.
     :param library_track: The library track the items' track resolves to while loading.
     """
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     controller._queue_data = {
         QUEUE_ID: PlayerQueueData(
@@ -212,6 +214,17 @@ async def test_track_of_an_enqueued_album_played_from_elsewhere_uses_track_loudn
     enqueued: list[Album | Playlist | Track] = [LIBRARY_ALBUM, PLAYLIST]
     assert not await _prefer_album_loudness(items, 0, enqueued=enqueued)
     assert not await _prefer_album_loudness(items, 1, enqueued=enqueued)
+
+
+async def test_an_album_track_a_mix_picked_uses_track_loudness() -> None:
+    """A track a mix picked from an album plays on its own loudness."""
+    items = [
+        _queue_item("track-1", PROVIDER_ALBUM, origin=ALBUM_ORIGIN),
+        _queue_item("track-2", PROVIDER_ALBUM, origin=ALBUM_ORIGIN),
+    ]
+    items[1].extra_attributes[ATTR_MIXED_IN] = True
+    assert await _prefer_album_loudness(items, 0)
+    assert not await _prefer_album_loudness(items, 1)
 
 
 async def test_track_played_from_an_album_folder_uses_album_loudness() -> None:

@@ -27,13 +27,32 @@ from music_assistant.helpers.compare import set_keep_remasters_apart
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
 from tests.common import utf8_safe
+from tests.distinct_queue_ids import DistinctQueueIdsPlugin
 
 NUMBA_CACHE_DIR = pytest.StashKey[tempfile.TemporaryDirectory[str]]()
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Add the options of this test suite."""
+    parser.addoption(
+        "--distinct-queue-ids",
+        action="store_true",
+        default=False,
+        help=(
+            "Check that queue and player ids cross through the binding of the queue controller "
+            "(queue_id_for, player_id_for): give the queue of a player that registers an id of "
+            "its own ('mq_' and 16 hex characters), fail a test in which a queue id reaches the "
+            "player registry or the player locks of the players controller, or in which server "
+            "code looks up a queue by a player id, and list both at the end. Tests that use one "
+            "id for both fail in this mode for that reason alone. See "
+            "music_assistant/controllers/player_queues/README.md."
+        ),
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """
-    Give this test process its own numba kernel cache.
+    Give this test process its own numba kernel cache, and start the queue id mode if asked.
 
     librosa compiles its numba kernels with ``cache=True`` into a directory shared by
     every process on the machine. numba updates that cache's index non-atomically, so
@@ -45,6 +64,9 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[NUMBA_CACHE_DIR] = cache_dir
     # numba reads this once, when it is imported; nothing here imports it that early.
     os.environ["NUMBA_CACHE_DIR"] = cache_dir.name
+    # before collection, so a stand-in made at import takes the switch of the mode too
+    if config.getoption("distinct_queue_ids"):
+        config.pluginmanager.register(DistinctQueueIdsPlugin(), "distinct-queue-ids")
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:

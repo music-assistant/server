@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     )
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.audio_analysis import TrackIdentification
 
 CACHE_CATEGORY_PREV_LIBRARY_IDS: Final[int] = 1
 DEFAULT_MAX_CONCURRENT_STREAMS: Final[int] = 5
@@ -209,12 +210,14 @@ class ProviderStreamHeldError(ProviderStreamLimitError, ProviderStreamHeldErrorB
 
     translation_key = "provider_stream_held"
 
-    def __init__(self, provider: MusicProvider, holder: PlayerQueue) -> None:
+    def __init__(self, provider: MusicProvider, holder: PlayerQueue, holder_player_id: str) -> None:
         """
         Initialize the error.
 
         :param provider: Provider instance whose source-stream slots are all held.
         :param holder: The queue whose playback holds the slot.
+        :param holder_player_id: The id of the player of that queue, which API clients know the
+            queue by.
         """
         limit = provider.max_concurrent_streams
         assert limit is not None
@@ -225,7 +228,7 @@ class ProviderStreamHeldError(ProviderStreamLimitError, ProviderStreamHeldErrorB
             f"{provider.name} is already playing on {holder.display_name}",
             translation_args=[provider.name, holder.display_name],
             data={
-                "queue_id": holder.queue_id,
+                "queue_id": holder_player_id,
                 "player_name": holder.display_name,
                 "provider_instance": provider.instance_id,
             },
@@ -1270,6 +1273,21 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         (e.g. config entries, file tags).
 
         :param item: The updated library item.
+        """
+
+    async def on_track_identified(
+        self, prov_track_id: str, identification: TrackIdentification
+    ) -> None:
+        """
+        Handle callback when one of this provider's tracks was identified by its sound.
+
+        Called after an Audio Analysis provider (such as AcoustID) matched the audio of the track
+        to a MusicBrainz recording, and after its ids were written to the library track. The
+        title and artists of the recording are not applied to the library: a provider that
+        trusts them more than what it has itself can use them the next time it reads the track.
+
+        :param prov_track_id: The provider-specific id of the identified track.
+        :param identification: The recording the track was identified as.
         """
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:  # noqa: C901, PLR0911, PLR0912

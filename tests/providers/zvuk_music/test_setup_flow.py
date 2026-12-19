@@ -111,7 +111,8 @@ async def test_provider_initialization_uses_setup_token() -> None:
         await provider.handle_async_init()
 
     provider.get_setup_value.assert_called_once_with(CONF_TOKEN)
-    client_cls.assert_called_once_with("setup-token")
+    provider.logger.getChild.assert_called_once_with("api")
+    client_cls.assert_called_once_with("setup-token", logger=provider.logger.getChild.return_value)
     client.connect.assert_awaited_once()
 
 
@@ -152,7 +153,8 @@ async def test_provider_initialization_uses_migrated_legacy_token() -> None:
 
     provider.mass.config.get.assert_called_once()
     provider.mass.config.decrypt_string.assert_called_once_with("encrypted:legacy-token")
-    client_cls.assert_called_once_with("legacy-token")
+    provider.logger.getChild.assert_called_once_with("api")
+    client_cls.assert_called_once_with("legacy-token", logger=provider.logger.getChild.return_value)
     client.connect.assert_awaited_once()
 
 

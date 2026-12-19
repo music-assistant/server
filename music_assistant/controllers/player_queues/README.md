@@ -56,7 +56,8 @@ and the targets for playback, and coordinates with several sibling controllers:
   controller drives the player (stop/pause/play/enqueue-next, grouping/ungrouping, active-queue
   lookup) and serializes transport via the player's playback lock. Inbound, the player controller
   calls the queue controller's register/update/elapsed-time/detach/remove hooks, which is how the
-  queue reconciles itself against real player state. The `queue_id` is the `player_id`.
+  queue reconciles itself against real player state. Between the two, ids go through the
+  binding (see Invariants).
 - **Streams Controller (`mass.streams`)** — resolves a `QueueItem`'s stream details when loading
   and pre-loading items, and provides the audio-buffer primitive. It also drives next-track buffer
   warming: near the end of the item being streamed, or once a realtime source has delivered all
@@ -93,10 +94,38 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
 
 ## Invariants
 
-- **`queue_id == player_id`.** A `PlayerQueue`'s id is always the id of the player that owns it
-  (a leaf player, a group player, or a sync leader). Every per-queue record on the controller
-  and the cache entries are keyed by this shared id, so provider and transport commands keyed on
-  `queue_id` target the correct player.
+- **Ids cross through the binding.** A `PlayerQueue` belongs to one player (a leaf player, a
+  group player, or a sync leader). Wherever code goes from a queue to its player or back, it maps
+  the id with `queue_id_for(player_id)` or `player_id_for(queue_id)`, so provider and transport
+  commands for a queue target the correct player. Both take an exact id and return an id they do
+  not know as it is; a legacy id of a player is not resolved. Every per-queue record on the
+  controller, the saved queue in the cache and the queue settings are keyed by the queue id.
+
+  A queue has its player's id, unless it has an id of its own (`mq_` and 16 hex characters),
+  linked to its player as described under [State and Persistence](#state-and-persistence). The
+  switch that gives a queue such an id (`_mint_queue_ids`) is off, so on a server today every
+  queue has its player's id and a crossing that skips the binding still works.
+
+  To check one, run the tests that reach it with `pytest --distinct-queue-ids`. That turns the
+  switch on: a player that registers gets a queue id of its own, and a test that builds a queue
+  by hand gives it one with `bind_queue_id` (`tests/common.py`). A test fails when a key shaped
+  like a queue id reaches the player registry or a player lock of the players controller, or when
+  server code asks the queue controller for a queue by a player id. The summary at the end of the
+  run lists the places of both. A few places take a player id on purpose (`queue_data_or_none`,
+  `_resolve_queue_id` and the play action), so such a lookup for a call traced to a test is only
+  counted. Tests that use one id for both fail in this mode for that reason alone, so read a
+  failure before you take it for a miss. A stand-in for the queue controller that has the binding
+  (`use_queue_id_binding`, as `bare_queue_controller` and `mock_player_mass` give it) follows the
+  switch. One that only copies the lookups (`UnlinkedQueueIds`) keeps the ids equal, and a stub
+  that answers them itself gives what its test chose, so the mode checks a crossing only when a
+  test reaches it with an id that came from the binding.
+
+  An API client knows a queue only by the id of its player: the webserver names each queue that
+  way when it serializes a result or an event for a client (see "What a Client Receives" in the
+  webserver README), and `config/player_queues` lists only the settings of a queue that is the
+  queue of its player. Settings under a queue id whose player is not known, such as those of a
+  browser player that has not connected since the server started, are left out until the player
+  is back.
 - **One queue per player.** A `PlayerQueue` object is created when the players controller
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever
@@ -181,8 +210,89 @@ still holds is restored in its place as an unavailable item, which playback skip
 player registration `PlayerQueueData.from_cache` restores both, recomputes the dynamic-source flag,
 resets the play-action-in-progress flag in case the server was killed mid-action and drops the
 hold of an announcement (the runtime-only fields reset to their defaults); a queue without a
-pinned override then follows the global Autoplay and crossfade defaults. On permanent player
-removal the whole record and both cache entries are dropped.
+pinned override then follows the global Autoplay and crossfade defaults.
+
+**The link between a player and a queue id of its own.** The config tree `player_queue_ids`
+stores `{player_id: queue_id}` for a queue with an id of its own that is not derived from its
+player id (see below); the controller loads it at setup into two maps, one per direction. An entry
+is a link when its player id is a plain id (no `/`) and its queue id is a string of the right shape.
+A link is kept only when no other link has its queue id and neither of its ids is the other id of a
+link, nor its queue id a stored player id. Any other entry is dropped with a warning, a tree that is
+no mapping is replaced, and the player gets an id again at its next registration. While the switch
+is off, no queue gets an id of its own and nothing is written to the tree, so `settings.json` and
+the cache hold exactly what they held before the link existed; a link loaded from disk is still
+honoured.
+
+With the switch on, the players controller calls `ensure_queue_id` before the first state of a
+player is calculated, so the player has its queue id from its first update on:
+
+- a player without a stored config (a browser or app player that only exists while it is
+  connected) gets the id derived from its player id: `mq_` and the first 16 hex characters of the
+  SHA-256 of the player id. It is bound in memory and nothing is stored for it, and the same player
+  gets the same id when it comes back. When that id is taken (by a live or dropped link, a stored
+  link or a stored player id), the player gets a new id, and that link is stored. When the player
+  gets a stored config (its first accepted save, or the players controller keeps it), its link is
+  stored with it, and a rejected first save takes it out again;
+- any other player without a link gets a new id, which is no stored player id and no id in the
+  live or dropped links. The link is set in memory at once and goes to disk with the awaited config
+  save of the registration (below).
+
+Nothing is saved in the cache under a new queue id before its link is on disk, so a crash never
+leaves rows that no stored link points at; a derived id needs no link. While the link is not on
+disk, the queue keeps working in memory, the registration restores it from under the player id, and
+each save of the queue first tries to save the config again. A failed config save logs a warning
+and changes nothing on disk.
+
+An older server, or one that ran before the link existed, keeps a queue under its player's id.
+`on_player_register` moves that to the queue id before it restores the queue, and setup does the
+same for the settings of each player that already has a link. A registration holds a lock per
+player while it moves, so two registrations of one player (a disable and enable, a reconnect) do
+not move the same rows twice:
+
+- the queue settings `player_queues/<player id>` replace those under the queue id, with
+  `queue_id` set to it. Settings under either id that are no mapping, or whose `values` are no
+  mapping, are dropped with a warning, so the queue gets the default settings;
+- for a new link, one awaited save of `settings.json` stores the link and the moved settings
+  together, also when there is nothing to move. When it fails, the saved queue stays under the
+  player id and the queue is restored from there; the move happens at the first save of the queue
+  that gets the config on disk;
+- the saved queue moves only when there is a state row under the player id. When the player id
+  has no items (no items row, or an empty list) and the queue id has items, the rows under the
+  player id are deleted and the queue keeps the snapshot under its queue id: an older server that
+  started after a downgrade saves the queue it found empty under the player id. The price is that
+  a queue cleared on that older server comes back after the upgrade. Otherwise the cache
+  controller's `move_entries` replaces the rows under the queue id by those under the player id in
+  two committed statements, a `DELETE` and an `UPDATE` of the key, without decoding the rows; their
+  expiry and persistent flag stay. A snapshot under the player id with items wins as a whole. An
+  items row without a state row stays under the player id until the player goes. A player that was
+  removed, or whose link changed, while the config was saved, has nothing moved;
+- `PlayerQueueData.from_cache` then writes the queue id into the queue and each of its items as it
+  builds them.
+
+Each step is idempotent and a crash at any point converges at the next start: the link is on disk
+before a row moves, settings that did not reach the disk are moved again at the next setup, and a
+move cut off after its `DELETE` finds the rows still under the player id. A move that fails (the
+cache can not be written) logs a warning and leaves the rows under the player id: the queue starts
+this run with what its queue id holds, which is nothing at a first move, and the next registration
+moves them by the same rules, so rows with items replace what the queue saved since. A broken saved
+queue gives an empty queue, a broken settings node the default settings, one without the other, and
+neither keeps the player from registering, nor does a broken link cost another player its link. The
+cost is one `get_expiration` per registering player with nothing under its player id (two more
+lookups of the items rows when there is a state row), and one awaited save of `settings.json` per
+player that gets a stored link, once.
+
+**Removal.** A player removed for good loses its saved queue under its queue id and its player id
+(`purge_saved_queue_of_player`), and its queue settings under both ids and its link
+(`forget_queue_config`). A merge saves the config change before it deletes the absorbed queue's
+rows; a removal by the user drops the live queue and its rows before the config. Both take the
+exact player id, never a legacy id, so a removal that runs after the legacy id index was rebuilt
+never touches the queue of the player that now answers to the removed id. A dropped link stays
+known in memory until the server stops (a retired map per direction), so late events and the
+removal steps that run after the config change still find the other id. A browser or app player
+that is dropped when it disconnects loses its saved queue, and also a stored link when its queue
+has no stored settings; with settings, the link stays and the player gets them back when it
+returns. A derived queue id has no link to lose: the player gets it back when it returns. A
+disabled player keeps its link, its settings and its saved queue.
 
 `snapshot` returns a copy of a queue's content (its items and position, shuffle, sources,
 Autoplay seeds, credited albums, play-next picks and user; not its settings), detached from the
@@ -246,7 +356,17 @@ stream-time). It diffs the incoming state against the previous-state snapshot to
 **Flow mode** is the special case here: instead of one stream per track, the whole queue is a
 single continuous stream of concatenated items, so the player's cumulative stream index and
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats
-is in that stream once per pass, and each pass keeps a position of its own.
+is in that stream once per pass, and each pass keeps a position of its own. A position past the
+end of a stream that was streamed to its end stays at the end of its last item.
+
+Outside flow mode the player reports the time of its play of the current item, which is added to
+the position that play started at (`current_play_start`). A track that repeats itself shares its
+stream details between its plays, and the next play loads (or a fade into it starts) while the
+play before it runs on: the queue keeps the start of that play (`running_play`) until the player
+counts back from its last seconds, or reports a time past the end of the track. After a seek
+within that play, the queue waits for the player to report the position the seek went to, 10
+seconds at most, before it takes a report for that count back: until then a report can still be
+from before the seek.
 
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is
@@ -489,10 +609,15 @@ Two refill paths share the same "running low" trigger:
   best-effort spaced so adjacent tracks avoid sharing an artist (seam-aware against the current
   tail). A finite item added once offers its tracks heard within the song window after its fresh
   ones (never one played within the duplicate gap), so a small playlist keeps its share next to an
-  endless source. A finite item leaves the sources once it has played through, or once a loaded
-  service the queue's user may play it from no longer finds it (or that user may play it from
-  none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and is
-  fetched again on the next top-up.
+  endless source. Once all of its tracks are on the queue, a finite item added once leaves the
+  sources, while one added more than once starts over, its songs returning after the duplicate
+  gap. A finite item also leaves the sources when it has no tracks (an emptied playlist), or once
+  a loaded service the queue's user may play it from no longer finds it (or that user may play it
+  from none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and
+  is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
+  the others, while the current or an upcoming item comes from it; the queue persists these items
+  (`retired_source_items`) and a snapshot or transfer takes them along with its sources. Adding a
+  used-up item again meanwhile counts as adding it more than once.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   configured mode: similar tracks (seeded from the enqueued items), an infinite library mix
@@ -613,7 +738,9 @@ music sources the queue's stream may use. A list of such tracks then costs a loo
 track that is reached, never one per track of the list for a single play request. Until it is
 looked up it is on no music source: it still counts as enqueueable
 (`helpers.can_be_enqueued`) and seeds no similar-tracks refill; saving the queue as a playlist
-looks it up then.
+looks it up then. A track found by its recording id is stored outside the library under that id
+(see the music controller README), so the queue plays that database row, and a later play of the
+same recording loads it without a lookup.
 
 A playlist entry its own service lists but can not play (every copy flagged unavailable, as a
 region-blocked track or every catalogue track on a free iHeartRadio account) goes onto the queue
@@ -652,13 +779,18 @@ and items played on their own):
   folder (an album folder below it, or an album a folder lists) plays as part of the folder it
   sits in: its tracks keep their pins but record that folder.
 - An artist, a genre or a finite radio station records itself without pinning anything.
+- A track the managed pool mixes in records the source it was picked from, pinned by the rules
+  above (an album to the copy it lists); a track added as a source has no origin.
 - An audiobook or podcast episode played on its own is pinned to the copy it was started from, so
   its progress and resume stay on that account. A single track played on its own has no origin.
 
 A track played from an album, or from the album's own folder, plays as part of that album: it
 uses the album loudness, and it is not crossfaded into the next track played from the same album
 unless the streams setting `allow_crossfade_same_album` is on. The first of those tracks to play to
-the end counts the album as played, once until the album is played again.
+the end counts the album as played, once until the album is played again. A track the managed
+pool mixes in from an album is marked `mixed_in` in its `extra_attributes` and plays on its own,
+also once the queue is no longer a mix: it gets neither the album loudness nor the album play
+(`helpers.played_as_part_of_album`).
 
 **Album source.** An album plays all of its tracks from one source. `_resolve_album` asks the Music
 Controller for the album's `playback_listing` (which entry each source lists for each track),
@@ -740,7 +872,8 @@ player_queues/
 ├── smart_shuffle.py # SmartShuffle: recency-aware, well-spaced ordering of the upcoming items
 ├── smart_fade_ordering.py # stored-analysis-only local transition ordering shared by queue modes
 ├── managed_pool.py # ManagedPool: bounded dynamic-source pool, topped up + recency-gated, with
-│                   #   finite sources materialized to play through once
+│                   #   finite sources materialized to play through once (or over again when
+│                   #   added more than once)
 ├── media_resolver.py # MediaResolver: resolves source media items (artist/album/genre/playlist/
 │                   #   audiobook/podcast/browse folder) into the concrete tracks to enqueue, chooses
 │                   #   the source of an album, plus the successor (next episode/book) of an item that
@@ -767,6 +900,8 @@ player_queues/
 ├── state.py        # PlayerQueueData: the complete server-side per-queue record (the wire PlayerQueue
 │                   #   snapshot + items, source/enqueued media, user, stream-session + runtime fields)
 │                   #   and its cache (de)serialization; SleepTimerTarget and QueueSnapshot
+├── queue_ids.py    # the queue id that follows from a player id, for a player without a stored
+│                   #   config, and the check of the stored links between players and queue ids
 ├── helpers.py      # stateless utility layer: the previous-state snapshot type, the playback-lock /
 │                   #   in-progress-flag decorator, queue item building and origins, and pure helpers
 │                   #   (album order, dynamic-source detection, current playback speed, the committed
@@ -816,7 +951,10 @@ the global value.
 
 How artists and albums expand into tracks: an artist plays its top tracks, its library tracks,
 its library tracks with the top tracks as fallback (`prefer_library`), or the tracks of its library
-albums; an album plays all of its tracks or only its library tracks. An artist plays its tracks
+albums; an album plays all of its tracks or only its library tracks. Like the artist setting,
+the album setting applies only to an album the user added to the library: any other album, such as
+one stored when it was opened from an artist's discography, plays all of its tracks. An album in
+the library none of whose tracks are in it fails with its own message. An artist plays its tracks
 shuffled, or its library albums in random or release order. An album played on its own goes
 through `_resolve_album`: one source, the album's loudness, and the play credited to the album.
 Inside an artist, a genre or an Endless Mix its tracks come from the album's track listing

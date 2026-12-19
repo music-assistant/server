@@ -806,7 +806,7 @@ async def _generate_and_cache_thumb(
             data = BytesIO()
             try:
                 img: ImageClass = Image.open(BytesIO(img_data))
-            except UnidentifiedImageError:
+            except UnidentifiedImageError, Image.DecompressionBombError, ValueError:
                 raise FileNotFoundError(f"Invalid image: {path_or_url}")
             if size:
                 img.thumbnail((size, size), Image.Resampling.LANCZOS)

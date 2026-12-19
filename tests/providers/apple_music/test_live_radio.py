@@ -25,6 +25,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.streamdetails import StreamDetails
 from mutagen import id3
 
+from music_assistant.controllers.streams.constants import HLS_RADIO_INPUT_CATCHUP
 from music_assistant.helpers import ffmpeg
 from music_assistant.helpers.ffmpeg import _raise_feeder_error
 from music_assistant.models.music_provider import ProviderStreamLimitError
@@ -502,6 +503,8 @@ async def test_stream_details_hold_the_stream_and_the_license_of_this_account() 
 
     assert details.stream_type == StreamType.CUSTOM
     assert details.can_seek is False
+    args = details.extra_input_args
+    assert args[args.index("-readrate_catchup") + 1] == str(HLS_RADIO_INPUT_CATCHUP)
     assert details.decoded_audio_format is not None
     assert details.decoded_audio_format.content_type == ContentType.PCM_F32LE
     assert details.data["media_url"] == "https://primary.example/index_1.m3u8"

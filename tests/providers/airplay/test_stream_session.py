@@ -1181,13 +1181,6 @@ async def test_start_player_ffmpeg_keeps_no_write_buffer_on_the_member_stdin() -
     stream = _stream_defaults(MagicMock())
     stream.pcm_format = session.pcm_format
     stream._cli_proc = MagicMock()
-    ffmpeg_stdin = MagicMock()
-    new_ffmpeg = MagicMock(proc=None)
-
-    async def start() -> None:
-        new_ffmpeg.proc = MagicMock(stdin=ffmpeg_stdin)
-
-    new_ffmpeg.start = AsyncMock(side_effect=start)
 
     with (
         patch(
@@ -1198,12 +1191,14 @@ async def test_start_player_ffmpeg_keeps_no_write_buffer_on_the_member_stdin() -
             "music_assistant.providers.airplay.stream_session.get_media_session_id",
             return_value="session-id",
         ),
-        patch("music_assistant.providers.airplay.stream_session.FFMpeg", return_value=new_ffmpeg),
+        patch(
+            "music_assistant.providers.airplay.stream_session.FFMpeg",
+            return_value=MagicMock(start=AsyncMock()),
+        ) as ffmpeg_factory,
     ):
         await session._start_player_ffmpeg(player, MagicMock(), stream)
 
-    # set on the stdin of the process the start spawned
-    ffmpeg_stdin.transport.set_write_buffer_limits.assert_called_once_with(high=0)
+    assert ffmpeg_factory.call_args.kwargs["buffer_stdin"] is False
 
 
 @pytest.mark.asyncio

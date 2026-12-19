@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 133
+API_SCHEMA_VERSION: Final[int] = 134
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -156,6 +156,8 @@ CONF_PROVIDERS: Final[str] = "providers"
 CONF_PLAYERS: Final[str] = "players"
 CONF_PLAYER_PROTOCOLS: Final[str] = "player_protocols"
 CONF_PLAYER_QUEUES: Final[str] = "player_queues"
+# the id of the queue of each player whose queue has an id of its own, by player id
+CONF_PLAYER_QUEUE_IDS: Final[str] = "player_queue_ids"
 CONF_AI: Final[str] = "ai"
 CONF_CORE: Final[str] = "core"
 CONF_PATH: Final[str] = "path"
@@ -1007,6 +1009,8 @@ ATTR_VOLUME_CONTROL: Final[str] = "volume_control"
 ATTR_POWER_CONTROL: Final[str] = "power_control"
 ATTR_PLAY_ACTION_IN_PROGRESS: Final[str] = "play_action_in_progress"
 ATTR_IDLE_SINCE: Final[str] = "idle_since"
+# a queue item the managed pool mixed into a dynamic queue
+ATTR_MIXED_IN: Final[str] = "mixed_in"
 
 # Album type detection patterns
 LIVE_INDICATORS = [

@@ -36,6 +36,7 @@ from music_assistant.providers.acoustid_lookup.provider import AcoustidLookupPro
 from music_assistant.providers.loudness_analysis.provider import LoudnessAnalysisProvider
 from music_assistant.providers.smart_fades.provider import SmartFadesProvider
 from music_assistant.providers.sonic_analysis import SonicAnalysisProvider
+from tests.common import use_queue_id_binding
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=2
@@ -158,6 +159,7 @@ async def controller(registry: dict[str, Any]) -> AsyncIterator[AudioAnalysisCon
     mass.get_provider = MagicMock(side_effect=lambda pid, **_kw: registry.get(pid))
     mass.get_providers = MagicMock(side_effect=lambda _type: list(registry.values()))
     mass.players = _Players()
+    use_queue_id_binding(mass.player_queues)
     controller = AudioAnalysisController(streams)
     controller._database_ready = True
     mass.streams.audio_analysis = controller

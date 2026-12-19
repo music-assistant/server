@@ -498,7 +498,7 @@ class BoseSoundTouchPlayer(PlayerProtocol):
         self.logger.info("Preset %s pressed on %s, playing %s", preset_id, self.name, media_id)
         if (player := self.player) is None:
             return
-        queue_id = player.synced_to or player.player_id
+        queue_id = self.mass.player_queues.queue_id_for(player.synced_to or player.player_id)
         try:
             await self.mass.player_queues.play_media(queue_id=queue_id, media=media_id)
         except MediaNotFoundError:
@@ -667,7 +667,11 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             self._attr_elapsed_time = float(now_playing.time_information.position)
             self._attr_elapsed_time_last_updated = time.time()
 
-        active_queue = self.mass.player_queues.get(self.player.player_id) if self.player else None
+        active_queue = (
+            self.mass.player_queues.get(self.mass.player_queues.queue_id_for(self.player.player_id))
+            if self.player
+            else None
+        )
         if (
             active_queue
             and active_queue.current_item

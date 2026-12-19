@@ -1880,7 +1880,7 @@ async def test_a_play_on_a_speaker_that_a_group_took_meanwhile_switches_no_membe
 
     async def _slow_load(item: QueueItem, *args: Any, **kwargs: Any) -> None:
         """Load an item of the queue of Office only once the music is there."""
-        if item.queue_id == office_id:
+        if item.queue_id == queues.queue_id_for(office_id):
             loads.set()
             await loaded.wait()
         await load_item(item, *args, **kwargs)
@@ -1934,7 +1934,8 @@ async def test_a_restart_for_a_changed_setting_switches_no_member_on(
             if entry.requires_reload and entry.options
         )
         value = next(o.value for o in entry.options if o.value != entry.default_value)
-        await scenario.mass.config.save_player_queue_config(group_id, {entry.key: value})
+        queue_id = scenario.mass.player_queues.queue_id_for(group_id)
+        await scenario.mass.config.save_player_queue_config(queue_id, {entry.key: value})
     assert _state(scenario, group_id).playback_state != PlaybackState.PLAYING
     await scenario.advance(CONFIG_CHANGE_RESUME_DELAY + 5)
 
@@ -2234,7 +2235,7 @@ async def test_a_queue_that_the_server_plays_on_switches_no_member_on(
     assert queue is not None
     assert queue.current_item is not None
     if continuation == "music added while idle":
-        queues.mark_item_served(group_id, queue.current_item.queue_item_id)
+        queues.mark_item_served(queue.queue_id, queue.current_item.queue_item_id)
         await scenario.report(
             kitchen, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time()
         )
@@ -2687,10 +2688,10 @@ async def test_media_that_is_only_added_by_default_switches_nothing_on(
     :param target: Whether the request names Den or its group.
     :param default: The user's default option for tracks.
     """
-    await scenario.mass.config.save_core_config(
-        "player_queues", {"default_enqueue_option_track": default}
+    # Add and Next can be stored defaults but are not offered for new selections.
+    scenario.mass.config.set_raw_core_config_value(
+        "player_queues", "default_enqueue_option_track", default
     )
-    await scenario.settle()
     group_id, speakers, player_ids = await _downstairs(
         scenario, "universal group", "Kitchen", "Den"
     )

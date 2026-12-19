@@ -37,7 +37,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Coroutine
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,13 +48,16 @@ from aiosendspin.server.roles import AudioChunk
 from music_assistant_models.enums import IdentifierType, PlaybackState
 
 from music_assistant.controllers.players.constants import PlayerLockPurpose
+from music_assistant.providers.airplay.bridge_role import AirPlayBridgeRole
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
+    AIRPLAY_PCM_FORMAT,
     AIRPLAY_SILENT_MEMBER_REJOIN_DELAY,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
     AIRPLAY_SPLICE_LEAD_MARGIN_MS,
+    AIRPLAY_STANDBY_TIMEOUT_MARGIN,
     ClockReadiness,
     StreamingProtocol,
 )
@@ -67,7 +70,6 @@ from music_assistant.providers.airplay.sendspin_bridge import (
     MAX_DEVICE_BUFFER_SECONDS,
     MAX_HELD_AUDIO_US,
     MAX_HELD_CHUNKS,
-    PAD_BLOCK_FRAMES,
     SILENCE_BLOCK,
     SendspinAirPlayBridge,
     SendspinBridgeManager,
@@ -82,7 +84,6 @@ from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_BYTES_PER_SAMPLE,
     BRIDGE_CHANNELS,
     BRIDGE_SAMPLE_RATE,
-    BridgePlayerRole,
 )
 
 if TYPE_CHECKING:
@@ -248,6 +249,8 @@ def _make_bridge(
     airplay_player.endpoints = [airplay_player]
     airplay_player.silent_member = None
     airplay_player.renders_audio = True
+    # Real formats: the hello of its bridge lists them, and a 16-bit player takes one.
+    airplay_player.stream_pcm_formats = [AIRPLAY_PCM_FORMAT]
     sendspin_server = MagicMock()
     sendspin_server.clock = ManualClock(now_us_value=clock_now_us)
     bridge = SendspinAirPlayBridge(provider, airplay_player, sendspin_server)
@@ -773,6 +776,22 @@ async def test_a_take_back_that_fails_after_a_newer_start_leaves_that_start_alon
     restart_mid_stream.assert_not_called()
 
 
+async def test_a_take_back_that_fails_during_a_pause_leaves_the_parked_stream_alone() -> None:
+    """The resume flushes a parked stream, so the audio that was not taken back never plays."""
+    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
+    transport = _transport(bridge)
+    _anchor_with_audio(transport, written_s=4.0, queued_s=2.0, late_bytes=None)
+    tasks = _capture_tasks(bridge)
+    bridge._on_bridge_stream_clear_from(SENDSPIN_EPOCH_US + 3_000_000)
+    # paused while the take-back waits for its answer
+    bridge._parked = True
+
+    with patch.object(transport, "restart_mid_stream") as restart_mid_stream:
+        await tasks[0]
+
+    restart_mid_stream.assert_not_called()
+
+
 async def test_a_take_back_from_a_cli_that_is_gone_is_left_to_the_recovery_of_its_transport() -> (
     None
 ):
@@ -905,6 +924,8 @@ def _make_anchor_stream(
     stream.warm_lead_ms = warm_lead_ms
     stream.flushed_head_unix_ms = flushed_head_unix_ms
     stream.audio_pending_ms = audio_pending_ms
+    # A real format: a process is only kept for the format the bridge plays.
+    stream.pcm_format = AIRPLAY_PCM_FORMAT
     return stream
 
 
@@ -2182,7 +2203,7 @@ def test_a_long_timeline_gap_is_padded_from_one_shared_block() -> None:
 
     pad, data = queued[:-1], queued[-1]
     gap_frames = round(gap_us * BRIDGE_SAMPLE_RATE / 1_000_000)
-    assert len(pad) == gap_frames // PAD_BLOCK_FRAMES
+    assert len(pad) == gap_frames * BRIDGE_BYTES_PER_FRAME // len(SILENCE_BLOCK)
     # Identity, not equality: the whole hole costs one allocation.
     assert all(block is SILENCE_BLOCK for block in pad)
     # The hole is still filled exactly, so the device stays on the group's clock.
@@ -2498,6 +2519,8 @@ def _make_kept_stream(
     stream.cumulative_shift_seconds = 0.0
     # A real int, as a buffered stream reports it: the warm lead compares it with 0.
     stream.warm_lead_ms = 0
+    # A real format: a process is only kept for the format the bridge plays.
+    stream.pcm_format = AIRPLAY_PCM_FORMAT
     return stream
 
 
@@ -2768,7 +2791,8 @@ async def test_superseded_start_failure_leaves_the_newer_stream_alone() -> None:
 def _make_timed_bridge(sync_adjust: int = 0) -> tuple[SendspinAirPlayBridge, MagicMock]:
     """Return a bridge with a mocked bridge role attached, plus that role."""
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US, sync_adjust=sync_adjust)
-    role = MagicMock()
+    # Sendspin selected no format for it, so the bridge plays the 16-bit base
+    role = MagicMock(preferred_format=None)
     bridge._bridge_role = role
     return bridge, role
 
@@ -2843,7 +2867,7 @@ async def test_a_warm_restart_plays_the_first_chunk_scheduled_at_the_warm_lead(
 def test_a_set_reports_the_warm_lead_of_the_speaker_that_needs_the_most() -> None:
     """A set needs the warm lead of its most demanding speaker; its Apple TV joins after them."""
     bridge, homepods, apple_tv = _make_room_bridge(speakers=2)
-    role = MagicMock()
+    role = MagicMock(preferred_format=None)
     bridge._bridge_role = role
     for device, warm_lead_ms in ((homepods[0], 0), (homepods[1], 1500), (apple_tv, 5000)):
         stream = _make_kept_stream()
@@ -4246,6 +4270,320 @@ def test_a_stream_end_with_no_transport_arms_no_grace_timer() -> None:
     assert bridge._is_streaming is False
 
 
+# --- A pause parks the transport, the resume rides it warm ---------------------
+
+PAUSE_TIMEOUT = 30
+STANDBY_TIMEOUT_MS = (PAUSE_TIMEOUT + AIRPLAY_STANDBY_TIMEOUT_MARGIN) * 1000
+
+
+def _make_parkable_stream(*, delivered: bool = True, connected: bool = True) -> MagicMock:
+    """
+    Build a running stream that a park can be sent to and a resume can anchor.
+
+    :param delivered: What the standby of the stream answers.
+    :param connected: Whether the device connection has been established.
+    """
+    stream = _make_anchor_stream(ack=UNIX_NOW_MS + WARM_LEAD_MS)
+    stream.running = True
+    stream.connected = connected
+    stream.ended_cleanly = False
+    stream.receiver_closed = False
+    stream.standby = AsyncMock(return_value=delivered)
+    return stream
+
+
+def _make_paused_bridge(
+    *, delivered: bool = True, connected: bool = True
+) -> tuple[SendspinAirPlayBridge, MagicMock, list[asyncio.Task[None]]]:
+    """
+    Return a bridge whose stream just ended for a pause, plus its stream and its tasks.
+
+    :param delivered: What the standby of the stream answers.
+    :param connected: Whether the device connection has been established.
+    """
+    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
+    cast("MagicMock", bridge.mass).player_queues.pause_timeout = PAUSE_TIMEOUT
+    stream = _make_parkable_stream(delivered=delivered, connected=connected)
+    _play_anchored(_transport(bridge), stream)
+    tasks = _run_bridge_tasks_for_real(bridge)
+    bridge._on_bridge_stream_end()
+    return bridge, stream, tasks
+
+
+async def _settle(tasks: list[asyncio.Task[None]]) -> None:
+    """Await the scheduled tasks, also those they schedule themselves."""
+    while not all(task.done() for task in tasks):
+        await asyncio.gather(*tasks)
+
+
+async def test_a_hold_parks_the_transport_instead_of_tearing_it_down() -> None:
+    """
+    A pause silences the device at once and keeps its connection.
+
+    The audio still queued for the CLI is dropped and nothing more is written,
+    so the device does not play out its buffer, while the standby keeps the
+    connection for the resume, bounded beyond the pause timeout.
+    """
+    bridge, stream, tasks = _make_paused_bridge()
+    transport = _transport(bridge)
+    writer_task = MagicMock()
+    transport._writer_task = writer_task
+    transport._write_queue.put_nowait(b"\x00" * 4)
+
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+
+    stream.standby.assert_awaited_once_with(STANDBY_TIMEOUT_MS)
+    writer_task.cancel.assert_called_once_with()
+    assert transport._write_queue.empty()
+    # the release at the pause timeout replaces the grace teardown, nothing is torn down now
+    cast("MagicMock", bridge.mass).call_later.assert_called_with(
+        PAUSE_TIMEOUT, bridge._deferred_cleanup, task_id=bridge._teardown_timer_id
+    )
+    stream.stop.assert_not_awaited()
+    assert transport.stream is stream
+    assert transport.warm_eligible
+    assert transport._writer_task is None
+
+
+async def test_the_resume_after_a_hold_rides_the_parked_stream() -> None:
+    """The next stream gets the warm lead and resumes with a flush and a START, no connect."""
+    bridge, stream, tasks = _make_paused_bridge()
+    role = MagicMock(preferred_format=None)
+    bridge._bridge_role = role
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+
+    bridge._on_stream_start(MagicMock())
+
+    assert _reported_lead_ms(role) == WARM_LEAD_MS
+    transport = _transport(bridge)
+    transport._drop_until_us = SENDSPIN_EPOCH_US + WARM_LEAD_MS * 1_000
+    transport._airplay_stream_start_task = asyncio.current_task()
+    with patch(
+        "music_assistant.providers.airplay.sendspin_bridge.cli_clock_time",
+        return_value=UNIX_NOW_S,
+    ):
+        await transport._start_protocol_from_chunk()
+    await _settle(tasks)
+
+    stream.connect.assert_not_awaited()
+    stream.flush.assert_awaited_once_with()
+    stream.start.assert_awaited_once()
+    stream.stop.assert_not_awaited()
+    assert transport.stream is stream
+
+
+@pytest.mark.parametrize(
+    "answer", [False, OSError("pipe gone")], ids=["not-delivered", "command-failed"]
+)
+async def test_a_standby_that_does_not_arrive_tears_the_transport_down(
+    answer: bool | Exception,
+) -> None:
+    """A speaker that cannot be parked is stopped instead, as on an explicit stop."""
+    bridge, stream, tasks = _make_paused_bridge()
+    stream.standby = AsyncMock(side_effect=[answer])
+
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+
+    assert _transport(bridge).stream is None
+    stream.stop.assert_awaited_with(force=True)
+
+
+async def test_a_hold_tears_down_a_transport_it_cannot_resume_warm() -> None:
+    """Parking a speaker the next stream would connect again anyway holds on to nothing."""
+    bridge, stream, tasks = _make_paused_bridge(connected=False)
+
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+
+    stream.standby.assert_not_awaited()
+    assert _transport(bridge).stream is None
+    stream.stop.assert_awaited_with(force=True)
+
+
+async def test_an_explicit_stop_after_a_hold_tears_the_parked_transport_down() -> None:
+    """A stop during the pause ends the kept connection."""
+    bridge, stream, tasks = _make_paused_bridge()
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+
+    bridge._on_bridge_explicit_stop()
+    await _settle(tasks)
+
+    assert _transport(bridge).stream is None
+    stream.stop.assert_awaited_with(force=True)
+
+
+async def test_a_parked_transport_is_torn_down_once_the_pause_timed_out() -> None:
+    """Without a resume, the bridge lets go of the speaker when the pause times out."""
+    bridge, stream, tasks = _make_paused_bridge()
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+
+    delay, release = cast("MagicMock", bridge.mass).call_later.call_args.args
+    assert delay == PAUSE_TIMEOUT
+    release()
+    await _settle(tasks)
+
+    assert _transport(bridge).stream is None
+    stream.stop.assert_awaited_with(force=True)
+    assert not bridge._parked
+
+
+async def test_a_second_hold_leaves_the_parked_transport_alone() -> None:
+    """
+    The session teardown of the same pause leaves the park and its release as they are.
+
+    That teardown ends the stream for the bridge once more and holds it again, in
+    either order: nothing is parked again and the grace teardown does not come back.
+    """
+    bridge, stream, tasks = _make_paused_bridge()
+    mass = cast("MagicMock", bridge.mass)
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+
+    bridge._on_bridge_stream_end()
+    bridge._on_bridge_hold()
+    bridge._on_bridge_stream_end()
+    await _settle(tasks)
+
+    stream.standby.assert_awaited_once_with(STANDBY_TIMEOUT_MS)
+    stream.stop.assert_not_awaited()
+    assert _transport(bridge).stream is stream
+    timer_calls = [name for name, *_ in mass.mock_calls if name in ("call_later", "cancel_timer")]
+    assert timer_calls[-1] == "call_later"
+    mass.call_later.assert_called_with(
+        PAUSE_TIMEOUT, bridge._deferred_cleanup, task_id=bridge._teardown_timer_id
+    )
+
+
+async def test_a_resume_racing_the_park_waits_for_it_and_keeps_the_stream() -> None:
+    """
+    A stream that starts while the standby is on its way flushes only after it.
+
+    The new stream owns the transport, so a standby that does not arrive by then
+    leaves it to the warm start instead of tearing it down.
+    """
+    bridge, stream, tasks = _make_paused_bridge()
+    order: list[str] = []
+    standby_sent = asyncio.Event()
+
+    async def _standby(_timeout_ms: int) -> bool:
+        order.append("standby")
+        await standby_sent.wait()
+        return False
+
+    async def _flush() -> bool:
+        order.append("flush")
+        return True
+
+    stream.standby = AsyncMock(side_effect=_standby)
+    stream.flush = AsyncMock(side_effect=_flush)
+    bridge._on_bridge_hold()
+    bridge._on_stream_start(MagicMock())
+    transport = _transport(bridge)
+    transport._drop_until_us = SENDSPIN_EPOCH_US + WARM_LEAD_MS * 1_000
+
+    with patch(
+        "music_assistant.providers.airplay.sendspin_bridge.cli_clock_time",
+        return_value=UNIX_NOW_S,
+    ):
+        start = asyncio.Task(transport._start_protocol_from_chunk(), eager_start=False)
+        transport._airplay_stream_start_task = start
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert order == ["standby"]
+        standby_sent.set()
+        await start
+    await _settle(tasks)
+
+    assert order == ["standby", "flush"]
+    stream.start.assert_awaited_once()
+    stream.stop.assert_not_awaited()
+    assert transport.stream is stream
+
+
+async def test_a_pause_while_the_resume_still_starts_tears_the_transport_down() -> None:
+    """
+    A pause before the resume has sent its START stops the speaker instead of parking it.
+
+    That START would otherwise reach the device after the standby, leaving it playing
+    while the bridge counts it as parked.
+    """
+    bridge, stream, tasks = _make_paused_bridge()
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+    flush_answered = asyncio.Event()
+
+    async def _flush() -> bool:
+        await flush_answered.wait()
+        return True
+
+    stream.flush = AsyncMock(side_effect=_flush)
+    bridge._on_stream_start(MagicMock())
+    transport = _transport(bridge)
+    transport._drop_until_us = SENDSPIN_EPOCH_US + WARM_LEAD_MS * 1_000
+
+    with patch(
+        "music_assistant.providers.airplay.sendspin_bridge.cli_clock_time",
+        return_value=UNIX_NOW_S,
+    ):
+        start = asyncio.Task(transport._start_protocol_from_chunk(), eager_start=False)
+        transport._airplay_stream_start_task = start
+        for _ in range(5):
+            await asyncio.sleep(0)
+        stream.flush.assert_awaited_once_with()
+
+        bridge._on_bridge_stream_end()
+        bridge._on_bridge_hold()
+        flush_answered.set()
+        await _settle(tasks)
+        with suppress(asyncio.CancelledError):
+            await start
+
+    stream.start.assert_not_awaited()
+    stream.standby.assert_awaited_once_with(STANDBY_TIMEOUT_MS)
+    stream.stop.assert_awaited_with(force=True)
+    assert transport.stream is None
+    assert not bridge._parked
+
+
+@pytest.mark.parametrize(
+    ("delivered", "connected"),
+    [(False, True), (True, False)],
+    ids=["standby-not-delivered", "not-connected"],
+)
+async def test_a_set_parks_its_speakers_without_the_device_of_the_set(
+    delivered: bool, connected: bool
+) -> None:
+    """
+    The device of a set that cannot be parked leaves the park, its speakers stay parked.
+
+    It is not heard, and it joins again once the next stream plays on its speakers.
+    """
+    bridge, homepods, apple_tv = _make_room_bridge(speakers=1)
+    cast("MagicMock", bridge.mass).player_queues.pause_timeout = PAUSE_TIMEOUT
+    speaker = bridge._transports[homepods[0].protocol_id]
+    speaker_stream = _make_parkable_stream()
+    _play_anchored(speaker, speaker_stream)
+    silent = bridge._transports[apple_tv.protocol_id]
+    silent_stream = _make_parkable_stream(delivered=delivered, connected=connected)
+    _play_anchored(silent, silent_stream)
+    tasks = _run_bridge_tasks_for_real(bridge)
+    bridge._on_bridge_stream_end()
+
+    bridge._on_bridge_hold()
+    await _settle(tasks)
+
+    speaker_stream.standby.assert_awaited_once_with(STANDBY_TIMEOUT_MS)
+    assert speaker.stream is speaker_stream
+    speaker_stream.stop.assert_not_awaited()
+    assert silent.stream is None
+    silent_stream.stop.assert_awaited_with(force=True)
+
+
 # --- One shared-PTP decision per Sendspin group --------------------------------
 
 
@@ -4499,7 +4837,7 @@ def test_a_raop_member_keeps_its_warm_process_beside_an_ap2_member() -> None:
     raop = _make_warm_bridge(use_shared_ptp=None, protocol=StreamingProtocol.RAOP)
     ap2 = _make_warm_bridge(use_shared_ptp=True)
     _group_bridges(raop, ap2, daemon_ready=True)
-    raop._bridge_role = MagicMock()
+    raop._bridge_role = MagicMock(preferred_format=None)
 
     assert raop._can_reuse_stream_warm() is True
 
@@ -4600,10 +4938,10 @@ def test_an_abandoned_process_stops_deciding_for_its_group() -> None:
 
 def _make_bridge_with_role(
     volume: int | None = 40, muted: bool = False
-) -> tuple[SendspinAirPlayBridge, BridgePlayerRole]:
+) -> tuple[SendspinAirPlayBridge, AirPlayBridgeRole]:
     """Build a bridge whose (real) role is wired to its mocked AirPlay player."""
     bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
-    role = BridgePlayerRole(client=MagicMock())
+    role = AirPlayBridgeRole(client=MagicMock())
     role.set_callbacks(
         on_audio_chunk=bridge._on_audio_chunk,
         on_volume_change=bridge._on_volume_change,

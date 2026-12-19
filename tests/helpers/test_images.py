@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import struct
 import subprocess
 import time
+import zlib
 from base64 import b64encode
 from io import BytesIO
 from pathlib import Path
@@ -24,7 +26,7 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     ProviderUnavailableError,
 )
-from PIL import Image
+from PIL import Image, PngImagePlugin
 from yarl import URL
 
 from music_assistant.helpers import images
@@ -95,6 +97,16 @@ def _make_png_file(tmp_path: Path, name: str = "art.png") -> str:
     return str(filepath)
 
 
+def _make_png_with_oversized_iccp() -> bytes:
+    """Create a small PNG whose iCCP profile inflates past Pillow's chunk limit."""
+    png = _make_png_bytes(size=32)
+    payload = b"icc\0\0" + zlib.compress(b"\0" * (PngImagePlugin.MAX_TEXT_CHUNK + 1))
+    chunk = struct.pack(">I", len(payload)) + b"iCCP" + payload
+    chunk += struct.pack(">I", zlib.crc32(b"iCCP" + payload))
+    ihdr_end = 8 + 25  # PNG signature plus the IHDR chunk
+    return png[:ihdr_end] + chunk + png[ihdr_end:]
+
+
 def _make_jpeg_bytes(color: tuple[int, int, int] = (30, 30, 200), size: int = 400) -> bytes:
     """Create raw JPEG bytes of a solid-color square."""
     img = Image.new("RGB", (size, size), color)
@@ -155,6 +167,22 @@ async def test_original_size_in_other_format_is_converted(
     result = await get_image_thumb(mass_minimal, str(jpeg_path), 0, "builtin", image_format="PNG")
 
     assert detect_image_content_format(result) == "png"
+
+
+@pytest.mark.parametrize("fault", ["oversized_iccp", "decompression_bomb"])
+async def test_undecodable_image_is_an_invalid_image(
+    mass_minimal: MusicAssistant, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """An image Pillow refuses to decode surfaces as a missing image, not as a crash."""
+    image_path = tmp_path / "logo.png"
+    if fault == "oversized_iccp":
+        image_path.write_bytes(_make_png_with_oversized_iccp())
+    else:
+        image_path.write_bytes(_make_png_bytes())
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1000)
+
+    with pytest.raises(FileNotFoundError, match="Invalid image"):
+        await get_image_thumb(mass_minimal, str(image_path), 256, "builtin")
 
 
 async def test_thumb_path_reuses_existing_cache_file(

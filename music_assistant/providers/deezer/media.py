@@ -1052,11 +1052,17 @@ class DeezerMediaManager:
         edges: list[GetArtistArtistAlbumsEdges] = []
         next_page = page_token
         while True:
+            # a whole page in one request, without the top tracks the query also returns
             if next_page is None:
-                result = await self.provider.gql_client.get_artist(artist_id=artist_id)
+                result = await self.provider.gql_client.get_artist(
+                    artist_id=artist_id, albums_first=ARTIST_ALBUMS_LIMIT, top_tracks_first=0
+                )
             else:
                 result = await self.provider.gql_client.get_artist(
-                    artist_id=artist_id, albums_after=next_page
+                    artist_id=artist_id,
+                    albums_after=next_page,
+                    albums_first=ARTIST_ALBUMS_LIMIT,
+                    top_tracks_first=0,
                 )
             if result is None:
                 break
