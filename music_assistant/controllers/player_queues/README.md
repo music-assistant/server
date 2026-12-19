@@ -601,7 +601,8 @@ deprecated `radio_mode` argument of `play_media` is translated into Endless Mix 
 An album feed is a dynamic playlist that selects complete albums rather than individual tracks.
 It is the queue's only source; each selected album is appended in its own track order, outside the
 managed pool. Starting one with *play* replaces the old upcoming tail, while keeping the queue
-history and held items. On a finished queue, *replace next* starts the album feed immediately.
+history and held items. On a finished queue, *replace next* starts the album feed immediately;
+*play next* stages it without starting playback, keeping the feed active for later refills.
 Play-next items can still be inserted without becoming sources. When a
 refill races another refill at the end of the queue, playback resumes from an album already added.
 If the album-feed check cannot find the playlist or its provider, playback logs the failure and tries

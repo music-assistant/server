@@ -711,6 +711,48 @@ async def test_dynamic_album_start_after_queue_end_keeps_source(option: QueueOpt
     ctrl.play_index.assert_awaited_once_with("q1", 0)
 
 
+@pytest.mark.parametrize("old_source", ["none", "finite", "dynamic"])
+async def test_dynamic_album_play_next_after_queue_end_stages_feed(old_source: str) -> None:
+    """Play Next stages a new album feed on an ended queue without starting playback."""
+    ctrl = _controller(ended=True, current_index=0, is_dynamic=old_source == "dynamic")
+    _load_dynamic_pool(ctrl)
+    if old_source == "finite":
+        ctrl._queue_data["q1"].source_items = [_album()]
+    elif old_source == "dynamic":
+        previous = _dynamic_playlist()
+        previous.item_id = "previous"
+        ctrl._queue_data["q1"].source_items = [previous]
+    ctrl._queue_data["q1"].enqueued_media_items = [_track("old")]
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl.mass.music.playlists.has_dynamic_album_feed.return_value = True
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+
+    await ctrl.play_media("q1", playlist, QueueOption.NEXT)
+
+    assert _played_order(ctrl) == ALBUM_TRACKS
+    assert _queue(ctrl).ended is False
+    assert _queue(ctrl).is_dynamic is True
+    assert _queue(ctrl).current_index == 0
+    assert ctrl._queue_data["q1"].source_items == [playlist]
+    assert ctrl._queue_data["q1"].enqueued_media_items == [playlist]
+    ctrl.play_index.assert_not_awaited()
+
+    next_album = Album(item_id="next", provider="test", name="Next", provider_mappings=set())
+    ctrl._media_resolver.get_dynamic_album_items.return_value = [
+        ResolvedItem(_track("next"), QueueItemOrigin(container=ItemMapping.from_item(next_album)))
+    ]
+    await ctrl._fill_dynamic_tracks("q1")
+
+    assert _played_order(ctrl) == [*ALBUM_TRACKS, "next"]
+    ctrl.play_index.assert_not_awaited()
+
+
 async def test_dynamic_album_source_rejects_another_source() -> None:
     """Adding a source cannot convert the album queue into a track mix."""
     ctrl = _controller()

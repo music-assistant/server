@@ -1188,6 +1188,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         shuffle_settled = False
         first_item_resolved = False
         existing_album_feed: bool | None = None
+        fresh_album_source = False
         # reported to the caller when none of the requested items made it through
         last_item_error: MusicAssistantError | None = None
         # resolve all media items
@@ -1236,6 +1237,16 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         and media_item.is_dynamic
                         and await self.mass.music.playlists.has_dynamic_album_feed(media_item)
                     )
+                    if (
+                        new_is_album_feed
+                        and queue.ended
+                        and option == QueueOption.NEXT
+                        and len(media_list) == 1
+                    ):
+                        # The finished queue's sources will be replaced, not mixed into this feed.
+                        fresh_album_source = True
+                        already_dynamic = adding = False
+                        existing = []
                     if adding and existing_album_feed is None:
                         if (
                             len(existing) == 1
@@ -1311,7 +1322,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         # Forget the previous queue's enqueued items when a new queue is requested: it
                         # is the option that says whether this is a new queue or an addition to the
                         # current one.
-                        reset_enqueued = option not in (QueueOption.ADD, QueueOption.NEXT)
+                        reset_enqueued = (
+                            option not in (QueueOption.ADD, QueueOption.NEXT) or fresh_album_source
+                        )
 
                     # Save requested media item to play on the queue so we can use it as a seed
                     # for Autoplay's music refill (the podcast/audiobook continuations resolve
@@ -1459,7 +1472,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # captured before the reassignment below replaces the local with the stored list
         added_sources = source_items
         # overwrite or append the queue's source items
-        replace_sources = option not in (QueueOption.ADD, QueueOption.NEXT)
+        replace_sources = option not in (QueueOption.ADD, QueueOption.NEXT) or fresh_album_source
         if replace_sources:
             # the used-up sources go with the sources they were mixed with
             queue_data.retired_source_items = []
@@ -1838,6 +1851,13 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         )
         if queue_data.queue.ended and option in (QueueOption.PLAY, QueueOption.REPLACE_NEXT):
             option = QueueOption.REPLACE
+        elif queue_data.queue.ended and option == QueueOption.NEXT:
+            self._clear(queue_id, skip_stop=True)
+            self._reset_enqueued_media_items(queue_data)
+            queue_data.enqueued_media_items.append(playlist)
+            self.store_sources(queue_data.queue, [playlist])
+            queue_data.queue.is_dynamic = True
+            queue_data.queue.smart_shuffle_active = False
         await self._enqueue_with_option(
             queue_id, items, option or QueueOption.REPLACE, keep_remaining_on_play=False
         )
