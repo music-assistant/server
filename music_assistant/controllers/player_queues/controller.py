@@ -2336,14 +2336,7 @@ class PlayerQueuesController(
             await self._handle_stop(queue_id)
         # work still pending for the replaced content (warming its next item, settling the end it
         # played to, refilling it) must not act on the restored content
-        for task_id in (
-            f"prepare_next_audio_buffer_{queue_id}",
-            f"settle_or_resume_{queue_id}",
-            f"fill_autoplay_tracks_{queue_id}",
-            f"fill_dynamic_tracks_{queue_id}",
-        ):
-            self.mass.cancel_timer(task_id)
-            self.mass.cancel_task(task_id)
+        self._cancel_content_work(queue_id)
         self._clear(queue_id, skip_stop=True)
         saved = snapshot.data
         queue_data.retired_source_items = list(saved.retired_source_items)
@@ -3057,6 +3050,24 @@ class PlayerQueuesController(
         # belong to a new session.
         self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
         self._set_transitioning(queue_id, False)
+
+    def _cancel_content_work(self, queue_id: str) -> None:
+        """
+        Cancel the work still pending for the content of a queue, as that content is replaced.
+
+        That is the preparation of the audio of its next item, the check of the end it played
+        to, and its refills.
+
+        :param queue_id: The queue whose content is replaced.
+        """
+        for task_id in (
+            f"prepare_next_audio_buffer_{queue_id}",
+            f"settle_or_resume_{queue_id}",
+            f"fill_autoplay_tracks_{queue_id}",
+            f"fill_dynamic_tracks_{queue_id}",
+        ):
+            self.mass.cancel_timer(task_id)
+            self.mass.cancel_task(task_id)
 
     def _drop_pending_step(self, queue_id: str) -> None:
         """
