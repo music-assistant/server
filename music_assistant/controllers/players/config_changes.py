@@ -281,7 +281,7 @@ class ConfigChangesMixin(_PlayerControllerBase):
 
     async def _resume_queue_after_dsp_change(self, player_id: str, queue_id: str) -> None:
         """
-        Resume a queue to apply a DSP change, unless it changed while waiting for the lock.
+        Resume a queue to apply a DSP change, unless it moved or was emptied meanwhile.
 
         :param player_id: The player that held the queue when the restart was scheduled.
         :param queue_id: The queue to resume.
