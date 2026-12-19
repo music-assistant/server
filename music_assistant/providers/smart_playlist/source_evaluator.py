@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 import time
 from contextlib import suppress
@@ -124,7 +125,12 @@ class SourceEvaluator(PluginProvider):
                 source_tracks = await self._tracks_for_source(
                     uri, preserve_source_order=rules.preserve_source_order
                 )
-            except (InsufficientPermissions, MediaNotFoundError, ProviderUnavailableError) as err:
+            except (
+                InsufficientPermissions,
+                MediaNotFoundError,
+                ProviderUnavailableError,
+                UnsupportedFeaturedException,
+            ) as err:
                 self.logger.warning("Cannot use smart playlist source %s: %s", uri, err)
                 continue
             resolved_sources += 1
@@ -149,7 +155,7 @@ class SourceEvaluator(PluginProvider):
             tracks.extend(track for group in ordered_groups for track in group)
         if not resolved_sources:
             raise MediaNotFoundError("None of the selected smart playlist sources are available")
-        tracks = self._deduplicate_tracks(tracks)
+        tracks = await self._deduplicate_tracks(tracks)
         if not tracks:
             return tracks
 
@@ -351,6 +357,7 @@ class SourceEvaluator(PluginProvider):
         result: list[Track] = []
         seen_library_ids: set[str] = set()
         for track in tracks:
+            await asyncio.sleep(0)
             library = library_track(track)
             if not filters.matches(track, library) or not _filter_by_last_played(
                 [library or track], rules.last_played_before_value, rules.last_played_before_unit
@@ -363,11 +370,12 @@ class SourceEvaluator(PluginProvider):
             result.append(track)
         return result
 
-    def _deduplicate_tracks(self, tracks: list[Track]) -> list[Track]:
+    async def _deduplicate_tracks(self, tracks: list[Track]) -> list[Track]:
         """Remove duplicates and skip unavailable tracks while keeping order stable."""
         seen: set[Track] = set()
         result: list[Track] = []
         for track in tracks:
+            await asyncio.sleep(0)
             if not track.available:
                 continue
             if track in seen:

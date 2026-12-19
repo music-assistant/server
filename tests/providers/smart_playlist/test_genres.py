@@ -233,7 +233,7 @@ async def test_seed_mode_checks_genre_links_when_excluded_genres_present() -> No
     cast("Any", plugin)._resolve_excluded_genre_names = AsyncMock(return_value={"rock"})
     cast("Any", plugin)._get_album_ids_for_types = AsyncMock(return_value=[])
     cast("Any", plugin)._apply_exclusions = MagicMock(return_value=[track])
-    cast("Any", plugin)._deduplicate_tracks = MagicMock(return_value=[track])
+    cast("Any", plugin)._deduplicate_tracks = AsyncMock(return_value=[track])
 
     # Test with excluded_genre_ids only (no included genres)
     rules = SmartPlaylistRules(
