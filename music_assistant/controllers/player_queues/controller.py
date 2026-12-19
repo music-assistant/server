@@ -3253,6 +3253,7 @@ class PlayerQueuesController(
         queue.elapsed_time = 0
         queue.elapsed_time_last_updated = time.time()
         queue.index_in_buffer = None
+        queue.resume_pos = 0
         self.mass.create_task(self._cleanup_queue_audio_data(queue_id))
         self.update_items(queue_id, [])
         # last, as the stop above can have halted the playback of the items that just went
