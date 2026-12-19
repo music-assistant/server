@@ -1220,6 +1220,9 @@
     "audio_delay": {
       "name": "Audio delay"
     },
+    "audio_input_format": {
+      "name": "Audio input format"
+    },
     "balance": {
       "name": "Balance"
     },
@@ -1324,6 +1327,9 @@
     },
     "surround_3d": {
       "name": "Surround 3D"
+    },
+    "surround_ai": {
+      "name": "Surround AI"
     },
     "surround_decoder_type": {
       "name": "Surround decoder type"

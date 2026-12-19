@@ -84,6 +84,7 @@ class FakeMusicCastDevice:
             sound_program=None,
             sound_program_list=[],
             capabilities=[],
+            signal_info=None,
         )
 
     async def fetch(self) -> None:
