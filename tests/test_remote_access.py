@@ -25,6 +25,7 @@ from aiolibdatachannel import (
     RTCError,
 )
 from cryptography.hazmat.primitives import serialization
+from music_assistant_models.errors import InsufficientPermissions
 
 from music_assistant.constants import CONF_CORE, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.webserver.remote_access import (
@@ -1880,12 +1881,15 @@ def _live_announcement_gateway(
 ) -> WebRTCGateway:
     """Create a routing gateway where only the given session may open live_announcement."""
     gateway = _routing_gateway(cert_pems, http_session, **kwargs)
-    gateway._is_fixed_label = lambda name: name == "live_announcement"
-    gateway._websocket_route_callback = lambda session_id, name: (
-        "/live_announcement"
-        if name == "live_announcement" and session_id == signed_in_session
-        else None
-    )
+
+    def lookup(session_id: str, name: str) -> str | None:
+        if name != "live_announcement":
+            return None
+        if session_id != signed_in_session:
+            raise InsufficientPermissions
+        return "/live_announcement"
+
+    gateway._websocket_route_callback = lookup
     return gateway
 
 
@@ -1898,12 +1902,12 @@ def _live_announcement_gateway(
         ("ws:live_announcement:1", "ws:live_announcement:2"),
     ],
 )
-async def test_a_session_holds_one_live_announcement_channel_at_a_time(
+async def test_live_announcement_channels_are_tracked_by_full_label(
     cert_pems: tuple[str, str],
     first_label: str,
     second_label: str,
 ) -> None:
-    """A second live_announcement is refused while one is open; once it ends, a new one opens."""
+    """Only identical labels collide, and closing one frees its label for reuse."""
     http_session = _FakeHttpSession()
     gateway = _live_announcement_gateway(cert_pems, http_session, "announce-session")
     session, pc = _register_routed_session(gateway, "announce-session")
@@ -1919,30 +1923,30 @@ async def test_a_session_holds_one_live_announcement_channel_at_a_time(
         await _wait_for(
             lambda: second.closed or http_session.dialed.count(LIVE_ANNOUNCEMENT_URL) > 1
         )
-        assert second.closed
+        assert second.closed == (first_label == second_label)
         assert first.closed is False
 
-        # the clip ends: the bridge goes, the session stays and a new clip can start
         first.close()
-        await _wait_for(lambda: local_ws.closed and "live_announcement" not in session.channels)
+        await _wait_for(lambda: local_ws.closed and first_label not in session.channels)
         assert "announce-session" in gateway.sessions
-        pc.offer_channel(_FakeBidiChannel(label=second_label))
-        await _wait_for(lambda: "live_announcement" in session.channels)
-        await _wait_for(lambda: http_session.dialed.count(LIVE_ANNOUNCEMENT_URL) == 2)
+        pc.offer_channel(_FakeBidiChannel(label=first_label))
+        await _wait_for(lambda: first_label in session.channels)
+        assert set(session.channels) == {first_label, second_label}
     finally:
         await gateway._close_session("announce-session")
 
 
 @pytest.mark.parametrize("opened_first", [True, False])
+@pytest.mark.parametrize("label", ["live_announcement", "ws:live_announcement:1"])
 async def test_a_live_announcement_channel_needs_a_signed_in_session(
-    cert_pems: tuple[str, str], opened_first: bool
+    cert_pems: tuple[str, str], opened_first: bool, label: str
 ) -> None:
     """Until its session signs in, live_announcement is refused and never taken for the API."""
     http_session = _FakeHttpSession()
     gateway = _live_announcement_gateway(cert_pems, http_session, "other-session")
     session, pc = _register_routed_session(gateway, "unsigned-session")
     api_channel = _FakeBidiChannel()
-    channel = _FakeBidiChannel(label="live_announcement")
+    channel = _FakeBidiChannel(label=label)
     if not opened_first:
         pc.offer_channel(api_channel)
         await _wait_for(lambda: session.local_ws is not None)

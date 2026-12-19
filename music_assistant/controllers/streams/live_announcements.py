@@ -192,7 +192,6 @@ class LiveAnnouncementManager:
             self.handle_ws,
             "GET",
             webrtc_channel="live_announcement",
-            fixed_webrtc_label=True,
         )
 
     async def close(self) -> None:

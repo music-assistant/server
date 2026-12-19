@@ -350,18 +350,16 @@ The gateway routes each incoming channel by its label:
   - `sendspin`: the built-in Sendspin server (web player)
 - **Served in-process**: handled by the gateway itself, without a local WebSocket
   - `http_proxy`: proxied HTTP requests (album art and other assets)
-- **Registered routes**: a `ws:<name>:<unique id>` channel is bridged to the WebSocket
-  route registered with `register_dynamic_route(..., webrtc_channel=<name>)`. The MilkDrop
-  visualizer registers `milkdrop_visualizer` this way. The registration lives on the webserver,
-  so it holds whether remote access is on or not and survives a gateway restart; the gateway
-  looks the name up each time a channel opens, and only for a session whose API channel has
-  signed in. The name picks the route. By default, distinct IDs let one session hold several
-  channels for the same route at once. A label with an unknown name or no
-  id is refused, also when it is the first channel of the session. The route authenticates
-  the client itself, as it does for a local connection.
-- **Fixed label**: live announcements opt into `fixed_webrtc_label=True` for deployed clients.
-  `live_announcement` and `ws:live_announcement:<id>` share one slot per signed-in session.
-  Closing either frees the slot for the next announcement.
+- **Registered routes**: `register_dynamic_route(..., webrtc_channel=<name>)` accepts both
+  `<name>` and `ws:<name>:<unique id>`. Live announcements use `live_announcement`.
+  MilkDrop uses `ws:milkdrop_visualizer:<id>` so a player switch can open a new channel
+  while the old one closes. Only identical labels collide within a session. Each route
+  decides how many concurrent streams it allows.
+
+The gateway looks up registered routes on the webserver each time a channel opens, so
+registrations survive gateway restarts. The API channel must be signed in first. The route
+also authenticates the client as it does locally. Unknown or malformed `ws:` labels are
+refused even when they arrive first.
 
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.

@@ -7,6 +7,7 @@ import logging
 import pytest
 from aiohttp import web
 from music_assistant_models.auth import User, UserRole
+from music_assistant_models.errors import InsufficientPermissions
 
 from music_assistant.controllers.streams.live_announcements import LiveAnnouncementManager
 from music_assistant.controllers.webserver.controller import WebserverController
@@ -41,7 +42,6 @@ async def test_a_channel_route_is_found_on_the_webserver(
     webserver.register_dynamic_route("/viz", _handler, "GET", webrtc_channel="viz")
 
     assert webserver.get_webrtc_channel_route(_SESSION, "viz") == "/viz"
-    assert not webserver.is_fixed_webrtc_label("viz")
     assert "GET./viz" in _route_keys(webserver)
     # a route without a channel name is not reachable over remote access
     webserver.register_dynamic_route("/plain", _handler, "GET")
@@ -81,6 +81,9 @@ async def test_a_taken_route_leaves_no_channel_behind(webserver: WebserverContro
         ("/viz", "*", "viz"),
         ("/viz", "GET", "viz:1"),
         ("/viz", "GET", ""),
+        ("/viz", "GET", "ma-api"),
+        ("/viz", "GET", "sendspin"),
+        ("/viz", "GET", "http_proxy"),
     ],
 )
 async def test_an_unroutable_channel_registration_is_refused(
@@ -121,19 +124,8 @@ async def test_a_session_that_has_not_signed_in_gets_no_channel_route(
     _create_ws_client(webserver, user=None, webrtc_session_id=_SESSION)
     webserver.register_dynamic_route("/viz", _handler, "GET", webrtc_channel="viz")
 
-    assert webserver.get_webrtc_channel_route(session_id, "viz") is None
-
-
-@pytest.mark.parametrize("name", [None, "ma-api", "sendspin", "http_proxy"])
-async def test_fixed_label_requires_a_non_reserved_name(
-    webserver: WebserverController, name: str | None
-) -> None:
-    """A fixed label must not shadow an existing transport channel."""
-    with pytest.raises(ValueError, match="fixed WebRTC channel"):
-        webserver.register_dynamic_route(
-            "/clip", _handler, "GET", webrtc_channel=name, fixed_webrtc_label=True
-        )
-    assert not _route_keys(webserver)
+    with pytest.raises(InsufficientPermissions):
+        webserver.get_webrtc_channel_route(session_id, "viz")
 
 
 @pytest.mark.usefixtures("signed_in")
@@ -145,11 +137,9 @@ async def test_live_announcements_own_their_webrtc_channel(
 
     for _reload in range(2):
         manager.setup()
-        assert webserver.is_fixed_webrtc_label("live_announcement")
         assert webserver.get_webrtc_channel_route(_SESSION, "live_announcement") == (
             "/live_announcement"
         )
         await manager.close()
-        assert not webserver.is_fixed_webrtc_label("live_announcement")
         assert webserver.get_webrtc_channel_route(_SESSION, "live_announcement") is None
         assert "GET./live_announcement" not in _route_keys(webserver)
