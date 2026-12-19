@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from statistics import fmean
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
-from music_assistant.controllers.streams.smart_fades.bands import window_duty
+from music_assistant.controllers.streams.smart_fades.bands import window_duty, window_fraction
 from music_assistant.controllers.streams.smart_fades.helpers import (
     MIX_OUT_ENERGY_FRACTION,
     detect_rise_point,
@@ -36,7 +36,13 @@ from music_assistant.controllers.streams.smart_fades.models import (
 )
 from music_assistant.controllers.streams.smart_fades.vocal import SHORT_FADE_SECONDS
 
-from .candidates import Candidate, _both_decks_kick, _covered_seconds, _quiet_over
+from .candidates import (
+    Candidate,
+    _both_decks_kick,
+    _choose_fadeout_curve,
+    _covered_seconds,
+    _quiet_over,
+)
 from .context import TransitionContext
 from .policies import (
     VOCAL_PICKUP_SECONDS,
@@ -50,6 +56,8 @@ from .policies import (
 # A winning cut gives way to a dressed transition once both decks' kicks overlap, weighted
 # by the fade's gain, for more than this many outgoing beats
 _DRESSING_CLASH_BEATS: float = 1.0
+_BASS_DOMINANCE = 0.5
+_MID_DUTY = 0.5
 
 # A ringing note can carry the intro. Treat a whole bar below -12 dB
 # relative to the track's sustained level as a pause.
@@ -223,7 +231,7 @@ class CandidateSelector:
                 original.plan, other.candidate.plan, ctx, rise
             ):
                 best, best_cost = other, cost
-        if best is winner:
+        if best is winner or _keep_bass_blend(original.plan, best.candidate.plan, ctx):
             return winner
         self._logger.log(
             VERBOSE_LOG_LEVEL,
@@ -340,6 +348,42 @@ def _comparable_overlap(
         and skipped_opening_vocals(ctx, start, cue) > VOCAL_PICKUP_SECONDS
         and _covered_seconds(vocals.windows, 0.0, start)
         <= VocalTruncationPolicy.max_truncated_vocal
+    )
+
+
+def _keep_bass_blend(plan: TransitionPlan, alt: TransitionPlan, ctx: TransitionContext) -> bool:
+    """Check whether the bass swap can carry a naturally matched beat across distant keys."""
+    out, inc = ctx.outgoing_profile, ctx.incoming_profile
+    if (
+        plan.style is not TransitionStyle.BLEND
+        or plan.tempo_plan
+        or plan.outgoing_end != alt.outgoing_end
+        or plan.crossfade_duration <= alt.crossfade_duration
+        or out is None
+        or inc is None
+        or not ctx.vocal_collision_reliable
+        or not ctx.vocal_out_scoring
+        or not ctx.vocal_in_scoring
+        or not _both_decks_kick(ctx, plan)
+    ):
+        return False
+    entry = plan.fadein_trim_start or 0.0
+    end = plan.outgoing_end
+    duration = plan.crossfade_duration
+    # Equal power drops below half gain in the last third. A mastered fade
+    # leaves the outgoing gain untouched, so check the whole incoming phrase.
+    span = 2 * duration / 3
+    until = entry + (duration if _choose_fadeout_curve(ctx, plan) == "nofade" else span)
+    tail = ctx.buffer_offset + end
+    return (
+        _covered_seconds(ctx.vocal_out_scoring.windows, end - span, end) == 0.0
+        and _covered_seconds(ctx.vocal_in_scoring.windows, entry, until) == 0.0
+        and window_fraction(out, "low", tail - duration, tail) > _BASS_DOMINANCE
+        and window_fraction(inc, "low", entry, entry + duration) > _BASS_DOMINANCE
+        and (
+            window_duty(out, "mid", tail - duration, tail) < _MID_DUTY
+            or window_duty(inc, "mid", entry, entry + duration) < _MID_DUTY
+        )
     )
 
 

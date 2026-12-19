@@ -485,6 +485,7 @@ class TestOverlapChoice:
         mids = np.where(times < 16.0, 0.02, 0.2)
         ctx = dataclasses.replace(
             _overlap_context("F#"),
+            tier=TransitionTier.TEMPO_BLEND,
             buffer_offset=195.0,
             outgoing_profile=build_band_profile(analysis_with_bands(ending, 0.2, 0.1, 0.1)),
             incoming_profile=build_band_profile(analysis_with_bands(opening, 0.2, mids, 0.1)),
@@ -493,8 +494,8 @@ class TestOverlapChoice:
             vocal_out_scoring=VocalMask([(29.0, 32.0)]),
             vocal_in_scoring=VocalMask([]),
         )
-        long = build_test_candidate(duration=16.0, fade_end=45.0)
-        short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4)
+        long = build_test_candidate(duration=16.0, fade_end=45.0, tier=ctx.tier)
+        short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4, tier=ctx.tier)
 
         assert _pick(ctx, long, short).candidate is long
 
@@ -506,11 +507,27 @@ class TestOverlapChoice:
                 incoming_profile=build_band_profile(analysis_with_bands(opening, 0.2, 0.2, 0.1)),
             ),
             dataclasses.replace(ctx, outgoing_profile=ctx.incoming_profile),
+            dataclasses.replace(ctx, vocal_in_scoring=VocalMask([(1.0, 1.4)])),
             dataclasses.replace(ctx, vocal_in_scoring=VocalMask([(7.0, 9.0)])),
             dataclasses.replace(ctx, vocal_out_scoring=VocalMask([(35.0, 37.0)])),
             dataclasses.replace(ctx, vocal_collision_reliable=False),
         ):
             assert _pick(other, long, short).candidate is short
+
+        last_line = dataclasses.replace(ctx, vocal_in_scoring=VocalMask([(11.0, 13.0)]))
+        assert _pick(last_line, long, short).candidate is long
+        assert (
+            _pick(dataclasses.replace(last_line, fade_onset=27.0), long, short).candidate is short
+        )
+
+        earlier = build_test_candidate(duration=16.0, fade_end=41.0, trim=4.0, tier=ctx.tier)
+        later = build_test_candidate(duration=8.0, fade_end=43.0, trim=2.0, bars=4, tier=ctx.tier)
+        assert (
+            _pick(
+                dataclasses.replace(ctx, vocal_out_scoring=VocalMask([])), earlier, later
+            ).candidate
+            is later
+        )
 
         long.plan.tempo_plan = short.plan.tempo_plan = TempoPlan([(0.0, 1.03)])
         assert _pick(ctx, long, short).candidate is short
