@@ -103,6 +103,7 @@ async def test_transfer_reaches_the_queues_of_both_named_players(
     bedroom = _bedroom(scenario)
     user = await _user(scenario, kitchen, bedroom)
     await scenario.play(kitchen)
+    queue_ids = (_queue_id(scenario, kitchen), _queue_id(scenario, bedroom))
     received = _handler_arguments(scenario, "player_queues/transfer", monkeypatch)
 
     reply = await _send(
@@ -116,9 +117,7 @@ async def test_transfer_reaches_the_queues_of_both_named_players(
     )
 
     assert not reply.refused
-    assert [(args["source_queue_id"], args["target_queue_id"]) for args in received] == [
-        (_queue_id(scenario, kitchen), _queue_id(scenario, bedroom))
-    ]
+    assert [(args["source_queue_id"], args["target_queue_id"]) for args in received] == [queue_ids]
     assert _queue_items(scenario, kitchen) == 0
     assert _queue_items(scenario, bedroom) == 1
 

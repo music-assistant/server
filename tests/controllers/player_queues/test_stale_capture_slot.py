@@ -638,7 +638,7 @@ async def test_a_stream_of_the_old_player_that_ends_after_a_transfer_leaves_the_
     # the stop of the old player releases its audio, in use or not
     assert not rig.fills(old_capture)
     # the new player starts the track with a source of its own
-    target = rig.queues._queue_data[OTHER_QUEUE_ID]
+    target = rig.queues._queue_data[rig.queues.queue_id_for(OTHER_QUEUE_ID)]
     target.session_id = "session-b"
     target.queue.index_in_buffer = target.queue.current_index
     new_capture = await rig.capture(track)
@@ -668,12 +668,12 @@ async def test_a_stream_the_old_player_left_open_holds_no_track_of_the_new_playe
     await anext(old_stream)
 
     await rig.transfer_to(OTHER_QUEUE_ID)
-    target = rig.queues._queue_data[OTHER_QUEUE_ID]
+    target = rig.queues._queue_data[rig.queues.queue_id_for(OTHER_QUEUE_ID)]
     target.session_id = "session-b"
     target.queue.index_in_buffer = target.queue.current_index
     new_capture = await rig.prepare_next(playing)
     assert rig.fills(new_capture)
-    rig.queues.delete_item(OTHER_QUEUE_ID, prepared.queue_item_id)
+    rig.queues.delete_item(target.queue.queue_id, prepared.queue_item_id)
     buffer = await rig.ask(following)
 
     assert buffer is not None

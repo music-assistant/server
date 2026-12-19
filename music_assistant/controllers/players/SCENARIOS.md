@@ -58,6 +58,7 @@ every scenario test once and that every test it names exists.
 - [A pause on a player that can not pause](#a-pause-on-a-player-that-can-not-pause) (PAUSE)
 - [A live source that pauses](#a-live-source-that-pauses) (SOURCE)
 - [A player's own queue as its source](#a-players-own-queue-as-its-source) (SOURCE)
+- [Moving music to another player](#moving-music-to-another-player) (MOVE)
 
 ## A device appears
 
@@ -3242,3 +3243,95 @@ the command is refused because that source no longer plays there, and the queue 
 - Proven by:
   - `test_own_queue_source.py::test_a_queue_command_aimed_at_the_queue_by_the_player_id_reaches_it`
   - `test_own_queue_source.py::test_a_queue_command_aimed_at_a_queue_that_lost_the_player_is_refused`
+
+## Moving music to another player
+
+A move of the music of one player to another swaps the queues of the two players: the player the
+music moves to holds the queue that plays it, with its items, position and play settings, and the
+player it came from holds the other player's queue, emptied. Each player keeps its name, its
+queue settings and the repeat, shuffle, Autoplay and crossfade it showed. In the examples the
+music of the Den speaker moves to Kitchen.
+
+### MOVE-1 · A move swaps the queues of the two players
+
+Den plays with repeat on and its own Autoplay setting; a browser player that has no stored
+settings had shuffle on. The music of Den moves to the browser player, which plays it with
+repeat on and shuffle off, while Den is stopped, with an empty queue, and still shows repeat on.
+Den keeps its Autoplay setting and the browser player has none. After a restart and a new
+connection of the browser, each player holds the queue it held before, with its content.
+
+- End-to-end: **possible with** a browser player connected to the lab's server.
+- Proven by: `test_queue_move.py::test_a_move_swaps_the_queues_of_the_two_players`
+
+### MOVE-2 · A second move of the same music finds the queue the first one emptied
+
+Den takes 40 s to stop for a move of its music to Kitchen. A second move of Den's music, to
+Kitchen again or to Office, sent meanwhile, waits for the first one. It then finds Den's emptied
+queue and fails as there is nothing to move. Kitchen plays the music, and Office plays nothing.
+
+- End-to-end: **no**: it needs a device that takes that long over a stop.
+- Proven by: `test_queue_move.py::test_a_second_move_of_the_same_music_finds_the_queue_the_first_one_emptied`
+
+### MOVE-3 · A step on a stopped player plays nowhere once its music moved away
+
+Den is stopped with two tracks. A Next on Den shows the second track and would play it after a
+second, but within that second Den's music moves to Kitchen. Kitchen holds the queue on the second
+track and stays stopped, and what the Kitchen speaker reports afterwards reaches its queue.
+
+- End-to-end: **yes**. Send the move right behind the Next.
+- Proven by: `test_queue_move.py::test_a_step_on_a_stopped_player_does_not_play_on_the_player_its_queue_moved_to`
+
+### MOVE-4 · What Autoplay still looked for on the target does not land on the source
+
+Kitchen plays a track of its own and Autoplay looks for what follows it, which takes a while.
+Meanwhile Den's music moves to Kitchen. The tracks Autoplay finds afterwards are not added to the
+queue Den holds now, which stays empty.
+
+- End-to-end: **no**: it needs an Autoplay lookup that takes long.
+- Proven by: `test_queue_move.py::test_a_refill_of_the_target_that_ends_after_the_move_adds_nothing_to_the_source`
+
+### MOVE-5 · A move ends the playback of a source that stopped by itself
+
+The Den speaker stops by itself, without a stop from the server, and its music moves to Kitchen.
+The audio of that playback is released, and the queue arrives at Kitchen without it.
+
+- End-to-end: **possible with** a speaker in the lab that can be stopped at the device.
+- Proven by: `test_queue_move.py::test_a_move_ends_the_playback_of_a_source_that_went_idle_by_itself`
+
+### MOVE-6 · The stop of the source shows on the source only
+
+Den plays for 30 s and its music moves to Kitchen without playing there. The Den speaker reports
+its stop at once, or only after the move. Either way Kitchen holds the moved queue, stopped at
+30 s, and does not show Den's playback, also while Den still reports that it plays; Den holds an
+empty queue.
+
+- End-to-end: **possible with** a speaker that reports its stop only after it was told to stop,
+  for the late report.
+- Proven by: `test_queue_move.py::test_the_stop_of_the_source_shows_on_the_source_only`
+
+### MOVE-7 · Music added to the emptied queue starts from its beginning
+
+Kitchen played a track of its own for 30 s and was stopped. Den's music moves to Kitchen, so Den
+holds Kitchen's queue, emptied. A track added to it and played starts at 0 s, and Autoplay has
+nothing of Kitchen's track to follow up on.
+
+- End-to-end: **yes**.
+- Proven by: `test_queue_move.py::test_music_added_to_the_emptied_queue_starts_from_its_beginning`
+
+### MOVE-8 · A listener sees both queues complete from the first event of a move
+
+Den plays with repeat on, and Kitchen had shuffle on. A listener inside the server reads both
+players' queues at every queue event. At the first event that shows the swap, both queues already
+hold their final content, current track, repeat, shuffle and name.
+
+- End-to-end: **no**: it reads the server from the inside, at each event.
+- Proven by: `test_queue_move.py::test_a_listener_sees_both_queues_complete_at_the_first_event_of_a_move`
+
+### MOVE-9 · Each player names its own queue as its source after a move
+
+Den played its queue, and its music moves to Kitchen. Right after the move, Den names the queue it
+holds now as its source, not the queue that moved, and Kitchen names the moved queue. Clients see
+each source by the id of its player.
+
+- End-to-end: **yes**.
+- Proven by: `test_queue_move.py::test_each_player_names_its_own_queue_as_its_source_after_a_move`
