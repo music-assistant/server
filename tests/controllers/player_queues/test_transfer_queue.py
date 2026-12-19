@@ -398,16 +398,17 @@ def _playing_transfer(
 
 async def test_a_moved_queue_whose_current_item_is_gone_is_resumed_from_another_item() -> None:
     """
-    A moved queue whose current item was deleted is started by resume(), which picks the item.
+    A moved queue whose current item was deleted starts its remaining item from the start.
 
     The index the source's player had buffered describes the play on the source player, so
     the moved queue drops it.
     """
     fake = _shuffle_controller(source_shuffle_enabled=False)
     fake.play_index = AsyncMock()
-    fake.index_by_id = lambda queue_id, item_id: PlayerQueuesController.index_by_id(
-        cast("PlayerQueuesController", fake), queue_id, item_id
-    )
+    # the real resume (without its play action wrapper) picks the item and position to load
+    fake.resume = cast("Any", PlayerQueuesController.resume).__wrapped__.__get__(fake)
+    for name in ("index_by_id", "get_item", "queue_data_or_none"):
+        setattr(fake, name, getattr(PlayerQueuesController, name).__get__(fake))
     source_data = _queue_of(fake, "src")
     source_queue_id = source_data.queue.queue_id
     deleted = QueueItem.from_media_item(
@@ -429,8 +430,7 @@ async def test_a_moved_queue_whose_current_item_is_gone_is_resumed_from_another_
     )
 
     assert _queue_of(fake, "tgt").queue.index_in_buffer is None
-    fake.play_index.assert_not_awaited()
-    fake.resume.assert_awaited_once_with(source_queue_id)
+    fake.play_index.assert_awaited_once_with(source_queue_id, remaining.queue_item_id, 0, False)
 
 
 @pytest.mark.parametrize(
