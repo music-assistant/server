@@ -23,7 +23,7 @@ from two places:
   - a folder Music Assistant can see (`local`): the same machine or a mount
     of the directory. Streams are `LOCAL_FILE`, opened through
     `open_local_file`, which refuses anything that resolves outside the
-    folder (`open_real_path` of the Local files provider). Like Local
+    folder (`open_real_path` of `helpers/security.py`). Like Local
     files, such tracks can be analysed in the background.
   - a web server that serves the directory (`http`): streams are `HTTP`, at
     the base URL plus the percent-encoded song uri. That URL only goes into
@@ -39,8 +39,10 @@ fills in the folder.
 
 MPD knows songs by their uri and nothing else, so the other IDs are made from tags:
 
-- track: the song uri (`Artist/Album/01.flac`); a stream URL in a stored
-  playlist is a track with the URL as ID, streamed as is.
+- track: the song uri (`Artist/Album/01.flac`); an http(s) URL in a stored
+  playlist is a track with the URL as ID, streamed as is. Any other URL in a
+  playlist, such as `file:///etc/passwd`, is left out: streamed as is, it
+  would read a file outside the music directory.
 - album: album artist (else the first artist) and album name, each
   percent-encoded, joined by `/`. This is how MPD clients group albums;
   albums are not split by folder. A lookup finds the songs with the album
@@ -62,11 +64,19 @@ unchanged song is not written again. When `db_update` changes during a
 walk, the walk reports itself incomplete, so the sync removes nothing, and
 a new sync is planned.
 
+Listings that can be long (the database walk, finds and searches, playlists,
+folders) let other tasks run for every song they read, also for the songs a
+caller skips; finds and searches are fetched a page at a time, so a lookup
+reads on until it finds what it looks for.
+
 A second MPD connection waits in `idle` for `database` and
 `stored_playlist` changes and plans a sync of the media types that changed,
 `SYNC_DEBOUNCE` seconds later, so a running MPD update can settle. When
 that connection had to be opened again, a sync is planned too, as changes
-may have been missed.
+may have been missed, and the command connection is dropped, as it most
+likely broke as well. This connection sends no command before its `idle`:
+python-mpd2 can miss the loss of a connection that is lost right between a
+command and the idle that follows it, and would then wait forever.
 
 ## Pictures
 
@@ -86,6 +96,10 @@ delete it on MPD.
 
 ## Connection
 
+MPD accepts a client without the right password and only refuses its
+commands, so a new command connection reads `stats` first: a refusal
+reports a missing or wrong password.
+
 Commands go over one connection; when MPD closed it (its
 `connection_timeout`), the command opens a new one and is sent again once.
 A command without answer in `COMMAND_TIMEOUT` drops the connection, and
@@ -96,4 +110,5 @@ works, for the filter syntax and `window`.
 
 The tests in `tests/providers/mpd_library` run against a real MPD, started
 for each test on a copy of a small generated music directory with awkward
-names. They are skipped when MPD or ffmpeg is not installed.
+names. They are skipped when MPD or ffmpeg is not installed, except in CI
+(`CI` set), which installs both: there a missing one fails them.

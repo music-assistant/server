@@ -51,12 +51,14 @@
   "errors": {
     "connect_failed": "Unable to connect to MPD at {0}, check the address and port.",
     "password_refused": "MPD at {0} refused the password.",
+    "password_needed": "MPD at {0} needs a password to read its library.",
     "mpd_too_old": "MPD at {0} is version {1}, at least version {2} is needed.",
     "music_directory_not_absolute": "{0} is not an absolute path.",
     "music_directory_not_found": "The folder {0} does not exist.",
     "folder_not_allowed": "The folder {0} is not in a storage location you can use.",
     "song_not_in_music_directory": "The song {0} of the MPD database is not in {1}. Check that this is MPD's music directory.",
     "invalid_base_url": "{0} is not an http:// or https:// URL.",
-    "song_not_at_base_url": "The song {0} of the MPD database could not be fetched from {1}. Check that the web server serves MPD's music directory there."
+    "song_not_at_base_url": "The song {0} of the MPD database could not be fetched from {1}. Check that the web server serves MPD's music directory there.",
+    "songs_not_listed": "MPD at {0} refused to list its songs: {1}"
   }
 }

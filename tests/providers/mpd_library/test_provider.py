@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 from music_assistant_models.enums import MediaType, StreamType
@@ -19,7 +21,7 @@ from music_assistant.providers.mpd_library.constants import (
 )
 from music_assistant.providers.mpd_library.parsers import ALBUM_IMAGE_PREFIX
 
-from .conftest import MBID_ALBUM, add_provider
+from .conftest import MBID_ALBUM, _ffmpeg, add_provider
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -101,8 +103,40 @@ async def test_a_file_outside_the_music_directory_is_refused(
     outside.write_bytes(b"not for you")
     (mpd_server.music_directory / "escape.mp3").symlink_to(outside)
 
-    with pytest.raises(MediaNotFoundError):
+    with pytest.raises(MediaNotFoundError) as exc_info:
         await provider.open_local_file(str(mpd_server.music_directory / "escape.mp3"))
+    assert exc_info.value.translation_key == "path_outside_folder"
+    assert exc_info.value.translation_owner is None
+
+
+async def test_a_file_url_is_never_streamed(provider: MPDLibraryProvider) -> None:
+    """A file:// URL is no stream: it is looked up as a song of the database, and not found."""
+    with pytest.raises(MediaNotFoundError):
+        await provider.get_stream_details("file:///etc/passwd", MediaType.TRACK)
+    with pytest.raises(MediaNotFoundError):
+        await provider.get_track("file:///etc/passwd")
+
+
+async def test_an_artist_is_found_behind_many_longer_names(
+    provider: MPDLibraryProvider, mpd_server: MPDServer, tmp_path: Path
+) -> None:
+    """An artist without album artist tags is found even when many longer names contain it."""
+    # ordered before "Air/", so the search lists all of them first
+    decoy = tmp_path / "decoy.mp3"
+    _ffmpeg("-f", "lavfi", "-i", "sine=duration=1", "-metadata", "artist=Air Supply", str(decoy))
+    for index in range(12):
+        target = mpd_server.music_directory / f"A{index:02}/song.mp3"
+        target.parent.mkdir()
+        shutil.copy(decoy, target)
+    target = mpd_server.music_directory / "Air/song.mp3"
+    target.parent.mkdir()
+    _ffmpeg("-f", "lavfi", "-i", "sine=duration=1", "-metadata", "artist=Air", str(target))
+    await mpd_server.update()
+
+    with patch("music_assistant.providers.mpd_library.provider.SYNC_PAGE_SIZE", 5):
+        artist = await provider.get_artist("Air")
+
+    assert artist.name == "Air"
 
 
 async def test_a_song_streams_from_the_base_url(

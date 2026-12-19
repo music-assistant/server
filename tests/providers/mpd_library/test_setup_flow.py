@@ -168,3 +168,15 @@ async def test_the_password_is_checked(e2e_mass: MusicAssistant, mpd_server: MPD
     )
 
     assert right.step_id == "audio"
+
+
+@pytest.mark.parametrize("mpd_server", [{"password": "s3cret"}], indirect=True)
+async def test_a_missing_password_is_reported(
+    e2e_mass: MusicAssistant, mpd_server: MPDServer
+) -> None:
+    """A server that needs a password, set up without one, says so on the first step."""
+    step = await e2e_mass.config.setup_provider("mpd_library")
+    step = await _submit(e2e_mass, step, {CONF_HOST: "127.0.0.1", "port": mpd_server.port})
+
+    assert step.step_id == "user"
+    assert _error_keys(step) == {"base": "password_needed"}

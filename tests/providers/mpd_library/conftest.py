@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import shutil
 import socket
 import subprocess
@@ -142,11 +143,17 @@ class MPDServer:
 
 @pytest.fixture(scope="session")
 def music_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Return a music directory of tiny generated songs, made once per test run."""
-    if shutil.which("mpd") is None:
-        pytest.skip("MPD is not installed")
-    if shutil.which("ffmpeg") is None:
-        pytest.skip("ffmpeg is not installed")
+    """
+    Return a music directory of tiny generated songs, made once per test run.
+
+    Without MPD or ffmpeg the tests are skipped, except in CI, which installs both: there a
+    missing one fails the tests, so they can not be skipped unnoticed.
+    """
+    for program in ("mpd", "ffmpeg"):
+        if shutil.which(program) is None:
+            if os.environ.get("CI"):
+                pytest.fail(f"{program} is not installed")
+            pytest.skip(f"{program} is not installed")
     root = tmp_path_factory.mktemp("mpd_music")
     cover = root / COVER
     cover.parent.mkdir(parents=True)

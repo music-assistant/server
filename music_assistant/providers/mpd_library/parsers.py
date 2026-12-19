@@ -261,11 +261,14 @@ class SongParser:
 
 def is_stream_uri(uri: str) -> bool:
     """
-    Return whether a song uri is a stream URL rather than a file of the music directory.
+    Return whether a song uri is an http(s) stream URL rather than a file of the music directory.
+
+    Other URLs, such as file:// ones, are never streamed as they are: they would let a stored
+    playlist point outside the music directory.
 
     :param uri: The uri of the song.
     """
-    return "://" in uri
+    return uri.lower().startswith(("http://", "https://"))
 
 
 def album_id(song: dict[str, Any]) -> str | None:

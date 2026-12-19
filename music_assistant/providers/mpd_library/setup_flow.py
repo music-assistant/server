@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from aiohttp import ClientError, ClientTimeout
+from mpd import CommandError
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 from music_assistant_models.errors import MusicAssistantError
@@ -135,7 +136,7 @@ async def _ask_audio_access(session: SetupSession, setup_data: dict[str, Any]) -
 
     :param session: The setup session driving the flow.
     :param setup_data: The values collected so far, updated in place.
-    :raises SetupFlowError: If MPD can no longer be reached.
+    :raises SetupFlowError: If MPD can no longer be reached or refuses to list its songs.
     """
     errors: dict[str, str | SetupFlowError] | None = None
     while True:
@@ -149,6 +150,12 @@ async def _ask_audio_access(session: SetupSession, setup_data: dict[str, Any]) -
             songs = await connection.command("find", ALL_SONGS_FILTER, "window", "0:1")
         except MusicAssistantError as err:
             raise _flow_error(err) from err
+        except CommandError as err:
+            raise SetupFlowError(
+                f"MPD at {connection.address} refused to list its songs: {err}",
+                translation_key="songs_not_listed",
+                translation_args=[connection.address, str(err)],
+            ) from err
         finally:
             connection.close()
         # an empty database (not scanned yet) has no song to check the access with

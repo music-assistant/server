@@ -195,9 +195,10 @@ jobs:
     steps:
       # git must be present before checkout, or it degrades to a REST tarball download;
       # build-essential is needed to build aiolibdatachannel from its git source;
-      # curl, gpg and gpg-agent are needed by the codecov action
+      # curl, gpg and gpg-agent are needed by the codecov action;
+      # mpd is the server the tests of the mpd_library provider run against
       - name: Install build tools
-        run: apt-get update && apt-get install -y --no-install-recommends git build-essential curl gpg gpg-agent
+        run: apt-get update && apt-get install -y --no-install-recommends git build-essential curl gpg gpg-agent mpd
       - name: Check out code from GitHub
         uses: actions/checkout@v7.0.1
         with:

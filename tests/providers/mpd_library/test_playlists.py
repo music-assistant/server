@@ -45,12 +45,25 @@ async def test_a_stored_playlist_lists_songs_and_stream_urls(
     assert [(playlist.item_id, playlist.is_editable) for playlist in playlists] == [("Mix", True)]
     assert (await provider.get_playlist("Mix")).name == "Mix"
     assert [track.item_id for track in tracks] == [SECOND, RADIO, FIRST]
+    assert tracks[0].position == 1
     assert tracks[0].name == "Second"
     assert await provider.get_playlist_tracks("Mix", page=1) == []
     with pytest.raises(MediaNotFoundError):
         await provider.get_playlist("Missing")
     with pytest.raises(MediaNotFoundError):
         await provider.get_playlist_tracks("Missing")
+
+
+async def test_file_urls_in_a_playlist_are_left_out(
+    provider: MPDLibraryProvider, mpd_server: MPDServer
+) -> None:
+    """A file:// URL in a stored playlist is not listed, so it can not be played."""
+    playlist_file = mpd_server.music_directory.parent / "playlists" / "Local.m3u"
+    playlist_file.write_text(f"{FIRST}\nfile:///etc/passwd\n{RADIO}\n")
+
+    tracks = await provider.get_playlist_tracks("Local")
+
+    assert [(track.item_id, track.position) for track in tracks] == [(FIRST, 1), (RADIO, 3)]
 
 
 async def test_a_playlist_is_created_and_edited(provider: MPDLibraryProvider) -> None:

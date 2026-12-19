@@ -119,8 +119,14 @@ class MPDLibraryConnection:
         while True:
             client: MPDClient | None = None
             try:
-                client = await self._open_client()
+                # no command before the idle: python-mpd2 can miss the loss of a connection
+                # that is lost right between a command and the idle that follows it
+                client = await self._open_client(for_commands=False)
                 if reconnect:
+                    # what broke this connection (a restart of MPD, the network) most likely
+                    # broke the command connection too: open a new one with the next command
+                    # rather than find out by failing it
+                    self.close()
                     await on_change([])
                 reconnect = True
                 async for changed in client.idle(subsystems):
@@ -150,11 +156,13 @@ class MPDLibraryConnection:
                     raise ProviderUnavailableError(msg) from err
             return self._client
 
-    async def _open_client(self) -> MPDClient:
+    async def _open_client(self, for_commands: bool = True) -> MPDClient:
         """
         Open and authenticate a new client.
 
-        :raises LoginFailed: If the server refuses the password.
+        :param for_commands: Whether the client sends commands, rather than only waiting in
+            idle; it is then checked to be allowed to read the library.
+        :raises LoginFailed: If the server refuses the password, or needs one that is not set.
         :raises SetupFailedError: If the server is too old.
         """
         client = MPDClient()
@@ -164,12 +172,22 @@ class MPDLibraryConnection:
                 if self.password:
                     await client.password(self.password)
                 self._check_version(client.mpd_version)
-                # binarylimit came with MPD 0.22.4; older servers send smaller chunks
-                with contextlib.suppress(CommandError):
-                    await client.binarylimit(BINARY_LIMIT)
+                if for_commands:
+                    # MPD accepts a client without (the right) password, and refuses its reads
+                    await client.stats()
+                    # binarylimit came with MPD 0.22.4; older servers send smaller chunks
+                    with contextlib.suppress(CommandError):
+                        await client.binarylimit(BINARY_LIMIT)
         except CommandError as err:
             client.disconnect()
             if err.errno in (FailureResponseCode.PASSWORD, FailureResponseCode.PERMISSION):
+                if not self.password:
+                    raise LoginFailed(
+                        f"MPD at {self.address} needs a password",
+                        translation_key="password_needed",
+                        translation_args=[self.address],
+                        translation_owner=TRANSLATION_OWNER,
+                    ) from err
                 raise LoginFailed(
                     f"MPD at {self.address} refused the password",
                     translation_key="password_refused",

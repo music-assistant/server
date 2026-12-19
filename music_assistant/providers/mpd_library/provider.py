@@ -31,8 +31,8 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import CONF_PASSWORD, CONF_PORT
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.process import open_in_thread
+from music_assistant.helpers.security import open_real_path
 from music_assistant.models.music_provider import MusicProvider
-from music_assistant.providers.filesystem_local.helpers import open_real_path
 
 from .connection import MPDLibraryConnection
 from .constants import (
@@ -203,7 +203,10 @@ class MPDLibraryProvider(MusicProvider):
 
         :param prov_album_id: The provider id of the album.
         """
-        tracks = [self._parser.track(song) for song in await self._album_songs(prov_album_id)]
+        tracks: list[Track] = []
+        for song in await self._album_songs(prov_album_id):
+            await asyncio.sleep(0)
+            tracks.append(self._parser.track(song))
         return sorted(tracks, key=lambda track: (track.disc_number, track.track_number, track.name))
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
@@ -224,6 +227,7 @@ class MPDLibraryProvider(MusicProvider):
         """
         albums: dict[str, Album] = {}
         for song in await self._artist_songs(prov_artist_id):
+            await asyncio.sleep(0)
             prov_album_id = album_id(song)
             if prov_album_id is None or prov_album_id in albums:
                 continue
@@ -258,6 +262,12 @@ class MPDLibraryProvider(MusicProvider):
             raise
         tracks: list[Track] = []
         for position, entry in enumerate(entries, 1):
+            await asyncio.sleep(0)
+            uri = str(entry.get("file", ""))
+            if "://" in uri and not is_stream_uri(uri):
+                # e.g. a file:// URL, which could name a file outside the music directory
+                self.logger.debug("Skipping %s of playlist %s", uri, prov_playlist_id)
+                continue
             try:
                 track = self._parser.track(entry)
             except (MusicAssistantError, ValueError, KeyError) as err:
@@ -267,8 +277,6 @@ class MPDLibraryProvider(MusicProvider):
                 continue
             track.position = position
             tracks.append(track)
-            if position % 100 == 0:
-                await asyncio.sleep(0)
         return tracks
 
     async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
@@ -454,6 +462,7 @@ class MPDLibraryProvider(MusicProvider):
         if MediaType.ALBUM in media_types:
             albums: dict[str, Album] = {}
             for song in await self._search(tag_contains("album", query), limit * 20):
+                await asyncio.sleep(0)
                 prov_album_id = album_id(song)
                 if prov_album_id and prov_album_id not in albums and len(albums) < limit:
                     if album := self._parser.album(song):
@@ -502,17 +511,8 @@ class MPDLibraryProvider(MusicProvider):
         :param media_type: The media type the walk is for.
         """
         db_update_before = (await self._connection.command("stats")).get("db_update")
-        offset = 0
-        while True:
-            window = f"{offset}:{offset + SYNC_PAGE_SIZE}"
-            page = await self._connection.command("find", ALL_SONGS_FILTER, "window", window)
-            for song in page:
-                if "file" in song:
-                    yield song
-            if len(page) < SYNC_PAGE_SIZE:
-                break
-            offset += SYNC_PAGE_SIZE
-            await asyncio.sleep(0)
+        async for song in self._paged_songs("find", ALL_SONGS_FILTER):
+            yield song
         db_update_after = (await self._connection.command("stats")).get("db_update")
         if db_update_after != db_update_before:
             self.report_skipped_sync_item(
@@ -521,6 +521,26 @@ class MPDLibraryProvider(MusicProvider):
             self._schedule_sync([media_type])
         else:
             self._synced_db_update = db_update_after
+
+    async def _paged_songs(self, command: str, expression: str) -> AsyncGenerator[dict[str, Any]]:
+        """
+        Return the songs a find or search matches, fetching them a page at a time.
+
+        :param command: "find" (exact, case matters) or "search" (case ignored).
+        :param expression: The filter expression.
+        """
+        offset = 0
+        while True:
+            window = f"{offset}:{offset + SYNC_PAGE_SIZE}"
+            page = await self._connection.command(command, expression, "window", window)
+            for song in page:
+                # a caller may skip most songs: let other tasks run for each one
+                await asyncio.sleep(0)
+                if "file" in song:
+                    yield song
+            if len(page) < SYNC_PAGE_SIZE:
+                return
+            offset += SYNC_PAGE_SIZE
 
     async def _get_song(self, uri: str) -> dict[str, Any]:
         """
@@ -540,8 +560,12 @@ class MPDLibraryProvider(MusicProvider):
         :param prov_album_id: The provider id of the album.
         """
         _artist, album_name = split_album_id(prov_album_id)
-        songs = await self._connection.command("find", tag_equals("album", album_name))
-        return [song for song in songs if album_id(song) == prov_album_id]
+        songs: list[dict[str, Any]] = []
+        # a common album name ("Greatest Hits") matches many albums
+        async for song in self._paged_songs("find", tag_equals("album", album_name)):
+            if album_id(song) == prov_album_id:
+                songs.append(song)
+        return songs
 
     async def _artist_songs(self, name: str, limit: int | None = None) -> list[dict[str, Any]]:
         """
@@ -557,11 +581,10 @@ class MPDLibraryProvider(MusicProvider):
             ("find", tag_equals("albumartist", name)),
             ("search", tag_contains("artist", name)),
         ):
-            args: list[str] = [expression]
-            if limit is not None:
-                args += ["window", f"0:{limit * 10}"]
-            for song in await self._connection.command(command, *args):
-                if "file" not in song or song["file"] in songs:
+            # a short name ("Air") is part of many others ("Air Supply"): page through all
+            # matches until the artist is found, not only the first few
+            async for song in self._paged_songs(command, expression):
+                if song["file"] in songs:
                     continue
                 track = self._parser.track(song)
                 album_artists = track.album.artists if isinstance(track.album, Album) else []
@@ -592,6 +615,7 @@ class MPDLibraryProvider(MusicProvider):
         artists: dict[str, Artist] = {}
         for tag in ("albumartist", "artist"):
             for song in await self._search(tag_contains(tag, query), limit * 20):
+                await asyncio.sleep(0)
                 track = self._parser.track(song)
                 album_artists = track.album.artists if isinstance(track.album, Album) else []
                 for artist in (*album_artists, *track.artists):
@@ -626,6 +650,7 @@ class MPDLibraryProvider(MusicProvider):
             raise
         items: list[MediaItemType | ItemMapping | BrowseFolder] = []
         for entry in entries:
+            await asyncio.sleep(0)
             if "directory" in entry:
                 folder = str(entry["directory"])
                 items.append(

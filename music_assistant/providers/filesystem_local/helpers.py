@@ -12,18 +12,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from music_assistant_models.errors import MediaNotFoundError
-
+from music_assistant.helpers import security
 from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.external_ids import is_valid_isrc
 from music_assistant.helpers.json import make_utf8_safe
-from music_assistant.helpers.security import is_safe_path, real_path_of_fd
+from music_assistant.helpers.security import is_safe_path
 from music_assistant.helpers.util import disc_folder_number, has_disc_marker, try_parse_int
 
 from .constants import IMAGE_EXTENSIONS, METADATA_IMAGE_STEMS, NFO_FILENAMES
 
+# the owner of the strings of this provider's path errors, which keep their translations
+_TRANSLATION_OWNER = "provider.filesystem_local"
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+    from music_assistant_models.errors import MediaNotFoundError
 
     from music_assistant.helpers.tags import AudioTags
 
@@ -585,8 +589,7 @@ def check_real_path(real_base_path: str, path: str) -> None:
     :param path: The absolute path to check.
     :raises MediaNotFoundError: If the path lies outside the folder.
     """
-    if not is_safe_path(os.path.realpath(path), real_base_path):
-        raise _path_outside_folder(path)
+    security.check_real_path(real_base_path, path, _TRANSLATION_OWNER)
 
 
 def open_real_path(real_base_path: str, path: str, flags: int = os.O_RDONLY) -> int:
@@ -601,21 +604,7 @@ def open_real_path(real_base_path: str, path: str, flags: int = os.O_RDONLY) -> 
     :param flags: The flags for os.open, e.g. with os.O_DIRECTORY to list a folder.
     :raises MediaNotFoundError: If the path lies outside the folder.
     """
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        # a path leading outside is refused as such, also when its target can not be opened
-        check_real_path(real_base_path, path)
-        raise
-    try:
-        inside = is_safe_path(real_path_of_fd(fd), real_base_path)
-    except BaseException:
-        os.close(fd)
-        raise
-    if not inside:
-        os.close(fd)
-        raise _path_outside_folder(path)
-    return fd
+    return security.open_real_path(real_base_path, path, flags, _TRANSLATION_OWNER)
 
 
 def recursive_iter(
@@ -912,9 +901,4 @@ def _path_outside_folder(path: str) -> MediaNotFoundError:
 
     :param path: The path as requested, or its absolute form; never where a symlink in it leads.
     """
-    return MediaNotFoundError(
-        f"{path} lies outside the folder of this source",
-        translation_key="path_outside_folder",
-        translation_owner="provider.filesystem_local",
-        translation_args=[path],
-    )
+    return security.path_outside_folder_error(path, _TRANSLATION_OWNER)

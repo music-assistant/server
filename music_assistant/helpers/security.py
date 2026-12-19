@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from music_assistant_models.errors import MediaNotFoundError
+
 from music_assistant.constants import ENCRYPT_SUFFIX
 
 
@@ -48,6 +50,74 @@ def real_path_of_fd(fd: int) -> str:
         # 1024 is MAXPATHLEN, the buffer size F_GETPATH writes the path into
         return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
     return str(Path(f"/proc/self/fd/{fd}").readlink())
+
+
+def check_real_path(real_base_path: str, path: str, translation_owner: str | None = None) -> None:
+    """
+    Raise when a path, with its symlinks resolved, lies outside a folder. NOT async friendly.
+
+    :param real_base_path: The folder, with its symlinks resolved.
+    :param path: The absolute path to check.
+    :param translation_owner: The namespace whose strings explain the refusal, None for the
+        common ones.
+    :raises MediaNotFoundError: If the path lies outside the folder.
+    """
+    if not is_safe_path(os.path.realpath(path), real_base_path):
+        raise path_outside_folder_error(path, translation_owner)
+
+
+def open_real_path(
+    real_base_path: str,
+    path: str,
+    flags: int = os.O_RDONLY,
+    translation_owner: str | None = None,
+) -> int:
+    """
+    Open a path for reading like os.open, if it really lies inside a folder. NOT async friendly.
+
+    The check runs on the file that was opened, so reading through the returned descriptor
+    reads that file, also when the path changes afterwards. The caller closes it.
+
+    :param real_base_path: The folder, with its symlinks resolved.
+    :param path: The absolute path to open.
+    :param flags: The flags for os.open, e.g. with os.O_DIRECTORY to list a folder.
+    :param translation_owner: The namespace whose strings explain a refusal, None for the
+        common ones.
+    :raises MediaNotFoundError: If the path lies outside the folder.
+    """
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        # a path leading outside is refused as such, also when its target can not be opened
+        check_real_path(real_base_path, path, translation_owner)
+        raise
+    try:
+        inside = is_safe_path(real_path_of_fd(fd), real_base_path)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not inside:
+        os.close(fd)
+        raise path_outside_folder_error(path, translation_owner)
+    return fd
+
+
+def path_outside_folder_error(
+    path: str, translation_owner: str | None = None
+) -> MediaNotFoundError:
+    """
+    Return the error for a path a source refuses to read because it lies outside its folder.
+
+    :param path: The path as requested, or its absolute form; never where a symlink in it leads.
+    :param translation_owner: The namespace whose strings explain the refusal, None for the
+        common ones.
+    """
+    return MediaNotFoundError(
+        f"{path} lies outside the folder of this source",
+        translation_key="path_outside_folder",
+        translation_owner=translation_owner,
+        translation_args=[path],
+    )
 
 
 def has_control_chars(value: str) -> bool:
