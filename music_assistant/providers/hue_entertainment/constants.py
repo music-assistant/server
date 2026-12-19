@@ -10,6 +10,8 @@ CONF_BACKEND: Final[str] = "backend"
 CONF_ZIGBEE_NAME: Final[str] = "zigbee_name"
 # the ZHA lamps as "<ieee>/<zones>" strings, in the order of their channels
 CONF_ZIGBEE_LIGHTS: Final[str] = "zigbee_lights"
+# websocket URL of the Hue entertainment extension in Zigbee2MQTT
+CONF_Z2M_URL: Final[str] = "z2m_url"
 CONF_BRIDGE_HOST: Final[str] = "bridge_host"
 CONF_BRIDGE_ID: Final[str] = "bridge_id"
 CONF_ACTION_PAIR: Final[str] = "pair"
@@ -22,6 +24,9 @@ CONF_HUE_LATENCY_MS: Final[str] = "hue_latency_ms"
 # Where the lights are streamed to; an instance without a stored backend uses the Hue bridge.
 BACKEND_HUE_BRIDGE: Final[str] = "hue_bridge"
 BACKEND_ZHA: Final[str] = "zha"
+BACKEND_ZIGBEE2MQTT: Final[str] = "zigbee2mqtt"
+# the backends that stream straight to Hue lamps over Zigbee, without a Hue bridge
+ZIGBEE_BACKENDS: Final[tuple[str, ...]] = (BACKEND_ZHA, BACKEND_ZIGBEE2MQTT)
 
 # Visualization modes; first entry is the default. Used to build the config
 # options and to migrate away orphaned stored values from older versions.

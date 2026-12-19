@@ -635,3 +635,40 @@ async def test_close_restores_the_lamps_and_frees_the_stream(
     assert session.restored
     assert not target.is_streaming
     assert ZigbeeTarget._holder is None
+
+
+async def test_zigbee2mqtt_target_uses_its_own_lookup(zigbee: FakeZigbee) -> None:
+    """A target with its own lookup streams where it says, and names Zigbee2MQTT."""
+    calls: list[Any] = []
+
+    async def lookup(mass: Any) -> tuple[str, dict[str, ZhaDevice]]:
+        calls.append(mass)
+        return "ws://192.168.1.37:9999", {"aa": ZhaDevice(0xCFC0, "Leds de Cuisine")}
+
+    provider: Any = SimpleNamespace(mass="mass", instance_id="hue_entertainment--z2m")
+    target = ZigbeeTarget(provider, [("aa", 1)], "Cuisine", network="Zigbee2MQTT", lookup=lookup)
+    zigbee.targets.append(target)
+
+    await target.start()
+
+    assert calls == ["mass"]
+    assert zigbee.info_calls == 0
+    (session,) = zigbee.sessions
+    assert session.url == "ws://192.168.1.37:9999"
+    assert session.lights == [ZigbeeLight(0, "aa", 0xCFC0, "Leds de Cuisine", 0)]
+    assert target.product_name == "Hue Lights (Zigbee2MQTT)"
+
+
+async def test_zigbee2mqtt_target_without_its_lamps_names_the_network(
+    zigbee: FakeZigbee,
+) -> None:
+    """When none of the lamps is listed, the error names Zigbee2MQTT."""
+
+    async def lookup(_mass: Any) -> tuple[str, dict[str, ZhaDevice]]:
+        return "ws://192.168.1.37:9999", {}
+
+    target = ZigbeeTarget(_provider(), [("aa", 1)], "Cuisine", network="Zigbee2MQTT", lookup=lookup)
+    zigbee.targets.append(target)
+
+    with pytest.raises(TargetUnavailableError, match="in Zigbee2MQTT"):
+        await target.start()
