@@ -61,9 +61,9 @@ class SmartPlaylistEvaluator(SourceEvaluator):
         if rules.source_uris or rules.source_folder_paths:
             tracks = await self._evaluate_sources(rules, user_provider_filter)
             if rules.preserve_source_order:
-                return self._deduplicate_tracks(tracks)
+                return await self._deduplicate_tracks(tracks)
             random.shuffle(tracks)
-            return self._deduplicate_tracks(tracks)[: rules.limit]
+            return (await self._deduplicate_tracks(tracks))[: rules.limit]
         if seed_uris:
             # Seed mode: a similar-tracks pool derived from the seeds is the exclusive source.
             # artist_ids, album_ids and folder_paths are ignored per design.
@@ -129,7 +129,7 @@ class SmartPlaylistEvaluator(SourceEvaluator):
         if rules.exclude_favorites:
             tracks = await with_user_favorites(self.mass, get_current_user(), tracks)
             tracks = [track for track in tracks if track.favorite is not True]
-        tracks = self._deduplicate_tracks(tracks)
+        tracks = await self._deduplicate_tracks(tracks)
         random.shuffle(tracks)
         return tracks[: rules.limit]
 
