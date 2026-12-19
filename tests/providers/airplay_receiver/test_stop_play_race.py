@@ -22,8 +22,8 @@ def provider() -> MagicMock:
     use_queue_id_binding(mock.mass.player_queues)
     daemon = MagicMock()
     daemon.first_volume_event_received = False
-    # queue_id == player_id in MA: the stop and the follow-up play target the same
-    # player, which is the same-player reconnect scenario the race can actually break.
+    # the stop and the follow-up play target the same player, which is the same-player
+    # reconnect scenario the race can actually break.
     daemon.player_id = "player1"
     daemon.in_use_by_player = "player1"
     daemon.active_player_id = "player1"

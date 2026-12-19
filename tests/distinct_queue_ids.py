@@ -1,12 +1,10 @@
 """
-The ``--distinct-queue-ids`` test mode: the queue of a player gets an id of its own.
+Two detectors that watch, in every test, where queue and player ids end up.
 
 Code that goes from a queue to its player or back maps the id through the binding of the queue
-controller (``queue_id_for``, ``player_id_for``). While the queue controller gives no queue an id
-of its own, the binding returns the id it is given, so a place that skips it, or maps the wrong
-way, works and passes every test. This mode turns that on (``_mint_queue_ids``): a player that
-registers gets a queue id like ``mq_0123456789abcdef``, linked to it in the config as on a server
-that has it on, and two detectors watch where the ids end up:
+controller (``queue_id_for``, ``player_id_for``). A queue has an id of its own, like
+``mq_0123456789abcdef``, so a place that skips the binding, or maps the wrong way, passes a queue
+id where a player id belongs, or the other way round. The detectors catch that:
 
 - A key shaped like a queue id in the player registry or the player locks of the players
   controller is a queue id used as a player id. The test fails at teardown, with the stack of
@@ -20,14 +18,19 @@ that has it on, and two detectors watch where the ids end up:
 
 The summary at the end of the run lists the hits of both detectors by place.
 
-The ids differ for a player that registered through the players controller (on a real server),
-and for one a test gave a queue id itself (``bind_queue_id`` in ``tests/common.py``, which a test
-that builds a queue by hand calls before it builds the queue). Any other player keeps its id as
-the id of its queue.
+The ids differ for a player that registered through the players controller (as on a real
+server), and for one a test gave a queue id itself (``bind_queue_id`` in ``tests/common.py``, which
+a test that builds a queue by hand calls before it builds the queue). Any other id passes the
+binding unchanged.
 
-The mode sees a crossing only when a test reaches it with an id that came from the binding. Code
-that is tested with a mocked players controller alone, or with ids the test wrote out itself, is
-not checked by it.
+The detectors see a crossing only when a test reaches it with an id that came from the binding.
+Code that is tested with a mocked players controller alone, or with ids the test wrote out
+itself, is not checked by them.
+
+For a test that builds a players controller by hand this means two things. The first detector
+goes by the shape of a key alone, so no player of a test has an id of ``mq_`` and 16 hex
+characters. And the controller keeps a watched copy of the dict a test gives it as its player
+registry or player locks, so a test adds to ``controller._players``, not to the dict it gave.
 """
 
 from __future__ import annotations
@@ -71,7 +74,7 @@ _PASS_THROUGH = (
 _COROUTINE_ORIGIN_DEPTH = 16
 # answers for any id whether a player has it, so asking it about a queue id is no mistake
 _RESOLVE_PLAYER_ID = PlayerController.resolve_player_id.__code__
-# taken here, before the mode puts its own check on the class
+# taken here, before the plugin puts its own check on the class
 _HOLDS_PLAYER_LOCK = PlayerController.holds_player_lock
 _REGISTRY_HITS = "distinct_queue_ids_registry_hits"
 _LOOKUP_HITS = "distinct_queue_ids_lookup_hits"
@@ -143,10 +146,10 @@ def watch_queue_lookups(queues: Any, hits: QueueIdHits) -> None:
 
 
 class DistinctQueueIdsPlugin:
-    """Runs the test session with distinct queue ids and both detectors."""
+    """Runs the test session with both detectors."""
 
     def __init__(self) -> None:
-        """Prepare the mode; it is installed when pytest configures the plugin."""
+        """Prepare the detectors; they are installed when pytest configures the plugin."""
         self._hits = QueueIdHits()
         self._patches = pytest.MonkeyPatch()
         self._origin_depth = 0
@@ -157,11 +160,10 @@ class DistinctQueueIdsPlugin:
         self._lookups_by_tests = 0
 
     def pytest_configure(self, config: pytest.Config) -> None:
-        """Give queues ids of their own, and watch the registries of every controller from now on."""
+        """Watch the registries of every controller from now on."""
         hits = self._hits
         self._origin_depth = sys.get_coroutine_origin_tracking_depth()
         sys.set_coroutine_origin_tracking_depth(max(self._origin_depth, _COROUTINE_ORIGIN_DEPTH))
-        self._patches.setattr(PlayerQueuesController, "_mint_queue_ids", True)
         # on the class, so a controller that a test builds around its constructor, or whose
         # registry a test replaces, is watched like one of a server
         on_player_key, on_lock_key = _player_key_watchers(hits)
@@ -182,7 +184,7 @@ class DistinctQueueIdsPlugin:
         )
 
     def pytest_unconfigure(self, config: pytest.Config) -> None:
-        """Take the queue ids and the watchers off the controllers again."""
+        """Take the watchers off the controllers again."""
         self._patches.undo()
         sys.set_coroutine_origin_tracking_depth(self._origin_depth)
 

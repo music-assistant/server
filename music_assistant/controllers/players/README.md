@@ -464,9 +464,9 @@ player (`enabled`), the values of the entries it declares, the audio settings of
 the controller stores about its device (MAC addresses, identifiers, the protocol it rides on) and
 its setup data.
 DSP settings stay per player under `player_dsp/{player_id}`. Queue settings are kept under
-`player_queues/{queue_id}`, the id of the player's queue, which is the player id unless the queue
-has an id of its own (see the queue controller's README). A player id that is not minted can also
-be the id of one of its protocols; both records then have that id.
+`player_queues/{queue_id}`, the id of the player's queue (see the queue controller's README). A
+player id that is not minted can also be the id of one of its protocols; both records then have
+that id.
 
 The edge lives on the protocol record and nowhere else: a player finds its protocols through the
 records that name it.

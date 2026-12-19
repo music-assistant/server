@@ -8,8 +8,8 @@ queue; off, the owner's queue plays it. The real queue and players controllers h
 only the media lookup, the member change and what a device plays are stubbed. A request that
 ends up on the owner's queue needs access to the owner as well.
 
-The queue of a player has the id of the player; the protocols of the players have ids of
-their own, so a request that ends up on a protocol id instead of a player id fails.
+The queue of each player has an id of its own, and so have the protocols of the players, so
+a request that ends up on a protocol id instead of a player id fails.
 """
 
 from __future__ import annotations
