@@ -4853,8 +4853,13 @@ class StreamsAudio:
                         # what it delivers
                         and (ffmpeg_seek_position or not requested_seek_position)
                     ):
+                        remembered_length = lookup_result(length_lookup)
                         audio_buffer.source_duration = measured_or_reported_length(
-                            lookup_result(length_lookup), reported_source_length(ffmpeg_proc)
+                            remembered_length, reported_source_length(ffmpeg_proc)
+                        )
+                        audio_buffer.source_duration_exact = (
+                            audio_buffer.source_duration is not None
+                            and audio_buffer.source_duration == remembered_length
                         )
                     logger.debug(
                         "First chunk received after %.2f seconds (codec detected: %s)",

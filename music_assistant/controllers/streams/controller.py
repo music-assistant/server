@@ -456,6 +456,7 @@ class StreamsController(CoreController):
         """
         if (buffer := streamdetails.buffer) is not None:
             buffer.source_duration = seconds
+            buffer.source_duration_exact = True
 
     def is_smart_fades_active(self, queue: PlayerQueue) -> bool:
         """Return whether the queue's effective crossfade mode is smart crossfade."""
@@ -2176,12 +2177,17 @@ class StreamsController(CoreController):
         file = self._file_streams.get(url_player_id, key)
         if file is None and not from_first_byte:
             file = self._file_streams.get(url_player_id, key, any_start=True)
-        if file is not None and file.output_format.content_type != plan.output_format.content_type:
+        if file is not None and (
             # a url names the codec of its file: the item was fetched in another one before,
             # by a url that was made for another item at its position or before it was loaded
-            file.close()
+            file.output_format.content_type != plan.output_format.content_type
+            # a probe settles nothing: the first request for the audio from the first byte
+            # declares the length from what is known by then
+            or (request.method == "GET" and from_first_byte and not file.fetched)
+        ):
+            self._file_streams.discard(url_player_id, file)
             file = None
-        requested_again = file is not None
+        requested_again = file is not None and file.fetched
         if file is None:
             frames, mix = self._declared_length(
                 request,
@@ -2203,6 +2209,8 @@ class StreamsController(CoreController):
             )
             file.mix = mix
             self._file_streams.add(url_player_id, key, file)
+        if request.method == "GET":
+            file.fetched = True
         if file.mix is not None and (max_size := file.mix.max_size) is not None:
             # what the mixes left of the track is known before a request reaches its end
             file.end_at(file.offset_of(max_size))

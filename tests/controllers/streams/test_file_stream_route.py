@@ -299,6 +299,55 @@ async def test_a_head_or_refused_request_again_is_no_resume_or_seek(rig: SingleI
 
 
 @pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_probe_leaves_the_length_to_the_first_request_for_the_audio(
+    rig: SingleItemRig,
+) -> None:
+    """A track decoded after a probe is declared at its exact length, so nothing is filled up."""
+    require_complete_files(rig)
+    rig.pcm = rig.pcm[: round(11.6 * BYTES_PER_SECOND)]
+    _play(rig, rig.queue_item)
+
+    # nothing is decoded yet, so the probe gets the duration plus a second
+    head, _ = await rig.fetch(method="HEAD")
+    await rig.decode()
+    resp, body = await rig.fetch()
+    await asyncio.sleep(0)
+
+    assert head.content_length == HEADER_SIZE + 13 * BYTES_PER_SECOND
+    assert resp.content_length == len(body) == HEADER_SIZE + len(rig.pcm)
+    assert body[HEADER_SIZE:] == rig.pcm
+    assert rig.file.audio_end is None
+    # the first request for the audio is no resume or seek
+    rig.player.on_file_requested_again.assert_not_called()
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
+async def test_a_first_request_for_another_part_keeps_the_size_a_probe_told(
+    rig: SingleItemRig,
+) -> None:
+    """A player that asks for a part after a probe counts on the size the probe told it."""
+    require_complete_files(rig)
+    rig.pcm = rig.pcm[: round(11.6 * BYTES_PER_SECOND)]
+    _play(rig, rig.queue_item)
+    declared = HEADER_SIZE + 13 * BYTES_PER_SECOND
+    start = HEADER_SIZE + 6 * BYTES_PER_SECOND
+
+    head, _ = await rig.fetch(method="HEAD")
+    await rig.decode()
+    resp, part = await rig.fetch(f"bytes={start}-")
+    await asyncio.sleep(0)
+    # a probe is no request for the audio, so this one is no resume or seek
+    rig.player.on_file_requested_again.assert_not_called()
+    whole, _ = await rig.fetch()
+    await asyncio.sleep(0)
+
+    assert head.content_length == whole.content_length == declared
+    assert resp.headers["Content-Range"] == f"bytes {start}-{declared - 1}/{declared}"
+    assert part == rig.pcm[start - HEADER_SIZE :] + bytes(declared - HEADER_SIZE - len(rig.pcm))
+    rig.player.on_file_requested_again.assert_called_once_with()
+
+
+@pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_file_asked_under_a_group_id_outlives_a_change_of_its_leader(
     rig: SingleItemRig,
 ) -> None:
@@ -382,6 +431,19 @@ async def test_a_player_that_does_not_fetch_files_keeps_its_stream(rig: SingleIt
     assert "Content-Range" not in resp.headers
 
 
+async def _fetch_and_leave(rig: SingleItemRig) -> web.StreamResponse:
+    """
+    Let the player ask for the file from its first byte and hang up at once.
+
+    That request settles the length the file declares.
+
+    :param rig: The rig.
+    """
+    request, download = rig.request()
+    download.hang_up()
+    return await StreamsController.serve_queue_item_stream(rig.ctrl, request)
+
+
 @pytest.mark.usefixtures("passthrough_encoder")
 async def test_a_track_that_ends_short_of_its_declared_length(rig: SingleItemRig) -> None:
     """The body ends where the audio ends, and from then on the file has its real size."""
@@ -391,11 +453,11 @@ async def test_a_track_that_ends_short_of_its_declared_length(rig: SingleItemRig
     declared = HEADER_SIZE + 13 * BYTES_PER_SECOND
     real = HEADER_SIZE + len(rig.pcm)
 
-    head, _ = await rig.fetch(method="HEAD")
+    first = await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     resp, body = await rig.fetch()
 
-    assert head.content_length == resp.content_length == declared
+    assert first.content_length == resp.content_length == declared
     assert len(body) == real
     assert body[HEADER_SIZE:] == rig.pcm
     # no silence was added, so the connection is closed on the missing rest
@@ -439,7 +501,7 @@ async def _short_track(rig: SingleItemRig) -> tuple[int, int]:
     rig.pcm = rig.pcm[: round(11.6 * BYTES_PER_SECOND)]
     # not decoded to its end yet, so the file declares the duration plus a second
     await rig.decode(finished=False)
-    await rig.fetch(method="HEAD")
+    await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     return HEADER_SIZE + 13 * BYTES_PER_SECOND, HEADER_SIZE + len(rig.pcm)
 
@@ -542,11 +604,11 @@ async def test_a_file_that_misses_too_much_is_not_filled_up() -> None:
     declared = HEADER_SIZE + (13 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
     real = HEADER_SIZE + len(rig.pcm)
 
-    head, _ = await rig.fetch(method="HEAD")
+    first = await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     resp, body = await rig.fetch()
 
-    assert head.content_length == resp.content_length == declared
+    assert first.content_length == resp.content_length == declared
     assert body[HEADER_SIZE:] == rig.pcm
     assert rig.file.audio_end is None
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
@@ -563,7 +625,7 @@ async def test_a_file_that_misses_the_most_it_is_filled_up_with() -> None:
     declared = HEADER_SIZE + (12 + MAX_FILL_SECONDS) * BYTES_PER_SECOND
     real = HEADER_SIZE + len(rig.pcm)
 
-    await rig.fetch(method="HEAD")
+    await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     resp, body = await rig.fetch()
 
@@ -580,7 +642,7 @@ async def test_more_audio_than_declared_is_cut_off() -> None:
     # its source reports no length, so the file declares the duration plus a second
     declared = HEADER_SIZE + 11 * BYTES_PER_SECOND
     # the file is made before the track is decoded to its end
-    await rig.fetch(method="HEAD")
+    await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
 
     resp, body = await rig.fetch()
@@ -642,11 +704,11 @@ async def test_a_track_whose_source_reports_a_fraction_declares_little_more_than
     declared = HEADER_SIZE + round((12.4 + PRECISE_LENGTH_MARGIN) * 44100) * 4
     real = HEADER_SIZE + len(rig.pcm)
 
-    head, _ = await rig.fetch(method="HEAD")
+    first = await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     resp, body = await rig.fetch()
 
-    assert head.content_length == resp.content_length == declared
+    assert first.content_length == resp.content_length == declared
     assert body[HEADER_SIZE:] == rig.pcm
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
         await rig.fetch(f"bytes={real}-")
@@ -662,11 +724,11 @@ async def test_a_track_that_is_shorter_than_its_item_lists_ends_where_its_audio_
     declared = HEADER_SIZE + 13 * BYTES_PER_SECOND
     real = HEADER_SIZE + len(rig.pcm)
 
-    head, _ = await rig.fetch(method="HEAD")
+    first = await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     resp, body = await rig.fetch()
 
-    assert head.content_length == resp.content_length == declared
+    assert first.content_length == resp.content_length == declared
     assert body[HEADER_SIZE:] == rig.pcm
     assert not resp.keep_alive
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
@@ -2131,11 +2193,11 @@ async def test_an_mp3_that_ends_short_of_its_declared_length() -> None:
     encoded = await _encode_mp3(rig.pcm)
     real = len(encoded)
 
-    head, _ = await rig.fetch(method="HEAD")
+    first = await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     resp, body = await rig.fetch()
 
-    assert head.content_length == resp.content_length == declared
+    assert first.content_length == resp.content_length == declared
     assert body == encoded
     # no silence was added, so the connection is closed on the missing rest
     assert not resp.keep_alive
@@ -2155,14 +2217,14 @@ async def test_a_look_for_a_tag_at_the_end_of_the_size_an_mp3_declared() -> None
     # not decoded to its end yet, so the file declares the duration plus a second
     await rig.decode(finished=False)
     declared = mp3_frame_offset(mp3_frame_count(13 * 44100), 44100)
-    head, _ = await rig.fetch(method="HEAD")
+    first = await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     _, body = await rig.fetch()
     encodes = rig.encodes
 
     resp, tag = await rig.fetch(f"bytes={declared - 128}-")
 
-    assert head.content_length == declared
+    assert first.content_length == declared
     assert len(body) < declared
     assert resp.status == 206
     assert resp.headers["Content-Range"] == f"bytes {declared - 128}-{declared - 1}/{declared}"
@@ -2241,7 +2303,7 @@ async def _short_mp3(case: str, *, complete: bool) -> SingleItemRig:
     rig.player.requires_complete_files = complete
     # not decoded to its end yet, so the file declares the duration plus a second
     await rig.decode(finished=False)
-    await rig.fetch(method="HEAD")
+    await _fetch_and_leave(rig)
     await rig.buffer._set_eof()
     return rig
 
