@@ -3107,7 +3107,7 @@
   "provider.sync_group.manifest.description": "Create a permanent group of speakers that play audio in sync. Its members must share a protocol or ecosystem, such as AirPlay.",
   "provider.teddycloud.config_entries.label.label": "Connect Music Assistant to your self-hosted TeddyCloud server to browse and stream the audio from your own Tonies as audiobooks. If you have turned on the login for the TeddyCloud web interface, also enter the username and password of a TeddyCloud user.",
   "provider.teddycloud.config_entries.password.description": "Only needed when the login for the TeddyCloud web interface is turned on.",
-  "provider.teddycloud.config_entries.url.description": "The base URL of your TeddyCloud server, for example http://teddycloud.local or http://192.168.1.50",
+  "provider.teddycloud.config_entries.url.description": "The base URL of your TeddyCloud server, for example http://teddycloud.local, http://192.168.1.50 or https://teddycloud.example.com",
   "provider.teddycloud.config_entries.url.label": "Server",
   "provider.teddycloud.config_entries.username.description": "Only needed when the login for the TeddyCloud web interface is turned on.",
   "provider.teddycloud.errors.auth_required": "TeddyCloud at {0} requires a login. Enter the username and password of a TeddyCloud user.",

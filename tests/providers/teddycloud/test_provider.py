@@ -128,6 +128,7 @@ def provider(mass_mock: Mock, manifest_mock: Mock, config_mock: Mock) -> TeddyCl
     prov._token = None
     prov._login_lock = asyncio.Lock()
     prov._login_failed_at = None
+    prov._verify_ssl = True
     return prov
 
 
@@ -555,6 +556,36 @@ async def test_resolve_image_returns_url_without_login(provider: TeddyCloudProvi
     assert await provider.resolve_image("/cache/pic.png") == (
         "http://teddycloud.local/cache/pic.png"
     )
+
+
+async def test_unchecked_certificate_is_not_verified_anywhere(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A TeddyCloud with a self-signed certificate: requests, images and the stream skip the check."""
+    provider.base_url = "https://teddycloud.local"
+    provider._verify_ssl = False
+    provider._get_tag = AsyncMock(return_value=_tag())  # type: ignore[method-assign]
+    get = Mock(return_value=_FakeResponse(data=b"PNG"))
+    monkeypatch.setattr(provider.mass.http_session, "get", get)
+
+    # Music Assistant's image proxy would check the certificate, so the provider fetches it
+    assert await provider.resolve_image("/cache/pic.png") == b"PNG"
+    assert get.call_args.kwargs["ssl"] is False
+    details = await provider.get_stream_details("0011223344556677", MediaType.AUDIOBOOK)
+    assert details.verify_ssl is False
+
+
+async def test_checked_certificate_is_verified(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """By default the certificate of a TeddyCloud over https is checked."""
+    provider._token = "abc123"
+    get = Mock(return_value=_FakeResponse(data=b"PNG"))
+    monkeypatch.setattr(provider.mass.http_session, "get", get)
+
+    await provider.resolve_image("/cache/pic.png")
+
+    assert get.call_args.kwargs["ssl"] is True
 
 
 async def test_handle_async_init_reports_missing_login(

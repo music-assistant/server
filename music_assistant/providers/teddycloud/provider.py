@@ -49,7 +49,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, CONF_VERIFY_SSL
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.models.music_provider import MusicProvider
 
@@ -144,6 +144,8 @@ class TeddyCloudProvider(MusicProvider):
         self.base_url = base_url
         self._username = str(self.get_setup_value(CONF_USERNAME) or "").strip()
         self._password = str(self.get_setup_value(CONF_PASSWORD) or "")
+        # False for a TeddyCloud with a self-signed certificate
+        self._verify_ssl = bool(self.get_setup_value(CONF_VERIFY_SSL, True))
         self._token: str | None = None
         self._login_lock = asyncio.Lock()
         self._login_failed_at: float | None = None
@@ -197,14 +199,16 @@ class TeddyCloudProvider(MusicProvider):
             allow_seek=True,
             can_seek=True,
             extra_input_args=extra_input_args,
+            verify_ssl=self._verify_ssl,
         )
 
     async def resolve_image(self, path: str) -> str | bytes:
         """Resolve a (teddycloud-hosted) image path to an absolute URL or the image itself."""
         url = self._abs_url(path)
-        if not self._token or not url.startswith(f"{self.base_url}/"):
+        if not url.startswith(f"{self.base_url}/") or (not self._token and self._verify_ssl):
             return url
-        # behind the TeddyCloud login the image can only be fetched with the session token
+        # behind the TeddyCloud login the image can only be fetched with the session token,
+        # and with a certificate that is not checked only by this provider
         async with self._request(url) as resp:
             return await resp.read()
 
@@ -350,7 +354,9 @@ class TeddyCloudProvider(MusicProvider):
         for attempt in range(2):
             token = self._token
             headers = {"Authorization": f"Bearer {token}"} if token else None
-            async with self._session.get(url, headers=headers, **kwargs) as resp:
+            async with self._session.get(
+                url, headers=headers, ssl=self._verify_ssl, **kwargs
+            ) as resp:
                 if resp.status != HTTPStatus.UNAUTHORIZED:
                     resp.raise_for_status()
                     yield resp
@@ -367,7 +373,7 @@ class TeddyCloudProvider(MusicProvider):
         url = f"{self.base_url}{AUTH_STATUS_PATH}"
         try:
             async with self._session.get(
-                url, headers={"Authorization": f"Bearer {self._token}"}
+                url, headers={"Authorization": f"Bearer {self._token}"}, ssl=self._verify_ssl
             ) as resp:
                 resp.raise_for_status()
                 status = await resp.json(content_type=None)
@@ -396,7 +402,7 @@ class TeddyCloudProvider(MusicProvider):
                 raise self._login_error("invalid_credentials", "TeddyCloud login failed recently")
             url = f"{self.base_url}{AUTH_LOGIN_PATH}"
             credentials = {"username": self._username, "password": self._password}
-            async with self._session.post(url, json=credentials) as resp:
+            async with self._session.post(url, json=credentials, ssl=self._verify_ssl) as resp:
                 if resp.status == HTTPStatus.TOO_MANY_REQUESTS:
                     self._login_failed_at = time.monotonic()
                     raise self._login_error(

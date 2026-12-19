@@ -5,7 +5,7 @@
     },
     "url": {
       "label": "Server",
-      "description": "The base URL of your TeddyCloud server, for example http://teddycloud.local or http://192.168.1.50"
+      "description": "The base URL of your TeddyCloud server, for example http://teddycloud.local, http://192.168.1.50 or https://teddycloud.example.com"
     },
     "username": {
       "label": "[%key:common::config_entries::username::label%]",
@@ -14,6 +14,10 @@
     "password": {
       "label": "[%key:common::config_entries::password::label%]",
       "description": "Only needed when the login for the TeddyCloud web interface is turned on."
+    },
+    "verify_ssl": {
+      "label": "[%key:common::config_entries::verify_ssl::label%]",
+      "description": "[%key:common::config_entries::verify_ssl::description%]"
     }
   },
   "manifest": {
