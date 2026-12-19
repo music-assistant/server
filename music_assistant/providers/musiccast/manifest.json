@@ -4,10 +4,14 @@
   "stage": "stable",
   "name": "MusicCast",
   "description": "Stream audio to Yamaha MusicCast speakers — supports multiroom playback.",
-  "requirements": ["aiomusiccast==0.15.0"],
+  "requirements": ["aiomusiccast==0.16.0"],
   "codeowners": ["@fmunkes"],
   "credits": ["[aiomusiccast](https://github.com/vigonotion/aiomusiccast)"],
   "mdns_discovery": ["_http._tcp.local."],
+  "upnp_discovery": [
+    "urn:schemas-upnp-org:device:MediaRenderer:1",
+    "urn:schemas-upnp-org:device:MediaRenderer:2"
+  ],
   "documentation": "https://music-assistant.io/player-support/musiccast",
   "multi_instance": false
 }

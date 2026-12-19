@@ -1,18 +1,21 @@
 """Fixtures for the MusicCast provider tests."""
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientConnectionError
 from aiomusiccast.exceptions import MusicCastConnectionException
 
 from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_HANDLE_SOURCE_DISABLED,
     CONF_PLAYER_SWITCH_SOURCE_NON_NET,
     CONF_PLAYER_TURN_OFF_ON_LEAVE,
+    MC_DEVICE_INFO_ENDPOINT,
     MC_NULL_GROUP,
     MC_SOURCE_MC_LINK,
     PLAYER_ZONE_SPLITTER,
@@ -30,6 +33,54 @@ from tests.common import use_queue_id_binding
 from tests.scenarios.conftest import scenario  # noqa: F401
 
 INPUT_LIST = ["server", "spotify", "audio1", "audio2", "main_sync", "mc_link"]
+
+DESCRIPTION_GEN2 = """<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+        <controlURL>/RenderingControl/ctrl</controlURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>/AVTransport/ctrl</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"""
+
+
+def description_url_gen2(ip: str) -> str:
+    """Return the UPnP description url a Gen-2 device serves."""
+    return f"http://{ip}:49154/MediaRenderer/desc.xml"
+
+
+def avt_control_url_gen2(ip: str) -> str:
+    """Return the AVTransport control url of a Gen-2 device."""
+    return f"http://{ip}:49154/AVTransport/ctrl"
+
+
+class FakeHttpSession:
+    """GET answers of the devices on the network; any other url fails to connect."""
+
+    def __init__(self) -> None:
+        """Init a network without devices."""
+        self.responses: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def get(self, url: str, **kwargs: Any) -> AsyncIterator[SimpleNamespace]:
+        """Answer a GET request."""
+        if url not in self.responses:
+            raise ClientConnectionError(url)
+        body = self.responses[url]
+        yield SimpleNamespace(json=AsyncMock(return_value=body), text=AsyncMock(return_value=body))
+
+    def serve_device(self, ip: str, device_id: str, description_url: str, description: str) -> None:
+        """Serve the device info and the UPnP description of a device."""
+        self.responses[f"http://{ip}/{MC_DEVICE_INFO_ENDPOINT}"] = {"device_id": device_id}
+        self.responses[description_url] = description
 
 
 class FakeMusicCastDevice:
@@ -188,6 +239,8 @@ class MusicCastNetwork:
         )
         mass.create_task.side_effect = self._create_task
         mass.streams.base_url = "http://ma:8097"
+        self.http = FakeHttpSession()
+        mass.http_session.get = self.http.get
         use_queue_id_binding(mass.player_queues)
         mass.config.get_base_protocol_config.side_effect = self._protocol_config
         self.mass = mass
@@ -200,8 +253,11 @@ class MusicCastNetwork:
     def add_device(self, ip: str, device_id: str) -> MusicCastPhysicalDevice:
         """Add a known device with attached protocols for all its zones."""
         physical_device = MusicCastPhysicalDevice(
-            device=FakeMusicCastDevice(ip, device_id), controller=self.provider.mc_controller
+            device=FakeMusicCastDevice(ip, device_id),
+            controller=self.provider.mc_controller,
+            avt_control_url=avt_control_url_gen2(ip),
         )
+        self.http.serve_device(ip, device_id, description_url_gen2(ip), DESCRIPTION_GEN2)
         helper = MusicCastPlayerHelper(device_id=device_id, physical_device=physical_device)
         for zone_name in physical_device.device.data.zones:
             zone_device = MusicCastZoneDevice(zone_name, physical_device)

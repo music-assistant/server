@@ -7,12 +7,34 @@ from unittest.mock import AsyncMock
 import pytest
 from aiohttp import ClientError
 from aiomusiccast.exceptions import MusicCastConnectionException
+from async_upnp_client.utils import CaseInsensitiveDict
 
 from music_assistant.helpers.upnp import AVTransport
 from music_assistant.providers.musiccast import provider as provider_module
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 
-from .conftest import FakeMusicCastDevice, MusicCastNetwork
+from .conftest import (
+    DESCRIPTION_GEN2,
+    FakeMusicCastDevice,
+    MusicCastNetwork,
+    description_url_gen2,
+)
+
+NEW_IP_B = "192.168.1.21"
+SEARCH_TARGET = "urn:schemas-upnp-org:device:MediaRenderer:2"
+DESCRIPTION_URL_GEN3 = "http://192.168.1.30:16500/b5a8.xml"
+DESCRIPTION_GEN3 = """<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:2</deviceType>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:2</serviceType>
+        <controlURL>/AVTransport/b5a8/control.xml</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"""
 
 
 class _DiscoveredDevice(FakeMusicCastDevice):
@@ -21,11 +43,25 @@ class _DiscoveredDevice(FakeMusicCastDevice):
     def __init__(self, client: Any, ip: str, upnp_description: str) -> None:
         super().__init__(ip, "B", upnp_description)
 
-    @classmethod
-    async def check_yamaha_ssdp(cls, *_: Any) -> bool:
-        return True
+
+class _UnnamedZoneDevice(FakeMusicCastDevice):
+    """Device C, whose only zone comes without a name."""
+
+    def __init__(self, client: Any, ip: str, upnp_description: str) -> None:
+        super().__init__(ip, "C", upnp_description)
+        self.data.network_name = "Kitchen"
+        self.data.zones = {"main": self.data.zones["main"]}
+        self.data.zones["main"].name = None
 
 
+@pytest.fixture
+def moved_receiver(network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Receiver B answers under a new IP."""
+    monkeypatch.setattr(provider_module, "MusicCastDevice", _DiscoveredDevice)
+    network.http.serve_device(NEW_IP_B, "B", description_url_gen2(NEW_IP_B), DESCRIPTION_GEN2)
+
+
+@pytest.mark.usefixtures("moved_receiver")
 @pytest.mark.parametrize(
     ("fail_fetch", "expected_ips"),
     [
@@ -40,15 +76,14 @@ async def test_rediscovery_keeps_one_device_per_receiver(
     expected_ips: list[str],
 ) -> None:
     """A rediscovered receiver replaces its stale device, a failed setup keeps it."""
-    monkeypatch.setattr(provider_module, "MusicCastDevice", _DiscoveredDevice)
     monkeypatch.setattr(_DiscoveredDevice, "fail_fetch", fail_fetch)
     monkeypatch.setattr(MusicCastPlayer, "setup", AsyncMock())
     network.player("B___main")._attr_available = False
 
     await network.provider._device_discovered(
         device_id="B",
-        device_ip="192.168.1.21",
-        description_url="http://192.168.1.21:49154/MediaRenderer/desc.xml",
+        device_ip=NEW_IP_B,
+        description_url=description_url_gen2(NEW_IP_B),
     )
 
     assert [
@@ -115,11 +150,11 @@ async def test_player_enabled_while_receiver_unreachable(
     assert network.registry["B___main"].physical_device.device is device
 
 
+@pytest.mark.usefixtures("moved_receiver")
 async def test_rediscovery_with_failing_zone_keeps_registrations(
     network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A zone failing to set up on rediscovery leaves all players on the previous device."""
-    monkeypatch.setattr(provider_module, "MusicCastDevice", _DiscoveredDevice)
 
     async def setup(player: MusicCastPlayer) -> None:
         if player.zone_device.zone_name == "zone2":
@@ -132,8 +167,8 @@ async def test_rediscovery_with_failing_zone_keeps_registrations(
     with pytest.raises(RuntimeError):
         await network.provider._device_discovered(
             device_id="B",
-            device_ip="192.168.1.21",
-            description_url="http://192.168.1.21:49154/MediaRenderer/desc.xml",
+            device_ip=NEW_IP_B,
+            description_url=description_url_gen2(NEW_IP_B),
         )
 
     assert network.registry["B___main"].physical_device is previous_device
@@ -143,11 +178,11 @@ async def test_rediscovery_with_failing_zone_keeps_registrations(
     ] == ["192.168.1.10", "192.168.1.20"]
 
 
+@pytest.mark.usefixtures("moved_receiver")
 async def test_player_enabled_during_rediscovery(
     network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A rediscovery while a re-enabled zone sets up leaves the zone on the new device."""
-    monkeypatch.setattr(provider_module, "MusicCastDevice", _DiscoveredDevice)
     release_first_setup = asyncio.Event()
     setups: list[MusicCastPlayer] = []
 
@@ -165,8 +200,8 @@ async def test_player_enabled_during_rediscovery(
     rediscovery = asyncio.ensure_future(
         network.provider._device_discovered(
             device_id="B",
-            device_ip="192.168.1.21",
-            description_url="http://192.168.1.21:49154/MediaRenderer/desc.xml",
+            device_ip=NEW_IP_B,
+            description_url=description_url_gen2(NEW_IP_B),
         )
     )
     await asyncio.sleep(0.01)
@@ -176,9 +211,6 @@ async def test_player_enabled_during_rediscovery(
     physical_device = network.provider.musiccast_player_helpers["B"].physical_device
     assert physical_device.device.ip == "192.168.1.21"
     assert network.registry["B___zone2"].physical_device is physical_device
-
-
-DESCRIPTION_URL_B = "http://192.168.1.20:49154/MediaRenderer/desc.xml"
 
 
 @pytest.mark.parametrize(
@@ -196,7 +228,6 @@ async def test_removed_player_found_again_as_new_player(
     monkeypatch.setattr(provider_module, "MusicCastDevice", _DiscoveredDevice)
     monkeypatch.setattr(MusicCastPlayer, "setup", AsyncMock())
     previous_device = network.player("B___main").physical_device
-    previous_device.device.upnp_description = DESCRIPTION_URL_B
     removed = {zone: network.registry.pop(f"B___{zone}") for zone in removed_zones}
     for player in removed.values():
         await player.on_remove()
@@ -212,7 +243,9 @@ async def test_removed_player_found_again_as_new_player(
     )
 
     await network.provider._device_discovered(
-        device_id="B", device_ip="192.168.1.20", description_url=DESCRIPTION_URL_B
+        device_id="B",
+        device_ip="192.168.1.20",
+        description_url=description_url_gen2("192.168.1.20"),
     )
 
     physical_device = network.provider.musiccast_player_helpers["B"].physical_device
@@ -225,3 +258,55 @@ async def test_removed_player_found_again_as_new_player(
         network.provider.musiccast_player_helpers["A"].physical_device,
         physical_device,
     ]
+
+
+async def test_ssdp_discovery_sets_up_device_with_announced_description(
+    network: MusicCastNetwork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A device found via SSDP plays on the AVTransport of its description, named after it."""
+    monkeypatch.setattr(provider_module, "MusicCastDevice", _UnnamedZoneDevice)
+    monkeypatch.setattr(MusicCastPlayer, "setup", AsyncMock())
+    network.http.serve_device("192.168.1.30", "C", DESCRIPTION_URL_GEN3, DESCRIPTION_GEN3)
+
+    await network.provider.on_upnp_service_discovered(
+        SEARCH_TARGET, CaseInsensitiveDict(location=DESCRIPTION_URL_GEN3)
+    )
+
+    player = network.registry["C___main"]
+    assert (
+        player.physical_device.avt_control_url
+        == "http://192.168.1.30:16500/AVTransport/b5a8/control.xml"
+    )
+    assert player.zone_device.zone_data.name == "Kitchen"
+
+
+@pytest.mark.parametrize(
+    ("ip", "device_id", "description"),
+    [
+        pytest.param("192.168.1.20", "B", DESCRIPTION_GEN2, id="known-device"),
+        pytest.param("192.168.1.30", None, DESCRIPTION_GEN2, id="no-musiccast-device"),
+        pytest.param(
+            "192.168.1.30",
+            "C",
+            DESCRIPTION_GEN2.replace("AVTransport", "ConnectionManager"),
+            id="no-avtransport",
+        ),
+        pytest.param("192.168.1.30", "C", "<root>", id="malformed-description"),
+    ],
+)
+async def test_ssdp_discovery_sets_up_nothing(
+    network: MusicCastNetwork, ip: str, device_id: str | None, description: str
+) -> None:
+    """A known device or a renderer that is no usable MusicCast device is not set up."""
+    # a known device may announce another description url via SSDP than via mDNS
+    location = f"http://{ip}:49154/upnp/desc.xml"
+    if device_id is not None:
+        network.http.serve_device(ip, device_id, location, description)
+    previous_devices = list(network.provider.mc_controller.physical_devices)
+
+    await network.provider.on_upnp_service_discovered(
+        SEARCH_TARGET, CaseInsensitiveDict(location=location)
+    )
+
+    assert network.provider.mc_controller.physical_devices == previous_devices
+    network.mass.players.register.assert_not_called()

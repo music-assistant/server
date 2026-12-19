@@ -588,9 +588,11 @@ class MusicCastPhysicalDevice:
         self,
         device: MusicCastDevice,
         controller: MusicCastController,
+        avt_control_url: str,
     ):
         """Init."""
         self.device = device
+        self.avt_control_url = avt_control_url
         self.zone_devices: dict[str, MusicCastZoneDevice] = {}  # zone_name: device
         self.controller = controller
         self.controller.physical_devices.append(self)
@@ -607,6 +609,11 @@ class MusicCastPhysicalDevice:
             return False
 
         self.device.build_capabilities()
+
+        # some devices (NX-70A) reject aiomusiccast's name text request, leaving the zone unnamed
+        main_zone = self.device.data.zones.get(MC_DEFAULT_ZONE)
+        if main_zone is not None and main_zone.name is None:
+            main_zone.name = self.device.data.network_name
 
         # enable udp polling
         await self.enable_polling()

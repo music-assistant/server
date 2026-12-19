@@ -38,10 +38,11 @@ MC_POLL_INTERVAL = 10
 MC_PLAY_TITLE = "Music Assistant"
 
 MC_DEVICE_INFO_ENDPOINT = "YamahaExtendedControl/v1/system/getDeviceInfo"
+# where devices announced via mDNS serve their UPnP description; others announce it via SSDP
 MC_DEVICE_UPNP_ENDPOINT = "MediaRenderer/desc.xml"
-# if this is not a constant, we'll have to do some xml parsing
-MC_DEVICE_UPNP_CTRL_ENDPOINT = "AVTransport/ctrl"
 MC_DEVICE_UPNP_PORT = 49154
+# SSDP discovery probes every media renderer on the network
+MC_DEVICE_PROBE_TIMEOUT = 10
 # mimics the official MusicCast app on UPnP requests to the device (#2142)
 MC_DEVICE_UPNP_USER_AGENT = "MusicCast/6.00 (Android)"
 MC_NULL_GROUP = "00000000000000000000000000000000"
