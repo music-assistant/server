@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Self, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.errors import LoginFailed
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.providers.teddycloud import SUPPORTED_FEATURES
@@ -49,9 +51,10 @@ def _make_taf_header(num_bytes: int, page_nums: list[int]) -> bytes:
 class _FakeResponse:
     """Minimal async-context-manager stand-in for an aiohttp response."""
 
-    def __init__(self, data: bytes = b"", json_payload: Any = None) -> None:
+    def __init__(self, data: bytes = b"", json_payload: Any = None, status: int = 200) -> None:
         self._data = data
         self._json = json_payload
+        self.status = status
 
     async def __aenter__(self) -> Self:
         return self
@@ -64,6 +67,9 @@ class _FakeResponse:
 
     async def json(self, content_type: str | None = None) -> Any:
         return self._json
+
+    async def read(self) -> bytes:
+        return self._data
 
     @property
     def content(self) -> Mock:
@@ -117,6 +123,11 @@ def provider(mass_mock: Mock, manifest_mock: Mock, config_mock: Mock) -> TeddyCl
     prov.base_url = "http://teddycloud.local"
     prov._tags = {}
     prov._tags_fetched_at = 0.0
+    prov._username = ""
+    prov._password = ""
+    prov._token = None
+    prov._login_lock = asyncio.Lock()
+    prov._login_failed_at = None
     return prov
 
 
@@ -361,3 +372,204 @@ async def test_handle_async_init_prepends_scheme(
     await prov.handle_async_init()
 
     assert prov.base_url == "http://192.168.3.225"
+
+
+# --- TeddyCloud web login ---------------------------------------------------------- #
+
+
+def _bearer(call: Any) -> str | None:
+    """Return the bearer token a mocked session.get call sent, if any."""
+    headers = call.kwargs.get("headers") or {}
+    return cast("str | None", headers.get("Authorization"))
+
+
+async def test_request_without_credentials_reports_login_required(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 401 without configured credentials asks the user for a login."""
+    monkeypatch.setattr(
+        provider.mass.http_session, "get", Mock(return_value=_FakeResponse(status=401))
+    )
+    post = Mock()
+    monkeypatch.setattr(provider.mass.http_session, "post", post)
+
+    with pytest.raises(LoginFailed) as exc_info:
+        await provider._fetch_tags(force=True)
+
+    assert exc_info.value.translation_key == "auth_required"
+    post.assert_not_called()
+
+
+async def test_request_signs_in_after_401_and_retries(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 401 signs in with the credentials and repeats the request with the token."""
+    provider._username = "admin"
+    provider._password = "secret"
+    get = Mock(
+        side_effect=[
+            _FakeResponse(status=401),
+            _FakeResponse(json_payload={"tags": []}),
+        ]
+    )
+    post = Mock(return_value=_FakeResponse(json_payload={"ok": True, "token": "abc123"}))
+    monkeypatch.setattr(provider.mass.http_session, "get", get)
+    monkeypatch.setattr(provider.mass.http_session, "post", post)
+
+    await provider._fetch_tags(force=True)
+
+    assert post.call_args.kwargs["json"] == {"username": "admin", "password": "secret"}
+    assert _bearer(get.call_args_list[0]) is None
+    assert _bearer(get.call_args_list[1]) == "Bearer abc123"
+    assert provider._token == "abc123"
+
+
+async def test_request_gives_up_when_new_token_is_refused(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The request signs in only once, even when TeddyCloud keeps answering 401."""
+    provider._username = "admin"
+    get = Mock(side_effect=lambda *_a, **_kw: _FakeResponse(status=401))
+    post = Mock(return_value=_FakeResponse(json_payload={"token": "abc123"}))
+    monkeypatch.setattr(provider.mass.http_session, "get", get)
+    monkeypatch.setattr(provider.mass.http_session, "post", post)
+
+    with pytest.raises(LoginFailed):
+        await provider._fetch_tags(force=True)
+
+    assert post.call_count == 1
+    assert get.call_count == 2
+
+
+async def test_wrong_credentials_are_not_retried_right_away(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After rejected credentials the provider does not sign in again straight away."""
+    provider._username = "admin"
+    provider._password = "wrong"
+    monkeypatch.setattr(
+        provider.mass.http_session,
+        "get",
+        Mock(side_effect=lambda *_a, **_kw: _FakeResponse(status=401)),
+    )
+    post = Mock(return_value=_FakeResponse(status=401))
+    monkeypatch.setattr(provider.mass.http_session, "post", post)
+
+    for _ in range(2):
+        with pytest.raises(LoginFailed) as exc_info:
+            await provider._fetch_tags(force=True)
+        assert exc_info.value.translation_key == "invalid_credentials"
+
+    assert post.call_count == 1
+
+
+async def test_login_rate_limited(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TeddyCloud's login lock-out is reported as such."""
+    provider._username = "admin"
+    monkeypatch.setattr(
+        provider.mass.http_session, "get", Mock(return_value=_FakeResponse(status=401))
+    )
+    monkeypatch.setattr(
+        provider.mass.http_session, "post", Mock(return_value=_FakeResponse(status=429))
+    )
+
+    with pytest.raises(LoginFailed) as exc_info:
+        await provider._fetch_tags(force=True)
+
+    assert exc_info.value.translation_key == "login_rate_limited"
+
+
+async def test_stream_details_pass_token_to_ffmpeg(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a session the stream carries the bearer token for ffmpeg."""
+    provider._token = "abc123"
+    provider._get_tag = AsyncMock(return_value=_tag())  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        provider.mass.http_session,
+        "get",
+        Mock(return_value=_FakeResponse(json_payload={"enabled": True, "loggedIn": True})),
+    )
+
+    details = await provider.get_stream_details("0011223344556677", MediaType.AUDIOBOOK)
+
+    assert details.extra_input_args == ["-headers", "Authorization: Bearer abc123\r\n"]
+
+
+async def test_stream_details_without_login_have_no_headers(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a session no auth header is added and the login is not checked."""
+    provider._get_tag = AsyncMock(return_value=_tag())  # type: ignore[method-assign]
+    get = Mock()
+    monkeypatch.setattr(provider.mass.http_session, "get", get)
+
+    details = await provider.get_stream_details("0011223344556677", MediaType.AUDIOBOOK)
+
+    assert details.extra_input_args == []
+    get.assert_not_called()
+
+
+async def test_stream_details_sign_in_again_when_session_expired(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token TeddyCloud forgot (e.g. after a restart) is replaced before playback."""
+    provider._username = "admin"
+    provider._token = "old"
+    provider._get_tag = AsyncMock(return_value=_tag())  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        provider.mass.http_session,
+        "get",
+        Mock(return_value=_FakeResponse(json_payload={"enabled": True, "loggedIn": False})),
+    )
+    monkeypatch.setattr(
+        provider.mass.http_session,
+        "post",
+        Mock(return_value=_FakeResponse(json_payload={"token": "new"})),
+    )
+
+    details = await provider.get_stream_details("0011223344556677", MediaType.AUDIOBOOK)
+
+    assert details.extra_input_args == ["-headers", "Authorization: Bearer new\r\n"]
+
+
+async def test_resolve_image_fetches_bytes_behind_login(
+    provider: TeddyCloudProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A TeddyCloud-hosted image is fetched with the token when the login is on."""
+    provider._token = "abc123"
+    get = Mock(return_value=_FakeResponse(data=b"PNG"))
+    monkeypatch.setattr(provider.mass.http_session, "get", get)
+
+    assert await provider.resolve_image("/cache/pic.png") == b"PNG"
+    assert _bearer(get.call_args) == "Bearer abc123"
+    assert await provider.resolve_image("https://example.com/pic.png") == (
+        "https://example.com/pic.png"
+    )
+
+
+async def test_resolve_image_returns_url_without_login(provider: TeddyCloudProvider) -> None:
+    """Without a login the image URL is handed on as before."""
+    assert await provider.resolve_image("/cache/pic.png") == (
+        "http://teddycloud.local/cache/pic.png"
+    )
+
+
+async def test_handle_async_init_reports_missing_login(
+    mass_mock: Mock, manifest_mock: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setup against a TeddyCloud with login on, but without credentials, says so."""
+    config = Mock()
+    config.instance_id = "teddycloud_test"
+    config.values = {}
+    values: dict[str, Any] = {"url": "http://teddycloud.local", "log_level": "INFO"}
+    config.get_value.side_effect = lambda key, default=None: values.get(key, default)
+    prov = TeddyCloudProvider(mass_mock, manifest_mock, config, SUPPORTED_FEATURES)
+    monkeypatch.setattr(mass_mock.http_session, "get", Mock(return_value=_FakeResponse(status=401)))
+
+    with pytest.raises(LoginFailed) as exc_info:
+        await prov.handle_async_init()
+
+    assert exc_info.value.translation_key == "auth_required"

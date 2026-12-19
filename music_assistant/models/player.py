@@ -2188,11 +2188,12 @@ class Player:
         standing_sources = self._collect_standing_sources()
         input_sources = self._collect_input_sources()
         source_ids = {self._active_mass_source, own.active_source}
-        # the own queue is kept under the player's own id, which stands for it as a source
+        # the own queue is kept under its own id, the player's active source when nothing else
+        # is, and under the player's id, which its entry in the source list has
         own_queue_id = self.mass.player_queues.queue_id_for(self.player_id)
         queues = {
             source_id: QueueSnapshot(queue=queue)
-            for source_id in {self.player_id, *source_ids}
+            for source_id in {self.player_id, own_queue_id, *source_ids}
             if source_id is not None
             and (
                 queue := self.mass.player_queues.get(
@@ -2248,6 +2249,7 @@ class Player:
             protocols=self._protocol_infos(),
             active_output_protocol=self._active_output_protocol,
             active_mass_source=self._active_mass_source,
+            own_queue_id=own_queue_id,
             fake_paused=self._fake_paused,
             fake_pause_ending=self._fake_pause_ending,
             sleep_timer_expires_at=self._sleep_timer_expires_at,

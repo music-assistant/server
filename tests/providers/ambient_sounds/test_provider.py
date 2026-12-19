@@ -91,7 +91,8 @@ async def test_sound_effects_enumeration(tmp_path: pathlib.Path) -> None:
         assert item.name
         assert item.translation_key == item.item_id
         assert item.metadata.description
-        assert item.duration == ambient_sounds.LOOP_DURATION
+        # an endless sound has no length
+        assert item.duration == 0
 
 
 async def test_get_sound_effect(tmp_path: pathlib.Path) -> None:
@@ -114,7 +115,7 @@ async def test_supported_features() -> None:
 async def test_stream_details_renders_loop(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Streamdetails render the loop file once and reuse it on subsequent calls."""
+    """Streamdetails render the loop file once, reuse it and play it endlessly."""
     # shrink the loop so the test renders quickly
     monkeypatch.setattr(ambient_sounds, "LOOP_DURATION", 2)
     monkeypatch.setattr(ambient_sounds, "CROSSFADE_DURATION", 1)
@@ -124,7 +125,10 @@ async def test_stream_details_renders_loop(
     stream_details = await provider.get_stream_details("ocean_waves")
     assert stream_details.stream_type == StreamType.LOCAL_FILE
     assert stream_details.media_type == MediaType.SOUND_EFFECT
-    assert stream_details.duration == 2
+    assert stream_details.duration is None
+    assert stream_details.extra_input_args == ["-stream_loop", "-1"]
+    assert not stream_details.can_seek
+    assert not stream_details.allow_seek
     assert isinstance(stream_details.path, str)
     loop_file = pathlib.Path(stream_details.path)
     assert loop_file.is_file()
@@ -158,7 +162,7 @@ async def test_add_custom_sound(tmp_path: pathlib.Path, monkeypatch: pytest.Monk
     item = await provider.add_sound(url, "Rain")
     assert item.item_id == url
     assert item.name == "Rain"
-    assert item.duration == 3600
+    assert item.duration == 0
     assert item.media_type == MediaType.SOUND_EFFECT
 
     items = [x async for x in provider.get_sound_effects()]
@@ -170,6 +174,7 @@ async def test_add_custom_sound(tmp_path: pathlib.Path, monkeypatch: pytest.Monk
     stored = provider._stored_sounds()
     assert len(stored) == 1
     assert stored[0]["name"] == "Rain 2"
+    assert "duration" not in stored[0]
 
 
 async def test_add_custom_sound_invalid_url(
@@ -226,7 +231,7 @@ async def test_remove_custom_sound(tmp_path: pathlib.Path, monkeypatch: pytest.M
 async def test_custom_sound_stream_details(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Streamdetails for a custom sound point at its url with probed format info."""
+    """A custom sound of a known length streams from its url and plays endlessly."""
     monkeypatch.setattr(
         ambient_sounds, "async_parse_tags", AsyncMock(return_value=_mock_media_info())
     )
@@ -238,16 +243,17 @@ async def test_custom_sound_stream_details(
     assert stream_details.stream_type == StreamType.HTTP
     assert stream_details.media_type == MediaType.SOUND_EFFECT
     assert stream_details.path == url
-    assert stream_details.duration == 3600
+    assert stream_details.duration is None
+    assert stream_details.extra_input_args == ["-stream_loop", "-1"]
     assert stream_details.audio_format.content_type == ContentType.MP3
-    assert stream_details.can_seek
-    assert stream_details.allow_seek
+    assert not stream_details.can_seek
+    assert not stream_details.allow_seek
 
 
 async def test_custom_sound_live_stream_not_seekable(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An endless (radio-style) stream without duration is marked as not seekable."""
+    """An endless (radio-style) stream plays as it is: not looped and not seekable."""
     monkeypatch.setattr(
         ambient_sounds,
         "async_parse_tags",
@@ -259,8 +265,19 @@ async def test_custom_sound_live_stream_not_seekable(
 
     stream_details = await provider.get_stream_details(url)
     assert stream_details.duration is None
+    assert not stream_details.extra_input_args
     assert not stream_details.can_seek
     assert not stream_details.allow_seek
+
+
+async def test_stored_custom_sound_duration_is_ignored(tmp_path: pathlib.Path) -> None:
+    """A custom sound stored with a duration still plays as an endless item."""
+    provider = _create_provider(str(tmp_path))
+    url = "https://example.com/sounds/rain.mp3"
+    provider._update_setup_data(
+        CONF_KEY_CUSTOM_SOUNDS, cast("Any", [{"item_id": url, "name": "Rain", "duration": 600}])
+    )
+    assert (await provider.get_sound_effect(url)).duration == 0
 
 
 async def test_remove_custom_sound_clears_cached_media_info(

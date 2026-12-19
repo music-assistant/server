@@ -111,6 +111,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     HLS_RADIO_INPUT_BURST,
+    HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
     LIVE_SOURCE_INPUT_BURST,
     LOUDNESS_ESTIMATE_WAIT_SECONDS,
@@ -1966,7 +1967,7 @@ class StreamsAudio:
                             )
                     # trigger pre-buffering of the next item well before end
                     # to ensure the raw PCM is ready when the next item needs to be streamed.
-                    # tracks and sound effects are finite files that fill and close immediately;
+                    # tracks and sound effects are files that fill their buffer right away;
                     # live sources (radio, audio_source) open an upstream connection that would
                     # sit idle and likely time out before the player actually consumes it.
                     # For a realtime source the fill-complete signal usually prepares the next
@@ -5426,6 +5427,8 @@ class StreamsAudio:
                     "1",
                     "-readrate_initial_burst",
                     str(HLS_RADIO_INPUT_BURST),
+                    "-readrate_catchup",
+                    str(HLS_RADIO_INPUT_CATCHUP),
                 ]
             return substream.path, seek_position, extra_input_args
 

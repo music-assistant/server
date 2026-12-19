@@ -123,6 +123,7 @@ from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
     INIT_SEGMENT_NAME,
     PLAYLIST_NAME,
+    ROUND_QUERY,
     SEGMENT_SUFFIX,
     START_QUERY,
     HlsStream,
@@ -1043,6 +1044,9 @@ class StreamsController(CoreController):
         queue_item_id = queue_item.queue_item_id
         # the sweeps over open requests read the item from here, however the URL named it
         request[REQUEST_QUEUE_ITEM_ID] = queue_item_id
+        if queue_item.media_type == MediaType.RADIO:
+            # a radio stream does not end by itself, so a player may ask to continue the one it lost
+            self._refuse_lost_stream_continuation(request, queue_item_id)
         hls_part = request.match_info.get("hls_part")
 
         # registered before any await below: a session rotation mid-setup must be
@@ -1765,6 +1769,8 @@ class StreamsController(CoreController):
         """
         assert queue_item.streamdetails is not None  # for type checking
         session_id = request.match_info["session_id"]
+        player_id = request.match_info["player_id"]
+        is_radio = queue_item.media_type == MediaType.RADIO
         first_chunk_received = False
         bytes_sent = 0
         stream_completed = False
@@ -1787,8 +1793,13 @@ class StreamsController(CoreController):
                         break
                     try:
                         for part in plan.icy.frame(chunk) if plan.icy else (chunk,):
+                            if is_radio:
+                                # recorded before the write: a player never holds more than recorded
+                                self._queue_stream_requests.record_stream_bytes_sent(
+                                    player_id, request.path, bytes_sent + len(part)
+                                )
                             await resp.write(part)
-                        bytes_sent += len(chunk)
+                            bytes_sent += len(part)
                         if not first_chunk_received:
                             first_chunk_received = True
                             # inform the queue that the track is now loaded in the buffer
@@ -1846,7 +1857,6 @@ class StreamsController(CoreController):
             asks to continue it, which restarts the flow stream of the queue where it plays now.
         """
         queue_id = request.match_info["queue_id"]
-        player_id = request.match_info["player_id"]
         session_id = request.match_info["session_id"]
         if self.mass.player_queues.flow_stream_finished(queue_id):
             # the session already streamed everything it had; a player that opens it again
@@ -1862,14 +1872,33 @@ class StreamsController(CoreController):
                     headers={"Content-Range": f"bytes */{range_start}"}
                 )
             raise web.HTTPNotFound(reason=f"Flow stream already finished: {session_id}")
+        self._refuse_lost_stream_continuation(request)
+
+    def _refuse_lost_stream_continuation(
+        self, request: web.Request, queue_item_id: str | None = None
+    ) -> None:
+        """
+        Refuse a player's request to continue a stream it lost, when its queue restarts instead.
+
+        :param request: The request of the player.
+        :param queue_item_id: The radio item the request is for, None for the flow stream.
+        :raises web.HTTPRequestRangeNotSatisfiable: When the player asks to continue the flow
+            stream or radio stream it got last, after the bytes it holds, and the queue restarts
+            where it plays now.
+        """
+        queue_id = request.match_info["queue_id"]
+        player_id = request.match_info["player_id"]
+        session_id = request.match_info["session_id"]
         if (
             request.method == "GET"
+            and (stream_sent := self._queue_stream_requests.stream_bytes_sent(player_id))
+            and stream_sent[0] == request.path
             and request.headers.get("Range")
-            and (range_start := request.http_range.start)
-            and (flow_sent := self._queue_stream_requests.flow_bytes_sent(player_id))
-            and flow_sent[0] == request.path
-            and range_start <= flow_sent[1]
-            and self.mass.player_queues.restart_lost_flow_stream(queue_id, session_id)
+            # a suffix range (bytes=-N) has a negative start: a probe of the end, no continuation
+            and 0 < (range_start := request.http_range.start or 0) <= stream_sent[1]
+            and self.mass.player_queues.restart_lost_flow_stream(
+                queue_id, session_id, queue_item_id=queue_item_id
+            )
         ):
             # the player lost its connection and asks to continue after the bytes it holds,
             # which a new stream can not do: the queue restarts it where it plays now
@@ -2059,7 +2088,9 @@ class StreamsController(CoreController):
             nonlocal bytes_sent
             # counted before the write, so a player never holds more than recorded
             bytes_sent += len(data)
-            self._queue_stream_requests.record_flow_bytes_sent(player_id, request.path, bytes_sent)
+            self._queue_stream_requests.record_stream_bytes_sent(
+                player_id, request.path, bytes_sent
+            )
             await resp.write(data)
 
         cut_off = False
@@ -2234,6 +2265,28 @@ class StreamsController(CoreController):
             # details while the play before it runs on
             return int(self.mass.player_queues.current_play_start(queue.queue_id))
         return int(queue_item.streamdetails.seek_position)
+
+    def _hls_stream_key(
+        self, request: web.Request, queue: PlayerQueue | None, queue_item: QueueItem
+    ) -> KeptStreamKey:
+        """
+        Return what makes the VOD HLS stream a request for a queue item asks for.
+
+        A playlist url that names the first round of the item's load asks for the play of the
+        item its player is in. Any other request asks for the stream from where the item's
+        stream details start.
+
+        :param request: The request for a part of the stream.
+        :param queue: The queue the item plays on, if it still exists.
+        :param queue_item: The queue item, with its stream details resolved.
+        """
+        key = _queue_item_key(request, queue_item)
+        if queue is None or request.query.get(ROUND_QUERY) != "0":
+            return key
+        # the speaker reads the playlist of the play it is in again before it fetches the next
+        # round, under the url of its own round: the next play of an item that repeats itself
+        # moved the start of its stream details by then
+        return key._replace(start_position=self._play_start(queue, queue_item))
 
     def _kept_hls_stream(
         self, request: web.Request, url_player_id: str, key: KeptStreamKey
@@ -2577,7 +2630,7 @@ class StreamsController(CoreController):
             return await self._serve_live_item(request, queue, queue_item, player, plan)
         # kept under the id the url names: the protocol that renders it can change in between
         url_player_id = request.match_info["player_id"]
-        key = _queue_item_key(request, queue_item)
+        key = self._hls_stream_key(request, queue, queue_item)
         if (hls := self._kept_hls_stream(request, url_player_id, key)) is None:
             frames, mix = self._declared_length(
                 request,
@@ -3628,7 +3681,9 @@ class StreamsController(CoreController):
         assert queue_item.streamdetails is not None
         if "hls_part" in request.match_info:
             url_player_id = request.match_info["player_id"]
-            hls_key = _queue_item_key(request, queue_item)
+            hls_key = self._hls_stream_key(
+                request, self.mass.player_queues.get(queue_item.queue_id), queue_item
+            )
             live_key = _live_item_key(request, queue_item)
             declares_length = (
                 self._kept_hls_stream(request, url_player_id, hls_key) is None

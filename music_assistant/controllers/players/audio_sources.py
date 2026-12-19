@@ -720,6 +720,8 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         """
         # default to MA queue source, which can also be named by a legacy id of its player
         source = player_id if source is None else self.resolve_player_id(source)
+        # a queue named by the id of its player is held as active source by its own id
+        queue_source = self.mass.player_queues.queue_id_for(source)
         player = self._get_reachable_player(player_id)
         # check if player is already playing and source is different
         # in that case we need to stop the player first
@@ -732,7 +734,7 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             and own_protocol.role == ProtocolRole.VIRTUAL
             and any(x.id == source for x in own_protocol.source_list)
         )
-        if prev_source and source != prev_source and not handed_over:
+        if prev_source and prev_source not in (source, queue_source) and not handed_over:
             with suppress(PlayerCommandFailed, RuntimeError):
                 # just try to stop (regardless of state) and let it settle, so the
                 # new source does not race the teardown. A player that already
@@ -753,8 +755,8 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         await self._release_audio_source(player_id)
         # check if source is a mass queue
         # this can be used to restore the queue after a source switch
-        if self.mass.player_queues.get(self.mass.player_queues.queue_id_for(source)):
-            player.set_active_mass_source(source)
+        if self.mass.player_queues.get(queue_source):
+            player.set_active_mass_source(queue_source)
             return
         # A plugin's instance_id as the source plays its only AudioSource via
         # player_queues.play_media, for clients, scripts and HA automations that
