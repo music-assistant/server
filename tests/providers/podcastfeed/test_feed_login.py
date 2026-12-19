@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
@@ -10,14 +10,11 @@ import pytest
 from aiohttp import encode_basic_auth, web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.enums import MediaType, ProviderType
-from music_assistant_models.errors import LoginFailed
+from music_assistant_models.errors import LoginFailed, ProviderUnavailableError
 from music_assistant_models.provider import ProviderManifest
 
 from music_assistant.constants import CONF_PASSWORD, CONF_PROVIDERS, CONF_USERNAME
-from music_assistant.helpers.podcast_parsers import (
-    get_podcastparser_dict,
-    resolve_login_protected_stream_url,
-)
+from music_assistant.helpers.podcast_parsers import get_podcastparser_dict
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.podcastfeed import (
     CONF_FEED_URL,
@@ -25,10 +22,14 @@ from music_assistant.providers.podcastfeed import (
     PodcastMusicprovider,
     setup_flow,
 )
+from music_assistant.providers.podcastfeed.helpers import resolve_login_protected_stream_url
 from music_assistant.providers.podcastfeed.setup_flow import (
     _apply_submitted_values,
     _validate_setup_data,
 )
+
+if TYPE_CHECKING:
+    from music_assistant_models.setup_flow import SetupFlowStep
 
 LOGIN = encode_basic_auth("listener@example.com", "secret")
 WRONG_LOGIN = encode_basic_auth("listener@example.com", "wrong")
@@ -438,20 +439,18 @@ def test_username_with_colon_is_refused() -> None:
     assert _validate_setup_data(setup_data, is_new_setup=False) == "username_has_colon"
 
 
-async def test_reconfigure_clearing_the_username_removes_the_stored_login(
-    mass_minimal: MusicAssistant,
-) -> None:
-    """A login cleared on reconfigure is gone from the stored setup data, not kept by the merge."""
+def _store_feed_provider(mass: MusicAssistant) -> str:
+    """Store a podcast feed provider with a login and return its instance id."""
     instance_id = "podcastfeed--test"
-    mass_minimal._provider_manifests["podcastfeed"] = ProviderManifest(
+    mass._provider_manifests["podcastfeed"] = ProviderManifest(
         type=ProviderType.MUSIC,
         domain="podcastfeed",
         name="Podcast RSS Feed",
         description="",
         codeowners=[],
     )
-    encrypt = mass_minimal.config.encrypt_string
-    mass_minimal.config.set(
+    encrypt = mass.config.encrypt_string
+    mass.config.set(
         f"{CONF_PROVIDERS}/{instance_id}",
         {
             "type": "music",
@@ -466,18 +465,108 @@ async def test_reconfigure_clearing_the_username_removes_the_stored_login(
             },
         },
     )
+    return instance_id
+
+
+async def _reconfigure(
+    mass: MusicAssistant, instance_id: str, submitted: dict[str, str], refresh: AsyncMock
+) -> SetupFlowStep:
+    """Run a reconfigure of the feed provider with the given form values."""
     with (
-        patch.object(
-            mass_minimal.config, "_get_setup_flow_module", AsyncMock(return_value=setup_flow)
-        ),
-        patch.object(mass_minimal, "load_provider_config", AsyncMock()),
+        patch.object(mass.config, "_get_setup_flow_module", AsyncMock(return_value=setup_flow)),
+        patch.object(mass, "load_provider_config", AsyncMock()),
+        patch.object(setup_flow, "refresh_cached_podcast", refresh),
     ):
-        step = await mass_minimal.config.reconfigure_provider(instance_id)
-        await mass_minimal.config.submit_setup_flow(
-            step.flow_id,
-            {CONF_FEED_URL: "https://example.com/feed.xml", CONF_USERNAME: "", CONF_PASSWORD: ""},
+        step = await mass.config.reconfigure_provider(instance_id)
+        return await mass.config.submit_setup_flow(
+            step.flow_id, {CONF_FEED_URL: "https://example.com/feed.xml", **submitted}
         )
 
+
+async def test_reconfigure_clearing_the_username_removes_the_stored_login(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A login cleared on reconfigure is gone from the stored setup data, not kept by the merge."""
+    instance_id = _store_feed_provider(mass_minimal)
+
+    refresh = AsyncMock()
+
+    await _reconfigure(mass_minimal, instance_id, {CONF_USERNAME: "", CONF_PASSWORD: ""}, refresh)
+
+    assert refresh.await_args.kwargs["authorization"] is None
     setup_data = mass_minimal.config.get(f"{CONF_PROVIDERS}/{instance_id}/setup_data")
     assert setup_data[CONF_USERNAME] is None
     assert setup_data[CONF_PASSWORD] is None
+
+
+async def test_reconfigure_with_a_new_login_reads_the_feed_with_it(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A changed login is tried on the feed itself, not taken from the cached feed."""
+    instance_id = _store_feed_provider(mass_minimal)
+    refresh = AsyncMock()
+
+    await _reconfigure(
+        mass_minimal, instance_id, {CONF_USERNAME: "me", CONF_PASSWORD: "new"}, refresh
+    )
+
+    refresh.assert_awaited_once()
+    assert refresh.await_args.kwargs["authorization"] == encode_basic_auth("me", "new")
+    setup_data = mass_minimal.config.get(f"{CONF_PROVIDERS}/{instance_id}/setup_data")
+    assert mass_minimal.config.decrypt_string(setup_data[CONF_PASSWORD]) == "new"
+
+
+async def test_reconfigure_with_a_rejected_login_shows_an_error_and_keeps_the_old_one(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A changed login the feed rejects is reported in the form and not stored."""
+    instance_id = _store_feed_provider(mass_minimal)
+    refresh = AsyncMock(side_effect=LoginFailed("rejected"))
+
+    step = await _reconfigure(
+        mass_minimal, instance_id, {CONF_USERNAME: "me", CONF_PASSWORD: "wrong"}, refresh
+    )
+
+    assert step.errors == {"base": "login_rejected"}
+    setup_data = mass_minimal.config.get(f"{CONF_PROVIDERS}/{instance_id}/setup_data")
+    assert mass_minimal.config.decrypt_string(setup_data[CONF_PASSWORD]) == "pw"
+
+
+async def test_reconfigure_keeping_the_login_does_not_read_the_feed(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A reconfigure that leaves the login as it was does not download the feed."""
+    instance_id = _store_feed_provider(mass_minimal)
+    refresh = AsyncMock()
+
+    await _reconfigure(mass_minimal, instance_id, {CONF_USERNAME: "me", CONF_PASSWORD: ""}, refresh)
+
+    refresh.assert_not_awaited()
+
+
+async def test_reconfigure_with_a_new_username_and_blank_password_uses_the_stored_password(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A changed username with the password left blank is tried with the stored password."""
+    instance_id = _store_feed_provider(mass_minimal)
+    refresh = AsyncMock()
+
+    await _reconfigure(
+        mass_minimal, instance_id, {CONF_USERNAME: "someone", CONF_PASSWORD: ""}, refresh
+    )
+
+    assert refresh.await_args.kwargs["authorization"] == encode_basic_auth("someone", "pw")
+
+
+async def test_reconfigure_with_an_unreachable_feed_shows_an_error(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A feed that cannot be read with the changed login is reported in the form."""
+    instance_id = _store_feed_provider(mass_minimal)
+    refresh = AsyncMock(side_effect=ProviderUnavailableError("down"))
+
+    step = await _reconfigure(
+        mass_minimal, instance_id, {CONF_USERNAME: "me", CONF_PASSWORD: "new"}, refresh
+    )
+
+    assert step.errors == {"base": "feed_unavailable"}

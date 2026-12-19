@@ -34,7 +34,6 @@ from music_assistant_models.media_items import (
 from yarl import URL
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
-from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.transcripts import (
     cues_to_text,
     document_to_text,
@@ -64,11 +63,6 @@ _TRANSCRIPT_READ_CHUNK = 64 * 1024
 _BROWSER_UA_HEADERS = {"User-Agent": "Mozilla/5.0"}
 # HTTP statuses that mean a feed no longer exists, as opposed to a host that is down
 _FEED_GONE_STATUSES = frozenset({404, 410})
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-# an enclosure behind a login passes through trackers and a CDN before the audio, so its
-# redirects are followed one hop at a time, up to this many
-_MAX_STREAM_REDIRECTS = 10
-_STREAM_RESOLVE_TIMEOUT = ClientTimeout(total=15)
 
 # transcript formats carrying timings, most preferred first. Anything else is still
 # usable, but only as untimed text.
@@ -119,51 +113,23 @@ async def get_podcastparser_dict(
     feed_data: bytes | None = None
     feed_gone = False
     last_error: ClientError | TimeoutError | None = None
-    # aiohttp refuses a login in both the url and the header, so the header replaces it
-    request_url = (
-        feed_url
-        if authorization is None
-        else URL(feed_url, encoded="%" in feed_url).with_user(None)
-    )
-    redirect_retried = False
     # reports on discord show that some feeds need the opposite, so also try without any UA
-    headers_to_try = [_BROWSER_UA_HEADERS, {}]
-    while headers_to_try:
-        headers = headers_to_try.pop(0)
+    for headers in [_BROWSER_UA_HEADERS, {}]:
         # raises ClientError on status failure
         # ClientError is the base class of all possible Error, i.e. not authorized,
         # url doesn't exist etc. The body is read inside the context manager, so a
         # connection is never left open when a feed fails midway. TimeoutError (raised on
         # total-timeout) is not a ClientError, so it is caught explicitly.
         try:
-            request_headers = (
-                headers if authorization is None else {**headers, hdrs.AUTHORIZATION: authorization}
-            )
-            async with session.get(
-                request_url, headers=request_headers, raise_for_status=True
-            ) as response:
-                feed_data = await response.read()
+            if authorization is None:
+                async with session.get(
+                    feed_url, headers=headers, raise_for_status=True
+                ) as response:
+                    feed_data = await response.read()
+            else:
+                feed_data = await _read_feed_with_login(session, feed_url, headers, authorization)
         except (ClientError, TimeoutError) as err:
             last_error = err
-            if (
-                authorization is not None
-                and isinstance(err, ClientResponseError)
-                and err.status == 401
-            ):
-                challenge = err.headers.get(hdrs.WWW_AUTHENTICATE, "") if err.headers else ""
-                moved_url = err.request_info.real_url
-                if (
-                    not redirect_retried
-                    and moved_url.origin() != URL(request_url).origin()
-                    and challenge.lower().startswith("basic")
-                ):
-                    # aiohttp drops the login when a redirect leaves the feed's origin,
-                    # so the address the feed moved to is asked again with the login
-                    redirect_retried = True
-                    request_url = moved_url
-                    headers_to_try.insert(0, headers)
-                    continue
-                raise LoginFailed("The podcast feed rejected the username or password.") from err
             if isinstance(err, ClientResponseError) and err.status in _FEED_GONE_STATUSES:
                 feed_gone = True
             continue
@@ -268,57 +234,6 @@ async def refresh_cached_podcast(
         expiration=cache_expiration,
     )
     return parsed_feed
-
-
-async def resolve_login_protected_stream_url(
-    *, session: aiohttp.ClientSession, url: str, authorization: str
-) -> tuple[str, bool]:
-    """
-    Return the url to stream a login protected episode from.
-
-    The login is only sent to the host that asks for it, never to the trackers and CDNs
-    the episode passes through.
-
-    :param session: The HTTP session to resolve the url with.
-    :param url: The episode's enclosure url.
-    :param authorization: Authorization header value holding the podcast's login.
-    :returns: The url to stream from, and whether the login must be sent along with it.
-    :raises LoginFailed: The host rejected the login.
-    :raises MediaNotFoundError: The url redirects too often.
-    :raises ProviderUnavailableError: The url could not be resolved right now.
-    """
-    # the errors raised here leave the url out, as a login protected link usually holds
-    # the account name
-    current_url = url
-    login_sent = False
-    for _ in range(_MAX_STREAM_REDIRECTS):
-        try:
-            async with session.get(
-                encoded_request_url(current_url),
-                headers={hdrs.AUTHORIZATION: authorization} if login_sent else None,
-                allow_redirects=False,
-                timeout=_STREAM_RESOLVE_TIMEOUT,
-            ) as response:
-                status = response.status
-                location = response.headers.get(hdrs.LOCATION)
-                challenge = response.headers.get(hdrs.WWW_AUTHENTICATE, "")
-        except (ClientError, TimeoutError) as err:
-            raise ProviderUnavailableError("Could not resolve the episode url") from err
-        if status in _REDIRECT_STATUSES and location:
-            next_url = urljoin(current_url, location)
-            if login_sent and URL(next_url).origin() != URL(current_url).origin():
-                # the host that checked the login hands out a link that works on its own,
-                # so the rest of the chain is left to the stream reader without the login
-                return next_url, False
-            current_url = next_url
-            continue
-        if status == 401 and challenge.lower().startswith("basic"):
-            if login_sent:
-                raise LoginFailed("The podcast host rejected the username or password.")
-            login_sent = True
-            continue
-        return current_url, login_sent
-    raise MediaNotFoundError("The episode url redirects too often")
 
 
 def parse_podcast(
@@ -908,3 +823,35 @@ def _podcastparser_guid(feed_url: str, item: Element) -> str | None:
     if enclosure is not None and (url := enclosure.get("url")):
         return str(podcastparser.parse_url(urljoin(feed_url, url.lstrip())))
     return None
+
+
+async def _read_feed_with_login(
+    session: aiohttp.ClientSession, feed_url: str, headers: dict[str, str], authorization: str
+) -> bytes:
+    """Return the body of a feed behind a login, raising LoginFailed when the login is rejected."""
+    # aiohttp refuses a login in both the url and the header, so the header replaces it
+    request_url = URL(feed_url, encoded="%" in feed_url).with_user(None)
+    request_headers = {**headers, hdrs.AUTHORIZATION: authorization}
+    try:
+        async with session.get(
+            request_url, headers=request_headers, raise_for_status=True
+        ) as response:
+            return await response.read()
+    except ClientResponseError as err:
+        if err.status != 401:
+            raise
+        moved_url = err.request_info.real_url
+        challenge = err.headers.get(hdrs.WWW_AUTHENTICATE, "") if err.headers else ""
+        if moved_url.origin() == request_url.origin() or not challenge.lower().startswith("basic"):
+            raise LoginFailed("The podcast feed rejected the username or password.") from err
+    # aiohttp drops the login when a redirect leaves the feed's origin, so the address the
+    # feed moved to is asked once more with the login
+    try:
+        async with session.get(
+            moved_url, headers=request_headers, raise_for_status=True
+        ) as response:
+            return await response.read()
+    except ClientResponseError as err:
+        if err.status == 401:
+            raise LoginFailed("The podcast feed rejected the username or password.") from err
+        raise

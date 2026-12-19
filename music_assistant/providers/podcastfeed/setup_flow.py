@@ -6,12 +6,20 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+import podcastparser
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
+from music_assistant_models.errors import (
+    LoginFailed,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+)
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
+from music_assistant.helpers.podcast_parsers import refresh_cached_podcast
 from music_assistant.models.setup_flow import SetupFlowError
 from music_assistant.providers.podcastfeed import CONF_FEED_URL
+from music_assistant.providers.podcastfeed.helpers import build_feed_authorization
 
 if TYPE_CHECKING:
     from music_assistant.models.setup_flow import SetupSession
@@ -39,6 +47,9 @@ async def run_setup(session: SetupSession) -> None:
         submitted = await session.form(entries, step_id="user", errors=errors, last_step=True)
         _apply_submitted_values(setup_data, submitted)
         if error := _validate_setup_data(setup_data, is_new_setup=session.context.kind == "setup"):
+            errors = {"base": error}
+            continue
+        if error := await _check_changed_login(session, setup_data):
             errors = {"base": error}
             continue
         try:
@@ -87,4 +98,38 @@ def _validate_setup_data(setup_data: dict[str, Any], *, is_new_setup: bool) -> s
         return "login_in_feed_url_and_fields"
     if ":" in str(setup_data.get(CONF_USERNAME) or ""):
         return "username_has_colon"
+    return None
+
+
+async def _check_changed_login(session: SetupSession, setup_data: dict[str, Any]) -> str | None:
+    """Return why an existing feed cannot be read with its changed login, or None when it can."""
+    stored = session.context.setup_data
+    instance_id = session.context.instance_id
+    if instance_id is None or all(
+        (stored.get(key) or None) == (setup_data.get(key) or None)
+        for key in (CONF_USERNAME, CONF_PASSWORD)
+    ):
+        # a new feed is read fresh when the provider loads, and an unchanged login was tried before
+        return None
+    feed_url = podcastparser.normalize_feed_url(str(setup_data.get(CONF_FEED_URL, "")))
+    if feed_url is None:
+        return None
+    username = setup_data.get(CONF_USERNAME)
+    password = setup_data.get(CONF_PASSWORD)
+    # the cached feed would let the provider load without trying the new login
+    try:
+        await refresh_cached_podcast(
+            mass=session.mass,
+            provider_instance_id=instance_id,
+            feed_url=feed_url,
+            authorization=build_feed_authorization(
+                feed_url,
+                str(username) if username else None,
+                str(password) if password else None,
+            ),
+        )
+    except LoginFailed:
+        return "login_rejected"
+    except MediaNotFoundError, ProviderUnavailableError:
+        return "feed_unavailable"
     return None

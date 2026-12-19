@@ -14,7 +14,6 @@ from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any
 
 import podcastparser
-from aiohttp import BasicAuth, encode_basic_auth
 from aiohttp.client_exceptions import ClientError
 from music_assistant_models.enums import (
     ContentType,
@@ -33,7 +32,6 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 from music_assistant_models.streamdetails import StreamDetails
-from yarl import URL
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
 from music_assistant.controllers.cache import BYPASS_CACHE, use_cache
@@ -46,9 +44,12 @@ from music_assistant.helpers.podcast_parsers import (
     parse_podcast,
     parse_podcast_episode,
     refresh_cached_podcast,
-    resolve_login_protected_stream_url,
 )
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.providers.podcastfeed.helpers import (
+    build_feed_authorization,
+    resolve_login_protected_stream_url,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
@@ -96,12 +97,12 @@ class PodcastMusicprovider(MusicProvider):
         self.podcast_id = create_safe_string(self.feed_url.replace("http", ""))
 
         username = self.get_setup_value(CONF_USERNAME)
-        if username:
-            password = self.get_setup_value(CONF_PASSWORD)
-            self.feed_authorization = encode_basic_auth(str(username), str(password or ""))
-        elif url_login := BasicAuth.from_url(URL(self.feed_url)):
-            # a feed added with the login in its url needs that login for its episodes too
-            self.feed_authorization = encode_basic_auth(url_login.login, url_login.password)
+        password = self.get_setup_value(CONF_PASSWORD)
+        self.feed_authorization = build_feed_authorization(
+            self.feed_url,
+            str(username) if username else None,
+            str(password) if password else None,
+        )
 
         try:
             self.parsed_podcast: dict[str, Any] = await self._cache_get_podcast()
