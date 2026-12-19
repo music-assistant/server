@@ -95,6 +95,7 @@ _MP4_FREEFORM_SINGLE_TAGS = (
     ("MusicBrainz Track Id", "musicbrainztrackid"),
     ("MusicBrainz Recording Id", "musicbrainzrecordingid"),
     ("MusicBrainz Release Track Id", "musicbrainzreleasetrackid"),
+    ("Acoustid Id", "acoustidid"),
     ("REPLAYGAIN_TRACK_GAIN", "replaygaintrackgain"),
     ("REPLAYGAIN_ALBUM_GAIN", "replaygainalbumgain"),
 )
@@ -678,6 +679,11 @@ class AudioTags:
                 # sometimes the field contains multiple values
                 return split_items(tag, True)
         return ()
+
+    @property
+    def acoustid(self) -> str | None:
+        """Return the AcoustID tag if present (never the AcoustID fingerprint)."""
+        return self.tags.get("acoustidid")
 
     @property
     def barcode(self) -> str | None:
@@ -1339,7 +1345,7 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
     # Additional tags
     if barcode := _id3_get_tag_text(tags, "TXXX:BARCODE"):
         result["barcode"] = barcode
-    if tsrc := _id3_get_tag_text(tags, "TXXX:TSRC"):
+    if tsrc := _id3_get_tag_text(tags, "TSRC"):
         result["tsrc"] = tsrc
 
     # Sort tags (multi-value to support multiple artists)

@@ -38,6 +38,7 @@ from music_assistant.helpers.tags import (
     parse_tags_mutagen,
     split_artists,
     split_items,
+    write_identifier_tags,
     write_replaygain_track_gain,
 )
 
@@ -1428,6 +1429,81 @@ def test_release_track_id_is_read_from_a_wavpack_file(tmp_path: pathlib.Path) ->
     assert result.get("musicbrainzrecordingid") == VALID_MBID
     assert result.get("musicbrainzreleasetrackid") == RELEASE_TRACK_MBID
     assert "musicbrainztrackid" not in result
+
+
+ACOUSTID = "9c4a2b1e-6f3d-4e8a-b5c7-2d1f0e9a8b7c"
+ACOUSTID_FINGERPRINT = "AQADtEmUaEkSRZEGAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+ISRCS = ("USRC17607839", "GBAYE0601498", "NLA507100025", "DEUM71500123")
+
+
+@pytest.mark.parametrize("source", [FILE_FLAC, FILE_MP3, FILE_M4A], ids=["flac", "mp3", "m4a"])
+async def test_the_acoustid_written_to_a_file_is_read_back(
+    tmp_path: pathlib.Path, source: str
+) -> None:
+    """The AcoustID is written under Picard's tag name in each format, and read back from it."""
+    dest = tmp_path / pathlib.Path(source).name
+    shutil.copy(source, dest)
+    assert await write_identifier_tags(str(dest), acoustid=ACOUSTID)
+
+    _tags = await tags.async_parse_tags(str(dest))
+
+    assert _tags.acoustid == ACOUSTID
+
+
+def _tag_flac_acoustid_fingerprint(path: str) -> None:
+    """Write only the AcoustID fingerprint, under Picard's tag name in FLAC."""
+    flac = FLAC(path)  # type: ignore[no-untyped-call]
+    flac["ACOUSTID_FINGERPRINT"] = ACOUSTID_FINGERPRINT
+    flac.save()
+
+
+def _tag_mp3_acoustid_fingerprint(path: str) -> None:
+    """Write only the AcoustID fingerprint, under Picard's tag name in ID3."""
+    id3 = ID3(path)  # type: ignore[no-untyped-call]
+    id3.add(TXXX(encoding=3, desc="Acoustid Fingerprint", text=[ACOUSTID_FINGERPRINT]))  # type: ignore[no-untyped-call]
+    id3.save()
+
+
+def _tag_m4a_acoustid_fingerprint(path: str) -> None:
+    """Write only the AcoustID fingerprint, under Picard's tag name in MP4."""
+    mp4 = MP4(path)  # type: ignore[no-untyped-call]
+    mp4["----:com.apple.iTunes:Acoustid Fingerprint"] = [
+        MP4FreeForm(ACOUSTID_FINGERPRINT.encode())  # type: ignore[no-untyped-call]
+    ]
+    mp4.save()  # type: ignore[no-untyped-call]
+
+
+@pytest.mark.parametrize(
+    ("source", "write_fingerprint"),
+    [
+        (FILE_FLAC, _tag_flac_acoustid_fingerprint),
+        (FILE_MP3, _tag_mp3_acoustid_fingerprint),
+        (FILE_M4A, _tag_m4a_acoustid_fingerprint),
+    ],
+    ids=["flac", "mp3", "m4a"],
+)
+async def test_the_acoustid_fingerprint_is_never_taken_for_the_id(
+    tmp_path: pathlib.Path, source: str, write_fingerprint: Callable[[str], None]
+) -> None:
+    """A file with a fingerprint but no AcoustID has no AcoustID."""
+    dest = tmp_path / pathlib.Path(source).name
+    shutil.copy(source, dest)
+    write_fingerprint(str(dest))
+
+    _tags = await tags.async_parse_tags(str(dest))
+
+    assert _tags.acoustid is None
+
+
+async def test_every_isrc_written_to_an_mp3_file_is_read_back(tmp_path: pathlib.Path) -> None:
+    """ID3v2.4 holds several ISRCs in one null separated frame, and each of them is kept."""
+    dest = tmp_path / "isrcs.mp3"
+    shutil.copy(FILE_MP3, dest)
+    assert await write_identifier_tags(str(dest), isrcs=list(ISRCS))
+
+    _tags = await tags.async_parse_tags(str(dest))
+
+    assert _tags.isrc == ISRCS
 
 
 def _tags_with(raw_tags: dict[str, str]) -> tags.AudioTags:
