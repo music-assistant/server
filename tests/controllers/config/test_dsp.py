@@ -16,6 +16,7 @@ from music_assistant_models.dsp import (
     DSPConfig,
     DSPConfigPreset,
     GainFilter,
+    SafetyLimiterFilter,
     ToneControlFilter,
 )
 from music_assistant_models.enums import EventType
@@ -450,7 +451,10 @@ async def test_save_dsp_config_rejects_unknown_ir() -> None:
             DSPConfig(enabled=True, filters=[ConvolutionFilter(enabled=True, ir_id="gone")]),
         )
 
-    assert config.get_player_dsp_config("player-1").filters == [GainFilter(enabled=True)]
+    assert config.get_player_dsp_config("player-1").filters == [
+        GainFilter(enabled=True),
+        SafetyLimiterFilter(enabled=True),
+    ]
 
 
 async def test_save_dsp_preset_rejects_unknown_ir() -> None:
