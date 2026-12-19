@@ -263,6 +263,7 @@ class TrackSyncDetails(LibraryItemSyncDetails):
 
     has_album: bool
     has_artists: bool
+    recording_ids: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)
