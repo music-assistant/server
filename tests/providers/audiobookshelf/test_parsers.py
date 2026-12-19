@@ -67,6 +67,33 @@ def test_audiobook_name_with_subtitle(subtitle: str | None, name: str) -> None:
     assert _parse_book(expanded_book(subtitle=subtitle)).name == name
 
 
+@pytest.mark.parametrize(
+    ("subtitle", "series", "name"),
+    [
+        ("The Expanse, Book 8", [("The Expanse", "8")], "Title"),
+        ("Expanse Series, Book 4", [("The Expanse (Chronological)", "4")], "Title"),
+        ("Culture Series, Book 4", [("Culture", "4")], "Title"),
+        (
+            "The Complete Expanse Story Collection",
+            [("The Expanse", None)],
+            "Title | The Complete Expanse Story Collection",
+        ),
+        ("The Expanse, Book 8", [("The Expanse", "9")], "Title | The Expanse, Book 8"),
+        ("Book 8", [], "Title | Book 8"),
+        ("Part One", [("Dune", "1")], "Title | Part One"),
+    ],
+)
+def test_audiobook_name_without_series_position_subtitle(
+    subtitle: str, series: list[tuple[str, str | None]], name: str
+) -> None:
+    """A subtitle that only names the book's series and position is not appended."""
+    abs_series = [
+        {"id": f"series{i}", "name": s_name, "sequence": sequence}
+        for i, (s_name, sequence) in enumerate(series)
+    ]
+    assert _parse_book(expanded_book(subtitle=subtitle, series=abs_series)).name == name
+
+
 def test_audiobook_cover_url_has_no_token() -> None:
     """Abs serves covers without auth, so no credential is stored in the image url."""
     images = _parse_book(expanded_book()).metadata.images

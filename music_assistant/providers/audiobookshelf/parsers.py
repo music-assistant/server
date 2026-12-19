@@ -1,5 +1,6 @@
 """Parser for ABS -> MASS."""
 
+import re
 from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -48,6 +49,7 @@ from music_assistant.providers.audiobookshelf.helpers import NarratorHelper
 if TYPE_CHECKING:
     from aioaudiobookshelf.schema.media_progress import MediaProgress as AbsMediaProgress
     from aioaudiobookshelf.schema.playlist import PlaylistExpanded as AbsPlaylistExpanded
+    from aioaudiobookshelf.schema.series import SeriesSequence as AbsSeriesSequence
 
 
 def _build_cover_url(*, base_url: str, item_id: str, version: int | None = None) -> str:
@@ -268,6 +270,30 @@ def parse_podcast_episode(
     return mass_episode
 
 
+def _subtitle_is_series_position(subtitle: str, series: list[AbsSeriesSequence]) -> bool:
+    """
+    Return True if the subtitle only names one of the book's series and its position.
+
+    Publisher metadata often puts the series position in the subtitle
+    ("The Expanse, Book 8"). Series are already mapped to collections,
+    so appending such a subtitle to the name only repeats them.
+    """
+    lowered = subtitle.casefold()
+    for abs_series in series:
+        if not abs_series.name or not abs_series.sequence:
+            continue
+        # "The Expanse (Chronological)" -> "expanse"
+        name = re.sub(r"\(.*?\)", "", abs_series.name).casefold().strip()
+        name = name.removeprefix("the ").strip()
+        if (
+            name
+            and name in lowered
+            and re.search(rf"\b{re.escape(abs_series.sequence)}\b", lowered)
+        ):
+            return True
+    return False
+
+
 def parse_audiobook(
     *,
     abs_audiobook: AbsLibraryItemExpandedBook,
@@ -283,7 +309,7 @@ def parse_audiobook(
     if title is None:
         title = "UNKNOWN TITLE"
     subtitle = abs_audiobook.media.metadata.subtitle
-    if subtitle:
+    if subtitle and not _subtitle_is_series_position(subtitle, abs_audiobook.media.metadata.series):
         title += f" | {subtitle}"
     mass_audiobook = MassAudiobook(
         item_id=abs_audiobook.id_,
