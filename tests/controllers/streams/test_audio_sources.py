@@ -33,7 +33,7 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
-from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio import StreamsAudio, _turns_pacing_off
 from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
 from music_assistant.controllers.streams.live_sources import AudioSourceStream
 from music_assistant.mass import MusicAssistant
@@ -1045,6 +1045,77 @@ class TestAudioSourceSilenceKeepalive:
 
         assert chunks == [b"audio"]
         assert paced == [(pcm_format, LIVE_SOURCE_INPUT_BURST)]
+
+    @pytest.mark.asyncio
+    async def test_source_with_pacing_turned_off_is_not_paced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A CUSTOM source whose provider passes `-readrate 0` keeps its keepalive, unpaced."""
+        decoded_format = _audio_format()
+        wrapped_formats: list[AudioFormat] = []
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            yield b"audio"
+
+        async def _keepalive(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, **_: object
+        ) -> AsyncGenerator[bytes]:
+            wrapped_formats.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
+        def _pacer(*_args: object, **_kwargs: object) -> AsyncGenerator[bytes]:
+            raise AssertionError("a source with pacing turned off must not be paced")
+
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.audio_source_silence_keepalive",
+            _keepalive,
+        )
+        monkeypatch.setattr("music_assistant.controllers.streams.audio.realtime_pcm_pacer", _pacer)
+        provider = MagicMock()
+        provider.available = True
+        provider.get_audio_stream.return_value = _inner()
+        mass = MagicMock()
+        mass.get_provider.return_value = provider
+        controller = StreamsAudio(mass)
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=decoded_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.CUSTOM,
+            extra_input_args=["-readrate", "0"],
+        )
+
+        source, _, extra_input_args = await controller._resolve_media_stream_source(
+            streamdetails, seek_position=0, extra_input_args=list(streamdetails.extra_input_args)
+        )
+
+        assert not isinstance(source, str)
+        assert [chunk async for chunk in source] == [b"audio"]
+        assert wrapped_formats == [decoded_format]
+        # ffmpeg gets the provider's own -readrate 0, so neither pacer holds the source back
+        assert extra_input_args == ["-readrate", "0"]
+
+
+@pytest.mark.parametrize(
+    ("extra_input_args", "turns_off"),
+    [
+        (["-readrate", "0"], True),
+        (["-y", "-readrate", "0.0"], True),
+        ([], False),
+        (["-readrate", "1", "-readrate_initial_burst", "0.5"], False),
+        # ffmpeg takes the last occurrence of an option
+        (["-readrate", "0", "-readrate", "1"], False),
+        (["-readrate", "1", "-readrate", "0"], True),
+        (["-readrate"], False),
+        (["-readrate", "fast"], False),
+        (["-re"], False),
+    ],
+)
+def test_turns_pacing_off(extra_input_args: list[str], turns_off: bool) -> None:
+    """Only a `-readrate` of zero, as ffmpeg would read it, turns the pacing of a source off."""
+    assert _turns_pacing_off(extra_input_args) is turns_off
 
 
 def _live_source_audio(
