@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 
 import requests
@@ -20,16 +21,21 @@ from .constants import (
     CONF_LOCAL_SERVER_PORT,
     CONF_LOCAL_SERVER_SSL,
     CONF_LOCAL_SERVER_VERIFY_CERT,
+    CONF_SERVER_ID,
+    SERVER_CHOICE_MANUAL,
 )
 from .helpers import (
     CONF_LIBRARY_TYPE,
     LIBRARY_TYPE_AUDIOBOOKS,
     LIBRARY_TYPE_MUSIC,
     LIBRARY_TYPE_PODCASTS,
+    PlexAccountServer,
     PlexServerAccessError,
     configure_plex_identity,
     discover_local_servers,
+    get_account_server_section_info,
     get_section_info,
+    list_account_servers,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +46,8 @@ if TYPE_CHECKING:
 
     from .helpers import PlexSectionInfo
 
+LOGGER = logging.getLogger(__name__)
+
 AUTH_METHOD_MYPLEX = "myplex"
 AUTH_METHOD_LOCAL = "local"
 
@@ -48,34 +56,38 @@ async def run_setup(session: SetupSession) -> None:
     """
     Run the Plex setup flow.
 
-    Collects the local server details, authenticates (MyPlex OAuth or a tokenless local
-    connection), lets the user pick the music/audiobook/podcast library, and persists the
-    connection + selection as setup data.
+    Authenticates (MyPlex OAuth or a tokenless local connection), lets a signed-in user pick
+    a server from their Plex account (reached locally, remotely or through Plex Relay) or
+    enter a server address, lets the user pick the music/audiobook/podcast library, and
+    persists the connection + selection as setup data.
 
     :param session: The setup session driving the flow.
     """
     setup_data = dict(session.context.setup_data)
-    discovered = await _discover_servers(session)
-    # server details first (matches the pre-flow UI order)
-    server = await _collect_server(session, setup_data, discovered)
     # authenticate once: MyPlex OAuth is expensive to repeat on a retry
     token = await _authenticate(session)
+    servers: list[PlexAccountServer] = []
+    if token != AUTH_TOKEN_UNAUTH:
+        servers = await _account_servers(session, token)
     errors: dict[str, str | SetupFlowError] | None = None
+    server_id = await _choose_account_server(session, servers, setup_data) if servers else ""
+    discovered: tuple[str | None, int | None] = (None, None)
+    server: dict[str, ConfigValueType] = {}
+    if not server_id:
+        discovered = await _discover_servers(session)
+        server = await _collect_server(session, setup_data, discovered)
     while True:
         if errors is not None:
-            # a previous attempt failed: let the user correct the server details
-            server = await _collect_server(session, setup_data, discovered, errors=errors)
+            # a previous attempt failed: let the user pick another server (or switch to
+            # entering an address) or correct the server details
+            if server_id:
+                server_id = await _choose_account_server(session, servers, setup_data, errors)
+                errors = None
+            if not server_id:
+                server = await _collect_server(session, setup_data, discovered, errors=errors)
         try:
             sections = await session.progress_until(
-                get_section_info(
-                    session.mass,
-                    token,
-                    bool(server[CONF_LOCAL_SERVER_SSL]),
-                    str(server[CONF_LOCAL_SERVER_IP]),
-                    str(server[CONF_LOCAL_SERVER_PORT]),
-                    bool(server[CONF_LOCAL_SERVER_VERIFY_CERT]),
-                    session.context.instance_id,
-                ),
+                _section_info(session, token, server_id, server),
                 step_id="loading_libraries",
                 text="loading_libraries",
                 expires_in=60,
@@ -86,7 +98,7 @@ async def run_setup(session: SetupSession) -> None:
             errors = {"base": "server_access_denied"}
             continue
         except requests.exceptions.ConnectionError:
-            errors = {"base": "cannot_connect"}
+            errors = {"base": "cannot_connect_account_server" if server_id else "cannot_connect"}
             continue
         if not sections:
             errors = {"base": "no_libraries"}
@@ -99,6 +111,9 @@ async def run_setup(session: SetupSession) -> None:
                 {
                     CONF_AUTH_TOKEN: token,
                     **server,
+                    # always written: a reconfigure merges into the stored values, so an
+                    # address entered by hand must clear a server picked before
+                    CONF_SERVER_ID: server_id,
                     CONF_LIBRARY_ID: library_id,
                     CONF_LIBRARY_TYPE: library_type,
                 }
@@ -106,6 +121,86 @@ async def run_setup(session: SetupSession) -> None:
             return
         except SetupFlowError as err:
             errors = {"base": err}
+
+
+async def _section_info(
+    session: SetupSession,
+    token: str,
+    server_id: str,
+    server: dict[str, ConfigValueType],
+) -> list[PlexSectionInfo]:
+    """Return the music sections of the chosen server, picked from the account or by address."""
+    if server_id:
+        return await get_account_server_section_info(token, server_id)
+    return await get_section_info(
+        session.mass,
+        token,
+        bool(server[CONF_LOCAL_SERVER_SSL]),
+        str(server[CONF_LOCAL_SERVER_IP]),
+        str(server[CONF_LOCAL_SERVER_PORT]),
+        bool(server[CONF_LOCAL_SERVER_VERIFY_CERT]),
+        session.context.instance_id,
+    )
+
+
+async def _account_servers(session: SetupSession, token: str) -> list[PlexAccountServer]:
+    """Return the servers plex.tv lists for the account, or none when it cannot list them."""
+    try:
+        return await session.progress_until(
+            asyncio.to_thread(list_account_servers, token),
+            step_id="loading_servers",
+            text="loading_servers",
+            expires_in=30,
+        )
+    except Exception:
+        LOGGER.warning("Could not load the Plex servers of this account", exc_info=True)
+        return []
+
+
+async def _choose_account_server(
+    session: SetupSession,
+    servers: list[PlexAccountServer],
+    setup_data: dict[str, ConfigValueType],
+    errors: dict[str, str | SetupFlowError] | None = None,
+) -> str:
+    """
+    Show the server choice form and return the chosen server's id, or "" to enter an address.
+
+    :param session: The setup session driving the flow.
+    :param servers: The servers of the Plex account.
+    :param setup_data: The stored setup data (reconfigure), to preselect the current choice.
+    :param errors: Errors of a previous attempt to show on the form.
+    """
+    stored_id = str(setup_data.get(CONF_SERVER_ID) or "")
+    if any(server.server_id == stored_id for server in servers):
+        default = stored_id
+    elif setup_data.get(CONF_LOCAL_SERVER_IP):
+        # reconfiguring a server that was entered by hand
+        default = SERVER_CHOICE_MANUAL
+    else:
+        default = servers[0].server_id
+    values = await session.form(
+        [
+            ConfigEntry(
+                key=CONF_SERVER_ID,
+                type=ConfigEntryType.STRING,
+                required=True,
+                options=[
+                    *(
+                        ConfigValueOption(title=server.name, value=server.server_id)
+                        for server in servers
+                    ),
+                    ConfigValueOption(value=SERVER_CHOICE_MANUAL),
+                ],
+                default_value=default,
+                value=default,
+            )
+        ],
+        step_id="account_server",
+        errors=errors,
+    )
+    choice = str(values[CONF_SERVER_ID])
+    return "" if choice == SERVER_CHOICE_MANUAL else choice
 
 
 async def _discover_servers(session: SetupSession) -> tuple[str | None, int | None]:
