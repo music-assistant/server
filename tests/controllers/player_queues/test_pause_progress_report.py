@@ -139,7 +139,13 @@ async def test_pause_keeps_the_last_played_position(
         )
         ctrl._queue_data["target"] = PlayerQueueData(queue=target)
         ctrl.mass.players.get_player = Mock(  # type: ignore[method-assign]
-            return_value=SimpleNamespace(type=PlayerType.PLAYER, active_group=None, synced_to=None)
+            return_value=SimpleNamespace(
+                type=PlayerType.PLAYER,
+                active_group=None,
+                synced_to=None,
+                active_source=None,
+                fake_paused=False,
+            )
         )
         ctrl.stop = AsyncMock()  # type: ignore[method-assign]
         ctrl.load = AsyncMock()  # type: ignore[method-assign]
@@ -147,4 +153,6 @@ async def test_pause_keeps_the_last_played_position(
         ctrl._clear = Mock()  # type: ignore[method-assign]
         ctrl._resolve_default_toggles = Mock()  # type: ignore[method-assign]
         await ctrl.transfer_queue(QUEUE_ID, "target", auto_play=False)
-        assert target.resume_pos == played_until
+        # the player "target" holds the queue of the book now
+        assert ctrl.queue_id_for("target") == QUEUE_ID
+        assert ctrl._queue_data[QUEUE_ID].queue.resume_pos == played_until

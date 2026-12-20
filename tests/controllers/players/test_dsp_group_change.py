@@ -25,6 +25,9 @@ def mock_mass() -> Iterator[MagicMock]:
     mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
     mass.config.get_player_dsp_config = MagicMock(return_value=SimpleNamespace(enabled=True))
     mass.player_queues.is_playing_queue = MagicMock(return_value=True)
+    # every queue of these tests is named after the player that holds it
+    mass.player_queues.player_id_for = MagicMock(side_effect=lambda queue_id: queue_id)
+    mass.player_queues.queue_id_for = MagicMock(side_effect=lambda player_id: player_id)
     yield mass
     for scheduled in mass.create_task.call_args_list:
         target = scheduled.args[0] if scheduled.args else None
@@ -81,7 +84,7 @@ class TestDspChangeRestart:
 
         mock_mass.player_queues.is_playing_queue.assert_called_once_with("player_1", player)
         mock_mass.call_later.assert_called_once_with(
-            0, controller._resume_queue_after_dsp_change, "player_1"
+            0, controller._resume_queue_after_dsp_change, "player_1", "player_1"
         )
         _stop_and_play(controller)[0].assert_not_awaited()
 
@@ -113,7 +116,7 @@ class TestDspChangeRestart:
 
         mock_mass.player_queues.is_playing_queue.assert_not_called()
         mock_mass.call_later.assert_called_once_with(
-            0, controller._resume_queue_after_dsp_change, "player_1"
+            0, controller._resume_queue_after_dsp_change, "player_1", "player_1"
         )
 
     async def test_does_nothing_when_not_playing(self, mock_mass: MagicMock) -> None:
@@ -180,13 +183,29 @@ class TestDspChangeRestart:
 
         mock_mass.player_queues.is_playing_queue.assert_called_once_with("leader", child)
         mock_mass.call_later.assert_called_once_with(
-            0, controller._resume_queue_after_dsp_change, "leader"
+            0, controller._resume_queue_after_dsp_change, "leader", "leader"
         )
 
-    async def test_restart_skips_a_queue_emptied_while_waiting_for_the_lock(
+    async def test_restart_resumes_the_queue_its_player_still_holds(
         self, mock_mass: MagicMock
     ) -> None:
-        """A queue transferred away while the restart waited for the lock is not resumed."""
+        """The restart resumes the queue when its player still holds it, with its items."""
+        controller = _controller(mock_mass, _player())
+        mock_mass.player_queues.get = MagicMock(
+            return_value=MagicMock(queue_id="player_1", items=3)
+        )
+        mock_mass.player_queues.resume = AsyncMock()
+
+        await controller.on_player_dsp_change("player_1", after_group_change=True)
+        _delay, target, *args = mock_mass.call_later.call_args.args
+        await target(*args)
+
+        mock_mass.player_queues.resume.assert_awaited_once_with("player_1", False)
+
+    async def test_restart_skips_a_queue_moved_away_while_waiting_for_the_lock(
+        self, mock_mass: MagicMock
+    ) -> None:
+        """A queue moved to another player while the restart waited for the lock is not resumed."""
         controller = _controller(mock_mass, _player())
         queue = MagicMock(queue_id="player_1", items=3)
         mock_mass.player_queues.get = MagicMock(return_value=queue)
@@ -194,7 +213,8 @@ class TestDspChangeRestart:
 
         @asynccontextmanager
         async def _lock_held_by_transfer(*_args: object, **_kwargs: object) -> AsyncIterator[None]:
-            queue.items = 0
+            # the move gives the player the queue of the other player; its own keeps its items
+            mock_mass.player_queues.queue_id_for = MagicMock(return_value="player_2")
             yield
 
         controller.get_group_and_player_lock = _lock_held_by_transfer  # type: ignore[method-assign]

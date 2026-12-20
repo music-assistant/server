@@ -171,7 +171,12 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 return
             self.logger.info("Restarting playback of Player %s after DSP change", player_id)
             # this will restart the queue stream/playback
-            self.mass.call_later(0, self._resume_queue_after_dsp_change, active_queue.queue_id)
+            self.mass.call_later(
+                0,
+                self._resume_queue_after_dsp_change,
+                self.mass.player_queues.player_id_for(active_queue.queue_id),
+                active_queue.queue_id,
+            )
             return
         if after_group_change and not self._is_ma_managed_source(player, player.active_source):
             # an external source (a tv input, a connect session) has no stream of ours
@@ -274,12 +279,23 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 self.mass.players.on_player_dsp_change(player.player_id, after_group_change=True)
             )
 
-    async def _resume_queue_after_dsp_change(self, queue_id: str) -> None:
-        """Resume a queue to apply a DSP change, unless it was emptied while waiting for the lock."""
+    async def _resume_queue_after_dsp_change(self, player_id: str, queue_id: str) -> None:
+        """
+        Resume a queue to apply a DSP change, unless it moved or was emptied meanwhile.
+
+        :param player_id: The player that held the queue when the restart was scheduled.
+        :param queue_id: The queue to resume.
+        """
         # a running command (e.g. a leadership transfer) may move the queue away meanwhile
-        async with self.get_group_and_player_lock(self.mass.player_queues.player_id_for(queue_id)):
+        async with self.get_group_and_player_lock(player_id):
             queue = self.mass.player_queues.get(queue_id)
-            if queue is None or not queue.items:
-                self.logger.debug("Not restarting queue %s after DSP change: it is empty", queue_id)
+            if (
+                queue is None
+                or not queue.items
+                or self.mass.player_queues.queue_id_for(player_id) != queue_id
+            ):
+                self.logger.debug(
+                    "Not restarting queue %s after DSP change: it moved or is empty", queue_id
+                )
                 return
             await self.mass.player_queues.resume(queue_id, False)

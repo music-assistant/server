@@ -486,7 +486,13 @@ async def test_transfer_keeps_the_play_next_picks() -> None:
     ctrl._queue_data["target"] = PlayerQueueData(queue=target)
     ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
     ctrl.mass.players.get_player = Mock(  # type: ignore[method-assign]
-        return_value=SimpleNamespace(type=PlayerType.PLAYER, active_group=None, synced_to=None)
+        return_value=SimpleNamespace(
+            type=PlayerType.PLAYER,
+            active_group=None,
+            synced_to=None,
+            active_source=None,
+            fake_paused=False,
+        )
     )
     ctrl.stop = AsyncMock()  # type: ignore[method-assign]
     ctrl.load = AsyncMock()  # type: ignore[method-assign]
@@ -496,7 +502,10 @@ async def test_transfer_keeps_the_play_next_picks() -> None:
     await ctrl.transfer_queue("q1", "target", auto_play=False)
 
     assert picks
-    assert ctrl._queue_data["target"].play_next_item_ids == picks
+    # the player "target" holds the queue "q1" now
+    assert ctrl.queue_id_for("target") == "q1"
+    assert ctrl._queue_data["q1"].play_next_item_ids == picks
+    assert ctrl._queue_data[ctrl.queue_id_for("q1")].play_next_item_ids == set()
 
 
 async def test_play_next_mixed_batch_transition_plays_track_once() -> None:

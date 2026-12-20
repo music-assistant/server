@@ -13,8 +13,8 @@ the parts that must survive a restart; the wire model itself carries no cache lo
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple
+from dataclasses import MISSING, dataclass, field, fields
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import (
@@ -375,6 +375,135 @@ class PlayerQueueData:
             )
             if not isinstance(item, ItemMapping)
         ]
+
+
+# What a move of the music to another player, which swaps the queues of the two players, does with
+# each field of a queue: a field of the wire `PlayerQueue` as `queue.<name>`, one of
+# `PlayerQueueData` by its name. Every field is in exactly one of the three groups.
+# The content and its play settings go along with the queue to the other player.
+FIELDS_THAT_MOVE: Final = frozenset(
+    {
+        "queue.queue_id",
+        "queue.items",
+        "queue.current_index",
+        "queue.current_item",
+        "queue.next_item",
+        "queue.sources",
+        "queue.is_dynamic",
+        "queue.ended",
+        "queue.shuffle_enabled",
+        "queue.repeat_mode",
+        "queue.crossfade_enabled",
+        "queue.autoplay_enabled",
+        "queue.elapsed_time",
+        "queue.elapsed_time_last_updated",
+        "queue.resume_pos",
+        "queue.playback_speed",
+        "queue.extra_attributes",
+        "items",
+        "source_items",
+        "retired_source_items",
+        "enqueued_media_items",
+        "credited_albums",
+        "userid",
+        "fade_ordered_until",
+        "play_next_item_ids",
+        "autoplay_override",
+        "crossfade_override",
+        "own_play_action",
+        "play_action_refcount",
+        "running_play",
+        "last_counted_play",
+        "flow_buffer_completed",
+        "flow_queue_exhausted",
+        "flow_started_over",
+        "flow_restarted_session_id",
+        "flow_restart_times",
+        "next_item_id_enqueued",
+        "next_item_replaceable",
+        "next_item_id_preparing",
+        "failed_source_items",
+        "audio_buffers",
+        "items_cache_dirty",
+        "last_saved_state",
+        "announcement_position",
+    }
+)
+# What mirrors the player (its name, availability, state and the overlay its stream carries)
+# stays with the player: the two queues exchange these.
+FIELDS_OF_THE_PLAYER: Final = frozenset(
+    {
+        "queue.active",
+        "queue.display_name",
+        "queue.available",
+        "queue.state",
+        "queue.overlay_enabled",
+        "queue.overlay_source",
+        "queue.overlay_volume",
+    }
+)
+# What describes the play on the player a queue leaves goes back to its default on both queues.
+FIELDS_RESET_BY_A_MOVE: Final = frozenset(
+    {
+        "queue.index_in_buffer",
+        "queue.flow_mode",
+        "queue.smart_fades_active",
+        "queue.crossfade_available",
+        "queue.smart_shuffle_active",
+        "queue.last_locked_index",
+        "halted_by_command",
+        "prev_state",
+        "flow_mode_stream_log",
+        "flow_log_entry_playing",
+        "transitioning",
+        "session_id",
+        "started_session_id",
+        "played_session_id",
+        "last_served_item_id",
+        "served_item_ids",
+        "pending_skip_seconds",
+        "pending_skip_item_id",
+        "sleep_timer_target",
+        "sleep_timer_stopped_target",
+    }
+)
+
+
+def exchange_fields_of_the_player(first: PlayerQueueData, second: PlayerQueueData) -> None:
+    """
+    Exchange the fields of `FIELDS_OF_THE_PLAYER` between two queues whose players swap them.
+
+    :param first: One of the two queues.
+    :param second: The other queue.
+    """
+    for name in FIELDS_OF_THE_PLAYER:
+        first_owner, attribute = _field_owner(first, name)
+        second_owner, _ = _field_owner(second, name)
+        first_value = getattr(first_owner, attribute)
+        setattr(first_owner, attribute, getattr(second_owner, attribute))
+        setattr(second_owner, attribute, first_value)
+
+
+def reset_fields_of_a_move(queue_data: PlayerQueueData) -> None:
+    """
+    Put the fields of `FIELDS_RESET_BY_A_MOVE` of a queue that moves back to their defaults.
+
+    :param queue_data: The queue that moves to another player.
+    """
+    for name in FIELDS_RESET_BY_A_MOVE:
+        owner, attribute = _field_owner(queue_data, name)
+        owner_field = next(item for item in fields(owner) if item.name == attribute)
+        if owner_field.default_factory is not MISSING:
+            setattr(owner, attribute, owner_field.default_factory())
+        else:
+            setattr(owner, attribute, owner_field.default)
+
+
+def _field_owner(queue_data: PlayerQueueData, name: str) -> tuple[Any, str]:
+    """Return the object that holds a field of a swap group, and the field's attribute name."""
+    if name.startswith("queue."):
+        return queue_data.queue, name.removeprefix("queue.")
+    return queue_data, name
 
 
 @dataclass(frozen=True, slots=True)

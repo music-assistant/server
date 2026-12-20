@@ -1282,6 +1282,15 @@ class Player:
         self._active_mass_source = value
         self.update_state()
 
+    def forget_active_mass_source(self, *source_ids: str) -> None:
+        """
+        Forget the (last) active mass source when it is one of the given sources.
+
+        :param source_ids: The sources to forget, such as queues that moved to another player.
+        """
+        if self._active_mass_source is not None and self._active_mass_source in source_ids:
+            self.set_active_mass_source(None)
+
     @property
     def fake_paused(self) -> bool:
         """Return whether the player shows as paused while its output is idle."""

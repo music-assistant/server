@@ -610,6 +610,27 @@ async def test_the_dj_status_names_each_queue_by_its_player(tmp_path: Path) -> N
     assert await dj.get_queue_dj_status() == expected
 
 
+async def test_a_dj_whose_queue_moved_to_another_player_is_shown_on_that_player(
+    tmp_path: Path,
+) -> None:
+    """The first event of a queue that moved to another player tells the apps to look again."""
+    dj = _linked_dj(tmp_path)
+    queues = cast("Any", dj.mass.player_queues)
+    kitchen_queue_id = bind_queue_id(queues, "kitchen")
+    living_queue_id = bind_queue_id(queues, "living")
+    await dj.set_queue_dj(kitchen_queue_id, "rick")
+    dj.provider_events.clear()
+    # a move swaps the queues of the two players
+    queues._bind_queue_id("living", kitchen_queue_id)
+    queues._bind_queue_id("kitchen", living_queue_id)
+
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_UPDATED, kitchen_queue_id))
+    await dj._on_dj_queue_event(MassEvent(EventType.QUEUE_UPDATED, kitchen_queue_id))
+
+    assert dj.provider_events == [{"event": EVENT_QUEUE_DJ_UPDATED}]
+    assert await dj.get_queue_dj_status() == {"living": {"host_id": "rick", "station_id": ""}}
+
+
 async def test_ensure_show_dj_arms_host_for_show_queue(tmp_path: Path) -> None:
     """Playing a show with no DJ armed yet arms its station's host."""
     dj = _dj_harness(tmp_path)

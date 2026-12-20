@@ -303,6 +303,34 @@ async def test_a_user_limited_to_a_player_gets_the_events_of_its_queue(scenario:
     assert {event["object_id"] for event in events} == {kitchen}
 
 
+async def test_a_user_limited_to_a_player_gets_a_queue_moved_to_it_under_its_id(
+    scenario: Scenario,
+) -> None:
+    """A user who may use one player gets the queue moved to it under its id, and no other."""
+    kitchen = _kitchen(scenario)
+    sonos = scenario.provider("sonos")
+    bedroom_protocol = sonos.protocol(BEDROOM_DEVICE, "Bedroom")
+    await scenario.register(bedroom_protocol)
+    bedroom = scenario.single_player(bedroom_protocol).player_id
+    user = await scenario.mass.webserver.auth.create_user(
+        username="bedroom_user", role=UserRole.USER, player_filter=[bedroom]
+    )
+    await scenario.play(kitchen)
+    kitchen_queue_id = _own_queue_id(scenario, kitchen)
+    client = _subscribed_client(scenario, user)
+
+    await scenario.mass.player_queues.transfer_queue(kitchen, bedroom)
+    await scenario.idle()
+
+    assert _own_queue_id(scenario, bedroom) == kitchen_queue_id
+    events = _received_events(client, *QUEUE_EVENTS, EventType.PLAYER_UPDATED)
+    assert {event["object_id"] for event in events} == {bedroom}
+    assert "mq_" not in json.dumps(events)
+    queue = [event["data"] for event in events if event["event"] == EventType.QUEUE_UPDATED][-1]
+    assert queue["queue_id"] == bedroom
+    assert queue["current_item"]["media_item"]["uri"] == TEST_TRACK_URI
+
+
 async def test_a_listener_inside_the_server_gets_a_queue_by_its_own_id(
     scenario: Scenario, admin: User
 ) -> None:

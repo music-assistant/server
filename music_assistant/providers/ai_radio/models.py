@@ -81,6 +81,8 @@ class DJQueueState:
     queue_id: str
     host_id: str
     dj_session_id: str
+    # the player the apps last showed this DJ on (they read the status by player)
+    player_id: str = ""
     # non-empty when this DJ was auto-armed by playing a show's radio item, empty for a
     # manual pick (which is never auto-detached)
     station_id: str = ""

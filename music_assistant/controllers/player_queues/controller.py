@@ -116,6 +116,8 @@ from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import (
     PlayerQueueData,
     QueueSnapshot,
+    exchange_fields_of_the_player,
+    reset_fields_of_a_move,
 )
 from music_assistant.controllers.player_queues.stream_end import StreamEndMixin
 from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
@@ -1634,20 +1636,23 @@ class PlayerQueuesController(
         required_scope=Scope.QUEUES_CONTROL,
         allow_impersonation=True,
     )
-    async def transfer_queue(
+    async def transfer_queue(  # noqa: PLR0915
         self,
         source_queue_id: str,
         target_queue_id: str,
         auto_play: bool | None = None,
     ) -> None:
         """
-        Transfer queue to another queue.
+        Move the music of a player to another player, by swapping the queues of the two players.
 
-        The target takes over the items, position and play settings of the source, which is
-        stopped and cleared.
+        Each of the two queues that is not idle is stopped first; a target player that plays
+        another source plays on until the moved music starts. The target player then holds the
+        source's queue, with its items, position and play settings; the source player holds the
+        queue the target had, emptied, with the play settings the source had. Each player keeps
+        its own queue settings, name and overlay.
 
-        :param source_queue_id: queue_id of the queue to take the items from.
-        :param target_queue_id: queue_id of the queue to move them to.
+        :param source_queue_id: The queue to move, or the id of its player.
+        :param target_queue_id: The queue of the player to move it to, or the id of that player.
         :param auto_play: Start playback on the target; omit to play only when the source
             was playing.
         :raises QueueEmpty: When the source queue has no items.
@@ -1656,6 +1661,10 @@ class PlayerQueuesController(
         target_queue_id = self._resolve_queue_id(target_queue_id)
         self._check_player_permission(source_queue_id)
         self._check_player_permission(target_queue_id)
+        # a move of the queue of either player while this one waits gives it another queue, so
+        # the move works on the two players and finds their queues once it holds both
+        source_player_id = self.player_id_for(source_queue_id)
+        target_player_id = self.player_id_for(target_queue_id)
         # a switched-off target the transfer plays on is powered on before the locks are taken,
         # as a play action does: waiting for its device outlasts the wait for a player's lock.
         # The same goes for the switched-off members of a group it plays on
@@ -1666,37 +1675,35 @@ class PlayerQueuesController(
         # the target gets the items of the source, which take the place of a step (next,
         # previous) on it that has not played yet
         self._drop_pending_step(target_queue_id)
-        target_player = self.mass.players.get_player(self.player_id_for(target_queue_id))
-        # a target that does not play shows the transfer from the start of the power on
+        target_player = self.mass.players.get_player(target_player_id)
         async with AsyncExitStack() as stack:
+            # a target that does not play shows the transfer from the start of the power on
+            start_up_indicator = stack.enter_context(ExitStack())
+            shows_start_up = False
             if plays_on_target and target_player is not None:
                 if target_player.type == PlayerType.GROUP:
                     if self.mass.players._members_to_power_on(target_player):
-                        stack.enter_context(self._show_play_action(target_queue_id))
+                        shows_start_up = True
+                        start_up_indicator.enter_context(self._show_play_action(target_queue_id))
                     await self.mass.players._power_on_members(target_player)
                 elif (
                     target_player.offline_by_power_control
                     and target_player.type in PLAYBACK_TARGET_TYPES
                 ):
-                    stack.enter_context(self._show_play_action(target_queue_id))
-                    await self.mass.players._power_on_switched_off_player(
-                        self.player_id_for(target_queue_id)
-                    )
+                    shows_start_up = True
+                    start_up_indicator.enter_context(self._show_play_action(target_queue_id))
+                    await self.mass.players._power_on_switched_off_player(target_player_id)
             # both queues change here, and a play action on either runs under its player's lock:
             # hold both players until the target plays, so neither runs in the middle of the other
             await stack.enter_async_context(
-                self.mass.players.get_playback_locks(
-                    self.player_id_for(source_queue_id), self.player_id_for(target_queue_id)
-                )
+                self.mass.players.get_playback_locks(source_player_id, target_player_id)
             )
+            source_queue_id = self.queue_id_for(source_player_id)
+            target_queue_id = self.queue_id_for(target_player_id)
             if not (source_queue := self.get(source_queue_id)):
-                raise PlayerUnavailableError(
-                    f"Queue {self.player_id_for(source_queue_id)} is not available"
-                )
-            if not (target_queue := self.get(target_queue_id)):
-                raise PlayerUnavailableError(
-                    f"Queue {self.player_id_for(target_queue_id)} is not available"
-                )
+                raise PlayerUnavailableError(f"Queue {source_player_id} is not available")
+            if not self.get(target_queue_id):
+                raise PlayerUnavailableError(f"Queue {target_player_id} is not available")
             if not self._queue_data[source_queue_id].items:
                 # the target would lose its own items to an empty queue
                 raise QueueEmpty(
@@ -1710,27 +1717,37 @@ class PlayerQueuesController(
 
             await self._prepare_transfer_target(target_queue_id, auto_play)
 
-            source_current_item, source_resume_pos = await self._hand_over_queue(
-                source_queue_id, target_queue_id, source_queue, target_queue
-            )
+            # capture where the source is before stopping it (a stop resets that)
+            current_item = source_queue.current_item
+            position = self._position_to_keep(source_queue, source_queue.corrected_elapsed_time)
+            # stop the players synchronously, so neither stop races with the target's sync group
+            # formation or protocol switching. The target stops too: its stream would play on
+            # from the queue that the source holds after the swap
+            for queue_id in dict.fromkeys((source_queue_id, target_queue_id)):
+                if self._queue_data[queue_id].queue.state != PlaybackState.IDLE:
+                    await self.stop(queue_id)
+            if source_queue_id != target_queue_id:
+                self._swap_queues(source_queue_id, target_queue_id, position)
+                if shows_start_up:
+                    # the target holds the moved queue now, which shows the start up instead
+                    start_up_indicator.close()
+                    start_up_indicator.enter_context(self._show_play_action(source_queue_id))
             start: Callable[[], Awaitable[None]] | None = None
             if (
                 auto_play
-                and not target_queue.ended
-                and (current_item := source_current_item)
-                and self.index_by_id(target_queue_id, current_item.queue_item_id) is not None
+                and not source_queue.ended
+                and current_item is not None
+                and self.index_by_id(source_queue_id, current_item.queue_item_id) is not None
             ):
                 # the target's player can still report the media it played before, which resume()
                 # would read as this item's position: start the item where the source was instead
-                position = 0 if current_item.media_type == MediaType.RADIO else source_resume_pos
+                start_position = 0 if current_item.media_type == MediaType.RADIO else position
                 start = functools.partial(
-                    self.play_index, target_queue_id, current_item.queue_item_id, position
+                    self.play_index, source_queue_id, current_item.queue_item_id, start_position
                 )
             elif auto_play:
-                start = functools.partial(self.resume, target_queue_id)
-            if start is not None and self.mass.players.holds_playback_owner_lock(
-                self.player_id_for(target_queue_id)
-            ):
+                start = functools.partial(self.resume, source_queue_id)
+            if start is not None and self.mass.players.holds_playback_owner_lock(target_player_id):
                 await start()
                 start = None
         if start is not None:
@@ -2336,14 +2353,7 @@ class PlayerQueuesController(
             await self._handle_stop(queue_id)
         # work still pending for the replaced content (warming its next item, settling the end it
         # played to, refilling it) must not act on the restored content
-        for task_id in (
-            f"prepare_next_audio_buffer_{queue_id}",
-            f"settle_or_resume_{queue_id}",
-            f"fill_autoplay_tracks_{queue_id}",
-            f"fill_dynamic_tracks_{queue_id}",
-        ):
-            self.mass.cancel_timer(task_id)
-            self.mass.cancel_task(task_id)
+        self._cancel_content_work(queue_id)
         self._clear(queue_id, skip_stop=True)
         saved = snapshot.data
         queue_data.retired_source_items = list(saved.retired_source_items)
@@ -3057,6 +3067,24 @@ class PlayerQueuesController(
         # belong to a new session.
         self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
         self._set_transitioning(queue_id, False)
+
+    def _cancel_content_work(self, queue_id: str) -> None:
+        """
+        Cancel the work still pending for the content of a queue, as that content is replaced.
+
+        That is the preparation of the audio of its next item, the check of the end it played
+        to, and its refills.
+
+        :param queue_id: The queue whose content is replaced.
+        """
+        for task_id in (
+            f"prepare_next_audio_buffer_{queue_id}",
+            f"settle_or_resume_{queue_id}",
+            f"fill_autoplay_tracks_{queue_id}",
+            f"fill_dynamic_tracks_{queue_id}",
+        ):
+            self.mass.cancel_timer(task_id)
+            self.mass.cancel_task(task_id)
 
     def _drop_pending_step(self, queue_id: str) -> None:
         """
@@ -4064,60 +4092,93 @@ class PlayerQueuesController(
             ):
                 await self.mass.players.cmd_ungroup(ungroup_target)
 
-    async def _hand_over_queue(
-        self,
-        source_queue_id: str,
-        target_queue_id: str,
-        source_queue: PlayerQueue,
-        target_queue: PlayerQueue,
-    ) -> tuple[QueueItem | None, int]:
-        """Move the source's content and settings onto the target; return where the source was."""
-        # capture source state before stopping (stop resets these)
-        source_items = self._queue_data[source_queue_id].items
-        source_resume_pos = self._position_to_keep(
-            source_queue, source_queue.corrected_elapsed_time
-        )
-        source_current_index = source_queue.current_index
-        source_current_item = source_queue.current_item
+    def _swap_queues(self, source_queue_id: str, target_queue_id: str, position: int) -> None:
+        """
+        Give the player of the target queue the source queue, and the source's player the target's.
 
-        # stop the source player synchronously to prevent the async stop from
-        # clear() racing with the target's sync group formation/protocol switching
-        if source_queue.state != PlaybackState.IDLE:
-            await self.stop(source_queue_id)
+        Neither queue plays (a target player may still play another source). The source queue
+        keeps its content and play settings, at the given position; the target queue is emptied
+        and gets the play settings of the source queue. Each player keeps its queue settings and
+        what mirrors the player (`FIELDS_OF_THE_PLAYER`). Clients are signalled only once both
+        queues are complete.
 
-        target_queue.repeat_mode = source_queue.repeat_mode
-        # carry over the pinned overrides (or follow-global state) and re-resolve the target
-        self._queue_data[target_queue_id].crossfade_override = self._queue_data[
-            source_queue_id
-        ].crossfade_override
-        self._queue_data[target_queue_id].autoplay_override = self._queue_data[
-            source_queue_id
-        ].autoplay_override
-        self._resolve_default_toggles(self._queue_data[target_queue_id])
-        # refresh the derived smart-fades indicator for the target's own config/availability
-        target_queue.smart_fades_active = self.mass.streams.is_smart_fades_active(target_queue)
-        self._queue_data[target_queue_id].source_items = list(
-            self._queue_data[source_queue_id].source_items
+        :param source_queue_id: The queue that holds the music.
+        :param target_queue_id: The queue of the player the music moves to.
+        :param position: Where the source queue is in its current item, in seconds.
+        """
+        moved = self._queue_data[source_queue_id]
+        emptied = self._queue_data[target_queue_id]
+        source_player_id = self.player_id_for(source_queue_id)
+        target_player_id = self.player_id_for(target_queue_id)
+        # what is still pending for either queue would play it on the other player, and the work
+        # for the content the target queue drops would refill it on the source player
+        for queue_data in (moved, emptied):
+            self._cancel_pending_playback(queue_data.queue.queue_id)
+            if queue_data.session_id is not None:
+                self._end_session(queue_data, queue_data.session_id)
+        self._cancel_content_work(target_queue_id)
+        self._bind_queue_id(source_player_id, target_queue_id)
+        self._bind_queue_id(target_player_id, source_queue_id)
+        # also for a player without a stored config, which would find its old queue by its
+        # player id at its next registration
+        self._store_queue_id_link(source_player_id, target_queue_id)
+        self._store_queue_id_link(target_player_id, source_queue_id)
+        self._exchange_queue_settings(source_queue_id, target_queue_id)
+        exchange_fields_of_the_player(moved, emptied)
+        for queue_data in (moved, emptied):
+            reset_fields_of_a_move(queue_data)
+        moved.queue.resume_pos = position
+        moved.queue.elapsed_time = position
+        moved.queue.elapsed_time_last_updated = time.time()
+        blank = PlayerQueueData(
+            queue=PlayerQueue(
+                queue_id=target_queue_id, active=False, display_name="", available=False, items=0
+            )
         )
-        self._queue_data[target_queue_id].retired_source_items = list(
-            self._queue_data[source_queue_id].retired_source_items
-        )
-        target_queue.sources = list(source_queue.sources)
-        self._put_content_state(
-            target_queue_id,
-            self._queue_data[source_queue_id],
-            source_current_index,
-            source_resume_pos,
-        )
-        if source_current_item:
-            target_queue.current_item = source_current_item
-            target_queue.current_item.queue_id = target_queue_id
-        self._clear(source_queue_id, skip_stop=True)
+        self._put_content_state(target_queue_id, blank, None, 0)
+        # the source player shows the play settings it showed before
+        emptied.queue.repeat_mode = moved.queue.repeat_mode
+        # the shuffle a dynamic source imposes goes with that source
+        emptied.queue.shuffle_enabled = moved.queue.shuffle_enabled and not moved.queue.is_dynamic
+        emptied.autoplay_override = moved.autoplay_override
+        emptied.crossfade_override = moved.crossfade_override
+        self._resolve_default_toggles(emptied)
+        for queue_data in (moved, emptied):
+            queue = queue_data.queue
+            queue.crossfade_available = (
+                self._refused_playback_protocol(queue.queue_id, _can_crossfade) is None
+            )
+            queue.smart_fades_active = self.mass.streams.is_smart_fades_active(queue)
+            queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
+            queue.last_locked_index = self._locked_index(queue.queue_id)
+        # the first signals, now that both queues are complete
+        self._clear(target_queue_id, skip_stop=True)
+        self.signal_update(source_queue_id, items_changed=True)
+        # a player remembers the queue it played for a while, also a former member of a group and
+        # a player that plays a live source meanwhile: it forgets the two queues and shows its own
+        # queue instead. The two players publish theirs at once
+        for player in self.mass.players.iter_players(return_disabled=True):
+            player.forget_active_mass_source(source_queue_id, target_queue_id)
+            if player.player_id in (source_player_id, target_player_id):
+                player.update_state()
 
-        for item in source_items:
-            item.queue_id = target_queue_id
-        self.update_items(target_queue_id, source_items)
-        return source_current_item, source_resume_pos
+    def _exchange_queue_settings(self, first_queue_id: str, second_queue_id: str) -> None:
+        """
+        Exchange the stored settings of two queues whose players swap them.
+
+        :param first_queue_id: One of the two queues.
+        :param second_queue_id: The other queue.
+        """
+        stored = self.mass.config.get(CONF_PLAYER_QUEUES)
+        queue_configs = stored if isinstance(stored, dict) else {}
+        first, second = queue_configs.get(first_queue_id), queue_configs.get(second_queue_id)
+        for queue_id, settings in ((first_queue_id, second), (second_queue_id, first)):
+            if settings is None:
+                self.mass.config.remove(f"{CONF_PLAYER_QUEUES}/{queue_id}")
+            else:
+                self.mass.config.set(
+                    f"{CONF_PLAYER_QUEUES}/{queue_id}", {**settings, "queue_id": queue_id}
+                )
 
     def _project_sources(self, queue_data: PlayerQueueData) -> None:
         """Project the queue's sources, followed by its used-up ones, onto the wire `sources`."""
