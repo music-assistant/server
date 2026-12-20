@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.media_items import AudioFormat, ProviderMapping, Track
 
 from music_assistant.models.music_provider import SyncRunState
 from music_assistant.providers.soundcloud import (
@@ -127,6 +129,67 @@ async def test_library_drm_tracks_are_not_reported_as_sync_failures(
     assert sync_run.skipped_item_ids == {}
     assert sync_run.failures == 0
     assert not sync_run.incomplete_media_types
+
+
+def _tracks_controller(provider: SoundcloudMusicProvider) -> Mock:
+    """Return the mocked tracks controller of the provider's mass instance."""
+    return cast("Mock", provider.mass.music.tracks)
+
+
+def _library_track(provider: SoundcloudMusicProvider, item_id: str, available: bool) -> Track:
+    """Build a library track with a Soundcloud mapping."""
+    return Track(
+        item_id="42",
+        provider="library",
+        name="Danceteria",
+        provider_mappings={
+            ProviderMapping(
+                item_id=item_id,
+                provider_domain="soundcloud",
+                provider_instance=provider.instance_id,
+                available=available,
+                audio_format=AudioFormat(content_type=ContentType.MP3),
+            )
+        },
+    )
+
+
+async def _sync_with_drm_track(
+    provider: SoundcloudMusicProvider, library_track: Track
+) -> list[Track]:
+    """Run the library track listing with one DRM and one plain liked track."""
+
+    async def _liked_tracks(_user_id: str) -> AsyncGenerator[dict[str, Any]]:
+        yield _track_obj(1, "Danceteria", DRM_TRANSCODINGS)
+        yield _track_obj(2, "Lofi Beat", PLAIN_TRANSCODINGS)
+
+    provider._soundcloud.get_track_details_liked = _liked_tracks
+    _tracks_controller(provider).get_library_items_by_prov_id.return_value = [library_track]
+    return [track async for track in provider.get_library_tracks()]
+
+
+async def test_library_drm_track_mapping_marked_unavailable(
+    provider: SoundcloudMusicProvider,
+) -> None:
+    """The mapping of a DRM track that has a library row is set unavailable."""
+    library_track = _library_track(provider, "1", available=True)
+
+    tracks = await _sync_with_drm_track(provider, library_track)
+
+    assert [track.item_id for track in tracks] == ["2"]
+    set_mappings = _tracks_controller(provider).set_provider_mappings
+    set_mappings.assert_awaited_once()
+    assert set_mappings.await_args.args[0] == "42"
+    assert all(not mapping.available for mapping in set_mappings.await_args.args[1])
+
+
+async def test_library_drm_track_already_unavailable_is_left_alone(
+    provider: SoundcloudMusicProvider,
+) -> None:
+    """A DRM track whose mapping is already unavailable is not written again."""
+    await _sync_with_drm_track(provider, _library_track(provider, "1", available=False))
+
+    _tracks_controller(provider).set_provider_mappings.assert_not_awaited()
 
 
 async def test_playlist_tracks_skip_drm(provider: SoundcloudMusicProvider) -> None:

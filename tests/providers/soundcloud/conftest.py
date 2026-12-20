@@ -24,6 +24,8 @@ def sync_run() -> Iterator[SyncRunState]:
 def provider() -> SoundcloudMusicProvider:
     """Create a real SoundcloudMusicProvider with mocked dependencies."""
     mass = Mock()
+    mass.music.tracks.get_library_items_by_prov_id = AsyncMock(return_value=[])
+    mass.music.tracks.set_provider_mappings = AsyncMock()
     manifest = Mock()
     manifest.domain = "soundcloud"
     config = Mock()
