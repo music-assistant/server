@@ -995,7 +995,7 @@ class CandidateFactory:
             bar = incoming.beats_per_bar * 60.0 / incoming.bpm
             if (
                 index > 0
-                and entry <= self._ctx.fade_in_duration < end
+                and entry <= self._ctx.incoming_limit < end
                 and deep_trim - float(downbeats[index - 1]) <= bar
             ):
                 index -= 1

@@ -202,6 +202,26 @@ class TestStretchScenarios:
             head < ctx.natural_entry
         )
 
+    def test_rounding_a_downbeat_does_not_move_the_intro_a_whole_bar(self) -> None:
+        """The 14.3s cue and 16s overlap fit the incoming half even on a float32 grid."""
+        duration = 60.6
+        time = np.arange(1800) * (duration / 1800)
+        quiet = (time >= 8.0) & (time < 30.3)
+        mid = np.where(quiet, 0.05, 0.3)
+        beats = np.arange(0.3, duration, 0.5, dtype=np.float32)
+        inc = dataclasses.replace(
+            analysis_with_bands(
+                np.where(quiet, 0.02, 0.5), mid, mid, 0.3, duration=duration, bpm=120.0
+            ),
+            beats=beats.tolist(),
+            downbeats=beats[::4].tolist(),
+        )
+
+        plan = _plan(_kicked(), inc)
+
+        assert plan.fadein_trim_start == pytest.approx(14.3)
+        assert plan.crossfade_duration == pytest.approx(16.0)
+
     def test_a_missing_downbeat_does_not_expose_a_longer_intro(self) -> None:
         """A missing bar leaves the overlong candidate for the incoming window policy."""
         ctx = _kick_ctx((), ())

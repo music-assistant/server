@@ -190,6 +190,11 @@ class TransitionContext:
     fade_in_duration: float = float(SMART_CROSSFADE_DURATION)
 
     @property
+    def incoming_limit(self) -> float:
+        """Allow for float32 downbeat rounding when fitting a cue and its overlap."""
+        return self.fade_in_duration + 1e-6
+
+    @property
     def preferred_style(self) -> TransitionStyle:
         """The style this pair should ship: a beatmatchable tier blends, any other pair segues."""
         if self.tier is TransitionTier.QUICK_FADE:

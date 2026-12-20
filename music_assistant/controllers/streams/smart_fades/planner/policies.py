@@ -92,7 +92,7 @@ class IncomingWindowPolicy(Policy):
         """Reject timings that the renderer would have to shorten after selection."""
         plan = candidate.plan
         end = (plan.fadein_trim_start or 0.0) + plan.crossfade_duration
-        if end > ctx.fade_in_duration + 1e-6:
+        if end > ctx.incoming_limit:
             return Verdict.reject("entry and overlap exceed the incoming window")
         return Verdict.ok()
 
