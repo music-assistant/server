@@ -477,6 +477,46 @@ class TestOverlapChoice:
 
         assert result.candidate is (short if shorten else long)
 
+    @pytest.mark.parametrize(
+        "change",
+        ["none", "line", "drift", "missing", "quiet", "later", "both-melodic", "staggered"],
+    )
+    def test_keep_eight_bars_under_a_steady_drum_part(self, change: str) -> None:
+        """One deck can carry the rhythm while the other changes, even in distant keys."""
+        times = np.arange(1800) * 240.0 / 1800
+        # A low-mid phrase on the outgoing deck in bar four leaves the other
+        # deck carrying the bass. The incoming phrase may take the next bar.
+        ending = np.where((times >= 228) & (times < 230), 0.4, 0.1)
+        opening = (
+            np.where((times >= 6) & (times < 8), 0.4, 0.1) if change == "both-melodic" else 0.1
+        )
+        if change == "staggered":
+            opening = np.where((times >= 8) & (times < 10), 0.4, 0.1)
+        profile = build_band_profile(analysis_with_bands(0.6, opening, 0.1, 0.1))
+        assert profile is not None
+        if change == "drift":
+            profile.bar_starts[5:] += 0.2
+        if change == "quiet":
+            profile.active[3] = False
+        ctx = dataclasses.replace(
+            _overlap_context("F#"),
+            buffer_offset=195.0,
+            outgoing_profile=build_band_profile(analysis_with_bands(0.6, ending, 0.1, 0.1)),
+            incoming_profile=None if change == "missing" else profile,
+            kick_out=((27.0, 45.0),),
+            kick_in=((0.0, 16.0),),
+            vocal_out_scoring=VocalMask([]),
+            vocal_in_scoring=VocalMask([(3.0, 6.0)] if change == "line" else []),
+        )
+        long = build_test_candidate(duration=16.0, fade_end=43.0)
+        short = build_test_candidate(
+            duration=8.0, fade_end=45.0 if change == "later" else 43.0, bars=4
+        )
+
+        assert _pick(ctx, long, short).candidate is (
+            long if change in ("none", "staggered") else short
+        )
+
     def test_a_sparse_bass_intro_can_still_carry_a_clashing_phrase(self) -> None:
         """A prominent bar in the middle of the intro needs room even when both kicks match."""
         times = np.arange(1800) * 240.0 / 1800

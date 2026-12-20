@@ -55,6 +55,12 @@ _DRESSING_CLASH_BEATS: float = 1.0
 # relative to the track's sustained level as a pause.
 _PAUSE_FRACTION = 10 ** (-12 / 20)
 
+# An eight-bar exception to the key clash penalty needs a bass-led rhythm
+# on both decks, a clear drum part in every bar and no prominent lead.
+_BASS_LED_FRACTION = 0.5
+_DRUM_BASS_FRACTION = 0.75
+_PROMINENT_MID_FRACTION = 0.25
+
 
 @dataclass(frozen=True, slots=True)
 class ScoredCandidate:
@@ -223,7 +229,7 @@ class CandidateSelector:
                 original.plan, other.candidate.plan, ctx, rise
             ):
                 best, best_cost = other, cost
-        if best is winner:
+        if best is winner or _keep_drum_blend(original, best.candidate, ctx):
             return winner
         self._logger.log(
             VERBOSE_LOG_LEVEL,
@@ -284,6 +290,65 @@ class CandidateSelector:
             verdicts=verdicts,
             rejected=rejected,
         )
+
+
+def _keep_drum_blend(winner: Candidate, shorter: Candidate, ctx: TransitionContext) -> bool:
+    """Keep an eight-bar drum passage when the songs' overall keys disagree."""
+    plan, other = winner.plan, shorter.plan
+    bars = winner.spec.bars
+    if (
+        plan.style is not TransitionStyle.BLEND
+        or bars != 8
+        or plan.tempo_plan
+        or other.crossfade_duration >= plan.crossfade_duration
+        or plan.outgoing_end != other.outgoing_end
+        or plan.fadein_trim_start != other.fadein_trim_start
+        or not ctx.vocal_collision_reliable
+        or not ctx.vocal_out_scoring
+        or not ctx.vocal_in_scoring
+        or ctx.kick_out is None
+        or ctx.kick_in is None
+        or not _both_decks_kick(ctx, plan)
+    ):
+        return False
+    duration = plan.crossfade_duration
+    start = plan.outgoing_end - duration
+    cue = plan.fadein_trim_start or 0.0
+    if _covered_seconds(
+        ctx.vocal_out_scoring.windows, start, plan.outgoing_end
+    ) or _covered_seconds(ctx.vocal_in_scoring.windows, cue, cue + duration):
+        return False
+
+    import numpy as np  # noqa: PLC0415
+
+    # Check each pair of bars as it will play. Averaging a whole intro can
+    # hide a lead phrase or a beat grid that drifts away from the other deck.
+    offsets = np.arange(bars) * (duration / bars)
+    bass = np.zeros(bars, dtype=bool)
+    for profile, position, deck in (
+        (ctx.outgoing_profile, ctx.buffer_offset + start, ctx.outgoing),
+        (ctx.incoming_profile, cue, ctx.incoming),
+    ):
+        if profile is None:
+            return False
+        tolerance = (60.0 / deck.bpm) / 8
+        first = profile.bar_starts.searchsorted(position - tolerance)
+        span = slice(first, first + bars)
+        starts = profile.bar_starts[span]
+        if (
+            len(starts) != bars
+            or not profile.active[span].all()
+            or np.any(np.abs(starts - position - offsets) > tolerance)
+        ):
+            return False
+        power = profile.total_power[span]
+        low = profile.bar_power["low"][span] / power
+        if low.mean() < _BASS_LED_FRACTION or np.any(
+            profile.bar_power["mid"][span] >= _PROMINENT_MID_FRACTION * power
+        ):
+            return False
+        bass |= low >= _DRUM_BASS_FRACTION
+    return bool(bass.all())
 
 
 def _comparable_overlap(
