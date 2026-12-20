@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -70,6 +71,11 @@ def mock_provider() -> MagicMock:
         zones=[_zone(i) for i in range(4)],
         sources=[_source(i, input_str="") for i in range(4)],
     )
+    provider.refresh_status = AsyncMock(side_effect=lambda: provider.status)
+    provider.source_lock = asyncio.Lock()
+    provider.ma_stream_inputs = set()
+    provider.busy_before_reload = set()
+    provider.zone_player = MagicMock(return_value=None)
     # map protocol id -> zone id
     provider.zone_id_for = MagicMock(
         side_effect=lambda pid: (
@@ -247,6 +253,77 @@ class TestAcquireSource:
         source = await player._acquire_source()
         assert source is not None
         assert source.id == 1
+
+
+class TestReclaimIdleSource:
+    """Test taking a source from idle zones when all sources are in use."""
+
+    @staticmethod
+    def _occupy_sources(provider: MagicMock) -> list[AmpliPiZonePlayer]:
+        """Connect an idle group of zones 0 and 4 to source 0, and zones 1-3 to sources 1-3."""
+        provider.status = _status(
+            zones=[_zone(i, source_id=i) for i in range(4)] + [_zone(4, source_id=0), _zone(5)],
+            sources=[_source(i, input_str=f"stream={i}") for i in range(4)],
+        )
+        provider.ma_stream_inputs = {f"stream={i}" for i in range(4)}
+        players = [_make_player(provider, zone_id) for zone_id in range(6)]
+        provider.zone_player.side_effect = lambda zone_id: players[zone_id]
+        players[0]._attr_group_members = [players[0].protocol_id, players[4].protocol_id]
+        for player in players:
+            player.update_from_status(provider.status)
+        return players
+
+    async def test_disconnects_idle_zones_and_dissolves_group(
+        self, mock_provider: MagicMock
+    ) -> None:
+        """The idle zones lose their source and group, and the new zone plays on it."""
+        players = self._occupy_sources(mock_provider)
+        assert players[0].group_members
+        await players[5].play_media(MagicMock())
+
+        detach = mock_provider.api.set_zones.await_args_list[0].args[0]
+        assert detach.zones == [0, 4]
+        assert detach.update.source_id == SOURCE_DISCONNECTED
+        for player in (players[0], players[4]):
+            assert player._source_id is None
+            assert player.active_source is None
+            assert player.playback_state == PlaybackState.IDLE
+        assert players[0].group_members == []
+        assert players[5]._source_id == 0
+        assert players[5].playback_state == PlaybackState.PLAYING
+
+    @pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
+    @pytest.mark.parametrize("zone_id", [0, 4])
+    async def test_keeps_source_with_a_busy_zone(
+        self, mock_provider: MagicMock, zone_id: int, state: PlaybackState
+    ) -> None:
+        """A source is not taken while any of its zones is playing or paused."""
+        players = self._occupy_sources(mock_provider)
+        players[zone_id]._attr_playback_state = state
+        source = await players[5]._acquire_source()
+        assert source is not None
+        assert source.id == 1
+
+    async def test_keeps_native_inputs(self, mock_provider: MagicMock) -> None:
+        """A source on an input of AmpliPi itself (Spotify, AirPlay, RCA) is not taken."""
+        players = self._occupy_sources(mock_provider)
+        mock_provider.ma_stream_inputs = set()
+        assert await players[5]._acquire_source() is None
+        mock_provider.api.set_zones.assert_not_awaited()
+
+    async def test_keeps_source_busy_before_reload_until_stopped(
+        self, mock_provider: MagicMock
+    ) -> None:
+        """A zone that was playing before a reload keeps its source until it is stopped."""
+        players = self._occupy_sources(mock_provider)
+        mock_provider.ma_stream_inputs = {"stream=0"}
+        mock_provider.busy_before_reload = {0}
+        mock_provider.api.get_source.return_value = mock_provider.status.sources[0]
+        assert await players[5]._acquire_source() is None
+        await players[0].stop()
+        source = await players[5]._acquire_source()
+        assert source is not None
+        assert source.id == 0
 
 
 class TestPlayMedia:
