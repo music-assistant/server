@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from music_assistant.controllers.streams.smart_fades.models import (
+    SmartFadeNotApplicable,
     TransitionPlan,
     TransitionStyle,
     TransitionTier,
@@ -364,6 +365,61 @@ class TestSegueScenarios:
         assert plan.style is TransitionStyle.SEGUE
         assert plan.fade_out_window <= 20.0
         assert plan.crossfade_duration <= plan.fade_out_window
+
+    def test_an_early_downbeat_keeps_the_quiet_outro(self) -> None:
+        """A usable cue just past the eight-second floor still leaves a long, quiet tail."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, 0.12)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=_vocals(),
+        )
+        inc = _track(151.0, vocals=_vocals())
+
+        plan = _plan(out, inc)
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.fade_out_window == pytest.approx(45.0)
+        assert plan.crossfade_duration == pytest.approx(15.0)
+
+    @pytest.mark.parametrize(
+        ("level", "vocals"),
+        [(0.2, _vocals()), (0.12, None), (0.12, _vocals((0.0, DURATION)))],
+        ids=["two-loud-sides", "unknown-vocals", "saturated-vocals"],
+    )
+    def test_an_early_downbeat_still_needs_a_clear_handover(
+        self, level: float, vocals: list[float] | None
+    ) -> None:
+        """Keep a standard crossfade if only a crowded or unverified mix fits."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, level)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=vocals,
+        )
+
+        with pytest.raises(SmartFadeNotApplicable):
+            _plan(out, _track(151.0, vocals=vocals))
+
+    @pytest.mark.parametrize(
+        ("outgoing", "incoming"),
+        [(_vocals((224.0, 225.5)), _vocals((0.0, 10.0))), (_vocals((228.0, 236.0)), _vocals())],
+        ids=["brief-collision", "quiet-closing-line"],
+    )
+    def test_an_early_downbeat_protects_the_last_line(
+        self, outgoing: list[float], incoming: list[float]
+    ) -> None:
+        """A closing line can pass normal scoring but still interrupt the new song."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, 0.12)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=outgoing,
+        )
+        inc = _track(151.0, vocals=incoming)
+
+        with pytest.raises(SmartFadeNotApplicable, match="no clear handover"):
+            _plan(out, inc)
 
     def test_a_quiet_musical_outro_segues_instead_of_giving_up(self) -> None:
         """An outro under the mix-out floor for the whole buffer segues over its last 15s."""

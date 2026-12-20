@@ -39,11 +39,12 @@ from .candidates import (
     SegueGenerator,
     TrimClosingAnchorGenerator,
     _both_decks_kick,
+    _covered_seconds,
     _window_duties,
     default_generators,
 )
 from .context import build_transition_context
-from .policies import default_policies
+from .policies import VOCAL_PICKUP_SECONDS, default_policies
 from .selection import CandidateSelector
 
 if TYPE_CHECKING:
@@ -173,6 +174,8 @@ class SmartCrossFadePlanner(TransitionPlanner):
             if rescue_pass:
                 source += " (rescue pass)"
             replaced_cut = winner.replaced_cut
+        if ctx.early_downbeat and (winner is None or not _has_clear_handover(ctx, plan)):
+            raise SmartFadeNotApplicable("no clear handover after an early downbeat")
         self._log_plan(ctx, plan, source, bars, replaced_cut)
         # the caller reads the outgoing grid off the planner after a successful
         # plan and expects it masked to the plan's own anchor
@@ -232,6 +235,30 @@ class SmartCrossFadePlanner(TransitionPlanner):
             else "",
             f' reason="{reason}"' if reason is not None else "",
         )
+
+
+def _has_clear_handover(ctx: TransitionContext, plan: TransitionPlan) -> bool:
+    """Without a usable mix-out downbeat, require a quiet segue or a clean opening beat."""
+    incoming = ctx.vocal_in_scoring
+    if (
+        not ctx.vocal_collision_reliable
+        or not incoming
+        or not ctx.vocal_out_scoring
+        or ctx.kick_out is None
+        or ctx.kick_in is None
+        or plan.metrics.collision_seconds
+        or plan.metrics.rhythm_clash_bars
+    ):
+        return False
+    if plan.style in (TransitionStyle.SEGUE, TransitionStyle.VOCAL_SEGUE):
+        # A quiet tail can still carry the last line at full gain.
+        return (
+            ctx.segue is not None
+            and plan.crossfade_duration <= ctx.segue.overlap
+            and plan.metrics.outgoing_vocal_fade_seconds <= VOCAL_PICKUP_SECONDS
+        )
+    cue = plan.fadein_trim_start or 0.0
+    return cue <= 60.0 / ctx.incoming.bpm and not _covered_seconds(incoming.windows, 0.0, cue)
 
 
 def _drop_unneeded_stretch(
