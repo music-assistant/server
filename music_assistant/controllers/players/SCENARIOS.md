@@ -1548,8 +1548,9 @@ group's queue as its source, also long after the 5 s.
 
 ### KEEP-3 · A source chosen after the stop is kept
 
-A second after the Den speaker stops, the user selects the queue of the Kitchen player as its
-source. It is still the source after the 5 s have passed.
+A second after the Den speaker stops, the user selects the paused queue of the Kitchen player as
+its source, which moves it to Den (MOVE-15). Den names its own queue, which holds the Kitchen's
+music now, as its source at once, and it is still the source after the 5 s have passed.
 
 - End-to-end: **possible with** a source read at margins well inside the 5 s.
 - Proven by: `test_player_memory.py::test_a_source_selected_while_stopped_is_kept`
@@ -2180,10 +2181,11 @@ is in no group and switched off, refuses a next, a previous and a seek.
 ### GROUP-42 · A source that is selected on a group switches a member on only when it plays
 
 Den's plug is switched off, and Downstairs plays on Kitchen and Office or is idle. The user
-selects the queue of Downstairs, or the queue of Bedroom, as its source: that starts nothing, so
-Den's plug stays off and nothing waits. The user selects a live source of a plugin on Downstairs,
-or plays it on the queue of Downstairs: that starts Downstairs, so Den's plug is switched on, the
-command waits, and the source plays on all three once Den has started up.
+selects the queue of Downstairs, or the paused queue of Bedroom, which moves to Downstairs
+(MOVE-15), as its source: neither starts anything, so Den's plug stays off and nothing waits. The
+user selects a live source of a plugin on Downstairs, or plays it on the queue of Downstairs: that
+starts Downstairs, so Den's plug is switched on, the command waits, and the source plays on all
+three once Den has started up.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse, and a
   plugin with a live source.
@@ -3385,3 +3387,31 @@ it on Kitchen, for a track of 60 s and for one of 22 s, shorter than the interva
 
 - End-to-end: **possible with** a scrobbler or a music provider that shows what was reported.
 - Proven by: `test_queue_move.py::test_a_paused_track_that_moves_without_a_start_is_reported_on_its_source_only`
+
+### MOVE-15 · The queue of another player selected as a source moves to the player
+
+Den plays its track for 20 s, and Kitchen selects Den's queue as its source, named by the id of
+Den or by the queue's own id. Den's music moves to Kitchen as with a move: Kitchen plays the track
+on from 20 s, Den is stopped with an empty queue, and each player names its own queue as its
+source.
+
+- End-to-end: **yes**, with the id of Den: a client does not know the queue's own id.
+- Proven by: `test_queue_move.py::test_the_queue_of_another_player_selected_as_its_source_moves_to_the_player`
+
+### MOVE-16 · An empty queue of another player selected as a source moves nothing
+
+Kitchen plays and selects the queue of Den, which is empty, as its source. The selection fails as
+there is nothing to move: each player keeps its queue, Kitchen plays on and names its own queue as
+its source, and neither speaker gets a command.
+
+- End-to-end: **yes**.
+- Proven by: `test_queue_move.py::test_an_empty_queue_of_another_player_selected_as_its_source_moves_nothing`
+
+### MOVE-17 · A user who may not use the other player can not take its queue as a source
+
+Kitchen plays. A user who may only use Bedroom selects the queue of Kitchen as the source of
+Bedroom, named by an id Kitchen had before. The selection is refused: Kitchen plays on with its
+music, and Bedroom keeps its own empty queue as its source.
+
+- End-to-end: **possible with** a user limited to one player of the lab.
+- Proven by: `tests/controllers/webserver/test_legacy_player_ids.py::test_queue_selected_as_source_by_a_legacy_id_needs_access_to_its_player`

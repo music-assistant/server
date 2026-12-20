@@ -632,3 +632,79 @@ async def test_a_paused_track_that_moves_without_a_start_is_reported_on_its_sour
 
     assert set(played) == {den_id}
     assert set(reported) == {den_id}
+
+
+@pytest.mark.parametrize("named_by", ["its player", "its own id"])
+async def test_the_queue_of_another_player_selected_as_its_source_moves_to_the_player(
+    scenario: Scenario, named_by: str
+) -> None:
+    """
+    Kitchen selects the queue of Den as its source: Den's music moves to Kitchen and plays on.
+
+    Den played its track for 20 s. Kitchen plays it on from there, Den is stopped with an empty
+    queue, and each player names its own queue as its source.
+
+    :param named_by: Whether the source names Den's queue by the id of Den or of the queue.
+    """
+    _den, den_id, _kitchen, kitchen_id = await _two_speakers(scenario)
+    queues = scenario.mass.player_queues
+    await scenario.play(den_id)
+    await scenario.advance(20)
+    den_queue_id = queues.queue_id_for(den_id)
+    den_queue = scenario.queue(den_queue_id)
+    assert den_queue is not None
+    position = int(den_queue.corrected_elapsed_time)
+    assert position >= 20
+
+    await scenario.mass.players.select_source(
+        kitchen_id, den_id if named_by == "its player" else den_queue_id
+    )
+    await scenario.idle()
+
+    assert queues.queue_id_for(kitchen_id) == den_queue_id
+    assert _plays(scenario, kitchen_id) == (PlaybackState.PLAYING, [TEST_TRACK_URI])
+    assert _plays(scenario, den_id) == (PlaybackState.IDLE, [])
+    moved = scenario.queue(queues.queue_id_for(kitchen_id))
+    assert moved is not None
+    assert moved.current_item is not None
+    assert moved.current_item.streamdetails is not None
+    assert moved.current_item.streamdetails.seek_position == position
+    for player_id in (den_id, kitchen_id):
+        state = scenario.player(player_id)
+        sent = scenario.player_as_sent(player_id)
+        assert state is not None
+        assert sent is not None
+        assert state.active_source == queues.queue_id_for(player_id)
+        assert sent.active_source == player_id
+
+
+async def test_an_empty_queue_of_another_player_selected_as_its_source_moves_nothing(
+    scenario: Scenario,
+) -> None:
+    """
+    Kitchen plays and selects the empty queue of Den as its source: the selection fails.
+
+    Each player keeps its queue, Kitchen plays its track on and names its own queue as its
+    source, and neither speaker gets a command.
+    """
+    den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
+    queues = scenario.mass.player_queues
+    await scenario.play(kitchen_id)
+    den_queue_id, kitchen_queue_id = queues.queue_id_for(den_id), queues.queue_id_for(kitchen_id)
+    den.commands.clear()
+    kitchen.commands.clear()
+
+    with pytest.raises(QueueEmpty):
+        await scenario.mass.players.select_source(kitchen_id, den_id)
+    await scenario.idle()
+
+    assert (queues.queue_id_for(den_id), queues.queue_id_for(kitchen_id)) == (
+        den_queue_id,
+        kitchen_queue_id,
+    )
+    assert _plays(scenario, kitchen_id) == (PlaybackState.PLAYING, [TEST_TRACK_URI])
+    assert _plays(scenario, den_id) == (PlaybackState.IDLE, [])
+    assert (_names(den), _names(kitchen)) == ([], [])
+    state = scenario.player(kitchen_id)
+    assert state is not None
+    assert state.active_source == kitchen_queue_id

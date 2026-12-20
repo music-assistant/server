@@ -132,11 +132,13 @@ Returning to playing or paused, or selecting a source, before that timeout cance
 preserving the selected queue through transient device stops during playback transitions.
 
 A player holds a queue as its source by the id of the queue: its own queue when nothing else is
-its source, the queue it selected, or the queue of its group. The entry of its own queue in its
-source list has the id of the player, as that is how a client names the queue, and so has the
-media of a live source, which is keyed on the player it plays on. The source a player remembers
-after such media is its queue, so the queue is its source again as soon as the live source ends.
-`get_source_list_entry` finds the entry of a source by either id.
+its source, or the queue of its group. Selecting the queue of another player as its source, by the
+id of that player or of the queue, moves that queue to it as `transfer_queue` does, so the player
+holds that music in its own queue. The entry of its own queue in its source list has the id of
+the player, as that is how a client names the queue, and so has the media of a live source, which
+is keyed on the player it plays on. The source a player remembers after such media is its queue,
+so the queue is its source again as soon as the live source ends. `get_source_list_entry` finds
+the entry of a source by either id.
 
 ### PlayerState (API model)
 
@@ -743,7 +745,8 @@ members as they are:
 
 - a play on a group player that plays already, which is ignored, as on any player;
 - a next, a previous, a seek or a skip on a group player that plays;
-- a selection of a queue as its source, which starts nothing;
+- a selection of a queue as its source that starts nothing: its own queue, or the queue of
+  another player that does not play;
 - what a command runs under the lock of the group;
 - playback that the server continues by itself (`without_member_power_on`): the next items of a
   queue that played out and a restart of what plays for a changed setting.

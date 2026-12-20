@@ -22,7 +22,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -416,6 +416,17 @@ def _set_play_media_override(mock_mass: MagicMock, value: bool) -> None:
         return default
 
     mock_mass.config.get_player_value = MagicMock(side_effect=_side_effect)
+
+
+def _no_queue_for(mock_mass: MagicMock, source: str) -> None:
+    """
+    Let the stand-in queue controller find no queue for a source that is none, such as an input.
+
+    A mock finds a queue for any id, which select_source would move to the player.
+    """
+    mock_mass.player_queues.get.side_effect = lambda queue_id: (
+        None if queue_id == source else DEFAULT
+    )
 
 
 def _scheduled_queue_stops(mock_mass: MagicMock) -> list[Any]:
@@ -2360,6 +2371,7 @@ class TestStaticGroupReleaseUnderTheGroupLock:
     def _command(controller: PlayerController, name: str) -> Coroutine[Any, Any, None]:
         """Return the command that releases the member from its static group."""
         if name == "select_source":
+            _no_queue_for(cast("MagicMock", controller.mass), "hdmi")
             return controller.select_source("member", "hdmi")
         if name == "play_media":
             return controller.play_media("member", MagicMock(uri="x", source_id="src"))
@@ -3712,6 +3724,7 @@ class TestOfflinePowerControl:
     ) -> None:
         """A command that starts playback only reaches its handler once the player started up."""
         controller, player, _protocol, control = self._setup(mock_mass, auto_play=True)
+        _no_queue_for(mock_mass, "spotify_connect")
         online_at_handler: list[bool] = []
         setattr(
             controller,
@@ -3731,6 +3744,7 @@ class TestOfflinePowerControl:
     ) -> None:
         """A playback command during a running power on waits for it instead of switching again."""
         controller, player, _protocol, control = self._setup(mock_mass)
+        _no_queue_for(mock_mass, "spotify_connect")
         online_at_handler: list[bool] = []
         for handler in ("_handle_play_media", "_handle_select_source"):
             setattr(
