@@ -188,7 +188,7 @@ class FanartTvMetadataProvider(MetadataProvider):
             "api-key": app_var("fanarttv_api_key"),
         }
         if client_key := self.config.get_value(CONF_CLIENT_KEY):
-            headers["client_key"] = str(client_key)
+            headers["client-key"] = str(client_key)
         async with (
             self.throttler,
             self.mass.http_session.get(url, params=kwargs, headers=headers) as response,
