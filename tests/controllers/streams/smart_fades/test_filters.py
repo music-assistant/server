@@ -91,6 +91,21 @@ def test_streaming_crossfade_limits_its_mix_on_request() -> None:
     )
 
 
+def test_limiter_ramps_use_the_mixed_sample_clock() -> None:
+    """Keep the gain ramps on one timeline when the first input ends mid-frame."""
+    blend = StreamingCrossfadeFilter(
+        logger=LOGGER,
+        crossfade_samples=441000,
+        pre_crossfade_samples=88200,
+        limit_db=-0.5,
+        limit_ramp_samples=8820,
+    )
+    mix = blend.apply("[fadein]", "[fadeout]")[-1]
+    assert "amix=inputs=2:normalize=0,asetpts=N,afade=" in mix
+    assert mix.count("start_sample=83790:nb_samples=8820") == 2
+    assert mix.count("start_sample=520380:nb_samples=8820") == 2
+
+
 def test_streaming_crossfade_emits_the_given_curves() -> None:
     """Explicit fadeout/fadein curves override the default qsin:qsin pair."""
     crossfade = StreamingCrossfadeFilter(

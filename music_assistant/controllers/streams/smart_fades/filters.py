@@ -487,8 +487,10 @@ class StreamingCrossfadeFilter(Filter):
         last = self.pre_crossfade_samples + self.crossfade_samples - ramp
         enter = f"start_sample={first}:nb_samples={ramp}:silence={floor}"
         leave = f"start_sample={last}:nb_samples={ramp}:silence={floor}"
+        # amix can lose timestamps as the first input ends mid-frame. Count
+        # the mixed samples so the final ramp stays put across chunk sizes.
         return (
-            f",afade=t=in:{enter},afade=t=out:{leave}"
+            f",asetpts=N,afade=t=in:{enter},afade=t=out:{leave}"
             f"{limiter},afade=t=out:{enter},afade=t=in:{leave}"
             f",volume={-2 * ceiling_db}dB:precision=double"
         )
