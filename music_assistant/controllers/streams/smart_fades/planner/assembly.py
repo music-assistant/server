@@ -46,9 +46,11 @@ from music_assistant.controllers.streams.smart_fades.vocal import (
 from .candidates import (
     CandidateSpec,
     _choose_fadeout_curve,
+    _covered_seconds,
     _nearest_protective_anchor,
     _outgoing_vocal_end,
 )
+from .policies import VOCAL_PICKUP_SECONDS
 
 if TYPE_CHECKING:
     import logging
@@ -151,7 +153,52 @@ class PlanAssembler:
         if plan.style not in (TransitionStyle.SEGUE, TransitionStyle.ECHO_OUT):
             plan = replace(plan, fadeout_curve=_choose_fadeout_curve(self._ctx, plan))
         # the winner's metrics ride along: consumers read them off the plan
-        return replace(plan, eq_plan=self._choose_eq(plan), metrics=candidate.metrics)
+        plan = replace(plan, eq_plan=self._choose_eq(plan), metrics=candidate.metrics)
+        if plan.style is TransitionStyle.SEGUE:
+            return self._protect_vocal(plan)
+        return plan
+
+    def _protect_vocal(self, plan: TransitionPlan) -> TransitionPlan:
+        """Bring a lone opening line up sooner or hold a closing line over a quiet intro."""
+        ctx = self._ctx
+        out, inc = ctx.vocal_out_scoring, ctx.vocal_in_scoring
+        span, end = plan.crossfade_duration, plan.outgoing_end
+        if (
+            not ctx.vocal_collision_reliable
+            or not out
+            or not inc
+            or ctx.kick_out is None
+            or ctx.kick_in is None
+            or plan.metrics.collision_seconds
+            or plan.metrics.rhythm_clash_bars
+            or plan.fadeout_curve == plan.fadein_curve
+            or ctx.segue is None
+            or span > ctx.segue.overlap
+        ):
+            return plan
+        # Equal power puts the outer third below half gain. A cube-root fade
+        # lifts that edge without shortening the overlap. Keep the raised part
+        # clear of other lines, even between phrases on the singing side.
+        opening = plan.fadeout_curve == "nofade"
+        deck = ctx.incoming if opening else ctx.outgoing
+        bar = deck.beats_per_bar * 60.0 / deck.bpm
+        if span < 2 * bar:
+            return plan
+        third = span / 3
+        if opening:
+            line = _covered_seconds(inc.windows, 0.0, third)
+            competing = _covered_seconds(out.windows, end - span, end - third)
+        else:
+            line = _covered_seconds(out.windows, end - third, end)
+            competing = _covered_seconds(inc.windows, third, span)
+        if line <= VOCAL_PICKUP_SECONDS or competing:
+            return plan
+        return replace(
+            plan,
+            style=TransitionStyle.VOCAL_SEGUE,
+            fadein_curve="cbr" if opening else "nofade",
+            fadeout_curve="nofade" if opening else "cbr",
+        )
 
     def _choose_eq(self, plan: TransitionPlan) -> EqPlan:
         """Plan the low/mid/high EQ handover, centered on the swap point."""

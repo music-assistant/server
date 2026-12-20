@@ -31,6 +31,7 @@ from music_assistant.controllers.streams.smart_fades.filters import (
 from music_assistant.controllers.streams.smart_fades.models import (
     TransitionPlan,
     TransitionStyle,
+    TransitionTier,
 )
 from music_assistant.controllers.streams.smart_fades.planner.assembly import PlanAssembler
 from music_assistant.controllers.streams.smart_fades.planner.candidates import (
@@ -417,6 +418,31 @@ async def test_an_echo_out_plan_echoes_the_last_beat_over_the_next_track() -> No
     # the next track enters at full level on its downbeat at the cut
     entered = _band_rms(_window(mix, cut + 0.05, end), 4950, 5050)
     assert entered / _band_rms(_window(fade_in, 0.05, end - cut), 4950, 5050) > 0.97
+
+
+@pytest.mark.asyncio
+async def test_vocal_segue_lifts_the_opening_without_clipping_or_moving_it() -> None:
+    """A quiet tail can still have a loud transient under the singer."""
+    plan = TransitionPlan(
+        tier=TransitionTier.QUICK_FADE,
+        style=TransitionStyle.VOCAL_SEGUE,
+        fade_out_window=10.0,
+        crossfade_duration=8.0,
+        fadeout_curve="nofade",
+        fadein_curve="cbr",
+    )
+    fade_out = _tone(200.0, 10.0, level=0.1)
+    _window(fade_out, 7.0, 8.0)[:] = _tone(200.0, 1.0, level=0.95)
+    fade_in = _tone(1000.0, 12.0, level=0.8)
+
+    mix = await _render_plan(plan, fade_out, fade_in)
+
+    # One second into the eight-second fade the singer is already at half gain.
+    voice = _band_rms(_window(mix, 2.9, 3.1), 990, 1010)
+    assert voice / _band_rms(_window(fade_in, 0.9, 1.1), 990, 1010) == pytest.approx(0.5, abs=0.01)
+    assert 20 * np.log10(float(np.max(np.abs(mix)))) <= MIX_CEILING_DB + 0.05
+    assert len(mix) == 14 * SR * 2
+    np.testing.assert_allclose(_window(mix, 12.0, 13.0), _window(fade_in, 10.0, 11.0), atol=1e-5)
 
 
 @pytest.mark.asyncio

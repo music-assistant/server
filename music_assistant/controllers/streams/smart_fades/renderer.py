@@ -32,6 +32,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
     ShelfSchedule,
     SmartFadeNotApplicable,
     TransitionPlan,
+    TransitionStyle,
 )
 
 if TYPE_CHECKING:
@@ -131,8 +132,10 @@ class TransitionRenderer:
         self._append_shelf(filters, plan.eq_plan.mid_in, "fadein")
         # the streaming blend is positioned at the planned pre-point, so it can
         # emit while the incoming window is still arriving; the hard cut at the
-        # planned end keeps any time-stretch drift out of the incoming audio. An echo
-        # out sums its taps with the incoming track at full level, so its mix is limited
+        # planned end keeps any time-stretch drift out of the incoming audio.
+        # An echo adds full-level taps. A vocal segue raises one side while
+        # leaving the other at full gain. Limit their summed peaks.
+        limit = plan.echo is not None or plan.style is TransitionStyle.VOCAL_SEGUE
         filters.append(
             StreamingCrossfadeFilter(
                 logger=self.logger,
@@ -140,7 +143,7 @@ class TransitionRenderer:
                 pre_crossfade_samples=pre_crossfade_samples,
                 fadeout_curve=plan.fadeout_curve,
                 fadein_curve=plan.fadein_curve,
-                limit_db=MIX_CEILING_DB if plan.echo is not None else None,
+                limit_db=MIX_CEILING_DB if limit else None,
             )
         )
         return filters

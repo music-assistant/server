@@ -167,7 +167,7 @@ class SmartCrossFadePlanner(TransitionPlanner):
             # a segue and an echo out have no phrased bar count
             bars = (
                 None
-                if plan.style in (TransitionStyle.SEGUE, TransitionStyle.ECHO_OUT)
+                if shipped.plan.style in (TransitionStyle.SEGUE, TransitionStyle.ECHO_OUT)
                 else shipped.spec.bars
             )
             if rescue_pass:
@@ -206,7 +206,7 @@ class SmartCrossFadePlanner(TransitionPlanner):
             # shipped candidate re-anchored into a quick fade lost its beat grid
             trigger = ctx.quick_fade_trigger or QuickFadeTrigger.BEAT_GRID
         reason = None
-        if plan.style is TransitionStyle.SEGUE:
+        if plan.style in (TransitionStyle.SEGUE, TransitionStyle.VOCAL_SEGUE):
             reason = _segue_reason(ctx, plan)
         elif plan.style in DRESSED_STYLES:
             reason = (

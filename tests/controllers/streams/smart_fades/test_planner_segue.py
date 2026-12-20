@@ -147,6 +147,61 @@ def _main_pass(
 class TestSegueScenarios:
     """A pair that can't be beatmatched overlaps what is quiet, unless vocals or kicks clash."""
 
+    def test_an_opening_line_comes_up_over_the_quiet_tail(self) -> None:
+        """Keep the long overlap but let the first words through sooner."""
+        out = _quiet_tail_out()
+        inc = _track(144.0, vocals=_vocals((0.0, 5.0)))
+
+        plan = _plan(out, inc)
+
+        assert plan.style is TransitionStyle.VOCAL_SEGUE
+        assert plan.crossfade_duration == pytest.approx(12.0)
+        assert plan.fadein_trim_start is None
+        assert (plan.fadeout_curve, plan.fadein_curve) == ("nofade", "cbr")
+        assert plan.eq_plan.low_in is None
+
+    def test_a_closing_line_holds_over_the_quiet_head(self) -> None:
+        """The same protection works in reverse for a singer over a quiet intro."""
+        out = _track(120.0, vocals=_vocals((234.0, DURATION)))
+        inc = _track(
+            144.0,
+            rms=_envelope(0.5, (0.0, 12.0, 0.1)),
+            low=_envelope(0.5, (0.0, 12.0, 0.01)),
+            vocals=_vocals(),
+        )
+
+        plan = _plan(out, inc)
+
+        assert plan.style is TransitionStyle.VOCAL_SEGUE
+        assert plan.outgoing_end == pytest.approx(45.0)
+        assert (plan.fadeout_curve, plan.fadein_curve) == ("cbr", "nofade")
+
+    @pytest.mark.parametrize("vocals", [None, _vocals((0.0, 0.2)), _vocals((8.0, 12.0))])
+    def test_a_missing_or_already_audible_line_keeps_the_normal_fade(
+        self, vocals: list[float] | None
+    ) -> None:
+        """A missing analysis, a transient or a later vocal is no reason to add gain."""
+        plan = _plan(_quiet_tail_out(), _track(144.0, vocals=vocals))
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.fadein_curve == "qsin"
+
+    def test_a_vocal_on_the_quiet_side_keeps_the_normal_fade(self) -> None:
+        """Do not raise an entire backing track over a second line between phrases."""
+        out = dataclasses.replace(_quiet_tail_out(), vocal_activity=_vocals((233.0, 235.0)))
+        plan = _plan(out, _track(144.0, vocals=_vocals((0.0, 2.0))))
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.fadein_curve == "qsin"
+
+    def test_unknown_kick_overlap_keeps_the_normal_fade(self) -> None:
+        """A missing band profile cannot establish that the early line has room."""
+        inc = dataclasses.replace(_track(144.0, vocals=_vocals((0.0, 5.0))), band_rms_low=None)
+        plan = _plan(_quiet_tail_out(), inc)
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.fadein_curve == "qsin"
+
     def test_one_sided_vocals_get_a_long_segue(self) -> None:
         """A sung quiet tail into an instrumental head 20% apart segues over the whole tail."""
         plan = _plan(_quiet_tail_out(sings=True), _track(144.0, vocals=_vocals()))
