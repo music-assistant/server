@@ -76,13 +76,15 @@ class LrclibProvider(MetadataProvider):
         else:
             # Less strict throttling for custom API endpoint
             self.throttler = ThrottlerManager(rate_limit=1, period=1, low_priority_retry_attempts=1)
-            self.logger.debug("Using custom API endpoint: %s (throttling disabled)", self.api_url)
+            self.logger.debug(
+                "Using custom API endpoint: %s (throttling at 1 request per second)", self.api_url
+            )
 
     async def get_track_metadata(self, track: Track) -> MediaItemMetadata | None:
         """Retrieve synchronized lyrics for a track."""
-        if track.metadata and (track.metadata.lyrics or track.metadata.lrc_lyrics):
+        if track.metadata and track.metadata.lrc_lyrics:
             self.logger.debug(
-                "Lyrics already exist for %s, skipping LRCLIB lookup for this track.",
+                "Synchronized lyrics already exist for %s, skipping LRCLIB lookup for this track.",
                 track.name,
             )
             return None
@@ -94,7 +96,7 @@ class LrclibProvider(MetadataProvider):
         artist_name = track.artists[0].name
         album_name = track.album.name if track.album else ""
 
-        duration = track.duration or 0
+        duration = round(track.duration or 0)
 
         if not duration:
             self.logger.info("Skipping lyrics lookup for %s: No duration information", track.name)

@@ -1,0 +1,260 @@
+{
+  "_synthetic": true,
+  "_about": "Artist known to MA only by its Spotify page. The URL lookup links one artist, whose links name four more services; Qobuz is not linked. MA's name check (identify_artist) runs on the artist details as today.",
+  "request": {
+    "path": "/v1/aggregate/artist",
+    "query": "url=https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d&services=spotify,apple_music,tidal,deezer,qobuz,ytmusic"
+  },
+  "answer": {
+    "version": 1,
+    "kind": "artist",
+    "complete": true,
+    "retry_after": null,
+    "musicbrainz": {
+      "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+      "via": "url",
+      "responses": {
+        "url?inc=artist-rels&resource=https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d": {
+          "status": 200,
+          "body": {
+            "id": "c0d8e2f4-1a3b-4c5d-8e7f-9a0b1c2d3e41",
+            "resource": "https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d",
+            "relations": [
+              {
+                "type": "free streaming",
+                "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                "direction": "backward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "artist",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "artist": {
+                  "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                  "name": "Synthetic Queen",
+                  "sort-name": "Synthetic Queen",
+                  "type": "Group",
+                  "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                  "disambiguation": "synthetic test data, not a real MusicBrainz entity"
+                }
+              }
+            ]
+          }
+        },
+        "artist/4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71?inc=aliases+tags+genres+url-rels": {
+          "status": 200,
+          "body": {
+            "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+            "name": "Synthetic Queen",
+            "sort-name": "Synthetic Queen",
+            "type": "Group",
+            "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+            "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+            "country": "GB",
+            "gender": null,
+            "gender-id": null,
+            "life-span": {
+              "begin": "2012",
+              "end": null,
+              "ended": false
+            },
+            "isnis": [],
+            "ipis": [],
+            "aliases": [
+              {
+                "name": "The Synthetic Queen",
+                "sort-name": "Synthetic Queen, The",
+                "locale": null,
+                "type": "Search hint",
+                "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                "primary": null,
+                "begin": null,
+                "end": null,
+                "ended": false
+              }
+            ],
+            "tags": [
+              {
+                "name": "synth-pop",
+                "count": 4
+              }
+            ],
+            "genres": [
+              {
+                "name": "synth-pop",
+                "count": 4,
+                "id": "a5d9b7c1-0e2f-4a3b-8c5d-7e9f1a3b5c40",
+                "disambiguation": ""
+              }
+            ],
+            "relations": [
+              {
+                "type": "free streaming",
+                "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "c0d8e2f4-1a3b-4c5d-8e7f-9a0b1c2d3e41",
+                  "resource": "https://open.spotify.com/artist/1dfeR4HaWDbWqFHLkxsg1d"
+                }
+              },
+              {
+                "type": "free streaming",
+                "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "d1e2f3a4-b5c6-4d7e-8f9a-0b1c2d3e4f51",
+                  "resource": "https://www.deezer.com/artist/27"
+                }
+              },
+              {
+                "type": "streaming",
+                "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "e2f3a4b5-c6d7-4e8f-9a0b-1c2d3e4f5a52",
+                  "resource": "https://tidal.com/artist/1566"
+                }
+              },
+              {
+                "type": "streaming",
+                "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "f3a4b5c6-d7e8-4f9a-8b1c-2d3e4f5a6b53",
+                  "resource": "https://music.apple.com/gb/artist/1446690111"
+                }
+              },
+              {
+                "type": "youtube music",
+                "type-id": "a0b1c2d3-e4f5-4a6b-9c7d-8e9f0a1b2c3d",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "a4b5c6d7-e8f9-4a0b-9c2d-3e4f5a6b7c54",
+                  "resource": "https://music.youtube.com/channel/UCsyntheticQueen0000000"
+                }
+              },
+              {
+                "type": "wikidata",
+                "type-id": "689870a4-a1e4-4912-b17f-7b2664215698",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "b5c6d7e8-f9a0-4b1c-8d3e-4f5a6b7c8d55",
+                  "resource": "https://www.wikidata.org/wiki/Q99999901"
+                }
+              },
+              {
+                "type": "streaming",
+                "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                "direction": "forward",
+                "ended": true,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "c6d7e8f9-a0b1-4c2d-9e4f-5a6b7c8d9e56",
+                  "resource": "https://tidal.com/artist/9999"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "services": {
+      "spotify": {
+        "status": "evidence",
+        "id": "1dfeR4HaWDbWqFHLkxsg1d"
+      },
+      "apple_music": {
+        "status": "linked",
+        "id": "1446690111",
+        "url": "https://music.apple.com/gb/artist/1446690111",
+        "via": "artist"
+      },
+      "tidal": {
+        "status": "linked",
+        "id": "1566",
+        "url": "https://tidal.com/artist/1566",
+        "via": "artist"
+      },
+      "deezer": {
+        "status": "linked",
+        "id": "27",
+        "url": "https://www.deezer.com/artist/27",
+        "via": "artist"
+      },
+      "qobuz": {
+        "status": "not_linked"
+      },
+      "ytmusic": {
+        "status": "linked",
+        "id": "UCsyntheticQueen0000000",
+        "url": "https://music.youtube.com/channel/UCsyntheticQueen0000000",
+        "via": "artist"
+      }
+    }
+  }
+}

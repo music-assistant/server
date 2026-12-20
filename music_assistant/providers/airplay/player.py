@@ -10,6 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption, ConfigValueType
+from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import (
     ChannelLayout,
     ConfigEntryType,
@@ -27,26 +28,49 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerOption, PlayerOptionType, PlayerOptionValueType
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import CONF_PASSWORD
+from music_assistant.constants import (
+    ATTR_VOLUME_TARGET,
+    CONF_PASSWORD,
+    CONF_SYNC_ADJUST,
+    OUTPUT_PROTOCOL_NATIVE,
+    PlaybackMethod,
+)
 from music_assistant.controllers.streams.audio import overlay_active
-from music_assistant.helpers.util import get_primary_ip_address_from_zeroconf, is_valid_mac_address
+from music_assistant.helpers.util import (
+    get_ip_addresses_from_zeroconf,
+    get_primary_ip_address_from_zeroconf,
+    is_valid_mac_address,
+)
+from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import (
     DeviceInfo,
     PlayerMedia,
 )
-from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    AnnouncementFeature,
+    PlayableFormat,
+    PlayerProtocol,
+    playable_formats_for,
+)
 from music_assistant.models.setup_flow import AbortFlow
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
 from . import announce
 from .constants import (
+    AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS,
+    AIRPLAY_BUFFER_DEPTHS_MS,
     AIRPLAY_DEFAULT_PORT,
     AIRPLAY_DISCOVERY_TYPE,
     AIRPLAY_HIRES_AUDIO_FORMATS,
     AIRPLAY_HIRES_FORMATS,
     AIRPLAY_HIRES_SAMPLE_RATES,
+    AIRPLAY_NATIVE_START_VOLUME_PROVIDERS,
+    AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_REJOIN_ATTEMPT_DELAYS,
+    AIRPLAY_VOLUME_DB_PER_POINT,
     AIRPLAY_VOLUME_ECHO_GRACE_S,
+    AIRPLAY_VOLUME_MUTE,
     BASE_PLAYER_FEATURES,
     CONF_AIRPLAY_CREDENTIALS,
     CONF_BUFFER_DEPTH,
@@ -81,17 +105,20 @@ from .helpers import (
     default_buffer_depth,
     default_hires_enabled,
     get_decoded_property,
+    get_protocol_id,
     get_sync_offset_ms,
-    is_apple_device,
     is_macos_device,
     parse_airplay_features,
     parse_set_membership,
     player_id_to_mac_address,
+    probe_receiver_info,
     supports_airplay2,
 )
 from .stream_session import AirPlayStreamSession
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from music_assistant_models.config_entries import PlayerConfig
     from zeroconf.asyncio import AsyncServiceInfo
 
@@ -105,7 +132,21 @@ if TYPE_CHECKING:
     from .stream import AirPlayStream
 
 # Docker bridge subnet, sometimes wrongly advertised via mDNS by containerized devices.
-_DOCKER_SUBNET = ipaddress.ip_network("172.16.0.0/12")
+_DOCKER_SUBNET = ipaddress.ip_network("172.17.0.0/16")
+
+
+def _native_start_volume_db(domain: str, level: int) -> float:
+    """
+    Return the AirPlay volume (dB) a session starts at for a native level.
+
+    :param domain: Domain of the provider of the native start protocol, a key of
+        AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.
+    :param level: The native level, 0 to 100.
+    """
+    if level <= 0:
+        return AIRPLAY_VOLUME_MUTE
+    points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS[domain]
+    return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
 
 
 class AirPlayPlayer(PlayerProtocol):
@@ -152,6 +193,10 @@ class AirPlayPlayer(PlayerProtocol):
         # set when the _airplay._tcp record said goodbye, until a fresh one arrives
         self._airplay_record_gone = False
         self._rejoin_task: asyncio.Task[None] | None = None
+        # the group player the re-join goes back to, if any
+        self._rejoin_group_id: str | None = None
+        # set when the device announces itself on the network
+        self._announced = asyncio.Event()
         # Set (static) player attributes
         self._attr_name = display_name
         self._attr_available = True
@@ -231,21 +276,15 @@ class AirPlayPlayer(PlayerProtocol):
         capability (PTP timing additionally needs the SupportsPTP bit), and
         legacy RAOP needs an advertised _raop service to fall back to. A
         RAOP-only device has no alternative lane and keeps Automatic only,
-        which hides the entry entirely. Apple receivers get every lane except
-        NTP timing — they render silence on an NTP-timed realtime stream
-        (hardware-measured). Of their lanes, the compatibility flow and
-        legacy RAOP are the escapes for networks where the PTP ports are
-        blocked; pinning PTP is an explicit choice of the normal lane.
+        which hides the entry entirely.
         """
         options = [ConfigValueOption(STREAMING_MODE_AUTO, "Automatic (recommended)")]
         if not self._is_airplay2_capable:
             return options
-        apple = is_apple_device(self.device_info.manufacturer, self.device_info.model)
         features = parse_airplay_features(self._advertised_features)
         if (features >> 41) & 1:
             options.append(ConfigValueOption(STREAMING_MODE_AP2_PTP, "AirPlay 2 - PTP timing"))
-        if not apple:
-            options.append(ConfigValueOption(STREAMING_MODE_AP2_NTP, "AirPlay 2 - NTP timing"))
+        options.append(ConfigValueOption(STREAMING_MODE_AP2_NTP, "AirPlay 2 - NTP timing"))
         options.append(
             ConfigValueOption(STREAMING_MODE_AP2_COMPAT, "AirPlay 2 - compatibility mode")
         )
@@ -273,26 +312,47 @@ class AirPlayPlayer(PlayerProtocol):
     def hires_playback_enabled(self) -> bool:
         """Return if 24-bit hi-res playback is possible and enabled for this player."""
         if self.carries_set:
-            # a set plays on its speakers, and a stereo pair also on the speaker that carries it
+            # the toggle of a set decides for all of its speakers, as far as their route allows
             endpoints = self.endpoints
-            return bool(endpoints) and all(
-                endpoint._hires_enabled_here
-                if endpoint is self
-                else endpoint.hires_playback_enabled
-                for endpoint in endpoints
+            return (
+                bool(endpoints)
+                and self._hires_enabled_here
+                and all(endpoint._hires_route for endpoint in endpoints)
             )
         return self._hires_enabled_here
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]]:
-        """Return the (sample_rate, bit_depth) pairs this player natively supports."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return ALAC, in its 24 bit sample rates while hi-res playback is enabled."""
+        # the cliairplay binary always encodes ALAC
         # Both 24-bit rates, also for a receiver that lists one: every member
         # converts the shared session audio to its own stream format (see
         # get_stream_pcm_format), and a narrower list could leave a group without
         # a common rate.
         if self.hires_playback_enabled:
-            return AIRPLAY_HIRES_SAMPLE_RATES
-        return [(AIRPLAY_PCM_FORMAT.sample_rate, AIRPLAY_PCM_FORMAT.bit_depth)]
+            return playable_formats_for((ContentType.ALAC,), AIRPLAY_HIRES_SAMPLE_RATES)
+        return [
+            PlayableFormat(
+                ContentType.ALAC,
+                (AIRPLAY_PCM_FORMAT.sample_rate,),
+                (AIRPLAY_PCM_FORMAT.bit_depth,),
+            )
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
+
+    @property
+    def playback_methods(self) -> set[PlaybackMethod]:
+        """Return the playback methods, without track by track: the audio is pushed to it."""
+        return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is pushed to it over RAOP or AirPlay 2."""
+        return False
 
     @property
     def needs_setup(self) -> bool:
@@ -338,11 +398,7 @@ class AirPlayPlayer(PlayerProtocol):
         if self.homepods_only:
             # the device of the set is left out of its sessions
             return False
-        if self._get_flags() & PASSWORD_BIT:
-            return True
-        if raop_info := self.raop_discovery_info:
-            return (raop_info.decoded_properties.get("pw") or "").lower() == "true"
-        return False
+        return self._announces_password()
 
     @property
     def password_invalid(self) -> bool:
@@ -375,11 +431,6 @@ class AirPlayPlayer(PlayerProtocol):
         # needs_setup/setup_reason are part of the player's own state inputs, so a
         # plain update publishes the (dis)appeared setup action to the clients.
         self.update_state()
-
-    @property
-    def requires_flow_mode(self) -> bool:
-        """Return if the player requires flow mode."""
-        return True
 
     @property
     def supported_features(self) -> set[PlayerFeature]:
@@ -436,12 +487,16 @@ class AirPlayPlayer(PlayerProtocol):
 
     @property
     def announcement_features(self) -> set[AnnouncementFeature]:
-        """Return the full set: the clip is mixed into live audio, in step across members."""
-        return {
-            AnnouncementFeature.SUPPORTS_VOLUME,
-            AnnouncementFeature.APPLIES_VOLUME,
-            AnnouncementFeature.COORDINATES_START,
-        }
+        """
+        Return how the player announces: the clip is mixed into live audio at the given level.
+
+        The start is lined up with the other members of a group announcement only while
+        the player plays in a stream session; a Sendspin-bridged player has none.
+        """
+        features = {AnnouncementFeature.SUPPORTS_VOLUME, AnnouncementFeature.APPLIES_VOLUME}
+        if announce.announce_session(self) is not None:
+            features.add(AnnouncementFeature.COORDINATES_START)
+        return features
 
     @property
     def can_group_with(self) -> set[str]:
@@ -470,12 +525,21 @@ class AirPlayPlayer(PlayerProtocol):
         # dropped from the session (write failures) or never make it in (a refused
         # late join) while still being listed as part of the group, and without a
         # session there is nobody to render with at all
-        if session := self.session:
+        if session := self.session or self._lost_session:
             # a speaker of a set is in the session for its set
             return list(
-                dict.fromkeys(owner.protocol_id for x in session.sync_clients if (owner := x.owner))
+                dict.fromkeys(
+                    owner.protocol_id
+                    for x in session.sync_clients
+                    if x.stream and x.stream.running and (owner := x.owner)
+                )
             )
         return []
+
+    @property
+    def can_hand_over_session(self) -> bool:
+        """Return True: the stream session plays on for its members when its leader leaves."""
+        return True
 
     @property
     def session(self) -> AirPlayStreamSession | None:
@@ -593,21 +657,22 @@ class AirPlayPlayer(PlayerProtocol):
         is_raop = self.protocol == StreamingProtocol.RAOP
 
         # Streaming-mode escape hatch: a per-device pin of the protocol/timing
-        # lane for receivers whose automatic route misbehaves. Only offered
-        # when the device actually has a lane to choose (Apple receivers are
-        # always native AirPlay 2 with PTP and get no entry).
+        # lane for receivers whose automatic route misbehaves. Hidden rather
+        # than omitted when the device has no lane to choose (such as before its
+        # _airplay record arrives): an entry absent from the registration-time
+        # config parse would drop the user's stored value until the next save.
         mode_options = self.streaming_mode_options
-        if len(mode_options) > 1:
-            base_entries.append(
-                ConfigEntry(
-                    key=CONF_STREAMING_MODE,
-                    type=ConfigEntryType.STRING,
-                    options=mode_options,
-                    default_value=STREAMING_MODE_AUTO,
-                    category="protocol_generic",
-                    advanced=True,
-                )
+        base_entries.append(
+            ConfigEntry(
+                key=CONF_STREAMING_MODE,
+                type=ConfigEntryType.STRING,
+                options=mode_options,
+                default_value=STREAMING_MODE_AUTO,
+                hidden=len(mode_options) < 2,
+                category="protocol_generic",
+                advanced=True,
             )
+        )
 
         # 24-bit toggle, on by default when the device lists 24-bit support (see
         # _hires_default_enabled) and switchable by hand for a receiver that
@@ -619,7 +684,7 @@ class AirPlayPlayer(PlayerProtocol):
                 key=CONF_ENABLE_HIRES,
                 type=ConfigEntryType.BOOLEAN,
                 default_value=self._hires_default_enabled,
-                hidden=not self._hires_route or self.carries_set,
+                hidden=not self._hires_route,
                 category="protocol_generic",
                 requires_reload=True,
             )
@@ -666,24 +731,8 @@ class AirPlayPlayer(PlayerProtocol):
             ConfigEntry(
                 key=CONF_BUFFER_DEPTH,
                 type=ConfigEntryType.INTEGER,
-                options=[
-                    ConfigValueOption(0),
-                    ConfigValueOption(500),
-                    ConfigValueOption(750),
-                    ConfigValueOption(1000),
-                    ConfigValueOption(1500),
-                    ConfigValueOption(1750),
-                    ConfigValueOption(2000),
-                    ConfigValueOption(2500),
-                    ConfigValueOption(3000),
-                ],
-                default_value=default_buffer_depth(
-                    self.device_info.manufacturer or "",
-                    self.device_info.model or "",
-                    get_decoded_property(self.airplay_discovery_info, "fv")
-                    if self.airplay_discovery_info
-                    else None,
-                ),
+                options=[ConfigValueOption(depth) for depth in (0, *AIRPLAY_BUFFER_DEPTHS_MS)],
+                default_value=self._family_buffer_depth,
                 category="protocol_generic",
                 advanced=True,
                 requires_reload=True,
@@ -691,6 +740,21 @@ class AirPlayPlayer(PlayerProtocol):
         ]
 
         return base_entries
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through AirPlay."""
+        problems = [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        # the buffer depth applies to the AirPlay 2 route only
+        if (
+            self.protocol == StreamingProtocol.AIRPLAY2
+            and (deeper_depth := self._deeper_buffer_depth) is not None
+        ):
+            problems.append(
+                TroubleshootProblem(
+                    "silent_while_playing", settings={CONF_BUFFER_DEPTH: deeper_depth}
+                )
+            )
+        return problems
 
     async def run_setup_flow(self, session: SetupSession) -> None:
         """
@@ -708,28 +772,7 @@ class AirPlayPlayer(PlayerProtocol):
         # drop any pending automatic re-join
         self.cancel_group_rejoin()
         async with self._lock:
-            # forward stop to the entire stream session, also one a stopped stream was part of
-            if session := self.session or next(
-                (
-                    endpoint.stream.session
-                    for endpoint in self.session_endpoints
-                    if endpoint.stream and endpoint.stream.session
-                ),
-                None,
-            ):
-                await session.stop()
-            elif cast("AirPlayProvider", self.provider).bridge_manager.stop_streaming(
-                self.protocol_id
-            ):
-                # Sendspin bridge active: it tears the transport down straight
-                # away and takes the player out of the Sendspin session
-                pass
-            elif self.stream and self.stream.running:
-                # Fallback: stop protocol directly
-                await self.stream.stop(force=True)
-                self.stream = None
-            self._attr_current_media = None
-            self.update_state()
+            await self._stop_locked()
 
     async def play(self) -> None:
         """Handle PLAY (unpause) command on the player."""
@@ -780,6 +823,43 @@ class AirPlayPlayer(PlayerProtocol):
             if not self.stream or not self.stream.running:
                 return
             await self.stream.send_cli_command("ACTION=PAUSE")
+
+    async def hold(self) -> None:
+        """
+        Park the session while what the player plays is paused, keeping its speakers connected.
+
+        The next play_media plays on over the same connections. A speaker that lost its
+        connection is stopped instead.
+        """
+        if (session := self.session) and await session.standby():
+            return
+        await self.stop()
+
+    async def resync_live_source(self, get_position: Callable[[], float | None]) -> None:
+        """
+        Drop the audio queued for a live source and re-anchor on a short lead.
+
+        A player that cannot re-anchor after dropping the queued audio is stopped:
+        it would otherwise stay silent while it reports playing.
+
+        :param get_position: Returns the source's position now, in seconds, or None
+            when the source does not play.
+        """
+        # what plays now: media started while this waits for the lock (another source) is left alone
+        media = self.session.media if self.session else None
+        # serialised with play_media, stop and group changes, which reshape the session
+        async with self._lock:
+            if (session := self.session) is None or session.media is not media:
+                return
+            # read only now: waiting for the lock (a start in progress) moves it on
+            if (position := get_position()) is None:
+                return
+            try:
+                await session.resync_live(round(position * 1000))
+            except PlayerCommandFailed as err:
+                if self.session is session and session.media is media:
+                    self.logger.error("%s; stopping the player", err)
+                    await self._stop_locked()
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on given player."""
@@ -852,6 +932,9 @@ class AirPlayPlayer(PlayerProtocol):
                     media,
                 )
                 await stream_session.start(audio_source)
+            except AudioSourceRefusedError:
+                # the streams controller logs the refusal and takes the source off the player
+                pass
             finally:
                 self._transitioning = False
 
@@ -874,10 +957,7 @@ class AirPlayPlayer(PlayerProtocol):
         # Record before sending: the connect-time volume push reads this attribute,
         # so a send that suspends first would let that push send the stale level.
         self._attr_volume_level = volume_level
-        if self.volume_muted is not True:
-            for endpoint in self.endpoints:
-                if endpoint.stream and endpoint.stream.running:
-                    await endpoint.stream.send_cli_command(f"VOLUME={volume_level}")
+        await self._send_volume_command(f"VOLUME={volume_level}")
         self.update_state()
         self._sync_bridge_volume()
         # store last state in playerconfig
@@ -948,11 +1028,11 @@ class AirPlayPlayer(PlayerProtocol):
                         for member_id in self._attr_group_members
                         if member_id != self.protocol_id and member_id not in player_ids_to_remove
                     ]
-                    if stream_session and remaining_members:
+                    if remaining_members and (session := stream_session or self._lost_session):
                         # Members stay behind: remove only this leader client,
                         # the session continues for the remaining players
                         for endpoint in self.session_endpoints:
-                            await stream_session.remove_client(
+                            await session.remove_client(
                                 endpoint, reason="leader removed from group"
                             )
                     elif stream_session:
@@ -1027,7 +1107,10 @@ class AirPlayPlayer(PlayerProtocol):
                     for endpoint in child_player_to_add.endpoints:
                         if endpoint not in stream_session.sync_clients:
                             await stream_session.add_client(endpoint)
-                elif active_output not in (None, "native", self.protocol_id):
+                            if endpoint not in stream_session.sync_clients:
+                                # a set plays on all of its speakers or not at all
+                                break
+                elif active_output not in (None, OUTPUT_PROTOCOL_NATIVE, self.protocol_id):
                     # Members can only be attached to this player's own stream session, which
                     # does not exist while it renders through one of its output protocols.
                     self.logger.warning(
@@ -1048,13 +1131,16 @@ class AirPlayPlayer(PlayerProtocol):
     @property
     def ignore_volume_reports(self) -> bool:
         """Return True if the device's own volume reports must not be acted on."""
-        if self._volume_reports_ignored_until > time.time():
-            # a level we sent ourselves is still echoing back
-            return True
         return bool(
-            self.settings.get_value(CONF_IGNORE_VOLUME)
+            self.volume_echo_pending
+            or self.settings.get_value(CONF_IGNORE_VOLUME)
             or self.device_info.manufacturer.lower() == "apple"
         )
+
+    @property
+    def volume_echo_pending(self) -> bool:
+        """Return whether the device may still echo back a level we sent ourselves."""
+        return self._volume_reports_ignored_until > time.time()
 
     def suppress_volume_reports(self, seconds: float = AIRPLAY_VOLUME_ECHO_GRACE_S) -> None:
         """
@@ -1067,22 +1153,34 @@ class AirPlayPlayer(PlayerProtocol):
             self._volume_reports_ignored_until, time.time() + seconds
         )
 
-    def update_volume_from_device(self, volume: int) -> None:
-        """Update volume from device feedback."""
+    def update_volume_from_device(self, volume: int, airplay_volume: float | None = None) -> None:
+        """
+        Update volume from device feedback.
+
+        :param volume: The level the device reported, on the 0-100 scale.
+        :param airplay_volume: The AirPlay volume (dB) the device reported, if it gave one.
+        """
         if self.ignore_volume_reports:
             return
 
-        cur_volume = self.volume_level or 0
-        if abs(cur_volume - volume) > 1 or (time.time() - self.last_command_sent) > 3:
-            self.mass.create_task(self._adopt_device_volume(volume))
-        else:
-            self._attr_volume_level = volume
-            self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume)
-            self.update_state()
-            self._sync_bridge_volume()
+        # A new level goes back to the device whichever control owns the volume: a Sonos holds
+        # a change made with its own controls (app, buttons, its API) until the sender sets it.
+        # A repeat of the level we hold right after a command is the device confirming it.
+        write_back = volume != self.volume_level or (time.time() - self.last_command_sent) > 3
+        self._attr_volume_level = volume
+        self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume)
+        self.update_state()
+        self._sync_bridge_volume()
+        if write_back:
+            self.mass.create_task(self._adopt_device_volume(volume, airplay_volume))
 
     def set_discovery_info(self, discovery_info: AsyncServiceInfo, display_name: str) -> None:
-        """Set/update the discovery info for the player."""
+        """
+        Set/update the discovery info for the player.
+
+        A new address of the record is only taken where no other device answers (see
+        select_address).
+        """
         self._attr_name = display_name
         if discovery_info.type == AIRPLAY_DISCOVERY_TYPE:
             self.airplay_discovery_info = discovery_info
@@ -1091,12 +1189,16 @@ class AirPlayPlayer(PlayerProtocol):
             self.raop_discovery_info = discovery_info
         else:  # guard
             return
+        if owner := self.owner:
+            owner._announced.set()
         cur_address = self.address
         prefer_ipv6 = ":" in str(self.mass.streams.publish_ip)
-        new_address = get_primary_ip_address_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
-        if new_address is None:
-            # should always be set, but guard against None
+        addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+        if not addresses:
+            # should always be set, but guard against none
             return
+        new_address = addresses[0]
+        select_task_id = f"select_address_{self.protocol_id}"
         if cur_address != new_address:
             # Ignore mDNS updates that replace a routable address with a Docker bridge one.
             try:
@@ -1114,10 +1216,54 @@ class AirPlayPlayer(PlayerProtocol):
                     return
             except ValueError:
                 pass
-            self.logger.debug("Address updated from %s to %s", cur_address, new_address)
-            self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, new_address)
-            self.address = new_address
+            if (airplay_info := self.airplay_discovery_info) and airplay_info.port:
+                # Another device can answer for the host name of the record, so the device
+                # at the address decides. Off the discovery path; the latest record wins.
+                self.mass.create_task(
+                    self.select_address(addresses, airplay_info.port),
+                    task_id=select_task_id,
+                    abort_existing=True,
+                )
+            else:
+                # a device without an _airplay._tcp record serves no /info to ask
+                self._take_address(new_address)
+        else:
+            # the record confirms the current address: a check for an earlier record must not
+            # move the player anymore
+            self.mass.cancel_task(select_task_id)
         self.update_state()
+
+    async def select_address(self, addresses: list[str], port: int) -> None:
+        """
+        Move the player to the first of the given addresses where its own device answers.
+
+        The device at each address is asked who it is, in the given order; one that does not
+        say counts as the player's own. The audio formats the device at the address taken
+        advertises are learned from its answer. When another device answers at every address,
+        the player keeps its current address.
+
+        :param addresses: The addresses of an mDNS record of the device, preferred first.
+        :param port: The port of the device's _airplay._tcp service.
+        """
+        for address in addresses:
+            receiver = await probe_receiver_info(self.mass, address, port)
+            if (
+                receiver.device_id is not None
+                and get_protocol_id(receiver.device_id) != self.protocol_id
+            ):
+                self.logger.debug(
+                    "Not using %s for %s: another device answers there (%s)",
+                    address,
+                    self.display_name,
+                    receiver.device_id,
+                )
+                continue
+            if receiver.audio_formats:
+                self.advertised_audio_formats = receiver.audio_formats
+            if address != self.address:
+                self._take_address(address)
+                self.update_state()
+            return
 
     def set_airplay_record_gone(self) -> None:
         """Mark the _airplay._tcp record of the device as gone, until a fresh one arrives."""
@@ -1160,15 +1306,12 @@ class AirPlayPlayer(PlayerProtocol):
             self._attr_elapsed_time_last_updated = time.time()
         self.update_state()
 
-    def get_stream_pcm_format(self, session_pcm_format: AudioFormat) -> AudioFormat:
-        """
-        Return the PCM format to feed this player's cliairplay process.
-
-        :param session_pcm_format: The PCM format of the (shared) stream session.
-        """
-        # the speakers of a set decide whether it plays 24-bit; its own device is not heard
+    @property
+    def stream_pcm_formats(self) -> list[AudioFormat]:
+        """Return the PCM formats this player's cliairplay process takes, its default first."""
+        # the Apple TV of a set is not heard, so it keeps the base format
         if not self.hires_playback_enabled or not self.renders_audio:
-            return AIRPLAY_PCM_FORMAT
+            return [AIRPLAY_PCM_FORMAT]
         # 24-bit: the binary expects raw s32le input on stdin (--bitdepth 24)
         # and truncates to 24-bit ALAC internally.
         # only the 24-bit rates the receiver lists (Shairport Sync decodes 48 kHz
@@ -1178,16 +1321,22 @@ class AirPlayPlayer(PlayerProtocol):
             for bit, sample_rate in AIRPLAY_HIRES_FORMATS.items()
             if self.advertised_audio_formats & bit
         ] or list(AIRPLAY_HIRES_FORMATS.values())
+        return [
+            AudioFormat(content_type=ContentType.PCM_S32LE, sample_rate=sample_rate, bit_depth=24)
+            for sample_rate in listed_rates
+        ]
+
+    def get_stream_pcm_format(self, session_pcm_format: AudioFormat) -> AudioFormat:
+        """
+        Return the PCM format to feed this player's cliairplay process.
+
+        :param session_pcm_format: The PCM format of the (shared) stream session.
+        """
+        formats = self.stream_pcm_formats
         # an unlisted session rate falls back to the first listed one
-        sample_rate = (
-            session_pcm_format.sample_rate
-            if session_pcm_format.sample_rate in listed_rates
-            else listed_rates[0]
-        )
-        return AudioFormat(
-            content_type=ContentType.PCM_S32LE,
-            sample_rate=sample_rate,
-            bit_depth=24,
+        return next(
+            (fmt for fmt in formats if fmt.sample_rate == session_pcm_format.sample_rate),
+            formats[0],
         )
 
     @property
@@ -1202,7 +1351,94 @@ class AirPlayPlayer(PlayerProtocol):
         if (player := self.player) is None:
             # not attached to a player, so there is no other interface to defer to
             return True
-        return self._control_routes_to_self(player.volume_control_for_output(self.protocol_id))
+        return player.output_owns_volume(self.protocol_id)
+
+    @property
+    def native_start_protocol(self) -> PlayerProtocol | None:
+        """
+        Return the protocol whose level a session to this device starts at.
+
+        That is the device's own protocol, whether it is native or only controls the device
+        (a generic LinkPlay speaker). None when that protocol does not own the volume of this
+        output, or its device keeps its own level when a session starts without one.
+        """
+        if (player := self.player) is None:
+            return None
+        if player.volume_control_for_output(self.protocol_id) != PLAYER_CONTROL_NATIVE:
+            return None
+        native = player.get_control_protocol(PLAYER_CONTROL_NATIVE)
+        if native is None or native.provider.domain not in AIRPLAY_NATIVE_START_VOLUME_PROVIDERS:
+            return None
+        return native
+
+    @property
+    def native_start_volume(self) -> float | None:
+        """
+        Return the AirPlay volume (dB) of the native level a session starts at.
+
+        The native level is the one of the native start protocol (see native_start_protocol).
+        None when there is none, or the player is muted.
+        """
+        if (player := self.player) is None or player.volume_muted:
+            return None
+        if (native := self.native_start_protocol) is None:
+            return None
+        if (level := native.volume_level) is None:
+            return None
+        return _native_start_volume_db(native.provider.domain, level)
+
+    def commanded_start_volume(self, since: float) -> tuple[float, float] | None:
+        """
+        Return the AirPlay volume (dB) of a level commanded since then, and when it was.
+
+        A volume command given through Music Assistant after a session read its native start
+        level wins over that level, which the native protocol may not report yet. None when
+        no volume command went to the player since, or the session has no native start level.
+        The command holds the logical level, which the device plays within the volume limits
+        of the player.
+
+        :param since: A time.monotonic() timestamp.
+        """
+        if (player := self.player) is None or (native := self.native_start_protocol) is None:
+            return None
+        target = player.extra_data.get(ATTR_VOLUME_TARGET)
+        if target is None or target[1] <= since:
+            return None
+        level, commanded_at = target
+        if level > 0:
+            level = self.mass.players.scale_volume_to_device(player.player_id, level)
+        return _native_start_volume_db(native.provider.domain, level), commanded_at
+
+    async def refresh_native_start_volume(self) -> None:
+        """
+        Read the level a session would start at afresh, from the native start protocol.
+
+        A protocol that only polls its device (a generic LinkPlay speaker, every 30 seconds)
+        can still hold a level from before a change made on the device itself, with its remote
+        or its app, and a session must not start louder than the device was turned down to.
+        A device that does not answer in time starts at the level already known.
+        """
+        if (native := self.native_start_protocol) is None:
+            return
+        try:
+            async with asyncio.timeout(AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S):
+                await native.refresh_volume()
+        except TimeoutError:
+            self.logger.debug(
+                "%s did not report its level in time, its session starts at the known level",
+                self.display_name,
+            )
+
+    def volume_commanded_since(self, since: float) -> bool:
+        """
+        Return whether a volume command went to the player through Music Assistant since then.
+
+        :param since: A time.monotonic() timestamp.
+        """
+        if (player := self.player) is None:
+            return False
+        target = player.extra_data.get(ATTR_VOLUME_TARGET)
+        return target is not None and target[1] > since
 
     def release_foreign_mute_latch(self) -> None:
         """Clear our mute latch when another control owns the mute of this output."""
@@ -1211,7 +1447,7 @@ class AirPlayPlayer(PlayerProtocol):
             return
         if (player := self.player) is None:
             return
-        if self._control_routes_to_self(player.mute_control_for_output(self.protocol_id)):
+        if player.output_owns_mute(self.protocol_id):
             # our own mute, applied through the player
             return
         # The mute belongs to a control that does not own this output (a sibling interface,
@@ -1297,22 +1533,42 @@ class AirPlayPlayer(PlayerProtocol):
             self.protocol_id, permanent=True
         )
 
-    def schedule_group_rejoin(self, candidate_ids: list[str]) -> None:
+    def rejoins_group(self, group_id: str) -> bool:
         """
-        Schedule a bounded automatic re-join of this player to its still-active group.
+        Return whether this protocol brings itself back to a group player it fell out of.
+
+        :param group_id: Id of the group player.
+        """
+        return (
+            self._rejoin_task is not None
+            and not self._rejoin_task.done()
+            and self._rejoin_group_id == group_id
+        )
+
+    def schedule_group_rejoin(
+        self,
+        candidate_ids: list[str],
+        group_id: str | None = None,
+        after: asyncio.Task[None] | None = None,
+    ) -> None:
+        """
+        Schedule the automatic re-join of this player to its still-active group.
 
         Used when this player's stream process died unexpectedly while it was part
         of a playing sync group (e.g. the device rode out a network blackout): the
         player is re-added to the group's live session through the regular
-        late-join path after a short backoff. Any user action on the player (or it
-        joining a session by other means) cancels the re-join; when the group is
-        no longer playing, its membership was changed meanwhile or the device is
-        offline or switched off at its power control, the re-join is abandoned and
-        the player simply stays idle.
+        late-join path after a short backoff, and after that each time the device
+        announces itself. Any user action on the player (or it joining a session by
+        other means) cancels the re-join; when the group is no longer playing, its
+        membership was changed meanwhile or the device is offline or switched off at
+        its power control, the re-join is abandoned and the player simply stays idle.
 
         :param candidate_ids: Protocol ids of the AirPlay players that led or shared
             the group at the moment the stream was lost, used to resolve the re-join
             target (the leadership may transfer while the backoff runs).
+        :param group_id: Id of the group player that held the player, if any. Its
+            members are the candidates then, for as long as it holds the player.
+        :param after: Task that has to be done before the attempts start.
         """
         self.cancel_group_rejoin()
         if self.player is not None and self.player.offline_by_power_control:
@@ -1321,7 +1577,10 @@ class AirPlayPlayer(PlayerProtocol):
             "Scheduling automatic re-join of %s to its group after unexpected stream loss",
             self.display_name,
         )
-        self._rejoin_task = self.mass.create_task(self._group_rejoin_attempts(candidate_ids))
+        self._rejoin_group_id = group_id
+        self._rejoin_task = self.mass.create_task(
+            self._group_rejoin_attempts(candidate_ids, group_id, after)
+        )
 
     def cancel_group_rejoin(self) -> None:
         """Cancel any pending automatic group re-join attempts for this player."""
@@ -1350,14 +1609,42 @@ class AirPlayPlayer(PlayerProtocol):
         progress = int(metadata.corrected_elapsed_time or 0)
         self.mass.create_task(self.stream.send_metadata(progress, metadata))
 
-    async def _adopt_device_volume(self, volume: int) -> None:
-        """
-        Take over a level the device set itself.
+    async def _stop_locked(self) -> None:
+        """Stop the player; the caller holds the player lock."""
+        # forward stop to the entire stream session, also one a stopped stream was part of
+        if session := self.session or next(
+            (
+                endpoint.stream.session
+                for endpoint in self.session_endpoints
+                if endpoint.stream and endpoint.stream.session
+            ),
+            None,
+        ):
+            await session.stop()
+        elif cast("AirPlayProvider", self.provider).bridge_manager.stop_streaming(self.protocol_id):
+            # Sendspin bridge active: it tears the transport down straight
+            # away and takes the player out of the Sendspin session
+            pass
+        elif self.stream and self.stream.running:
+            # Fallback: stop protocol directly
+            await self.stream.stop(force=True)
+            self.stream = None
+        self._attr_current_media = None
+        self.update_state()
 
-        :param volume: The level the device reported.
+    async def _adopt_device_volume(self, volume: int, airplay_volume: float | None) -> None:
+        """
+        Hand the device back a level it set itself.
+
+        :param volume: The level the device reported, on the 0-100 scale.
+        :param airplay_volume: The AirPlay volume (dB) the device reported, if it gave one.
         """
         ignored_until = self._volume_reports_ignored_until
-        await self.volume_set(volume)
+        # Handed back exactly as reported: rounded to a whole percent it can move the device
+        # a step on its own scale (a WiiM reports its level 5 as -28.65 dB, 5% puts it on 6).
+        await self._send_volume_command(
+            f"VOLUME={volume}" if airplay_volume is None else f"VOLUME_DB={airplay_volume:.6f}"
+        )
         # Writing the level back is a volume command like any other and opens the echo
         # window, but this one only hands the device its own level: leaving the window
         # open would swallow the rest of a volume the user is still turning up. A longer
@@ -1365,16 +1652,17 @@ class AirPlayPlayer(PlayerProtocol):
         if self._volume_reports_ignored_until <= time.time() + AIRPLAY_VOLUME_ECHO_GRACE_S:
             self._volume_reports_ignored_until = ignored_until
 
-    def _control_routes_to_self(self, control: str) -> bool:
-        """Return True if the given (resolved) control of the player routes to this protocol."""
-        if (player := self.player) is None:
-            return False
-        if (control_protocol := player.get_control_protocol(control)) is None:
-            return False
-        if control_protocol is self:
-            return True
-        # bridge protocols riding on this one (e.g. Sendspin-over-AirPlay) forward to us
-        return control_protocol.underlying_protocol_id == self.protocol_id
+    async def _send_volume_command(self, command: str) -> None:
+        """
+        Send a volume command to the streams this player is heard on, unless it is muted.
+
+        :param command: The cliairplay volume command.
+        """
+        if self.volume_muted is True:
+            return
+        for endpoint in self.endpoints:
+            if endpoint.stream and endpoint.stream.running:
+                await endpoint.stream.send_cli_command(command)
 
     def _sync_bridge_volume(self) -> None:
         """Hand the volume and mute this protocol reports to its Sendspin bridge, if any."""
@@ -1404,6 +1692,14 @@ class AirPlayPlayer(PlayerProtocol):
         Adapted from pyatv.protocols.airplay.utils.get_pairing_requirement.
         """
         return bool(self._get_flags() & (LEGACY_PAIRING_BIT | PIN_REQUIRED))
+
+    def _announces_password(self) -> bool:
+        """Return if the device itself announces password protection."""
+        if self._get_flags() & PASSWORD_BIT:
+            return True
+        if raop_info := self.raop_discovery_info:
+            return (raop_info.decoded_properties.get("pw") or "").lower() == "true"
+        return False
 
     def _get_credentials_key(self, protocol: StreamingProtocol) -> str:
         """Get the config key for credentials for given protocol."""
@@ -1453,6 +1749,10 @@ class AirPlayPlayer(PlayerProtocol):
         :param session: The setup flow session used to interact with the user.
         :param collected: The values collected so far; updated in place.
         """
+        if self.device_password and not self.password_required:
+            # A leftover password the device does not ask for. One it enforces without
+            # announcing is rejected on the next connect and asked for again.
+            self.mass.config.set_protocol_value(self.protocol_id, CONF_PASSWORD, None)
         if (
             self.carries_home_theater
             and self.setup_reason == "pairing_required"
@@ -1486,9 +1786,12 @@ class AirPlayPlayer(PlayerProtocol):
         :param collected: The values collected so far; updated in place.
         :return: Whether the device password was collected as part of the pairing.
         """
-        pin_pairing = self._requires_pin_pairing()
         # a password only replaces PIN pairing on the native AirPlay 2 flow
         password_pairing = self.password_required and self.protocol == StreamingProtocol.AIRPLAY2
+        # a Mac that requires a password also announces PIN pairing, but pairs with its password
+        pin_pairing = self._requires_pin_pairing() and not (
+            password_pairing and self._announces_password()
+        )
         if not (pin_pairing or password_pairing):
             for cred_key in (CONF_AIRPLAY_CREDENTIALS, CONF_RAOP_CREDENTIALS):
                 if self.get_setup_value(cred_key) is not None:
@@ -1724,6 +2027,28 @@ class AirPlayPlayer(PlayerProtocol):
             output_players=sync_clients,
         )
 
+    @property
+    def _plays_outside_group(self) -> bool:
+        """Return whether the player plays something of its own, on any of its protocols."""
+        return (
+            (player := self.player) is not None
+            and player.playback_state != PlaybackState.IDLE
+            and not player.synced_to
+            and not player.active_group
+        )
+
+    @property
+    def _lost_session(self) -> AirPlayStreamSession | None:
+        """Return the session that still counts this player in after its own stream was lost."""
+        for endpoint in self.session_endpoints:
+            if (
+                endpoint.stream
+                and (session := endpoint.stream.session)
+                and endpoint in session.sync_clients
+            ):
+                return session
+        return None
+
     def _get_sync_clients(self) -> list[AirPlayPlayer]:
         """Get all sync clients for a player."""
         sync_clients: list[AirPlayPlayer] = []
@@ -1735,11 +2060,28 @@ class AirPlayPlayer(PlayerProtocol):
                 sync_clients.append(client)
         return sync_clients
 
-    async def _group_rejoin_attempts(self, candidate_ids: list[str]) -> None:
-        """Re-join this player to its group's live session after a bounded backoff."""
-        max_attempts = len(AIRPLAY_REJOIN_ATTEMPT_DELAYS)
-        for attempt, delay in enumerate(AIRPLAY_REJOIN_ATTEMPT_DELAYS, start=1):
-            await asyncio.sleep(delay)
+    async def _group_rejoin_attempts(
+        self,
+        candidate_ids: list[str],
+        group_id: str | None = None,
+        after: asyncio.Task[None] | None = None,
+    ) -> None:
+        """Re-join this player to its group's live session, for as long as it belongs to it."""
+        if after is not None:
+            await asyncio.wait([after])
+        attempt = 0
+        target_ids = candidate_ids
+        while await self._wait_rejoin_attempt(attempt, group_id):
+            attempt += 1
+            if group_id is not None:
+                if (group := self._group_counting_in(group_id)) is None:
+                    # the group was stopped, or the player was taken out of it
+                    self.logger.debug(
+                        "Automatic group re-join for %s cancelled: it left its group",
+                        self.display_name,
+                    )
+                    return
+                target_ids = self._protocols_in(group)
             if (
                 self.group_members
                 or (self.stream and self.stream.running)
@@ -1748,6 +2090,7 @@ class AirPlayPlayer(PlayerProtocol):
                 # Still pointing at an original candidate is fine: a static group
                 # keeps the sync membership while only the session lost this player.
                 or (self.synced_to and self.synced_to not in candidate_ids)
+                or self._plays_outside_group
             ):
                 # the player was grouped or repurposed by other means meanwhile
                 self.logger.debug(
@@ -1763,21 +2106,22 @@ class AirPlayPlayer(PlayerProtocol):
                     self.display_name,
                 )
                 return
-            if self.player is not None and self.player.offline_by_power_control:
+            if self.player is not None and (
+                self.player.powered is False or self.player.offline_by_power_control
+            ):
                 # the protocol may read available long after the power was cut
                 self.logger.debug(
                     "Automatic group re-join for %s cancelled: player is switched off",
                     self.display_name,
                 )
                 return
-            target = self._resolve_rejoin_target(candidate_ids)
+            target = self._resolve_rejoin_target(target_ids)
             if target is None:
                 # the group may be between sessions (e.g. a track change); keep
                 # trying until the attempts run out
                 self.logger.debug(
-                    "Automatic group re-join attempt %d/%d for %s: no playing group found",
+                    "Automatic group re-join attempt %d for %s: no playing group found",
                     attempt,
-                    max_attempts,
                     self.display_name,
                 )
                 continue
@@ -1789,6 +2133,9 @@ class AirPlayPlayer(PlayerProtocol):
                 if heal_session is not None:
                     for endpoint in self.endpoints:
                         await heal_session.add_client(endpoint)
+                        if endpoint not in heal_session.sync_clients:
+                            # a set plays on all of its speakers or not at all
+                            break
                 else:
                     # Join through the target's own set_members: both ends are
                     # players of this provider, so the join never needs the
@@ -1799,18 +2146,18 @@ class AirPlayPlayer(PlayerProtocol):
                     await target.set_members(player_ids_to_add=[self.protocol_id])
             except Exception as err:  # noqa: BLE001 - a failed re-join attempt is retried
                 self.logger.warning(
-                    "Automatic re-join of %s to group of %s failed (attempt %d/%d): %s",
+                    "Automatic re-join of %s to group of %s failed (attempt %d): %s",
                     self.display_name,
                     target.display_name,
                     attempt,
-                    max_attempts,
                     err,
                 )
                 continue
             # A late-join can also fail without raising (the player then holds
             # group membership without a live stream), so verify the session
-            # actually carries this player before declaring success.
-            if (session := self.session) and any(
+            # actually carries this player, a set on all of its speakers, before
+            # declaring success.
+            if (session := self.session) and all(
                 endpoint in session.sync_clients for endpoint in self.endpoints
             ):
                 self.logger.info(
@@ -1820,10 +2167,9 @@ class AirPlayPlayer(PlayerProtocol):
                 )
                 return
             self.logger.warning(
-                "Automatic re-join of %s did not produce a running stream (attempt %d/%d)",
+                "Automatic re-join of %s did not produce a running stream (attempt %d)",
                 self.display_name,
                 attempt,
-                max_attempts,
             )
             if heal_session is None:
                 # undo the group membership this attempt created so a retry (or
@@ -1842,8 +2188,61 @@ class AirPlayPlayer(PlayerProtocol):
             "Giving up on automatic group re-join for %s after %d attempt(s); "
             "the player stays idle",
             self.display_name,
-            max_attempts,
+            attempt,
         )
+
+    async def _wait_rejoin_attempt(self, attempts: int, group_id: str | None) -> bool:
+        """
+        Wait until it makes sense to try and join the group again.
+
+        :param attempts: How many attempts were made already.
+        :param group_id: Id of the group player that held the player, if any.
+        :return: Whether to try.
+        """
+        if attempts < len(AIRPLAY_REJOIN_ATTEMPT_DELAYS):
+            # a device that was away for a moment does not announce itself
+            await asyncio.sleep(AIRPLAY_REJOIN_ATTEMPT_DELAYS[attempts])
+        elif group_id is None:
+            return False
+        else:
+            # a device can announce itself because of an attempt
+            await asyncio.sleep(AIRPLAY_REJOIN_ATTEMPT_DELAYS[-1])
+            await self._announced.wait()
+        self._announced.clear()
+        return True
+
+    def _group_counting_in(self, group_id: str) -> Player | None:
+        """
+        Return a group player, unless this player does not belong to its session anymore.
+
+        :param group_id: Id of the group player.
+        """
+        group = self.mass.players.get_player(group_id)
+        if (
+            self.player is None
+            or group is None
+            or (own := group.own_protocol) is None
+            or not own.counts_in(self.player.player_id)
+            # grouped elsewhere meanwhile
+            or self.player.active_group not in (None, group_id)
+            or (self.player.synced_to and not own.counts_in(self.player.synced_to))
+        ):
+            return None
+        return group
+
+    def _protocols_in(self, group: Player) -> list[str]:
+        """
+        Return the ids of the AirPlay protocols of the members of a group player.
+
+        :param group: The group player.
+        """
+        return [
+            protocol.protocol_id
+            for member_id in group.group_members
+            if (member := self.mass.players.get_player(member_id)) is not None
+            for protocol in member.attached_protocols.values()
+            if protocol.provider is self.provider
+        ]
 
     def _resolve_rejoin_target(self, candidate_ids: list[str]) -> AirPlayPlayer | None:
         """Resolve which player now carries the group's actively playing session."""
@@ -1883,6 +2282,18 @@ class AirPlayPlayer(PlayerProtocol):
         # would otherwise keep the player in "needs setup" until the next connect
         self.set_password_invalid(False)
 
+    def _take_address(self, address: str) -> None:
+        """
+        Make an address the one the player plays to; the caller updates the state.
+
+        :param address: The new address of the device.
+        """
+        self.logger.debug(
+            "Address of %s updated from %s to %s", self.display_name, self.address, address
+        )
+        self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, address)
+        self.address = address
+
     @property
     def _carries_speaker_pair(self) -> bool:
         """Return whether this device carries a set of more than one speaker."""
@@ -1918,9 +2329,33 @@ class AirPlayPlayer(PlayerProtocol):
     @property
     def _hires_default_enabled(self) -> bool:
         """Return the per-device default for the 24-bit toggle."""
+        # the speakers of a set are HomePods, which default to 16-bit
+        if self.carries_set:
+            return False
         return bool(self.advertised_audio_formats & AIRPLAY_HIRES_AUDIO_FORMATS) and (
             default_hires_enabled(self.device_info.manufacturer or "", self.device_info.model or "")
         )
+
+    @property
+    def _family_buffer_depth(self) -> int:
+        """Return the buffer depth in ms the family of this device needs, 0 for automatic."""
+        return default_buffer_depth(
+            self.device_info.manufacturer or "",
+            self.device_info.model or "",
+            get_decoded_property(self.airplay_discovery_info, "fv")
+            if self.airplay_discovery_info
+            else None,
+        )
+
+    @property
+    def _deeper_buffer_depth(self) -> int | None:
+        """Return the next buffer depth in ms past the one in effect, None at the deepest."""
+        depth = (
+            cast("int", self.settings.get_value(CONF_BUFFER_DEPTH) or 0)
+            or self._family_buffer_depth
+            or AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS
+        )
+        return next((option for option in AIRPLAY_BUFFER_DEPTHS_MS if option > depth), None)
 
 
 class GenericAirPlayPlayer(AirPlayPlayer):

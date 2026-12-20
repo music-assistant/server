@@ -7,13 +7,20 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from aiosonos.api.models import SonosCapability
-from music_assistant_models.constants import PLAYER_CONTROL_NONE
-from music_assistant_models.enums import IdentifierType, MediaType, ProtocolRole
+from music_assistant_models.constants import (
+    PLAYER_CONTROL_FAKE,
+    PLAYER_CONTROL_NATIVE,
+    PLAYER_CONTROL_NONE,
+)
+from music_assistant_models.enums import IdentifierType, MediaType, PlayerFeature, ProtocolRole
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import CONF_POWER_CONTROL
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
-from music_assistant.providers.sonos.const import DEVICE_FEATURE_WAKEABLE
+from music_assistant.providers.sonos.const import (
+    DEVICE_FEATURE_PORTABLE,
+    DEVICE_FEATURE_WAKEABLE,
+)
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.scenarios.harness import Scenario
 
@@ -54,8 +61,13 @@ class _Subscriptions:
         return self.results[-1]
 
 
-async def _attach_speaker(scenario: Scenario) -> SonosPlayer:
-    """Attach a portable speaker that wakes on LAN, the way discovery sets it up."""
+async def _attach_speaker(scenario: Scenario, *, portable: bool = True) -> SonosPlayer:
+    """
+    Attach a speaker that wakes on LAN, the way discovery sets it up.
+
+    :param scenario: The scenario to attach it in.
+    :param portable: Whether it is a portable, as opposed to a speaker on mains power.
+    """
     provider: Any = await scenario.add_provider("sonos")
     # the UPnP of all speakers, which the Sonos provider sets up
     provider.upnp = MagicMock()
@@ -65,9 +77,12 @@ async def _attach_speaker(scenario: Scenario) -> SonosPlayer:
             "device": {
                 "id": UID,
                 "name": "Speaker A",
-                "modelDisplayName": "Roam",
+                "modelDisplayName": "Roam" if portable else "Era 100",
                 "capabilities": [SonosCapability.PLAYBACK],
-                "deviceFeatures": [{"name": DEVICE_FEATURE_WAKEABLE}],
+                "deviceFeatures": [
+                    *([{"name": DEVICE_FEATURE_PORTABLE}] if portable else []),
+                    {"name": DEVICE_FEATURE_WAKEABLE},
+                ],
             }
         },
     )
@@ -154,6 +169,32 @@ async def test_a_new_speaker_sleeps_as_powered_off_by_the_power_control_of_its_p
     assert not protocol._sleeps_as_power_off
 
 
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [
+        (None, PLAYER_CONTROL_NONE),
+        (PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE),
+        (PLAYER_CONTROL_FAKE, PLAYER_CONTROL_FAKE),
+    ],
+)
+async def test_a_speaker_on_mains_power_has_no_power_control_of_its_own(
+    scenario: Scenario, setting: str | None, expected: str
+) -> None:
+    """A speaker that cannot sleep offers no power control, whatever was stored before."""
+    protocol = await _attach_speaker(scenario, portable=False)
+    assert protocol.player is not None
+    if setting == PLAYER_CONTROL_NATIVE:
+        # Native can be stored in an older config but cannot be selected on this speaker.
+        scenario.mass.config.set_player_value(
+            protocol.player.player_id, CONF_POWER_CONTROL, setting
+        )
+    elif setting is not None:
+        await scenario.configure_player(protocol.player.player_id, **{CONF_POWER_CONTROL: setting})
+
+    assert PlayerFeature.POWER not in protocol.supported_features
+    assert protocol.player.state.power_control == expected
+
+
 async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
     scenario: Scenario,
 ) -> None:
@@ -162,10 +203,11 @@ async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
     assert protocol.player is not None
     group = cast("MagicMock", protocol.client.player.group)
     group.play_cloud_queue = AsyncMock()
+    queue_id = scenario.mass.player_queues.queue_id_for(protocol.player.player_id)
     media = PlayerMedia(
         uri="library://track/1",
         media_type=MediaType.TRACK,
-        source_id=protocol.player.player_id,
+        source_id=queue_id,
         queue_item_id="item_a",
         queue_session_id="session_a",
     )
@@ -175,7 +217,7 @@ async def test_a_new_speaker_fetches_its_cloud_queue_under_its_own_id(
     cloud_queue_url = group.play_cloud_queue.call_args.args[0]
     assert cloud_queue_url.endswith(f"/sonos_queue/{UID}/v2.3/")
     # the queue it plays is the queue of its player
-    assert protocol.cloud_queue_id == protocol.player.player_id
+    assert protocol.cloud_queue_id == queue_id
 
 
 async def test_a_speaker_listens_to_its_events_only_while_attached(scenario: Scenario) -> None:

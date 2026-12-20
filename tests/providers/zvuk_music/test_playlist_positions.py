@@ -6,7 +6,10 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from music_assistant_models.enums import ProviderFeature
+from music_assistant_models.errors import InvalidDataError
 
+from music_assistant.providers.zvuk_music import SUPPORTED_FEATURES
 from music_assistant.providers.zvuk_music.api_client import ZvukMusicClient
 from music_assistant.providers.zvuk_music.provider import ZvukMusicProvider
 
@@ -96,6 +99,102 @@ class TestPlaylistTrackPositions:
         await ZvukMusicProvider.remove_playlist_tracks(provider, "pl", (1, 3))
 
         provider.client.update_playlist.assert_awaited_once_with("pl", ["20", "40"])
+
+
+class TestMovePlaylistTracks:
+    """Playlist tracks can be reordered with 1-based positions."""
+
+    def test_supported_features_includes_playlist_tracks_move(self) -> None:
+        """Provider advertises PLAYLIST_TRACKS_MOVE."""
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE in SUPPORTED_FEATURES
+
+    @pytest.mark.asyncio
+    async def test_move_playlist_track_forward(self) -> None:
+        """Moving track 1 to position 3 shifts tracks 2 and 3 up."""
+        provider = _playlist_provider(["10", "20", "30", "40"])
+
+        await ZvukMusicProvider.move_playlist_track(provider, "pl", 1, 3)
+
+        provider.client.update_playlist.assert_awaited_once_with("pl", ["20", "30", "10", "40"])
+
+    @pytest.mark.asyncio
+    async def test_move_playlist_track_backward(self) -> None:
+        """Moving track 4 to position 2 shifts tracks 2 and 3 down."""
+        provider = _playlist_provider(["10", "20", "30", "40"])
+
+        await ZvukMusicProvider.move_playlist_track(provider, "pl", 4, 2)
+
+        provider.client.update_playlist.assert_awaited_once_with("pl", ["10", "40", "20", "30"])
+
+    @pytest.mark.asyncio
+    async def test_move_playlist_track_same_position_is_noop(self) -> None:
+        """Moving a track to its current position does not call update_playlist."""
+        provider = _playlist_provider(["10", "20", "30"])
+
+        await ZvukMusicProvider.move_playlist_track(provider, "pl", 2, 2)
+
+        provider.client.update_playlist.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("track_ids", "from_pos", "to_pos"),
+        [
+            (["10", "20", "30", "40"], 0, 1),
+            (["10", "20", "30", "40"], 1, 0),
+            (["10", "20", "30", "40"], 5, 1),
+            (["10", "20", "30", "40"], 1, 5),
+            ([], 1, 1),
+        ],
+    )
+    async def test_move_playlist_track_out_of_range(
+        self, track_ids: list[str], from_pos: int, to_pos: int
+    ) -> None:
+        """Out-of-range positions raise InvalidDataError without updating."""
+        provider = _playlist_provider(track_ids)
+
+        with pytest.raises(InvalidDataError):
+            await ZvukMusicProvider.move_playlist_track(provider, "pl", from_pos, to_pos)
+
+        provider.client.update_playlist.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_move_playlist_tracks_block(self) -> None:
+        """Moving a block of tracks preserves their order in a single API call."""
+        provider = _playlist_provider(["10", "20", "30", "40", "50"])
+
+        await ZvukMusicProvider.move_playlist_tracks(provider, "pl", (2, 4), 1)
+
+        provider.client.update_playlist.assert_awaited_once_with(
+            "pl", ["20", "40", "10", "30", "50"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_move_playlist_tracks_to_end(self) -> None:
+        """Moving a block with to_position=None appends it to the end."""
+        provider = _playlist_provider(["10", "20", "30", "40"])
+
+        await ZvukMusicProvider.move_playlist_tracks(provider, "pl", (1, 3), None)
+
+        provider.client.update_playlist.assert_awaited_once_with("pl", ["20", "40", "10", "30"])
+
+    @pytest.mark.asyncio
+    async def test_move_playlist_tracks_noop_when_unchanged(self) -> None:
+        """Block move resulting in the same order skips update_playlist."""
+        provider = _playlist_provider(["10", "20", "30", "40"])
+
+        await ZvukMusicProvider.move_playlist_tracks(provider, "pl", (1, 2), 1)
+
+        provider.client.update_playlist.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_move_playlist_tracks_out_of_range(self) -> None:
+        """Block move with an out-of-range position raises InvalidDataError."""
+        provider = _playlist_provider(["10", "20", "30"])
+
+        with pytest.raises(InvalidDataError):
+            await ZvukMusicProvider.move_playlist_tracks(provider, "pl", (1, 5), 1)
+
+        provider.client.update_playlist.assert_not_awaited()
 
 
 class TestConnectReusesProfile:

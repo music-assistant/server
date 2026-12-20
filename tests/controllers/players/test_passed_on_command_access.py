@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import time
 from collections.abc import AsyncIterator
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -29,14 +30,15 @@ from music_assistant_models.errors import InsufficientPermissions
 from music_assistant_models.player import PlayerSource
 from music_assistant_models.player_queue import PlayerQueue
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.models.player import Player, PlayerMedia
 from tests.common import (
     MockProtocol,
     MockProvider,
     as_user,
     attach_mock,
+    bare_queue_controller,
     grouping_player_controller,
+    use_queue_id_binding,
 )
 
 KINDS = ["synced", "dynamic", "static"]
@@ -56,6 +58,7 @@ COMMANDS: dict[str, tuple[str, dict[str, Any]]] = {
     "next": ("players/cmd/next", {}),
     "previous": ("players/cmd/previous", {}),
     "seek": ("players/cmd/seek", {"position": 30}),
+    "skip": ("players/cmd/skip", {"seconds": 30}),
     "shuffle": ("players/cmd/shuffle", {"shuffle_enabled": True}),
     "repeat": ("players/cmd/repeat", {"repeat_mode": RepeatMode.ALL}),
     "resume": ("players/cmd/resume", {}),
@@ -83,7 +86,17 @@ DEVICE_METHODS = [
     "select_source",
     "power",
 ]
-QUEUE_METHODS = ["stop", "pause", "resume", "next", "previous", "seek", "set_shuffle", "set_repeat"]
+QUEUE_METHODS = [
+    "stop",
+    "pause",
+    "resume",
+    "next",
+    "previous",
+    "seek",
+    "skip",
+    "set_shuffle",
+    "set_repeat",
+]
 
 
 @contextlib.asynccontextmanager
@@ -162,6 +175,9 @@ class _Setup:
                     AsyncMock(side_effect=self._recorder(player, protocol, method)),
                 )
         owner_protocol._attr_playback_state = PlaybackState.PAUSED
+        # a skip counts from the position the device reports
+        owner_protocol._attr_elapsed_time = 60
+        owner_protocol._attr_elapsed_time_last_updated = time.time()
         owner_protocol._attr_active_source = OWNER[kind] if source == "queue" else "line_in"
         owner.set_sleep_timer(SleepTimerMode.DURATION, SLEEP_TIMER)
         self.mass.player_queues = self._queue_controller(OWNER[kind] if source == "queue" else None)
@@ -216,9 +232,10 @@ class _Setup:
 
     def _queue_controller(self, queue_id: str | None) -> MagicMock:
         """Return a queue controller that serves the given queue and checks access like it."""
-        real = PlayerQueuesController.__new__(PlayerQueuesController)
+        real = bare_queue_controller()
         real.mass = self.mass
         queues = MagicMock()
+        use_queue_id_binding(queues)
         queue = (
             PlayerQueue(
                 queue_id=queue_id, active=True, display_name=queue_id, available=True, items=1

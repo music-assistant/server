@@ -22,6 +22,8 @@ from music_assistant_models.enums import CrossfadeMode, QueueOption, RepeatMode
 
 import music_assistant.controllers.streams.audio as audio_mod
 import music_assistant.models.music_provider as music_provider_mod
+from music_assistant.controllers.streams.item_claims import ItemClaim
+from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from tests.controllers.streams.stream_slot_rig import (
     OTHER_QUEUE_ID,
@@ -208,9 +210,9 @@ async def test_a_request_that_ended_before_it_took_the_source_leaves_nothing_beh
     access_resolved = asyncio.Event()
     connected = True
 
-    async def _slow_sources(*_args: object) -> tuple[None, list[str]]:
+    async def _slow_sources(*_args: object) -> PlaybackSources:
         await access_resolved.wait()
-        return None, []
+        return PlaybackSources(None, [])
 
     # the speaker asks for the prepared track, and its request is held up before it has the
     # source
@@ -223,7 +225,9 @@ async def test_a_request_that_ended_before_it_took_the_source_leaves_nothing_beh
         )
     )
     await asyncio.sleep(0)
-    monkeypatch.setattr(audio_mod, "playback_sources", AsyncMock(return_value=(None, [])))
+    monkeypatch.setattr(
+        audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
+    )
     new_next = rig.track("track 5")
     await rig.queues._enqueue_with_option(QUEUE_ID, [new_next], QueueOption.REPLACE_NEXT)
     connected = False
@@ -487,7 +491,7 @@ async def test_a_second_flow_stream_of_the_same_session_leaves_the_active_ones_t
     assert emitted == 60 * PCM_FORMAT.pcm_sample_size
     assert not rig.buffer(incoming).cancelled
     # each stream took its own claim away again
-    assert rig.audio._item_claims == set()
+    assert rig.audio._item_claims._claims == set()
 
 
 async def test_a_flow_stream_that_ends_lets_go_of_the_removed_track_it_held(
@@ -634,7 +638,7 @@ async def test_a_stream_of_the_old_player_that_ends_after_a_transfer_leaves_the_
     # the stop of the old player releases its audio, in use or not
     assert not rig.fills(old_capture)
     # the new player starts the track with a source of its own
-    target = rig.queues._queue_data[OTHER_QUEUE_ID]
+    target = rig.queues._queue_data[rig.queues.queue_id_for(OTHER_QUEUE_ID)]
     target.session_id = "session-b"
     target.queue.index_in_buffer = target.queue.current_index
     new_capture = await rig.capture(track)
@@ -664,12 +668,12 @@ async def test_a_stream_the_old_player_left_open_holds_no_track_of_the_new_playe
     await anext(old_stream)
 
     await rig.transfer_to(OTHER_QUEUE_ID)
-    target = rig.queues._queue_data[OTHER_QUEUE_ID]
+    target = rig.queues._queue_data[rig.queues.queue_id_for(OTHER_QUEUE_ID)]
     target.session_id = "session-b"
     target.queue.index_in_buffer = target.queue.current_index
     new_capture = await rig.prepare_next(playing)
     assert rig.fills(new_capture)
-    rig.queues.delete_item(OTHER_QUEUE_ID, prepared.queue_item_id)
+    rig.queues.delete_item(target.queue.queue_id, prepared.queue_item_id)
     buffer = await rig.ask(following)
 
     assert buffer is not None
@@ -976,18 +980,18 @@ async def test_a_wait_for_a_slot_names_the_streams_that_hold_the_track(
     """The log names a stream that claims the holder's track, and none of an earlier playback."""
     playing, prepared, later = rig.play("track 0", "track 1", "track 2")
     await rig.prepare_next(playing)
-    claim = audio_mod._ItemClaim("flow stream of Queue A", SESSION_ID)
-    earlier = audio_mod._ItemClaim("stream of an earlier playback", "session-before")
-    rig.audio._claim_item(claim, prepared)
-    rig.audio._claim_item(earlier, prepared)
+    claim = ItemClaim("flow stream of Queue A", SESSION_ID)
+    earlier = ItemClaim("stream of an earlier playback", "session-before")
+    rig.audio._item_claims.move_claim(claim, prepared)
+    rig.audio._item_claims.move_claim(earlier, prepared)
 
     with (
         caplog.at_level(logging.DEBUG, logger=rig.audio.logger.name),
         pytest.raises(ProviderStreamLimitError),
     ):
         await rig.ask(later, wait=0.1)
-    rig.audio._claim_item(claim, None)
-    rig.audio._claim_item(earlier, None)
+    rig.audio._item_claims.move_claim(claim, None)
+    rig.audio._item_claims.move_claim(earlier, None)
 
     assert prepared.streamdetails is not None
     assert (

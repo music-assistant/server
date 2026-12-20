@@ -228,6 +228,27 @@ async def test_own_private_client_removal_event_is_delivered(
     assert "browser" in get_written_message(client)
 
 
+async def test_own_private_client_removal_event_is_delivered_after_it_is_bound_again(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection bound to its player once more still gets that player's removal event."""
+    _stub_protocols(monkeypatch, mass_minimal, browser=True)
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+    client.bind_sendspin_player("browser")
+    mass_minimal.signal_event(EventType.PLAYER_ADDED, "browser", {"name": "Browser"})
+    await drain_event_callbacks()
+    assert "browser" in get_written_message(client)
+
+    _stub_protocols(monkeypatch, mass_minimal)  # player has left the registry
+    # the connection signs in again before the removal is announced
+    client.bind_sendspin_player("browser")
+    mass_minimal.signal_event(EventType.PLAYER_REMOVED, "browser", {})
+    await drain_event_callbacks()
+    assert "browser" in get_written_message(client)
+
+
 async def test_own_client_removal_delivered_after_becoming_restricted(
     mass_minimal: MusicAssistant,
     webserver: WebserverController,
@@ -319,6 +340,29 @@ async def test_favorite_update_reaches_its_own_user_only(
     sent = json.loads(get_written_message(client1))["data"]
     assert sent == "user1" or sent["user_id"] == "user1"
     assert client2._to_write.empty()
+    assert anonymous._to_write.empty()
+
+
+async def test_user_update_reaches_its_own_user_only(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+) -> None:
+    """A change to a user is announced to that user's connections only."""
+    session1 = create_ws_client(webserver, "user1")
+    session2 = create_ws_client(webserver, "user1")
+    other = create_ws_client(webserver, "user2")
+    anonymous = WebsocketClientHandler(
+        webserver, make_mocked_request("GET", "/ws", app=web.Application())
+    )
+    anonymous._subscribe_to_events()
+
+    mass_minimal.signal_event(EventType.USER_UPDATED, "user1")
+    await drain_event_callbacks()
+
+    for session in (session1, session2):
+        sent = json.loads(get_written_message(session))
+        assert (sent["event"], sent["object_id"]) == (EventType.USER_UPDATED, "user1")
+    assert other._to_write.empty()
     assert anonymous._to_write.empty()
 
 

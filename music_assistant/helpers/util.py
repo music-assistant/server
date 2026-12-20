@@ -24,6 +24,7 @@ import urllib.request
 import weakref
 from collections.abc import (
     AsyncGenerator,
+    AsyncIterable,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -78,14 +79,10 @@ MAC_LOOKUP_TIMEOUT = 3.0
 _PENDING_MAC_LOOKUPS: dict[str, asyncio.Future[str | None]] = {}
 
 
-async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
-    """
-    Log a deprecation warning if the CPU lacks x86-64-v2 support.
-
-    :param logger: Logger instance to write the warning to.
-    """
+async def cpu_lacks_x86_64_v2() -> bool:
+    """Return True when this is an x86_64 CPU that is known to lack x86-64-v2 support."""
     if platform.machine() not in ("x86_64", "AMD64"):
-        return
+        return False
 
     def _check() -> bool | None:
         try:
@@ -108,32 +105,40 @@ async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
         has_sse3 = bool({"sse3", "pni"} & flags)
         return required.issubset(flags) and has_sse3
 
-    if await asyncio.to_thread(_check) is False:
-        logger.warning(
-            "\n\n"
-            "########################################################"
-            "########################\n"
-            "###               CPU DEPRECATION WARNING"
-            "                                    ###\n"
-            "########################################################"
-            "########################\n"
-            "\n"
-            "Your CPU does not support the x86-64-v2 instruction "
-            "set, which will be\n"
-            "required starting with Music Assistant 2.9.\n"
-            "\n"
-            "If you are running in a virtual machine (e.g. Proxmox),"
-            " change the CPU type\n"
-            "to 'host' or select a more modern CPU type preset "
-            "(e.g. x86-64-v2 or newer).\n"
-            "\n"
-            "If your physical CPU predates 2009, you will likely "
-            "need to upgrade\n"
-            "your hardware before updating Music Assistant to 2.9.\n"
-            "\n"
-            "########################################################"
-            "########################\n"
-        )
+    return await asyncio.to_thread(_check) is False
+
+
+def log_cpu_deprecation_warning(logger: logging.Logger) -> None:
+    """
+    Log a deprecation warning that the CPU lacks x86-64-v2 support.
+
+    :param logger: Logger instance to write the warning to.
+    """
+    logger.warning(
+        "\n\n"
+        "########################################################"
+        "########################\n"
+        "###               CPU DEPRECATION WARNING"
+        "                                    ###\n"
+        "########################################################"
+        "########################\n"
+        "\n"
+        "Your CPU does not support the x86-64-v2 instruction "
+        "set, which will be\n"
+        "required starting with Music Assistant 2.12.\n"
+        "\n"
+        "If you are running in a virtual machine (e.g. Proxmox),"
+        " change the CPU type\n"
+        "to 'host' or select a more modern CPU type preset "
+        "(e.g. x86-64-v2 or newer).\n"
+        "\n"
+        "If your physical CPU predates 2009, you will likely "
+        "need to upgrade\n"
+        "your hardware before updating Music Assistant to 2.12.\n"
+        "\n"
+        "########################################################"
+        "########################\n"
+    )
 
 
 def get_total_system_memory() -> float:
@@ -457,7 +462,7 @@ async def verify_cpu_supports_ml_inference() -> None:
         the required instructions.
     """
     if platform.machine().lower() not in ("x86_64", "amd64", "i386", "i686", "x86"):
-        # non-x86 (ARM) machines run quantized inference via QNNPACK instead of FBGEMM
+        # AVX2 and x86 VM CPU-passthrough faults apply only to x86 hosts
         return
     from music_assistant.helpers import _ml_inference_probe  # noqa: PLC0415
 
@@ -527,7 +532,10 @@ keyword_pattern = re.compile("title=|artist=")
 title_pattern = re.compile(r"title=\"(?P<title>.*?)\"")
 artist_pattern = re.compile(r"artist=\"(?P<artist>.*?)\"")
 dot_com_pattern = re.compile(r"(?P<netloc>\(?\w+\.(?:\w+\.)?(\w{2,3})\)?)")
-ad_pattern = re.compile(r"((ad|advertisement)_)|^AD\s\d+$|ADBREAK", flags=re.IGNORECASE)
+# 'text="Spot Block' is the iHeartRadio cart of an ad break
+ad_pattern = re.compile(
+    r'((ad|advertisement)_)|^AD\s\d+$|ADBREAK|text="Spot Block', flags=re.IGNORECASE
+)
 title_artist_order_pattern = re.compile(r"(?P<title>.+)\sBy:\s(?P<artist>.+)", flags=re.IGNORECASE)
 # German format used by some stations: "Track" von Artist
 german_von_pattern = re.compile(r'^"(?P<title>[^"]+)"\s+von\s+(?P<artist>.+)$', flags=re.IGNORECASE)
@@ -538,6 +546,8 @@ english_by_pattern = re.compile(
     r'^"(?P<title>[^"]+)"\s+by\s+(?P<artist>.+?)(?:\s+from\s+"(?P<album>[^"]*)")?$',
     flags=re.IGNORECASE,
 )
+# iHeartRadio ICY cart: Artist - text="Track" song_spot="M" MediaBaseId="..." ...
+iheart_cart_pattern = re.compile(r'^(?P<artist>.+?)\s+-\s+text="(?P<title>.*?)"\s+song_spot=')
 multi_space_pattern = re.compile(r"\s{2,}")
 end_junk_pattern = re.compile(r"(.+?)(\s\W+)$")
 
@@ -796,7 +806,7 @@ def parse_title_and_version(
     for extract_parts in (
         lambda t: _balanced_bracket_groups(t, "(", ")"),
         lambda t: _balanced_bracket_groups(t, "[", "]"),
-        lambda t: re.findall(r" - .*", t),
+        _hyphen_suffix_outside_brackets,
     ):
         for title_part in extract_parts(title):
             # skip parts already consumed by an earlier removal in this pass
@@ -859,6 +869,19 @@ def _balanced_bracket_groups(text: str, open_char: str, close_char: str) -> list
     return groups
 
 
+def _hyphen_suffix_outside_brackets(text: str) -> list[str]:
+    """Return the part of the text from its first " - " outside brackets, if any."""
+    depth = 0
+    for idx, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]" and depth > 0:
+            depth -= 1
+        elif depth == 0 and text.startswith(" - ", idx):
+            return [text[idx:]]
+    return []
+
+
 def _strip_outer_markers(part: str) -> str:
     """
     Strip the outer brackets or leading hyphen from a parsed title part.
@@ -885,11 +908,40 @@ def infer_album_type(title: str, version: str) -> AlbumType:
 
 
 _DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.IGNORECASE)
+# cd and dvd only count with a number, as on their own they label the release format
+_DISC_MARKER_RE = re.compile(
+    r"(?<![a-z])(?:(?:disc|disk|vol(?:ume)?)(?![a-z])|(?:cd|dvd)[\s._-]*\d)", re.IGNORECASE
+)
+# a volume is left out, as "Vol. 2" in a longer name mostly belongs to the album title
+_NUMBERED_DISC_RE = re.compile(r"(?<![a-z])(?:disc|disk|cd|dvd)[\s._-]*\d", re.IGNORECASE)
+_DISC_FOLDER_RE = re.compile(r"^(?:disc|disk|cd|dvd)[\s._-]*(\d+)\b", re.IGNORECASE)
 
 
 def is_disc_dir(name: str) -> bool:
     """Return True when a folder name looks like a disc subfolder (e.g. ``Disc 1``, ``CD2``)."""
     return bool(_DISC_DIR_RE.match(name.strip()))
+
+
+def has_disc_marker(name: str) -> bool:
+    """Return True when a folder name mentions a disc anywhere (e.g. ``Album CD1``, ``Bonus Disc``)."""
+    return bool(_DISC_MARKER_RE.search(name))
+
+
+def has_numbered_disc(name: str) -> bool:
+    """Return True when a folder name numbers a CD, disc or DVD (e.g. ``CD1``, ``Album Disc 2``)."""
+    return bool(_NUMBERED_DISC_RE.search(name))
+
+
+def disc_folder_number(name: str) -> int | None:
+    """
+    Return the disc number of a folder name that starts with a numbered CD, disc or DVD.
+
+    ``CD1``, ``Disc 2``, ``CD 02`` and ``Disc 1 - Title`` give a number; a volume (``Vol. 2``)
+    or a disc elsewhere in the name (``Album CD1``) gives None.
+
+    :param name: The name of the folder.
+    """
+    return int(match.group(1)) if (match := _DISC_FOLDER_RE.match(name.strip())) else None
 
 
 def strip_ads(line: str) -> str:
@@ -950,14 +1002,21 @@ def parse_station_stream_title(line: str) -> tuple[str, str, str | None] | None:
     Parse stream titles that name the track in a known station format.
 
     Recognises '"Track" by Artist from "Album"' (album optional), the German
-    '"Track" von Artist' and the "Artist~Track~Album~Year~..." fields of the Italian
-    RadioMediaset stations.
+    '"Track" von Artist', the "Artist~Track~Album~Year~..." fields of the Italian
+    RadioMediaset stations and the 'Artist - text="Track" song_spot=...' cart of
+    iHeartRadio stations.
 
     :param line: Raw (uncleaned) stream title.
     :returns: Tuple of (title, artist, album), or None when the line is not in one of
         these formats. ``album`` is None when the station omits it.
     """
     stripped = line.strip()
+    if match := iheart_cart_pattern.match(stripped):
+        # the fields are already clean, and stripping a dotcom would cut a "97.1WASH" ID
+        title = match.group("title").strip()
+        artist = match.group("artist").strip()
+        if title and artist:
+            return title, artist, None
     if match := english_by_pattern.match(stripped):
         title = multi_strip(match.group("title"))
         artist = multi_strip(match.group("artist")).strip('"')
@@ -1018,8 +1077,8 @@ IP_ADDRESSES_CACHE_TTL = 30
 _ip_addresses_cache: dict[tuple[bool, bool], tuple[float, tuple[str, ...]]] = {}
 _ip_addresses_pending: dict[tuple[bool, bool], asyncio.Task[tuple[str, ...]]] = {}
 
-# Interfaces that only ever carry container, VM or VPN traffic, so a device on the local
-# network can never reach us on their addresses.
+# Interfaces that only ever carry container, VM, VPN or Thread traffic, so a device on the
+# local network can never reach us on their addresses.
 _VIRTUAL_INTERFACE_PREFIXES = (
     "cali",
     "cni",
@@ -1041,6 +1100,8 @@ _VIRTUAL_INTERFACE_PREFIXES = (
     "virbr",
     "vmnet",
     "wg",
+    "wpan",
+    "wt",
     "zt",
 )
 # Docker names its user-defined bridges br-<12 hex> and the macOS host-only bridges of
@@ -1068,8 +1129,8 @@ async def get_publish_ip_candidates(include_ipv6: bool = False) -> tuple[str, ..
     """
     Return the IP addresses a device on the local network may reach this host on.
 
-    Same as get_ip_addresses, minus the addresses of container, VM and VPN interfaces -
-    unless the host holds no other address at all.
+    Same as get_ip_addresses, minus the addresses of container, VM, VPN and Thread
+    interfaces - unless the host holds no other address at all.
 
     :param include_ipv6: Whether to include IPv6 addresses in the result.
     """
@@ -1187,7 +1248,7 @@ def _enumerate_ip_addresses(include_ipv6: bool, publish_candidates_only: bool) -
 
 
 def _is_virtual_interface(name: str) -> bool:
-    """Return whether the named interface belongs to a container, VM or VPN network."""
+    """Return whether the named interface belongs to a container, VM, VPN or Thread network."""
     name = name.lower()
     return name.startswith(_VIRTUAL_INTERFACE_PREFIXES) or bool(
         _VIRTUAL_INTERFACE_NAMES.fullmatch(name)
@@ -1199,8 +1260,8 @@ def interface_name_for_ip(ip: str) -> str | None:
     Return the name of the network interface that holds the given IP, or None.
 
     Used to map a bind/publish IP to its interface name for components that select
-    their mDNS/zeroconf advertisement interface by name (e.g. shairport-sync and
-    go-librespot), so the advertisement stays on the intended network.
+    their mDNS/zeroconf advertisement interface by name (e.g. go-librespot), so the
+    advertisement stays on the intended network.
 
     :param ip: The IPv4/IPv6 address to look up, in any notation; None is returned for a
         value that is not an IP address.
@@ -1314,28 +1375,7 @@ async def get_source_ip_for_target(target_ip: str) -> str:
 
     :param target_ip: IP address of the device the traffic is meant for.
     """
-
-    def _routing_lookup() -> str:
-        try:
-            is_ipv6_target = ip_address(target_ip).version == 6
-        except ValueError:
-            is_ipv6_target = False
-        route_family = socket.AF_INET6 if is_ipv6_target else socket.AF_INET
-        route_target: tuple[str, int] | tuple[str, int, int, int] = (
-            (target_ip, 80, 0, 0) if is_ipv6_target else (target_ip, 80)
-        )
-        with socket.socket(route_family, socket.SOCK_DGRAM) as _sock:
-            try:
-                _sock.settimeout(1.0)
-                _sock.connect(route_target)
-                routed_ip = str(_sock.getsockname()[0])
-                if routed_ip and routed_ip not in WILDCARD_BIND_IPS:
-                    return routed_ip
-            except OSError:
-                pass
-        return ""
-
-    return await asyncio.to_thread(_routing_lookup)
+    return await asyncio.to_thread(_get_source_ip, target_ip)
 
 
 async def get_ip_pton(ip_string: str) -> bytes:
@@ -1456,10 +1496,18 @@ def empty_queue[T](q: asyncio.Queue[T]) -> None:
             pass
 
 
-async def install_package(package: str) -> None:
-    """Install package with pip, raise when install failed."""
+async def install_package(package: str, *, upgrade: bool = False) -> None:
+    """
+    Install package with pip, raise when install failed.
+
+    :param package: The requirement to install, e.g. "yt-dlp[default]".
+    :param upgrade: Also upgrade the package when an older version is already installed.
+    """
     LOGGER.debug("Installing python package %s", package)
-    args = ["uv", "pip", "install", "--no-cache", package]
+    args = ["uv", "pip", "install", "--no-cache"]
+    if upgrade:
+        args += ["--upgrade-package", package.split("[", 1)[0]]
+    args.append(package)
     return_code, output = await check_output(*args)
     if return_code != 0:
         msg = f"Failed to install package {package}\n{output.decode()}"
@@ -1684,16 +1732,32 @@ def get_primary_ip_address_from_zeroconf(
     :param discovery_info: The zeroconf service info to extract the address from.
     :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
     """
+    addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+    return addresses[0] if addresses else None
+
+
+def get_ip_addresses_from_zeroconf(
+    discovery_info: AsyncServiceInfo,
+    prefer_ipv6: bool = False,
+) -> list[str]:
+    """
+    Get the usable IP addresses from zeroconf discovery info, the preferred one first.
+
+    Loopback, link-local and unspecified addresses are left out.
+
+    :param discovery_info: The zeroconf service info to extract the addresses from.
+    :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
+    """
     if prefer_ipv6:
         order = [IPVersion.V6Only, IPVersion.V4Only]
     else:
         order = [IPVersion.V4Only, IPVersion.V6Only]
-    for version in order:
-        for addr in discovery_info.ip_addresses_by_version(version):
-            if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-                continue
-            return str(addr)
-    return None
+    return [
+        str(addr)
+        for version in order
+        for addr in discovery_info.ip_addresses_by_version(version)
+        if not (addr.is_loopback or addr.is_link_local or addr.is_unspecified)
+    ]
 
 
 def get_port_from_zeroconf(discovery_info: AsyncServiceInfo) -> int | None:
@@ -1705,18 +1769,22 @@ def get_zeroconf_args(
     use_all_interfaces: bool = False,
 ) -> dict[str, Any]:
     """
-    Determine optimal zeroconf IPVersion and interfaces from system adapters.
+    Determine the zeroconf IPVersion and interfaces from the system adapters.
 
-    Inspects available network adapters to determine the correct IP version
-    and interface configuration, similar to Home Assistant's approach.
+    By default only the interfaces of the local network(s) are used: container, VM, VPN
+    and Thread interfaces, and self-assigned IPv4 addresses, are left out.
 
-    :param use_all_interfaces: If True, use all interfaces (user override).
+    :param use_all_interfaces: Use every interface of the host instead.
     """
-    adapters = ifaddr.get_adapters()
     has_ipv4 = False
     has_ipv6 = False
+    ipv4_interfaces: set[str] = set()
     interface_ips: list[str] = []
-    for adapter in adapters:
+    for adapter in ifaddr.get_adapters():
+        if not use_all_interfaces and (
+            _is_virtual_interface(adapter.name) or _is_virtual_interface(adapter.nice_name)
+        ):
+            continue
         for ip_config in adapter.ips:
             if ip_config.is_IPv6:
                 ip_tuple = cast("tuple[str, int, int]", ip_config.ip)
@@ -1732,8 +1800,13 @@ def get_zeroconf_args(
             else:
                 ip_str = cast("str", ip_config.ip)
                 addr = ip_address(ip_str)
-                if isinstance(addr, IPv4Address) and not addr.is_loopback:
+                if (
+                    isinstance(addr, IPv4Address)
+                    and not addr.is_loopback
+                    and (use_all_interfaces or not addr.is_link_local)
+                ):
                     has_ipv4 = True
+                    ipv4_interfaces.add(adapter.name)
                     interface_ips.append(ip_str)
 
     # Determine IP version based on available addresses.
@@ -1750,17 +1823,17 @@ def get_zeroconf_args(
     else:
         ip_version = IPVersion.V4Only
 
-    if use_all_interfaces:
-        # User explicitly requested all interfaces — pass explicit IP list
-        # to avoid issues with InterfaceChoice.Default on multi-interface hosts.
-        if interface_ips:
-            return {"ip_version": ip_version, "interfaces": interface_ips}
-        return {"ip_version": ip_version, "interfaces": InterfaceChoice.All}
-
-    # Default mode: use InterfaceChoice.Default for IPv4-only single-interface,
-    # otherwise pass explicit interface list for reliability.
     if ip_version == IPVersion.V4Only:
-        return {"ip_version": ip_version, "interfaces": InterfaceChoice.Default}
+        # a dual-stack macOS/FreeBSD host runs IPv4-only: leave out its IPv6 addresses,
+        # which zeroconf can not join then
+        interface_ips = [ip for ip in interface_ips if ":" not in ip]
+        if not use_all_interfaces and (
+            not ipv4_interfaces
+            or (len(ipv4_interfaces) == 1 and _get_source_ip("224.0.0.251") in interface_ips)
+        ):
+            # one network that mDNS (224.0.0.251) is routed to, not e.g. a full-tunnel VPN:
+            # let the OS pick it, which unlike an explicit address survives an address change
+            return {"ip_version": ip_version, "interfaces": InterfaceChoice.Default}
     if interface_ips:
         return {"ip_version": ip_version, "interfaces": interface_ips}
     return {"ip_version": ip_version, "interfaces": InterfaceChoice.All}
@@ -1773,6 +1846,19 @@ async def close_async_generator(agen: AsyncGenerator[Any]) -> None:
     with suppress(asyncio.CancelledError, StopAsyncIteration):
         await task
     await agen.aclose()
+
+
+async def collect_cooperatively[T](items: AsyncIterable[T]) -> list[T]:
+    """
+    Return all items of an async iterable, letting other tasks run between items.
+
+    :param items: The async iterable to read to its end, such as a provider's listing.
+    """
+    collected: list[T] = []
+    async for item in items:
+        collected.append(item)
+        await asyncio.sleep(0)  # yield to eventloop
+    return collected
 
 
 async def detect_charset(data: bytes, fallback: str = "utf-8", preferred: str | None = None) -> str:
@@ -2398,3 +2484,25 @@ def _on_mac_lookup_done(ip_address: str, lookup: asyncio.Future[str | None]) -> 
     _PENDING_MAC_LOOKUPS.pop(ip_address, None)
     if not lookup.cancelled():
         lookup.exception()
+
+
+def _get_source_ip(target_ip: str) -> str:
+    """Return the local address the routing table would egress to the target from, or empty."""
+    try:
+        is_ipv6_target = ip_address(target_ip).version == 6
+    except ValueError:
+        is_ipv6_target = False
+    route_family = socket.AF_INET6 if is_ipv6_target else socket.AF_INET
+    route_target: tuple[str, int] | tuple[str, int, int, int] = (
+        (target_ip, 80, 0, 0) if is_ipv6_target else (target_ip, 80)
+    )
+    with socket.socket(route_family, socket.SOCK_DGRAM) as _sock:
+        try:
+            _sock.settimeout(1.0)
+            _sock.connect(route_target)
+            routed_ip = str(_sock.getsockname()[0])
+            if routed_ip and routed_ip not in WILDCARD_BIND_IPS:
+                return routed_ip
+        except OSError:
+            pass
+    return ""

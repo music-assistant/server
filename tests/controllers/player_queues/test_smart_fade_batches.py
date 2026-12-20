@@ -27,6 +27,7 @@ from music_assistant.controllers.player_queues.constants import SMART_FADE_ORDER
 from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.audio_analysis import AudioAnalysisData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 NOW = 1_000_000_000
@@ -68,7 +69,7 @@ def _controller(
     count: int = 80, current_index: int = 0, snapshot: RecencySnapshot | None = None
 ) -> tuple[PlayerQueuesController, PlayerQueueData]:
     """Build a bare controller playing a shuffled queue with Smart Fades ordering enabled."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.config.get_effective_player_queue_config_value = Mock(return_value=CONF_VALUE_ENABLED)
@@ -175,6 +176,25 @@ async def test_the_next_batch_is_ordered_behind_the_last_ordered_item(
     assert queue_data.fade_ordered_until == f"t{start}"
 
 
+async def test_the_next_batch_is_ordered_behind_the_saved_batch_end_after_a_restart(
+    ordered_batches: list[tuple[list[str], str | None]],
+) -> None:
+    """A queue saved with a batch end ahead of the player orders its next batch after a restart."""
+    ctrl, queue_data = _controller(current_index=20)
+    queue_data.fade_ordered_until = "t24"
+    items = list(queue_data.items)
+
+    restored = PlayerQueueData.from_cache(queue_data.to_cache(), queue_data.items_to_cache())
+    # the player plays the restored queue from where it was, with Smart Fades on
+    restored.queue.index_in_buffer = 20
+    restored.queue.smart_fades_active = True
+    ctrl._queue_data = {QUEUE_ID: restored}
+    await ctrl._smart_shuffle.order_next_batch(QUEUE_ID)
+
+    assert ordered_batches == [(_ids(items[25 : 25 + SMART_FADE_ORDERING_BATCH]), "t24")]
+    assert restored.fade_ordered_until == "t25"
+
+
 @pytest.mark.parametrize("ordered_until", [None, "t5", "t11"])
 async def test_playback_waits_for_the_next_shuffle_without_a_batch_end_ahead(
     ordered_batches: list[tuple[list[str], str | None]], ordered_until: str | None
@@ -231,6 +251,26 @@ async def test_the_next_batch_is_dropped_when_the_queue_changed_meanwhile(
     assert queue_data.fade_ordered_until == "t24"
 
 
+async def test_the_next_batch_stops_at_the_items_autoplay_added(
+    ordered_batches: list[tuple[list[str], str | None]],
+) -> None:
+    """The user's items and Autoplay's are ordered apart, so Autoplay's stay behind them."""
+    ctrl, queue_data = _controller(current_index=20)
+    items = list(queue_data.items)
+    for item in items[30:]:
+        item.added_by_autoplay = True
+    queue_data.fade_ordered_until = "t24"
+
+    await ctrl._smart_shuffle.order_next_batch(QUEUE_ID)
+    await ctrl._smart_shuffle.order_next_batch(QUEUE_ID)
+
+    end = 30 + SMART_FADE_ORDERING_BATCH
+    assert ordered_batches == [(_ids(items[25:30]), "t24"), (_ids(items[30:end]), "t25")]
+    assert _ids(queue_data.items) == _ids(
+        [*items[:25], *reversed(items[25:30]), *reversed(items[30:end]), *items[end:]]
+    )
+
+
 async def test_the_next_batch_keeps_items_that_are_not_tracks_in_place() -> None:
     """A DJ clip stays right in front of the track it announces when its batch is ordered."""
     ctrl, queue_data = _controller(current_index=20)
@@ -263,17 +303,32 @@ async def test_the_next_batch_keeps_items_that_are_not_tracks_in_place() -> None
 
 
 @pytest.mark.usefixtures("ordered_batches")
-@pytest.mark.parametrize("option", [QueueOption.ADD, QueueOption.NEXT])
-async def test_a_shuffled_enqueue_remembers_the_end_of_its_first_batch(option: QueueOption) -> None:
-    """The remembered batch end is the 25th item behind what stays fixed, also for play next."""
+async def test_a_shuffled_enqueue_remembers_the_end_of_its_first_batch() -> None:
+    """The remembered batch end is the 25th item behind what stays fixed."""
     ctrl, queue_data = _controller(current_index=2)
 
-    await ctrl._enqueue_with_option(QUEUE_ID, [_item(index) for index in range(100, 110)], option)
+    await ctrl._enqueue_with_option(
+        QUEUE_ID, [_item(index) for index in range(100, 110)], QueueOption.ADD
+    )
 
-    # an add keeps the item after the playing one, and play next pins its first item there
+    # an add keeps the item after the playing one
     first_shuffled = 4
     marker = queue_data.items[first_shuffled + SMART_FADE_ORDERING_BATCH - 1]
     assert queue_data.fade_ordered_until == marker.queue_item_id
+
+
+async def test_a_play_next_leaves_the_remembered_batch_end_alone() -> None:
+    """A play next goes in as a block in its own order, so the ordered batch behind it stays."""
+    ctrl, queue_data = _controller(current_index=2)
+    queue_data.fade_ordered_until = "t20"
+    before = _ids(queue_data.items)
+
+    await ctrl._enqueue_with_option(
+        QUEUE_ID, [_item(index) for index in range(100, 103)], QueueOption.NEXT
+    )
+
+    assert queue_data.fade_ordered_until == "t20"
+    assert _ids(queue_data.items) == [*before[:3], "t100", "t101", "t102", *before[3:]]
 
 
 @pytest.mark.parametrize(
@@ -329,6 +384,7 @@ def test_a_track_change_asks_for_the_next_batch() -> None:
             name="Q1",
             available=True,
             playback_state=PlaybackState.PLAYING,
+            fake_paused=False,
             corrected_elapsed_time=10,
             group_members=[],
         )

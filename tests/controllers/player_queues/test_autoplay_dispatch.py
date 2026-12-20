@@ -2,12 +2,12 @@
 Tests for what Autoplay appends per media type.
 
 Autoplay is a single "keep going" switch: music continues with more music, a podcast episode
-or audiobook with its own successor, and a live source (radio/audio source) is left alone -
-including when the user stops it manually.
+or audiobook with its own successor, and a live source (radio/audio source) is left alone.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -256,14 +256,14 @@ async def test_audiobook_outside_the_library_has_no_successor() -> None:
 # --- dispatch on the queue's last item ---
 
 
-def _queue_item(media_item: PlayableMediaItemType) -> Any:
+def _queue_item(media_item: PlayableMediaItemType, userid: str | None = None) -> Any:
     """Build a queue item stand-in for the given media item."""
     return SimpleNamespace(
-        media_item=media_item, media_type=media_item.media_type, name=media_item.name
+        media_item=media_item, media_type=media_item.media_type, name=media_item.name, userid=userid
     )
 
 
-def _loader(*items: Any, seeds: list[Any] | None = None) -> Any:
+def _loader(*items: Any, seeds: list[Any] | None = None, userid: str | None = None) -> Any:
     """Build a queue loader stand-in holding a queue with the given items (autoplay on)."""
     loader = MagicMock()
     loader.get = MagicMock(
@@ -274,12 +274,15 @@ def _loader(*items: Any, seeds: list[Any] | None = None) -> Any:
             queue=loader.get.return_value,
             items=list(items),
             enqueued_media_items=seeds or [],
-            userid=None,
+            userid=userid,
         )
     }
     loader._fill_autoplay_music_tracks = AsyncMock()
     loader._fill_autoplay_next_in_series = AsyncMock()
     loader.load = AsyncMock()
+    loader._append_autoplay_items = lambda queue_id, queue_items: (
+        QueueLoaderMixin._append_autoplay_items(loader, queue_id, queue_items)
+    )
     return loader
 
 
@@ -501,19 +504,25 @@ async def test_music_refill_bails_when_the_queue_is_removed_mid_fetch(
 
 
 async def test_next_in_series_appends_the_successor() -> None:
-    """The resolved next episode is appended behind the queue's last item."""
+    """
+    The resolved next episode is appended behind the queue's last item.
+
+    It is looked up and enqueued for whom the previous one played, not for the queue's owner.
+    """
     podcast = _podcast()
-    last_item = _queue_item(_episode("ep1", 1, podcast))
-    loader = _loader(last_item)
+    last_item = _queue_item(_episode("ep1", 1, podcast), userid="user_1")
+    loader = _loader(last_item, userid="owner")
     loader._media_resolver.get_next_podcast_episode = AsyncMock(
         return_value=_episode("ep2", 2, podcast)
     )
 
     await QueueLoaderMixin._fill_autoplay_next_in_series(loader, "q1", last_item)
 
-    loader.load.assert_awaited_once()
+    loader._media_resolver.get_next_podcast_episode.assert_awaited_once_with(
+        last_item.media_item, userid="user_1"
+    )
     queue_items = loader.load.await_args.args[1]
-    assert [x.media_item.item_id for x in queue_items] == ["ep2"]
+    assert [(x.media_item.item_id, x.userid) for x in queue_items] == [("ep2", "user_1")]
 
 
 async def test_next_in_series_without_successor_appends_nothing() -> None:
@@ -540,7 +549,7 @@ async def test_next_in_series_skips_an_already_queued_item() -> None:
     loader.load.assert_not_awaited()
 
 
-# --- live sources survive a manual stop ---
+# --- the settle of a queue that ran out ---
 
 
 def _stop_states(prev_item: Any) -> tuple[CompareState, CompareState]:
@@ -569,37 +578,21 @@ def _tracker() -> Any:
         )
     }
     tracker.mass.players.get_player.return_value.offline_by_power_control = False
+    # the end of queue handling runs its steps as methods of the tracker
+    for name in (
+        "_handle_idle_with_next_item",
+        "_settle_or_resume_delayed",
+        "_continue_from_dynamic_source",
+        "_still_at_its_end",
+        "_switched_off",
+    ):
+        setattr(tracker, name, partial(getattr(PlaybackTrackerMixin, name), tracker))
     return tracker
 
 
 def _stopped_queue() -> PlayerQueue:
     """Build a queue stand-in that has no next item left to play."""
     return cast("PlayerQueue", SimpleNamespace(queue_id="q1", next_item=None, flow_mode=False))
-
-
-def test_live_source_queue_survives_a_manual_stop() -> None:
-    """Stopping a radio means the source stopped, not that the queue ran out: keep the items."""
-    for media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
-        tracker = _tracker()
-        prev_state, new_state = _stop_states(
-            SimpleNamespace(media_type=media_type, streamdetails=None, duration=None)
-        )
-
-        PlaybackTrackerMixin._handle_end_of_queue(tracker, _stopped_queue(), prev_state, new_state)
-
-        tracker.mass.create_task.assert_not_called()
-
-
-def test_finished_track_queue_is_settled_on_stop() -> None:
-    """A queue that ran out of music is still settled (resumed, ended or cleared) as before."""
-    tracker = _tracker()
-    prev_state, new_state = _stop_states(
-        SimpleNamespace(media_type=MediaType.TRACK, streamdetails=None, duration=3600)
-    )
-
-    PlaybackTrackerMixin._handle_end_of_queue(tracker, _stopped_queue(), prev_state, new_state)
-
-    tracker.mass.create_task.assert_called_once()
 
 
 @pytest.mark.parametrize("reregistered", [False, True])

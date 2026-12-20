@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from music_assistant_models.errors import InvalidDataError
 
+from music_assistant.providers.music_quiz.answer_types.base import QuizAnswerOutcome
 from music_assistant.providers.music_quiz.answer_types.hint_text import (
     ARTIST_BONUS_POINTS,
     FIRST_SOLVER_BONUS,
@@ -316,3 +317,36 @@ def test_validate_round_rejects_hints_that_reveal_the_whole_title() -> None:
 
     with pytest.raises(InvalidDataError, match="never reveal"):
         _game(state)
+
+
+def test_answer_outcomes_time_the_title_solve_from_the_audio_start() -> None:
+    """Report the title solve timed from the audible start, and unsolved guessers as wrong."""
+    state = _state()
+    game = _game(state)
+    _guess(game, "alice", "Hey Joe", STARTED_AT + 3.0)
+    _guess(game, "alice", "Hey Jude", STARTED_AT + 6.0)
+    _guess(game, "bob", "Yesterday", STARTED_AT + 4.0)
+    ANSWER_TYPE.reveal(game, state)
+
+    assert ANSWER_TYPE.answer_outcomes(state, STARTED_AT, DEADLINE) == {
+        "alice": QuizAnswerOutcome(
+            correct=True,
+            seconds=STARTED_AT + 6.0 - AUDIO_STARTED_AT,
+            seconds_to_spare=DEADLINE - (STARTED_AT + 6.0),
+        ),
+        "bob": QuizAnswerOutcome(
+            correct=False,
+            seconds=STARTED_AT + 4.0 - AUDIO_STARTED_AT,
+            seconds_to_spare=DEADLINE - (STARTED_AT + 4.0),
+        ),
+    }
+
+
+def test_answer_outcomes_time_a_solve_before_the_audio_start_as_instant() -> None:
+    """Report a title solved before the track is audible as instant, not as a negative time."""
+    state = _state()
+    game = _game(state)
+    _guess(game, "alice", "Hey Jude", STARTED_AT + 0.5)
+    ANSWER_TYPE.reveal(game, state)
+
+    assert ANSWER_TYPE.answer_outcomes(state, STARTED_AT, DEADLINE)["alice"].seconds == 0.0

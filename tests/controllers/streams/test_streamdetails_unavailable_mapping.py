@@ -72,7 +72,7 @@ async def test_a_dead_mapping_is_marked_and_the_next_one_plays() -> None:
     track = Track(item_id="42", provider="library", name="15 Step", provider_mappings={dead, alive})
     audio, mark, scheduled = _audio()
 
-    streamdetails = await audio._request_streamdetails(
+    streamdetails = await audio._source_selection.request_streamdetails(
         [
             (dead, _provider(INSTANCE, MediaNotFoundError("gone"))),
             (alive, _provider(INSTANCE)),
@@ -93,7 +93,7 @@ async def test_a_sibling_instance_miss_does_not_mark_the_mapping() -> None:
     track = Track(item_id="42", provider="library", name="15 Step", provider_mappings={mapping})
     audio, _, scheduled = _audio()
 
-    await audio._request_streamdetails(
+    await audio._source_selection.request_streamdetails(
         [(mapping, _provider(SIBLING_INSTANCE, MediaNotFoundError("gone")))], track
     )
 
@@ -106,7 +106,7 @@ async def test_a_transient_error_does_not_mark_the_mapping() -> None:
     track = Track(item_id="42", provider="library", name="15 Step", provider_mappings={mapping})
     audio, _, scheduled = _audio()
 
-    await audio._request_streamdetails(
+    await audio._source_selection.request_streamdetails(
         [(mapping, _provider(INSTANCE, ProviderUnavailableError("offline")))], track
     )
 
@@ -129,7 +129,7 @@ async def test_a_provider_asking_to_back_off_surfaces_its_error(
     audio, _, scheduled = _audio()
 
     with pytest.raises(type(error)) as exc_info:
-        await audio._request_streamdetails(
+        await audio._source_selection.request_streamdetails(
             [
                 (mapping, _provider(INSTANCE, error)),
                 # an actionable audio error of another candidate does not hide the back-off
@@ -148,7 +148,7 @@ async def test_a_track_its_provider_cannot_serve_is_a_miss() -> None:
     track = Track(item_id="42", provider="library", name="15 Step", provider_mappings={mapping})
     audio, _, scheduled = _audio()
 
-    streamdetails = await audio._request_streamdetails(
+    streamdetails = await audio._source_selection.request_streamdetails(
         [
             (
                 mapping,
@@ -168,7 +168,7 @@ async def test_another_candidate_plays_while_a_provider_backs_off() -> None:
     track = Track(item_id="42", provider="library", name="15 Step", provider_mappings={limited})
     audio, _, _ = _audio()
 
-    streamdetails = await audio._request_streamdetails(
+    streamdetails = await audio._source_selection.request_streamdetails(
         [
             (limited, _provider(INSTANCE, RetriesExhausted("Not retrying"))),
             (alive, _provider(SIBLING_INSTANCE)),

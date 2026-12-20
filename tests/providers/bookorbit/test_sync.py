@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from aiohttp import ClientResponseError
 from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import LoginFailed, MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import Audiobook, ProviderMapping
 from yarl import URL
 
@@ -28,6 +28,7 @@ from music_assistant.providers.bookorbit import SUPPORTED_FEATURES, BookOrbitPro
 from music_assistant.providers.bookorbit.constants import (
     CACHE_CATEGORY_LIBRARY_FINGERPRINTS,
     CACHE_KEY_LIBRARY_FINGERPRINTS,
+    CONF_API_KEY,
     CONF_URL,
 )
 from music_assistant.providers.bookorbit.helpers import library_may_contain_audio
@@ -610,6 +611,7 @@ def _sync_details_without_mapping_details(provider: BookOrbitProvider) -> Audiob
     return AudiobookSyncDetails(
         item_id=1,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
+        images=[],
         provider_mappings={
             ProviderMapping(
                 item_id="1",
@@ -789,6 +791,7 @@ async def test_sync_library_keeps_fingerprint_when_library_write_fails(
     sync_details = AudiobookSyncDetails(
         item_id=10,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
+        images=[],
         provider_mappings={
             ProviderMapping(
                 item_id=book_id,
@@ -914,6 +917,109 @@ async def test_handle_async_init_closes_client_on_cancel(
             return_value=client,
         ),
         pytest.raises(asyncio.CancelledError),
+    ):
+        await provider.handle_async_init()
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_async_init_uses_api_key_without_username_or_password(
+    provider: BookOrbitProvider,
+) -> None:
+    """Init passes api_key to BookOrbitClient and authenticates without username/password."""
+    values = {
+        CONF_URL: "http://bo",
+        CONF_API_KEY: "  bok_init_key  ",
+        CONF_VERIFY_SSL: True,
+    }
+    client = Mock()
+    client.login = AsyncMock()
+    client.close = AsyncMock()
+    with (
+        patch.object(
+            provider,
+            "get_setup_value",
+            side_effect=lambda key, default=None: values.get(key, default),
+        ),
+        patch.object(
+            provider.mass.streams,
+            "register_dynamic_route",
+            return_value=Mock(),
+        ),
+        patch.object(
+            provider.mass,
+            "create_task",
+            side_effect=lambda coro, **_kwargs: (coro.close(), Mock())[1],
+        ),
+        patch(
+            "music_assistant.providers.bookorbit.create_clientsession",
+            return_value=Mock(),
+        ),
+        patch(
+            "music_assistant.providers.bookorbit.BookOrbitClient",
+            return_value=client,
+        ) as client_cls,
+    ):
+        await provider.handle_async_init()
+    client_cls.assert_called_once()
+    kwargs = client_cls.call_args.kwargs
+    assert kwargs["api_key"] == "bok_init_key"
+    assert kwargs["username"] == ""
+    assert kwargs["password"] == ""
+    client.login.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_async_init_rejects_missing_credentials_without_session(
+    provider: BookOrbitProvider,
+) -> None:
+    """Init raises LoginFailed before creating a session when no credentials are configured."""
+    values = {
+        CONF_URL: "http://bo",
+        CONF_VERIFY_SSL: True,
+    }
+    with (
+        patch.object(
+            provider,
+            "get_setup_value",
+            side_effect=lambda key, default=None: values.get(key, default),
+        ),
+        patch("music_assistant.providers.bookorbit.create_clientsession") as create_session,
+        pytest.raises(LoginFailed) as err,
+    ):
+        await provider.handle_async_init()
+    assert err.value.translation_key == "credentials_required"
+    create_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_handle_async_init_closes_client_on_api_key_login_failed(
+    provider: BookOrbitProvider,
+) -> None:
+    """Rejected API key closes the owned session before re-raising LoginFailed."""
+    values = {
+        CONF_URL: "http://bo",
+        CONF_API_KEY: "bok_bad_key",
+        CONF_VERIFY_SSL: True,
+    }
+    client = Mock()
+    client.login = AsyncMock(side_effect=LoginFailed("HTTP 401"))
+    client.close = AsyncMock()
+    with (
+        patch.object(
+            provider,
+            "get_setup_value",
+            side_effect=lambda key, default=None: values.get(key, default),
+        ),
+        patch(
+            "music_assistant.providers.bookorbit.create_clientsession",
+            return_value=Mock(),
+        ),
+        patch(
+            "music_assistant.providers.bookorbit.BookOrbitClient",
+            return_value=client,
+        ),
+        pytest.raises(LoginFailed),
     ):
         await provider.handle_async_init()
     client.close.assert_awaited_once()

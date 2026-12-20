@@ -1,0 +1,612 @@
+{
+  "_synthetic": true,
+  "_about": "Album from Deezer. Its URL links one release, which links two different Tidal albums: Tidal is ambiguous and MA leaves it unlinked (provider_mappings_from_urls drops a service linked to several items). The group browse runs after the release named its group.",
+  "request": {
+    "path": "/v1/aggregate/album",
+    "query": "url=https://www.deezer.com/album/90210001&services=spotify,tidal,deezer"
+  },
+  "answer": {
+    "version": 1,
+    "kind": "album",
+    "complete": true,
+    "retry_after": null,
+    "musicbrainz": {
+      "id": "2c4e6a8b-0d2f-4a6c-9e0a-2c4e6a8b0d05",
+      "via": "url",
+      "responses": {
+        "url?inc=release-rels&resource=https://www.deezer.com/album/90210001": {
+          "status": 200,
+          "body": {
+            "id": "2c3d4e5f-6a7b-4c8d-8e9f-1a2b3c4d5e63",
+            "resource": "https://www.deezer.com/album/90210001",
+            "relations": [
+              {
+                "type": "free streaming",
+                "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                "direction": "backward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "release",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "release": {
+                  "id": "2c4e6a8b-0d2f-4a6c-9e0a-2c4e6a8b0d05",
+                  "title": "Synthetic Songs",
+                  "status": "Official",
+                  "disambiguation": "synthetic test data, not a real MusicBrainz entity"
+                }
+              }
+            ]
+          }
+        },
+        "release/2c4e6a8b-0d2f-4a6c-9e0a-2c4e6a8b0d05?inc=artist-credits+aliases+labels+release-groups+recordings+isrcs+url-rels+genres": {
+          "status": 200,
+          "body": {
+            "id": "2c4e6a8b-0d2f-4a6c-9e0a-2c4e6a8b0d05",
+            "title": "Synthetic Songs",
+            "status": "Official",
+            "status-id": "4e304316-386d-3409-af2e-78857eec5cfe",
+            "quality": "normal",
+            "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+            "packaging": null,
+            "packaging-id": null,
+            "date": "2019-03-01",
+            "country": "XW",
+            "barcode": "0602547924100",
+            "asin": null,
+            "text-representation": {
+              "language": "eng",
+              "script": "Latn"
+            },
+            "artist-credit": [
+              {
+                "name": "Synthetic Queen",
+                "joinphrase": "",
+                "artist": {
+                  "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                  "name": "Synthetic Queen",
+                  "sort-name": "Synthetic Queen",
+                  "type": "Group",
+                  "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                  "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                  "aliases": [
+                    {
+                      "name": "The Synthetic Queen",
+                      "sort-name": "Synthetic Queen, The",
+                      "locale": null,
+                      "type": "Search hint",
+                      "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                      "primary": null,
+                      "begin": null,
+                      "end": null,
+                      "ended": false
+                    }
+                  ],
+                  "genres": []
+                }
+              }
+            ],
+            "label-info": [
+              {
+                "catalog-number": "SYN001",
+                "label": {
+                  "id": "8b2e6d10-3f4a-4b7c-9d1e-5a6b7c8d9e02",
+                  "name": "Synthetic Records",
+                  "sort-name": "Synthetic Records",
+                  "label-code": null,
+                  "type": "Original Production",
+                  "type-id": "7aaa37fe-2def-3476-b359-80245850062d",
+                  "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                  "aliases": [],
+                  "genres": []
+                }
+              }
+            ],
+            "release-group": {
+              "id": "1e5b7c9d-2f4a-4c6e-8a0b-3d5f7a9c1e03",
+              "title": "Synthetic Songs",
+              "primary-type": "Album",
+              "primary-type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+              "secondary-types": [],
+              "secondary-type-ids": [],
+              "first-release-date": "2019-03-01",
+              "disambiguation": "",
+              "artist-credit": [
+                {
+                  "name": "Synthetic Queen",
+                  "joinphrase": "",
+                  "artist": {
+                    "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                    "name": "Synthetic Queen",
+                    "sort-name": "Synthetic Queen",
+                    "type": "Group",
+                    "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                    "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                    "aliases": [
+                      {
+                        "name": "The Synthetic Queen",
+                        "sort-name": "Synthetic Queen, The",
+                        "locale": null,
+                        "type": "Search hint",
+                        "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                        "primary": null,
+                        "begin": null,
+                        "end": null,
+                        "ended": false
+                      }
+                    ],
+                    "genres": []
+                  }
+                }
+              ],
+              "genres": [
+                {
+                  "name": "synth-pop",
+                  "count": 3,
+                  "id": "a5d9b7c1-0e2f-4a3b-8c5d-7e9f1a3b5c40",
+                  "disambiguation": ""
+                }
+              ]
+            },
+            "media": [
+              {
+                "position": 1,
+                "title": "",
+                "format": "Digital Media",
+                "format-id": "907a28d9-b3b2-3ef6-89a8-7b18d91d4794",
+                "track-count": 3,
+                "track-offset": 0,
+                "tracks": [
+                  {
+                    "id": "d4f6b8c0-3e5a-4d4f-9b8c-0e2a4d6f8b31",
+                    "number": "1",
+                    "position": 1,
+                    "title": "First Synthetic",
+                    "length": 215000,
+                    "artist-credit": [
+                      {
+                        "name": "Synthetic Queen",
+                        "joinphrase": "",
+                        "artist": {
+                          "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                          "name": "Synthetic Queen",
+                          "sort-name": "Synthetic Queen",
+                          "type": "Group",
+                          "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                          "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                          "aliases": [
+                            {
+                              "name": "The Synthetic Queen",
+                              "sort-name": "Synthetic Queen, The",
+                              "locale": null,
+                              "type": "Search hint",
+                              "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                              "primary": null,
+                              "begin": null,
+                              "end": null,
+                              "ended": false
+                            }
+                          ],
+                          "genres": []
+                        }
+                      }
+                    ],
+                    "recording": {
+                      "id": "3b5d7f9a-1c3e-4b5d-9f7a-1c3e5b7d9f11",
+                      "title": "First Synthetic",
+                      "length": 215000,
+                      "disambiguation": "",
+                      "video": false,
+                      "first-release-date": "2019-03-01",
+                      "artist-credit": [
+                        {
+                          "name": "Synthetic Queen",
+                          "joinphrase": "",
+                          "artist": {
+                            "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                            "name": "Synthetic Queen",
+                            "sort-name": "Synthetic Queen",
+                            "type": "Group",
+                            "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                            "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                            "aliases": [
+                              {
+                                "name": "The Synthetic Queen",
+                                "sort-name": "Synthetic Queen, The",
+                                "locale": null,
+                                "type": "Search hint",
+                                "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                                "primary": null,
+                                "begin": null,
+                                "end": null,
+                                "ended": false
+                              }
+                            ],
+                            "genres": []
+                          }
+                        }
+                      ],
+                      "isrcs": [
+                        "GBAYE1900001"
+                      ],
+                      "genres": []
+                    }
+                  },
+                  {
+                    "id": "e5a7c9d1-4f6b-4e5a-8c9d-1f3b5e7a9c32",
+                    "number": "2",
+                    "position": 2,
+                    "title": "Second Synthetic",
+                    "length": 187000,
+                    "artist-credit": [
+                      {
+                        "name": "Synthetic Queen",
+                        "joinphrase": "",
+                        "artist": {
+                          "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                          "name": "Synthetic Queen",
+                          "sort-name": "Synthetic Queen",
+                          "type": "Group",
+                          "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                          "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                          "aliases": [
+                            {
+                              "name": "The Synthetic Queen",
+                              "sort-name": "Synthetic Queen, The",
+                              "locale": null,
+                              "type": "Search hint",
+                              "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                              "primary": null,
+                              "begin": null,
+                              "end": null,
+                              "ended": false
+                            }
+                          ],
+                          "genres": []
+                        }
+                      }
+                    ],
+                    "recording": {
+                      "id": "5d7f9b1c-3e5a-4d7f-8b1c-3e5a7d9f1b12",
+                      "title": "Second Synthetic",
+                      "length": 187000,
+                      "disambiguation": "",
+                      "video": false,
+                      "first-release-date": "2019-03-01",
+                      "artist-credit": [
+                        {
+                          "name": "Synthetic Queen",
+                          "joinphrase": "",
+                          "artist": {
+                            "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                            "name": "Synthetic Queen",
+                            "sort-name": "Synthetic Queen",
+                            "type": "Group",
+                            "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                            "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                            "aliases": [
+                              {
+                                "name": "The Synthetic Queen",
+                                "sort-name": "Synthetic Queen, The",
+                                "locale": null,
+                                "type": "Search hint",
+                                "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                                "primary": null,
+                                "begin": null,
+                                "end": null,
+                                "ended": false
+                              }
+                            ],
+                            "genres": []
+                          }
+                        }
+                      ],
+                      "isrcs": [
+                        "GBAYE1900002"
+                      ],
+                      "genres": []
+                    }
+                  },
+                  {
+                    "id": "f6b8d0e2-5a7c-4f6b-9d0e-2a4c6f8b0d33",
+                    "number": "3",
+                    "position": 3,
+                    "title": "Third Synthetic",
+                    "length": 242000,
+                    "artist-credit": [
+                      {
+                        "name": "Synthetic Queen",
+                        "joinphrase": "",
+                        "artist": {
+                          "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                          "name": "Synthetic Queen",
+                          "sort-name": "Synthetic Queen",
+                          "type": "Group",
+                          "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                          "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                          "aliases": [
+                            {
+                              "name": "The Synthetic Queen",
+                              "sort-name": "Synthetic Queen, The",
+                              "locale": null,
+                              "type": "Search hint",
+                              "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                              "primary": null,
+                              "begin": null,
+                              "end": null,
+                              "ended": false
+                            }
+                          ],
+                          "genres": []
+                        }
+                      }
+                    ],
+                    "recording": {
+                      "id": "7f9b1d3e-5a7c-4f9b-9d3e-5a7c9f1b3d13",
+                      "title": "Third Synthetic",
+                      "length": 242000,
+                      "disambiguation": "",
+                      "video": false,
+                      "first-release-date": "2019-03-01",
+                      "artist-credit": [
+                        {
+                          "name": "Synthetic Queen",
+                          "joinphrase": "",
+                          "artist": {
+                            "id": "4f1c9a2e-7b3d-4e8a-9c51-2d6f0b8e3a71",
+                            "name": "Synthetic Queen",
+                            "sort-name": "Synthetic Queen",
+                            "type": "Group",
+                            "type-id": "e431f5f6-b5d2-343d-8b36-72607fffb74b",
+                            "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                            "aliases": [
+                              {
+                                "name": "The Synthetic Queen",
+                                "sort-name": "Synthetic Queen, The",
+                                "locale": null,
+                                "type": "Search hint",
+                                "type-id": "1937e404-b981-3cb7-8151-4c86ebfc8d8e",
+                                "primary": null,
+                                "begin": null,
+                                "end": null,
+                                "ended": false
+                              }
+                            ],
+                            "genres": []
+                          }
+                        }
+                      ],
+                      "isrcs": [
+                        "GBAYE1900003"
+                      ],
+                      "genres": []
+                    }
+                  }
+                ]
+              }
+            ],
+            "relations": [
+              {
+                "type": "free streaming",
+                "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d62",
+                  "resource": "https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE"
+                }
+              },
+              {
+                "type": "free streaming",
+                "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "2c3d4e5f-6a7b-4c8d-8e9f-1a2b3c4d5e63",
+                  "resource": "https://www.deezer.com/album/90210001"
+                }
+              },
+              {
+                "type": "streaming",
+                "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "7b8c9d0e-1f2a-4b3c-9d4e-6f7a8b9c0d81",
+                  "resource": "https://tidal.com/album/55500001"
+                }
+              },
+              {
+                "type": "streaming",
+                "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                "direction": "forward",
+                "ended": false,
+                "begin": null,
+                "end": null,
+                "target-type": "url",
+                "source-credit": "",
+                "target-credit": "",
+                "attributes": [],
+                "attribute-values": {},
+                "attribute-ids": {},
+                "url": {
+                  "id": "8c9d0e1f-2a3b-4c4d-8e5f-7a8b9c0d1e82",
+                  "resource": "https://listen.tidal.com/album/55500002"
+                }
+              }
+            ],
+            "genres": []
+          }
+        },
+        "release?inc=url-rels+media+release-groups&limit=100&release-group=1e5b7c9d-2f4a-4c6e-8a0b-3d5f7a9c1e03": {
+          "status": 200,
+          "body": {
+            "release-count": 1,
+            "release-offset": 0,
+            "releases": [
+              {
+                "id": "2c4e6a8b-0d2f-4a6c-9e0a-2c4e6a8b0d05",
+                "title": "Synthetic Songs",
+                "status": "Official",
+                "status-id": "4e304316-386d-3409-af2e-78857eec5cfe",
+                "quality": "normal",
+                "disambiguation": "synthetic test data, not a real MusicBrainz entity",
+                "packaging": null,
+                "packaging-id": null,
+                "date": "2019-03-01",
+                "country": "XW",
+                "barcode": "0602547924100",
+                "asin": null,
+                "text-representation": {
+                  "language": "eng",
+                  "script": "Latn"
+                },
+                "release-group": {
+                  "id": "1e5b7c9d-2f4a-4c6e-8a0b-3d5f7a9c1e03",
+                  "title": "Synthetic Songs",
+                  "primary-type": "Album",
+                  "primary-type-id": "f529b476-6e62-324f-b0aa-1f3e33d313fc",
+                  "secondary-types": [],
+                  "secondary-type-ids": [],
+                  "first-release-date": "2019-03-01",
+                  "disambiguation": ""
+                },
+                "media": [
+                  {
+                    "position": 1,
+                    "title": "",
+                    "format": "Digital Media",
+                    "format-id": "907a28d9-b3b2-3ef6-89a8-7b18d91d4794",
+                    "track-count": 3,
+                    "track-offset": 0
+                  }
+                ],
+                "relations": [
+                  {
+                    "type": "free streaming",
+                    "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                    "direction": "forward",
+                    "ended": false,
+                    "begin": null,
+                    "end": null,
+                    "target-type": "url",
+                    "source-credit": "",
+                    "target-credit": "",
+                    "attributes": [],
+                    "attribute-values": {},
+                    "attribute-ids": {},
+                    "url": {
+                      "id": "1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d62",
+                      "resource": "https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE"
+                    }
+                  },
+                  {
+                    "type": "free streaming",
+                    "type-id": "769085a1-c2f7-4c24-a532-2375a77693bd",
+                    "direction": "forward",
+                    "ended": false,
+                    "begin": null,
+                    "end": null,
+                    "target-type": "url",
+                    "source-credit": "",
+                    "target-credit": "",
+                    "attributes": [],
+                    "attribute-values": {},
+                    "attribute-ids": {},
+                    "url": {
+                      "id": "2c3d4e5f-6a7b-4c8d-8e9f-1a2b3c4d5e63",
+                      "resource": "https://www.deezer.com/album/90210001"
+                    }
+                  },
+                  {
+                    "type": "streaming",
+                    "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                    "direction": "forward",
+                    "ended": false,
+                    "begin": null,
+                    "end": null,
+                    "target-type": "url",
+                    "source-credit": "",
+                    "target-credit": "",
+                    "attributes": [],
+                    "attribute-values": {},
+                    "attribute-ids": {},
+                    "url": {
+                      "id": "7b8c9d0e-1f2a-4b3c-9d4e-6f7a8b9c0d81",
+                      "resource": "https://tidal.com/album/55500001"
+                    }
+                  },
+                  {
+                    "type": "streaming",
+                    "type-id": "63cc5d1f-f096-4c94-a43f-ecb32ea94161",
+                    "direction": "forward",
+                    "ended": false,
+                    "begin": null,
+                    "end": null,
+                    "target-type": "url",
+                    "source-credit": "",
+                    "target-credit": "",
+                    "attributes": [],
+                    "attribute-values": {},
+                    "attribute-ids": {},
+                    "url": {
+                      "id": "8c9d0e1f-2a3b-4c4d-8e5f-7a8b9c0d1e82",
+                      "resource": "https://listen.tidal.com/album/55500002"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "services": {
+      "spotify": {
+        "status": "linked",
+        "id": "6i6folBtxKV28WX3msQ4FE",
+        "url": "https://open.spotify.com/album/6i6folBtxKV28WX3msQ4FE",
+        "via": "release"
+      },
+      "tidal": {
+        "status": "ambiguous",
+        "ids": [
+          "55500001",
+          "55500002"
+        ]
+      },
+      "deezer": {
+        "status": "evidence",
+        "id": "90210001"
+      }
+    }
+  }
+}

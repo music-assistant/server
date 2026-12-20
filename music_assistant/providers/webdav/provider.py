@@ -22,15 +22,8 @@ from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_CONTENT_TYPE,
     CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
-    CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
-    CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
-    CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
-    CONF_ENTRY_LIBRARY_SYNC_TRACKS,
-    CONF_ENTRY_MISSING_ALBUM_ARTIST,
-    CONF_ENTRY_PROPAGATE_GENRES,
     SUPPORTED_EXTENSIONS,
     WALK_EXTENSIONS,
-    content_type_config_entry,
 )
 from music_assistant.providers.filesystem_local.helpers import FileSystemItem, ScanErrors
 
@@ -38,7 +31,7 @@ from .constants import CONF_CONTENT_TYPE, CONF_URL, CONF_VERIFY_SSL
 from .helpers import WebDAVItem, build_webdav_url, webdav_propfind, webdav_test_connection
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.enums import MediaType
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails
@@ -71,24 +64,6 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
             "str", self.get_setup_value(CONF_CONTENT_TYPE, CONF_ENTRY_CONTENT_TYPE.default_value)
         )
 
-    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Return Config entries to setup this provider."""
-        # connection details and content type are collected by the setup flow; surface the
-        # (immutable) content type read-only so the sync options' depends_on chains resolve
-        content_type = str(
-            self.get_setup_value(CONF_CONTENT_TYPE, CONF_ENTRY_CONTENT_TYPE.default_value)
-        )
-        return (
-            content_type_config_entry(content_type),
-            CONF_ENTRY_MISSING_ALBUM_ARTIST,
-            CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
-            CONF_ENTRY_LIBRARY_SYNC_TRACKS,
-            CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
-            CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
-            CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
-            CONF_ENTRY_PROPAGATE_GENRES,
-        )
-
     @property
     def instance_name_postfix(self) -> str | None:
         """Return a (default) instance name postfix for this provider instance."""
@@ -107,18 +82,6 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
         streamdetails.verify_ssl = self.verify_ssl
         return streamdetails
 
-    @property
-    def _auth_header(self) -> str | None:
-        """Return the WebDAV Authorization header value, or None when no credentials are set."""
-        if self.username:
-            return aiohttp.encode_basic_auth(self.username, self.password or "")
-        return None
-
-    @property
-    def _session(self) -> aiohttp.ClientSession:
-        """Get the appropriate HTTP session based on SSL verification setting."""
-        return self.mass.http_session if self.verify_ssl else self.mass.http_session_no_ssl
-
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
         session = self._session
@@ -130,28 +93,6 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
             timeout=10,
         )
         self.write_access = False
-
-    def _build_authenticated_url(self, file_path: str) -> str:
-        """Build authenticated WebDAV URL with properly encoded credentials."""
-        webdav_url = build_webdav_url(self.base_url, file_path)
-        if not (self.username and self.password):
-            return webdav_url
-
-        parsed = urlparse(webdav_url)
-        encoded_username = quote(self.username, safe="")
-        encoded_password = quote(self.password, safe="")
-        netloc = f"{encoded_username}:{encoded_password}@{parsed.netloc}"
-        return urlunparse(
-            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
-        )
-
-    def _normalize_path(self, path: str) -> str:
-        """Convert absolute URL to relative path if needed."""
-        if path.startswith("http"):
-            parsed = urlparse(path)
-            base_parsed = urlparse(self.base_url)
-            return parsed.path[len(base_parsed.path) :].strip("/")
-        return path
 
     async def exists(self, file_path: str) -> bool:
         """Check if WebDAV resource exists."""
@@ -197,6 +138,68 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
             file_size=webdav_item.size,
             metadata_token=webdav_item.etag,
         )
+
+    async def resolve_image(self, path: str) -> str | bytes:
+        """Resolve image path to actual image data or URL."""
+        # drop the cache-busting suffix the parent appends to the image path
+        path = path.split("?cs=", 1)[0]
+        # a remote cover (such as a podcast's metadata.json imageURL) is loaded like any other URL
+        if path.startswith(("http://", "https://")):
+            return path
+        if not self.accepts_stored_image_path(path):
+            raise MediaNotFoundError(f"Image not found: {path}")
+        # Check if this is an audio file with embedded image
+        ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+        if ext in SUPPORTED_EXTENSIONS:
+            # Use authenticated URL for ffmpeg to extract embedded image
+            auth_url = self._build_authenticated_url(path)
+            if img_data := await get_embedded_image(auth_url):
+                return img_data
+            raise MediaNotFoundError(f"No embedded image found: {path}")
+
+        # For actual image files, fetch the raw bytes
+        webdav_url = build_webdav_url(self.base_url, path)
+        session = self._session
+        auth_header = self._auth_header
+        headers = {"Authorization": auth_header} if auth_header else None
+        async with session.get(webdav_url, headers=headers) as resp:
+            if resp.status != 200:
+                raise MediaNotFoundError(f"Image not found: {path}")
+            return await resp.read()
+
+    @property
+    def _auth_header(self) -> str | None:
+        """Return the WebDAV Authorization header value, or None when no credentials are set."""
+        if self.username:
+            return aiohttp.encode_basic_auth(self.username, self.password or "")
+        return None
+
+    @property
+    def _session(self) -> aiohttp.ClientSession:
+        """Get the appropriate HTTP session based on SSL verification setting."""
+        return self.mass.http_session if self.verify_ssl else self.mass.http_session_no_ssl
+
+    def _build_authenticated_url(self, file_path: str) -> str:
+        """Build authenticated WebDAV URL with properly encoded credentials."""
+        webdav_url = build_webdav_url(self.base_url, file_path)
+        if not (self.username and self.password):
+            return webdav_url
+
+        parsed = urlparse(webdav_url)
+        encoded_username = quote(self.username, safe="")
+        encoded_password = quote(self.password, safe="")
+        netloc = f"{encoded_username}:{encoded_password}@{parsed.netloc}"
+        return urlunparse(
+            (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        )
+
+    def _normalize_path(self, path: str) -> str:
+        """Convert absolute URL to relative path if needed."""
+        if path.startswith("http"):
+            parsed = urlparse(path)
+            base_parsed = urlparse(self.base_url)
+            return parsed.path[len(base_parsed.path) :].strip("/")
+        return path
 
     async def _scandir(self, path: str, use_cache: bool = True) -> list[FileSystemItem]:
         """List WebDAV directory contents with caching."""
@@ -303,29 +306,6 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
                 )
             )
         return result
-
-    async def resolve_image(self, path: str) -> str | bytes:
-        """Resolve image path to actual image data or URL."""
-        # drop the cache-busting suffix the parent appends to the image path
-        path = path.split("?cs=", 1)[0]
-        # Check if this is an audio file with embedded image
-        ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
-        if ext in SUPPORTED_EXTENSIONS:
-            # Use authenticated URL for ffmpeg to extract embedded image
-            auth_url = self._build_authenticated_url(path)
-            if img_data := await get_embedded_image(auth_url):
-                return img_data
-            raise MediaNotFoundError(f"No embedded image found: {path}")
-
-        # For actual image files, fetch the raw bytes
-        webdav_url = build_webdav_url(self.base_url, path)
-        session = self._session
-        auth_header = self._auth_header
-        headers = {"Authorization": auth_header} if auth_header else None
-        async with session.get(webdav_url, headers=headers) as resp:
-            if resp.status != 200:
-                raise MediaNotFoundError(f"Image not found: {path}")
-            return await resp.read()
 
     async def _enumerate_files_for_sync(
         self,

@@ -66,6 +66,7 @@ async def _run_qr_login(session: SetupSession, client: QQClient) -> Credential:
             return await session.progress_until(
                 _wait_qr_login(qr_session),
                 step_id="scan_qr",
+                text="scan_qr",
                 image=_qr_data_uri(qr),
                 expires_in=_QR_EXPIRES_IN,
             )

@@ -22,6 +22,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlaylistMatchPolicy,
     ProviderFeature,
+    ProviderType,
     SortField,
     StreamType,
 )
@@ -54,6 +55,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import (
+    CUSTOM_IMAGES_DIRNAME,
     EXTERNAL_ID_PROVIDER,
     GENRE_ICONS_DIR_NAME,
     MASS_LOGO,
@@ -79,6 +81,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import get_cu
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.compare import (
     TrackMatchConfidence,
+    compare_strings,
     compare_track_evidence,
     match_policy_minimum_confidence,
 )
@@ -117,11 +120,13 @@ from .constants import (
     CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS_HIDDEN,
     CONF_ENTRY_LIBRARY_SYNC_RADIOS_HIDDEN,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS_HIDDEN,
+    CONF_KEY_ALBUM_YEARS_FILLED,
     CONF_KEY_RADIOS,
     CONF_KEY_TRACKS,
     DYNAMIC_BUILTIN_PLAYLISTS,
     INFINITE_MIX,
     INFINITE_MIX_FAVORITES,
+    MIN_SONG_DURATION_SECONDS,
     RANDOM_ALBUM,
     RANDOM_ARTIST,
     RANDOM_TRACKS,
@@ -834,9 +839,9 @@ class BuiltinProvider(MusicProvider):
         """
         Parse a plain URL to a Track, Radio, or SoundEffect item.
 
-        Without an explicitly requested media type, a URL carrying no music tags resolves to
-        a sound effect: a notification or TTS clip is a one-off, not music to build a queue
-        around.
+        Without an explicitly requested media type, a URL resolves to a sound effect when it is
+        shorter than 30 seconds or lacks an artist, title or album tag: a notification or TTS
+        clip is a one-off, not music to build a queue around.
         """
         media_info = await self._get_media_info(url, force_refresh)
         is_radio = media_info.get("icyname") or not media_info.duration
@@ -855,9 +860,7 @@ class BuiltinProvider(MusicProvider):
         }
         media_item: Track | Radio | SoundEffect
         if requested_media_type == MediaType.SOUND_EFFECT or (
-            requested_media_type == MediaType.UNKNOWN
-            and not is_radio
-            and not _has_music_tags(media_info)
+            requested_media_type == MediaType.UNKNOWN and not is_radio and not _is_song(media_info)
         ):
             media_item = SoundEffect(
                 item_id=url,
@@ -912,9 +915,10 @@ class BuiltinProvider(MusicProvider):
         """
         Resolve an image from an image path.
 
-        Returns the file path of a bundled image, a remote URL / data URI as is, or a
-        bundled provider asset inside our own package directory. Any other local path is
-        user-supplied and refused: it would let the image route read an arbitrary server file.
+        Returns the file path of a bundled image, the raw bytes of a custom uploaded image,
+        a remote URL / data URI as is, or a bundled provider asset inside our own package
+        directory. Any other local path is user-supplied and refused: it would let the image
+        route read an arbitrary server file.
         """
         if path == "logo.png":
             return MASS_LOGO
@@ -928,6 +932,15 @@ class BuiltinProvider(MusicProvider):
             if not is_safe_path(icon_name, str(icons_base)):
                 raise FileNotFoundError(f"Invalid genre icon reference: {path}")
             return str(icons_base.joinpath(icon_name))
+        if path.startswith(f"{CUSTOM_IMAGES_DIRNAME}/"):
+            file_name = path[len(CUSTOM_IMAGES_DIRNAME) + 1 :]
+            images_base = os.path.join(self.mass.storage_path, CUSTOM_IMAGES_DIRNAME)
+            if not is_safe_path(file_name, images_base):
+                raise FileNotFoundError(f"Invalid custom image reference: {path}")
+            # return raw bytes (instead of the local path) so the format is not
+            # restricted by the extension allowlist of the local file handling
+            async with aiofiles.open(os.path.join(images_base, file_name), "rb") as imgfile:
+                return cast("bytes", await imgfile.read())
         if path.startswith(REMOTE_IMAGE_PREFIXES):
             return path
         # bundled provider assets (e.g. the AI Radio cover) are local files served through
@@ -1916,11 +1929,13 @@ class BuiltinProvider(MusicProvider):
         if media_type == MediaType.SOUND_EFFECT:
             return media_item
         media_controller = self.mass.music.get_controller(media_type)
-        for prov_info in item.providers:
+        # the entry's own instances first: another instance of the domain can hold
+        # a different track under the same item id
+        lookups = [(p.item_id, p.instance_id) for p in item.providers if p.instance_id]
+        lookups += [(p.item_id, p.domain) for p in item.providers]
+        for item_id, prov_ref in lookups:
             try:
-                library_item = await media_controller.get_library_item_by_prov_id(
-                    prov_info.item_id, prov_info.domain
-                )
+                library_item = await media_controller.get_library_item_by_prov_id(item_id, prov_ref)
                 if library_item is not None:
                     return library_item
             except InvalidDataError, KeyError, NotImplementedError:
@@ -1941,6 +1956,14 @@ class BuiltinProvider(MusicProvider):
             cache_checksum = str(stat.st_mtime_ns)
         except OSError:
             cache_checksum = "0"
+        # entries resolve against the music sources that are up, so a source loading or
+        # going down builds the page again
+        music_sources = sorted(
+            prov.instance_id
+            for prov in self.mass.providers
+            if prov.type == ProviderType.MUSIC and prov.available
+        )
+        cache_checksum = f"{cache_checksum}|{','.join(music_sources)}"
 
         cache_key = f"playlist_tracks.{prov_playlist_id}.{page}"
         cached = await self.mass.cache.get(
@@ -2043,8 +2066,11 @@ class BuiltinProvider(MusicProvider):
         install from rewriting every playlist.
         """
         # fix user playlists that have unresolved URIs, or entries whose
-        # manually set name or artwork was lost, by re-saving them with enriched metadata
+        # manually set name or artwork was lost, by re-saving them with enriched metadata;
+        # track entries without an album year get it from the library, in one clean run only:
+        # an entry whose track is not in the library would be looked up again on every start
         errors = 0
+        fill_album_years = not self.mass.config.get(CONF_KEY_ALBUM_YEARS_FILLED, False)
         # built once: a lookup per entry would rescan the entire config list each time
         stored_by_media_type = {
             MediaType.RADIO.value: {
@@ -2088,6 +2114,8 @@ class BuiltinProvider(MusicProvider):
                     if not unresolved and not self._stored_details_differ(
                         item, stored_by_media_type
                     ):
+                        if fill_album_years and await self._fill_album_year(item):
+                            has_changes = True
                         continue
                     self.logger.debug(
                         "Found %s entry in playlist '%s': %s",
@@ -2149,10 +2177,45 @@ class BuiltinProvider(MusicProvider):
             if errors > 25:
                 raise RuntimeError("Too many errors during playlist migration")
         self.logger.info("Playlist migration completed with %d errors", errors)
+        if errors == 0 and fill_album_years:
+            self.mass.config.set(CONF_KEY_ALBUM_YEARS_FILLED, True)
         # if there were no errors, we can safely unregister the migration task
         if errors == 0 and (current_task_id := get_current_task_id()):
             # defer unregistering the scheduled task to avoid cancelling the current task
             self.mass.call_later(0, self.mass.tasks.unregister_scheduled_task, current_task_id)
+
+    async def _fill_album_year(self, item: PlaylistItem) -> bool:
+        """
+        Add the album year from the library to a track entry that has none.
+
+        :param item: The playlist entry, updated in place.
+        :return: True when the entry was updated.
+        """
+        metadata = item.metadata
+        if (
+            not metadata
+            or not item.album
+            or metadata.get("album_year")
+            or metadata.get("media_type", MediaType.TRACK.value) != MediaType.TRACK.value
+        ):
+            return False
+        # the entry's own instances first: another instance of the domain can hold
+        # a different track under the same item id
+        lookups = [(p.item_id, p.instance_id) for p in item.providers if p.instance_id]
+        lookups += [(p.item_id, p.domain) for p in item.providers]
+        for item_id, prov_ref in lookups:
+            if not item_id:
+                continue
+            track = await self.mass.music.tracks.get_library_item_by_prov_id(item_id, prov_ref)
+            if track is None:
+                continue
+            album = track.album
+            # a track can be on several albums: only take the year of the stored one
+            if album and album.year and compare_strings(album.name, item.album.name, strict=False):
+                metadata["album_year"] = str(album.year)
+                return True
+            return False
+        return False
 
 
 def _is_orphaned_entry_path(path: str) -> bool:
@@ -2162,13 +2225,16 @@ def _is_orphaned_entry_path(path: str) -> bool:
     return not any(sep in path for sep in ("/", "\\", ":"))
 
 
-def _has_music_tags(media_info: AudioTags) -> bool:
-    """Return True if the stream carries the tags a music file is expected to have."""
-    # notification and TTS clips are untagged, which is what tells them apart from a music
-    # file someone plays by URL. The artists/album properties fall back to the filename, so
-    # the raw tags are what has to be checked here.
-    return any(
-        media_info.get(tag) for tag in ("artist", "artists", "albumartist", "albumartists", "album")
+def _is_song(media_info: AudioTags) -> bool:
+    """Return True if the stream is as long and as fully tagged as a song."""
+    # notification and TTS clips are short or untagged, which is what tells them apart from a
+    # music file someone plays by URL. The title/artists/album properties fall back to the
+    # filename, so the raw tags are what has to be checked here.
+    return (
+        (media_info.duration or 0) >= MIN_SONG_DURATION_SECONDS
+        and bool(media_info.get("title"))
+        and bool(media_info.get("album"))
+        and any(media_info.get(tag) for tag in ("artist", "artists", "albumartist", "albumartists"))
     )
 
 

@@ -195,13 +195,20 @@ async def test_streamer_ends_once_clients_played_the_buffered_audio(
 ) -> None:
     """A short clip is not cut off by switching the group away while clients still play it."""
     stream = _clip_stream(fake_provider, seconds=0.5)
+    loop = asyncio.get_running_loop()
 
-    with patch("music_assistant.providers.snapcast.ma_stream.FFMpeg", _ConsumingFFMpeg):
-        task = asyncio.ensure_future(stream._streamer_task_impl())
-        # played out after 0.5 s buffer + 0.5 s clip
-        await asyncio.sleep(0.7)
-        assert not task.done()
-        await asyncio.wait_for(task, 1)
+    with (
+        patch("music_assistant.providers.snapcast.ma_stream.FFMpeg", _ConsumingFFMpeg),
+        patch("music_assistant.providers.snapcast.ma_stream.time") as clock,
+    ):
+        # a stopped clock leaves the clients the whole clip to play when FFmpeg exits
+        clock.time.return_value = 1000.0
+        started = loop.time()
+        await stream._streamer_task_impl()
+
+    # played out after 0.5 s buffer + 0.5 s clip
+    assert stream._played_out_at == 1001.0
+    assert loop.time() - started >= 0.9
 
 
 @pytest.mark.asyncio

@@ -9,7 +9,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS
+from music_assistant.constants import (
+    DB_TABLE_ARTISTS,
+    DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_TRACK_ARTISTS,
+)
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.constants import AA_TABLE_ANALYSIS, AA_TABLE_FAILURES
 from music_assistant.helpers.database import DatabaseConnection
@@ -37,9 +41,11 @@ async def real_db(tmp_path: pathlib.Path) -> AsyncGenerator[DatabaseConnection]:
     db = DatabaseConnection(str(tmp_path / "test.db"))
     await db.setup()
     await db.execute(
-        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}("
+        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS}(item_id INTEGER, "
         "provider_item_id TEXT, provider_instance TEXT, provider_domain TEXT, media_type TEXT)"
     )
+    await db.execute(f"CREATE TABLE {DB_TABLE_ARTISTS}(item_id INTEGER PRIMARY KEY, name TEXT)")
+    await db.execute(f"CREATE TABLE {DB_TABLE_TRACK_ARTISTS}(track_id INTEGER, artist_id INTEGER)")
     await db.commit()
     yield db
     await db.close()

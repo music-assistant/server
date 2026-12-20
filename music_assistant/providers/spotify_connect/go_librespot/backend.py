@@ -15,7 +15,7 @@ import os
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.enums import ContentType, StreamType
 from music_assistant_models.media_items import AudioFormat
@@ -65,6 +65,23 @@ STREAM_READ_CHUNK = 16384
 # Port range the go-librespot API server binds to (loopback only, one per instance).
 API_PORT_RANGE_START = 38800
 API_PORT_RANGE_END = 38900
+
+# Daemon log markers of Spotify refusing go-librespot, with the warning to log (%s = device name).
+SPOTIFY_REFUSAL_WARNINGS: Final[dict[str, str]] = {
+    # login5 refused the zeroconf or the persisted credentials
+    "INVALID_CREDENTIALS": (
+        "Spotify refused the login on Spotify Connect device '%s'. Spotify is phasing out the "
+        "go-librespot playback engine: reconfigure the Spotify Connect plugin and switch its "
+        "playback engine to Spotify Soloist."
+    ),
+    # the audio key of a track was refused
+    "failed retrieving aes key": (
+        "Spotify refused to play a track on Spotify Connect device '%s'. Spotify is phasing out "
+        "the go-librespot playback engine and only lets accounts that used it in the past year "
+        "play on it: if no track plays, reconfigure the Spotify Connect plugin and switch its "
+        "playback engine to Spotify Soloist."
+    ),
+}
 
 
 class GoLibrespotBackend(SpotifyConnectBackend):
@@ -120,6 +137,8 @@ class GoLibrespotBackend(SpotifyConnectBackend):
         self._events_task: asyncio.Task[None] | None = None
         self._proc: AsyncProcess | None = None
         self._restart_error_count = 0
+        self._session_active: bool = False
+        self._warned_refusals: set[str] = set()
         # _audio_format is the original Spotify source codec (Ogg Vorbis at the
         # configured tier's bitrate), advertised to clients for display.
         # _decoded_audio_format is the raw PCM go-librespot actually writes to its
@@ -216,7 +235,13 @@ class GoLibrespotBackend(SpotifyConnectBackend):
     async def deactivate(self) -> None:
         """Release this device as the active Spotify Connect device."""
         assert self._client is not None
-        await self._client.stop()
+        # go-librespot handles a stop only between two writes of its audio, and once
+        # nothing reads the pipe it hangs in such a write: keep reading until it stopped
+        discard_task = self.mass.create_task(self._discard_audio())
+        try:
+            await self._client.stop()
+        finally:
+            discard_task.cancel()
 
     async def next(self) -> None:
         """Skip to the next track."""
@@ -275,8 +300,8 @@ class GoLibrespotBackend(SpotifyConnectBackend):
             # external_volume: don't let go-librespot attenuate the PCM — MA / the
             # target player owns the actual volume. We still receive 'volume'
             # events and push volume back so the Spotify app slider stays in sync.
-            # No initial_volume: go-librespot ignores it with external_volume set;
-            # the provider pushes the player's volume instead.
+            # No initial_volume: the provider pushes the player's volume once a
+            # session starts.
             "external_volume": True,
             "volume_steps": VOLUME_STEPS,
             # normalisation is applied by go-librespot itself (-14 LUFS target);
@@ -338,9 +363,10 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 self.logger.info("Started Spotify Connect background daemon [%s]", self.name)
                 async for line in proc.iter_stderr():
                     self.logger.debug("[%s] %s", self.name, line)
+                    self._warn_on_spotify_refusal(line)
             except asyncio.CancelledError:
                 raise
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - any daemon failure leads to a restart
                 self.logger.warning("go-librespot daemon error [%s]: %s", self.name, err)
             finally:
                 if proc:
@@ -349,6 +375,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 # provider so a dead/restarting daemon isn't treated as active and
                 # controllable; a fresh 'active' event re-establishes it on reconnect.
                 self._proc = None
+                self._session_active = False
                 try:
                     await self._event_callback(BackendEvent(BackendEventType.CONNECTION_LOST))
                 except Exception:
@@ -383,7 +410,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 await self._client.listen_events(self._handle_event)
             except asyncio.CancelledError:
                 raise
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - any drop is retried
                 self.logger.debug("go-librespot events websocket dropped: %s", err)
             if not self._stop_called:
                 await asyncio.sleep(2)
@@ -391,7 +418,29 @@ class GoLibrespotBackend(SpotifyConnectBackend):
     async def _handle_event(self, event_type: str, data: dict[str, Any]) -> None:
         """Translate a single go-librespot websocket event and emit it normalized."""
         self.logger.debug("Received event [%s]: %s %s", self.name, event_type, data)
-        await self._event_callback(self._translate_event(event_type, data))
+        if event_type == "playing" and not self._session_active:
+            # go-librespot only reports 'active' for a transfer, while a play request
+            # (ours, or one through the Spotify Web API) makes it the active device as well
+            await self._event_callback(BackendEvent(BackendEventType.SESSION_ACTIVE))
+        if event_type in ("active", "playing"):
+            self._session_active = True
+        elif event_type == "inactive":
+            self._session_active = False
+        event = self._translate_event(event_type, data)
+        if event.type is BackendEventType.CONNECTION_LOST:
+            # go-librespot gave up reconnecting and logs in again by itself, without an 'inactive'
+            self.logger.warning(
+                "Spotify Connect background daemon lost its connection to Spotify [%s]", self.name
+            )
+            self._session_active = False
+        await self._event_callback(event)
+
+    async def _discard_audio(self) -> None:
+        """Read and drop the daemon's audio until it exits."""
+        if (read_chunk := self.get_audio_reader()) is None:
+            return
+        while await read_chunk():
+            pass
 
     def _translate_event(self, event_type: str, data: dict[str, Any]) -> BackendEvent:
         """Map a raw go-librespot event onto the normalized BackendEvent model."""
@@ -433,8 +482,8 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                     artist=artists[0] if artists else None,
                     album=data.get("album_name"),
                     image_url=data.get("album_cover_url"),
-                    duration=duration_ms // 1000 if duration_ms else None,
-                    position=int(data.get("position", 0)) // 1000,
+                    duration=duration_ms / 1000 if duration_ms else None,
+                    position=int(data.get("position", 0)) / 1000,
                 ),
             )
         if event_type == "seek":
@@ -442,7 +491,7 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 BackendEventType.POSITION,
                 context_uri=context_uri,
                 track_uri=track_uri,
-                position=int(data.get("position", 0)) // 1000,
+                position=int(data.get("position", 0)) / 1000,
             )
         if event_type == "volume" and data.get("value") is not None:
             # translate the daemon's 0..max scale to a 0-100 percentage
@@ -453,4 +502,21 @@ class GoLibrespotBackend(SpotifyConnectBackend):
                 track_uri=track_uri,
                 volume=int(int(data["value"]) / int(max_value) * 100),
             )
+        if event_type == "playback_error":
+            # stage 'session': the daemon lost its Spotify session for good
+            if data.get("stage") == "session":
+                return BackendEvent(BackendEventType.CONNECTION_LOST)
+            return BackendEvent(
+                BackendEventType.ERROR,
+                context_uri=context_uri,
+                track_uri=track_uri,
+                error=data.get("message"),
+            )
         return BackendEvent(BackendEventType.OTHER, context_uri=context_uri, track_uri=track_uri)
+
+    def _warn_on_spotify_refusal(self, line: str) -> None:
+        """Log a warning when a daemon log line shows Spotify refusing go-librespot, once per kind."""
+        for marker, warning in SPOTIFY_REFUSAL_WARNINGS.items():
+            if marker in line and marker not in self._warned_refusals:
+                self._warned_refusals.add(marker)
+                self.logger.warning(warning, self._publish_name)

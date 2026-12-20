@@ -1,4 +1,4 @@
-"""HTTP client for the BookOrbit API (JWT access token + refresh cookie)."""
+"""HTTP client for the BookOrbit API (API key or JWT access token + refresh cookie)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import (
+    ClientError,
     ClientResponse,
     ClientResponseError,
     ClientSession,
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 REFRESH_COOKIE = "refresh_token"
+ERROR_CODE_API_KEY_READ_ONLY = "API_KEY_READ_ONLY"
 QUERY_PAGE_SIZE = 100
 QUERY_MAX_PAGES = 1000  # safety bound against a server that ignores paging
 _ITEM_KEYS = ("items", "content", "data", "books", "results")
@@ -40,17 +42,22 @@ class BookOrbitIncompleteError(Exception):
     """Raised when pagination hits the safety bound before the full result set."""
 
 
+class BookOrbitReadOnlyKeyError(Exception):
+    """Raised when BookOrbit rejects a write because the API key is read-only."""
+
+
 class BookOrbitClient:
     """Async client for the BookOrbit ``/api/v1`` endpoints."""
 
     def __init__(
         self,
         base_url: str,
-        username: str,
-        password: str,
+        username: str = "",
+        password: str = "",
         verify_ssl: bool = True,
         session: ClientSession | None = None,
         *,
+        api_key: str | None = None,
         owns_session: bool | None = None,
         mass: MusicAssistant | None = None,
     ) -> None:
@@ -58,10 +65,12 @@ class BookOrbitClient:
         Initialize the client.
 
         :param base_url: BookOrbit server URL.
-        :param username: Login username.
-        :param password: Login password.
+        :param username: Login username (used when ``api_key`` is not set).
+        :param password: Login password (used when ``api_key`` is not set).
         :param verify_ssl: Whether to verify TLS certificates.
         :param session: Optional HTTP session; when omitted one is created on first use.
+        :param api_key: Optional BookOrbit API key (v3.8+); takes precedence over
+            username/password login when set.
         :param owns_session: Whether :meth:`close` should close ``session`` (default: own
             when ``session`` is omitted).
         :param mass: Music Assistant instance used to build an owned MA HTTP session.
@@ -72,6 +81,8 @@ class BookOrbitClient:
         self.base_url = normalize_base_url(base_url)
         self.username = username
         self.password = password
+        normalized_api_key = api_key.strip() if isinstance(api_key, str) else ""
+        self.api_key: str | None = normalized_api_key or None
         self.verify_ssl = verify_ssl
         self.access_token: str | None = None
         self.refresh_token: str | None = None
@@ -102,29 +113,36 @@ class BookOrbitClient:
             await self._session.close()
 
     async def login(self) -> None:
-        """Log in with username/password and store access token and refresh cookie."""
+        """Authenticate via API key verification or username/password login."""
         async with self._auth_lock:
-            await self._login()
+            if self.api_key:
+                await self._verify_api_key()
+            else:
+                await self._login()
 
     async def refresh(self) -> bool:
         """Refresh the access token using the refresh cookie."""
+        if self.api_key:
+            return False
         async with self._auth_lock:
             return await self._refresh()
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
         """
-        Make an authenticated request, refreshing once on HTTP 401.
+        Make an authenticated request, refreshing once on HTTP 401 when using JWT auth.
 
         :param method: HTTP method.
         :param path: Absolute path or URL under the BookOrbit API.
         :returns: Parsed JSON, response bytes, or ``None``.
-        :raises LoginFailed: If authentication still fails after retry.
+        :raises LoginFailed: If authentication fails or is rejected after retry.
         """
         await self._ensure_token()
         token = self.access_token
         status, data = await self._send(method, path, **kwargs)
         if status != 401:
             return data
+        if self.api_key:
+            raise LoginFailed(f"{method} {path}: HTTP 401 (API key rejected)")
         await self._reauthenticate(token)
         status, data = await self._send(method, path, **kwargs)
         if status == 401:
@@ -327,25 +345,52 @@ class BookOrbitClient:
             if resp.status != 401:
                 return resp
             resp.release()
+            if self.api_key:
+                raise LoginFailed(
+                    f"audiobook {book_id} asset {asset_id}: HTTP 401 (API key rejected)"
+                )
             if attempt == 0:
                 await self._reauthenticate(token)
         raise LoginFailed(f"audiobook {book_id} asset {asset_id}: HTTP 401 after re-authentication")
 
     async def _ensure_token(self) -> None:
-        """Ensure an access token is available before a request."""
-        if self.access_token:
+        """Ensure an API key or access token is available before a request."""
+        if self.api_key or self.access_token:
             return
         async with self._auth_lock:
-            if not self.access_token:
+            if not self.api_key and not self.access_token:
                 await self._login()
 
     async def _reauthenticate(self, rejected_token: str | None) -> None:
         """Replace a rejected access token via refresh or login."""
+        if self.api_key:
+            raise LoginFailed("BookOrbit API key rejected")
         async with self._auth_lock:
             if self.access_token and self.access_token != rejected_token:
                 return
             if not await self._refresh():
                 await self._login()
+
+    async def _verify_api_key(self) -> None:
+        """Verify the configured API key against ``GET /api/v1/auth/me``."""
+        async with self.session.get(
+            self._url(f"{API_PREFIX}/auth/me"),
+            headers=self._headers(),
+            ssl=self.verify_ssl,
+        ) as resp:
+            # Only credential failures are permanent; 429/5xx must stay retryable.
+            if resp.status in {401, 403}:
+                raise LoginFailed(f"BookOrbit API key authentication failed: HTTP {resp.status}")
+            if resp.status >= 400:
+                raise ClientResponseError(
+                    resp.request_info,
+                    resp.history,
+                    status=resp.status,
+                    message=f"BookOrbit API key verification failed: HTTP {resp.status}",
+                )
+            data = await resp.json()
+            if not isinstance(data, dict) or not data:
+                raise LoginFailed("BookOrbit auth/me returned an invalid response")
 
     async def _login(self) -> None:
         """Perform username/password login and capture tokens."""
@@ -422,10 +467,11 @@ class BookOrbitClient:
             self.refresh_token = morsel.value
 
     def _headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
-        """Build request headers including the bearer token when available."""
+        """Build request headers including the API key or bearer token when available."""
         headers: dict[str, str] = dict(extra or {})
-        if self.access_token:
-            headers["Authorization"] = f"Bearer {self.access_token}"
+        token = self.api_key or self.access_token
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         return headers
 
     async def _send(self, method: str, path: str, **kwargs: Any) -> tuple[int, Any]:
@@ -438,6 +484,15 @@ class BookOrbitClient:
             if status in {401, 204}:
                 return status, None
             if status >= 400:
+                if (
+                    status == 403
+                    and self.api_key
+                    and method.upper() not in {"GET", "HEAD", "OPTIONS"}
+                    and await self._response_error_code(resp) == ERROR_CODE_API_KEY_READ_ONLY
+                ):
+                    raise BookOrbitReadOnlyKeyError(
+                        f"{method} {path}: HTTP 403 ({ERROR_CODE_API_KEY_READ_ONLY})"
+                    )
                 raise ClientResponseError(
                     resp.request_info,
                     resp.history,
@@ -503,6 +558,21 @@ class BookOrbitClient:
                 f"BookOrbit {what} exceeded {QUERY_MAX_PAGES} pages ({len(items)} items collected)."
             )
         return items
+
+    @staticmethod
+    async def _response_error_code(resp: ClientResponse) -> str | None:
+        """Return BookOrbit's JSON ``errorCode`` field from an error response, if present."""
+        if "json" not in (resp.content_type or ""):
+            return None
+        try:
+            payload = await resp.json()
+        except ClientError, ValueError:
+            return None
+        if isinstance(payload, dict):
+            error_code = payload.get("errorCode")
+            if isinstance(error_code, str):
+                return error_code
+        return None
 
     @staticmethod
     def _build_query(page: int) -> dict[str, Any]:

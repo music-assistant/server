@@ -11,6 +11,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
@@ -44,7 +45,7 @@ def _item(item_id: str, media_type: MediaType) -> QueueItem:
 
 def _controller(items: list[QueueItem]) -> tuple[PlayerQueuesController, PlayerQueue, Mock]:
     """Build a bare controller with one queue holding the given items."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=len(items)
     )

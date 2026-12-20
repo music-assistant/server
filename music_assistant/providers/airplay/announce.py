@@ -4,7 +4,7 @@ Native AirPlay announcement orchestration.
 The cliairplay binary mixes a raw-PCM clip over the outgoing music with the music
 ducked underneath - no flush, no re-anchor, the group timeline stays untouched. This
 module renders the shared announcement clip once per member stdin format, arms every
-member of the live session at one shared audible instant and tracks the per-member
+member the announcement targets at one shared audible instant and tracks the per-member
 outcome. Native announcements are only offered while there is live playback to mix
 into; without it the player controller plays the announcement its own way.
 
@@ -14,17 +14,16 @@ being said yet. That is where the announcement volume is raised, and the trailin
 silence is where it is put back - neither change is ever heard on the music itself.
 
 Targeting semantics: a player addressed individually announces alone - over its own
-ducked copy of the group's music, while the other rooms play on untouched - whenever
-a group ENTITY exists as the whole-group handle (a syncgroup member, even the one
-leading the underlying session). Only an ad-hoc sync leader, which has no entity
-above it, represents its whole group, exactly like playing media to it does.
+ducked copy of the group's music, while the other rooms play on untouched - also when
+it leads the session, ad hoc or under a group entity. Only a group ENTITY (e.g. a
+syncgroup) is the whole-group handle.
 
 A group-entity announcement is forwarded by the player controller to every member
 concurrently; each call arms its own member and they share one audible instant via
 the provider's announce-plan registry, so every room renders the clip in sync.
-Members of a Sendspin GROUP of bridged players each compute their own instant, so a
-group announcement there can be offset by tens of ms across rooms; cross-player
-plan sharing for that case is future work.
+A Sendspin-bridged player plays without a stream session to line up in, so it offers
+no coordinated start here: the announcement of its group is mixed into the audio of
+its Sendspin session instead, and only one addressed on its own announces this way.
 """
 
 from __future__ import annotations
@@ -39,13 +38,19 @@ from typing import TYPE_CHECKING, cast
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import PlayerCommandFailed
 
+from music_assistant.helpers.announcements import (
+    announcement_volume_around_clip,
+    announcement_volume_levels,
+    restore_announcement_volume,
+    shared_announcement_instant,
+)
+
 from .constants import (
     AIRPLAY_ANNOUNCE_AT_MARGIN_MS,
     AIRPLAY_ANNOUNCE_DONE_TIMEOUT_MS,
     AIRPLAY_ANNOUNCE_DUCK_DB,
     AIRPLAY_ANNOUNCE_DUCK_LEAD_S,
     AIRPLAY_ANNOUNCE_DUCK_TAIL_S,
-    AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS,
     AIRPLAY_ANNOUNCE_STARTED_TIMEOUT_MS,
     AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS,
     AIRPLAY_ANNOUNCE_VOLUME_RESTORE_PAD_MS,
@@ -68,13 +73,14 @@ if TYPE_CHECKING:
     from .player import AirPlayPlayer
     from .provider import AirPlayProvider
     from .stream import AirPlayStream
+    from .stream_session import AirPlayStreamSession
 
 
 async def play_announcement(
     player: AirPlayPlayer, announcement: PlayerMedia, volume_level: int | None
 ) -> None:
     """
-    Play an announcement on the player (and, for an ad-hoc leader, its members).
+    Play an announcement on the player alone, also when it leads others.
 
     The clip is mixed over the live playing session without interrupting it. A
     group-entity announcement is forwarded per member by the controller; the
@@ -96,6 +102,16 @@ async def play_announcement(
         await _run_announcement(player, render, volume_level)
     finally:
         await renderer.release(render)
+
+
+def announce_session(player: AirPlayPlayer) -> AirPlayStreamSession | None:
+    """
+    Return the stream session an announcement on the player lines up in, None without one.
+
+    :param player: The player the announcement targets.
+    """
+    # a set plays in the session of its speakers
+    return player.session or (player.stream.session if player.stream else None)
 
 
 async def _run_announcement(
@@ -300,9 +316,9 @@ def _live_members(player: AirPlayPlayer) -> list[AirPlayPlayer]:
     """
     Return the members a live announcement targets, or [] without live playback.
 
-    A synced member announced individually is just itself; a session leader
-    covers every member of its session. Only a PLAYING session can mix a clip -
-    a parked (paused) or idle player has no live timeline to mix into.
+    That is the player itself (a set: its speakers), also when it leads the
+    session. Only a PLAYING session can mix a clip - a parked (paused) or idle
+    player has no live timeline to mix into.
     """
     if not player.has_live_audio:
         return []
@@ -312,31 +328,15 @@ def _live_members(player: AirPlayPlayer) -> list[AirPlayPlayer]:
         for endpoint in player.endpoints
         if endpoint.stream is not None and endpoint.stream.running and endpoint.stream.connected
     ]
-    if player.synced_to:
+    if player.synced_to or player.session is not None:
         return own_members
-    if (session := player.session) is None:
-        # A Sendspin-bridged player plays without a stream session, but its
-        # streams are regular AirPlayStreams the clip mixes into (its own members only).
-        provider = cast("AirPlayProvider", player.provider)
-        bridge = provider.bridge_manager.get_bridge(player.protocol_id)
-        if bridge is not None and bridge.owns_airplay_stream:
-            return own_members
-        return []
-    if _owning_group_entity(player):
-        # A group ENTITY (e.g. a syncgroup) owns this session, and that entity
-        # is the whole-group announcement handle: this player addressed
-        # individually announces alone, even as the session's sync leader.
+    # A Sendspin-bridged player plays without a stream session, but its
+    # streams are regular AirPlayStreams the clip mixes into (its own members only).
+    provider = cast("AirPlayProvider", player.provider)
+    bridge = provider.bridge_manager.get_bridge(player.protocol_id)
+    if bridge is not None and bridge.owns_airplay_stream:
         return own_members
-    # An ad-hoc leader has no entity above it, so it IS the group handle:
-    # announcing to it covers every member of its session that is heard.
-    return [
-        member
-        for member in session.sync_clients
-        if member.renders_audio
-        and member.stream is not None
-        and member.stream.running
-        and member.stream.connected
-    ]
+    return []
 
 
 def _resolve_announce_instant(
@@ -345,49 +345,41 @@ def _resolve_announce_instant(
     """
     Return the audible instant (unix ms) the announcement is armed for.
 
-    When the targets are only a part of a multi-member session (a group-entity
-    announcement is fanned out per member by the controller, each call arming
-    its own member), the instant is shared through the provider's plan
-    registry: the first call computes it from EVERY session member's span, the
-    concurrent sibling calls reuse it, and every room renders the clip in
-    sync. A call that arms its whole target set at once (ad-hoc leader, solo,
-    bridged) needs no plan.
+    A group-entity announcement is fanned out per member by the controller, each
+    call arming its own member. When such a call arms only a part of the
+    session, the instant is shared through the provider's plan registry: the
+    first call computes it from EVERY session member's span, the concurrent
+    sibling calls reuse it, and every room renders the clip in sync. Any other
+    call is timed on the members it arms alone.
 
     :param player: The player this call targets.
     :param members: The members this call arms.
     :param render_key: Identity of the announcement audio; instants are only
         ever shared between arms of the SAME announcement.
     """
-    # a set plays in the session of its speakers
-    session = player.session or (player.stream.session if player.stream else None)
+    group_entity = _owning_group_entity(player)
+    session = announce_session(player)
     session_members = (
         [member for member in session.sync_clients if member.renders_audio] if session else members
     )
-    if len(members) >= len(session_members):
+    if group_entity is None or len(members) >= len(session_members):
         return _shared_announce_instant(
             (member.stream for member in members if member.stream is not None),
             player.mass.timeline_clock,
         )
     provider = cast("AirPlayProvider", player.provider)
-    plans = provider._announce_plans
-    now_ms = int(cli_clock_time(player.mass.timeline_clock) * 1000)
-    # prune settled plans so the registry cannot grow with announcement history
-    for key in [key for key, at_ms in plans.items() if at_ms <= now_ms]:
-        del plans[key]
-    plan_key = (
-        _owning_group_entity(player) or player.synced_to or player.protocol_id,
+    return shared_announcement_instant(
+        provider._announce_plans,
+        group_entity,
         render_key,
+        int(cli_clock_time(player.mass.timeline_clock) * 1000),
+        # the instant must clear EVERY session member's span: the sibling calls of
+        # a group fan-out reuse it for their own members
+        lambda: _shared_announce_instant(
+            (member.stream for member in session_members if member.stream is not None),
+            player.mass.timeline_clock,
+        ),
     )
-    if (at_unix_ms := plans.get(plan_key)) is not None:
-        return at_unix_ms
-    # the instant must clear EVERY session member's span: the sibling calls of
-    # a group fan-out reuse it for their own members
-    at_unix_ms = _shared_announce_instant(
-        (member.stream for member in session_members if member.stream is not None),
-        player.mass.timeline_clock,
-    )
-    plans[plan_key] = at_unix_ms
-    return at_unix_ms
 
 
 def _shared_announce_instant(streams: Iterable[AirPlayStream], clock: TimelineClock) -> int:
@@ -401,7 +393,7 @@ def _shared_announce_instant(streams: Iterable[AirPlayStream], clock: TimelineCl
     :param streams: The streams of the members that mix the clip.
     :param clock: The timeline clock of the server.
     """
-    max_span_ms = max(_member_span_ms(stream) for stream in streams)
+    max_span_ms = max(stream.delivery_lead_ms for stream in streams)
     return int(cli_clock_time(clock) * 1000) + max_span_ms + AIRPLAY_ANNOUNCE_AT_MARGIN_MS
 
 
@@ -415,15 +407,6 @@ def _owning_group_entity(player: AirPlayPlayer) -> str | None:
     if player.player is None:
         return None
     return player.player.active_group
-
-
-def _member_span_ms(stream: AirPlayStream) -> int:
-    """Return how far a member's delivery head runs ahead of its audible position (ms)."""
-    if stream.warm_lead_ms > 0:
-        return stream.warm_lead_ms
-    if stream.latency_lead_ms > 0:
-        return stream.latency_lead_ms
-    return AIRPLAY_ANNOUNCE_FALLBACK_SPAN_MS
 
 
 def _volume_target(member: AirPlayPlayer) -> Player | None:
@@ -456,18 +439,13 @@ def _member_duck_db(member: AirPlayPlayer, volume_level: int | None) -> float:
     bed to ride up with the clip.
     """
     duck_db = float(AIRPLAY_ANNOUNCE_DUCK_DB)
-    if volume_level is None:
-        return duck_db
-    if (target := _volume_target(member)) is None:
-        return duck_db
-    if (prev_volume := target.volume_level) is None:
-        return duck_db
     # the levels are logical, and the volume limits configured on the target decide
     # what they land on: the device levels are what the rise is actually made of
-    scale = member.mass.players.scale_volume_to_device
-    bump_db = (
-        scale(target.player_id, volume_level) - scale(target.player_id, prev_volume)
-    ) * AIRPLAY_VOLUME_DB_PER_POINT
+    levels = announcement_volume_levels(member.mass, _volume_target(member), volume_level)
+    if levels is None:
+        return duck_db
+    prev_level, announce_level = levels
+    bump_db = (announce_level - prev_level) * AIRPLAY_VOLUME_DB_PER_POINT
     return min(0.0, max(-60.0, duck_db - bump_db))
 
 
@@ -494,43 +472,17 @@ async def _volume_around_clip(
     :param bumped: Mapping that tracks which players still need restoring.
     """
     clock = player.mass.timeline_clock
-    await _hold_until(lead_in_unix_ms + AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS, clock)
-    await _apply_announcement_volume(armed, volume_level, bumped)
-    await _hold_until(content_end_unix_ms + AIRPLAY_ANNOUNCE_VOLUME_RESTORE_PAD_MS, clock)
-    await _restore_announcement_volume(player, bumped)
-
-
-async def _apply_announcement_volume(
-    members: list[AirPlayPlayer], volume_level: int, bumped: dict[str, int]
-) -> None:
-    """
-    Put every member on the announcement volume.
-
-    :param members: The members playing the clip.
-    :param volume_level: The announcement volume level.
-    :param bumped: Mapping that is filled in-place with the previous level per player
-        id, so the caller restores exactly what was changed even if this call fails.
-    """
-    targets: list[Player] = []
-    for member in members:
-        if (target := _volume_target(member)) is None:
-            continue
-        prev_volume = target.volume_level
-        if prev_volume is None or prev_volume == volume_level or target.player_id in bumped:
-            continue
-        bumped[target.player_id] = prev_volume
-        targets.append(target)
-    # the command travels through the controller so it lands on the control that owns
-    # the output, on that control's own scale
-    results = await asyncio.gather(
-        *[target.mass.players.cmd_volume_set(target.player_id, volume_level) for target in targets],
-        return_exceptions=True,
+    await announcement_volume_around_clip(
+        player.mass,
+        # resolved when the volume is raised: a member can lose its player before that
+        (target for member in armed if (target := _volume_target(member)) is not None),
+        volume_level,
+        bumped,
+        lambda unix_ms: _hold_until(unix_ms, clock),
+        lead_in_unix_ms + AIRPLAY_ANNOUNCE_VOLUME_BUMP_DELAY_MS,
+        content_end_unix_ms + AIRPLAY_ANNOUNCE_VOLUME_RESTORE_PAD_MS,
+        player.logger,
     )
-    for target, result in zip(targets, results, strict=True):
-        if isinstance(result, BaseException):
-            target.logger.warning(
-                "Could not set the announcement volume on %s: %r", target.name, result
-            )
 
 
 async def _restore_announcement_volume(player: AirPlayPlayer, bumped: dict[str, int]) -> None:
@@ -543,15 +495,7 @@ async def _restore_announcement_volume(player: AirPlayPlayer, bumped: dict[str, 
     :param player: The player the announcement targets.
     :param bumped: The level each player carried before the announcement.
     """
-    for player_id in list(bumped):
-        try:
-            await player.mass.players.cmd_volume_set(player_id, bumped[player_id])
-        except Exception as err:  # noqa: BLE001 - a failing player must not stop restoring the others
-            player.logger.warning(
-                "Could not restore the volume of %s after the announcement: %r", player_id, err
-            )
-            continue
-        del bumped[player_id]
+    await restore_announcement_volume(player.mass, bumped, player.logger)
 
 
 async def _hold_until(unix_ms: float, clock: TimelineClock) -> None:

@@ -13,6 +13,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemImage,
     MediaItemLink,
+    Playlist,
     Podcast,
     PodcastEpisode,
     ProviderMapping,
@@ -173,8 +174,9 @@ def parse_track(
             name=str(track.get("albumName") or album_id),
             media_type=MediaType.ALBUM,
         )
-    if (explicit := track.get("explicitLyrics")) is not None:
-        mass_track.metadata.explicit = bool(explicit)
+    # iHeartRadio sends false for any track it has no label for, so only true is kept
+    if track.get("explicitLyrics"):
+        mass_track.metadata.explicit = True
     # a batch item calls the artwork imagePath, the catalog imageUrl
     if image := track.get("imagePath") or track.get("imageUrl"):
         mass_track.metadata.images = UniqueList([remote_image(str(image), instance_id)])
@@ -237,11 +239,45 @@ def parse_album(album: Mapping[str, Any], instance_id: str, domain: str) -> Albu
         mass_album.artists = UniqueList([artist])
     if (release_date := _as_epoch_seconds(album.get("releaseDate"))) is not None:
         mass_album.year = from_utc_timestamp(release_date).year
-    if (explicit := album.get("explicitLyrics")) is not None:
-        mass_album.metadata.explicit = bool(explicit)
+    # iHeartRadio sends false for any album it has no label for, so only true is kept
+    if album.get("explicitLyrics"):
+        mass_album.metadata.explicit = True
     if image := album.get("image"):
         mass_album.metadata.images = UniqueList([remote_image(str(image), instance_id)])
     return mass_album
+
+
+def parse_playlist(collection: Mapping[str, Any], instance_id: str, domain: str) -> Playlist | None:
+    """
+    Create a Playlist item from a collection payload.
+
+    Returns None when the payload carries no playlist or owner id.
+
+    :param collection: A playlist as returned by the collection endpoints.
+    :param instance_id: The provider instance id.
+    :param domain: The provider domain.
+    """
+    owner_id, collection_id = _as_id(collection.get("userId")), _as_id(collection.get("id"))
+    if not owner_id or not collection_id:
+        return None
+    item_id = playlist_item_id(owner_id, collection_id)
+    playlist = Playlist(
+        item_id=item_id,
+        provider=instance_id,
+        name=str(collection.get("name") or collection_id),
+        owner=str(collection.get("author") or ""),
+        # this provider does not change the tracks of a playlist
+        is_editable=False,
+        provider_mappings={
+            ProviderMapping(item_id=item_id, provider_domain=domain, provider_instance=instance_id)
+        },
+    )
+    urls = collection.get("urls")
+    if isinstance(urls, dict) and (image := urls.get("image")):
+        playlist.metadata.images = UniqueList([remote_image(str(image), instance_id)])
+    if description := collection.get("description"):
+        playlist.metadata.description = str(description)
+    return playlist
 
 
 def parse_podcast(podcast: Mapping[str, Any], instance_id: str, domain: str) -> Podcast | None:
@@ -348,10 +384,10 @@ def parse_now_playing(
     if not (title := now_playing.get("title")):
         return None
     duration = int(now_playing.get("trackDuration") or 0) or None
-    elapsed: int | None = None
+    elapsed: float | None = None
     if start_time := _as_epoch_seconds(now_playing.get("startTime")):
         # the payload only dates the track's start, so progress follows the wall clock
-        elapsed = max(0, int(time.time() - start_time))
+        elapsed = max(0, time.time() - start_time)
         if duration:
             elapsed = min(elapsed, duration)
     return StreamMetadata(
@@ -422,6 +458,19 @@ def split_artist_radio_item_id(item_id: str) -> str | None:
     """Return the seed artist id of an artist radio item id, None for a live station."""
     if item_id.startswith(ARTIST_RADIO_PREFIX):
         return item_id.removeprefix(ARTIST_RADIO_PREFIX) or None
+    return None
+
+
+def playlist_item_id(owner_id: str, collection_id: str) -> str:
+    """Build the MA item id of a playlist from its owner and its own id."""
+    return f"{owner_id}{ID_SEPARATOR}{collection_id}"
+
+
+def split_playlist_item_id(item_id: str) -> tuple[str, str] | None:
+    """Split a playlist item id back into its owner and its own id."""
+    owner_id, _, collection_id = item_id.partition(ID_SEPARATOR)
+    if owner_id and collection_id:
+        return owner_id, collection_id
     return None
 
 

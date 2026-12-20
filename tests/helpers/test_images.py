@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import struct
 import subprocess
 import time
+import zlib
 from base64 import b64encode
 from io import BytesIO
 from pathlib import Path
@@ -19,13 +21,18 @@ from aiohttp.client_exceptions import ClientError, ClientResponseError
 from aiohttp.test_utils import TestServer
 from multidict import CIMultiDict, CIMultiDictProxy
 from music_assistant_models.enums import ProviderIconVariant
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
-from PIL import Image
+from music_assistant_models.errors import (
+    InvalidDataError,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+)
+from PIL import Image, PngImagePlugin
 from yarl import URL
 
 from music_assistant.helpers import images
 from music_assistant.helpers.images import (
     _SOURCE_CACHE_TTL,
+    MAX_CUSTOM_IMAGE_BYTES,
     create_thumb_hash,
     detect_image_content_format,
     detect_provider_icons,
@@ -34,6 +41,7 @@ from music_assistant.helpers.images import (
     get_image_thumb_path,
     invalidate_cached_image,
     load_provider_icon,
+    validate_custom_image,
 )
 from music_assistant.models.metadata_provider import MetadataProvider
 from music_assistant.models.music_provider import MusicProvider
@@ -87,6 +95,16 @@ def _make_png_file(tmp_path: Path, name: str = "art.png") -> str:
     filepath = tmp_path / name
     filepath.write_bytes(_make_png_bytes())
     return str(filepath)
+
+
+def _make_png_with_oversized_iccp() -> bytes:
+    """Create a small PNG whose iCCP profile inflates past Pillow's chunk limit."""
+    png = _make_png_bytes(size=32)
+    payload = b"icc\0\0" + zlib.compress(b"\0" * (PngImagePlugin.MAX_TEXT_CHUNK + 1))
+    chunk = struct.pack(">I", len(payload)) + b"iCCP" + payload
+    chunk += struct.pack(">I", zlib.crc32(b"iCCP" + payload))
+    ihdr_end = 8 + 25  # PNG signature plus the IHDR chunk
+    return png[:ihdr_end] + chunk + png[ihdr_end:]
 
 
 def _make_jpeg_bytes(color: tuple[int, int, int] = (30, 30, 200), size: int = 400) -> bytes:
@@ -149,6 +167,22 @@ async def test_original_size_in_other_format_is_converted(
     result = await get_image_thumb(mass_minimal, str(jpeg_path), 0, "builtin", image_format="PNG")
 
     assert detect_image_content_format(result) == "png"
+
+
+@pytest.mark.parametrize("fault", ["oversized_iccp", "decompression_bomb"])
+async def test_undecodable_image_is_an_invalid_image(
+    mass_minimal: MusicAssistant, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """An image Pillow refuses to decode surfaces as a missing image, not as a crash."""
+    image_path = tmp_path / "logo.png"
+    if fault == "oversized_iccp":
+        image_path.write_bytes(_make_png_with_oversized_iccp())
+    else:
+        image_path.write_bytes(_make_png_bytes())
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1000)
+
+    with pytest.raises(FileNotFoundError, match="Invalid image"):
+        await get_image_thumb(mass_minimal, str(image_path), 256, "builtin")
 
 
 async def test_thumb_path_reuses_existing_cache_file(
@@ -961,3 +995,76 @@ async def test_detect_provider_icons_png_and_variants(tmp_path: Path) -> None:
 async def test_detect_provider_icons_none(tmp_path: Path) -> None:
     """Test detecting icons in an empty directory returns empty dict."""
     assert await detect_provider_icons(str(tmp_path)) == {}
+
+
+TRUNCATED_JPEG_FRACTION = 0.7
+
+
+def _raster_bytes(image_format: str) -> bytes:
+    """Return a minimal valid raster image in the given Pillow format."""
+    buf = BytesIO()
+    Image.new("RGB", (4, 4), "blue").save(buf, format=image_format)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("image_format", "expected_ext"),
+    [("PNG", "png"), ("JPEG", "jpg"), ("WEBP", "webp"), ("GIF", "gif"), ("BMP", "bmp")],
+)
+def test_validate_custom_image_accepts_raster(image_format: str, expected_ext: str) -> None:
+    """Any Pillow-decodable raster format validates and maps to its canonical extension."""
+    assert validate_custom_image(_raster_bytes(image_format)) == expected_ext
+
+
+def test_validate_custom_image_rejects_svg() -> None:
+    """SVG uploads are rejected with a clear error."""
+    with pytest.raises(InvalidDataError, match="SVG"):
+        validate_custom_image(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>")
+
+
+def test_validate_custom_image_rejects_garbage() -> None:
+    """Random bytes are not a valid image."""
+    with pytest.raises(InvalidDataError, match="not a supported image"):
+        validate_custom_image(b"certainly not an image")
+
+
+def test_validate_custom_image_rejects_oversized() -> None:
+    """Uploads over the byte limit are rejected before decoding."""
+    with pytest.raises(InvalidDataError, match="size limit"):
+        validate_custom_image(b"x" * (MAX_CUSTOM_IMAGE_BYTES + 1))
+
+
+def test_validate_custom_image_rejects_too_many_pixels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uploads with more pixels than the limit are rejected."""
+    monkeypatch.setattr(images, "MAX_CUSTOM_IMAGE_PIXELS", 10)
+    with pytest.raises(InvalidDataError, match="dimensions"):
+        validate_custom_image(_raster_bytes("PNG"))
+
+
+def test_validate_custom_image_rejects_truncated() -> None:
+    """A truncated raster file fails validation."""
+    with pytest.raises(InvalidDataError):
+        validate_custom_image(_raster_bytes("PNG")[:20])
+
+
+def test_validate_custom_image_accepts_mpo() -> None:
+    """Multi-picture JPEG (phone cameras) is accepted through the JPEG decoder."""
+    buf = BytesIO()
+    first = Image.new("RGB", (4, 4), "blue")
+    first.save(buf, "MPO", save_all=True, append_images=[Image.new("RGB", (4, 4), "red")])
+    assert validate_custom_image(buf.getvalue()) == "jpg"
+
+
+def test_validate_custom_image_rejects_unlisted_format() -> None:
+    """A valid image in a format outside the allowlist is rejected."""
+    with pytest.raises(InvalidDataError, match="not a supported image"):
+        validate_custom_image(_raster_bytes("TIFF"))
+
+
+def test_validate_custom_image_rejects_undecodable() -> None:
+    """A JPEG cut off inside its pixel data fails the full decode."""
+    buf = BytesIO()
+    Image.frombytes("RGB", (256, 256), os.urandom(256 * 256 * 3)).save(buf, format="JPEG")
+    data = buf.getvalue()
+    with pytest.raises(InvalidDataError, match="not a supported image"):
+        validate_custom_image(data[: int(len(data) * TRUNCATED_JPEG_FRACTION)])

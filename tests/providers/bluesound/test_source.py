@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import PlaybackState
-from pyblu.parse import parse_inputs
+from pyblu.parse import parse_inputs, parse_presets
 
 from music_assistant.providers.bluesound.const import PLAYER_SOURCE_MAP
 from music_assistant.providers.bluesound.player import BluesoundPlayer
@@ -45,16 +45,15 @@ def _player(input_id: str | None = None, service: str | None = "LocalMusic") -> 
 @pytest.mark.parametrize(
     ("input_id", "service", "expected"),
     [
-        (None, "LocalMusic", "LocalMusic"),
         (None, "UnknownService", "UnknownService"),
-        ("custom-input", "LocalMusic", "custom-input"),
+        ("custom-input", "UnknownService", "custom-input"),
         (None, None, "bluos_external"),
     ],
 )
 def test_external_source_has_stable_identifier(
     input_id: str | None, service: str | None, expected: str
 ) -> None:
-    """Library and unknown services must not create a source with a null identifier."""
+    """Unknown services must not create a source with a null identifier."""
     fake = _player(input_id, service)
 
     BluesoundPlayer._resolve_source(cast("BluesoundPlayer", fake))
@@ -75,6 +74,19 @@ def test_known_service_keeps_its_source(service: str) -> None:
 
     assert fake._attr_active_source == service
     assert fake._attr_source_list == [PLAYER_SOURCE_MAP[service]]
+
+
+def test_library_source_allows_next_previous_and_seek() -> None:
+    """Native library playback is named Library and keeps next, previous and seek."""
+    fake = _player()
+
+    BluesoundPlayer._resolve_source(cast("BluesoundPlayer", fake))
+
+    source = fake._attr_source_list[-1]
+    assert source.name == "Library"
+    assert source.passive is True
+    assert source.can_next_previous is True
+    assert source.can_seek is True
 
 
 def test_library_track_change_keeps_source_and_updates_metadata() -> None:
@@ -265,3 +277,14 @@ def test_a_playing_input_is_marked_as_input(name: str, is_input: bool) -> None:
     BluesoundPlayer._resolve_source(cast("BluesoundPlayer", fake))
 
     assert fake._attr_source_list[-1].is_input is is_input
+
+
+async def test_an_empty_preset_list_leaves_the_inputs_as_sources() -> None:
+    """The secondary of a stereo pair answers its presets with an empty body, which is no error."""
+    fake = MagicMock()
+    fake.client.presets = AsyncMock(side_effect=lambda **_: parse_presets(b""))
+    fake.client.inputs = AsyncMock(return_value=[MagicMock(url="Capture:hw:1", text="Optical")])
+
+    sources = await BluesoundPlayer._get_bluesound_sources(cast("BluesoundPlayer", fake))
+
+    assert [source.id for source in sources] == ["input-Capture:hw:1"]

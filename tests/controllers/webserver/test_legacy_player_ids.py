@@ -216,6 +216,30 @@ async def test_transfer_from_a_legacy_id_needs_access_to_its_player(
 
 
 @TRANSPORTS
+async def test_queue_selected_as_source_by_a_legacy_id_needs_access_to_its_player(
+    scenario: Scenario, transport: Transport
+) -> None:
+    """A user without access to a player cannot take its queue as a source, which moves it."""
+    kitchen = _kitchen(scenario)
+    bedroom = _bedroom(scenario)
+    user = await _user(scenario, bedroom)
+    await scenario.play(kitchen)
+    scenario.expect_log(f"does not have access to player {kitchen}")
+
+    reply = await _send(
+        scenario, transport, user, "players/cmd/select_source", player_id=bedroom, source=LEGACY_ID
+    )
+
+    assert reply.refused
+    assert _queue_items(scenario) == {kitchen: 1, bedroom: 0}
+    kitchen_state, bedroom_state = scenario.player(kitchen), scenario.player(bedroom)
+    assert kitchen_state is not None
+    assert bedroom_state is not None
+    assert kitchen_state.playback_state == PlaybackState.PLAYING
+    assert bedroom_state.active_source == scenario.mass.player_queues.queue_id_for(bedroom)
+
+
+@TRANSPORTS
 async def test_queue_selected_as_source_by_a_legacy_id_is_active_under_its_own_id(
     scenario: Scenario, transport: Transport
 ) -> None:
@@ -230,7 +254,7 @@ async def test_queue_selected_as_source_by_a_legacy_id_is_active_under_its_own_i
     assert not reply.refused
     kitchen_state = scenario.player(kitchen)
     assert kitchen_state is not None
-    assert kitchen_state.active_source == kitchen
+    assert kitchen_state.active_source == scenario.mass.player_queues.queue_id_for(kitchen)
 
 
 @TRANSPORTS

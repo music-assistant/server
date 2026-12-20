@@ -15,6 +15,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "sonos-1"
 PROVIDER = "audiobookshelf--1"
@@ -44,7 +45,7 @@ def _book() -> QueueItem:
 
 def _controller(item: QueueItem) -> PlayerQueuesController:
     """Build a bare controller holding the audiobook, with stream loading stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Sonos", available=True, items=1
@@ -86,6 +87,7 @@ def _player_reports(
         name="Sonos",
         available=True,
         playback_state=state,
+        fake_paused=False,
         corrected_elapsed_time=stream_elapsed,
         group_members=[],
     )
@@ -137,7 +139,13 @@ async def test_pause_keeps_the_last_played_position(
         )
         ctrl._queue_data["target"] = PlayerQueueData(queue=target)
         ctrl.mass.players.get_player = Mock(  # type: ignore[method-assign]
-            return_value=SimpleNamespace(type=PlayerType.PLAYER, active_group=None, synced_to=None)
+            return_value=SimpleNamespace(
+                type=PlayerType.PLAYER,
+                active_group=None,
+                synced_to=None,
+                active_source=None,
+                fake_paused=False,
+            )
         )
         ctrl.stop = AsyncMock()  # type: ignore[method-assign]
         ctrl.load = AsyncMock()  # type: ignore[method-assign]
@@ -145,4 +153,6 @@ async def test_pause_keeps_the_last_played_position(
         ctrl._clear = Mock()  # type: ignore[method-assign]
         ctrl._resolve_default_toggles = Mock()  # type: ignore[method-assign]
         await ctrl.transfer_queue(QUEUE_ID, "target", auto_play=False)
-        assert target.resume_pos == played_until
+        # the player "target" holds the queue of the book now
+        assert ctrl.queue_id_for("target") == QUEUE_ID
+        assert ctrl._queue_data[QUEUE_ID].queue.resume_pos == played_until

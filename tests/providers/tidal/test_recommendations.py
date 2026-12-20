@@ -230,6 +230,37 @@ async def test_manager_filters_out_video_modules(
     assert names == {"Playlists"}
 
 
+async def test_manager_enables_only_the_first_two_mix_rows(
+    recommendation_manager: TidalRecommendationManager,
+) -> None:
+    """Only Tidal's own mixes are on by default, at most the first two of them."""
+    parser = Mock()
+    parser.modules = [
+        {"title": "Popular Playlists", "type": "PLAYLIST_LIST"},
+        {"title": "My Daily Discovery", "type": "MIX_LIST"},
+        {"title": "New Albums", "type": "ALBUM_LIST"},
+        {"title": "My Mixes", "type": "MIX_LIST"},
+        {"title": "Radio Stations", "type": "MIX_LIST"},
+    ]
+    parser.get_module_items.return_value = (
+        [Mock(item_id="p1", name="P1")],
+        MediaType.PLAYLIST,
+    )
+
+    with patch.object(
+        recommendation_manager, "get_page_content", new_callable=AsyncMock
+    ) as mock_get_page:
+        mock_get_page.return_value = parser
+
+        recommendations = await recommendation_manager.get_recommendations()
+
+    assert len(recommendations) == 5
+    assert {r.name for r in recommendations if r.enabled_by_default} == {
+        "My Daily Discovery",
+        "My Mixes",
+    }
+
+
 async def test_manager_strips_at_symbol_when_multiple_instances(
     recommendation_manager: TidalRecommendationManager, provider_mock: Mock
 ) -> None:

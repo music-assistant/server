@@ -3,11 +3,12 @@ Tests for progress being frozen before the push stream is torn down (support#581
 
 Pausing a Sendspin group falls back to STOP, and group.stop() can only snapshot
 the live position while the group still has an active stream. See the ordering
-comment in SendspinPlayer.stop() for why cancelling the session first breaks it.
+comment in SendspinPlayer._stop_playback() for why cancelling the session first breaks it.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,6 +25,7 @@ def _player_mock() -> MagicMock:
     mock.playback_session.cancel = AsyncMock()
     mock.api.group.stop = AsyncMock()
     mock._metadata_update_pending.return_value = False
+    mock._stop_playback = partial(SendspinPlayer._stop_playback, mock)
     return mock
 
 

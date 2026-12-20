@@ -16,7 +16,7 @@ import random
 import time
 import urllib.parse
 from contextlib import aclosing, suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
@@ -120,6 +120,11 @@ class SnapcastMAStream:
     def source_id(self) -> str | None:
         """Return the source id this stream was created for."""
         return self._source_id
+
+    @property
+    def filter_settings_owner(self) -> str | None:
+        """Return the id of the player whose DSP settings this stream plays with."""
+        return self._filter_settings_owner
 
     @property
     def stream_id(self) -> str | None:
@@ -808,8 +813,8 @@ class SnapcastMAStream:
             mass=self._mass,
             queue_id=self._cntrl_queue_id,
             socket_path=socket_path,
-            streamserver_ip=str(self._mass.streams.publish_ip),
-            streamserver_port=cast("int", self._mass.streams.publish_port),
+            streamserver_ip=self._mass.streams.publish_ip,
+            streamserver_port=self._mass.streams.publish_port,
         )
         await socket_server.start()
         self._socket_server = socket_server

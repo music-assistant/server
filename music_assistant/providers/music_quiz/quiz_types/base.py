@@ -33,7 +33,6 @@ from music_assistant.constants import (
     VARIOUS_ARTISTS_MBID,
     VARIOUS_ARTISTS_NAME,
 )
-from music_assistant.controllers.music.constants import DYNAMIC_RADIO_DYNAMIC_TARGET
 from music_assistant.controllers.music.recency import RecencyWindows
 from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.datetime import utc
@@ -64,6 +63,7 @@ GENRE_TRACK_PAGE_SIZE = 100
 MAX_GENRE_TRACK_COUNT = 500
 MAX_SUGGESTION_COUNT = 12
 PLAYBACK_REPLACEMENT_RESERVE = 4
+MAX_SIMILAR_TRACK_COUNT = 50
 QUIZ_TRACK_RECENCY_SECONDS = 24 * 60 * 60
 MIN_RELEASE_YEAR = 1000
 RELEASE_YEAR_LOOKUP_BUDGET_SECONDS = 2.0
@@ -279,11 +279,12 @@ class QuizType(ABC):
             self._source_track_pool.pop(track_uri, None)
 
     async def _get_source_track_pool(self) -> dict[str, Track]:
-        """Return all configured source tracks keyed by URI, fetched once per game."""
+        """Return the source tracks this game may use keyed by URI, fetched once per game."""
         if self._source_track_pool is not None:
             return self._source_track_pool
         pool: dict[str, Track] = {}
         seeds: list[MediaItemType] = []
+        has_unshared_tracks = False
         for source_uri in self.config.source_uris:
             # skip individual unavailable sources so one bad source does not
             # abort a round that other sources can still populate
@@ -313,10 +314,21 @@ class QuizType(ABC):
                     continue
                 seeds.append(media_item)
                 async for track in self._iter_source_tracks(media_item):
-                    if track.uri:
+                    await asyncio.sleep(0)
+                    if not track.uri:
+                        continue
+                    if self._may_use_track(track):
                         pool[track.uri] = track
-            except Exception as err:
+                    else:
+                        has_unshared_tracks = True
+            except Exception as err:  # noqa: BLE001 - one bad source must not abort the round
                 LOGGER.warning("Could not load Music Quiz source %s: %s", source_uri, err)
+        if not pool and has_unshared_tracks:
+            raise InvalidDataError(
+                "None of the selected music is on a music source shared with everyone",
+                translation_key="music_quiz_sources_not_shared",
+                translation_owner=TRANSLATION_OWNER,
+            )
         if not pool:
             raise InvalidDataError(
                 "None of the configured sources could be loaded",
@@ -404,7 +416,7 @@ class QuizType(ABC):
             )
             return
         target_size = min(
-            DYNAMIC_RADIO_DYNAMIC_TARGET,
+            MAX_SIMILAR_TRACK_COUNT,
             max(
                 DYNAMIC_PLAYLIST_SAMPLE_SIZE,
                 self.config.round_count
@@ -430,7 +442,7 @@ class QuizType(ABC):
                 target_size=target_size,
                 preferred_provider_instances=preferred_provider_instances or None,
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - provider code, expansion is optional
             LOGGER.warning("Could not expand Music Quiz sources with similar music: %s", err)
             return
         if not similar_tracks:
@@ -438,10 +450,27 @@ class QuizType(ABC):
             return
         initial_pool_size = len(pool)
         for track in similar_tracks:
-            if isinstance(track, Track) and track.uri and track.available and track.is_playable:
+            if (
+                isinstance(track, Track)
+                and track.uri
+                and track.available
+                and track.is_playable
+                and self._may_use_track(track)
+            ):
                 pool.setdefault(track.uri, track)
         if len(pool) == initial_pool_size:
             LOGGER.debug("Radio playlists returned no new playable tracks for Music Quiz")
+
+    def _may_use_track(self, track: Track) -> bool:
+        """
+        Return whether a track may enter the source pool.
+
+        A quiz type that plays audio only takes tracks on a music source shared with everyone.
+
+        :param track: Candidate source track.
+        """
+        # the quiz plays for guests, as anonymous playback
+        return not self.uses_audio or self.mass.music.is_item_playable_for_user(track, None)
 
     def _recency_candidates(
         self,
@@ -480,10 +509,9 @@ class QuizType(ABC):
             The year is reported even when the track already carries that year or an earlier one,
             and is None when MusicBrainz knows no year or only an implausible one.
         """
-        musicbrainz = self.mass.get_provider("musicbrainz")
-        if musicbrainz is None:
+        provider = self.mass.metadata.musicbrainz
+        if provider is None:
             return track, None
-        provider = cast("MusicbrainzProvider", musicbrainz)
         isrc_year: int | None = None
         name_year: int | None = None
         # callers wait for this and MusicBrainz throttles to 10 requests per 10 seconds, so a
@@ -498,7 +526,7 @@ class QuizType(ABC):
                     # search also stands in for an ISRC MusicBrainz has no recording for
                     if cross_check or isrc_year is None:
                         name_year = await self._name_release_year(provider, track)
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - provider code, the library year stays
                     LOGGER.debug("Could not date Music Quiz track %s: %s", track.uri, err)
         # the ISRC year is read before the search runs, so a search that stalls past the budget
         # or fails costs this track precision rather than the year the ISRC already supplied

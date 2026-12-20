@@ -29,6 +29,7 @@ from music_assistant.constants import (
     ACTIVE_PROTOCOL_FEATURES,
     EXTERNAL_SOURCES,
     FOREIGN_PROTOCOL_FEATURES,
+    OUTPUT_PROTOCOL_NATIVE,
     PROTOCOL_FEATURES,
 )
 from music_assistant.helpers.util import html_to_markdown
@@ -48,9 +49,10 @@ if TYPE_CHECKING:
         PlayerSoundMode,
     )
     from music_assistant_models.player_queue import PlayerQueue
+    from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamMetadata
 
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 
 # corrected-position jumps larger than this (in seconds) are treated as a discrete
 # position change (seek/buffer correction) instead of regular playback progression
@@ -59,6 +61,9 @@ POSITION_JUMP_THRESHOLD = 1.0
 # how many players up the chain of groups and sync leaders a player looks for the live
 # source it hears: a group in a group is as deep as it gets
 FOLLOW_DEPTH_LIMIT = 5
+
+# the longest line of a description that shows as the album of an item without one
+DESCRIPTION_ALBUM_MAX_LENGTH = 100
 
 
 @dataclass(slots=True, kw_only=True)
@@ -122,6 +127,7 @@ class PeerSnapshot:
     :param state: The state it publishes.
     :param available_for_playback: Whether it is enabled, reachable and set up. Only
         given where it counts: for the players grouped to the player.
+    :param fake_paused: Whether it shows as paused while its output is idle.
     """
 
     player_id: str
@@ -130,6 +136,7 @@ class PeerSnapshot:
     grouping_locked: bool
     state: PlayerState
     available_for_playback: bool | None = None
+    fake_paused: bool = False
 
 
 @dataclass(slots=True)
@@ -140,13 +147,18 @@ class GroupSnapshot:
     :param player_id: Id of the group player.
     :param powered: Power state its own protocol reports.
     :param is_active_session: Whether it is holding its members.
+    :param counts_in: Whether the player belongs to its session, also while it fell out of it.
     :param state: The state it publishes.
+    :param is_device: Whether it is a device that reports its own playback, as a speaker group
+        of its own does, not a group Music Assistant forms from its members.
     """
 
     player_id: str
     powered: bool | None
     is_active_session: bool
+    counts_in: bool
     state: PlayerState
+    is_device: bool = False
 
 
 @dataclass(slots=True, kw_only=True)
@@ -227,6 +239,10 @@ class StateInputs:
     :param active_output_protocol: Id of the active output: an audio protocol,
         "native" or None.
     :param active_mass_source: Id of the last active Music Assistant source.
+    :param own_queue_id: Id of the player's own queue, its active source when nothing
+        else is.
+    :param fake_paused: Show the player as paused while its output is idle.
+    :param fake_pause_ending: Playback started since, the pause ends once the player plays.
     :param sleep_timer_expires_at: Timestamp the sleep timer stops playback at.
     :param sleep_timer_mode: Point at which the sleep timer stops playback.
     :param extra_attributes: Extra attributes of the player.
@@ -240,17 +256,20 @@ class StateInputs:
     :param session: Live audio source playing on the player.
     :param session_image_url: Url of the image of that audio source. Only given where
         it counts: for a source that reports no image of what it is playing.
+    :param session_owner_name: Name of the player that audio source is shown with: the
+        player it belongs to, unless that is this player or only an input. None for none.
     :param followed_sessions: Live audio sources playing on the players it can follow:
         the group players and the player it is synced to, by the id of the player each
         plays on.
-    :param followed_source_names: Names of the sources of those sessions as shown on
-        the player, by the same id.
+    :param followed_owner_names: Names of the players the sources of those sessions are
+        shown with on the player, by the same id. Absent where a source shows with none.
     :param standing_sources: Audio sources bound to the player, selectable without a
         session being active.
     :param input_sources: Audio sources that are inputs of the player's own device,
         selectable without a session being active.
-    :param source_names: Names of the standing sources, the inputs and the source of its
-        own session as shown on the player, by uri.
+    :param source_owner_ids: Ids of the players the standing sources, the inputs and the
+        source of its own session are shown with on the player, by uri. Absent where a
+        source shows with none.
     """
 
     player_id: str
@@ -295,6 +314,9 @@ class StateInputs:
     protocols: list[PlayerProtocolInfo]
     active_output_protocol: str | None
     active_mass_source: str | None
+    own_queue_id: str
+    fake_paused: bool
+    fake_pause_ending: bool
     sleep_timer_expires_at: float | None
     sleep_timer_mode: SleepTimerMode | None
     extra_attributes: dict[str, EXTRA_ATTRIBUTES_TYPES]
@@ -306,11 +328,12 @@ class StateInputs:
     mass_sources: frozenset[str]
     session: AudioSourceSession | None
     session_image_url: str | None
+    session_owner_name: str | None
     followed_sessions: Mapping[str, AudioSourceSession]
-    followed_source_names: Mapping[str, str]
+    followed_owner_names: Mapping[str, str]
     standing_sources: tuple[AudioSource, ...]
     input_sources: tuple[AudioSource, ...]
-    source_names: Mapping[str, str]
+    source_owner_ids: Mapping[str, str]
 
 
 @dataclass(slots=True, kw_only=True)
@@ -324,6 +347,7 @@ class StateEffects:
     :param default_name: Device name to store as the default name of the player.
     :param left_idle: Playback started on an idle player.
     :param went_idle: Playback ended, the player is idle now.
+    :param fake_pause_ended: The player plays on from the pause it was shown in.
     :param foreign_protocol_id: Id of the audio protocol whose app the state shows,
         which is where its transport commands have to go.
     :param clear_active_output: The active output is no longer the playback path: the
@@ -335,6 +359,7 @@ class StateEffects:
     default_name: str | None
     left_idle: bool
     went_idle: bool
+    fake_pause_ended: bool
     foreign_protocol_id: str | None
     clear_active_output: bool
 
@@ -352,17 +377,20 @@ def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]
     follows_native_leader = (
         own.role == ProtocolRole.CONTROL
         and own.synced_to is not None
-        and inputs.active_output_protocol not in (None, "native")
+        and inputs.active_output_protocol not in (None, OUTPUT_PROTOCOL_NATIVE)
     )
     if follows_native_leader:
         inputs = replace(inputs, active_protocol=None, active_output_protocol=None)
     synced_to = resolve_synced_to(own, inputs.linked, inputs.peers)
-    active_group = _active_group(inputs)
+    active_group = _active_group(inputs, synced_to)
     setup_protocol = _protocol_needing_setup(inputs)
     foreign_app = _shown_foreign_app(inputs, synced_to, active_group)
-    playback_state, elapsed_time, elapsed_time_last_updated = _playback_position(
+    output_state, elapsed_time, elapsed_time_last_updated = _playback_position(
         inputs, synced_to, active_group, foreign_app
     )
+    playback_state = output_state
+    if _shows_fake_pause(inputs, output_state, synced_to, active_group):
+        playback_state = PlaybackState.PAUSED
     active_source = _active_source(inputs, synced_to, active_group, foreign_app)
     source_list = _source_list(inputs, foreign_app)
     state = PlayerState(
@@ -470,6 +498,7 @@ def derive_player_state(inputs: StateInputs) -> tuple[PlayerState, StateEffects]
         default_name=device_name if device_name and inputs.default_name != device_name else None,
         left_idle=was_idle and not is_idle,
         went_idle=is_idle and not was_idle,
+        fake_pause_ended=inputs.fake_pause_ending and output_state == PlaybackState.PLAYING,
         foreign_protocol_id=foreign_app.protocol_id if foreign_app else None,
         clear_active_output=follows_native_leader,
     )
@@ -509,7 +538,7 @@ def resolve_media_queue(inputs: StateInputs) -> QueueSnapshot | None:
     :param inputs: Everything the state is derived from.
     """
     synced_to = resolve_synced_to(inputs.own, inputs.linked, inputs.peers)
-    active_group = _active_group(inputs)
+    active_group = _active_group(inputs, synced_to)
     foreign_app = _shown_foreign_app(inputs, synced_to, active_group)
     if synced_to or active_group or foreign_app or inputs.session is not None:
         # the media is that of another player, an app or a live external source
@@ -569,6 +598,92 @@ def reconcile_position_anchor(
     return prev_position, prev_timestamp, False
 
 
+def queue_item_media(
+    queue: PlayerQueue,
+    queue_item: QueueItem,
+    stream_metadata: StreamMetadata | None,
+    item_image_url: str | None,
+    media_item_image_url: str | None,
+) -> PlayerMedia:
+    """
+    Return a queue item as the media a player shows while it plays it, without a palette.
+
+    :param queue: The queue the item belongs to.
+    :param queue_item: The queue item to describe.
+    :param stream_metadata: What the stream of the item plays, as shown.
+    :param item_image_url: Url of the image of the queue item.
+    :param media_item_image_url: Url of the image of the media item it holds.
+    """
+    if stream_metadata:
+        # handle stream metadata (e.g. for radio stream)
+        image_url = stream_metadata.image_url or item_image_url
+        elapsed_time, elapsed_time_last_updated = _resolve_position(
+            stream_metadata.elapsed_time,
+            stream_metadata.elapsed_time_last_updated,
+            # a duration is the song's, and how long the stream has played is no
+            # position in that song
+            None if stream_metadata.duration else queue.elapsed_time,
+            queue.elapsed_time_last_updated,
+        )
+        return PlayerMedia(
+            uri=queue_item.uri,
+            media_type=queue_item.media_type,
+            title=stream_metadata.title or queue_item.name,
+            artist=stream_metadata.artist,
+            album=stream_metadata.album
+            or _description_line(stream_metadata.description)
+            or queue_item.name,
+            image_url=image_url,
+            duration=stream_metadata.duration or queue_item.duration,
+            source_id=queue.queue_id,
+            queue_item_id=queue_item.queue_item_id,
+            elapsed_time=elapsed_time,
+            elapsed_time_last_updated=elapsed_time_last_updated,
+        )
+    if media_item := queue_item.media_item:
+        # normal media item
+        # we use getattr here to avoid issues with different media item types
+        version = getattr(media_item, "version", None)
+        album = getattr(media_item, "album", None)
+        podcast = getattr(media_item, "podcast", None)
+        description = None
+        # an audiobook or a radio station has no album, its description takes the album line
+        if media_item.media_type in (MediaType.AUDIOBOOK, MediaType.RADIO):
+            metadata = getattr(media_item, "metadata", None)
+            if metadata and metadata.description:
+                # descriptions may contain HTML markup; the OSD shows plain text
+                description = html_to_markdown(metadata.description)
+        image_url = media_item_image_url or item_image_url
+        return PlayerMedia(
+            uri=str(media_item.uri),
+            media_type=media_item.media_type,
+            title=f"{media_item.name} ({version})" if version else media_item.name,
+            # a podcast episode has no artists, the podcast name takes the artist line
+            artist=getattr(media_item, "artist_str", None) or (podcast.name if podcast else None),
+            album=album.name if album else _description_line(description),
+            album_artist=getattr(album, "artist_str", None),
+            image_url=image_url,
+            duration=media_item.duration,
+            source_id=queue.queue_id,
+            queue_item_id=queue_item.queue_item_id,
+            elapsed_time=queue.elapsed_time,
+            elapsed_time_last_updated=queue.elapsed_time_last_updated,
+        )
+
+    # fallback to basic current item details
+    return PlayerMedia(
+        uri=queue_item.uri,
+        media_type=queue_item.media_type,
+        title=queue_item.name,
+        image_url=item_image_url,
+        duration=queue_item.duration,
+        source_id=queue.queue_id,
+        queue_item_id=queue_item.queue_item_id,
+        elapsed_time=queue.elapsed_time,
+        elapsed_time_last_updated=queue.elapsed_time_last_updated,
+    )
+
+
 def _reachable(inputs: StateInputs) -> bool:
     """Return whether a protocol of the player that can render audio reaches its device."""
     own = inputs.own
@@ -605,7 +720,7 @@ def _protocols(
     That is the protocol whose app the player shows, else the one of the active output.
     """
     active_id = foreign_app.protocol_id if foreign_app else inputs.active_output_protocol
-    if active_id == "native":
+    if active_id == OUTPUT_PROTOCOL_NATIVE:
         active_id = inputs.own.protocol_id
     if active_id is None:
         return inputs.protocols
@@ -615,8 +730,9 @@ def _protocols(
     ]
 
 
-def _active_group(inputs: StateInputs) -> str | None:
+def _active_group(inputs: StateInputs, synced_to: str | None) -> str | None:
     """Return the id of the group player that currently holds the player, if any."""
+    fell_out_of: str | None = None
     for group in inputs.groups:
         if group.player_id == inputs.player_id:
             continue
@@ -635,7 +751,33 @@ def _active_group(inputs: StateInputs) -> str | None:
             continue
         if inputs.player_id in group.state.group_members:
             return group.player_id
-    return None
+        if group.counts_in and inputs.player_id in group.state.static_group_members:
+            fell_out_of = fell_out_of or group.player_id
+    # a fixed group keeps a member that fell out of its playback, unless that is gone or in
+    # use for something else
+    if (
+        synced_to
+        or not _reachable(inputs)
+        or any(x != inputs.own.protocol_id for x in inputs.own.group_members)
+        or any(x.playback_state == PlaybackState.PLAYING for x in (inputs.own, *inputs.linked))
+    ):
+        return None
+    return fell_out_of
+
+
+def _device_group(inputs: StateInputs, active_group: str | None) -> GroupSnapshot | None:
+    """Return the group that plays on the player, if that is a speaker group of its own."""
+    return next(
+        (
+            group
+            for group in inputs.groups
+            if group.player_id == active_group
+            and group.is_device
+            # a member that fell out of a fixed group does not hear it
+            and inputs.player_id in group.state.group_members
+        ),
+        None,
+    )
 
 
 def _shown_foreign_app(
@@ -645,7 +787,7 @@ def _shown_foreign_app(
     own = inputs.own
     if (
         (foreign_app := inputs.foreign_app)
-        and inputs.active_output_protocol in (None, "native")
+        and inputs.active_output_protocol in (None, OUTPUT_PROTOCOL_NATIVE)
         and own.playback_state != PlaybackState.PLAYING
         # a paused player keeps its place, until an app actually plays over it
         and (
@@ -687,6 +829,13 @@ def _playback_position(
         playback_state = sync_parent.state.playback_state
         elapsed_time = sync_parent.state.elapsed_time
         elapsed_time_last_updated = sync_parent.state.elapsed_time_last_updated
+    # A speaker group of its own (a Cast group) plays on its members by itself, so a
+    # member without an output of its own plays what that group reports. A group that
+    # Music Assistant forms derives its state from its members, so those keep their own.
+    elif device_group := _device_group(inputs, active_group):
+        playback_state = device_group.state.playback_state
+        elapsed_time = device_group.state.elapsed_time
+        elapsed_time_last_updated = device_group.state.elapsed_time_last_updated
     else:
         playback_state = own.playback_state
         elapsed_time = own.elapsed_time
@@ -716,6 +865,26 @@ def _playback_position(
         playback_state = PlaybackState.IDLE
 
     return playback_state, elapsed_time, elapsed_time_last_updated
+
+
+def _shows_fake_pause(
+    inputs: StateInputs,
+    output_state: PlaybackState,
+    synced_to: str | None,
+    active_group: str | None,
+) -> bool:
+    """Return whether the player is shown as paused although its output is idle."""
+    if (
+        output_state != PlaybackState.IDLE
+        or inputs.offline_by_power_control
+        or inputs.powered is False
+    ):
+        return False
+    if holder := active_group or synced_to:
+        # the output of a member stopped along with that of its group or leader
+        parent = inputs.peers.get(holder)
+        return parent is not None and parent.fake_paused
+    return inputs.fake_paused
 
 
 def _active_source(
@@ -765,12 +934,12 @@ def _active_source(
         # Trying to handle this differently is a hot mess and leads to all kinds of edge cases,
         # because many players do not report the active source correctly, especially not when
         # an output protocol is active.
-        and inputs.active_output_protocol in (None, "native")
+        and inputs.active_output_protocol in (None, OUTPUT_PROTOCOL_NATIVE)
     ):
         return own.active_source
 
     # return the (last) known MA source - fallback to player's own queue source if none
-    return inputs.active_mass_source or inputs.player_id
+    return inputs.active_mass_source or inputs.own_queue_id
 
 
 def _reports_source_takeover(inputs: StateInputs) -> bool:
@@ -830,9 +999,10 @@ def _source_list(
         sources.append(
             PlayerSource(
                 id=source_uri,
-                name=inputs.source_names.get(source_uri, session.source.name),
+                name=session.source.name,
                 passive=not session.source.can_initiate,
                 is_input=source_uri in input_uris,
+                owner_player_id=inputs.source_owner_ids.get(source_uri),
                 can_play_pause=session.source.can_play_pause,
                 can_seek=session.source.can_seek,
                 can_next_previous=session.source.can_next_previous,
@@ -863,9 +1033,10 @@ def _source_list(
         sources.append(
             PlayerSource(
                 id=uri,
-                name=inputs.source_names.get(uri, source.name),
+                name=source.name,
                 passive=not source.can_initiate,
                 is_input=uri in input_uris,
+                owner_player_id=inputs.source_owner_ids.get(uri),
                 can_play_pause=source.can_play_pause,
                 can_seek=source.can_seek,
                 can_next_previous=source.can_next_previous,
@@ -1047,8 +1218,8 @@ def _plays_external_source(inputs: StateInputs, active_source: str | None) -> bo
     if active_source is None:
         return False
 
-    # Player's own ID means MA queue is (or was) active
-    if active_source == inputs.player_id:
+    # the own queue, by its own id or by the player's, means MA queue is (or was) active
+    if active_source in (inputs.player_id, inputs.own_queue_id):
         return False
 
     return active_source not in inputs.mass_sources
@@ -1122,74 +1293,15 @@ def _queue_media(inputs: StateInputs, active_queue: QueueSnapshot) -> PlayerMedi
     if not (current_item := queue.current_item):
         # queue is active but no current item
         return None
-    item_image_url = active_queue.item_image_url
-    if stream_metadata := active_queue.stream_metadata:
-        # handle stream metadata (e.g. for radio stream)
-        image_url = stream_metadata.image_url or item_image_url
-        elapsed_time, elapsed_time_last_updated = _resolve_position(
-            stream_metadata.elapsed_time,
-            stream_metadata.elapsed_time_last_updated,
-            # a duration is the song's, and how long the stream has played is no
-            # position in that song
-            None if stream_metadata.duration else queue.elapsed_time,
-            queue.elapsed_time_last_updated,
-        )
-        return PlayerMedia(
-            uri=current_item.uri,
-            media_type=current_item.media_type,
-            title=stream_metadata.title or current_item.name,
-            artist=stream_metadata.artist,
-            album=stream_metadata.album or stream_metadata.description or current_item.name,
-            image_url=image_url,
-            palette=_resolved_palette(inputs, image_url),
-            duration=stream_metadata.duration or current_item.duration,
-            source_id=queue.queue_id,
-            queue_item_id=current_item.queue_item_id,
-            elapsed_time=elapsed_time,
-            elapsed_time_last_updated=elapsed_time_last_updated,
-        )
-    if media_item := current_item.media_item:
-        # normal media item
-        # we use getattr here to avoid issues with different media item types
-        version = getattr(media_item, "version", None)
-        album = getattr(media_item, "album", None)
-        podcast = getattr(media_item, "podcast", None)
-        metadata = getattr(media_item, "metadata", None)
-        description = getattr(metadata, "description", None) if metadata else None
-        if description:
-            # descriptions may contain HTML markup; the OSD shows plain text
-            description = html_to_markdown(description)
-        image_url = active_queue.media_item_image_url or item_image_url
-        return PlayerMedia(
-            uri=str(media_item.uri),
-            media_type=media_item.media_type,
-            title=f"{media_item.name} ({version})" if version else media_item.name,
-            # a podcast episode has no artists, the podcast name takes the artist line
-            artist=getattr(media_item, "artist_str", None) or (podcast.name if podcast else None),
-            album=album.name if album else None if podcast else description,
-            album_artist=getattr(album, "artist_str", None),
-            image_url=image_url,
-            palette=_resolved_palette(inputs, image_url),
-            duration=media_item.duration,
-            source_id=queue.queue_id,
-            queue_item_id=current_item.queue_item_id,
-            elapsed_time=int(queue.elapsed_time),
-            elapsed_time_last_updated=queue.elapsed_time_last_updated,
-        )
-
-    # fallback to basic current item details
-    return PlayerMedia(
-        uri=current_item.uri,
-        media_type=current_item.media_type,
-        title=current_item.name,
-        image_url=item_image_url,
-        palette=_resolved_palette(inputs, item_image_url),
-        duration=current_item.duration,
-        source_id=queue.queue_id,
-        queue_item_id=current_item.queue_item_id,
-        elapsed_time=int(queue.elapsed_time),
-        elapsed_time_last_updated=queue.elapsed_time_last_updated,
+    media = queue_item_media(
+        queue,
+        current_item,
+        active_queue.stream_metadata,
+        active_queue.item_image_url,
+        active_queue.media_item_image_url,
     )
+    media.palette = _resolved_palette(inputs, media.image_url)
+    return media
 
 
 def _session_media(
@@ -1201,8 +1313,8 @@ def _session_media(
     """
     Describe what a live external source is playing on the player.
 
-    Falls back to the source's own name (as shown on the player) and artwork for the
-    parts it has not reported, so a source that reports nothing still shows as itself
+    Falls back to the source's own name, the player it is shown with and its artwork for
+    the parts it has not reported, so a source that reports nothing still shows as itself
     rather than as an empty player.
 
     :param session: The live source session on the player.
@@ -1211,13 +1323,12 @@ def _session_media(
     """
     metadata = session.stream_metadata
     image_url = (metadata.image_url if metadata else None) or inputs.session_image_url
-    source_uri = session.source_uri
     return PlayerMedia(
-        uri=source_uri or session.source_id,
+        uri=session.source_uri or session.source_id,
         media_type=MediaType.AUDIO_SOURCE,
-        title=_session_title(session, inputs.source_names.get(source_uri) if source_uri else None),
-        artist=metadata.artist if metadata else None,
-        album=(metadata.album or metadata.description) if metadata else None,
+        title=_session_title(session),
+        artist=_session_artist(session, inputs.session_owner_name),
+        album=(metadata.album or _description_line(metadata.description)) if metadata else None,
         image_url=image_url,
         palette=_resolved_palette(inputs, image_url),
         duration=metadata.duration if metadata else None,
@@ -1229,7 +1340,7 @@ def _session_media(
         # the published playback position already resolves the source's own position
         # against the clock this player reports (an audio protocol's, or its own) - taking it
         # from there is what keeps current_media and PlayerState.elapsed_time in agreement
-        elapsed_time=int(elapsed_time) if elapsed_time is not None else None,
+        elapsed_time=elapsed_time,
         elapsed_time_last_updated=elapsed_time_last_updated,
     )
 
@@ -1248,9 +1359,13 @@ def _followed_media(
     session = inputs.followed_sessions[holder_id]
     if session.source_uri != media.uri:
         return media
-    # a live source that reports no title shows by its name, which differs per player
-    title = _session_title(session, inputs.followed_source_names.get(holder_id))
-    return media if title == media.title else replace(media, title=title)
+    # taken from the session itself, as the player it follows may not have refreshed yet;
+    # a live source that reports nothing shows with its player, which differs per player
+    title = _session_title(session)
+    artist = _session_artist(session, inputs.followed_owner_names.get(holder_id))
+    if (title, artist) == (media.title, media.artist):
+        return media
+    return replace(media, title=title, artist=artist)
 
 
 def _session_holder(inputs: StateInputs, parent_id: str) -> str | None:
@@ -1274,16 +1389,30 @@ def _session_holder(inputs: StateInputs, parent_id: str) -> str | None:
     return None
 
 
-def _session_title(session: AudioSourceSession, name: str | None) -> str:
+def _session_title(session: AudioSourceSession) -> str:
     """
     Return the title the live source reports, else its name.
 
     :param session: The live source session.
-    :param name: Name of its source as shown on the player, if known.
     """
     if (metadata := session.stream_metadata) is not None and metadata.title:
         return metadata.title
-    return name or session.source.name
+    return session.source.name
+
+
+def _session_artist(session: AudioSourceSession, owner_name: str | None) -> str | None:
+    """
+    Return the artist the live source reports, else the player its source is shown with.
+
+    That player only stands in while the source reports neither a title nor an artist,
+    so it never reads as the artist of a title the source reports.
+
+    :param session: The live source session.
+    :param owner_name: Name of the player its source is shown with on the player, if any.
+    """
+    if (metadata := session.stream_metadata) is not None and (metadata.title or metadata.artist):
+        return metadata.artist
+    return owner_name
 
 
 def _resolved_palette(inputs: StateInputs, image_url: str | None) -> MediaItemPalette | None:
@@ -1294,11 +1423,11 @@ def _resolved_palette(inputs: StateInputs, image_url: str | None) -> MediaItemPa
 
 
 def _resolve_position(
-    primary: int | None,
+    primary: float | None,
     primary_last_updated: float | None,
     fallback: float | None,
     fallback_last_updated: float | None,
-) -> tuple[int | None, float | None]:
+) -> tuple[float | None, float | None]:
     """
     Return the (elapsed_time, elapsed_time_last_updated) pair to report for a media item.
 
@@ -1312,7 +1441,7 @@ def _resolve_position(
     if primary is not None:
         return primary, primary_last_updated
     if fallback is not None:
-        return int(fallback), fallback_last_updated
+        return fallback, fallback_last_updated
     return None, None
 
 
@@ -1359,7 +1488,7 @@ def _reconcile_media_anchor(
         # steady playback resolves to the previous anchor, so nothing changed;
         # a jump, a playing-state change (or a previous anchor that was still
         # incomplete) adopts the new one
-        new_media.elapsed_time = int(position) if position is not None else None
+        new_media.elapsed_time = position
         new_media.elapsed_time_last_updated = timestamp
     return jumped
 
@@ -1421,16 +1550,7 @@ def _group_volume(state: PlayerState, members: list[PlayerState]) -> int | None:
 
 
 def _group_volume_muted(state: PlayerState, members: list[PlayerState]) -> bool | None:
-    """
-    Return the group mute state.
-
-    If this player is a group player or syncgroup, this will return True if all (powered on)
-    child players in the group are muted, False if at least one is not muted, or None if
-    none of the players within the group support mute control.
-
-    If the player is not a group player or syncgroup, this will return the mute state of the
-    player itself (if set), or None if not supported.
-    """
+    """Return the mute state the members agree on, else None; without members the player's own."""
     if len(state.group_members) == 0:
         # player is not a group or syncgroup
         if state.mute_control == PLAYER_CONTROL_NONE:
@@ -1453,3 +1573,13 @@ def _group_volume_muted(state: PlayerState, members: list[PlayerState]) -> bool 
     if any_muted and not any_unmuted:
         return True
     return None
+
+
+def _description_line(description: str | None) -> str | None:
+    """Return the first line of a description, cut to fit the album line of a player."""
+    if not description:
+        return None
+    line = next((line.strip() for line in description.splitlines() if line.strip()), None)
+    if line is None or len(line) <= DESCRIPTION_ALBUM_MAX_LENGTH:
+        return line
+    return f"{line[: DESCRIPTION_ALBUM_MAX_LENGTH - 1].rstrip()}…"

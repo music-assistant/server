@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import IdentifierType
+from wiim import PlayingStatus
 from wiim.exceptions import WiimRequestException
 
 from music_assistant.providers.wiim.constants import PLAYER_ID_PREFIX
@@ -150,6 +151,45 @@ async def test_a_speaker_attached_again_follows_its_events_and_takes_commands(
     device.disconnect.assert_not_awaited()
     # one SDK device per attach
     assert create.await_count == 2
+
+
+async def test_next_and_previous_reach_a_spotify_session_on_the_device(
+    scenario: Scenario,
+) -> None:
+    """Next and previous of the player skip in a Spotify Connect session on the speaker."""
+    provider: Any = await scenario.add_provider("wiim")
+    provider.wiim_controller = MagicMock(add_device=AsyncMock(), remove_device=AsyncMock())
+    provider.native_groups = _native_groups()
+    device = _sdk_device()
+    device.async_next = AsyncMock()
+    device.async_previous = AsyncMock()
+    device.play_mode = "Network"
+    device.playing_status = PlayingStatus.PLAYING
+    device.current_media = MagicMock(
+        uri="spotify:track:1",
+        title="Track A",
+        artist="Artist A",
+        album="Album A",
+        image_url=None,
+        duration=200,
+        position=10,
+    )
+    with patch(
+        "music_assistant.providers.wiim.player.async_create_wiim_device",
+        AsyncMock(return_value=device),
+    ):
+        protocol = _speaker(provider)
+        await scenario.mass.players.register(protocol)
+        await scenario.settle()
+    player = protocol.player
+    assert player is not None
+    assert player.active_source == "spotify"
+
+    await scenario.mass.players.cmd_next_track(player.player_id)
+    device.async_next.assert_awaited_once_with()
+    device.async_previous.assert_not_awaited()
+    await scenario.mass.players.cmd_previous_track(player.player_id)
+    device.async_previous.assert_awaited_once_with()
 
 
 async def test_a_detach_during_the_setup_leaves_no_connection() -> None:

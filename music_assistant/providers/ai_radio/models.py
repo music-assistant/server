@@ -70,9 +70,8 @@ class PlannedSection:
     weather_required: bool = False
     # when true, the section's break may be split so its tail plays over the next record's intro
     allow_post: bool = False
-    # the guard history events this plan claimed, as (section_id, (song, minute)). a caller
-    # that drops the plan can drop these too, so a clip that never aired carries no weight
-    history_events: list[tuple[str, tuple[int, float]]] = field(default_factory=list)
+    # the sections this plan airs: one id, or every id a merged meta section combines
+    section_ids: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -82,16 +81,19 @@ class DJQueueState:
     queue_id: str
     host_id: str
     dj_session_id: str
+    # the player the apps last showed this DJ on (they read the status by player)
+    player_id: str = ""
     # non-empty when this DJ was auto-armed by playing a show's radio item, empty for a
     # manual pick (which is never auto-detached)
     station_id: str = ""
+    show_last_track_id: str = ""
+    history_restored: bool = False
     clip_counter: int = 0
-    songs_before_window: int = 0
-    minutes_before_window: float = 0.0
-    # queue_item_ids of the tracks whose preceding gap this session already settled, by
-    # injecting a clip, by leaving it empty on purpose or because it became unusable
-    decided_gap_ids: set[str] = field(default_factory=set)
-    history: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
+    # queue_item_id of the DJ clip whose current play got its aired stamp, empty between clips
+    airing_clip_id: str = ""
+    # wall-clock times of the last hour at which each section aired on this queue; unlike the
+    # stamps on the queue items these outlive a queue clear or replace
+    aired_sections: dict[str, list[float]] = field(default_factory=dict)
     # a freshly armed state may only plan once the previous host's clips are cleared
     ready: bool = False
     replan_pending: bool = False

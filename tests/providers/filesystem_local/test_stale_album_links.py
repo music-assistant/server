@@ -1,4 +1,4 @@
-"""Tests for the album links of a Local files track whose album tag changed or was removed."""
+"""Tests for the album links of a Local files track whose file no longer gives what it gave."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def _album(name: str, *extra: ProviderMapping) -> Album:
     )
 
 
-def _track(album: Album | None, *extra: ProviderMapping) -> Track:
+def _track(album: Album | None, *extra: ProviderMapping, track_number: int = 0) -> Track:
     """Build the track of the test file as parsed from its tags."""
     return Track(
         item_id=TRACK_FILE,
@@ -54,6 +54,7 @@ def _track(album: Album | None, *extra: ProviderMapping) -> Track:
         name="Black Beauty",
         artists=UniqueList([_artist()]),
         album=album,
+        track_number=track_number,
         provider_mappings={_mapping(TRACK_FILE), *extra},
     )
 
@@ -76,12 +77,20 @@ async def _linked_albums(mass: MusicAssistant, track: Track) -> set[str]:
     return {(await mass.music.albums.get_library_item(row["album_id"])).name for row in rows}
 
 
+async def _track_number(mass: MusicAssistant, track: Track) -> int:
+    """Return the track number of the library track on the one album it is linked to."""
+    (row,) = await mass.music.database.get_rows(
+        DB_TABLE_ALBUM_TRACKS, {"track_id": int(track.item_id)}
+    )
+    return int(row["track_number"])
+
+
 async def _rescan(mass: MusicAssistant, rescanned: Track) -> None:
     """Write a changed file's parsed track to the library the way a sync does."""
     prior = await mass.music.tracks.get_library_item_by_prov_id(TRACK_FILE, FS_INSTANCE)
     assert prior is not None
     await mass.music.tracks.add_item_to_library(rescanned, overwrite_existing=True)
-    await _provider(mass)._unlink_stale_albums(rescanned, prior)
+    await _provider(mass)._drop_stale_album_links(rescanned, prior)
 
 
 @pytest.fixture(name="mass")
@@ -134,6 +143,42 @@ async def test_a_track_with_two_files_keeps_its_albums(mass: MusicAssistant) -> 
     await _rescan(mass, _track(None))
 
     assert await _linked_albums(mass, db_track) == {"Salute"}
+
+
+async def test_a_track_number_the_file_no_longer_gives_is_cleared(mass: MusicAssistant) -> None:
+    """A file that gives no track number any more has none on its album."""
+    db_track = await mass.music.tracks.add_item_to_library(
+        _track(_album("Salute"), track_number=26)
+    )
+    assert await _track_number(mass, db_track) == 26
+
+    await _rescan(mass, _track(_album("Salute")))
+
+    assert await _track_number(mass, db_track) == 0
+
+
+@pytest.mark.parametrize(
+    ("album_mappings", "track_mappings"),
+    [
+        # another source may have numbered the track on the album they share
+        ((_mapping("sp-album", STREAM_INSTANCE),), ()),
+        # another file of the track may give the number
+        ((), (_mapping("Compilations/Salute/26 Black Beauty.mp3"),)),
+    ],
+)
+async def test_a_track_number_another_file_or_source_may_give_is_kept(
+    mass: MusicAssistant,
+    album_mappings: tuple[ProviderMapping, ...],
+    track_mappings: tuple[ProviderMapping, ...],
+) -> None:
+    """A track number is only cleared when this one file is all that can have given it."""
+    db_track = await mass.music.tracks.add_item_to_library(
+        _track(_album("Salute", *album_mappings), *track_mappings, track_number=26)
+    )
+
+    await _rescan(mass, _track(_album("Salute", *album_mappings), *track_mappings))
+
+    assert await _track_number(mass, db_track) == 26
 
 
 async def test_get_album_of_a_file_without_album_tag_is_not_found() -> None:

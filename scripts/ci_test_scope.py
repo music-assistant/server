@@ -21,13 +21,14 @@ import sys
 from pathlib import Path
 
 # A change to any of these forces the full suite: dependencies and the runtime
-# pins (everything is reinstalled/retested; release.yml pins the test container's
-# base image) plus the selector and workflow itself.
+# pins (everything is reinstalled/retested; the Dockerfile pins the test container's
+# base image) plus the selector and the workflows that run the tests.
 FULL_TRIGGER_FILES = {
     "pyproject.toml",
     "requirements_all.txt",
     "uv.lock",
     ".python-version",
+    "Dockerfile",
     ".github/workflows/test.yml",
     ".github/workflows/release.yml",
     "scripts/ci_test_scope.py",

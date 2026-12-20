@@ -123,6 +123,7 @@ async def test_run_qr_login_uses_mobile_session_and_progress_image() -> None:
     assert session.progress_calls == [
         {
             "step_id": "scan_qr",
+            "text": "scan_qr",
             "image": "data:image/png;base64,cXItMQ==",
             "expires_in": 120.0,
         }

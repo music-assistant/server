@@ -334,6 +334,12 @@ class DeezerProvider(RecommendationPayloadMixin, MusicProvider):
         """Get albums by an artist."""
         return await self.media_manager.get_artist_albums(prov_artist_id)
 
+    async def get_artist_albums_page(
+        self, prov_artist_id: str, page_token: str | None
+    ) -> tuple[list[Album], str | None]:
+        """Get a page of the albums by an artist, newest first."""
+        return await self.media_manager.get_artist_albums_page(prov_artist_id, page_token)
+
     async def get_artist_topalbums(self, prov_artist_id: str) -> list[Album]:
         """Get top albums of an artist."""
         return await self.media_manager.get_artist_topalbums(prov_artist_id)
