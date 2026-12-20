@@ -450,10 +450,7 @@ class AmpliPiZonePlayer(PlayerProtocol):
 
     async def _reclaim_idle_source(self, status: Status) -> Source | None:
         """
-        Take a source away from idle zones, disconnecting them from it.
-
-        Only a source with an empty input or a Music Assistant stream can be taken.
-        Returns None if there is no such source with only idle zones.
+        Disconnect idle zones from a source and return it, or None if no source can be taken.
 
         :param status: The current AmpliPi status.
         """

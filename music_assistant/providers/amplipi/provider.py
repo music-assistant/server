@@ -60,7 +60,6 @@ class AmpliPiPlayerProvider(PlayerProvider):
     """Player provider for AmpliPi multi-zone audio controllers."""
 
     api: AmpliPi
-    # held while a zone claims a source and while a poll is applied to the players
     source_lock: asyncio.Lock
     _poll_task: asyncio.Task[None] | None = None
     _status: Status
