@@ -840,10 +840,10 @@ class BuiltinProvider(MusicProvider):
         Parse a plain URL to a Track, Radio, or SoundEffect item.
 
         A URL of unknown media type resolves to a radio station only when its stream shows it
-        is live: it sends an ICY name, or it is an HLS or DASH playlist without a length. Any
-        other such URL resolves to a sound effect when it has no length, is shorter than 30
-        seconds or lacks an artist, title or album tag: a notification or TTS clip is a one-off,
-        not music to build a queue around.
+        is live: it sends ICY headers or titles, or it is an HLS or DASH playlist without a
+        length. Any other such URL resolves to a sound effect when it has no length, is shorter
+        than 30 seconds or lacks an artist, title or album tag: a notification or TTS clip is a
+        one-off, not music to build a queue around.
 
         :param url: The stream URL.
         :param force_refresh: Probe the stream again instead of using its cached details.
@@ -2247,9 +2247,10 @@ def _is_song(media_info: AudioTags) -> bool:
 
 
 def _is_live_stream(media_info: AudioTags) -> bool:
-    """Return True if the stream shows it is live: an ICY name, or a playlist without a length."""
-    # a missing length alone proves nothing: a TTS reply streams without one too
-    return bool(media_info.get("icyname")) or (
+    """Return True if the stream shows it is live: ICY details, or a playlist without a length."""
+    # a missing length alone proves nothing: a TTS reply streams without one too.
+    # ffprobe reports each ICY header but icy-metaint as a tag, and the titles it reads in the audio
+    return any(key.startswith("icy") or key == "streamtitle" for key in media_info.tags) or (
         not media_info.duration and media_info.format in ("hls", "dash")
     )
 
