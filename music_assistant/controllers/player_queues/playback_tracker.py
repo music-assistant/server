@@ -1026,11 +1026,15 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 or listened_item is None
                 or listened_item.uri != session.listened_item.uri
                 or playing_item.userid != session.userid
+                # a session stays within one hour, so the statistics count it in its own hour
+                or now // 3600 != session.started_at // 3600
             )
             # a clock set back takes no time off
             session.seconds += max(0, min(now - session.last_seen_at, MAX_LISTENING_GAP_SECONDS))
             session.last_seen_at = now
-            if ended or now - session.last_written_at >= PLAYBACK_REPORT_INTERVAL_SECONDS:
+            if session.seconds >= 1 and (
+                ended or now - session.last_written_at >= PLAYBACK_REPORT_INTERVAL_SECONDS
+            ):
                 session.last_written_at = now
                 credited_item = session.listened_item
                 self.mass.create_task(

@@ -99,7 +99,6 @@ async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) ->
             "timezone",
             "users",
             "all_users",
-            "media_type",
         ),
         "statistics/listening_time_over_time": (
             "period",
@@ -193,7 +192,7 @@ async def test_statistics_combine_requested_users(mass: MusicAssistant) -> None:
             period="all_time", granularity="month", users=users
         )
         listened_books = await mass.statistics.get_listening_time(
-            period="all_time", group_by="item", users=users, media_type=MediaType.AUDIOBOOK
+            period="all_time", group_by="audiobook", users=users
         )
         everyone = await mass.statistics.get_top_items(
             MediaType.TRACK, period="all_time", all_users=True
@@ -1799,7 +1798,7 @@ async def test_listening_time_over_time_sums_session_seconds(
 
 
 async def test_listening_time_groups_session_seconds_by_item(mass: MusicAssistant) -> None:
-    """Item listening time sums the sessions of audiobooks or podcasts per item."""
+    """Audiobook and podcast listening time sums the sessions per item."""
     user = await mass.webserver.auth.create_user("statistics-listening-items")
     await _insert_listening_sessions(
         mass,
@@ -1813,25 +1812,21 @@ async def test_listening_time_groups_session_seconds_by_item(mass: MusicAssistan
     )
 
     with _as_user(user):
-        results = await mass.statistics.get_listening_time(
-            period="all_time", group_by="item", media_type=MediaType.AUDIOBOOK
-        )
-        for media_type in (None, MediaType.TRACK):
-            with pytest.raises(InvalidDataError):
-                await mass.statistics.get_listening_time(
-                    period="all_time", group_by="item", media_type=media_type
-                )
-        for group_by in ("artist", "author"):
-            with pytest.raises(InvalidDataError):
-                await mass.statistics.get_listening_time(
-                    period="all_time", group_by=group_by, media_type=MediaType.AUDIOBOOK
-                )
+        books = await mass.statistics.get_listening_time(period="all_time", group_by="audiobook")
+        podcasts = await mass.statistics.get_listening_time(period="all_time", group_by="podcast")
+        with pytest.raises(InvalidDataError):
+            await mass.statistics.get_listening_time(period="all_time", group_by="item")
 
     assert [
         (entry.item.item_id, entry.item.media_type, entry.minutes)
+        for results in (books, podcasts)
         for entry in results
         if entry.item
-    ] == [("book_1", MediaType.AUDIOBOOK, 30.0), ("book_2", MediaType.AUDIOBOOK, 10.0)]
+    ] == [
+        ("book_1", MediaType.AUDIOBOOK, 30.0),
+        ("book_2", MediaType.AUDIOBOOK, 10.0),
+        ("podcast_1", MediaType.PODCAST, 100.0),
+    ]
 
 
 async def _add_library_book(mass: MusicAssistant, book_id: str, author: str, narrator: str) -> str:

@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.auth import Scope
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ArtistType, MediaType
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import ItemMapping
@@ -107,9 +107,9 @@ class TimeSeriesMixin(_StatisticsBase):
         """
         Get the seconds spent listening over time (time series data).
 
-        Counts wall-clock playback of audiobooks and podcasts through Music Assistant, each
-        listening session in the bucket it started in. The series is complete, like
-        `plays_over_time`.
+        Counts wall-clock playback of audiobooks and podcasts through Music Assistant in the hour
+        it played in; with a timezone offset that is no whole hour, part of an hour can count in
+        the hour before. The series is complete, like `plays_over_time`.
 
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
         :param granularity: Time bucket size - 'hour', 'day', 'week', 'month'.
@@ -205,46 +205,45 @@ class TimeSeriesMixin(_StatisticsBase):
         timezone: str = "UTC",
         users: list[str] | None = None,
         all_users: bool = False,
-        media_type: MediaType | None = None,
     ) -> list[ListeningTimeItem]:
         """
-        Sum the listening time per artist, genre, item, author or narrator.
+        Sum the listening time per artist, genre, audiobook, podcast, author or narrator.
 
         Artist and genre time is estimated from the stored durations of completed plays
         resolvable to library tracks; plays without a library mapping or known duration are
-        omitted, and genre grouping also requires library genre mappings. Item, author and
-        narrator time is the measured wall-clock playback of audiobooks and podcasts (an
-        episode counts for its podcast) through Music Assistant; author and
-        narrator time only counts audiobooks in the library. All but genre results carry the
-        item in `item`, so same-named ones stay separate; genre results have no `item`.
+        omitted, and genre grouping also requires library genre mappings. Audiobook, podcast,
+        author and narrator time is the measured wall-clock playback through Music Assistant
+        (an episode counts for its podcast); author and narrator time only counts audiobooks
+        in the library. All but genre results carry the item in `item`, so same-named ones
+        stay separate; genre results have no `item`.
 
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
-        :param group_by: Group by 'artist', 'genre', 'item', 'author' or 'narrator'
-            (default 'artist').
+        :param group_by: Group by 'artist', 'genre', 'audiobook', 'podcast', 'author' or
+            'narrator' (default 'artist').
         :param limit: Maximum number of items to return (default 10).
         :param timezone: IANA timezone for calendar boundaries; defaults to UTC.
         :param users: User ids or usernames whose plays are combined; defaults to the current user.
         :param all_users: Combine the plays of every user, instead of the given users.
-        :param media_type: 'audiobook' or 'podcast', required for and only used by 'item'.
         """
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
         limit = validate_statistics_limit(limit)
-        if group_by not in ("artist", "genre", "item", "author", "narrator"):
+        if group_by not in ("artist", "genre", "audiobook", "podcast", "author", "narrator"):
             raise InvalidDataError(
-                "group_by must be 'artist', 'genre', 'item', 'author' or 'narrator'"
+                "group_by must be 'artist', 'genre', 'audiobook', 'podcast', 'author' or 'narrator'"
             )
-        if group_by == "item":
-            if media_type not in LISTENED_MEDIA_TYPES:
-                raise InvalidDataError(
-                    "group_by 'item' requires media_type 'audiobook' or 'podcast'"
-                )
-        elif media_type is not None:
-            raise InvalidDataError("media_type is only used by group_by 'item'")
-        if group_by in ("author", "narrator"):
+        media_type = MediaType.TRACK
+        if group_by in ("audiobook", "podcast"):
+            media_type = MediaType(group_by)
+        elif group_by in ("author", "narrator"):
             media_type = MediaType.AUDIOBOOK
 
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
+        params = {
+            "user_ids": user_ids,
+            "media_type": media_type.value,
+            "cutoff_timestamp": cutoff_timestamp,
+        }
 
         if group_by == "artist":
             query = f"""
@@ -272,7 +271,7 @@ class TimeSeriesMixin(_StatisticsBase):
                 GROUP BY artist_item_id, artist_provider
                 ORDER BY total_seconds DESC, artist_provider, artist_item_id
             """
-        elif group_by == "item":
+        elif group_by in ("audiobook", "podcast"):
             query = f"""
                 WITH {
                 NORMALIZED_ITEMS_CTE.format(table=DB_TABLE_LISTENING_SESSIONS, total="SUM(seconds)")
@@ -289,6 +288,7 @@ class TimeSeriesMixin(_StatisticsBase):
                 ORDER BY total_seconds DESC, provider, item_id
             """
         elif group_by in ("author", "narrator"):
+            params["artist_type"] = ArtistType(group_by).value
             query = f"""
                 WITH {
                 NORMALIZED_ITEMS_CTE.format(table=DB_TABLE_LISTENING_SESSIONS, total="SUM(seconds)")
@@ -333,13 +333,6 @@ class TimeSeriesMixin(_StatisticsBase):
                 GROUP BY genre_id
                 ORDER BY total_seconds DESC, name
             """
-
-        params = {
-            "user_ids": user_ids,
-            "media_type": media_type.value if media_type else MediaType.TRACK.value,
-            "artist_type": group_by,
-            "cutoff_timestamp": cutoff_timestamp,
-        }
 
         rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
         available_providers = ("library", *get_global_cache_value("available_providers", []))

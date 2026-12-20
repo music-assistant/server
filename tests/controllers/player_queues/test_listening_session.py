@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, Mock, patch
@@ -24,6 +23,8 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue_1"
+# the start of a whole UTC hour
+HOUR_START = 1_800_000_000
 PROVIDER = "test--1"
 
 
@@ -106,7 +107,7 @@ def _play(
 
     Returns the written sessions as (item_id, media_type, userid, start offset, seconds).
     """
-    start = time.time()
+    start = HOUR_START
     clock = Mock(return_value=start)
     with patch("music_assistant.controllers.player_queues.playback_tracker.time.time", clock):
         for elapsed, (offset, state, queue_item_id, available) in enumerate(reports):
@@ -146,7 +147,16 @@ def _play(
         (
             "user_1",
             True,
-            [(0, 31), (0, 45), (100, 30), (100, 65), (6000, 20), (6200, 40)],
+            [
+                (0, 31),
+                (0, 45),
+                (100, 30),
+                (100, 65),
+                (6000, 20),
+                (6200, 40),
+                (7190, 10),
+                (7200, 15),
+            ],
         ),
         (None, True, []),
         ("user_1", False, []),
@@ -155,7 +165,7 @@ def _play(
 def test_audiobook_playing_time_is_written_per_session(
     userid: str | None, served: bool, expected: list[tuple[int, int]]
 ) -> None:
-    """Only time the player plays and reports counts, and a clock set back takes none off."""
+    """Only played and reported time counts, split per hour; a clock set back takes none off."""
     playing, paused = PlaybackState.PLAYING, PlaybackState.PAUSED
     sessions = _play(
         _controller(userid, served),
@@ -177,6 +187,14 @@ def test_audiobook_playing_time_is_written_per_session(
             (6150, playing, "book_1", True),
             (6170, playing, "book_1", True),
             (6190, paused, "book_1", True),
+            # a session ends at the full hour
+            (7190, playing, "book_1", True),
+            (7200, playing, "book_1", True),
+            (7210, playing, "book_1", True),
+            (7215, paused, "book_1", True),
+            # a session without a second of playing is not written
+            (7300, playing, "book_1", True),
+            (7300, paused, "book_1", True),
         ),
     )
 

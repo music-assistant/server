@@ -509,9 +509,7 @@ async def test_audiobook_merge_keeps_per_user_resume_state(mass: MusicAssistant)
         _as_user(User(user_id=MERGE_USER, username=MERGE_USER, role=UserRole.USER)),
     ):
         await mass.music.audiobooks.merge_library_items(target.item_id, source.item_id)
-        listened = await mass.statistics.get_listening_time(
-            period="all_time", group_by="item", media_type=MediaType.AUDIOBOOK
-        )
+        listened = await mass.statistics.get_listening_time(period="all_time", group_by="audiobook")
 
     assert [(entry.item.item_id, entry.minutes) for entry in listened if entry.item] == [
         (target.item_id, 3.0)
