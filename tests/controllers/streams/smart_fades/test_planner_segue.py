@@ -366,13 +366,14 @@ class TestSegueScenarios:
         assert plan.fade_out_window <= 20.0
         assert plan.crossfade_duration <= plan.fade_out_window
 
-    def test_an_early_downbeat_keeps_the_quiet_outro(self) -> None:
-        """A usable cue just past the eight-second floor still leaves a long, quiet tail."""
+    @pytest.mark.parametrize("vocals", [_vocals(), _vocals((228.0, 235.5))])
+    def test_an_early_downbeat_keeps_the_quiet_outro(self, vocals: list[float]) -> None:
+        """A two-bar segue keeps the closing phrase before the overlap at full gain."""
         out = _track(
             120.0,
             rms=_envelope(0.5, (203.5, DURATION, 0.12)),
             low=_envelope(0.5, (203.5, DURATION, 0.01)),
-            vocals=_vocals(),
+            vocals=vocals,
         )
         inc = _track(151.0, vocals=_vocals())
 
@@ -380,7 +381,51 @@ class TestSegueScenarios:
 
         assert plan.style is TransitionStyle.SEGUE
         assert plan.fade_out_window == pytest.approx(45.0)
-        assert plan.crossfade_duration == pytest.approx(15.0)
+        assert plan.crossfade_duration == pytest.approx(4.0)
+        assert plan.fadeout_curve == plan.fadein_curve == "qsin"
+
+    def test_an_early_downbeat_protects_an_instrumental_ending(self) -> None:
+        """A clean beat at the opening does not justify cutting off the last phrase."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, 0.12)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=_vocals(),
+        )
+        inc = _track(128.0, vocals=_vocals())
+        ctx = build_transition_context(out, inc, 45.0, LOGGER)
+        plan = _plan(out, inc)
+        assert ctx.early_downbeat
+        assert plan.style is TransitionStyle.CUT
+        assert planner._has_clear_handover(ctx, plan)
+
+        shorter = dataclasses.replace(
+            plan,
+            fade_out_window=plan.fade_out_window - 3.6,
+            metrics=dataclasses.replace(plan.metrics, audible_outgoing_trim=3.6),
+        )
+        assert not planner._has_clear_handover(ctx, shorter)
+        assert not planner._has_clear_handover(
+            ctx, dataclasses.replace(plan, crossfade_duration=9.0)
+        )
+
+    def test_an_early_downbeat_needs_music_to_carry_the_segue(self) -> None:
+        """Keep the standard fade if both sides stay quiet for the entire handover."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, 0.12)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=_vocals(),
+        )
+        inc = _track(
+            151.0,
+            rms=_envelope(0.5, (0.0, 10.0, 0.12)),
+            low=_envelope(0.5, (0.0, 10.0, 0.01)),
+            vocals=_vocals(),
+        )
+
+        with pytest.raises(SmartFadeNotApplicable, match="no clear handover"):
+            _plan(out, inc)
 
     @pytest.mark.parametrize(
         ("level", "vocals"),
@@ -403,13 +448,17 @@ class TestSegueScenarios:
 
     @pytest.mark.parametrize(
         ("outgoing", "incoming"),
-        [(_vocals((224.0, 225.5)), _vocals((0.0, 10.0))), (_vocals((228.0, 236.0)), _vocals())],
-        ids=["brief-collision", "quiet-closing-line"],
+        [
+            (_vocals((237.0, 238.0)), _vocals((0.0, 10.0))),
+            (_vocals((237.0, 239.0)), _vocals()),
+            (_vocals(), _vocals((0.0, 4.0))),
+        ],
+        ids=["brief-collision", "quiet-closing-line", "quiet-opening-line"],
     )
     def test_an_early_downbeat_protects_the_last_line(
         self, outgoing: list[float], incoming: list[float]
     ) -> None:
-        """A closing line can pass normal scoring but still interrupt the new song."""
+        """A line can pass normal scoring but disappear under a quiet edge of the fade."""
         out = _track(
             120.0,
             rms=_envelope(0.5, (203.5, DURATION, 0.12)),

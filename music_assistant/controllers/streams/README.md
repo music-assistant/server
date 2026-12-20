@@ -610,7 +610,7 @@ An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as 
 
 A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the held-back tail falls silent within its first 8 seconds, when no candidate fits, or when the build fails. If the planned cue leaves no complete sample to mix in the buffered head, the renderer also requests this fallback before playback of the transition starts.
 
-Snapping the measured exit back to a downbeat can leave less than 8 seconds even though the measured exit has enough room. In that case the planner keeps the measured exit and requires a winning candidate with reliable vocal and kick data and no vocal or rhythm clash. A segue must fit the quiet material and fade at most half a second of outgoing vocals. Other styles must enter within a beat of the start and skip no singing. If those checks fail, the mixer uses the standard crossfade.
+Snapping the measured exit back to a downbeat can leave less than 8 seconds even though the measured exit has enough room. In that case the planner keeps the measured exit and accepts only a cut or a short segue. The overlap must be at most 8 seconds, with some quiet material and at least one track carrying the handover. The cue can skip at most one beat of the intro or the audible ending. Vocal and kick data must be reliable and free of detected clashes. Words must stay clear of the trims and the quietest third of each fade. A segue gets at most two outgoing bars, fades both sides and overlaps at most half a second of outgoing vocals. The mixer uses the standard crossfade if any check fails.
 
 ### Planner Pipeline
 

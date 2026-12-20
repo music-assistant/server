@@ -28,6 +28,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
     TransitionStyle,
     TransitionTier,
 )
+from music_assistant.controllers.streams.smart_fades.vocal import SHORT_FADE_SECONDS
 
 from .assembly import EmergencyHandoffFactory, FallbackCrossfadeFactory, PlanAssembler
 from .candidates import (
@@ -248,27 +249,42 @@ class SmartCrossFadePlanner(TransitionPlanner):
 
 
 def _has_clear_handover(ctx: TransitionContext, plan: TransitionPlan) -> bool:
-    """Without a usable mix-out downbeat, require a quiet segue or a clean opening beat."""
+    """Without a usable mix-out downbeat, keep a short handover between intact phrases."""
     incoming = ctx.vocal_in_scoring
+    outgoing = ctx.vocal_out_scoring
+    duration = plan.crossfade_duration
+    cue = plan.fadein_trim_start or 0.0
     if (
-        not ctx.vocal_collision_reliable
+        plan.style not in (TransitionStyle.CUT, TransitionStyle.SEGUE)
+        or duration > SHORT_FADE_SECONDS
+        or plan.metrics.audible_outgoing_trim > 60.0 / ctx.outgoing.bpm
+        or cue > 60.0 / ctx.incoming.bpm
+        or ctx.segue is None
+        or not ctx.vocal_collision_reliable
         or not incoming
-        or not ctx.vocal_out_scoring
+        or not outgoing
         or ctx.kick_out is None
         or ctx.kick_in is None
         or plan.metrics.collision_seconds
         or plan.metrics.rhythm_clash_bars
     ):
         return False
-    if plan.style in (TransitionStyle.SEGUE, TransitionStyle.VOCAL_SEGUE):
-        # A quiet tail can still carry the last line at full gain.
+    # Keep words out of the trims and the part of each curve below half gain.
+    if _covered_seconds(incoming.windows, 0.0, cue + duration / 3) or _covered_seconds(
+        outgoing.windows, plan.outgoing_end - duration / 3, ctx.audio_end
+    ):
+        return False
+    # Require some quiet room, with at least one track carrying the handover.
+    tail = ctx.segue.quiet_tail - plan.metrics.audible_outgoing_trim
+    head = ctx.segue.quiet_head - cue
+    if max(tail, head) <= 0.0 or min(tail, head) >= duration:
+        return False
+    if plan.style is TransitionStyle.SEGUE:
         return (
-            ctx.segue is not None
-            and plan.crossfade_duration <= ctx.segue.overlap
+            duration <= ctx.segue.overlap
             and plan.metrics.outgoing_vocal_fade_seconds <= VOCAL_PICKUP_SECONDS
         )
-    cue = plan.fadein_trim_start or 0.0
-    return cue <= 60.0 / ctx.incoming.bpm and not _covered_seconds(incoming.windows, 0.0, cue)
+    return True
 
 
 def _drop_unneeded_stretch(

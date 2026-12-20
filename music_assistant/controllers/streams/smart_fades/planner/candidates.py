@@ -426,6 +426,11 @@ class SegueGenerator(CandidateGenerator):
             ideal = ctx.segue.overlap
         else:
             return
+        if ctx.early_downbeat:
+            # With no usable mix-out downbeat, try just one short phrase at
+            # the audible end. A long quiet outro can still carry a melody.
+            ideal = min(ideal, ctx.segue.overlap, _SEGUE_STEP_BARS * bar_out)
+            floor = max(_SEGUE_MIN_SECONDS, ideal)
         step = _SEGUE_STEP_BARS * bar_out if ctx.segue.snapped_out else _SEGUE_STEP_SECONDS
         overlaps = _segue_steps(ideal, floor, step)
         if ideal > ctx.segue.overlap >= floor:
@@ -1056,11 +1061,19 @@ class CandidateFactory:
             style=TransitionStyle.SEGUE,
             fadeout_trim=tail.fadeout_trim,
         )
-        # within the quiet material a side already quiet at its own edge plays as
-        # recorded: fading it again only buries it, while a side still loud there fades
-        # equal-power. A longer overlap reaches loud parts on both sides, so both fade
-        # equal-power (unless the record's own mastered fade covers the outgoing side)
-        # and two loud parts are never summed at full gain
+        # An uncertain exit needs a fade on both sides, even on quiet music.
+        if not ctx.early_downbeat:
+            plan = self._segue_curves(plan)
+        return Candidate(
+            spec=spec, plan=plan, metrics=self._score(spec, plan), ideal_bars=spec.ideal_bars
+        )
+
+    def _segue_curves(self, plan: TransitionPlan) -> TransitionPlan:
+        """Leave naturally quiet edges at full gain while fading the louder side."""
+        ctx = self._ctx
+        assert ctx.segue is not None
+        # A longer overlap reaches loud parts on both sides. Fade both unless
+        # the record's own mastered fade already covers the outgoing side.
         within_material = (
             plan.crossfade_duration <= ctx.segue.quiet_tail + ctx.segue.quiet_head + 1e-6
         )
@@ -1074,9 +1087,7 @@ class CandidateFactory:
         bar_in = ctx.incoming.beats_per_bar * 60.0 / ctx.incoming.bpm
         if within_material and _quiet_over(ctx.incoming.analysis, 0.0, bar_in):
             plan = replace(plan, fadein_curve="nofade")
-        return Candidate(
-            spec=spec, plan=plan, metrics=self._score(spec, plan), ideal_bars=spec.ideal_bars
-        )
+        return plan
 
     def _build_echo_out(self, spec: CandidateSpec) -> Candidate | None:
         """
