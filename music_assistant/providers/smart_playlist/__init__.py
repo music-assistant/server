@@ -18,6 +18,7 @@ import time
 import uuid as _uuid
 from collections.abc import Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import replace as dc_replace
 from itertools import zip_longest
 from pathlib import Path
@@ -38,6 +39,7 @@ from music_assistant_models.enums import (
     SortField,
 )
 from music_assistant_models.errors import (
+    InsufficientPermissions,
     InvalidDataError,
     InvalidProviderURI,
     MediaNotFoundError,
@@ -80,6 +82,7 @@ from music_assistant.providers.smart_playlist.helpers import (
     LOGIC_AND,
     RULES_FILENAME,
     SmartPlaylistRules,
+    library_playlist_id,
     read_json,
     validate_rules,
     write_json,
@@ -113,6 +116,13 @@ MAX_AI_DESCRIPTION_BYTES = 2048
 # barren batches in a row a seed may yield before it counts as exhausted; base tracks are
 # sampled at random, so one batch of only already-seen tracks doesn't mean the seed is spent
 MAX_UNPRODUCTIVE_SEED_ROUNDS = 1
+
+# The smart playlists ("<instance_id>/<playlist_id>") being evaluated further up the current
+# call chain. A context variable rather than provider state, so a playlist another task is
+# evaluating at the same time is not taken for a circular reference.
+_RESOLVING_PLAYLIST_KEYS: ContextVar[frozenset[str]] = ContextVar(
+    "smart_playlist_resolving_playlist_keys", default=frozenset()
+)
 
 SUPPORTED_FEATURES: set[ProviderFeature] = {
     ProviderFeature.BROWSE,
@@ -181,6 +191,20 @@ def _filter_by_last_played(tracks: list[Track], value: int | None, unit: str | N
 
     threshold_timestamp = int(time.time()) - seconds
     return [t for t in tracks if not t.last_played or t.last_played < threshold_timestamp]
+
+
+def _track_identity_keys(item: MediaItemType) -> set[tuple[str, str]]:
+    """
+    Return the (provider instance, item id) pairs that identify a track or other item.
+
+    A library track and the same track listed by a provider playlist share the pair of the
+    provider mapping, while their URIs differ.
+
+    :param item: A library item or a provider item.
+    """
+    keys = {(item.provider, item.item_id)}
+    keys.update((m.provider_instance, m.item_id) for m in item.provider_mappings)
+    return keys
 
 
 class SmartPlaylistProvider(PluginProvider):
@@ -391,29 +415,43 @@ class SmartPlaylistProvider(PluginProvider):
         resolved_id, rules = await self._resolve_rules_for_playlist_id(prov_playlist_id)
         if rules is None:
             return []
-        if not rules.is_dynamic:
-            return await self._evaluate_rules(rules)
-        user = get_current_user()
-        visible = visible_music_sources(self.mass, user) if user else None
-        if visible is not None and not visible:
-            # no source to sample from: the empty filter below would read as unrestricted
-            return []
-        # Tuple ensures a stable cache key and carries the filter into background SWR refreshes.
-        user_provider_filter = tuple(sorted(visible)) if visible is not None else ()
-        # Filter the cached sample at the boundary (not inside the cached evaluation) so a
-        # recency-filtered batch from a queue refill never gets cached and served to browse.
-        if (rules.favorites_only or rules.exclude_favorites) and user:
-            # favorites are personal, so this sample is keyed on (and evaluated as) the user
-            sample = await self._cached_dynamic_sample(
-                resolved_id, user_provider_filter, favorites_user_id=user.user_id
+        # Playlist rules may not name a smart playlist, but a smart playlist can still reach
+        # itself another way: seeded on itself, or through a radio playlist seeded on it.
+        # Without this guard, evaluating it would re-enter this method and recurse forever.
+        self_key = f"{self.instance_id}/{resolved_id}"
+        resolving = _RESOLVING_PLAYLIST_KEYS.get()
+        if self_key in resolving:
+            self.logger.warning(
+                "Skipping smart playlist %s: circular playlist reference detected", resolved_id
             )
-        else:
-            sample = await self._cached_dynamic_sample(resolved_id, user_provider_filter)
-        # a cached sample carries the favorite state of whoever filled it
-        sample = await with_user_favorites(self.mass, user, sample)
-        if rules.exclude_favorites:
-            sample = [track for track in sample if track.favorite is not True]
-        return filter_tracks(sample)
+            return []
+        resolving_token = _RESOLVING_PLAYLIST_KEYS.set(resolving | {self_key})
+        try:
+            if not rules.is_dynamic:
+                return await self._evaluate_rules(rules)
+            user = get_current_user()
+            visible = visible_music_sources(self.mass, user) if user else None
+            if visible is not None and not visible:
+                # no source to sample from: the empty filter below would read as unrestricted
+                return []
+            # Tuple ensures a stable cache key and carries the filter into background SWR refreshes.
+            user_provider_filter = tuple(sorted(visible)) if visible is not None else ()
+            # Filter the cached sample at the boundary (not inside the cached evaluation) so a
+            # recency-filtered batch from a queue refill never gets cached and served to browse.
+            if (rules.favorites_only or rules.exclude_favorites) and user:
+                # favorites are personal, so this sample is keyed on (and evaluated as) the user
+                sample = await self._cached_dynamic_sample(
+                    resolved_id, user_provider_filter, favorites_user_id=user.user_id
+                )
+            else:
+                sample = await self._cached_dynamic_sample(resolved_id, user_provider_filter)
+            # a cached sample carries the favorite state of whoever filled it
+            sample = await with_user_favorites(self.mass, user, sample)
+            if rules.exclude_favorites:
+                sample = [track for track in sample if track.favorite is not True]
+            return filter_tracks(sample)
+        finally:
+            _RESOLVING_PLAYLIST_KEYS.reset(resolving_token)
 
     async def resolve_image(self, path: str) -> str | bytes:
         """Return the smart playlist provider icon as fallback image."""
@@ -442,6 +480,7 @@ class SmartPlaylistProvider(PluginProvider):
         parsed_rules = SmartPlaylistRules.from_dict(rules)
         parsed_rules.is_dynamic = is_dynamic
         self._validate_rules(parsed_rules)
+        await self._reject_smart_playlist_refs(parsed_rules)
 
         playlist_id = str(_uuid.uuid4())
         self._names_store[playlist_id] = name
@@ -471,6 +510,7 @@ class SmartPlaylistProvider(PluginProvider):
         """
         parsed_rules = SmartPlaylistRules.from_dict(rules)
         self._validate_rules(parsed_rules)
+        await self._reject_smart_playlist_refs(parsed_rules)
 
         if count is not None:
             if not 1 <= count <= 2000:
@@ -555,6 +595,7 @@ class SmartPlaylistProvider(PluginProvider):
             added = [folder for folder in submitted if folder not in stored]
             parsed_rules.folder_paths = kept + added
         self._validate_rules(parsed_rules)
+        await self._reject_smart_playlist_refs(parsed_rules)
 
         rules_changed = existing is None or existing.to_dict() != parsed_rules.to_dict()
 
@@ -608,6 +649,7 @@ class SmartPlaylistProvider(PluginProvider):
         """
         parsed_rules = SmartPlaylistRules.from_dict(rules)
         self._validate_rules(parsed_rules)
+        await self._reject_smart_playlist_refs(parsed_rules)
         # Override limit so count reflects all matching tracks, not just the playback limit.
         parsed_rules.limit = FETCH_LIMIT
         tracks = await self._evaluate_rules(parsed_rules)
@@ -628,6 +670,7 @@ class SmartPlaylistProvider(PluginProvider):
         """
         parsed_rules = SmartPlaylistRules.from_dict(rules)
         self._validate_rules(parsed_rules)
+        await self._reject_smart_playlist_refs(parsed_rules)
         original_limit = parsed_rules.limit
         parsed_rules.limit = max(1, min(limit, 2000))
         tracks = await self._evaluate_rules(parsed_rules)
@@ -860,8 +903,27 @@ class SmartPlaylistProvider(PluginProvider):
             if rules.excluded_album_types
             else asyncio.sleep(0),
         )
+        # resolved one after the other: either may raise, and a gathered sibling would be
+        # left running with its own failure unretrieved
+        included_playlist_track_keys = (
+            await self._resolve_playlist_track_keys(rules.included_playlist_uris)
+            if rules.included_playlist_uris
+            else None
+        )
+        excluded_playlist_track_keys = (
+            await self._resolve_playlist_track_keys(rules.excluded_playlist_uris)
+            if rules.excluded_playlist_uris
+            else None
+        )
         tracks = self._apply_exclusions(
-            tracks, rules, excluded_genre_names, excl_album_type_ids or None
+            tracks,
+            rules,
+            excluded_genre_names,
+            excl_album_type_ids or None,
+            # an include rule whose playlists resolve to no tracks matches nothing,
+            # so its empty set must not read as "no include rule"
+            included_playlist_track_keys,
+            excluded_playlist_track_keys or None,
         )
         if rules.excluded_genre_ids:
             in_excluded_genre = await self.mass.music.genres.tracks_in_genres(
@@ -947,14 +1009,25 @@ class SmartPlaylistProvider(PluginProvider):
         rules: SmartPlaylistRules,
         excluded_genre_names: set[str] | None = None,
         excl_album_type_ids: set[int] | None = None,
+        included_playlist_track_keys: set[tuple[str, str]] | None = None,
+        excluded_playlist_track_keys: set[tuple[str, str]] | None = None,
     ) -> list[Track]:
-        """Filter out tracks whose artist, album, URI, genre or album type is in the exclusion lists."""
+        """
+        Filter tracks by exclusion lists, album type and required playlist membership.
+
+        :param included_playlist_track_keys: The identity keys of the included playlists'
+            tracks, None when there is no include rule. An empty set keeps no track.
+        :param excluded_playlist_track_keys: The identity keys of the excluded playlists'
+            tracks.
+        """
         if (
             not rules.excluded_artist_ids
             and not rules.excluded_album_ids
             and not rules.excluded_track_uris
             and not excluded_genre_names
             and not excl_album_type_ids
+            and included_playlist_track_keys is None
+            and not excluded_playlist_track_keys
         ):
             return tracks
         excl_artists = set(rules.excluded_artist_ids)
@@ -962,6 +1035,16 @@ class SmartPlaylistProvider(PluginProvider):
         excl_uris = set(rules.excluded_track_uris)
         result = []
         for track in tracks:
+            if included_playlist_track_keys is not None or excluded_playlist_track_keys:
+                track_keys = _track_identity_keys(track)
+                if included_playlist_track_keys is not None and track_keys.isdisjoint(
+                    included_playlist_track_keys
+                ):
+                    continue
+                if excluded_playlist_track_keys and not track_keys.isdisjoint(
+                    excluded_playlist_track_keys
+                ):
+                    continue
             if track.uri and track.uri in excl_uris:
                 continue
             if (
@@ -997,6 +1080,81 @@ class SmartPlaylistProvider(PluginProvider):
                 continue
             result.append(track)
         return result
+
+    async def _resolve_playlist_track_keys(self, playlist_uris: list[str]) -> set[tuple[str, str]]:
+        """
+        Resolve playlist URIs to the identity keys of the tracks they currently contain.
+
+        Used for the included/excluded_playlist_uris rules. A smart playlist, a URI that is
+        not a library playlist, or a playlist that no longer exists or that the user may not
+        see, adds no tracks.
+
+        :param playlist_uris: The library playlist URIs to resolve.
+        :raises MusicAssistantError: A playlist could not be read for another reason, such as
+            its provider being unavailable, so the rules cannot be evaluated; an empty result
+            would be taken (and cached) for a real one.
+        """
+        track_keys: set[tuple[str, str]] = set()
+        for playlist_uri in playlist_uris:
+            if (item_id := library_playlist_id(playlist_uri)) is None:
+                self.logger.warning("Not a library playlist URI: %s", playlist_uri)
+                continue
+            try:
+                if await self._is_smart_playlist(item_id):
+                    # evaluating it here would nest smart playlists, which may refer back
+                    self.logger.warning(
+                        "Skipping playlist %s: a smart playlist cannot filter another one",
+                        playlist_uri,
+                    )
+                    continue
+                playlist_keys: set[tuple[str, str]] = set()
+                async for track in self.mass.music.playlists.iter_tracks(item_id, "library"):
+                    playlist_keys |= _track_identity_keys(track)
+                    await asyncio.sleep(0)  # yield to eventloop
+            except (MediaNotFoundError, InsufficientPermissions) as err:
+                # gone, or hidden from this user, for good: it holds no tracks for these rules
+                self.logger.warning("Playlist %s adds no tracks: %s", playlist_uri, err)
+                continue
+            except MusicAssistantError as err:
+                self.logger.warning("Could not resolve playlist %s: %s", playlist_uri, err)
+                raise
+            track_keys |= playlist_keys
+        return track_keys
+
+    async def _reject_smart_playlist_refs(self, rules: SmartPlaylistRules) -> None:
+        """
+        Refuse playlist rules that name a smart playlist.
+
+        :param rules: Rules that passed validate_rules, so every playlist URI is a library one.
+        :raises InvalidDataError: A playlist rule names a smart playlist.
+        """
+        for playlist_uri in (*rules.included_playlist_uris, *rules.excluded_playlist_uris):
+            item_id = library_playlist_id(playlist_uri)
+            if item_id is None:
+                continue
+            try:
+                is_smart = await self._is_smart_playlist(item_id)
+            except MediaNotFoundError:
+                # let a since-deleted playlist through, so the rules naming it stay editable;
+                # it adds no tracks when evaluated
+                continue
+            if is_smart:
+                msg = f"A smart playlist cannot filter on another smart playlist: {playlist_uri}"
+                raise InvalidDataError(msg)
+
+    async def _is_smart_playlist(self, library_id: str) -> bool:
+        """
+        Return whether a library playlist is a smart playlist, of this or any other instance.
+
+        :param library_id: The playlist's library id.
+        :raises MediaNotFoundError: The playlist does not exist.
+        """
+        playlist = await self.mass.music.playlists.get_library_item(library_id)
+        if not self._visible_to_caller(playlist):
+            # answer as for an ordinary playlist, so whether it exists is not given away;
+            # reading its tracks then fails as not found
+            return False
+        return any(m.provider_domain == self.domain for m in playlist.provider_mappings)
 
     def _filter_by_album_ids(self, tracks: list[Track], allowed_album_ids: set[int]) -> list[Track]:
         """Keep only tracks whose album ID is in the allowed set; pass through tracks with no resolvable album ID."""

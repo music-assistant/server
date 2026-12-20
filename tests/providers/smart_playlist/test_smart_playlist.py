@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import time
+from collections.abc import AsyncGenerator, Callable
 from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -52,6 +53,7 @@ from music_assistant.helpers.track_filter import track_filter
 from music_assistant.models.plugin import AIEngine, PluginProvider
 from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 from music_assistant.providers.smart_playlist import (
+    _RESOLVING_PLAYLIST_KEYS,
     CONF_AI_DESCRIPTIONS,
     CONF_AI_ENGINE,
     MAX_AI_DESCRIPTION_BYTES,
@@ -323,6 +325,40 @@ class TestRuleValidation:
         )
         with pytest.raises(InvalidDataError, match="Too many seeds"):
             plugin._validate_rules(rules)
+
+    def test_library_playlist_uris_pass(self) -> None:
+        """Library playlist URIs are accepted."""
+        plugin = self._make_plugin()
+        rules = SmartPlaylistRules(
+            included_playlist_uris=["library://playlist/3"],
+            excluded_playlist_uris=["library://playlist/12345"],
+        )
+        plugin._validate_rules(rules)  # should not raise
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            "spotify--abc://playlist/37i9dQZF1DX",
+            "smart_playlist--abc://playlist/uuid1",
+            "library://track/5",
+            "library://playlist/",
+            "library://playlist/abc",
+            "library://playlist/3/",
+            "library://playlist/" + chr(0xB2),  # a digit to isdigit(), not to int()
+            "://playlist/3",
+            "library:playlist:3",
+            "",
+        ],
+    )
+    def test_non_library_playlist_uri_raises(self, uri: str) -> None:
+        """A playlist rule URI that names no library playlist raises InvalidDataError."""
+        plugin = self._make_plugin()
+        for rules in (
+            SmartPlaylistRules(included_playlist_uris=[uri]),
+            SmartPlaylistRules(excluded_playlist_uris=[uri]),
+        ):
+            with pytest.raises(InvalidDataError, match="Invalid playlist URI"):
+                plugin._validate_rules(rules)
 
     def test_negative_min_duration_raises(self) -> None:
         """Negative min_duration raises InvalidDataError."""
@@ -1433,6 +1469,313 @@ async def test_exclusion_filters_out_excluded_uri() -> None:
     rules = SmartPlaylistRules(excluded_track_uris=["library://track/2"], limit=10)
     result = await plugin._evaluate_rules(rules)
     assert all(t.uri != "library://track/2" for t in result)
+
+
+# a smart playlist, by the library id it is stored under
+SMART_LIBRARY_PLAYLIST_URI = "library://playlist/9"
+# a smart playlist the calling user may not see
+HIDDEN_SMART_LIBRARY_PLAYLIST_URI = "library://playlist/10"
+MISSING_ID = "404"
+
+
+SPOTIFY_INSTANCE = "spotify--x"
+
+
+def _library_track_on_spotify(library_id: str, spotify_id: str) -> MagicMock:
+    """Build a library track whose provider mapping is a Spotify track."""
+    track = _make_mock_track(library_id, f"library://track/{library_id}")
+    track.provider = "library"
+    track.provider_mappings = [MagicMock(provider_instance=SPOTIFY_INSTANCE, item_id=spotify_id)]
+    return track
+
+
+def _library_track_without_mappings(library_id: str) -> MagicMock:
+    """Build a library track whose provider mappings were not loaded."""
+    track = _make_mock_track(library_id, f"library://track/{library_id}")
+    track.provider = "library"
+    track.provider_mappings = []
+    return track
+
+
+def _spotify_track(spotify_id: str) -> MagicMock:
+    """Build a Spotify track as a streaming playlist or a seed pool lists it."""
+    track = _make_mock_track(spotify_id, f"{SPOTIFY_INSTANCE}://track/{spotify_id}")
+    track.provider = SPOTIFY_INSTANCE
+    track.provider_mappings = [MagicMock(provider_instance=SPOTIFY_INSTANCE, item_id=spotify_id)]
+    return track
+
+
+@pytest.fixture(
+    params=[
+        lambda _library_id, spotify_id: _spotify_track(spotify_id),
+        _library_track_on_spotify,
+        lambda library_id, _spotify_id: _library_track_without_mappings(library_id),
+    ],
+    ids=["streaming playlist", "builtin playlist", "builtin playlist without mappings"],
+)
+def playlist_lists(request: pytest.FixtureRequest) -> Callable[[str, str], MagicMock]:
+    """
+    Return how a playlist lists a library track, given its library and Spotify ids.
+
+    A streaming playlist lists the provider's track, with its own URI; a builtin playlist
+    lists the library track, as a separate object from the one in the library listing,
+    which may come without its provider mappings so only its library id can match.
+    """
+    return cast("Callable[[str, str], MagicMock]", request.param)
+
+
+def _make_playlist_rules_plugin(
+    library: list[MagicMock], playlist_tracks: dict[str, list[MagicMock] | Exception]
+) -> SmartPlaylistProvider:
+    """Build a plugin over the given library, whose playlists hold the given tracks or fail."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    config.instance_id = "smart_playlist--abc"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    cast("Any", plugin)._get_library_tracks = AsyncMock(return_value=library)
+
+    async def iter_tracks(item_id: str, provider: str) -> AsyncGenerator[MagicMock]:
+        contents = playlist_tracks.get(f"{provider}://playlist/{item_id}", [])
+        if isinstance(contents, Exception):
+            raise contents
+        for track in contents:
+            yield track
+
+    async def get_library_item(item_id: str) -> MagicMock:
+        if item_id == MISSING_ID:
+            raise MediaNotFoundError(f"Playlist {item_id} not found")
+        uri = f"library://playlist/{item_id}"
+        playlist = MagicMock()
+        playlist.hidden = uri == HIDDEN_SMART_LIBRARY_PLAYLIST_URI
+        smart = uri in (SMART_LIBRARY_PLAYLIST_URI, HIDDEN_SMART_LIBRARY_PLAYLIST_URI)
+        playlist.provider_mappings = [MagicMock(provider_domain="smart_playlist")] if smart else []
+        return playlist
+
+    mass.music.playlists.iter_tracks = iter_tracks
+    mass.music.playlists.get_library_item = get_library_item
+    mass.music.playlists.visible_to_caller = lambda playlist: not playlist.hidden
+    return plugin
+
+
+@pytest.mark.asyncio
+async def test_included_playlist_keeps_only_its_tracks(
+    playlist_lists: Callable[[str, str], MagicMock],
+) -> None:
+    """An included playlist keeps the library tracks it lists and drops the rest."""
+    t1 = _library_track_on_spotify("1", "sp1")
+    t2 = _library_track_on_spotify("2", "sp2")
+    plugin = _make_playlist_rules_plugin(
+        [t1, t2], {"library://playlist/3": [playlist_lists("1", "sp1")]}
+    )
+
+    rules = SmartPlaylistRules(included_playlist_uris=["library://playlist/3"], limit=10)
+    result = await plugin._evaluate_rules(rules)
+    assert [t.uri for t in result] == ["library://track/1"]
+
+
+@pytest.mark.asyncio
+async def test_excluded_playlist_drops_its_tracks(
+    playlist_lists: Callable[[str, str], MagicMock],
+) -> None:
+    """An excluded playlist drops the library tracks it lists."""
+    t1 = _library_track_on_spotify("1", "sp1")
+    t2 = _library_track_on_spotify("2", "sp2")
+    plugin = _make_playlist_rules_plugin(
+        [t1, t2], {"library://playlist/3": [playlist_lists("1", "sp1")]}
+    )
+
+    rules = SmartPlaylistRules(excluded_playlist_uris=["library://playlist/3"], limit=10)
+    result = await plugin._evaluate_rules(rules)
+    assert [t.uri for t in result] == ["library://track/2"]
+
+
+@pytest.mark.asyncio
+async def test_included_playlist_keeps_a_matching_streaming_track() -> None:
+    """A streaming track (as a seed pool yields) matches the playlist listing the same track."""
+    streaming = _spotify_track("sp1")
+    other = _spotify_track("sp2")
+    plugin = _make_playlist_rules_plugin([], {"library://playlist/3": [_spotify_track("sp1")]})
+    keys = await plugin._resolve_playlist_track_keys(["library://playlist/3"])
+
+    result = plugin._apply_exclusions(
+        [streaming, other], SmartPlaylistRules(), included_playlist_track_keys=keys
+    )
+    assert result == [streaming]
+
+
+@pytest.mark.asyncio
+async def test_included_empty_playlist_matches_nothing() -> None:
+    """An include rule whose playlists hold no tracks keeps no track, not every track."""
+    t1 = _make_mock_track("1", "library://track/1")
+    plugin = _make_playlist_rules_plugin([t1], {})
+
+    rules = SmartPlaylistRules(included_playlist_uris=["library://playlist/3"], limit=10)
+    assert await plugin._evaluate_rules(rules) == []
+
+
+@pytest.mark.asyncio
+async def test_smart_playlist_in_rules_is_never_evaluated() -> None:
+    """A smart playlist that reached the rules anyway adds no tracks instead of being nested."""
+    t1 = _make_mock_track("1", "library://track/1")
+    plugin = _make_playlist_rules_plugin([t1], {SMART_LIBRARY_PLAYLIST_URI: [t1]})
+
+    included = SmartPlaylistRules(included_playlist_uris=[SMART_LIBRARY_PLAYLIST_URI], limit=10)
+    assert await plugin._evaluate_rules(included) == []
+    excluded = SmartPlaylistRules(excluded_playlist_uris=[SMART_LIBRARY_PLAYLIST_URI], limit=10)
+    assert [t.uri for t in await plugin._evaluate_rules(excluded)] == ["library://track/1"]
+
+
+@pytest.mark.asyncio
+async def test_rules_naming_a_smart_playlist_are_refused() -> None:
+    """Counting (like saving) rules that filter on a smart playlist raises InvalidDataError."""
+    plugin = _make_playlist_rules_plugin([], {})
+
+    for rules in (
+        {"included_playlist_uris": [SMART_LIBRARY_PLAYLIST_URI]},
+        {"excluded_playlist_uris": [SMART_LIBRARY_PLAYLIST_URI]},
+    ):
+        with pytest.raises(InvalidDataError, match="another smart playlist"):
+            await plugin.count_tracks(rules)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "playlist_uri",
+    [f"library://playlist/{MISSING_ID}", HIDDEN_SMART_LIBRARY_PLAYLIST_URI],
+    ids=["deleted", "hidden smart playlist"],
+)
+async def test_rules_naming_an_unknown_playlist_are_accepted(playlist_uri: str) -> None:
+    """A deleted or hidden playlist passes the check: editing stays possible, nothing leaks."""
+    plugin = _make_playlist_rules_plugin([], {})
+
+    rules = SmartPlaylistRules(included_playlist_uris=[playlist_uri])
+    await plugin._reject_smart_playlist_refs(rules)  # should not raise
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "playlist_uri", ["library://playlist/abc", "spotify--abc://playlist/x"], ids=["id", "provider"]
+)
+async def test_uri_that_names_no_library_playlist_adds_no_tracks(playlist_uri: str) -> None:
+    """A rule URI that slipped past validation is skipped instead of failing the evaluation."""
+    t1 = _make_mock_track("1", "library://track/1")
+    plugin = _make_playlist_rules_plugin([t1], {})
+
+    rules = SmartPlaylistRules(included_playlist_uris=[playlist_uri], limit=10)
+    assert await plugin._evaluate_rules(rules) == []
+
+
+@pytest.mark.asyncio
+async def test_smart_playlist_reached_again_in_its_own_evaluation_is_skipped() -> None:
+    """A smart playlist evaluated further up the call chain yields no tracks, not recursion."""
+    t1 = _make_mock_track("1", "library://track/1")
+    plugin = _make_playlist_rules_plugin([t1], {})
+    plugin._resolve_rules_for_playlist_id = AsyncMock(  # type: ignore[method-assign]
+        return_value=("uuid1", SmartPlaylistRules(limit=10, is_dynamic=False))
+    )
+
+    token = _RESOLVING_PLAYLIST_KEYS.set(frozenset({"smart_playlist--abc/uuid1"}))
+    try:
+        assert await plugin.get_playlist_tracks("uuid1") == []
+    finally:
+        _RESOLVING_PLAYLIST_KEYS.reset(token)
+    assert [t.uri for t in await plugin.get_playlist_tracks("uuid1")] == ["library://track/1"]
+
+
+@pytest.mark.asyncio
+async def test_smart_playlist_another_task_is_evaluating_is_not_circular() -> None:
+    """A smart playlist a concurrent task is evaluating still yields its tracks."""
+    t1 = _make_mock_track("1", "library://track/1")
+    plugin = _make_playlist_rules_plugin([t1], {})
+    plugin._resolve_rules_for_playlist_id = AsyncMock(  # type: ignore[method-assign]
+        return_value=("uuid1", SmartPlaylistRules(limit=10, is_dynamic=False))
+    )
+    evaluating = asyncio.Event()
+    done = asyncio.Event()
+
+    async def other_evaluation() -> None:
+        _RESOLVING_PLAYLIST_KEYS.set(frozenset({"smart_playlist--abc/uuid1"}))
+        evaluating.set()
+        await done.wait()
+
+    other = asyncio.create_task(other_evaluation())
+    await evaluating.wait()
+    try:
+        result = await plugin.get_playlist_tracks("uuid1")
+    finally:
+        done.set()
+        await other
+    assert [t.uri for t in result] == ["library://track/1"]
+
+
+@pytest.mark.asyncio
+async def test_rules_naming_a_regular_playlist_are_accepted() -> None:
+    """Rules that filter on regular library playlists pass the check."""
+    plugin = _make_playlist_rules_plugin([], {})
+
+    rules = SmartPlaylistRules(
+        included_playlist_uris=["library://playlist/3"],
+        excluded_playlist_uris=["library://playlist/4"],
+    )
+    await plugin._reject_smart_playlist_refs(rules)  # should not raise
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rules",
+    [
+        pytest.param(
+            SmartPlaylistRules(included_playlist_uris=["library://playlist/3"], limit=10),
+            id="included",
+        ),
+        pytest.param(
+            SmartPlaylistRules(excluded_playlist_uris=["library://playlist/3"], limit=10),
+            id="excluded",
+        ),
+    ],
+)
+async def test_playlist_that_cannot_be_read_fails_the_evaluation(
+    rules: SmartPlaylistRules,
+) -> None:
+    """A playlist rule whose playlist fails to load raises instead of yielding a wrong result."""
+    t1 = _make_mock_track("1", "library://track/1")
+    plugin = _make_playlist_rules_plugin(
+        [t1], {"library://playlist/3": ProviderUnavailableError("offline")}
+    )
+
+    with pytest.raises(ProviderUnavailableError):
+        await plugin._evaluate_rules(rules)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [MediaNotFoundError("deleted"), InsufficientPermissions("private")],
+    ids=["deleted", "hidden"],
+)
+async def test_playlist_that_is_gone_adds_no_tracks(error: Exception) -> None:
+    """A deleted or hidden playlist adds no tracks instead of failing every evaluation."""
+    t1 = _make_mock_track("1", "library://track/1")
+    plugin = _make_playlist_rules_plugin([t1], {"library://playlist/3": error})
+
+    included = SmartPlaylistRules(included_playlist_uris=["library://playlist/3"], limit=10)
+    assert await plugin._evaluate_rules(included) == []
+    excluded = SmartPlaylistRules(excluded_playlist_uris=["library://playlist/3"], limit=10)
+    assert [t.uri for t in await plugin._evaluate_rules(excluded)] == ["library://track/1"]
+
+
+@pytest.mark.asyncio
+async def test_excluded_playlist_without_tracks_keeps_every_track() -> None:
+    """An exclude rule whose playlists resolve to no tracks drops nothing."""
+    t1 = _make_mock_track("1", "library://track/1")
+    plugin = _make_playlist_rules_plugin([t1], {})
+
+    rules = SmartPlaylistRules(excluded_playlist_uris=["library://playlist/3"], limit=10)
+    result = await plugin._evaluate_rules(rules)
+    assert [t.uri for t in result] == ["library://track/1"]
 
 
 @pytest.mark.asyncio

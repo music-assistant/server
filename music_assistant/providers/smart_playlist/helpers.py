@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import aiofiles
-from music_assistant_models.enums import AlbumType
+from music_assistant_models.enums import AlbumType, MediaType
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.helpers.json import json_dumps, json_loads
@@ -18,6 +18,8 @@ LOGIC_AND = "AND"
 LOGIC_OR = "OR"
 DEFAULT_TRACK_LIMIT = 100
 MAX_SEEDS = 10
+MAX_PLAYLIST_REFS = 10
+LIBRARY_PLAYLIST_URI_PREFIX = f"library://{MediaType.PLAYLIST.value}/"
 RULES_FILENAME = "smart_playlist_rules.json"
 
 
@@ -139,6 +141,10 @@ class SmartPlaylistRules:
     last_played_before_value: int | None = None
     last_played_before_unit: str | None = None  # "hours", "days", "weeks", "months"
     exclude_favorites: bool = False
+    included_playlist_uris: list[str] = field(default_factory=list)
+    excluded_playlist_uris: list[str] = field(default_factory=list)
+    included_playlist_names: dict[str, str] = field(default_factory=dict)
+    excluded_playlist_names: dict[str, str] = field(default_factory=dict)
 
     def all_seed_uris(self) -> list[str]:
         """Return every seed URI across the four seed lists, deduplicated, original order."""
@@ -192,6 +198,10 @@ class SmartPlaylistRules:
             "max_duration": self.max_duration,
             "last_played_before_value": self.last_played_before_value,
             "last_played_before_unit": self.last_played_before_unit,
+            "included_playlist_uris": self.included_playlist_uris,
+            "excluded_playlist_uris": self.excluded_playlist_uris,
+            "included_playlist_names": self.included_playlist_names,
+            "excluded_playlist_names": self.excluded_playlist_names,
         }
 
     @classmethod
@@ -255,6 +265,18 @@ class SmartPlaylistRules:
                 data.get("last_played_before_value"), "last_played_before_value"
             ),
             last_played_before_unit=data.get("last_played_before_unit"),
+            included_playlist_uris=_coerce_str_list(
+                data.get("included_playlist_uris"), "included_playlist_uris"
+            ),
+            excluded_playlist_uris=_coerce_str_list(
+                data.get("excluded_playlist_uris"), "excluded_playlist_uris"
+            ),
+            included_playlist_names=_coerce_str_keyed_dict(
+                data.get("included_playlist_names"), "included_playlist_names"
+            ),
+            excluded_playlist_names=_coerce_str_keyed_dict(
+                data.get("excluded_playlist_names"), "excluded_playlist_names"
+            ),
         )
 
     def human_readable(self) -> str:
@@ -300,6 +322,7 @@ class SmartPlaylistRules:
             parts.append(f"Excl. genres: {', '.join(names)}")
         if self.excluded_track_uris:
             parts.append(f"Excl. {len(self.excluded_track_uris)} track(s)")
+        parts.extend(self._format_playlists())
         if self.album_types:
             parts.append(f"Album types: {', '.join(self.album_types)}")
         if self.excluded_album_types:
@@ -345,6 +368,21 @@ class SmartPlaylistRules:
         unit_display = self.last_played_before_unit  # hours, days, weeks, months
         return f"Not played in {self.last_played_before_value} {unit_display}"
 
+    def _format_playlists(self) -> list[str]:
+        """Format required and excluded playlist membership as human-readable strings."""
+        parts: list[str] = []
+        if self.included_playlist_uris:
+            names = [
+                self.included_playlist_names.get(uri, uri) for uri in self.included_playlist_uris
+            ]
+            parts.append(f"In playlist: {', '.join(names)}")
+        if self.excluded_playlist_uris:
+            names = [
+                self.excluded_playlist_names.get(uri, uri) for uri in self.excluded_playlist_uris
+            ]
+            parts.append(f"Excl. playlist: {', '.join(names)}")
+        return parts
+
 
 def validate_rules(rules: SmartPlaylistRules) -> None:
     """Raise InvalidDataError if any rule field is out of allowed range."""
@@ -379,10 +417,7 @@ def validate_rules(rules: SmartPlaylistRules) -> None:
                 "Expected '<filesystem provider instance>://<path>'"
             )
             raise InvalidDataError(msg)
-    total_seeds = len(rules.all_seed_uris())
-    if total_seeds > MAX_SEEDS:
-        msg = f"Too many seeds: {total_seeds} > {MAX_SEEDS}"
-        raise InvalidDataError(msg)
+    _validate_references(rules)
     valid_album_types = {t.value for t in AlbumType}
     for at in rules.album_types:
         if at not in valid_album_types:
@@ -425,6 +460,19 @@ def validate_rules(rules: SmartPlaylistRules) -> None:
         raise InvalidDataError(msg)
 
 
+def library_playlist_id(playlist_uri: str) -> str | None:
+    """
+    Return the library id in a 'library://playlist/<id>' URI.
+
+    :param playlist_uri: A playlist rule URI.
+    :return: The numeric library id, or None for any other URI.
+    """
+    item_id = playlist_uri.removeprefix(LIBRARY_PLAYLIST_URI_PREFIX)
+    if item_id != playlist_uri and item_id.isascii() and item_id.isdecimal():
+        return item_id
+    return None
+
+
 async def read_json(path: str) -> object:
     """Read a JSON file and return its contents."""
     async with aiofiles.open(path, encoding="utf-8") as fh:
@@ -453,3 +501,21 @@ async def write_json(path: str, data: dict[str, Any]) -> None:
     # rename against cleanup; the rename itself is atomic, so the destination is never truncated.
     payload = json_dumps(data, indent=True)
     await asyncio.to_thread(_atomic_write, path, payload)
+
+
+def _validate_references(rules: SmartPlaylistRules) -> None:
+    """Raise InvalidDataError for too many seeds or playlist URIs, or a non-library playlist."""
+    total_seeds = len(rules.all_seed_uris())
+    if total_seeds > MAX_SEEDS:
+        msg = f"Too many seeds: {total_seeds} > {MAX_SEEDS}"
+        raise InvalidDataError(msg)
+    playlist_uris = (*rules.included_playlist_uris, *rules.excluded_playlist_uris)
+    if len(playlist_uris) > MAX_PLAYLIST_REFS:
+        msg = f"Too many playlist references: {len(playlist_uris)} > {MAX_PLAYLIST_REFS}"
+        raise InvalidDataError(msg)
+    # only library playlists, as the clients pick and store them; a provider playlist in the
+    # library has a library id too
+    for playlist_uri in playlist_uris:
+        if library_playlist_id(playlist_uri) is None:
+            msg = f"Invalid playlist URI: {playlist_uri!r}. Expected 'library://playlist/<id>'"
+            raise InvalidDataError(msg)
