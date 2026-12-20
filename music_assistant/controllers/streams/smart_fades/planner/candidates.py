@@ -980,9 +980,21 @@ class CandidateFactory:
             # groove enters beyond the buffered head — unreachable defensively
             return True, fadein_trim_start
         deep_trim = entry - crossfade_duration
-        downbeats = self._ctx.incoming.downbeats
+        incoming = self._ctx.incoming
+        downbeats = incoming.downbeats
         if len(downbeats):
-            deep_trim = float(downbeats[np.argmin(np.abs(downbeats - deep_trim))])
+            index = int(np.argmin(np.abs(downbeats - deep_trim)))
+            # Rounding to the next downbeat can push an otherwise reachable
+            # groove past the buffered head. Keep the previous bar in play.
+            end = float(downbeats[index]) + crossfade_duration
+            bar = incoming.beats_per_bar * 60.0 / incoming.bpm
+            if (
+                index > 0
+                and entry <= self._ctx.fade_in_duration < end
+                and deep_trim - float(downbeats[index - 1]) <= bar
+            ):
+                index -= 1
+            deep_trim = float(downbeats[index])
         guarded = self._guard_deep_trim(deep_trim, crossfade_duration)
         if guarded is None:
             self._logger.log(

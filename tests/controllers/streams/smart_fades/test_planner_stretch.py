@@ -26,6 +26,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
     build_transition_context,
 )
 from music_assistant.controllers.streams.smart_fades.planner.policies import (
+    IncomingWindowPolicy,
     Policy,
     Verdict,
     default_policies,
@@ -181,6 +182,43 @@ class TestStretchScenarios:
         # 8 outgoing bars, the incoming groove entry at 29.5 s landing on the overlap end
         assert plan.crossfade_duration == pytest.approx(16.0)
         assert plan.fadein_trim_start == pytest.approx(13.77, abs=0.01)
+
+    @pytest.mark.parametrize(
+        ("head", "trim"),
+        [(30.0, 14.0), (29.9, 12.0), (29.8, 14.0)],
+        ids=["exact-fit", "preceding-bar", "unreachable-groove"],
+    )
+    def test_a_rolling_intro_can_land_one_downbeat_earlier(self, head: float, trim: float) -> None:
+        """Only move the cue if the groove fits but the rounded overlap runs long."""
+        ctx = dataclasses.replace(_kick_ctx((), ()), natural_entry=29.85, fade_in_duration=head)
+        spec = CandidateSpec(tier=ctx.tier, bars=8, anchor_s=None, entry_s=None)
+
+        candidate = CandidateFactory(ctx, LOGGER).build(spec)
+
+        assert candidate is not None
+        assert candidate.plan.crossfade_duration == pytest.approx(16.0)
+        assert candidate.plan.fadein_trim_start == pytest.approx(trim)
+        assert IncomingWindowPolicy().evaluate(candidate, ctx).rejected == (
+            head < ctx.natural_entry
+        )
+
+    def test_a_missing_downbeat_does_not_expose_a_longer_intro(self) -> None:
+        """A missing bar leaves the overlong candidate for the incoming window policy."""
+        ctx = _kick_ctx((), ())
+        grid = ctx.incoming.downbeats
+        ctx = dataclasses.replace(
+            ctx,
+            incoming=dataclasses.replace(ctx.incoming, downbeats=grid[grid != 12.0]),
+            natural_entry=29.85,
+            fade_in_duration=29.9,
+        )
+        spec = CandidateSpec(tier=ctx.tier, bars=8, anchor_s=None, entry_s=None)
+
+        candidate = CandidateFactory(ctx, LOGGER).build(spec)
+
+        assert candidate is not None
+        assert candidate.plan.fadein_trim_start == pytest.approx(14.0)
+        assert IncomingWindowPolicy().evaluate(candidate, ctx).rejected
 
     def test_the_ramp_matches_the_beat_grids_not_the_stored_tempos(
         self, monkeypatch: pytest.MonkeyPatch
