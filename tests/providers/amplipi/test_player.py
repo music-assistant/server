@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -71,6 +72,10 @@ def mock_provider() -> MagicMock:
         zones=[_zone(i) for i in range(4)],
         sources=[_source(i, input_str="") for i in range(4)],
     )
+    provider.refresh_status = AsyncMock(side_effect=lambda: provider.status)
+    provider.source_lock = asyncio.Lock()
+    provider.ma_stream_inputs = set()
+    provider.zone_player = MagicMock(return_value=None)
     # map protocol id -> zone id
     provider.zone_id_for = MagicMock(
         side_effect=lambda pid: (

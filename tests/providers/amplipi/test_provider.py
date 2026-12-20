@@ -51,6 +51,7 @@ def _provider() -> AmpliPiPlayerProvider:
     prov._ma_streams = {}
     prov._streams = []
     prov._stream_locks = {}
+    prov.source_lock = asyncio.Lock()
     return prov
 
 

@@ -21,6 +21,7 @@ from .constants import (
     MA_STREAM_NAME,
     MA_STREAM_TYPE,
     POLL_INTERVAL,
+    SOURCE_ID_STREAM_PREFIX,
 )
 from .mdns import controller_id, controller_matches_host
 from .player import AmpliPiZonePlayer, zone_protocol_id
@@ -59,6 +60,8 @@ class AmpliPiPlayerProvider(PlayerProvider):
     """Player provider for AmpliPi multi-zone audio controllers."""
 
     api: AmpliPi
+    # held while a zone claims a source and while a poll is applied to the players
+    source_lock: asyncio.Lock
     _poll_task: asyncio.Task[None] | None = None
     _status: Status
     _players: dict[int, AmpliPiZonePlayer]
@@ -80,6 +83,7 @@ class AmpliPiPlayerProvider(PlayerProvider):
         self._ma_streams = {}
         self._streams = []
         self._stream_locks = {}
+        self.source_lock = asyncio.Lock()
         host = cast("str", self.get_setup_value(CONF_HOST))
         if host.startswith(("http://", "https://")):
             # a full URL is used as-is, but a schemed host with no path (e.g.
@@ -199,6 +203,16 @@ class AmpliPiPlayerProvider(PlayerProvider):
         """Return the last polled AmpliPi status."""
         return self._status
 
+    async def refresh_status(self) -> Status:
+        """Fetch and return the current AmpliPi status."""
+        self._status = await self.api.get_status()
+        return self._status
+
+    @property
+    def ma_stream_inputs(self) -> set[str]:
+        """Return the source input values of the Music Assistant streams."""
+        return {f"{SOURCE_ID_STREAM_PREFIX}{stream_id}" for stream_id in self._ma_streams.values()}
+
     def selectable_streams(self) -> list[AmpliPiStream]:
         """
         Return the AmpliPi streams a user can select as a source (native streams + RCA inputs).
@@ -222,6 +236,10 @@ class AmpliPiPlayerProvider(PlayerProvider):
         """
         self._players.pop(zone_id, None)
 
+    def zone_player(self, zone_id: int) -> AmpliPiZonePlayer | None:
+        """Return the player of the given AmpliPi zone, if it has one."""
+        return self._players.get(zone_id)
+
     def zone_id_for(self, protocol_id: str) -> int | None:
         """Return the AmpliPi zone id of the given zone protocol."""
         for zone_id, player in self._players.items():
@@ -233,22 +251,23 @@ class AmpliPiPlayerProvider(PlayerProvider):
         """Poll the AmpliPi controller for state updates and propagate them to the players."""
         while True:
             await asyncio.sleep(POLL_INTERVAL)
-            try:
-                self._status = await self.api.get_status()
-            except asyncio.CancelledError:
-                raise
-            except AMPLIPI_API_ERRORS as err:
-                self.logger.warning("Failed to poll AmpliPi controller: %s", err)
+            async with self.source_lock:
+                try:
+                    await self.refresh_status()
+                except asyncio.CancelledError:
+                    raise
+                except AMPLIPI_API_ERRORS as err:
+                    self.logger.warning("Failed to poll AmpliPi controller: %s", err)
+                    for player in self._players.values():
+                        player.set_unavailable()
+                    continue
+                # refresh the selectable stream list (native streams + RCA inputs); best-effort
+                with suppress(*AMPLIPI_API_ERRORS):
+                    self._streams = await self.api.get_streams()
                 for player in self._players.values():
-                    player.set_unavailable()
-                continue
-            # refresh the selectable stream list (native streams + RCA inputs); best-effort
-            with suppress(*AMPLIPI_API_ERRORS):
-                self._streams = await self.api.get_streams()
+                    player.update_from_status(self._status)
             # register any newly enabled zones that appeared
             await self.discover_players()
-            for player in self._players.values():
-                player.update_from_status(self._status)
 
     def _adopt_ma_streams(self, streams: list[AmpliPiStream]) -> None:
         """

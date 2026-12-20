@@ -167,44 +167,45 @@ class AmpliPiZonePlayer(PlayerProtocol):
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA command on the player."""
         url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
-        source = await self._acquire_source()
-        if source is None or source.id is None:
-            raise PlayerCommandFailed("All AmpliPi sources are currently in use.")
-        self._source_id = source.id
-        # Use AmpliPi's internetradio stream type (not the announcement fileplayer):
-        # it is built for continuous HTTP streams and supports reliable play/stop,
-        # where the fileplayer does not. (Pause is emulated via stop - see the
-        # PLAYER_FEATURES note above.)
-        stream_id = await self._prov.ensure_stream(source.id, url)
-        zone_ids = self._member_zone_ids()
-        self.logger.debug(
-            "play_media: stream %s on source %s -> zones %s (%s)",
-            stream_id,
-            source.id,
-            zone_ids,
-            url,
-        )
-        # point the source at our stream, then make its zones EXACTLY this group
-        # (attach our members unmuted; detach any stray zones left on the source),
-        # so playback follows the Music Assistant group and nothing else
-        await self._prov.api.set_source(
-            source.id, SourceUpdate(input=f"{SOURCE_ID_STREAM_PREFIX}{stream_id}")
-        )
-        await self._attach_only_zones(source.id, zone_ids)
-        await self._prov.api.play_stream(stream_id)
-        self._attr_active_source = self.protocol_id
-        self._attr_current_media = media
-        self._attr_powered = True
-        self._attr_volume_muted = False
-        self._attr_playback_state = PlaybackState.PLAYING
-        # AmpliPi reports no playback position, so we self-clock: start at 0 for this (flow)
-        # stream and let corrected_elapsed_time advance with wall time while PLAYING. Music
-        # Assistant maps this cumulative stream-time back to the queue position - without it
-        # the queue's elapsed time stays pinned at the stream start, so pause/seek-resume
-        # would always jump back to the start of the stream.
-        self._attr_elapsed_time = 0
-        self._attr_elapsed_time_last_updated = time.time()
-        self.update_state()
+        async with self._prov.source_lock:
+            source = await self._acquire_source()
+            if source is None or source.id is None:
+                raise PlayerCommandFailed("All AmpliPi sources are currently in use.")
+            self._source_id = source.id
+            # Use AmpliPi's internetradio stream type (not the announcement fileplayer):
+            # it is built for continuous HTTP streams and supports reliable play/stop,
+            # where the fileplayer does not. (Pause is emulated via stop - see the
+            # PLAYER_FEATURES note above.)
+            stream_id = await self._prov.ensure_stream(source.id, url)
+            zone_ids = self._member_zone_ids()
+            self.logger.debug(
+                "play_media: stream %s on source %s -> zones %s (%s)",
+                stream_id,
+                source.id,
+                zone_ids,
+                url,
+            )
+            # point the source at our stream, then make its zones EXACTLY this group
+            # (attach our members unmuted; detach any stray zones left on the source),
+            # so playback follows the Music Assistant group and nothing else
+            await self._prov.api.set_source(
+                source.id, SourceUpdate(input=f"{SOURCE_ID_STREAM_PREFIX}{stream_id}")
+            )
+            await self._attach_only_zones(source.id, zone_ids)
+            await self._prov.api.play_stream(stream_id)
+            self._attr_active_source = self.protocol_id
+            self._attr_current_media = media
+            self._attr_powered = True
+            self._attr_volume_muted = False
+            self._attr_playback_state = PlaybackState.PLAYING
+            # AmpliPi reports no playback position, so we self-clock: start at 0 for this (flow)
+            # stream and let corrected_elapsed_time advance with wall time while PLAYING. Music
+            # Assistant maps this cumulative stream-time back to the queue position - without it
+            # the queue's elapsed time stays pinned at the stream start, so pause/seek-resume
+            # would always jump back to the start of the stream.
+            self._attr_elapsed_time = 0
+            self._attr_elapsed_time_last_updated = time.time()
+            self.update_state()
 
     async def select_source(self, source: str) -> None:
         """
@@ -222,20 +223,21 @@ class AmpliPiZonePlayer(PlayerProtocol):
         # passthrough, so no explicit play_stream is needed.
         if not source.startswith(SOURCE_ID_STREAM_PREFIX):
             raise PlayerCommandFailed(f"Unknown source '{source}' for {self.display_name}")
-        amplipi_source = await self._acquire_source()
-        if amplipi_source is None or amplipi_source.id is None:
-            raise PlayerCommandFailed("All AmpliPi sources are currently in use.")
-        self._source_id = amplipi_source.id
-        zone_ids = self._member_zone_ids()
-        # the source id ("stream=<id>") is exactly the AmpliPi source.input value
-        await self._prov.api.set_source(amplipi_source.id, SourceUpdate(input=source))
-        await self._attach_only_zones(amplipi_source.id, zone_ids)
-        self._attr_active_source = source
-        self._attr_current_media = None
-        self._attr_powered = True
-        self._attr_volume_muted = False
-        self._attr_playback_state = PlaybackState.PLAYING
-        self.update_state()
+        async with self._prov.source_lock:
+            amplipi_source = await self._acquire_source()
+            if amplipi_source is None or amplipi_source.id is None:
+                raise PlayerCommandFailed("All AmpliPi sources are currently in use.")
+            self._source_id = amplipi_source.id
+            zone_ids = self._member_zone_ids()
+            # the source id ("stream=<id>") is exactly the AmpliPi source.input value
+            await self._prov.api.set_source(amplipi_source.id, SourceUpdate(input=source))
+            await self._attach_only_zones(amplipi_source.id, zone_ids)
+            self._attr_active_source = source
+            self._attr_current_media = None
+            self._attr_powered = True
+            self._attr_volume_muted = False
+            self._attr_playback_state = PlaybackState.PLAYING
+            self.update_state()
 
     async def set_members(
         self,
@@ -245,31 +247,32 @@ class AmpliPiZonePlayer(PlayerProtocol):
         """Handle SET_MEMBERS command on the player."""
         affected: set[str] = set()
         if player_ids_to_add:
-            # the group leader needs a source to share with its members
-            if self._source_id is None:
-                source = await self._acquire_source()
-                if source is None or source.id is None:
-                    raise PlayerCommandFailed("All AmpliPi sources are currently in use.")
-                self._source_id = source.id
-                await self._prov.api.set_zone(
-                    self._zone_id, ZoneUpdate(source_id=self._source_id, mute=False)
-                )
-            # connect and UNMUTE the added zones: AmpliPi keeps disconnected zones muted,
-            # so without mute=False a newly grouped zone would join silently
-            add_zone_ids = self._zone_ids_for(player_ids_to_add)
-            if add_zone_ids:
-                await self._prov.api.set_zones(
-                    MultiZoneUpdate(
-                        zones=add_zone_ids,
-                        update=ZoneUpdate(source_id=self._source_id, mute=False),
+            async with self._prov.source_lock:
+                # the group leader needs a source to share with its members
+                if self._source_id is None:
+                    source = await self._acquire_source()
+                    if source is None or source.id is None:
+                        raise PlayerCommandFailed("All AmpliPi sources are currently in use.")
+                    self._source_id = source.id
+                    await self._prov.api.set_zone(
+                        self._zone_id, ZoneUpdate(source_id=self._source_id, mute=False)
                     )
-                )
-            members = self._attr_group_members or [self.protocol_id]
-            for player_id in player_ids_to_add:
-                if player_id not in members:
-                    members.append(player_id)
-                affected.add(player_id)
-            self._attr_group_members = members
+                # connect and UNMUTE the added zones: AmpliPi keeps disconnected zones muted,
+                # so without mute=False a newly grouped zone would join silently
+                add_zone_ids = self._zone_ids_for(player_ids_to_add)
+                if add_zone_ids:
+                    await self._prov.api.set_zones(
+                        MultiZoneUpdate(
+                            zones=add_zone_ids,
+                            update=ZoneUpdate(source_id=self._source_id, mute=False),
+                        )
+                    )
+                members = self._attr_group_members or [self.protocol_id]
+                for player_id in player_ids_to_add:
+                    if player_id not in members:
+                        members.append(player_id)
+                    affected.add(player_id)
+                self._attr_group_members = members
         if player_ids_to_remove:
             remove_zone_ids = self._zone_ids_for(player_ids_to_remove)
             if remove_zone_ids:
@@ -284,6 +287,14 @@ class AmpliPiZonePlayer(PlayerProtocol):
         self.update_state()
         # refresh the state of the affected member players so their sync state updates
         self._update_members(affected)
+
+    def release_source(self) -> None:
+        """Mark this zone as no longer connected to a source and dissolve its group."""
+        self._source_id = None
+        self._attr_playback_state = PlaybackState.IDLE
+        self._attr_active_source = None
+        self._dissolve_group()
+        self.update_state()
 
     async def on_remove(self) -> None:
         """Let the provider go of this player, so that it registers the zone as a new one."""
@@ -414,10 +425,14 @@ class AmpliPiZonePlayer(PlayerProtocol):
         """
         Acquire an AmpliPi source for this zone to play on.
 
-        Reuses the currently connected source if any, otherwise claims a free source.
+        Reuses the currently connected source if any, otherwise claims a free source, otherwise
+        takes one away from idle zones.
         Returns None if all sources are in use (AmpliPi has 4 sources for up to 6+ zones).
         """
-        status = self._prov.status
+        try:
+            status = await self._prov.refresh_status()
+        except AMPLIPI_API_ERRORS as err:
+            raise PlayerCommandFailed(f"Unable to read the AmpliPi status: {err}") from err
         if self._source_id is not None:
             if source := next((s for s in status.sources if s.id == self._source_id), None):
                 return source
@@ -431,6 +446,39 @@ class AmpliPiZonePlayer(PlayerProtocol):
         for source in status.sources:
             if source.id is not None and source.id not in used_source_ids:
                 return source
+        return await self._reclaim_idle_source(status)
+
+    async def _reclaim_idle_source(self, status: Status) -> Source | None:
+        """
+        Take a source away from idle zones, disconnecting them from it.
+
+        Only a source with an empty input or a Music Assistant stream can be taken.
+        Returns None if there is no such source with only idle zones.
+
+        :param status: The current AmpliPi status.
+        """
+        for source in status.sources:
+            if source.id is None or (
+                source.input not in FREE_SOURCE_INPUTS
+                and source.input not in self._prov.ma_stream_inputs
+            ):
+                continue
+            zone_ids = [
+                z.id
+                for z in status.zones
+                if z.id is not None and not z.disabled and z.source_id == source.id
+            ]
+            players = [
+                player for zone_id in zone_ids if (player := self._prov.zone_player(zone_id))
+            ]
+            if any(player.playback_state != PlaybackState.IDLE for player in players):
+                continue
+            await self._prov.api.set_zones(
+                MultiZoneUpdate(zones=zone_ids, update=ZoneUpdate(source_id=SOURCE_DISCONNECTED))
+            )
+            for player in players:
+                player.release_source()
+            return source
         return None
 
     async def _active_stream_id(self) -> int | None:
