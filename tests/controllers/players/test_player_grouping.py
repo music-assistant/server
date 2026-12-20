@@ -762,7 +762,9 @@ class TestGroupAndMemberLockOrder:
         await controller.cmd_set_members("member", player_ids_to_remove=["extra"])
 
         assert lock_keys[:2] == ["playback_g1", "playback_extra"]
-        controller._handle_set_members.assert_awaited_once_with(group, None, ["extra"])
+        controller._handle_set_members.assert_awaited_once_with(
+            group, None, ["extra"], on_request=False
+        )
 
     async def test_a_leader_power_off_leaves_its_followers_powered(
         self, mock_mass: MagicMock
@@ -845,6 +847,8 @@ class TestGroupAndMemberLockOrder:
             target_player: str,
             player_ids_to_add: list[str] | None = None,
             player_ids_to_remove: list[str] | None = None,
+            *,
+            on_request: bool = False,
         ) -> None:
             member_changes.append(
                 (
@@ -854,7 +858,9 @@ class TestGroupAndMemberLockOrder:
                     controller._player_command_locks["playback_g1"].locked(),
                 )
             )
-            await set_members(target_player, player_ids_to_add, player_ids_to_remove)
+            await set_members(
+                target_player, player_ids_to_add, player_ids_to_remove, on_request=on_request
+            )
 
         controller.cmd_set_members = _record  # type: ignore[method-assign]
 
@@ -1539,3 +1545,26 @@ async def test_leadership_transfer_runs_as_the_server(mock_mass: MagicMock) -> N
         "leader", "member", auto_play=False
     )
     assert acting_users == [None, None]
+
+
+async def test_a_cleared_queue_that_still_reads_as_playing_is_not_handed_over(
+    mock_mass: MagicMock,
+) -> None:
+    """The new leader of a leader without music is released, and nothing moves or starts on it."""
+    controller = PlayerController(mock_mass)
+    mock_mass.players = controller
+    provider = MockProvider("test", instance_id="test", mass=mock_mass)
+    leader = _player(_attach(provider, "leader", "Leader"))
+    _attach(provider, "member", "Member")
+    queue = _queue_stub("leader")
+    queue.items = 0
+    controller.get_active_queue = MagicMock(return_value=queue)  # type: ignore[method-assign]
+    controller.cmd_ungroup = AsyncMock()  # type: ignore[method-assign]
+    mock_mass.player_queues.transfer_queue = AsyncMock()
+    mock_mass.player_queues.resume = AsyncMock()
+
+    await controller._transfer_ad_hoc_leadership(leader, ["member"])
+
+    controller.cmd_ungroup.assert_awaited_once_with("member")
+    mock_mass.player_queues.transfer_queue.assert_not_awaited()
+    mock_mass.player_queues.resume.assert_not_awaited()

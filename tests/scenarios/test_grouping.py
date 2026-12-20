@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 from aiosonos.exceptions import CommandTimeout
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
+from music_assistant_models.enums import (
+    IdentifierType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    QueueOption,
+)
 from music_assistant_models.errors import (
     InsufficientPermissions,
     PlayerCommandFailed,
@@ -30,8 +36,11 @@ from .harness import (
     Role,
     Scenario,
 )
+from .test_paused_queue import OTHER_TRACK_URI, PLAYED_SECONDS, Position, _position
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from music_assistant_models.player import Player as PlayerState
 
 GROUPING = frozenset({*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS})
@@ -315,6 +324,243 @@ async def test_a_member_on_a_sendspin_bridge_follows_the_new_leader(
     assert _state(scenario, office_id).group_members == [office_id, den_id]
     assert _state(scenario, den_id).synced_to == office_id
     assert _active_output(scenario, den_id) == "sendspin_bridge_den"
+
+
+async def _kitchen_leads(
+    scenario: Scenario,
+    *member_names: str,
+    kitchen_queue: Literal["playing", "stopped", "empty"],
+) -> tuple[str, list[str]]:
+    """
+    Group speakers under Kitchen; Office keeps a queue of its own from before it joined.
+
+    Office's own queue holds another track than Kitchen plays, which Office does not show while
+    it follows Kitchen.
+
+    :param member_names: The speakers that follow Kitchen, Office first.
+    :param kitchen_queue: Kitchen's queue: a track that plays, a track stopped PLAYED_SECONDS
+        into it, or no items at all.
+    :return: The id of Kitchen and those of its members, in order.
+    """
+    _, (kitchen, *members) = await _speakers(scenario, "Kitchen", *member_names)
+    kitchen_id = _player_id(scenario, kitchen)
+    member_ids = [_player_id(scenario, member) for member in members]
+    await scenario.mass.config._create_provider_instance(MUSIC_PROVIDER, {})
+    await scenario.mass.player_queues.play_media(
+        member_ids[0], OTHER_TRACK_URI, option=QueueOption.ADD
+    )
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=member_ids)
+    await scenario.idle()
+    if kitchen_queue != "empty":
+        await scenario.play(kitchen_id)
+    if kitchen_queue == "stopped":
+        await scenario.advance(PLAYED_SECONDS)
+        await scenario.mass.players.cmd_stop(kitchen_id)
+        await scenario.idle()
+    return kitchen_id, member_ids
+
+
+async def _take_out_in_the_member_list(
+    scenario: Scenario, player_id: str, *member_ids: str
+) -> None:
+    """
+    Uncheck a leader in the member list of its group, as a client does.
+
+    :param player_id: The leader.
+    :param member_ids: Members taken out in the same command.
+    """
+    set_members = cast(
+        "Callable[..., Awaitable[None]]",
+        scenario.mass.command_handlers["players/cmd/set_members"].target,
+    )
+    await set_members(target_player=player_id, player_ids_to_remove=[player_id, *member_ids])
+    await scenario.idle()
+
+
+def _uris(scenario: Scenario, player_id: str) -> list[str | None]:
+    """Return the uris of what the queue of a player holds."""
+    return [
+        item.media_item.uri if item.media_item else None
+        for item in scenario.mass.player_queues.items(player_id)
+    ]
+
+
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_leader_taken_out_in_the_member_list_hands_its_stopped_queue_to_a_member(
+    scenario: Scenario, member_names: tuple[str, ...]
+) -> None:
+    """
+    Unchecking a stopped leader in the member list moves its queue to a member, still stopped.
+
+    Office takes Kitchen's queue at the place it stopped and leads Den; nothing plays. Kitchen
+    stands alone with the queue Office had, emptied.
+
+    :param member_names: The speakers that follow Kitchen.
+    """
+    kitchen_id, member_ids = await _kitchen_leads(scenario, *member_names, kitchen_queue="stopped")
+    office_id, other_ids = member_ids[0], member_ids[1:]
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    stopped = _position(scenario, kitchen_id)
+    assert stopped == Position(
+        state=PlaybackState.IDLE,
+        ended=False,
+        current_index=0,
+        uri=TEST_TRACK_URI,
+        elapsed_time=stopped.elapsed_time,
+        resume_pos=PLAYED_SECONDS,
+    )
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert (queues.queue_id_for(office_id), queues.queue_id_for(kitchen_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert _position(scenario, office_id) == stopped._replace(elapsed_time=PLAYED_SECONDS)
+    assert _uris(scenario, office_id) == [TEST_TRACK_URI]
+    assert _state(scenario, office_id).playback_state == PlaybackState.IDLE
+    assert _uris(scenario, kitchen_id) == []
+    assert _state(scenario, office_id).group_members == (
+        [office_id, *other_ids] if other_ids else []
+    )
+    for other_id in other_ids:
+        assert _state(scenario, other_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped(
+    scenario: Scenario, member_names: tuple[str, ...]
+) -> None:
+    """
+    Unchecking a leader without items in its queue leaves its members grouped under one of them.
+
+    Office leads Den and shows the queue of its own it had before it joined; nothing moves and
+    nothing plays. Kitchen stands alone with its empty queue. Of a group of two, Office stands
+    alone with its own queue.
+
+    :param member_names: The speakers that follow Kitchen.
+    """
+    kitchen_id, member_ids = await _kitchen_leads(scenario, *member_names, kitchen_queue="empty")
+    office_id, other_ids = member_ids[0], member_ids[1:]
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    office = scenario.protocol("sonos_office")
+    office.commands.clear()
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert (queues.queue_id_for(office_id), queues.queue_id_for(kitchen_id)) == (
+        office_queue_id,
+        kitchen_queue_id,
+    )
+    assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
+    assert _uris(scenario, kitchen_id) == []
+    assert _state(scenario, office_id).playback_state == PlaybackState.IDLE
+    assert "play_media" not in [command[0] for command in office.commands]
+    assert _state(scenario, office_id).synced_to is None
+    assert _state(scenario, office_id).group_members == (
+        [office_id, *other_ids] if other_ids else []
+    )
+    for other_id in other_ids:
+        assert _state(scenario, other_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+async def test_a_leader_taken_out_in_the_member_list_hands_its_playing_queue_to_a_member(
+    scenario: Scenario,
+) -> None:
+    """Unchecking a playing leader in the member list moves its music to a member, which plays on."""
+    kitchen_id, (office_id, den_id) = await _kitchen_leads(
+        scenario, "Office", "Den", kitchen_queue="playing"
+    )
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _uris(scenario, office_id) == [TEST_TRACK_URI]
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+@pytest.mark.parametrize("kitchen_queue", ["playing", "stopped", "empty"])
+async def test_a_member_taken_out_together_with_its_leader_leaves_it_too(
+    scenario: Scenario, kitchen_queue: Literal["playing", "stopped", "empty"]
+) -> None:
+    """
+    A member taken out in the same command as its leader does not stay behind with that leader.
+
+    Office takes the group over as when Kitchen leaves alone, and all three stand alone.
+
+    :param kitchen_queue: Kitchen's queue: a track that plays, a stopped track or no items.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads(
+        scenario, "Office", "Den", kitchen_queue=kitchen_queue
+    )
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+
+    await _take_out_in_the_member_list(scenario, kitchen_id, den_id)
+
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).synced_to is None
+        assert _state(scenario, player_id).group_members == []
+    moved = kitchen_queue != "empty"
+    assert (scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id) is moved
+    assert _uris(scenario, office_id) == [TEST_TRACK_URI if moved else OTHER_TRACK_URI]
+    assert _uris(scenario, kitchen_id) == []
+    assert _state(scenario, office_id).playback_state == (
+        PlaybackState.PLAYING if kitchen_queue == "playing" else PlaybackState.IDLE
+    )
+
+
+@pytest.mark.parametrize("action", ["ungroup", "power_off", "power_off_at_device"])
+async def test_a_stopped_leader_that_is_ungrouped_or_powered_off_dissolves_its_group(
+    scenario: Scenario, action: str
+) -> None:
+    """
+    A stopped leader that is ungrouped or powered off lets all its members go.
+
+    Each speaker stands alone with its own queue: Kitchen with the stopped track, Office with
+    the one it had before it joined.
+
+    :param action: How Kitchen leaves its group.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads(
+        scenario, "Office", "Den", kitchen_queue="stopped"
+    )
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+
+    if action == "power_off_at_device":
+        kitchen = scenario.protocol("sonos_kitchen")
+        await scenario.report(
+            kitchen, supported_features={*GROUPING, PlayerFeature.POWER}, powered=True
+        )
+        await scenario.report(kitchen, powered=False)
+    elif action == "power_off":
+        await scenario.mass.players.cmd_power(kitchen_id, False)
+    else:
+        await scenario.mass.players.cmd_ungroup(kitchen_id)
+    await scenario.idle()
+
+    assert (queues.queue_id_for(kitchen_id), queues.queue_id_for(office_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert _uris(scenario, kitchen_id) == [TEST_TRACK_URI]
+    assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).synced_to is None
+        assert _state(scenario, player_id).group_members == []
 
 
 async def _mixed_makes(scenario: Scenario) -> tuple[FakeProtocol, str, str]:
@@ -1798,9 +2044,8 @@ async def _group_behind_an_airplay_leader(
     await scenario.play(group_id)
     await scenario.idle()
     for change in ("player_ids_to_add", "player_ids_to_remove"):
-        command = await scenario.command(
-            scenario.mass.players.cmd_set_members(group_id, **{change: [receiver_id]})
-        )
+        members: dict[str, Any] = {change: [receiver_id]}
+        command = await scenario.command(scenario.mass.players.cmd_set_members(group_id, **members))
         await scenario.advance(10)
         await command
         await scenario.idle()
