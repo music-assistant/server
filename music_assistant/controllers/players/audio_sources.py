@@ -218,7 +218,8 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         )
         own_queue_id = self.mass.player_queues.queue_id_for(player_id)
         if named_queue is not None and named_queue.queue_id != own_queue_id:
-            # the move powers on and locks both players itself: it goes before both below
+            # the move locks both players itself, and powers this one on for music that
+            # plays on: it goes before both below
             await self.mass.player_queues.transfer_queue(named_queue.queue_id, own_queue_id)
             source = player_id
         is_queue = named_queue is not None

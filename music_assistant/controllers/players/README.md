@@ -745,7 +745,8 @@ members as they are:
 
 - a play on a group player that plays already, which is ignored, as on any player;
 - a next, a previous, a seek or a skip on a group player that plays;
-- a selection of a queue as its source, which starts nothing;
+- a selection of a queue as its source that starts nothing: its own queue, or the queue of
+  another player that does not play;
 - what a command runs under the lock of the group;
 - playback that the server continues by itself (`without_member_power_on`): the next items of a
   queue that played out and a restart of what plays for a changed setting.

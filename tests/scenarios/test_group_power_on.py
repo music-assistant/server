@@ -1295,7 +1295,7 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
     scenario: Scenario, group: str, state: str, source: str
 ) -> None:
     """
-    A queue that is selected as the source of a group starts nothing and switches no member on.
+    A queue that does not play starts nothing as the source of a group: no member is switched on.
 
     Den is switched off at its plug, and the group plays on Kitchen and Office or is idle.
     Its own queue, or the paused queue of Bedroom, which moves to the group, is selected as its
