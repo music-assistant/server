@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.smart_fades.filters import (
     MIX_CEILING_DB,
     EchoOutFilter,
     Filter,
+    GradualTimeStretchFilter,
     HighPassSweepFilter,
     StreamingCrossfadeFilter,
 )
@@ -150,6 +151,28 @@ async def _render_outgoing(audio_filter: Filter, fade_out: np.ndarray) -> np.nda
     silence = np.zeros(SR * 2, dtype=np.float32).tobytes()
     chunks = [chunk async for chunk in fade.apply(fade_out.tobytes(), silence, PCM)]
     return np.frombuffer(b"".join(chunks), dtype=np.float32)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [44100, 48000])
+async def test_tempo_ramp_starts_at_the_playing_level(rate: int) -> None:
+    """The buffered tail must continue the playing waveform before the tempo starts moving."""
+    pcm = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=rate, bit_depth=32, channels=2
+    )
+    ramp = GradualTimeStretchFilter(logging.getLogger(), [(0.0, 1.0), (1.0, 1.01), (2.0, 1.02)])
+    t = np.arange(4 * rate) / rate
+    wave = np.repeat(0.5 * np.cos(2 * np.pi * 437 * t), 2).astype(np.float32)
+    fade = _OutgoingFilterFade(ramp, len(wave) // 2)
+    silence = bytes(pcm.pcm_sample_size)
+
+    chunks = [chunk async for chunk in fade.apply(wave.tobytes(), silence, pcm)]
+    audio = np.frombuffer(b"".join(chunks), dtype=np.float32)
+
+    # Check both the first sample and the join back into the stretcher.
+    prefix = 2 * rate // 5
+    np.testing.assert_allclose(audio[:prefix], wave[:prefix], atol=1e-5)
+    assert 3.9 < len(audio) / (2 * rate) < 4.0
 
 
 async def _render(

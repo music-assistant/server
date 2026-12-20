@@ -21,6 +21,9 @@ VOICE_OVER_DUCK_DEPTH = 0.6
 # Ceiling of a mix that sums two streams at full level (a voice over music, an echo out's
 # taps over the next track): full-scale material would clip.
 MIX_CEILING_DB = -0.5
+# Keep the unstretched start clear of the tempo filter's lookahead.
+_STRETCH_WARMUP_S = 0.1
+_MIN_UNITY_LEAD_S = 0.5
 
 
 class Filter(ABC):
@@ -61,12 +64,28 @@ class GradualTimeStretchFilter(Filter):
         cmd_string = "; ".join(cmd_parts)
         initial_ratio = self.tempo_steps[0][1]
 
-        return [
-            f"{input_fadeout_label} asendcmd=c='{cmd_string}',"
+        stretch = (
+            f"asendcmd=c='{cmd_string}',"
             f"rubberband@rb=tempo={initial_ratio:.6f}"
-            f":transients=crisp:detector=compound:pitchq=quality"
-            f" [{self.output_fadeout_label}]",
-            f"{input_fadein_label} acopy [{self.output_fadein_label}]",
+            ":transients=crisp:detector=compound:pitchq=quality"
+        )
+        incoming = f"{input_fadein_label} acopy [{self.output_fadein_label}]"
+        if (
+            initial_ratio != 1.0
+            or len(self.tempo_steps) == 1
+            or self.tempo_steps[1][0] < _MIN_UNITY_LEAD_S
+        ):
+            return [f"{input_fadeout_label} {stretch} [{self.output_fadeout_label}]", incoming]
+
+        # Rubber Band starts from silence even at unity. Play the original
+        # samples while it warms up on the same input so its commands stay
+        # on the original timeline.
+        return [
+            f"{input_fadeout_label}asplit=2[direct][ramp]",
+            f"[direct]atrim=end={_STRETCH_WARMUP_S}[start]",
+            f"[ramp]{stretch},atrim=start={_STRETCH_WARMUP_S},asetpts=PTS-STARTPTS[rest]",
+            f"[start][rest]concat=n=2:v=0:a=1[{self.output_fadeout_label}]",
+            incoming,
         ]
 
     def __repr__(self) -> str:
