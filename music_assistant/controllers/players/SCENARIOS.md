@@ -1632,26 +1632,69 @@ as that of Den, which is online.
   - `test_grouping.py::test_an_offline_member_is_removed_from_a_group_player`
   - `test_grouping.py::test_an_offline_member_of_a_fixed_group_is_refused_as_an_online_one`
 
-### GROUP-7 · Ungrouping an idle leader dissolves its group
+### GROUP-7 · Ungrouping or powering off an idle leader dissolves its group
 
 Kitchen leads Office and plays nothing. The user ungroups Kitchen: all its members are let go,
-and Kitchen lists no members.
+and Kitchen lists no members. The same goes for a Kitchen whose queue was stopped halfway into a
+track, and for a Kitchen that is powered off or reports itself off: each speaker stands alone with
+its own queue. Only a leader taken out in the member list keeps the others together (GROUP-84).
 
 - End-to-end: **yes**. Ungroup the leader of an idle two-player group.
-- Proven by: `test_grouping.py::test_ungrouping_an_idle_leader_dissolves_its_group`
+- Proven by:
+  - `test_grouping.py::test_ungrouping_an_idle_leader_dissolves_its_group`
+  - `test_grouping.py::test_a_stopped_leader_that_is_ungrouped_or_powered_off_dissolves_its_group`
 
 ### GROUP-8 · A playing leader that leaves hands its group to a member
 
-Kitchen leads Office and Den and plays its queue. The user ungroups Kitchen: Kitchen's queue
-moves to Office, which plays it as its own queue and leads Den. Kitchen's queue is empty, and
-Kitchen is no longer part of the group. Den follows Office the same way when it is an AirPlay
-speaker that plays through a Sendspin bridge.
+Kitchen leads Office and Den and plays its queue. The user ungroups Kitchen, or unchecks it in
+the member list of the group: Kitchen's queue moves to Office, which plays it as its own queue
+and leads Den. Kitchen's queue is empty, and Kitchen is no longer part of the group. Den follows
+Office the same way when it is an AirPlay speaker that plays through a Sendspin bridge.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
 - Proven by:
   - `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
+  - `test_grouping.py::test_a_leader_taken_out_in_the_member_list_hands_its_playing_queue_to_a_member`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_follows_the_new_leader`
+
+### GROUP-84 · A leader taken out in the member list hands its stopped queue to a member
+
+Kitchen leads Office and Den, its queue stopped halfway into a track. Office still holds a track
+in a queue of its own from before it joined. The user unchecks Kitchen in the member list of the
+group: Office takes Kitchen's queue, stopped at the same place, and leads Den. Nothing plays.
+Kitchen stands alone with the queue Office had, emptied. Of a group of two, Office stands alone
+with Kitchen's queue.
+
+- End-to-end: **yes**. Stop the leader of a two-player group, then take it out with
+  `players/cmd/set_members`; a group of three needs a third player of one kind.
+- Proven by:
+  `test_grouping.py::test_a_leader_taken_out_in_the_member_list_hands_its_stopped_queue_to_a_member`
+
+### GROUP-85 · A leader with an empty queue taken out in the member list leaves the rest grouped
+
+Kitchen leads Office and Den, and its queue has no items. Office still holds a track in a queue
+of its own from before it joined. The user unchecks Kitchen in the member list of the group:
+Office leads Den and shows its own queue with that track. Nothing moves and nothing plays.
+Kitchen stands alone with its empty queue. Of a group of two, Office stands alone with its own
+queue, as when the group dissolves.
+
+- End-to-end: **possible with** a third player of one kind. Clear the leader's queue, then take
+  it out with `players/cmd/set_members`.
+- Proven by:
+  `test_grouping.py::test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped`
+
+### GROUP-86 · A member taken out together with its leader leaves it too
+
+Kitchen leads Office and Den. One command takes both Kitchen and Den out of the group: Office
+takes the group over as it does when Kitchen leaves alone (its playing queue plays on at Office,
+its stopped queue moves there stopped, with an empty queue nothing moves), and Den leaves Kitchen.
+All three stand alone.
+
+- End-to-end: **possible with** a third player of one kind. Take the leader and a member out in
+  one `players/cmd/set_members`.
+- Proven by:
+  `test_grouping.py::test_a_member_taken_out_together_with_its_leader_leaves_it_too`
 
 ### GROUP-9 · Speakers of two makes group over an audio protocol they share
 

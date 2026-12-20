@@ -2248,6 +2248,8 @@ class TestPlayMediaOverride:
             target_player: str,
             player_ids_to_add: list[str] | None = None,  # noqa: ARG001
             player_ids_to_remove: list[str] | None = None,
+            *,
+            on_request: bool = False,  # noqa: ARG001
         ) -> None:
             set_members_calls.append(
                 {"player_id": target_player, "remove": player_ids_to_remove or []}

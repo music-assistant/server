@@ -966,12 +966,18 @@ entry; the plan decides how. A group player's provider (sync group, universal gr
 own members, its leader and when it forms, and reaches the plan through `_handle_set_members` on
 its leader.
 
-A sync leader that leaves its own group while its own queue plays or is paused hands the group to
-a member. Of the members left that can be played to, the new leader is the first that renders
-audio and can play on the protocol the group plays on, else the first that renders audio. It takes
-the queue over, the other members join it, and it plays on when the music was playing. Without
-such a member, or with an idle queue, the group dissolves and the leader stops. How a sync group
-replaces a leader it loses is in
+A sync leader that leaves its own group while it plays its own queue hands the group to a member
+when that queue plays or is paused, and also when it is idle if the leader is taken out on request
+(unchecked in the member list of the group, which reaches the server as `players/cmd/set_members`).
+Members taken out in the same change leave the leader as well, after the hand-over.
+Of the members left that can be played to, the new leader is the first that renders audio and can
+play on the protocol the group plays on, else the first that renders audio. It takes a queue with
+items over (a stopped one stays stopped at its position), the other members join it, and it plays
+on when the music was playing. With an empty queue nothing moves: the new leader is released from
+the old leader's group, keeps its own queue, and the other members join it. Without such a member,
+or with an idle queue when the leader leaves in another way (ungrouped, powered off, reporting
+itself off, taken by an external source), the group dissolves and the leader stops. How a sync
+group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
 ## Locking
@@ -1055,9 +1061,9 @@ A command holds the lock of the player it works on, and of no player it only pas
   on), does not take the lock of the players it takes, so a player that a transfer holds can still
   get another owner. The transfer then starts the target once it let go of both players, as a
   play action of its own, which takes the new owner's lock first.
-- The hand-over of a playing sync leader's queue to a new leader takes no lock of its own. It runs
+- The hand-over of a sync leader's group to a new leader takes no lock of its own. It runs
   under the locks its caller holds (a member change on the old leader, such as its ungroup, holds
-  that leader's); the queue move inside it holds both leaders while it moves the queue, and the
+  that leader's); a queue move inside it holds both leaders while it moves the queue, and the
   regroup and the resume take their own locks, so a play action can come between them.
 
 Either way the command never holds a player's lock while it waits for the lock of that player's
