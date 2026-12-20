@@ -10,6 +10,7 @@ closest to the user only, and by others that are set to step in when those are b
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable
 from dataclasses import replace
@@ -548,7 +549,12 @@ async def without_disallowed_explicit[T](
     if not restricts_explicit(user):
         return list(items)
     podcasts: dict[tuple[str, str], bool] = {}
-    return [item for item in items if await explicit_allowed(mass, item, user, podcasts)]
+    allowed: list[T] = []
+    for item in items:
+        if await explicit_allowed(mass, item, user, podcasts):
+            allowed.append(item)
+        await asyncio.sleep(0)
+    return allowed
 
 
 def _visible_sources(sources: list[_MusicSource], user: User | None) -> list[str] | None:

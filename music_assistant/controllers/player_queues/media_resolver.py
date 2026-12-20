@@ -80,6 +80,7 @@ from music_assistant.helpers.provider_access import (
     explicit_allowed,
     playback_instance_for,
     playback_sources_for,
+    restricts_explicit,
     without_disallowed_explicit,
 )
 from music_assistant.helpers.util import is_disc_dir
@@ -435,20 +436,20 @@ class MediaResolver:
                 result.append(playlist_track)
         else:
             # any other order is the one the playlist's tracks listing shows
-            result = [
-                playlist_track
-                for playlist_track in await self.mass.music.playlists.tracks(
-                    playlist.item_id,
-                    playlist.provider,
-                    force_refresh=force_refresh,
-                    allow_dynamic_tracks=playlist.is_dynamic,
-                    sort_field=sort_field,
-                    sort_direction=sort_direction,
-                    limit=None,
-                )
-                if await _keep(playlist_track)
-                and await explicit_allowed(self.mass, playlist_track, current_user, podcasts)
-            ]
+            for playlist_track in await self.mass.music.playlists.tracks(
+                playlist.item_id,
+                playlist.provider,
+                force_refresh=force_refresh,
+                allow_dynamic_tracks=playlist.is_dynamic,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
+                limit=None,
+            ):
+                if await _keep(playlist_track) and await explicit_allowed(
+                    self.mass, playlist_track, current_user, podcasts
+                ):
+                    result.append(playlist_track)
+                await asyncio.sleep(0)
         if start_item is not None:
             for idx, track in enumerate(result):
                 if _start_item_matches(start_item, track):
@@ -991,12 +992,15 @@ class MediaResolver:
         )
         # a container plays the tracks of it the member may play
         user = get_current_user()
+        if not restricts_explicit(user):
+            return resolved
         podcasts: dict[tuple[str, str], bool] = {}
-        return [
-            entry
-            for entry in resolved
-            if await explicit_allowed(self.mass, entry.item, user, podcasts)
-        ]
+        allowed: list[ResolvedItem] = []
+        for entry in resolved:
+            if await explicit_allowed(self.mass, entry.item, user, podcasts):
+                allowed.append(entry)
+            await asyncio.sleep(0)
+        return allowed
 
     async def _resolve_unfiltered_media_items(  # noqa: PLR0913, PLR0915
         self,

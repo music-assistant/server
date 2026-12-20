@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -74,6 +77,27 @@ def _episode(
         metadata=MediaItemMetadata(explicit=explicit),
         provider_mappings=_mappings(item_id),
     )
+
+
+@asynccontextmanager
+async def _turns_of_another_task() -> AsyncGenerator[list[int]]:
+    """Run another task alongside, and yield the list that grows by one on each of its turns."""
+    turns: list[int] = []
+
+    async def _count_turns() -> None:
+        while True:
+            turns.append(len(turns))
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(_count_turns())
+    await asyncio.sleep(0)
+    turns.clear()
+    try:
+        yield turns
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 PODCAST_MAPPING = ItemMapping(
@@ -212,6 +236,15 @@ async def test_without_disallowed_explicit_keeps_the_order() -> None:
 
     assert await without_disallowed_explicit(_mass(), items, KID) == [CLEAN, UNFLAGGED]
     assert await without_disallowed_explicit(_mass(), items, PARENT) == items
+
+
+async def test_without_disallowed_explicit_lets_other_tasks_run() -> None:
+    """Other tasks run while a long listing is narrowed for the member."""
+    async with _turns_of_another_task() as turns:
+        allowed = await without_disallowed_explicit(_mass(), [CLEAN] * 20, KID)
+
+    assert len(allowed) == 20
+    assert len(turns) >= 20
 
 
 async def test_ensure_explicit_allowed_refuses_with_its_own_message() -> None:

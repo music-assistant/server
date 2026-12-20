@@ -8,14 +8,22 @@ pool) leave explicit tracks out for the queue owner.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import MediaType, PlayerType, ProviderSharing, QueueOption
+from music_assistant_models.enums import (
+    MediaType,
+    PlayerType,
+    ProviderSharing,
+    QueueOption,
+    SortField,
+)
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
@@ -63,6 +71,27 @@ def _track(item_id: str, explicit: bool | None) -> Track:
             ProviderMapping(item_id=item_id, provider_domain="deezer", provider_instance=INSTANCE)
         },
     )
+
+
+@asynccontextmanager
+async def _turns_of_another_task() -> AsyncGenerator[list[int]]:
+    """Run another task alongside, and yield the list that grows by one on each of its turns."""
+    turns: list[int] = []
+
+    async def _count_turns() -> None:
+        while True:
+            turns.append(len(turns))
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(_count_turns())
+    await asyncio.sleep(0)
+    turns.clear()
+    try:
+        yield turns
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 def _album() -> Album:
@@ -236,6 +265,57 @@ async def test_playlist_tracks_leave_the_explicit_ones_out(keep_preceding_items:
         )
 
     assert [track.item_id for track in tracks] == ["clean"]
+
+
+async def test_sorted_playlist_tracks_leave_the_explicit_ones_out() -> None:
+    """A playlist played in another order has no explicit track, and lets other tasks run."""
+    queues = MagicMock()
+    resolver = MediaResolver(queues)
+    queues.mass.music.playlists.tracks = AsyncMock(return_value=[_explicit()] + [_clean()] * 20)
+    playlist = Playlist(item_id="list", provider=INSTANCE, name="List", provider_mappings=set())
+
+    with patch(f"{RESOLVER}.get_current_user", return_value=KID):
+        async with _turns_of_another_task() as turns:
+            tracks = await resolver.get_playlist_tracks(
+                playlist, start_item=None, sort_field=SortField.NAME
+            )
+
+    assert [track.item_id for track in tracks] == ["clean"] * 20
+    assert len(turns) >= 20
+
+
+async def test_a_long_container_lets_other_tasks_run_while_it_is_narrowed() -> None:
+    """The tracks of a long container are narrowed for the member without holding the loop."""
+    resolver = MediaResolver(MagicMock())
+    resolved = [ResolvedItem(_explicit())] + [ResolvedItem(_clean()) for _ in range(20)]
+    resolver._resolve_unfiltered_media_items = AsyncMock(  # type: ignore[method-assign]
+        return_value=resolved
+    )
+
+    with patch(f"{RESOLVER}.get_current_user", return_value=KID):
+        async with _turns_of_another_task() as turns:
+            allowed = await resolver._resolve_media_items(_album())
+
+    assert [entry.item.item_id for entry in allowed] == ["clean"] * 20
+    assert len(turns) >= 20
+
+
+async def test_a_container_is_not_looked_through_for_an_unrestricted_member() -> None:
+    """A member who may get explicit content gets the resolved items as they are."""
+    resolver = MediaResolver(MagicMock())
+    resolved = [ResolvedItem(_clean()), ResolvedItem(_explicit())]
+    resolver._resolve_unfiltered_media_items = AsyncMock(  # type: ignore[method-assign]
+        return_value=resolved
+    )
+
+    with (
+        patch(f"{RESOLVER}.get_current_user", return_value=PARENT),
+        patch(f"{RESOLVER}.explicit_allowed", AsyncMock()) as explicit_allowed,
+    ):
+        allowed = await resolver._resolve_media_items(_album())
+
+    assert allowed is resolved
+    explicit_allowed.assert_not_awaited()
 
 
 async def test_radio_mode_refill_leaves_explicit_tracks_out() -> None:
