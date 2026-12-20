@@ -132,11 +132,13 @@ Returning to playing or paused, or selecting a source, before that timeout cance
 preserving the selected queue through transient device stops during playback transitions.
 
 A player holds a queue as its source by the id of the queue: its own queue when nothing else is
-its source, the queue it selected, or the queue of its group. The entry of its own queue in its
-source list has the id of the player, as that is how a client names the queue, and so has the
-media of a live source, which is keyed on the player it plays on. The source a player remembers
-after such media is its queue, so the queue is its source again as soon as the live source ends.
-`get_source_list_entry` finds the entry of a source by either id.
+its source, or the queue of its group. Selecting the queue of another player as its source, by the
+id of that player or of the queue, moves that queue to it as `transfer_queue` does, so the player
+holds that music in its own queue. The entry of its own queue in its source list has the id of
+the player, as that is how a client names the queue, and so has the media of a live source, which
+is keyed on the player it plays on. The source a player remembers after such media is its queue,
+so the queue is its source again as soon as the live source ends. `get_source_list_entry` finds
+the entry of a source by either id.
 
 ### PlayerState (API model)
 

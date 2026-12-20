@@ -1298,14 +1298,21 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
     A queue that is selected as the source of a group starts nothing and switches no member on.
 
     Den is switched off at its plug, and the group plays on Kitchen and Office or is idle.
-    Its own queue, or the queue of Bedroom, is selected as its source. That only names what
-    the group plays next: Den's plug stays off and nothing waits.
+    Its own queue, or the paused queue of Bedroom, which moves to the group, is selected as its
+    source. Neither starts anything: Den's plug stays off and nothing waits.
 
     :param state: Whether the group plays or is idle.
     :param source: The queue that is selected.
     """
     group_id, _, player_ids, plug = await _group_with_den_switched_off(scenario, group, state)
     bedroom_id = await _bedroom(scenario)
+    queues = scenario.mass.player_queues
+    selected_queue_id = queues.queue_id_for(group_id)
+    if source == "the queue of another player":
+        await scenario.play(bedroom_id)
+        await queues.pause(bedroom_id)
+        await scenario.advance(1)
+        selected_queue_id = queues.queue_id_for(bedroom_id)
 
     select = await scenario.command(
         scenario.mass.players.select_source(
@@ -1316,6 +1323,7 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
 
     assert select.done()
     await select
+    assert queues.queue_id_for(group_id) == selected_queue_id
     assert plug.commands == []
     assert _state(scenario, player_ids[2]).powered is False
     await _stop(scenario, group_id)

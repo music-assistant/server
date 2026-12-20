@@ -192,8 +192,15 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         """
         Handle SELECT SOURCE command on given player.
 
+        A source that names the queue of another player, by the id of that player or of its
+        queue, moves that queue to this player first, as transfer_queue does: its music plays on
+        here when it played there, and the other player is left with an empty queue. The player
+        then has its own queue, which holds that music now, as its source.
+
         :param player_id: player_id of the player to handle the command.
         :param source: The ID of the source that needs to be activated/selected.
+        :raises InsufficientPermissions: When the source belongs to a player the user may not use.
+        :raises QueueEmpty: When the queue of the other player has no items.
         """
         if source is None:
             source = player_id  # default to MA queue source
@@ -206,12 +213,15 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             source_name = self.get_audio_source_name(entry, player.player_id)
             msg = f"No access to the player that {source_name} belongs to"
             raise InsufficientPermissions(msg)
-        is_queue = (
-            self.mass.player_queues.get(
-                self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
-            )
-            is not None
+        named_queue = self.mass.player_queues.get(
+            self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
         )
+        own_queue_id = self.mass.player_queues.queue_id_for(player_id)
+        if named_queue is not None and named_queue.queue_id != own_queue_id:
+            # the move powers on and locks both players itself: it goes before both below
+            await self.mass.player_queues.transfer_queue(named_queue.queue_id, own_queue_id)
+            source = player_id
+        is_queue = named_queue is not None
         if not is_queue:
             # a source that plays takes the place of a step (next, previous) that has not
             # played yet within the queue the player plays
