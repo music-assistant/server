@@ -389,7 +389,8 @@ def _keep_instrumental_overlap(
         if (
             anchor is None
             or not start + beat <= anchor <= other.outgoing_end - other.crossfade_duration + beat
-            or anchor > start + rise
+            or ctx.full_band_end is None
+            or ctx.full_band_end > start + rise
             or not (ctx.out_kickless or ctx.in_kickless)
             or winner.metrics.rhythm_clash_bars
             or ctx.segue is None
@@ -398,6 +399,7 @@ def _keep_instrumental_overlap(
             or plan.fadein_curve != "qsin"
             or ctx.outgoing_profile is None
             or ctx.incoming_profile is None
+            or ctx.incoming_profile.bar_starts[0] >= cue + duration
         ):
             return False
         tail, end = ctx.buffer_offset + start, ctx.buffer_offset + plan.outgoing_end
@@ -419,22 +421,25 @@ def _keep_instrumental_overlap(
     # hide a lead phrase or a beat grid that drifts away from the other deck.
     offsets = np.arange(bars) * (duration / bars)
     bass = np.zeros(bars, dtype=bool)
-    for profile, position, deck in (
-        (ctx.outgoing_profile, ctx.buffer_offset + start, ctx.outgoing),
-        (ctx.incoming_profile, cue, ctx.incoming),
+    tolerance = (60.0 / max(ctx.outgoing.bpm, ctx.incoming.bpm)) / 8
+    outgoing_grid = None
+    for profile, position in (
+        (ctx.outgoing_profile, ctx.buffer_offset + start),
+        (ctx.incoming_profile, cue),
     ):
         if profile is None:
             return False
-        tolerance = (60.0 / deck.bpm) / 8
         first = profile.bar_starts.searchsorted(position - tolerance)
         span = slice(first, first + bars)
-        starts = profile.bar_starts[span]
+        starts = profile.bar_starts[span] - position
         if (
             len(starts) != bars
             or not profile.active[span].all()
-            or np.any(np.abs(starts - position - offsets) > tolerance)
+            or np.any(np.abs(starts - offsets) > tolerance)
+            or (outgoing_grid is not None and np.any(np.abs(starts - outgoing_grid) > tolerance))
         ):
             return False
+        outgoing_grid = starts
         power = profile.total_power[span]
         low = profile.bar_power["low"][span] / power
         if low.mean() < _BASS_LED_FRACTION or np.any(

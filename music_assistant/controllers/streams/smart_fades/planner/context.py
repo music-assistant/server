@@ -184,6 +184,8 @@ class TransitionContext:
     segue: SegueFacts | None = None
     # Snapping the mix-out to the preceding downbeat would leave too little music.
     early_downbeat: bool = False
+    # End of sustained full-band energy before aligning to the beat grid.
+    full_band_end: float | None = None
     # Seconds available for the incoming cue and overlap together.
     fade_in_duration: float = float(SMART_CROSSFADE_DURATION)
 
@@ -444,6 +446,7 @@ def build_transition_context(
         incoming_opens_on_beat=incoming_opens_on_beat,
         segue=segue,
         early_downbeat=early_downbeat,
+        full_band_end=full_band_anchor,
         fade_in_duration=fade_in_duration,
     )
 

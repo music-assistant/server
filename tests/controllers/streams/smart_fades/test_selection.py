@@ -484,7 +484,17 @@ class TestOverlapChoice:
 
     @pytest.mark.parametrize(
         "change",
-        ["none", "line", "drift", "missing", "quiet", "later", "both-melodic", "staggered"],
+        [
+            "none",
+            "line",
+            "drift",
+            "opposite",
+            "missing",
+            "quiet",
+            "later",
+            "both-melodic",
+            "staggered",
+        ],
     )
     def test_keep_eight_bars_under_a_steady_drum_part(self, change: str) -> None:
         """One deck can carry the rhythm while the other changes, even in distant keys."""
@@ -503,10 +513,17 @@ class TestOverlapChoice:
             profile.bar_starts[5:] += 0.2
         if change == "quiet":
             profile.active[3] = False
+        out_profile = build_band_profile(analysis_with_bands(0.6, ending, 0.1, 0.1))
+        assert out_profile is not None
+        if change == "opposite":
+            # Each grid stays within an eighth of a beat of the ideal tempo,
+            # but the two kicks land almost a quarter beat apart.
+            out_profile.bar_starts[-3] += 0.06
+            profile.bar_starts[6] -= 0.06
         ctx = dataclasses.replace(
             _overlap_context("F#"),
             buffer_offset=195.0,
-            outgoing_profile=build_band_profile(analysis_with_bands(0.6, ending, 0.1, 0.1)),
+            outgoing_profile=out_profile,
             incoming_profile=None if change == "missing" else profile,
             kick_out=((27.0, 45.0),),
             kick_in=((0.0, 16.0),),
@@ -852,7 +869,8 @@ class TestOverlapChoice:
         assert _pick(ctx, cut, long, medium, short).candidate is medium
 
     @pytest.mark.parametrize(
-        "change", ["none", "rises", "voice", "lead", "late", "missing", "both-kick"]
+        "change",
+        ["none", "rises", "voice", "lead", "late", "snapped", "missing", "unmeasured", "both-kick"],
     )
     def test_segue_can_begin_under_the_last_bass_phrase(self, change: str) -> None:
         """A longer intro can start before the outgoing bass fades without doubling the leads."""
@@ -862,6 +880,7 @@ class TestOverlapChoice:
             tier=TransitionTier.QUICK_FADE,
             buffer_offset=195.0,
             mix_out_anchor=40.0 if change == "late" else 34.0,
+            full_band_end=37.5 if change == "snapped" else 34.0,
             outgoing_profile=build_band_profile(analysis_with_bands(0.5, 0.4, 0.1, 0.1)),
             incoming_profile=None
             if change == "missing"
@@ -873,6 +892,9 @@ class TestOverlapChoice:
             vocal_out_scoring=VocalMask([(30.0, 32.0)] if change == "voice" else []),
             vocal_in_scoring=VocalMask([]),
         )
+        if change == "unmeasured":
+            assert ctx.incoming_profile is not None
+            ctx.incoming_profile.bar_starts += 16.0
         build = 2 if change == "rises" else 7
         ctx.incoming.analysis.rms_energy = [0.5] * build + [1.0] * (60 - build)
         ctx.incoming.analysis.duration = 60.0
