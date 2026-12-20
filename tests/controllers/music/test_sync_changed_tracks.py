@@ -132,6 +132,23 @@ async def test_a_replaced_track_is_left_to_the_hook(
     updates.assert_not_awaited()
 
 
+async def test_a_track_written_over_by_the_hook_stays_in_the_library(
+    music: MusicController, provider: FakeMusicProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider that overwrites the stored track, as documented, keeps it in the library."""
+    (track_id,) = await provider._sync_library_tracks()
+
+    async def replace(sync_details: TrackSyncDetails, prov_track: Track) -> bool:
+        await music.tracks.update_item_in_library(sync_details.item_id, prov_track, overwrite=True)
+        return True
+
+    monkeypatch.setattr(provider, "_replace_changed_track", replace)
+    await provider._sync_library_tracks()
+
+    track = await music.tracks.get_library_item(track_id)
+    assert [mapping.in_library for mapping in track.provider_mappings] == [True]
+
+
 async def test_by_default_the_sync_merges_as_before(
     music: MusicController, provider: FakeMusicProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:

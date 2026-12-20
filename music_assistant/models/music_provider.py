@@ -2314,10 +2314,12 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     continue
                 # batch all writes for this item into a single commit
                 async with self.mass.music.database.deferred_commit():
+                    # what the sync stores of the track is in the library, also when the
+                    # provider writes it over the stored track
+                    for prov_map in prov_item.provider_mappings:
+                        prov_map.in_library = True
                     if not sync_details:
                         # add item to the library
-                        for prov_map in prov_item.provider_mappings:
-                            prov_map.in_library = True
                         library_item = await self.mass.music.tracks.add_item_to_library(prov_item)
                         db_id = int(library_item.item_id)
                         stored_images = library_item.metadata.images
@@ -2536,7 +2538,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         sync_details carries), overrides this. The default changes nothing.
 
         :param sync_details: The stored library track, as the sync reads it.
-        :param prov_track: The track as the provider lists it now.
+        :param prov_track: The track as the provider lists it now, its provider mappings
+            already marked as in the library.
         :return: Whether the stored track was replaced; the sync then leaves it as it is.
         """
         return False
