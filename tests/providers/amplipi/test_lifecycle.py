@@ -62,6 +62,7 @@ async def _provider(scenario: Scenario, *zone_ids: int) -> AmpliPiPlayerProvider
     provider._ma_streams = {}
     provider._streams = []
     provider._stream_locks = {}
+    provider.busy_before_reload = set()
     provider._status = _status(*zone_ids)
     provider.available = True
     scenario.mass._providers[provider.instance_id] = provider

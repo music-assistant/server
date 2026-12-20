@@ -85,6 +85,14 @@ class AmpliPiZonePlayer(PlayerProtocol):
         return self._zone_id
 
     @property
+    def is_idle(self) -> bool:
+        """Return whether this zone is neither playing nor paused, as far as is known."""
+        return (
+            self._attr_playback_state == PlaybackState.IDLE
+            and self._zone_id not in self._prov.busy_before_reload
+        )
+
+    @property
     def playback_methods(self) -> set[PlaybackMethod]:
         """Return the playback methods, without track by track: it reports no end of a track."""
         return super().playback_methods - {PlaybackMethod.TRACK_BY_TRACK}
@@ -142,6 +150,7 @@ class AmpliPiZonePlayer(PlayerProtocol):
             return
         if (stream_id := await self._active_stream_id()) is not None:
             await self._prov.api.play_stream(stream_id)
+        self._prov.busy_before_reload.discard(self._zone_id)
         self._attr_playback_state = PlaybackState.PLAYING
         self.update_state()
 
@@ -151,6 +160,7 @@ class AmpliPiZonePlayer(PlayerProtocol):
             self.player.mark_stop_called()
         if (stream_id := await self._active_stream_id()) is not None:
             await self._prov.api.stop_stream(stream_id)
+        self._prov.busy_before_reload.discard(self._zone_id)
         self._attr_playback_state = PlaybackState.IDLE
         self.update_state()
 
@@ -197,6 +207,7 @@ class AmpliPiZonePlayer(PlayerProtocol):
             self._attr_current_media = media
             self._attr_powered = True
             self._attr_volume_muted = False
+            self._prov.busy_before_reload.discard(self._zone_id)
             self._attr_playback_state = PlaybackState.PLAYING
             # AmpliPi reports no playback position, so we self-clock: start at 0 for this (flow)
             # stream and let corrected_elapsed_time advance with wall time while PLAYING. Music
@@ -236,6 +247,7 @@ class AmpliPiZonePlayer(PlayerProtocol):
             self._attr_current_media = None
             self._attr_powered = True
             self._attr_volume_muted = False
+            self._prov.busy_before_reload.discard(self._zone_id)
             self._attr_playback_state = PlaybackState.PLAYING
             self.update_state()
 
@@ -323,6 +335,7 @@ class AmpliPiZonePlayer(PlayerProtocol):
         self._source_id = zone.source_id if zone.source_id >= 0 else None
         if self._source_id is None:
             # zone is disconnected or powered off: nothing is playing on it
+            self._prov.busy_before_reload.discard(self._zone_id)
             self._attr_playback_state = PlaybackState.IDLE
             self._attr_active_source = None
         else:
@@ -468,7 +481,7 @@ class AmpliPiZonePlayer(PlayerProtocol):
             players = [
                 player for zone_id in zone_ids if (player := self._prov.zone_player(zone_id))
             ]
-            if any(player.playback_state != PlaybackState.IDLE for player in players):
+            if not all(player.is_idle for player in players):
                 continue
             await self._prov.api.set_zones(
                 MultiZoneUpdate(zones=zone_ids, update=ZoneUpdate(source_id=SOURCE_DISCONNECTED))

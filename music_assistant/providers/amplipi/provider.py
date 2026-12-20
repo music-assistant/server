@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 from urllib.parse import urlparse
 
 from music_assistant_models.errors import PlayerCommandFailed, SetupFailedError
@@ -61,6 +61,9 @@ class AmpliPiPlayerProvider(PlayerProvider):
 
     api: AmpliPi
     source_lock: asyncio.Lock
+    busy_before_reload: set[int]
+    # kept on the class, by instance id, as a reload creates a new provider object
+    _busy_zones: ClassVar[dict[str, set[int]]] = {}
     _poll_task: asyncio.Task[None] | None = None
     _status: Status
     _players: dict[int, AmpliPiZonePlayer]
@@ -83,6 +86,7 @@ class AmpliPiPlayerProvider(PlayerProvider):
         self._streams = []
         self._stream_locks = {}
         self.source_lock = asyncio.Lock()
+        self.busy_before_reload = self._busy_zones.setdefault(self.instance_id, set())
         host = cast("str", self.get_setup_value(CONF_HOST))
         if host.startswith(("http://", "https://")):
             # a full URL is used as-is, but a schemed host with no path (e.g.
@@ -120,10 +124,14 @@ class AmpliPiPlayerProvider(PlayerProvider):
             # but it is pending" warnings and surfaces any cleanup errors)
             with suppress(asyncio.CancelledError):
                 await self._poll_task
+        self.busy_before_reload.update(
+            zone_id for zone_id, player in self._players.items() if not player.is_idle
+        )
         self._players.clear()
         # only delete our streams when the provider is being removed; on a plain reload
         # they are kept (and re-adopted) so playback survives and they can be reused
         if is_removed:
+            self._busy_zones.pop(self.instance_id, None)
             await self._remove_ma_streams()
         # NOTE: we deliberately do not call api.close(): the AmpliPi client was created with
         # Music Assistant's shared http_session, and pyamplipi's close() would close that
@@ -234,6 +242,7 @@ class AmpliPiPlayerProvider(PlayerProvider):
         :param zone_id: ID of the AmpliPi zone.
         """
         self._players.pop(zone_id, None)
+        self.busy_before_reload.discard(zone_id)
 
     def zone_player(self, zone_id: int) -> AmpliPiZonePlayer | None:
         """Return the player of the given AmpliPi zone, if it has one."""
