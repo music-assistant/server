@@ -966,6 +966,7 @@ its leader.
 A sync leader that leaves its own group while it plays its own queue hands the group to a member
 when that queue plays or is paused, and also when it is idle if the leader is taken out on request
 (unchecked in the member list of the group, which reaches the server as `players/cmd/set_members`).
+Members taken out in the same change leave the leader as well, after the hand-over.
 Of the members left that can be played to, the new leader is the first that renders audio and can
 play on the protocol the group plays on, else the first that renders audio. It takes a queue with
 items over (a stopped one stays stopped at its position), the other members join it, and it plays

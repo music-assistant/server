@@ -341,6 +341,15 @@ def test_a_leader_playing_its_own_queue_hands_the_group_over() -> None:
     assert plan.steps == (TransferLeadership(leader_id="a", remaining=("b", "c")),)
 
 
+def test_a_member_taken_out_with_the_leader_leaves_it_after_the_hand_over() -> None:
+    """The members left take the group over, and the member that is taken out leaves the leader."""
+    world = _World()
+    _leader_with_members(world, QueueView(queue_id="a", state=PLAYING))
+    plan = _plan(world, ChangeKind.MEMBERS, "a", None, ("a", "c", "x"))
+    assert plan.steps == (TransferLeadership(leader_id="a", remaining=("b",)),)
+    assert plan.join == Join(target_id="a", remove=("c",))
+
+
 @pytest.mark.parametrize(
     "queue",
     [

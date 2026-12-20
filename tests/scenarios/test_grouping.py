@@ -360,13 +360,20 @@ async def _kitchen_leads(
     return kitchen_id, member_ids
 
 
-async def _take_out_in_the_member_list(scenario: Scenario, player_id: str) -> None:
-    """Uncheck a leader in the member list of its group, as a client does."""
+async def _take_out_in_the_member_list(
+    scenario: Scenario, player_id: str, *member_ids: str
+) -> None:
+    """
+    Uncheck a leader in the member list of its group, as a client does.
+
+    :param player_id: The leader.
+    :param member_ids: Members taken out in the same command.
+    """
     set_members = cast(
         "Callable[..., Awaitable[None]]",
         scenario.mass.command_handlers["players/cmd/set_members"].target,
     )
-    await set_members(target_player=player_id, player_ids_to_remove=[player_id])
+    await set_members(target_player=player_id, player_ids_to_remove=[player_id, *member_ids])
     await scenario.idle()
 
 
@@ -482,6 +489,36 @@ async def test_a_leader_taken_out_in_the_member_list_hands_its_playing_queue_to_
     assert _state(scenario, office_id).group_members == [office_id, den_id]
     assert _state(scenario, den_id).synced_to == office_id
     assert _state(scenario, kitchen_id).group_members == []
+
+
+@pytest.mark.parametrize("kitchen_queue", ["playing", "stopped", "empty"])
+async def test_a_member_taken_out_together_with_its_leader_leaves_it_too(
+    scenario: Scenario, kitchen_queue: Literal["playing", "stopped", "empty"]
+) -> None:
+    """
+    A member taken out in the same command as its leader does not stay behind with that leader.
+
+    Office takes the group over as when Kitchen leaves alone, and all three stand alone.
+
+    :param kitchen_queue: Kitchen's queue: a track that plays, a stopped track or no items.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads(
+        scenario, "Office", "Den", kitchen_queue=kitchen_queue
+    )
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+
+    await _take_out_in_the_member_list(scenario, kitchen_id, den_id)
+
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).synced_to is None
+        assert _state(scenario, player_id).group_members == []
+    moved = kitchen_queue != "empty"
+    assert (scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id) is moved
+    assert _uris(scenario, office_id) == [TEST_TRACK_URI if moved else OTHER_TRACK_URI]
+    assert _uris(scenario, kitchen_id) == []
+    assert _state(scenario, office_id).playback_state == (
+        PlaybackState.PLAYING if kitchen_queue == "playing" else PlaybackState.IDLE
+    )
 
 
 @pytest.mark.parametrize("action", ["ungroup", "power_off", "power_off_at_device"])

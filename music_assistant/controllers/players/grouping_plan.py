@@ -1595,6 +1595,10 @@ class _Planner(GroupRules):
         # to a remaining member (keeping playback alive) or dissolve the group entirely
         if remove and target.player_id in remove:
             if self._hands_over_leadership(target, remove):
+                # whoever is taken out along with the leader still leaves it
+                others = [member for member in remove if member != target.player_id]
+                if leaving := self._accept_removals(target, others):
+                    self.join = Join(target_id=target.player_id, remove=tuple(leaving))
                 return
             self._note(
                 logging.INFO,
@@ -1828,7 +1832,7 @@ class _Planner(GroupRules):
 
         :param target: The leader.
         :param remove: The players to remove, the leader among them.
-        :return: Whether the leadership is handed over (nothing else happens then).
+        :return: Whether the leadership is handed over (nothing is added or dissolved then).
         """
         remaining = [
             member_id

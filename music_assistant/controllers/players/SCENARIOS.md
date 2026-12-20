@@ -1683,6 +1683,18 @@ queue, as when the group dissolves.
 - Proven by:
   `test_grouping.py::test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped`
 
+### GROUP-86 · A member taken out together with its leader leaves it too
+
+Kitchen leads Office and Den. One command takes both Kitchen and Den out of the group: Office
+takes the group over as it does when Kitchen leaves alone (its playing queue plays on at Office,
+its stopped queue moves there stopped, with an empty queue nothing moves), and Den leaves Kitchen.
+All three stand alone.
+
+- End-to-end: **possible with** a third player of one kind. Take the leader and a member out in
+  one `players/cmd/set_members`.
+- Proven by:
+  `test_grouping.py::test_a_member_taken_out_together_with_its_leader_leaves_it_too`
+
 ### GROUP-9 · Speakers of two makes group over an audio protocol they share
 
 Lounge and Study can not group with each other on their own protocols, but each has an AirPlay
