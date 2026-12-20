@@ -55,6 +55,7 @@ from .constants import (
     CLIENT_JSON,
     DATASERVICE_BASE,
     PARTNER_ID,
+    PLAYLIST_ID_PREFIX,
     STREAM_BASE,
     STREAMABLE_FULL,
     STREAMABLE_LIBRARY,
@@ -324,12 +325,14 @@ class MusicMeProvider(MusicProvider):
     @use_cache(3600 * 24 * 30)
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         """Get full playlist details by id."""
-        data = await self._api_get(f"/playlist/{prov_playlist_id}?resources=tracks")
+        api_playlist_id = prov_playlist_id.removeprefix(PLAYLIST_ID_PREFIX)
+        data = await self._api_get(f"/playlist/{api_playlist_id}?resources=tracks")
         if not data:
             msg = f"Playlist {prov_playlist_id} not found"
             raise MediaNotFoundError(msg)
         item = data.get("item", data)
-        return self._parse_playlist(item)
+        # keep the id that was asked for, so the playlist does not get a second mapping
+        return self._parse_playlist({**item, "id": prov_playlist_id})
 
     @use_cache(3600 * 24 * 14, allow_expired_cache=True)
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
@@ -388,7 +391,8 @@ class MusicMeProvider(MusicProvider):
         """Get playlist tracks."""
         if page > 0:
             return []
-        data = await self._api_get(f"/playlist/{prov_playlist_id}?resources=tracks")
+        api_playlist_id = prov_playlist_id.removeprefix(PLAYLIST_ID_PREFIX)
+        data = await self._api_get(f"/playlist/{api_playlist_id}?resources=tracks")
         if not data:
             return []
         tracks = data.get("results", {}).get("tracks", [])
