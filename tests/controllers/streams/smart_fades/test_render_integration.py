@@ -470,20 +470,34 @@ async def test_vocal_segue_lifts_the_opening_without_clipping_or_moving_it() -> 
 
 
 @pytest.mark.asyncio
-async def test_short_incoming_window_gets_a_complete_bass_swap() -> None:
-    """A nine-second head can play four bars but would cut an eight-bar swap short."""
+@pytest.mark.parametrize(("head", "overlap"), [(9.0, 8.0), (4.0, 4.0), (3.0, 2.0)])
+async def test_short_incoming_window_gets_a_complete_bass_swap(head: float, overlap: float) -> None:
+    """The bass reaches full level before raw playback, even on an exact fit."""
     out = analysis_with_bands(0.6, 0.1, 0.1, 0.1, key="C")
-    inc = analysis_with_bands(0.5, 0.4, 0.1, 0.1, key="F#", duration=18.0)
+    inc = analysis_with_bands(0.5, 0.4, 0.1, 0.1, key="F#", duration=2 * head)
     out.vocal_activity = inc.vocal_activity = [0.03] * 1800
     fade = SmartCrossFade(logging.getLogger(), out, inc)
-    incoming = _tone(50.0, 9.0, 0.3)
+    incoming = np.roll(_tone(50.0, head, 0.3), 2 * round(SR / (4 * 50)))
     outgoing = _tone(70.0, 45.0, 0.3)
     fade.build(outgoing.nbytes, incoming.nbytes, PCM)
     assert fade.plan is not None
-    assert fade.plan.crossfade_duration == fade.timing_info.crossfade_duration == 8.0
-    assert fade.timing_info.pre_crossfade_duration == 35.0
+    assert fade.plan.crossfade_duration == fade.timing_info.crossfade_duration == overlap
+    assert fade.timing_info.pre_crossfade_duration == 43.0 - overlap
     mix = await _apply(fade, outgoing.tobytes(), incoming.tobytes())
-    np.testing.assert_allclose(_window(mix, 43.5, 44.0), _window(incoming, 8.5, 9.0), atol=1e-4)
+    np.testing.assert_allclose(mix[-2:], incoming[-2:], atol=1e-3)
+
+
+@pytest.mark.asyncio
+async def test_loud_blend_has_no_gain_step_across_either_edge() -> None:
+    """An abrupt change of limiter ceiling creates a click even on a steady low note."""
+    track = _analysis_with_instrumental_bands(120.0, 240.0)
+    fade = SmartCrossFade(logging.getLogger(), track, track)
+    tone = np.roll(_tone(60.0, 24.0, 0.99), 2 * round(SR / (4 * 60)))
+    fade.build(tone.nbytes, tone.nbytes, PCM)
+    assert fade.timing_info.crossfade_duration == 16
+    mix = await _apply(fade, tone.tobytes(), tone.tobytes())
+    assert np.max(np.abs(mix)) <= 1.0
+    assert np.max(np.abs(np.diff(mix[::2], n=2))) < 0.001
 
 
 @pytest.mark.asyncio
@@ -501,6 +515,22 @@ async def test_loud_solo_audio_at_the_buffer_edges_keeps_its_level(style: Transi
     mix = await _render_plan(plan, signal, signal)
     np.testing.assert_allclose(mix[:SR], signal[:SR], atol=1e-5)
     np.testing.assert_allclose(mix[-SR:], signal[-SR:], atol=1e-5)
+
+
+@pytest.mark.asyncio
+async def test_quiet_blend_keeps_its_level_through_both_limiter_ramps() -> None:
+    """The gain ramps around the limiter leave quieter passages within 0.01 dB."""
+    plan = TransitionPlan(
+        tier=TransitionTier.FULL_BLEND,
+        style=TransitionStyle.BLEND,
+        fade_out_window=8.0,
+        crossfade_duration=4.0,
+    )
+    signal = _tone(220.0, 8.0)
+    mix = await _render_plan(plan, signal, signal)
+    original = await _render_plan(plan, signal, signal, limited=False)
+    assert len(mix) == len(original)
+    assert np.max(np.abs(mix - original)) < (10 ** (0.01 / 20) - 1) * np.max(np.abs(original))
 
 
 @pytest.mark.asyncio

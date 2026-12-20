@@ -66,6 +66,9 @@ _LOW_SHELF_FREQ: int = 100
 _HIGH_SHELF_FREQ: int = 13000
 _EQ_KILL_DB: float = -26.0
 _HIGH_EASE_DB: float = -20.0
+# Send the last 0 dB command while the incoming buffer still has a frame
+# to process it (4096 samples take 93 ms at 44.1 kHz).
+_EQ_RELEASE_MARGIN_S = 0.1
 # bass handover spans half the overlap; <2 bars reads as an event, >8 bars is masked
 _BASS_SWAP_FRACTION: float = 0.5
 _BASS_SWAP_MIN_BARS: int = 2
@@ -242,6 +245,8 @@ class PlanAssembler:
         swap_len_input = swap_len * ratio
         start_in = max(0.0, swap_at - swap_len / 2)
         start_out = max(cf_start_input, swap_at_input - swap_len_input / 2)
+        head = ctx.fade_in_duration - (plan.fadein_trim_start or 0.0)
+        swap_len_in = min(swap_len, max(0.0, head - start_in - _EQ_RELEASE_MARGIN_S))
 
         depth_a, depth_b = self._choose_swap_depths(effective_end)
 
@@ -258,7 +263,7 @@ class PlanAssembler:
             ShelfSchedule(
                 ShelfType.LOW,
                 _LOW_SHELF_FREQ,
-                [(0.0, depth_b), *db_ramp(start_in, swap_len, depth_b, 0.0)],
+                [(0.0, depth_b), *db_ramp(start_in, swap_len_in, depth_b, 0.0)],
             )
             if abs(depth_b) >= abs(_EQ_BYPASS_BELOW_DB)
             else None
@@ -289,7 +294,7 @@ class PlanAssembler:
             ShelfSchedule(
                 ShelfType.PEAK,
                 _MID_FREQ,
-                [(0.0, depth_mid_b), *db_ramp(start_in, swap_len, depth_mid_b, 0.0)],
+                [(0.0, depth_mid_b), *db_ramp(start_in, swap_len_in, depth_mid_b, 0.0)],
                 width_oct=_MID_WIDTH_OCT,
             )
             if depth_mid_b is not None

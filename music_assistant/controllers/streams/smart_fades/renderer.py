@@ -38,10 +38,8 @@ from music_assistant.controllers.streams.smart_fades.models import (
 if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
 
-# Commands take effect at a frame boundary (up to 93 ms at 44.1 kHz).
-# Leave room for that frame and the limiter's 50 ms release before the
-# outgoing input ends. amix can stop advancing timestamps at that point.
-_LIMITER_MARGIN_SECONDS = 0.15
+# Move into and out of the mix ceiling over 200 ms to avoid a gain step.
+_LIMITER_RAMP_SECONDS = 0.2
 
 
 class TransitionRenderer:
@@ -148,17 +146,15 @@ class TransitionRenderer:
         # kicks. Leave extra headroom during the overlap, but release the
         # limiter before rejoining the rest of the incoming track.
         limit_db = MIX_CEILING_DB if plan.echo is not None else None
-        limit_window = None
+        ramp_samples = 0
         if plan.style in (
             TransitionStyle.BLEND,
             TransitionStyle.SEGUE,
             TransitionStyle.VOCAL_SEGUE,
             TransitionStyle.BASS_BLEND,
         ):
-            start = pre_crossfade_samples / sample_rate
-            end = start + crossfade_samples / sample_rate
             limit_db = MIX_CEILING_DB
-            limit_window = (max(start, _LIMITER_MARGIN_SECONDS), end - _LIMITER_MARGIN_SECONDS)
+            ramp_samples = round(_LIMITER_RAMP_SECONDS * sample_rate)
         filters.append(
             StreamingCrossfadeFilter(
                 logger=self.logger,
@@ -167,7 +163,7 @@ class TransitionRenderer:
                 fadeout_curve=plan.fadeout_curve,
                 fadein_curve=plan.fadein_curve,
                 limit_db=limit_db,
-                limit_window=limit_window,
+                limit_ramp_samples=ramp_samples,
             )
         )
         return filters

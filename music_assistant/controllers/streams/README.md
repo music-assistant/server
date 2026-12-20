@@ -643,7 +643,7 @@ The assembler can make two changes without moving either cue or changing the dur
 - `BASS_BLEND` releases the incoming bass shelf as the last outgoing kick ends. It needs at least two beats for the release, a gap of at least one beat before the planned swap and at least 6 dB of remaining attenuation. The incoming kick must run continuously from one beat before the exit through the swap. The other EQ schedules stay in place.
 - `VOCAL_SEGUE` keeps a lone opening or closing line audible for more of a segue. Only one side fades, over at least two bars of the singing deck and within the quiet material. When more than half a second of singing sits in the low-gain third, a cube-root curve lifts that side. The other side plays at recorded level and must have no competing line through the lifted part.
 
-Blends and segues can add two loud peaks, even with equal-power curves. During the overlap the renderer lowers the limiter ceiling from full scale to -0.5 dB. It leaves 150 ms for the switch and release before the outgoing audio ends. For tempo ramps that start at normal speed for at least half a second, the renderer plays the first 100 ms directly while Rubber Band warms up on the same samples.
+Blends and segues can add two loud peaks, even with equal-power curves. The effective ceiling eases from full scale to -0.5 dB around the overlap and returns to full scale before solo playback. Paired gain ramps around a fixed limiter keep quieter audio within 0.01 dB of its original level. For tempo ramps that start at normal speed for at least half a second, the renderer plays the first 100 ms directly while Rubber Band warms up on the same samples.
 
 ### Clash Checks
 

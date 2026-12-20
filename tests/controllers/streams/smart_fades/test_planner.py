@@ -19,6 +19,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
     SmartFadeNotApplicable,
     TransitionPlan,
     TransitionStrategy,
+    TransitionStyle,
     TransitionTier,
 )
 from music_assistant.controllers.streams.smart_fades.planner import (
@@ -797,6 +798,18 @@ class TestMeasuredMidSwap:
 
 class TestReciprocalBassSwapDepth:
     """Each deck's low-shelf kill scales with the OTHER deck's measured bass."""
+
+    def test_early_bass_release_follows_the_last_measured_kick(self) -> None:
+        """A missing last phrase of drums brings the incoming bass up before the swap."""
+        low = np.where(np.arange(1800) * 240 / 1800 < 232, 0.6, 0.01)
+        out = analysis_with_bands(low, 0.3, 0.1, 0.1)
+        inc = analysis_with_bands(0.6, 0.3, 0.1, 0.1)
+        out.vocal_activity = inc.vocal_activity = [0.05] * 1800
+        plan = _plan(out, inc)
+        assert plan.style is TransitionStyle.BASS_BLEND
+        assert plan.eq_plan.swap_at == 4.0
+        assert plan.eq_plan.low_in is not None
+        assert plan.eq_plan.low_in.steps[-1] == (2.0, 0.0)
 
     def test_both_bass_rich_matches_full_depth_plan(self) -> None:
         """Both decks bass-rich: the EQ schedules' gain endpoints stay at full depth."""

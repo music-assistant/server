@@ -422,7 +422,7 @@ class StreamingCrossfadeFilter(Filter):
         fadeout_curve: str = "qsin",
         fadein_curve: str = "qsin",
         limit_db: float | None = None,
-        limit_window: tuple[float, float] | None = None,
+        limit_ramp_samples: int = 0,
     ):
         """
         Initialize streaming crossfade filter.
@@ -433,14 +433,14 @@ class StreamingCrossfadeFilter(Filter):
         :param fadeout_curve: afade curve applied to the outgoing stream.
         :param fadein_curve: afade curve applied to the incoming stream.
         :param limit_db: Peak ceiling in dB the mix is limited to; None leaves it unlimited.
-        :param limit_window: Apply the ceiling only between these times in seconds.
+        :param limit_ramp_samples: Ease from full scale to the mix ceiling and back.
         """
         self.crossfade_samples = crossfade_samples
         self.pre_crossfade_samples = pre_crossfade_samples
         self.fadeout_curve = fadeout_curve
         self.fadein_curve = fadein_curve
         self.limit_db = limit_db
-        self.limit_window = limit_window
+        self.limit_ramp_samples = limit_ramp_samples
         super().__init__(logger)
 
     def apply(self, input_fadein_label: str, input_fadeout_label: str) -> list[str]:
@@ -453,18 +453,8 @@ class StreamingCrossfadeFilter(Filter):
             fadeout_chain += f",atrim=end_sample={pre + ns}"
             fadein_chain += f",adelay={pre}S:all=1"
         mix = "[xfade_out][xfade_in]amix=inputs=2:normalize=0"
-        if self.limit_db is not None and self.limit_window is not None:
-            # Keep latency compensation active throughout. Bypassing the
-            # filter itself would drop or repeat samples at the switches.
-            start, end = self.limit_window
-            if end > start:
-                mix += (
-                    f",asendcmd=c='{start:.6f} alimiter@xf limit {self.limit_db}dB;"
-                    f" {end:.6f} alimiter@xf limit 1'"
-                )
-            mix += ",alimiter@xf=limit=1:level=false:latency=true"
-        elif self.limit_db is not None:
-            mix += f",alimiter=limit={self.limit_db}dB:level=false:latency=true"
+        if self.limit_db is not None:
+            mix += self._limit_mix(self.limit_db)
         # equal-power qsin curves; the default tri/tri dips ~3dB mid-fade on uncorrelated
         # material. The final output stays unlabeled: this filter ends the chain and an
         # unconnected named output fails the whole graph.
@@ -481,6 +471,27 @@ class StreamingCrossfadeFilter(Filter):
                 f"StreamingCrossfade(pre={self.pre_crossfade_samples}, ns={self.crossfade_samples})"
             )
         return f"StreamingCrossfade(ns={self.crossfade_samples})"
+
+    def _limit_mix(self, ceiling_db: float) -> str:
+        """Limit the sum without turning down the solo audio at either end."""
+        limiter = f",alimiter=limit={ceiling_db}dB:level=false:latency=true"
+        ramp = min(self.limit_ramp_samples, self.crossfade_samples // 2)
+        if not ramp:
+            return limiter
+        # Switching the ceiling on a loud beat clicks. Ramp the gain into
+        # a fixed limiter instead. The opposite ramps after it cancel the
+        # gain change to within 0.01 dB for our -0.5 dB ceiling. Away from
+        # the ramps two fades are at their floor, so restore that gain.
+        floor = 10 ** (ceiling_db / 20)
+        first = max(0, self.pre_crossfade_samples - ramp // 2)
+        last = self.pre_crossfade_samples + self.crossfade_samples - ramp
+        enter = f"start_sample={first}:nb_samples={ramp}:silence={floor}"
+        leave = f"start_sample={last}:nb_samples={ramp}:silence={floor}"
+        return (
+            f",afade=t=in:{enter},afade=t=out:{leave}"
+            f"{limiter},afade=t=out:{enter},afade=t=in:{leave}"
+            f",volume={-2 * ceiling_db}dB:precision=double"
+        )
 
 
 class VoiceOverMixFilter(Filter):
