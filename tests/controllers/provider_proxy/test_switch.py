@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from aiohttp.test_utils import TestServer
 
-from music_assistant.controllers.provider_proxy import routes
+from music_assistant.controllers.provider_proxy import constants, routes
+from music_assistant.controllers.provider_proxy import controller as controller_module
 from music_assistant.controllers.provider_proxy.constants import PROXY_URL_ENV
 from music_assistant.testing import full_mass_context
 
@@ -63,3 +65,29 @@ async def test_active_with_empty_table_routes_nothing(
     assert proxy.token_requests == []
     assert proxy.requests == []
     assert len(provider.requests) == 2
+
+
+def test_shipped_address_is_a_bare_https_origin() -> None:
+    """The shipped address is empty (off), or https and a host with nothing after it."""
+    address: str = constants.PROXY_BASE_URL
+    if not address:
+        return
+    parts = urlsplit(address)
+    assert parts.scheme == "https"
+    assert parts.hostname
+    assert address == f"https://{parts.netloc}"
+
+
+async def test_default_address_switches_the_proxy_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With an address in PROXY_BASE_URL and no environment variable the proxy is active."""
+    proxy = FakeProxy()
+    async with TestServer(proxy.app) as proxy_server:
+        monkeypatch.delenv(PROXY_URL_ENV, raising=False)
+        monkeypatch.setattr(controller_module, "PROXY_BASE_URL", str(proxy_server.make_url("/")))
+        monkeypatch.setattr(routes, "ROUTES", ())
+        async with full_mass_context(tmp_path) as mass:
+            diagnostics = await mass.provider_proxy.get_diagnostics()
+            assert diagnostics["active"] is True
+            assert diagnostics["default_address"] is True

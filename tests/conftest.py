@@ -86,6 +86,16 @@ def isolate_models_global_cache() -> Generator[None]:
 
 
 @pytest.fixture(autouse=True)
+def keep_hosted_provider_proxy_off() -> Generator[None]:
+    """Keep the hosted provider proxy off, so that no test reaches it."""
+    # not the monkeypatch fixture: it is shared with the test, and made this early it would
+    # undo the test's own patches only after the teardown of the test module's fixtures
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("music_assistant.controllers.provider_proxy.controller.PROXY_BASE_URL", "")
+        yield
+
+
+@pytest.fixture(autouse=True)
 def isolate_matching_options() -> Generator[None]:
     """
     Reset the library matching options between tests.
