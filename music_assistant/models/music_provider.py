@@ -2321,6 +2321,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                         library_item = await self.mass.music.tracks.add_item_to_library(prov_item)
                         db_id = int(library_item.item_id)
                         stored_images = library_item.metadata.images
+                    elif await self._replace_changed_track(sync_details, prov_item):
+                        db_id = sync_details.item_id
                     elif (
                         self._library_item_needs_update(sync_details, prov_item)
                         # or backfill a missing album(_tracks) link for existing tracks
@@ -2521,6 +2523,23 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             return True
         # the item's date_added changed on the provider
         return bool(prov_item.date_added and library_item.date_added != prov_item.date_added)
+
+    async def _replace_changed_track(
+        self, sync_details: TrackSyncDetails, prov_track: Track
+    ) -> bool:
+        """
+        Write a track the provider changed over the stored library track, if it did.
+
+        The library sync otherwise merges a provider track into the stored one, which keeps
+        the stored name, artists and album. A provider that tells changed items apart, for
+        instance by a version it keeps in the details of its provider mappings (which
+        sync_details carries), overrides this. The default changes nothing.
+
+        :param sync_details: The stored library track, as the sync reads it.
+        :param prov_track: The track as the provider lists it now.
+        :return: Whether the stored track was replaced; the sync then leaves it as it is.
+        """
+        return False
 
     async def _sync_provider_images(
         self,
