@@ -21,6 +21,8 @@ PARTNER_ID = "22876"
 # on a library account but only as a sample on the public site
 STREAMABLE_LIBRARY = 1
 STREAMABLE_FULL = 2
+# The playlists of a library account carry this prefix, which the playlist endpoint refuses
+PLAYLIST_ID_PREFIX = "pl-"
 CLIENT_JSON = json.dumps(
     {"type": "desktop-web", "context": "www.musicme.com", "app": "mmplayer"},
     separators=(",", ":"),
