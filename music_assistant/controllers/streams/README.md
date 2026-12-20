@@ -610,6 +610,8 @@ An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as 
 
 A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the held-back tail falls silent within its first 8 seconds, when no candidate fits, or when the build fails. If the planned cue leaves no complete sample to mix in the buffered head, the renderer also requests this fallback before playback of the transition starts.
 
+Snapping the measured exit back to a downbeat can leave less than 8 seconds even though the measured exit has enough room. In that case the planner keeps the measured exit and requires a winning candidate with reliable vocal and kick data and no vocal or rhythm clash. A segue must fit the quiet material and fade at most half a second of outgoing vocals. Other styles must enter within a beat of the start and skip no singing. If those checks fail, the mixer uses the standard crossfade.
+
 ### Planner Pipeline
 
 The planner reads only the two `AudioAnalysisData` rows and the length of the held-back tail, never audio. `SmartCrossFadePlanner.plan()` runs:
@@ -618,7 +620,7 @@ The planner reads only the two `AudioAnalysisData` rows and the length of the he
 2. The generators in `default_generators()` emit `CandidateSpec`s: bar ladders at several outgoing anchors and incoming entries, segue overlaps, filter outs and echo outs.
 3. `CandidateFactory.build()` times each spec into a `Candidate`, a `TransitionPlan` (anchor, overlap, entry trim, tempo ramp) plus `PlanMetrics` (audible trim, vocal collision, kick clash), or drops it as infeasible.
 4. `CandidateSelector` scores every candidate against every policy in `default_policies()`. The lowest total penalty among the survivors sets the style and tier under the rules below. The selector then compares the timing of eligible alternatives within that choice.
-5. `PlanAssembler.finalize()` adds the EQ handover to the winner only.
+5. `PlanAssembler.finalize()` adds the EQ handover to the winner only. It can adapt the winning blend or segue to the last kick or an exposed vocal line.
 
 `SmartCrossFade.build()` then hands the plan to `TransitionRenderer` for the filter chain and `CrossfadeTimingInfo`.
 
@@ -636,6 +638,13 @@ The plan's `TransitionStyle` says how it is timed and rendered. `TransitionConte
 
 A dressed style (`FILTER_OUT`, `ECHO_OUT`) replaces a winning cut whose kicks overlap for more than one beat, and wins on its own only in the rescue pass. The style that suits the gap (`TransitionContext.dressed_style`) wins when one survives, the other is the fallback.
 
+The assembler can make two changes without moving either cue or changing the duration.
+
+- `BASS_BLEND` releases the incoming bass shelf as the last outgoing kick ends. It needs at least two beats for the release, a gap of at least one beat before the planned swap and at least 6 dB of remaining attenuation. The incoming kick must run continuously from one beat before the exit through the swap. The other EQ schedules stay in place.
+- `VOCAL_SEGUE` keeps a lone opening or closing line audible for more of a segue. Only one side fades, over at least two bars of the singing deck and within the quiet material. When more than half a second of singing sits in the low-gain third, a cube-root curve lifts that side. The other side plays at recorded level and must have no competing line through the lifted part.
+
+Both use the same -0.5 dB peak limiter as an echo out. For tempo ramps that start at normal speed for at least half a second, the renderer plays the first 100 ms directly while Rubber Band warms up on the same samples.
+
 ### Clash Checks
 
 Both checks only count what plays on both decks at once, so a voice or a kick on one side is never a clash.
@@ -650,6 +659,7 @@ A segue may also run up to 15 seconds over loud material when neither deck sings
 A longer overlap usually wins. With energy data on both tracks, `overlap_penalty()` weighs that preference against the music lost or obscured in the transition.
 
 - Distant keys can shorten a blend with more than four loud bars together, or a segue with more than two. The quiet intro and outro do not count. A missing key carries no penalty.
+- An instrumental passage can keep its length when the cues stay put. An eight-bar blend at a steady tempo needs aligned, active bars with bass on both decks, a strong drum part on at least one deck in every bar and no prominent midrange phrase. A segue with little or no kick on one side can start under the last sustained beat if the shorter fade would miss it. The outgoing bass must outweigh either lead range and the incoming rise must follow the outgoing drop.
 - A filter out can use two bars when the longer sweep still leaves both kicks audible together. On a sweep of eight seconds or less, a lone closing line can keep the longer sweep when the singer would still be present in the shorter one. The line needs room if it ends before the handover or the incoming track would still be quiet at half gain. When both tracks have active bass on most bars and active treble on at least half, the usual clash score decides.
 - On blends, cuts and filter outs, the selector counts vocals below half gain while the other track can mask them. It leaves out the quiet intro, the time before the incoming music builds and the time after the outgoing music falls away. A cue past the quiet intro can skip a phrase that carries into the louder music. Those skipped seconds, including the quiet pickup, cost twice as much as seconds at low gain. A mastered fade that plays as recorded gets no extra fade penalty.
 
@@ -661,7 +671,7 @@ A blend or cut keeps the groove within a bar of the handover if the original rea
 
 A segue leaves room for the outgoing quiet tail after the incoming build. Without a detected groove it allows up to twice the quiet intro to reach the sustained rise.
 
-A blend or cut can keep another bar of the outgoing song by ending on a nearby later downbeat with the same incoming cue. A cut or filter out can start the incoming song earlier to keep an opening phrase. A tie keeps the initial choice.
+A blend or cut can keep another bar of the outgoing song by ending on a nearby later downbeat with the same incoming cue. A cut or filter out can start the incoming song earlier to keep an opening phrase. If the chosen cue would skip more than half a second of singing, the selector can also try the untrimmed opening at the same duration and exit. It scores that candidate against all the same policies. A line that stays audible across the handover can carry the intro before the groove arrives. A tie keeps the initial choice.
 
 ### Logging and Replay
 
