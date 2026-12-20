@@ -484,16 +484,36 @@ class SpotifyProvider(MusicProvider):
         Retrieve playlists from the provider.
 
         Note: We use the global session here because playlists like "Daily Mix"
-        are only returned when using the non-dev (global) token.
+        are only returned when using the non-dev (global) token. When the global session
+        is rate limited and a custom Client ID is set, the playlists are listed with that
+        one instead, without the playlists Spotify generates.
         """
         yield await self._get_liked_songs_playlist()
-        # the page cache only checks the first playlist for changes, so it would miss a
-        # rename or new cover of any playlist further down the list
-        async for item in self._get_all_items(
-            "me/playlists", use_cache=False, use_global_session=True
-        ):
-            if item and item["id"]:
-                yield parse_playlist(item, self)
+        listed_ids: set[str] = set()
+        try:
+            # the page cache only checks the first playlist for changes, so it would miss a
+            # rename or new cover of any playlist further down the list
+            async for item in self._get_all_items(
+                "me/playlists", use_cache=False, use_global_session=True
+            ):
+                if item and item["id"]:
+                    listed_ids.add(item["id"])
+                    yield parse_playlist(item, self)
+        except RetriesExhausted as err:
+            if not self.dev_session_active:
+                raise
+            self.logger.info(
+                "The shared client could not list the library playlists (%s), "
+                "listing them with the custom Client ID",
+                err,
+            )
+            # the custom Client ID leaves out the playlists Spotify generates (Daily Mix and
+            # the like), so this run must not read them as removed from the library
+            self.report_skipped_sync_item(MediaType.PLAYLIST, None, err)
+            # from the start: the offsets of the two listings do not line up
+            async for item in self._get_all_items("me/playlists", use_cache=False):
+                if item and item["id"] and item["id"] not in listed_ids:
+                    yield parse_playlist(item, self)
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
