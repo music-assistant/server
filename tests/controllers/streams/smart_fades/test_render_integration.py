@@ -469,6 +469,23 @@ async def test_vocal_segue_lifts_the_opening_without_clipping_or_moving_it() -> 
 
 
 @pytest.mark.asyncio
+async def test_early_bass_blend_limits_overlapping_kicks() -> None:
+    """A pair of in-phase kicks can sum above full scale during an early bass release."""
+    plan = TransitionPlan(
+        tier=TransitionTier.FULL_BLEND,
+        style=TransitionStyle.BASS_BLEND,
+        fade_out_window=10.0,
+        crossfade_duration=8.0,
+    )
+    outgoing = _tone(60.0, 10.0, level=0.85)
+    incoming = _tone(60.0, 12.0, level=0.85)
+    mix = await _render_plan(plan, outgoing, incoming)
+    assert 20 * np.log10(float(np.max(np.abs(mix)))) == pytest.approx(MIX_CEILING_DB, abs=0.05)
+    assert len(mix) == 14 * SR * 2
+    np.testing.assert_allclose(_window(mix, 12.0, 13.0), _window(incoming, 10.0, 11.0), atol=1e-5)
+
+
+@pytest.mark.asyncio
 async def test_an_echo_out_over_full_level_material_stays_under_the_ceiling() -> None:
     """Near-full-scale taps over a near-full-scale next track are limited, not clipped."""
     plan = _echo_out_plan()

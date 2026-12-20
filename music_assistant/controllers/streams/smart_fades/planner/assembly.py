@@ -46,6 +46,7 @@ from music_assistant.controllers.streams.smart_fades.vocal import (
 from .candidates import (
     CandidateSpec,
     _choose_fadeout_curve,
+    _clipped,
     _covered_seconds,
     _nearest_protective_anchor,
     _outgoing_vocal_end,
@@ -156,6 +157,8 @@ class PlanAssembler:
         plan = replace(plan, eq_plan=self._choose_eq(plan), metrics=candidate.metrics)
         if plan.style is TransitionStyle.SEGUE:
             return self._protect_vocal(plan)
+        if plan.style is TransitionStyle.BLEND:
+            return self._release_incoming_bass(plan)
         return plan
 
     def _protect_vocal(self, plan: TransitionPlan) -> TransitionPlan:
@@ -321,6 +324,38 @@ class PlanAssembler:
             bar_in=bar_in,
             notch=notch,
         )
+
+    def _release_incoming_bass(self, plan: TransitionPlan) -> TransitionPlan:
+        """Let the incoming kick carry a beatmatched blend once the outgoing drums stop."""
+        ctx = self._ctx
+        eq = plan.eq_plan
+        low = eq.low_in
+        if low is None or eq.low_out is None or not ctx.kick_out or not ctx.kick_in:
+            return plan
+        runs = _clipped(ctx.kick_out, plan.outgoing_end)
+        last = max((end for _, end in runs), default=0.0)
+        # The overlap plays at the final tempo ratio. Allow two beats for
+        # the release and require an incoming pulse through the normal swap.
+        ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
+        release = plan.crossfade_duration - (plan.outgoing_end - last) / ratio
+        beat = 60.0 / ctx.incoming.bpm
+        cue = plan.fadein_trim_start or 0.0
+        if (
+            release < 2 * beat
+            or eq.swap_at - release < beat
+            or low.gain_at(release) > _EQ_BYPASS_BELOW_DB
+            or not any(
+                start <= cue + release - beat and end >= cue + eq.swap_at
+                for start, end in ctx.kick_in
+            )
+        ):
+            return plan
+        # Preserve the width chosen by the dip guard when it still fits.
+        initial = low.steps[0]
+        width = min(release, low.steps[-1][0] - low.steps[1][0])
+        steps = [initial, *db_ramp(release - width, width, initial[1], 0.0)]
+        early = replace(eq, low_in=replace(low, steps=steps))
+        return replace(plan, style=TransitionStyle.BASS_BLEND, eq_plan=early)
 
     def _choose_swap_point(
         self, crossfade_duration: float, fadein_trim_start: float | None

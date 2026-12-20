@@ -133,9 +133,12 @@ class TransitionRenderer:
         # the streaming blend is positioned at the planned pre-point, so it can
         # emit while the incoming window is still arriving; the hard cut at the
         # planned end keeps any time-stretch drift out of the incoming audio.
-        # An echo adds full-level taps. A vocal segue raises one side while
-        # leaving the other at full gain. Limit their summed peaks.
-        limit = plan.echo is not None or plan.style is TransitionStyle.VOCAL_SEGUE
+        # An echo adds full-level taps. A vocal segue or an early bass
+        # release raises one side while the other can still be at full gain.
+        limit = plan.echo is not None or plan.style in (
+            TransitionStyle.VOCAL_SEGUE,
+            TransitionStyle.BASS_BLEND,
+        )
         filters.append(
             StreamingCrossfadeFilter(
                 logger=self.logger,

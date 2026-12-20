@@ -231,7 +231,7 @@ class SmartCrossFadePlanner(TransitionPlanner):
             ctx.incoming.bpm,
             (ctx.incoming.bpm / ctx.outgoing.bpm - 1.0) * 100,
             f" stretch={'on' if plan.tempo_plan else 'off'}"
-            if plan.style is TransitionStyle.BLEND
+            if plan.style in (TransitionStyle.BLEND, TransitionStyle.BASS_BLEND)
             else "",
             f' reason="{reason}"' if reason is not None else "",
         )

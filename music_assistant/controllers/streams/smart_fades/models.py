@@ -58,6 +58,8 @@ class TransitionStyle(StrEnum):
 
     # beatmatched DJ blend on a FULL_BLEND or TEMPO_BLEND tier
     BLEND = "blend"
+    # the incoming bass takes over before the rest of the beatmatched blend
+    BASS_BLEND = "bass_blend"
     # loudness segue: the next track starts where the outgoing one has gone quiet
     SEGUE = "segue"
     # a single vocal holds its level longer against a quiet edge
