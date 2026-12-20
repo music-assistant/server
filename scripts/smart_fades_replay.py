@@ -774,6 +774,10 @@ def _cause(row: Row, main: _SelectionPass) -> str:
         return "rejection -> rescue/fallback/handoff"
     if row["style"] in SEGUE_STYLES:
         if row["overlap_s"] < row["segue_ideal_s"] - 1e-3:
+            # The replay can also load a planner from before this guard.
+            head = getattr(main.context, "fade_in_duration", None)
+            if head is not None and row["fadein_trim_s"] + row["segue_ideal_s"] > head + 1e-3:
+                return "segue: short incoming window"
             return "segue: shrunk for a clash"
         return "segue: short quiet material"
     if row["tier"] == "QUICK_FADE":

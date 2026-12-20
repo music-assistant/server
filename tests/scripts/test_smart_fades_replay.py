@@ -260,7 +260,13 @@ def test_replayer_reports_a_segue_and_its_cause(
     assert (row["rhythm_clash_bars"] > 0.0) is kick_in_head
 
 
-def test_replayer_keeps_the_vocal_segue_length_and_curves(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("duration", "overlap", "cause"),
+    [(240.0, 12.0, "segue: short quiet material"), (18.0, 8.0, "segue: short incoming window")],
+)
+def test_replayer_keeps_the_vocal_segue_length_and_curves(
+    monkeypatch: pytest.MonkeyPatch, duration: float, overlap: float, cause: str
+) -> None:
     """A vocal segue has an ideal overlap in seconds and no bar count."""
     monkeypatch.setattr(CandidateSelector, "select", CandidateSelector.select)
     monkeypatch.setattr(CandidateSelector, "_score", CandidateSelector._score)
@@ -268,8 +274,9 @@ def test_replayer_keeps_the_vocal_segue_length_and_curves(monkeypatch: pytest.Mo
     tail = analysis_with_bands([0.5] * 1710 + [0.01] * 90, 0.3, 0.3, 0.3)
     tail.rms_energy = [0.5] * 1710 + [0.1] * 90
     tail.vocal_activity = [0.05] * 1800
-    head = analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=144.0)
-    head.vocal_activity = [0.9] * 38 + [0.05] * 1762
+    head = analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=144.0, duration=duration)
+    singing = round(5 * 1800 / duration)
+    head.vocal_activity = [0.9] * singing + [0.05] * (1800 - singing)
     analyses = {outgoing: tail, incoming: head}
     tracks = {key: TrackInfo(name=key[0]) for key in analyses}
 
@@ -278,7 +285,8 @@ def test_replayer_keeps_the_vocal_segue_length_and_curves(monkeypatch: pytest.Mo
     assert row["style"] == "VOCAL_SEGUE"
     assert row["bars"] == ""
     assert row["segue_ideal_s"] == 12.0
-    assert row["cause"] == "segue: short quiet material"
+    assert row["overlap_s"] == overlap
+    assert row["cause"] == cause
     bass = _plan_row("FULL_BLEND", 8.0, "neither", "blend: short top rung", style="BASS_BLEND")
     summary = summarize([row, bass], tracks, "header")
     assert "VOCAL_SEGUE" in summary
