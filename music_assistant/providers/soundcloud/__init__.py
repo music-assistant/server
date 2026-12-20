@@ -49,11 +49,7 @@ from music_assistant.helpers.throttle_retry import (
     throttle_with_retries,
 )
 from music_assistant.helpers.util import collect_cooperatively, parse_title_and_version
-from music_assistant.models.music_provider import (
-    SKIPPED_ITEM_QUERY_LIMIT,
-    MusicProvider,
-    describe_sync_error,
-)
+from music_assistant.models.music_provider import MusicProvider, describe_sync_error
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
 CONF_CLIENT_ID = "client_id"
@@ -342,17 +338,15 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         """Retrieve library tracks from Soundcloud."""
         time_start = time.time()
         drm_protected = 0
-        drm_track_ids: list[str] = []
         async for track in self._soundcloud.get_track_details_liked(self._user_id):
             try:
-                yield await self._parse_track(track)
-            except DrmProtectedTrackError:
-                # a permanent restriction on the track rather than a failure to read it, so
-                # it is counted and logged once below instead of reported as a sync failure
-                drm_protected += 1
-                if "id" in track:
-                    drm_track_ids.append(str(track["id"]))
-                continue
+                if _is_drm_protected(track):
+                    # a permanent restriction on the track rather than a failure to read it, so
+                    # it is counted and logged once below instead of reported as a sync failure
+                    drm_protected += 1
+                # DRM tracks are yielded unavailable: the sync skips new ones and marks the
+                # ones already in the library as unavailable
+                yield await self._parse_track(track, allow_drm=True)
             except (KeyError, TypeError, InvalidDataError, IndexError) as error:
                 # somehow certain track id's don't exist (anymore)
                 self._report_skipped_item(MediaType.TRACK, track, error)
@@ -364,8 +358,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 "Soundcloud only allows those to be played in its own apps",
                 drm_protected,
             )
-        if drm_track_ids:
-            await self._mark_drm_tracks_unavailable(drm_track_ids)
 
         self.logger.debug(
             "Processing Soundcloud library tracks took %s seconds",
@@ -861,9 +853,19 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             playlist.metadata.style = playlist_obj["tag_list"]
         return playlist
 
-    async def _parse_track(self, track_obj: dict[str, Any], playlist_position: int = 0) -> Track:
-        """Parse a Soundcloud Track response to a Track model object."""
-        if _is_drm_protected(track_obj):
+    async def _parse_track(
+        self, track_obj: dict[str, Any], playlist_position: int = 0, allow_drm: bool = False
+    ) -> Track:
+        """
+        Parse a Soundcloud Track response to a Track model object.
+
+        :param track_obj: The Soundcloud track.
+        :param playlist_position: Position of the track in its playlist.
+        :param allow_drm: Return a DRM protected track with its mapping unavailable,
+            instead of raising DrmProtectedTrackError.
+        """
+        drm_protected = _is_drm_protected(track_obj)
+        if drm_protected and not allow_drm:
             raise DrmProtectedTrackError(track_obj.get("id"))
         name, version = parse_title_and_version(track_obj["title"])
         track_id = str(track_obj["id"])
@@ -882,6 +884,7 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                         content_type=ContentType.MP3,
                     ),
                     url=track_obj["permalink_url"],
+                    available=not drm_protected,
                 )
             },
             position=playlist_position,
@@ -1015,34 +1018,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             return segment
         msg = f"Soundcloud user {segment} is not available"
         raise MediaNotFoundError(msg)
-
-    async def _mark_drm_tracks_unavailable(self, drm_track_ids: list[str]) -> None:
-        """
-        Mark the Soundcloud mapping of DRM protected tracks already in the library unavailable.
-
-        :param drm_track_ids: Soundcloud ids of the DRM protected tracks found in the likes.
-        """
-        drm_id_set = set(drm_track_ids)
-        for index in range(0, len(drm_track_ids), SKIPPED_ITEM_QUERY_LIMIT):
-            for library_track in await self.mass.music.tracks.get_library_items_by_prov_id(
-                provider_instance=self.instance_id,
-                provider_item_ids=drm_track_ids[index : index + SKIPPED_ITEM_QUERY_LIMIT],
-                limit=SKIPPED_ITEM_QUERY_LIMIT,
-            ):
-                changed = False
-                for mapping in library_track.provider_mappings:
-                    if (
-                        mapping.provider_instance == self.instance_id
-                        and mapping.item_id in drm_id_set
-                        and mapping.available
-                    ):
-                        mapping.available = False
-                        changed = True
-                if changed:
-                    await self.mass.music.tracks.set_provider_mappings(
-                        library_track.item_id, library_track.provider_mappings
-                    )
-                await asyncio.sleep(0)
 
     def _report_skipped_item(
         self, media_type: MediaType, item_obj: dict[str, Any], err: Exception
