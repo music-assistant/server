@@ -283,6 +283,7 @@ class GroupChange:
     :param add: Players to add, in the order asked; None when not given.
     :param remove: Players to remove; None when not given.
     :param new_content: The caller publishes new content once the members joined.
+    :param on_request: The change was asked for in the member list of the group.
     """
 
     kind: ChangeKind
@@ -290,6 +291,7 @@ class GroupChange:
     add: tuple[str, ...] | None = None
     remove: tuple[str, ...] | None = None
     new_content: bool = False
+    on_request: bool = False
 
 
 class MemberStage(IntEnum):
@@ -1822,6 +1824,8 @@ class _Planner(GroupRules):
         """
         Hand the group of a leader that removes itself to a member, when it plays its own queue.
 
+        With an idle queue it does so only when the leader is taken out on request.
+
         :param target: The leader.
         :param remove: The players to remove, the leader among them.
         :return: Whether the leadership is handed over (nothing else happens then).
@@ -1848,7 +1852,7 @@ class _Planner(GroupRules):
             has_playback_heir
             and queue
             and queue.queue_id == target.own_queue_id
-            and queue.state != PlaybackState.IDLE
+            and (queue.state != PlaybackState.IDLE or self.change.on_request)
         ):
             self.steps.append(
                 TransferLeadership(leader_id=target.player_id, remaining=tuple(remaining))

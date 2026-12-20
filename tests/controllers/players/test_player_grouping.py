@@ -762,7 +762,9 @@ class TestGroupAndMemberLockOrder:
         await controller.cmd_set_members("member", player_ids_to_remove=["extra"])
 
         assert lock_keys[:2] == ["playback_g1", "playback_extra"]
-        controller._handle_set_members.assert_awaited_once_with(group, None, ["extra"])
+        controller._handle_set_members.assert_awaited_once_with(
+            group, None, ["extra"], on_request=False
+        )
 
     async def test_a_leader_power_off_leaves_its_followers_powered(
         self, mock_mass: MagicMock
@@ -845,6 +847,8 @@ class TestGroupAndMemberLockOrder:
             target_player: str,
             player_ids_to_add: list[str] | None = None,
             player_ids_to_remove: list[str] | None = None,
+            *,
+            on_request: bool = False,
         ) -> None:
             member_changes.append(
                 (
@@ -854,7 +858,9 @@ class TestGroupAndMemberLockOrder:
                     controller._player_command_locks["playback_g1"].locked(),
                 )
             )
-            await set_members(target_player, player_ids_to_add, player_ids_to_remove)
+            await set_members(
+                target_player, player_ids_to_add, player_ids_to_remove, on_request=on_request
+            )
 
         controller.cmd_set_members = _record  # type: ignore[method-assign]
 

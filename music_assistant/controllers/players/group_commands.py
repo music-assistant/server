@@ -70,6 +70,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         target_player: str,
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
+        *,
+        on_request: bool = False,
     ) -> None:
         """
         Join/unjoin given player(s) to/from target player.
@@ -82,6 +84,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :param target_player: player_id of the syncgroup leader or group player.
         :param player_ids_to_add: List of player_id's to add to the target player.
         :param player_ids_to_remove: List of player_id's to remove from the target player.
+        :param on_request: The user asked for the change in the member list of the group: a
+            sync leader taken out of its own group hands it to a member also when its queue
+            is stopped or empty.
 
         :raises UnsupportedFeaturedException: if the target player does not support grouping.
         :raises PlayerUnavailableError: if the target player is not available.
@@ -120,7 +125,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         # A target whose group leaves member changes to it (a static group) is changed under
         # that group's lock too: moving its output to another protocol resumes the group.
         async with self.get_group_and_player_lock(parent_player.player_id):
-            await self._handle_set_members(parent_player, player_ids_to_add, player_ids_to_remove)
+            await self._handle_set_members(
+                parent_player, player_ids_to_add, player_ids_to_remove, on_request=on_request
+            )
 
     def check_grouping_access(
         self,
@@ -333,7 +340,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :raises InsufficientPermissions: if the user may not use a player whose grouping changes.
         """
         self.check_grouping_access(target_player, player_ids_to_add, player_ids_to_remove)
-        await self.cmd_set_members(target_player, player_ids_to_add, player_ids_to_remove)
+        await self.cmd_set_members(
+            target_player, player_ids_to_add, player_ids_to_remove, on_request=True
+        )
 
     async def _handle_set_members(
         self,
@@ -342,6 +351,7 @@ class GroupCommandsMixin(_PlayerControllerBase):
         player_ids_to_remove: list[str] | None = None,
         *,
         new_content: bool = False,
+        on_request: bool = False,
     ) -> tuple[PlayerProtocol, object] | None:
         """
         Handle the actual set_members logic.
@@ -353,6 +363,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :param player_ids_to_remove: List of player_id's to remove from the parent player.
         :param new_content: Set when the caller is about to publish new content, so the
             protocol owner can clear its stale metadata before the member joins.
+        :param on_request: The user asked for the change in the member list of the group
+            (see cmd_set_members).
         :return: The opened takeover transaction as a ``(owner, token)`` pair, or None
             when there is nothing to finish. On success the caller owns the returned
             transaction and must call ``on_group_content_takeover_finished`` or
@@ -366,6 +378,7 @@ class GroupCommandsMixin(_PlayerControllerBase):
                 add=_member_ids(player_ids_to_add),
                 remove=_member_ids(player_ids_to_remove),
                 new_content=new_content,
+                on_request=on_request,
             ),
             parent_player,
         )
@@ -377,9 +390,10 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Transfer leadership of an ad-hoc sync group to a remaining member.
 
         Called when the sync leader of an ad-hoc group is unjoined while other
-        members remain and playback is active. The queue is moved to a newly
-        selected leader, the remaining members are regrouped under it and playback
-        resumes at the saved position (accepting a brief audio gap).
+        members remain. A queue with items is moved to a newly selected leader, which
+        resumes it at the saved position when it played (accepting a brief audio gap).
+        An empty queue stays with the old leader, and the new leader keeps its own.
+        The other remaining members are regrouped under the new leader.
 
         :param leader: The current sync leader being removed from the group.
         :param remaining_members: Available group members (excluding the leader)
@@ -396,17 +410,25 @@ class GroupCommandsMixin(_PlayerControllerBase):
             new_leader_id,
             len(remaining_members),
         )
-        # Move the queue to the new leader. transfer_queue frees the new leader from
-        # the old leader's group and stops the old leader; the playback position
-        # survives because stop() stores it in resume_pos.
         # The user's permission was checked on the player they acted on; the new leader
         # is the server's choice, so these steps run as the server.
         with system_auth_context():
-            await self.mass.player_queues.transfer_queue(
-                self.mass.player_queues.queue_id_for(leader.player_id),
-                self.mass.player_queues.queue_id_for(new_leader_id),
-                auto_play=False,
-            )
+            if active_queue is not None and active_queue.items:
+                # Move the queue to the new leader. transfer_queue frees the new leader from
+                # the old leader's group and stops the old leader; the playback position
+                # survives because stop() stores it in resume_pos.
+                await self.mass.player_queues.transfer_queue(
+                    self.mass.player_queues.queue_id_for(leader.player_id),
+                    self.mass.player_queues.queue_id_for(new_leader_id),
+                    auto_play=False,
+                )
+            else:
+                # nothing to move: free the new leader from the old leader's group the way
+                # transfer_queue frees its target
+                async with self.wait_for_player_update(
+                    new_leader_id, attribute_name="synced_to", attribute_value=None, timeout=5
+                ):
+                    await self.cmd_ungroup(new_leader_id)
             # regroup the other remaining members under the new leader
             other_members = [m for m in remaining_members if m != new_leader_id]
             if other_members:

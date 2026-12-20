@@ -284,7 +284,7 @@ class _Setup:
             self.played.append((player_id, media.source_id))
 
         async def _set_members(
-            parent: Any, _to_add: Any = None, player_ids_to_remove: Any = None
+            parent: Any, _to_add: Any = None, player_ids_to_remove: Any = None, **_kwargs: Any
         ) -> None:
             self.released.append(f"set_members({parent.player_id},-{player_ids_to_remove})")
 

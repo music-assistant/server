@@ -151,12 +151,18 @@ def _plan(
     remove: tuple[str, ...] | None = None,
     *,
     new_content: bool = False,
+    on_request: bool = False,
     progress: GroupProgress | None = None,
 ) -> GroupPlan:
     """Plan a change on the world."""
     snapshot = world.snapshot() if isinstance(world, _World) else world
     change = GroupChange(
-        kind=kind, target_id=target, add=add, remove=remove, new_content=new_content
+        kind=kind,
+        target_id=target,
+        add=add,
+        remove=remove,
+        new_content=new_content,
+        on_request=on_request,
     )
     return plan_group_change(snapshot, change, progress)
 
@@ -353,6 +359,35 @@ def test_a_leader_without_a_playing_queue_of_its_own_dissolves(queue: QueueView 
     assert "Dissolving sync group of player Player a as it is being removed from itself" in _notes(
         plan
     )
+
+
+@pytest.mark.parametrize("state", [PlaybackState.IDLE, PLAYING])
+def test_a_leader_taken_out_on_request_hands_its_own_queue_over(state: PlaybackState) -> None:
+    """On request the group is handed over also when the leader's own queue is idle."""
+    world = _World()
+    _leader_with_members(world, QueueView(queue_id="a", state=state))
+    plan = _plan(world, ChangeKind.MEMBERS, "a", None, ("a",), on_request=True)
+    assert plan.steps == (TransferLeadership(leader_id="a", remaining=("b", "c")),)
+
+
+@pytest.mark.parametrize(
+    ("queue", "member_type"),
+    [
+        (None, PlayerType.PLAYER),
+        (QueueView(queue_id="g", state=PlaybackState.IDLE), PlayerType.PLAYER),
+        (QueueView(queue_id="a", state=PlaybackState.IDLE), PlayerType.VISUALIZER),
+    ],
+    ids=["no queue", "a group's queue", "no member plays audio"],
+)
+def test_a_request_still_needs_a_queue_of_the_leaders_own_and_an_heir(
+    queue: QueueView | None, member_type: PlayerType
+) -> None:
+    """On request a leader without a queue of its own or a member that plays audio dissolves."""
+    world = _World()
+    _leader_with_members(world, queue, type=member_type)
+    plan = _plan(world, ChangeKind.MEMBERS, "a", None, ("a",), on_request=True)
+    assert not any(isinstance(step, TransferLeadership) for step in plan.steps)
+    assert plan.join == Join(target_id="a", remove=("b", "c"), stop_after=True)
 
 
 def test_a_group_of_displays_only_has_no_heir() -> None:

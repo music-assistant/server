@@ -100,7 +100,9 @@ async def test_listen_in_with_own_client_player_is_permitted(plugin: MusicQuizPl
         await _api(plugin, "music_quiz/listen_in")("pl_w")
 
     players = plugin.mass.players
-    _set_members(plugin).assert_awaited_once_with(players._players["v"], ["pl_w"], None)
+    _set_members(plugin).assert_awaited_once_with(
+        players._players["v"], ["pl_w"], None, on_request=False
+    )
 
 
 async def test_stop_listen_in_with_another_player_is_refused(plugin: MusicQuizPlugin) -> None:
@@ -135,4 +137,6 @@ async def test_stop_listen_in_with_permitted_player_detaches_it(plugin: MusicQui
     with as_user(["a"], client_player_id="w"):
         await _api(plugin, "music_quiz/stop_listen_in")("a")
 
-    _set_members(plugin).assert_awaited_once_with(players._players["v"], None, ["a"])
+    _set_members(plugin).assert_awaited_once_with(
+        players._players["v"], None, ["a"], on_request=False
+    )

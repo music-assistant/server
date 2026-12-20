@@ -1335,10 +1335,11 @@ async def test_a_lost_player_comes_back_to_a_group_whose_members_changed(
     with _out_of_reach(b):
         _cli(b).end()
         await scenario.advance(AFTER_REJOIN)
-        for change in (
+        changes: tuple[dict[str, Any], ...] = (
             {"player_ids_to_add": [_player_of(c).player_id]},
             {"player_ids_to_remove": [_player_of(a).player_id]},
-        ):
+        )
+        for change in changes:
             task = await scenario.command(
                 scenario.mass.players.cmd_set_members(group.player_id, **change)
             )
