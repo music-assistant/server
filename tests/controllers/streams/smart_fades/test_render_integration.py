@@ -44,6 +44,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
 )
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.models.audio_analysis import AudioAnalysisData
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 PCM = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2)
 SR = 44100
@@ -466,6 +467,23 @@ async def test_vocal_segue_lifts_the_opening_without_clipping_or_moving_it() -> 
     assert 20 * np.log10(float(np.max(np.abs(mix)))) <= MIX_CEILING_DB + 0.05
     assert len(mix) == 14 * SR * 2
     np.testing.assert_allclose(_window(mix, 12.0, 13.0), _window(fade_in, 10.0, 11.0), atol=1e-5)
+
+
+@pytest.mark.asyncio
+async def test_short_incoming_window_gets_a_complete_bass_swap() -> None:
+    """A nine-second head can play four bars but would cut an eight-bar swap short."""
+    out = analysis_with_bands(0.6, 0.1, 0.1, 0.1, key="C")
+    inc = analysis_with_bands(0.5, 0.4, 0.1, 0.1, key="F#", duration=18.0)
+    out.vocal_activity = inc.vocal_activity = [0.03] * 1800
+    fade = SmartCrossFade(logging.getLogger(), out, inc)
+    incoming = _tone(50.0, 9.0, 0.3)
+    outgoing = _tone(70.0, 45.0, 0.3)
+    fade.build(outgoing.nbytes, incoming.nbytes, PCM)
+    assert fade.plan is not None
+    assert fade.plan.crossfade_duration == fade.timing_info.crossfade_duration == 8.0
+    assert fade.timing_info.pre_crossfade_duration == 35.0
+    mix = await _apply(fade, outgoing.tobytes(), incoming.tobytes())
+    np.testing.assert_allclose(_window(mix, 43.5, 44.0), _window(incoming, 8.5, 9.0), atol=1e-4)
 
 
 @pytest.mark.asyncio

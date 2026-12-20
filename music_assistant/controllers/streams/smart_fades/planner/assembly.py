@@ -685,11 +685,11 @@ class FallbackCrossfadeFactory:
         assert candidate is not None  # the 1-bar rung always yields a candidate
         # the audible tail room caps the fade; the protective anchor extension
         # is judged against the fallback's own duration, not the 1-bar rung's
-        duration = min(_FALLBACK_FADE_SECONDS, candidate.plan.fade_out_window)
+        duration = min(_FALLBACK_FADE_SECONDS, ctx.fade_in_duration, candidate.plan.fade_out_window)
         spec, candidate = _extend_protective_anchor(
             ctx, self._factory, self._logger, base_spec, candidate, duration
         )
-        duration = min(_FALLBACK_FADE_SECONDS, candidate.plan.fade_out_window)
+        duration = min(_FALLBACK_FADE_SECONDS, ctx.fade_in_duration, candidate.plan.fade_out_window)
         plan = replace(
             candidate.plan,
             crossfade_duration=duration,

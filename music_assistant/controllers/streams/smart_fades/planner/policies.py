@@ -85,6 +85,18 @@ class Policy(ABC):
         """Judge one candidate against the shared per-transition context."""
 
 
+class IncomingWindowPolicy(Policy):
+    """Keep the rendered overlap in sync with the scored vocals, downbeats and EQ."""
+
+    def evaluate(self, candidate: Candidate, ctx: TransitionContext) -> Verdict:
+        """Reject timings that the renderer would have to shorten after selection."""
+        plan = candidate.plan
+        end = (plan.fadein_trim_start or 0.0) + plan.crossfade_duration
+        if end > ctx.fade_in_duration + 1e-6:
+            return Verdict.reject("entry and overlap exceed the incoming window")
+        return Verdict.ok()
+
+
 class VocalCollisionPolicy(Policy):
     """Reject or penalize simultaneous outgoing/incoming vocal overlap inside the crossfade."""
 
@@ -271,6 +283,7 @@ class AnchorAlignmentPolicy(Policy):
 def default_policies() -> tuple[Policy, ...]:
     """Return the standard policy set applied to every candidate, in evaluation order."""
     return (
+        IncomingWindowPolicy(),
         VocalCollisionPolicy(),
         RhythmClashPolicy(),
         VocalTruncationPolicy(),

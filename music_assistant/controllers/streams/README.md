@@ -614,12 +614,12 @@ Snapping the measured exit back to a downbeat can leave less than 8 seconds even
 
 ### Planner Pipeline
 
-The planner reads only the two `AudioAnalysisData` rows and the length of the held-back tail, never audio. `SmartCrossFadePlanner.plan()` runs:
+The planner reads the two `AudioAnalysisData` rows and the available audio durations. Offline replays estimate the incoming window from the held tail and half the incoming track. `SmartCrossFadePlanner.plan()` runs the following steps.
 
 1. `build_transition_context()` computes the frozen `TransitionContext`: the outgoing anchor (energy mix-out point, folded with the kick die-out and snapped to a downbeat) and audible end, the tier and what made it a quick fade, vocal masks, kick runs, mastered fade and coda zones, and the segue facts. A quiet but audible outro is anchored at its audible end and planned like any other tail.
 2. The generators in `default_generators()` emit `CandidateSpec`s: bar ladders at several outgoing anchors and incoming entries, segue overlaps, filter outs and echo outs.
 3. `CandidateFactory.build()` times each spec into a `Candidate`, a `TransitionPlan` (anchor, overlap, entry trim, tempo ramp) plus `PlanMetrics` (audible trim, vocal collision, kick clash), or drops it as infeasible.
-4. `CandidateSelector` scores every candidate against every policy in `default_policies()`. The lowest total penalty among the survivors sets the style and tier under the rules below. The selector then compares the timing of eligible alternatives within that choice.
+4. `CandidateSelector` scores every candidate against every policy in `default_policies()`. The cue and the entire overlap must fit the available incoming audio. The lowest total penalty among the survivors sets the style and tier under the rules below. The selector then compares the timing of eligible alternatives within that choice.
 5. `PlanAssembler.finalize()` adds the EQ handover to the winner only. It can adapt the winning blend or segue to the last kick or an exposed vocal line.
 
 `SmartCrossFade.build()` then hands the plan to `TransitionRenderer` for the filter chain and `CrossfadeTimingInfo`.

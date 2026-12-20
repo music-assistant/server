@@ -184,6 +184,8 @@ class TransitionContext:
     segue: SegueFacts | None = None
     # Snapping the mix-out to the preceding downbeat would leave too little music.
     early_downbeat: bool = False
+    # Seconds available for the incoming cue and overlap together.
+    fade_in_duration: float = float(SMART_CROSSFADE_DURATION)
 
     @property
     def preferred_style(self) -> TransitionStyle:
@@ -206,6 +208,8 @@ def build_transition_context(
     fade_in_analysis: AudioAnalysisData,
     buffer_duration: float,
     logger: logging.Logger,
+    *,
+    fade_in_duration: float | None = None,
 ) -> TransitionContext:
     """
     Build the immutable per-transition context from the two tracks' analysis.
@@ -216,6 +220,7 @@ def build_transition_context(
     :param fade_in_analysis: Analysis data for the incoming track.
     :param buffer_duration: Length in seconds of the available fade-out holdback.
     :param logger: Logger for verbose per-transition diagnostics.
+    :param fade_in_duration: Available incoming seconds, estimated from the tracks for replays.
     """
     # numpy is imported inside the function to keep it off the server startup path
     import numpy as np  # noqa: PLC0415
@@ -402,6 +407,12 @@ def build_transition_context(
         f"{segue.quiet_head:.2f}" if segue is not None else None,
     )
 
+    if fade_in_duration is None:
+        # Offline callers lack the stream's exact head. Playback reserves
+        # at most the held tail and half of the incoming track.
+        fade_in_duration = buffer_duration
+        if fade_in_analysis.duration:
+            fade_in_duration = min(fade_in_duration, fade_in_analysis.duration / 2)
     return TransitionContext(
         outgoing=outgoing,
         incoming=incoming,
@@ -433,6 +444,7 @@ def build_transition_context(
         incoming_opens_on_beat=incoming_opens_on_beat,
         segue=segue,
         early_downbeat=early_downbeat,
+        fade_in_duration=fade_in_duration,
     )
 
 
