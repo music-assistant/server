@@ -303,7 +303,8 @@ def test_dev_image_check_starts_the_image_on_the_resolved_nightly() -> None:
     assert build["platforms"] == "linux/amd64"
     assert build["push"] is False
     assert build["build-args"].splitlines() == [
-        "BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}"
+        "BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}",
+        "BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1",
     ]
     assert jobs["resolve"]["outputs"]["build"] == "${{ steps.nightly.outputs.build }}"
     assert jobs["resolve"]["outputs"]["digest"] == "${{ steps.nightly.outputs.digest }}"
@@ -356,7 +357,8 @@ def test_dev_image_publication_builds_on_the_checked_nightly() -> None:
     assert build["with"]["tags"] == "${{ env.IMAGE_REPOSITORY }}:dev"
     assert build["with"]["push"] is True
     assert build["with"]["build-args"].splitlines() == [
-        "BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}"
+        "BASE_IMAGE=${{ env.IMAGE_REPOSITORY }}@${{ needs.resolve.outputs.digest }}",
+        "BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1",
     ]
     assert build["with"]["labels"].splitlines() == [
         "org.opencontainers.image.version=${{ needs.resolve.outputs.version }}",
@@ -717,7 +719,7 @@ def _run_app_bump(tmp_path: Path, version: str) -> tuple[int, str]:
         check=False,
         cwd=tmp_path,
         env={
-            **_git_env(),
+            **os.environ,
             # the step runs the release script, which needs this interpreter, not the system's
             "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
             "APP_SLUG": "musicassistant-bot",
@@ -735,12 +737,6 @@ def _git(cwd: Path, *args: str) -> str:
         capture_output=True,
         check=True,
         cwd=cwd,
-        env=_git_env(),
         text=True,
     )
     return result.stdout.strip()
-
-
-def _git_env() -> dict[str, str]:
-    # the developer's own git configuration (signing, hooks, identity) stays out of the tests
-    return {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}

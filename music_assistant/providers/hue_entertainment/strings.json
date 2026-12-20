@@ -38,7 +38,7 @@
     },
     "color_mode": {
       "label": "Mode",
-      "description": "Visualization style. Smooth (default): spectrum-driven brightness with a slowly drifting palette. Ambient: colour cycling only, no brightness modulation. Flashing: brightness pulse on every beat, stronger on downbeats. Energetic: large brightness swings on hits plus fast palette rotation."
+      "description": "Visualization style. Smooth (default): spectrum-driven brightness with a slowly drifting palette. Ambient: colour cycling only, no brightness modulation. Flashing: brightness pulse on every beat, stronger on downbeats. Energetic: large brightness swings on hits plus fast palette rotation. Party: ignores the album colours and hops between vivid colours, a different one per light, every few beats."
     },
     "hue_latency_ms": {
       "label": "Light latency (ms)",

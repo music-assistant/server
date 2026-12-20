@@ -14,13 +14,14 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.player import Player
+from tests.common import bare_queue_controller
 
 BASE_URL = "http://ma.local:8097"
 
 
 def _controller() -> tuple[PlayerQueuesController, PlayerQueue]:
     """Create a controller whose queue q1 just moved to its second item in session 'new'."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.mass.streams.base_url = BASE_URL
     items = [
@@ -44,7 +45,9 @@ def _controller() -> tuple[PlayerQueuesController, PlayerQueue]:
 def _player(uri: str) -> Player:
     """Build a player whose rendering protocol reports the given stream URL."""
     protocol = SimpleNamespace(current_media=PlayerMedia(uri=uri))
-    player = SimpleNamespace(resolve_output_protocol=lambda: protocol, corrected_elapsed_time=21.0)
+    player = SimpleNamespace(
+        resolve_output_protocol=lambda: protocol, corrected_elapsed_time=21.0, fake_paused=False
+    )
     return cast("Player", player)
 
 

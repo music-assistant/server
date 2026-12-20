@@ -17,7 +17,7 @@ on:
           - rc
           - nightly
       source_sha:
-        description: "Exact full commit SHA for draft/published recovery; leave empty to resolve the current channel branch head"
+        description: "Exact full commit SHA for draft/published recovery; leave empty to resolve the current channel branch head (for a stable X.Y.0: its newest RC)"
         required: false
         type: string
       important_notes:
@@ -44,11 +44,14 @@ on:
     secrets:
       MUSIC_ASSISTANT_BOT_PRIVATE_KEY:
         required: true
+      DISCORD_ANNOUNCEMENTS_WEBHOOK_URL:
+        required: false
+      DISCORD_BETA_WEBHOOK_URL:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
 
 env:
-  BASE_IMAGE_VERSION_STABLE: "1.6.3"
-  BASE_IMAGE_VERSION_BETA: "1.7.1"
-  BASE_IMAGE_VERSION_NIGHTLY: "1.7.1"
   EXPECTED_APP_SLUG: musicassistant-bot
   EXPECTED_APP_INSTALLATION_ID: "146062122"
 
@@ -69,8 +72,9 @@ jobs:
     outputs:
       branch: ${{ steps.branch.outputs.branch }}
       source_sha: ${{ steps.source.outputs.sha }}
+      promote_stable: ${{ steps.source.outputs.promote_stable }}
+      stable_sha: ${{ steps.source.outputs.stable_sha }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
-      base_image_version: ${{ steps.version.outputs.base_image_version }}
       release_state: ${{ steps.state.outputs.release_state }}
       is_current: ${{ steps.state.outputs.is_current }}
       release_id: ${{ steps.state.outputs.release_id }}
@@ -94,7 +98,7 @@ jobs:
           fi
 
       - name: Check out release workflow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-workflow
@@ -102,13 +106,19 @@ jobs:
 
       - name: Resolve source branch
         id: branch
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ inputs.version }}
         run: >-
           python3 .release-workflow/scripts/release_workflow.py branch
-          --channel "${{ inputs.channel }}"
+          --channel "$CHANNEL"
+          --version "$VERSION"
           --github-output "$GITHUB_OUTPUT"
 
+      # fetch-depth 0 also fetches every other branch as origin/<branch>, which a stable X.Y.0
+      # needs for origin/stable
       - name: Check out source branch
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.branch.outputs.branch }}
           fetch-depth: 0
@@ -118,26 +128,16 @@ jobs:
       - name: Resolve exact source commit
         id: source
         env:
+          CHANNEL: ${{ inputs.channel }}
           REQUESTED_SHA: ${{ inputs.source_sha }}
-        run: |
-          branch_sha=$(git -C source rev-parse HEAD)
-          if [ -n "$REQUESTED_SHA" ]; then
-            requested_sha=$(printf '%s' "$REQUESTED_SHA" |
-              tr '[:upper:]' '[:lower:]')
-            if ! [[ "$requested_sha" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "source_sha must be a full commit SHA" >&2
-              exit 1
-            fi
-            source_sha=$(git -C source rev-parse "$requested_sha^{commit}")
-            if ! git -C source merge-base --is-ancestor "$source_sha" "$branch_sha"; then
-              echo "$source_sha is not part of ${{ steps.branch.outputs.branch }}" >&2
-              exit 1
-            fi
-          else
-            source_sha="$branch_sha"
-          fi
-          echo "sha=$source_sha" >> "$GITHUB_OUTPUT"
-          echo "Release source: ${{ steps.branch.outputs.branch }}@$source_sha"
+          VERSION: ${{ inputs.version }}
+        run: >-
+          python3 .release-workflow/scripts/release_workflow.py resolve-source
+          --channel "$CHANNEL"
+          --version "$VERSION"
+          --requested-sha "$REQUESTED_SHA"
+          --repository source
+          --github-output "$GITHUB_OUTPUT"
 
       - name: Validate version
         id: version
@@ -149,27 +149,13 @@ jobs:
             --channel "$CHANNEL" \
             --version "$VERSION"
           case "$CHANNEL" in
-            stable)
-              echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
-              echo "base_image_version=${{ env.BASE_IMAGE_VERSION_STABLE }}" >> "$GITHUB_OUTPUT"
-              ;;
-            beta)
-              echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-              echo "base_image_version=${{ env.BASE_IMAGE_VERSION_BETA }}" >> "$GITHUB_OUTPUT"
-              ;;
-            rc)
-              echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-              echo "base_image_version=${{ env.BASE_IMAGE_VERSION_STABLE }}" >> "$GITHUB_OUTPUT"
-              ;;
-            nightly)
-              echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-              echo "base_image_version=${{ env.BASE_IMAGE_VERSION_NIGHTLY }}" >> "$GITHUB_OUTPUT"
-              ;;
+            stable) echo "is_prerelease=false" >> "$GITHUB_OUTPUT" ;;
+            beta | rc | nightly) echo "is_prerelease=true" >> "$GITHUB_OUTPUT" ;;
           esac
 
       - name: Create immutable-settings token
         id: immutable_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -346,7 +332,6 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       ref: ${{ needs.resolve.outputs.source_sha }}
-      base_image_version: ${{ needs.resolve.outputs.base_image_version }}
 
   build_artifacts:
     name: Build or recover release assets
@@ -366,14 +351,14 @@ jobs:
       sdist_sha256: ${{ steps.assets.outputs.sdist_sha256 }}
     steps:
       - name: Check out release workflow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-workflow
           persist-credentials: false
 
       - name: Check out release source
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.source_sha }}
           # the release tags tell which providers are new in this release line
@@ -435,7 +420,7 @@ jobs:
       - name: Create appvars token
         if: needs.resolve.outputs.assets_ready != 'true'
         id: appvars_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -572,14 +557,14 @@ jobs:
       sdist_sha256: ${{ steps.assets.outputs.sdist_sha256 }}
     steps:
       - name: Check out release workflow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-workflow
           persist-credentials: false
 
       - name: Check out release source
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.source_sha }}
           fetch-depth: 0
@@ -864,14 +849,14 @@ jobs:
       digest: ${{ steps.verify.outputs.digest }}
     steps:
       - name: Check out release workflow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-workflow
           persist-credentials: false
 
       - name: Check out release source
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.source_sha }}
           path: source
@@ -893,6 +878,9 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          # BuildKit from Google's Docker Hub mirror, so a Docker Hub rate limit cannot stop a build
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Inspect exact image
         id: existing
@@ -939,11 +927,12 @@ jobs:
           tags: ghcr.io/${{ github.repository_owner }}/server:${{ inputs.version }}
           push: true
           provenance: true
+          # BUILDKIT_SYNTAX overrides the Dockerfile's syntax line, so its frontend comes from the mirror too
           build-args: |
             MASS_VERSION=${{ inputs.version }}
             MASS_REVISION=${{ needs.resolve.outputs.source_sha }}
             MASS_WHEEL_SHA256=${{ needs.prepare_draft.outputs.wheel_sha256 }}
-            BASE_IMAGE_VERSION=${{ needs.resolve.outputs.base_image_version }}
+            BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1
           labels: |
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.revision=${{ needs.resolve.outputs.source_sha }}
@@ -1052,14 +1041,14 @@ jobs:
       wheel_sha256: ${{ steps.verify_assets.outputs.wheel_sha256 }}
     steps:
       - name: Check out release workflow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-workflow
           persist-credentials: false
 
       - name: Check out release source
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.source_sha }}
           fetch-depth: 0
@@ -1141,7 +1130,7 @@ jobs:
       - name: Create publication settings token
         if: steps.publication_state.outputs.already_published != 'true'
         id: immutable_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1271,6 +1260,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Verify published exact image
         env:
@@ -1292,6 +1283,63 @@ jobs:
             exit 1
           fi
 
+  promote_stable:
+    name: Move stable to the released commit
+    runs-on: ubuntu-latest
+    needs: [resolve, publish_release]
+    if: needs.resolve.outputs.promote_stable == 'true'
+    permissions: {}
+    steps:
+      - name: Create stable branch token
+        id: stable_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.repository }}
+          permission-contents: write
+          # the release line moves workflow files, which a ref update may only do with this
+          permission-workflows: write
+
+      - name: Verify GitHub App identity
+        env:
+          APP_SLUG: ${{ steps.stable_token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.stable_token.outputs.installation-id }}
+        run: |
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ] || \
+             [ "$INSTALLATION_ID" != "$EXPECTED_APP_INSTALLATION_ID" ]; then
+            echo "Unexpected GitHub App installation: $APP_SLUG/$INSTALLATION_ID" >&2
+            exit 1
+          fi
+
+      - name: Move stable
+        env:
+          GH_TOKEN: ${{ steps.stable_token.outputs.token }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+          STABLE_SHA: ${{ needs.resolve.outputs.stable_sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          current_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/stable" \
+            --jq '.object.sha')
+          if [ "$current_sha" = "$SOURCE_SHA" ]; then
+            echo "stable already points to $VERSION ($SOURCE_SHA)"
+            exit 0
+          fi
+          if [ "$current_sha" != "$STABLE_SHA" ]; then
+            echo "stable moved from $STABLE_SHA to $current_sha during the release; move it to $SOURCE_SHA by hand once its new commits are released or dropped" >&2
+            exit 1
+          fi
+          gh api --method PATCH \
+            "repos/$GITHUB_REPOSITORY/git/refs/heads/stable" \
+            -f sha="$SOURCE_SHA" \
+            -F force=true > "$RUNNER_TEMP/stable-ref.json"
+          if [ "$(jq -r '.object.sha' "$RUNNER_TEMP/stable-ref.json")" != "$SOURCE_SHA" ]; then
+            echo "GitHub did not move stable to $SOURCE_SHA" >&2
+            exit 1
+          fi
+          echo "Moved stable from $STABLE_SHA to $VERSION ($SOURCE_SHA)"
+
   promote_image:
     name: Promote verified image digest
     runs-on: ubuntu-latest
@@ -1302,7 +1350,7 @@ jobs:
       packages: write
     steps:
       - name: Check out release workflow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-workflow
@@ -1317,6 +1365,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Promote exact digest to rolling aliases
         env:
@@ -1442,7 +1492,7 @@ jobs:
       contents: read
     steps:
       - name: Check out release workflow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-workflow
@@ -1450,7 +1500,7 @@ jobs:
 
       - name: Create add-on repository token
         id: addon_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1489,7 +1539,7 @@ jobs:
           echo "default_branch=$default_branch" >> "$GITHUB_OUTPUT"
 
       - name: Check out add-on repository
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: music-assistant/home-assistant-addon
           ref: ${{ steps.addon_repository.outputs.default_branch }}
@@ -1518,6 +1568,7 @@ jobs:
       - name: Update add-on release
         env:
           ADDON_FOLDER: ${{ steps.channel.outputs.folder }}
+          CHANNEL: ${{ inputs.channel }}
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
         run: |
@@ -1530,6 +1581,7 @@ jobs:
           python3 .release-workflow/scripts/release_workflow.py update-addon \
             --config "addon-repo/$ADDON_FOLDER/config.yaml" \
             --changelog "addon-repo/$ADDON_FOLDER/CHANGELOG.md" \
+            --channel "$CHANNEL" \
             --version "$VERSION" \
             --release-date "$release_date" \
             --notes "$RUNNER_TEMP/release-notes.md" \
@@ -1575,14 +1627,14 @@ jobs:
       contents: read
     steps:
       - name: Check out release workflow
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-workflow
           persist-credentials: false
 
       - name: Check out exact release source
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.source_sha }}
           path: source
@@ -1612,7 +1664,7 @@ jobs:
 
       - name: Create app repository token
         id: app_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1695,7 +1747,7 @@ jobs:
       - name: Create docs repository token
         id: docs_token
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
           private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
@@ -1744,3 +1796,134 @@ jobs:
         if: steps.dispatch.outcome != 'success'
         run: |
           echo "::warning title=Docs site not notified::music-assistant.io was not told about this release; its daily check will merge the waiting docs pull requests instead. The failed step above says why."
+
+  notify_provider_repositories:
+    name: Notify the provider template and the unmaintained providers
+    runs-on: ubuntu-latest
+    needs: [resolve, publish_release]
+    # rc releases come from the rc branch, which trails dev; both repositories follow dev
+    if: >-
+      needs.resolve.outputs.is_current == 'true' &&
+      (inputs.channel == 'nightly' || inputs.channel == 'beta')
+    permissions: {}
+    steps:
+      # Both repositories move their server pin to the release once their checks pass there, so a
+      # failed dispatch only keeps them on the previous release until the next one and must never
+      # fail the release.
+      - name: Create provider repositories token
+        id: repositories_token
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MUSIC_ASSISTANT_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.MUSIC_ASSISTANT_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            community-provider-template
+            unmaintained-providers
+          permission-contents: write
+
+      - name: Verify GitHub App identity
+        id: identity
+        if: steps.repositories_token.outcome == 'success'
+        continue-on-error: true
+        env:
+          APP_SLUG: ${{ steps.repositories_token.outputs.app-slug }}
+          INSTALLATION_ID: ${{ steps.repositories_token.outputs.installation-id }}
+        run: |
+          if [ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ] || \
+             [ "$INSTALLATION_ID" != "$EXPECTED_APP_INSTALLATION_ID" ]; then
+            echo "Unexpected GitHub App installation: $APP_SLUG/$INSTALLATION_ID" >&2
+            exit 1
+          fi
+
+      - name: Dispatch server release
+        id: dispatch
+        if: steps.identity.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.repositories_token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          jq -n \
+            --arg server_version "$VERSION" \
+            '{
+              event_type: "server-release",
+              client_payload: {
+                server_version: $server_version
+              }
+            }' > "$RUNNER_TEMP/dispatch.json"
+          failed=0
+          for repo in community-provider-template unmaintained-providers; do
+            gh api --method POST "repos/music-assistant/$repo/dispatches" \
+              --input "$RUNNER_TEMP/dispatch.json" || failed=1
+          done
+          exit "$failed"
+
+      - name: Warn when a provider repository was not notified
+        if: steps.dispatch.outcome != 'success'
+        run: |
+          echo "::warning title=Provider repository not notified::The community provider template or the unmaintained providers were not told about this release, so their server pin stays on the previous one until the next release. The failed step above says which and why."
+
+  announce_release:
+    name: Announce on Discord
+    runs-on: ubuntu-latest
+    # After the add-on update, so users can update when they read it. A run that finds the
+    # release already published does not announce it again.
+    needs: [resolve, update_addon]
+    if: >-
+      inputs.channel != 'nightly' &&
+      needs.resolve.outputs.release_state != 'published'
+    permissions:
+      contents: read
+    steps:
+      # A failed announcement must never fail the release.
+      - name: Check out release workflow
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-workflow
+          persist-credentials: false
+
+      - name: Set up Python
+        id: python
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".release-workflow/.python-version"
+          check-latest: true
+
+      # Without the SDK, the announcement uses its fixed texts instead of Claude's
+      - name: Install the Anthropic SDK
+        if: steps.python.outcome == 'success'
+        continue-on-error: true
+        run: python3 -m pip install anthropic==2.17.0
+
+      - name: Post announcement
+        id: announce
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: .release-workflow
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+          DISCORD_BETA_TESTERS_ROLE_ID: ${{ vars.DISCORD_BETA_TESTERS_ROLE_ID }}
+          DISCORD_BETA_WEBHOOK_URL: ${{ secrets.DISCORD_BETA_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body \
+            > "$RUNNER_TEMP/release-notes.md"
+          python3 -m scripts.release_announcement \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: Warn when the release was not announced
+        if: steps.announce.outcome != 'success'
+        run: |
+          echo "::warning title=Release not announced::Discord did not get the announcement of this release. The failed step above says why; to post it by hand, python3 -m scripts.release_announcement with --dry-run prints the message."

@@ -11,6 +11,7 @@ from music_assistant_models.errors import PlayerUnavailableError
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
@@ -26,7 +27,7 @@ def _queue_data(
 
 def _controller() -> tuple[PlayerQueuesController, AsyncMock]:
     """Build a bare controller holding two queues we play, and its cache save mock."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.logger = MagicMock()
     ctrl._queue_data = {
@@ -113,3 +114,15 @@ async def test_close_cancels_a_running_save_before_the_final_one() -> None:
         "cancel save_queue_cache_reachable",
         "save reachable",
     ]
+
+
+async def test_close_drops_the_subscription_to_player_config_updates() -> None:
+    """A reload subscribes again, so close leaves no subscription behind."""
+    ctrl, _save = _controller()
+    unsubscribe = MagicMock()
+    ctrl._unsub_player_config_updated = unsubscribe
+
+    await ctrl.close()
+
+    unsubscribe.assert_called_once_with()
+    assert ctrl._unsub_player_config_updated is None

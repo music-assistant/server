@@ -1,9 +1,9 @@
-"""Regression tests for delayed next-track enqueueing in the player queue stream feeder."""
+"""Tests for handing the next item to the player and preparing its audio."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -22,7 +22,8 @@ from music_assistant.controllers.players import locks as players_locks
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
-from tests.common import bare_player_controller
+from tests.common import bare_player_controller, bare_queue_controller
+from tests.controllers.player_queues import player_kinds
 from tests.controllers.streams.stream_slot_rig import (
     QUEUE_ID,
     SESSION_ID,
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
 )
 async def test_enqueue_next_item_waits_for_playing_player_update(index_in_buffer: int) -> None:
     """Enqueue the expected next item after an update, even if its buffered index is stale."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
 
     wait_entered = asyncio.Event()
@@ -58,6 +59,7 @@ async def test_enqueue_next_item_waits_for_playing_player_update(index_in_buffer
 
     player = SimpleNamespace(
         playback_state=PlaybackState.IDLE,
+        fake_paused=False,
         active_source="q1",
     )
 
@@ -65,6 +67,7 @@ async def test_enqueue_next_item_waits_for_playing_player_update(index_in_buffer
     mass.players = MagicMock()
     mass.players.wait_for_player_update = MagicMock(side_effect=wait_for_player_update)
     mass.players.get_player = MagicMock(return_value=player)
+    mass.players.get_playback_protocol = MagicMock(return_value=player_kinds.gapless_player_queue())
     mass.players.enqueue_next_media = AsyncMock()
     controller.mass = mass
 
@@ -127,13 +130,16 @@ def _handover_controller() -> tuple[
     PlayerQueuesController, MagicMock, PlayerController, list[QueueItem]
 ]:
     """Build a bare controller whose player is playing, with the real playback lock in place."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     players = bare_player_controller()
-    player = SimpleNamespace(playback_state=PlaybackState.PLAYING, active_source="q1")
+    player = SimpleNamespace(
+        playback_state=PlaybackState.PLAYING, fake_paused=False, active_source="q1"
+    )
     mass = MagicMock()
     mass.players.wait_for_player_update = MagicMock(side_effect=_already_playing)
     mass.players.get_player = MagicMock(return_value=player)
+    mass.players.get_playback_protocol = MagicMock(return_value=player_kinds.gapless_player_queue())
     mass.players.get_player_lock = players.get_player_lock
     mass.players.enqueue_next_media = AsyncMock()
     controller.mass = mass
@@ -212,6 +218,23 @@ async def test_enqueue_next_item_gives_up_on_a_player_that_stays_busy(
     assert "busy" in cast("MagicMock", controller.logger).debug.call_args.args[0]
 
 
+async def test_a_repeat_handed_over_after_a_seek_starts_the_item_over() -> None:
+    """Repeat one turned on after a seek plays the next pass from the start of the item."""
+    controller, mass, _players, items = _handover_controller()
+    controller.signal_update = MagicMock()  # type: ignore[method-assign]
+    queue_data = controller._queue_data["q1"]
+    queue_data.queue.repeat_mode = RepeatMode.ONE
+    items[0].streamdetails = cast("Any", SimpleNamespace(seek_position=412))
+    load_item = AsyncMock()
+    controller._load_item = load_item  # type: ignore[method-assign]
+    controller.player_media_from_queue_item = AsyncMock()  # type: ignore[method-assign]
+
+    await _scheduled_handover(controller, mass, items[0])
+
+    load_item.assert_awaited_once_with(items[0])
+    mass.players.enqueue_next_media.assert_awaited_once()
+
+
 async def test_enqueue_next_item_follows_an_edit_made_during_the_handover() -> None:
     """A track taken back out of the queue while it is handed over does not stay on the player."""
     controller, mass, _players, items = _handover_controller()
@@ -242,6 +265,113 @@ async def test_enqueue_next_item_follows_an_edit_made_during_the_handover() -> N
     assert queue_data.next_item_id_enqueued == items[1].queue_item_id
 
 
+async def test_a_stale_handover_hands_over_the_item_that_follows_now() -> None:
+    """A handover that lost its place to an edit still gets the new next item to the player."""
+    controller, mass, _players, items = _handover_controller()
+    controller.signal_update = MagicMock()  # type: ignore[method-assign]
+    # an edit moved the last item up while the handover of the old next item was scheduled
+    controller._queue_data["q1"].items = [items[0], items[2], items[1]]
+
+    await _scheduled_handover(controller, mass, items[1])
+    await _start_scheduled_handover(mass)
+
+    handed_over = mass.players.enqueue_next_media.await_args.kwargs["media"]
+    assert handed_over.queue_item_id == items[2].queue_item_id
+
+
+@pytest.mark.parametrize(
+    ("player_kind", "flow_mode", "hands_over"),
+    [
+        (player_kinds.gapless_player_queue, False, True),
+        (player_kinds.player_queue_without_gapless, False, True),
+        (player_kinds.player_queue_set_to_continuous, True, False),
+        (player_kinds.continuous_only, True, False),
+        (player_kinds.dlna_renderer, False, True),
+        (lambda: player_kinds.sync_group(player_kinds.gapless_player_queue()), False, True),
+        (lambda: player_kinds.sync_group(None), False, True),
+        (player_kinds.universal_group, True, False),
+    ],
+    ids=[
+        "gapless player queue",
+        "player queue without gapless",
+        "player queue set to the continuous stream",
+        "continuous stream only",
+        "DLNA renderer",
+        "sync group led by a gapless player queue",
+        "sync group without a leader",
+        "universal group",
+    ],
+)
+async def test_every_kind_of_player_that_ships_is_handed_its_next_track_by_kind(
+    player_kind: Callable[[], Any], flow_mode: bool, hands_over: bool
+) -> None:
+    """A player that plays from its own queue gets its next track, a continuous stream does not."""
+    controller, mass, _players, items = _handover_controller()
+    mass.players.get_playback_protocol.return_value = player_kind()
+    controller._queue_data["q1"].queue.flow_mode = flow_mode
+
+    controller._enqueue_next_item("q1", items[1])
+
+    assert mass.call_later.called is hands_over
+    if hands_over:
+        await _start_scheduled_handover(mass)
+        mass.players.enqueue_next_media.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "player_kind",
+    [
+        player_kinds.track_by_track,
+        player_kinds.asks_for_its_next_track,
+        lambda: player_kinds.sync_group(player_kinds.track_by_track()),
+    ],
+    ids=[
+        "track by track",
+        "asks for its next track",
+        "sync group led by a player that plays track by track",
+    ],
+)
+async def test_a_player_that_plays_track_by_track_is_handed_no_next_track(
+    player_kind: Callable[[], Any],
+) -> None:
+    """It gets its next track once the current one ended, never ahead of time."""
+    controller, mass, _players, items = _handover_controller()
+    mass.players.get_playback_protocol.return_value = player_kind()
+
+    controller._enqueue_next_item("q1", items[1])
+    controller.update_next_item_on_player("q1", force=True)
+
+    mass.call_later.assert_not_called()
+    mass.players.enqueue_next_media.assert_not_awaited()
+
+
+async def test_a_radio_station_on_a_continuous_stream_player_is_handed_its_next_track() -> None:
+    """A station plays as a stream of its own there, and what follows it is handed over."""
+    controller, mass, _players, items = _handover_controller()
+    mass.players.get_playback_protocol.return_value = player_kinds.player_queue_set_to_continuous()
+    # a radio station or a live source is no flow stream, on any player
+    controller._queue_data["q1"].queue.flow_mode = False
+
+    controller._enqueue_next_item("q1", items[1])
+
+    await _start_scheduled_handover(mass)
+    mass.players.enqueue_next_media.assert_awaited_once()
+
+
+async def test_a_handover_for_a_leader_that_now_plays_track_by_track_is_dropped() -> None:
+    """A group re-led while the handover waited hands nothing to its new leader."""
+    controller, mass, _players, items = _handover_controller()
+
+    controller._enqueue_next_item("q1", items[1])
+    mass.players.get_playback_protocol.return_value = player_kinds.sync_group(
+        player_kinds.track_by_track()
+    )
+    await _start_scheduled_handover(mass)
+
+    mass.players.enqueue_next_media.assert_not_awaited()
+    assert "Not enqueuing" in cast("MagicMock", controller.logger).debug.call_args.args[0]
+
+
 def _make_queue_item(queue_id: str, item_id: str) -> QueueItem:
     """Build a minimal playable queue item."""
     return QueueItem(
@@ -254,7 +384,7 @@ def _make_queue_item(queue_id: str, item_id: str) -> QueueItem:
 
 def _controller_with_next_item() -> tuple[PlayerQueuesController, SimpleNamespace, MagicMock]:
     """Build a bare controller whose streamed item is followed by an unprepared next item."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     current_item = SimpleNamespace(
         queue_item_id="current",
@@ -340,7 +470,7 @@ async def test_prepare_next_uses_the_speculative_capacity_budget() -> None:
         reason="prepare_next",
         capacity_wait_timeout=STREAM_SLOT_WAIT_TIMEOUT,
         allow_provider_match=False,
-        stop_paused_queues=False,
+        take_over_slots=False,
     )
     assert mass.create_task.call_args.kwargs == {
         "task_id": "prepare_next_audio_buffer_queue-1",
@@ -362,7 +492,7 @@ async def test_prepare_next_waits_for_capacity_as_long_as_the_caller_allows() ->
         reason="prepare_next",
         capacity_wait_timeout=30.0,
         allow_provider_match=False,
-        stop_paused_queues=False,
+        take_over_slots=False,
     )
 
 
@@ -458,30 +588,49 @@ async def test_prepare_next_defers_while_the_streamed_item_holds_the_only_source
     mass.streams.audio.get_audio_buffer.assert_not_awaited()
 
 
-async def test_a_deferred_preload_hints_the_slot_holder_at_its_next_item() -> None:
-    """The source holding the only slot hears which item follows, to line it up itself."""
+def _controller_with_a_capturing_item(
+    *, eof: bool, max_streams: int, next_provider: str
+) -> tuple[PlayerQueuesController, MagicMock]:
+    """
+    Build a bare controller whose streamed item has a realtime source that holds a slot.
+
+    :param eof: Whether that source has delivered all of its audio.
+    :param max_streams: How many source streams its provider allows.
+    :param next_provider: The provider instance the next item streams from.
+    :return: The controller and the mass stand-in.
+    """
     controller, next_item, mass = _controller_with_next_item()
-    next_item.streamdetails = SimpleNamespace(buffer=None, provider="limited--1")
-    playing = MagicMock()
-    playing.eof = False
-    streamed = _streamed_item(controller)
-    streamed.streamdetails = SimpleNamespace(
-        provider="limited--1", buffer=playing, is_realtime=True
+    next_item.streamdetails = SimpleNamespace(buffer=None, provider=next_provider)
+    capture = MagicMock()
+    capture.eof = eof
+    _streamed_item(controller).streamdetails = SimpleNamespace(
+        provider="limited--1", buffer=capture, is_realtime=True
     )
-    cast("Any", controller.get("queue-1")).current_item = SimpleNamespace(streamdetails=None)
     provider = MagicMock(spec=MusicProvider)
-    provider.max_concurrent_streams = 1
-    provider.has_available_stream_slot = False
+    provider.max_concurrent_streams = max_streams
+    provider.has_available_stream_slot = max_streams > 1
     mass.get_provider = MagicMock(return_value=provider)
     mass.streams.audio.get_audio_buffer = AsyncMock()
+    return controller, mass
+
+
+@pytest.mark.parametrize(
+    ("eof", "max_streams", "next_provider"),
+    [(True, 1, "limited--1"), (False, 3, "limited--1"), (False, 1, "other--1")],
+    ids=["source_done", "more_slots", "other_provider"],
+)
+async def test_prepare_next_only_defers_for_the_only_slot_of_its_provider(
+    eof: bool, max_streams: int, next_provider: str
+) -> None:
+    """A preload only waits for a realtime source that still holds the only slot it needs."""
+    controller, mass = _controller_with_a_capturing_item(
+        eof=eof, max_streams=max_streams, next_provider=next_provider
+    )
 
     controller.prepare_next_audio_buffer("queue-1", "current")
     await mass.create_task.call_args.args[0]
 
-    provider.hint_next_item.assert_awaited_once_with(
-        streamed.streamdetails, next_item.streamdetails
-    )
-    mass.streams.audio.get_audio_buffer.assert_not_awaited()
+    mass.streams.audio.get_audio_buffer.assert_awaited_once()
 
 
 async def test_prepare_next_only_defers_for_a_realtime_source() -> None:
@@ -492,27 +641,6 @@ async def test_prepare_next_only_defers_for_a_realtime_source() -> None:
     playing.eof = False
     _streamed_item(controller).streamdetails = SimpleNamespace(
         provider="limited--1", buffer=playing, is_realtime=False
-    )
-    provider = MagicMock(spec=MusicProvider)
-    provider.max_concurrent_streams = 1
-    provider.has_available_stream_slot = False
-    mass.get_provider = MagicMock(return_value=provider)
-    mass.streams.audio.get_audio_buffer = AsyncMock()
-
-    controller.prepare_next_audio_buffer("queue-1", "current")
-    await mass.create_task.call_args.args[0]
-
-    mass.streams.audio.get_audio_buffer.assert_awaited_once()
-
-
-async def test_prepare_next_runs_once_the_streamed_item_released_the_slot() -> None:
-    """The same preload goes ahead when the streamed item's source has finished."""
-    controller, next_item, mass = _controller_with_next_item()
-    next_item.streamdetails = SimpleNamespace(buffer=None, provider="limited--1")
-    finished = MagicMock()
-    finished.eof = True
-    _streamed_item(controller).streamdetails = SimpleNamespace(
-        provider="limited--1", buffer=finished, is_realtime=True
     )
     provider = MagicMock(spec=MusicProvider)
     provider.max_concurrent_streams = 1

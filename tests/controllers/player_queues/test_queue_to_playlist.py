@@ -10,6 +10,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import InvalidDataError, QueueEmpty
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "kitchen"
 # the id of a player that was merged into the player of the queue
@@ -35,7 +36,7 @@ def _item(queue_item_id: str, media_type: MediaType = MediaType.TRACK) -> Simple
 def _controller(*items: SimpleNamespace) -> tuple[PlayerQueuesController, _Playlists]:
     """Build a bare queue controller holding one queue with the given items."""
     playlists = _Playlists()
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.mass = SimpleNamespace(  # type: ignore[assignment]
         music=SimpleNamespace(playlists=playlists),
         players=SimpleNamespace(

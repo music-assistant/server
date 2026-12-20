@@ -100,6 +100,38 @@ class TidalPageParser:
 
         return result, primary_type
 
+    @classmethod
+    async def from_cache(cls, provider: TidalProvider, page_path: str) -> TidalPageParser | None:
+        """Create a parser instance from cached data if available and valid."""
+        cached_data = await provider.mass.cache.get(
+            page_path,
+            provider=provider.instance_id,
+            category=CACHE_CATEGORY_RECOMMENDATIONS,
+        )
+        if not cached_data:
+            return None
+
+        parser = cls(provider)
+        parser._page_path = page_path
+        parser._module_map = cached_data.get("module_map", [])
+        parser._content_map = cached_data.get("content_map", {})
+        parser._parsed_at = cached_data.get("parsed_at", 0)
+
+        return parser
+
+    @property
+    def content_stats(self) -> dict[str, int | float]:
+        """Get statistics about the parsed content."""
+        stats = {
+            "modules": len(self._module_map),
+            "cache_age_minutes": (time.time() - self._parsed_at) / 60,
+        }
+
+        for media_type, items in self._content_map.items():
+            stats[f"{media_type.lower()}_count"] = len(items)
+
+        return stats
+
     def _process_module_by_type(
         self,
         module_data: dict[str, Any],
@@ -380,35 +412,3 @@ class TidalPageParser:
         except (json.JSONDecodeError, UnicodeError) as err:
             self.logger.debug("JSON/Unicode error parsing %s item: %s", item_type, err)
             return None
-
-    @classmethod
-    async def from_cache(cls, provider: TidalProvider, page_path: str) -> TidalPageParser | None:
-        """Create a parser instance from cached data if available and valid."""
-        cached_data = await provider.mass.cache.get(
-            page_path,
-            provider=provider.instance_id,
-            category=CACHE_CATEGORY_RECOMMENDATIONS,
-        )
-        if not cached_data:
-            return None
-
-        parser = cls(provider)
-        parser._page_path = page_path
-        parser._module_map = cached_data.get("module_map", [])
-        parser._content_map = cached_data.get("content_map", {})
-        parser._parsed_at = cached_data.get("parsed_at", 0)
-
-        return parser
-
-    @property
-    def content_stats(self) -> dict[str, int | float]:
-        """Get statistics about the parsed content."""
-        stats = {
-            "modules": len(self._module_map),
-            "cache_age_minutes": (time.time() - self._parsed_at) / 60,
-        }
-
-        for media_type, items in self._content_map.items():
-            stats[f"{media_type.lower()}_count"] = len(items)
-
-        return stats

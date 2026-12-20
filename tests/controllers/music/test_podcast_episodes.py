@@ -1,10 +1,12 @@
-"""Tests for the paged podcast episodes listing and the episode iterator."""
+"""Tests for the paged podcast episodes listing, its refresh and the episode iterator."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,6 +21,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Podcast, PodcastEpisode, ProviderMapping
 
 from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
+from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
@@ -44,6 +47,8 @@ class _StubPodcastProvider(MusicProvider):
         self.episodes = episodes
         self.failing_after: int | None = None
         self.listings = 0
+        # per listing whether it was asked past the provider's own cache
+        self.bypassed: list[bool] = []
         self.played: list[tuple[str, bool]] = []
         self.config = MagicMock()
         self.config.instance_id = INSTANCE
@@ -53,9 +58,18 @@ class _StubPodcastProvider(MusicProvider):
         self.logger = MagicMock()
         self.available = True
 
+    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
+        """Yield the podcast, with the number of episodes it holds."""
+        yield await self.get_podcast(PODCAST_ID)
+
+    async def get_podcast(self, prov_podcast_id: str) -> Podcast:
+        """Return the podcast, with the number of episodes it holds."""
+        return _podcast(total_episodes=len(self.episodes))
+
     async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
         """Yield new copies of the episodes, failing part way when the test says so."""
         self.listings += 1
+        self.bypassed.append(BYPASS_CACHE.get())
         for index, episode in enumerate(self.episodes):
             if index == self.failing_after:
                 raise ResourceTemporarilyUnavailable("rate limited")
@@ -84,11 +98,12 @@ def mass_fixture(music_mass_with_cache: MusicAssistant) -> MusicAssistant:
     return music_mass_with_cache
 
 
-def _podcast() -> Podcast:
+def _podcast(total_episodes: int | None = None) -> Podcast:
     return Podcast(
         item_id=PODCAST_ID,
         provider=INSTANCE,
         name="My Podcast",
+        total_episodes=total_episodes,
         provider_mappings={
             ProviderMapping(item_id=PODCAST_ID, provider_domain="rss", provider_instance=INSTANCE)
         },
@@ -140,6 +155,33 @@ def _held_play_reports(mass: MusicAssistant) -> Iterator[Callable[[], Awaitable[
         mass, "create_task", side_effect=lambda coro, *_a, **_k: reports.append(coro)
     ):
         yield _deliver
+
+
+@contextmanager
+def _turns_of_a_busy_task(provider: _StubPodcastProvider) -> Iterator[list[int]]:
+    """Run a task that takes every turn it gets; yield its turn count at each listed episode."""
+    turns = 0
+    turns_per_episode: list[int] = []
+
+    async def _busy_task() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    list_episodes = provider.get_podcast_episodes
+
+    async def _recording(prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
+        async for episode in list_episodes(prov_podcast_id):
+            turns_per_episode.append(turns)
+            yield episode
+
+    busy_task = asyncio.create_task(_busy_task())
+    try:
+        with patch.object(provider, "get_podcast_episodes", _recording):
+            yield turns_per_episode
+    finally:
+        busy_task.cancel()
 
 
 def _as_user(user: User | None) -> Any:
@@ -369,6 +411,84 @@ async def test_podcast_episodes_of_a_provider_not_loaded(mass: MusicAssistant) -
         assert _ids(await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE)) == ["ep1"]
 
 
+async def test_a_forced_refresh_lists_the_episodes_past_every_cache(mass: MusicAssistant) -> None:
+    """A forced refresh asks the provider past its own cache and replaces the cached listing."""
+    provider = _StubPodcastProvider(_episodes(2))
+    with _with_provider(mass, provider):
+        await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE)
+        provider.episodes = _episodes(3)
+        cached = await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE)
+        refreshed = await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, force_refresh=True)
+        after_refresh = await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE)
+    assert _ids(cached) == ["ep2", "ep1"]
+    assert _ids(refreshed) == ["ep3", "ep2", "ep1"]
+    assert _ids(after_refresh) == ["ep3", "ep2", "ep1"]
+    assert provider.bypassed == [False, True]
+
+
+@pytest.mark.parametrize("in_library", [False, True], ids=["provider podcast", "library podcast"])
+async def test_refreshing_a_podcast_lists_its_episodes_past_every_cache(
+    mass: MusicAssistant, in_library: bool
+) -> None:
+    """A refresh of a podcast lists its episodes anew, past the provider's own cache."""
+    provider = _StubPodcastProvider(_episodes(2))
+    podcast: Podcast = _podcast()
+    if in_library:
+        podcast = await mass.music.podcasts.add_item_to_library(podcast)
+    with (
+        _with_provider(mass, provider),
+        patch.object(mass.metadata, "update_metadata", AsyncMock()),
+    ):
+        await mass.music.podcasts.episodes(podcast.item_id, podcast.provider)
+        provider.episodes = _episodes(3)
+        await mass.music.refresh_item(podcast)
+        episodes = await mass.music.podcasts.episodes(podcast.item_id, podcast.provider)
+    assert _ids(episodes) == ["ep3", "ep2", "ep1"]
+    assert provider.bypassed == [False, True]
+
+
+async def test_refreshing_a_podcast_whose_episodes_fail_to_list(mass: MusicAssistant) -> None:
+    """A refresh of a podcast whose provider fails to list the episodes still succeeds."""
+    provider = _StubPodcastProvider(_episodes(2))
+    provider.failing_after = 0
+    with _with_provider(mass, provider):
+        refreshed = await mass.music.refresh_item(_podcast())
+    assert refreshed is not None
+    assert refreshed.item_id == PODCAST_ID
+    assert provider.bypassed == [True]
+
+
+async def test_the_library_sync_drops_the_cached_episodes(mass: MusicAssistant) -> None:
+    """After a library sync the episodes are listed anew, also when their count is unchanged."""
+    provider = _StubPodcastProvider(_episodes(2))
+    provider.mass = mass
+    with _with_provider(mass, provider):
+        (db_id,) = await provider._sync_library_podcasts()
+        await mass.music.podcasts.episodes(str(db_id), "library")
+        # the feed gains an episode and drops its oldest one
+        provider.episodes = _episodes(3)[:2]
+        with patch.object(mass.music.podcasts, "update_item_in_library") as update:
+            await provider._sync_library_podcasts()
+        episodes = await mass.music.podcasts.episodes(str(db_id), "library")
+    update.assert_not_called()
+    assert _ids(episodes) == ["ep3", "ep2"]
+
+
+async def test_a_new_episode_count_lists_the_episodes_past_the_provider_cache(
+    mass: MusicAssistant,
+) -> None:
+    """A library sync that finds a new episode count lists the episodes past the provider cache."""
+    provider = _StubPodcastProvider(_episodes(2))
+    provider.mass = mass
+    with _with_provider(mass, provider):
+        await provider._sync_library_podcasts()
+        provider.episodes = _episodes(3)
+        await provider._sync_library_podcasts()
+        await provider._sync_library_podcasts()
+    # added, then a new episode count, then unchanged
+    assert provider.bypassed == [False, True, False]
+
+
 async def test_iter_episodes_walks_the_provider_with_the_users_progress(
     mass: MusicAssistant,
 ) -> None:
@@ -382,3 +502,22 @@ async def test_iter_episodes_walks_the_provider_with_the_users_progress(
     assert _ids(walked) == ["ep3", "ep2", "ep1"]
     assert walked[1].resume_position_ms == 30000
     assert provider.listings == 2
+
+
+async def test_podcast_episodes_let_other_tasks_run_while_listing(mass: MusicAssistant) -> None:
+    """Other tasks run between the episodes of a provider that never suspends on its own."""
+    provider = _StubPodcastProvider(_episodes(10))
+    with _with_provider(mass, provider), _turns_of_a_busy_task(provider) as turns:
+        await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE)
+    assert len(turns) == 10
+    assert all(later > earlier for earlier, later in pairwise(turns)), turns
+
+
+async def test_iter_episodes_lets_other_tasks_run_while_walking(mass: MusicAssistant) -> None:
+    """Other tasks run between the episodes of a provider that never suspends on its own."""
+    provider = _StubPodcastProvider(_episodes(10))
+    with _with_provider(mass, provider), _turns_of_a_busy_task(provider) as turns:
+        async for _ in mass.music.podcasts.iter_episodes(PODCAST_ID, INSTANCE):
+            pass
+    assert len(turns) == 10
+    assert all(later > earlier for earlier, later in pairwise(turns)), turns

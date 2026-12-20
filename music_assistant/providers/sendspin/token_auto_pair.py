@@ -113,13 +113,14 @@ class TokenAutoPairer(ABC):
             return False
         if (
             security.psk_category is PskCategory.LONG_TERM
-            and await server_api.pairing_store.record_by_client_id(client_id) is not None
+            and await server_api.pairing_store.record_by_client_id(
+                self.provider.pairing_id(client_id)
+            )
+            is not None
         ):
             return False
         session = self.provider.get_pin_session(client_id)
         if session is not None and session.attempt_running:
             # leave a pairing the user started by hand alone
             return False
-        return PairMethod.PAIRING_PSK in effective_pair_methods(
-            sendspin_client.info_or_none, self.provider.pairing_config_snapshot(client_id)
-        )
+        return PairMethod.PAIRING_PSK in effective_pair_methods(sendspin_client.info_or_none)

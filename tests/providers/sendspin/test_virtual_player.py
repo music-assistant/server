@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
 
+pytestmark = pytest.mark.usefixtures("virtual_clock")
+
 
 def _get_sendspin_provider(mass: MusicAssistant) -> SendspinProvider:
     """Return the loaded Sendspin provider instance."""

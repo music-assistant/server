@@ -348,28 +348,37 @@ async def with_user_favorites[ItemT: MediaItem](
     library_states: dict[tuple[str, int], bool | None] = {}
     source_states: dict[tuple[str, str, str], bool | None] = {}
     if user and items:
+        instances = sorted(
+            {
+                mapping.provider_instance
+                for item in items
+                if item.provider != "library"
+                for mapping in item.provider_mappings
+            }
+        )
+        if instances:
+            source_ids = "mappings.provider_instance, mappings.provider_item_id "
+            source_ids_join = (
+                f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS mappings "
+                "ON mappings.media_type = favorites.media_type "
+                "AND mappings.item_id = favorites.item_id "
+                "AND mappings.provider_instance IN :instances "
+            )
+        else:
+            # library items need no source ids, and joining on an empty IN () would have
+            # SQLite scan every mapping for each state
+            source_ids = "NULL AS provider_instance, NULL AS provider_item_id "
+            source_ids_join = ""
         # one query for the whole list, bound by the states the user holds rather than by the
         # length of the list: each state comes with the source ids of its library item
         rows = await mass.music.database.get_rows_from_query(
             "SELECT favorites.media_type, favorites.item_id, favorites.favorite, "
-            "mappings.provider_instance, mappings.provider_item_id "
-            f"FROM {DB_TABLE_FAVORITES} AS favorites "
-            f"LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS mappings "
-            "ON mappings.media_type = favorites.media_type "
-            "AND mappings.item_id = favorites.item_id "
-            "AND mappings.provider_instance IN :instances "
+            f"{source_ids}FROM {DB_TABLE_FAVORITES} AS favorites {source_ids_join}"
             "WHERE favorites.user_id = :user_id AND favorites.media_type IN :media_types",
             {
                 "user_id": user.user_id,
                 "media_types": sorted({item.media_type.value for item in items}),
-                "instances": sorted(
-                    {
-                        mapping.provider_instance
-                        for item in items
-                        if item.provider != "library"
-                        for mapping in item.provider_mappings
-                    }
-                ),
+                "instances": instances,
             },
             limit=0,
         )

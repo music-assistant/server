@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 from aiohttp.client_exceptions import ClientError
 from aiosonos.api.models import SonosCapability
 from aiosonos.const import LOCAL_API_PORT
-from aiosonos.exceptions import CannotConnect, ConnectionFailed
+from aiosonos.exceptions import CannotConnect, ConnectionFailed, NotAPlayer
 from aiosonos.utils import get_discovery_info
 from music_assistant_models.enums import EventType, IdentifierType
 from zeroconf import ServiceStateChange
@@ -21,6 +21,7 @@ from zeroconf import ServiceStateChange
 from music_assistant.constants import (
     CONF_ENTRY_MANUAL_DISCOVERY_IPS,
     CONF_LOG_LEVEL,
+    OUTPUT_PROTOCOL_NATIVE,
     VERBOSE_LOG_LEVEL,
 )
 from music_assistant.helpers.json import SerializableType
@@ -112,8 +113,12 @@ class SonosPlayerProvider(PlayerProvider):
             "coordinators": sum(
                 player.client.player.is_coordinator for player in sonos_players if player.connected
             ),
-            "native_playback": sum(protocol == "native" for protocol in active_protocols),
-            "protocol_playback": sum(protocol != "native" for protocol in active_protocols),
+            "native_playback": sum(
+                protocol == OUTPUT_PROTOCOL_NATIVE for protocol in active_protocols
+            ),
+            "protocol_playback": sum(
+                protocol != OUTPUT_PROTOCOL_NATIVE for protocol in active_protocols
+            ),
         }
 
     async def on_mdns_service_state_change(
@@ -196,6 +201,10 @@ class SonosPlayerProvider(PlayerProvider):
             sonos_player.device_info.add_identifier(IdentifierType.IP_ADDRESS, ip_address)
             try:
                 await sonos_player.setup()
+            except NotAPlayer:
+                self.logger.debug(
+                    "Ignoring %s (manual IP) as it is part of another player's set.", ip_address
+                )
             except (CannotConnect, ConnectionFailed) as err:
                 self.logger.debug(
                     "Ignoring %s (manual IP) as it can not be connected: %s", ip_address, str(err)
@@ -205,6 +214,9 @@ class SonosPlayerProvider(PlayerProvider):
         """Tell the speakers playing a queue that its contents changed."""
         for player in self.protocols:
             if not isinstance(player, SonosPlayer) or player.cloud_queue_id != event.object_id:
+                continue
+            if player.plays_flow_item:
+                # its one item is the stream of the queue, whatever the queue holds
                 continue
             # invalidate straight away, so a window served before the command goes out does
             # not carry a version the speaker reads as current
@@ -272,7 +284,12 @@ class SonosPlayerProvider(PlayerProvider):
             upnp_port=upnp_port,
         )
         sonos_player.device_info.add_identifier(IdentifierType.IP_ADDRESS, address)
-        await sonos_player.setup()
+        try:
+            await sonos_player.setup()
+        except NotAPlayer:
+            self.logger.debug(
+                "Ignoring %s in discovery as it is part of another player's set.", display_name
+            )
 
     def _ignore_disabled_discovery(self, protocol_id: str, name: str) -> bool:
         """

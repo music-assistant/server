@@ -89,9 +89,16 @@ def get_xml_soap_media_info() -> tuple[str, str]:
     return _get_xml(_get_body(command)), _get_soap_action(command)
 
 
-def get_xml_soap_set_url(player_media: PlayerMedia) -> tuple[str, str]:
-    """Get UPnP xml and soap for SetAVTransportURI."""
-    metadata = create_didl_metadata_str(player_media)
+def get_xml_soap_set_url(
+    player_media: PlayerMedia, served_as_file: bool = False
+) -> tuple[str, str]:
+    """
+    Get UPnP xml and soap for SetAVTransportURI.
+
+    :param player_media: Media to play, with the url the player fetches as its uri.
+    :param served_as_file: Whether that url answers requests for a part of the media.
+    """
+    metadata = create_didl_metadata_str(player_media, served_as_file)
     command = "SetAVTransportURI"
     arguments = (
         f"<CurrentURI>{player_media.uri}</CurrentURI>"
@@ -108,9 +115,16 @@ def get_xml_soap_remove_all_tracks() -> tuple[str, str]:
     return _get_xml(_get_body(command)), _get_soap_action(command)
 
 
-def get_xml_soap_set_next_url(player_media: PlayerMedia) -> tuple[str, str]:
-    """Get UPnP xml and soap for SetNextAVTransportURI."""
-    metadata = create_didl_metadata_str(player_media)
+def get_xml_soap_set_next_url(
+    player_media: PlayerMedia, served_as_file: bool = False
+) -> tuple[str, str]:
+    """
+    Get UPnP xml and soap for SetNextAVTransportURI.
+
+    :param player_media: Media to play next, with the url the player fetches as its uri.
+    :param served_as_file: Whether that url answers requests for a part of the media.
+    """
+    metadata = create_didl_metadata_str(player_media, served_as_file)
     command = "SetNextAVTransportURI"
     arguments = (
         f"<NextURI>{player_media.uri}</NextURI><NextURIMetaData>{metadata}</NextURIMetaData>"
@@ -166,9 +180,19 @@ def get_xml_soap_create_queue() -> tuple[str, str]:
 
 
 # DIDL-LITE
-def create_didl_metadata(media: PlayerMedia, url: str | None = None) -> str:
-    """Create DIDL metadata string from url and PlayerMedia."""
+def create_didl_metadata(
+    media: PlayerMedia, url: str | None = None, served_as_file: bool = False
+) -> str:
+    """
+    Create DIDL metadata string from url and PlayerMedia.
+
+    :param media: The media the metadata describes.
+    :param url: The url the player fetches the media from, when that is not its uri.
+    :param served_as_file: Whether that url answers requests for a part of the media.
+    """
     uri = url or media.uri
+    # the same flag the stream itself answers with
+    dlna_op = "01" if served_as_file else "00"
 
     def escape_metadata(data: str) -> str:
         """Escape didl metadata."""
@@ -199,7 +223,7 @@ def create_didl_metadata(media: PlayerMedia, url: str | None = None) -> str:
             f"<dc:queueItemId>{escape_metadata(uri)}</dc:queueItemId>"
             f"<dc:description>Music Assistant</dc:description>"
             "<upnp:class>object.item.audioItem.audioBroadcast</upnp:class>"
-            f'<res protocolInfo="http-get:*:{mime_type}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000">{escape_metadata(uri)}</res>'
+            f'<res protocolInfo="http-get:*:{mime_type}:DLNA.ORG_OP={dlna_op};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000">{escape_metadata(uri)}</res>'
             "</item>"
             "</DIDL-Lite>"
         )
@@ -229,16 +253,21 @@ def create_didl_metadata(media: PlayerMedia, url: str | None = None) -> str:
         f"<dc:description>Music Assistant</dc:description>"
         f"<upnp:albumArtURI>{escape_metadata(image_url)}</upnp:albumArtURI>"
         "<upnp:class>object.item.audioItem.musicTrack</upnp:class>"
-        f'<res duration="{duration_str}" protocolInfo="http-get:*:{mime_type}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000">{escape_metadata(uri)}</res>'
+        f'<res duration="{duration_str}" protocolInfo="http-get:*:{mime_type}:DLNA.ORG_OP={dlna_op};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000">{escape_metadata(uri)}</res>'
         '<desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">RINCON_AssociatedZPUDN</desc>'
         "</item>"
         "</DIDL-Lite>"
     )
 
 
-def create_didl_metadata_str(media: PlayerMedia) -> str:
-    """Create (xml-escaped) DIDL metadata string from url and PlayerMedia."""
-    return xmlescape(create_didl_metadata(media))
+def create_didl_metadata_str(media: PlayerMedia, served_as_file: bool = False) -> str:
+    """
+    Create (xml-escaped) DIDL metadata string from url and PlayerMedia.
+
+    :param media: The media the metadata describes, with the url the player fetches as its uri.
+    :param served_as_file: Whether that url answers requests for a part of the media.
+    """
+    return xmlescape(create_didl_metadata(media, served_as_file=served_as_file))
 
 
 def search_xml(xml: str, tag: str) -> str | None:
@@ -277,7 +306,9 @@ class AVTransport:
         """Previous."""
         await self._post(*get_xml_soap_previous(), "Previous")
 
-    async def set_url(self, player_media: PlayerMedia, enqueue: bool = False) -> None:
+    async def set_url(
+        self, player_media: PlayerMedia, enqueue: bool = False, served_as_file: bool = False
+    ) -> None:
         """
         Set the url to play, or with enqueue the url to play next.
 
@@ -285,12 +316,13 @@ class AVTransport:
 
         :param player_media: Media to play.
         :param enqueue: Set the next url instead of the current one.
+        :param served_as_file: Whether the url answers requests for a part of the media.
         """
         if enqueue:
-            xml, soap_action = get_xml_soap_set_next_url(player_media)
+            xml, soap_action = get_xml_soap_set_next_url(player_media, served_as_file)
             op_name = "SetNextAVTransportURI"
         else:
-            xml, soap_action = get_xml_soap_set_url(player_media)
+            xml, soap_action = get_xml_soap_set_url(player_media, served_as_file)
             op_name = "SetAVTransportURI"
         LOGGER.debug("AVT %s uri=%s", op_name, player_media.uri)
         await self._post(xml, soap_action, op_name)

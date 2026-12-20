@@ -1,7 +1,7 @@
 {
   "type": "music",
   "domain": "audible",
-  "stage": "stable",
+  "stage": "unmaintained",
   "name": "Audible",
   "description": "Access Audible's extensive audiobook library and podcast catalogue — perfect for spoken-word listening.",
   "codeowners": ["@ztripez"],

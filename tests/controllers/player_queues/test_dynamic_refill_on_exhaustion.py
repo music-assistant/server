@@ -13,6 +13,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.controller import _MAX_LOAD_ATTEMPTS
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
@@ -21,7 +22,7 @@ def _controller(
     *, is_dynamic: bool
 ) -> tuple[PlayerQueuesController, PlayerQueueData, AsyncMock, AsyncMock]:
     """Build a bare controller whose only queue item fails to load."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=1)
     queue.is_dynamic = is_dynamic
     queue.current_index = 0
@@ -67,7 +68,7 @@ def _controller(
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     # the queue's player is not in a group
-    ctrl.mass.players._resolve_playback_owner = Mock(side_effect=lambda player: player)
+    ctrl.mass.players.get_playback_owner = Mock(side_effect=lambda player: player)
     ctrl.mass.players.play_media = AsyncMock()
     ctrl.logger = MagicMock()
     return ctrl, queue_data, fill_mock, stop_mock

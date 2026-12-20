@@ -49,7 +49,7 @@ def installed_provider(
     :param entry: The provider in the kept copy of the index.
     :param own_entry: The provider in the index of this server's channel.
     :param decision: Whether it loads, None when it was not decided.
-    :param update: The version the kept copy of the index offers to change to, if any.
+    :param update: The version an update of it installs, None when there is no update.
     :param error: Why it does not load, as its settings entries show it.
     """
     latest = own_entry.latest if own_entry is not None else None
@@ -83,10 +83,13 @@ def installed_provider(
         state=state,
         installed_version=installed.version,
         latest_version=latest,
+        update_version=update,
         pending_version=installed.pending_version,
         failed_version=installed.failed_version,
         added=entry.added if entry is not None else None,
         released=release.released if release is not None else None,
+        release_url=own_entry.release_url(latest) if own_entry is not None else None,
+        release_notes=own_entry.notes if own_entry is not None and update == latest else None,
         reason=reason,
         reason_url=reason_url,
         error=error,
@@ -159,6 +162,7 @@ def available_provider(
         latest_version=latest,
         added=entry.added,
         released=entry.versions[latest].released,
+        release_url=entry.release_url(latest),
         reason=entry.reason,
         reason_url=entry.reason_url,
     )

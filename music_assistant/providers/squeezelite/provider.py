@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from aiohttp import web
 from aioslimproto.models import EventType as SlimEventType
@@ -22,11 +22,12 @@ from .constants import (
     CONF_CLI_JSON_PORT,
     CONF_CLI_TELNET_PORT,
     CONF_DISCOVERY,
+    CONF_STORED_POWER,
     CONF_STORED_VOLUME,
     DEFAULT_PLAYER_VOLUME,
     DEFAULT_SLIMPROTO_PORT,
 )
-from .player import SqueezelitePlayer
+from .player import SqueezelitePlayer, is_protocol_only_device
 from .sendspin_bridge import BRIDGE_STREAM_PATH, SendspinBridgeManager
 
 if TYPE_CHECKING:
@@ -34,12 +35,14 @@ if TYPE_CHECKING:
 
     from aiosendspin.clock import Clock
     from aioslimproto.cli import SlimCLICommand
+    from aioslimproto.client import SlimClient
     from music_assistant_models.event import MassEvent
 
 
 class SqueezelitePlayerProvider(PlayerProvider):
     """Player provider for players using slimproto (like Squeezelite)."""
 
+    protocol_priority: ClassVar[int | None] = 20
     reload_on_streams_network_change = True
     slimproto: SlimServer | None = None
     # the clock every server time of slimproto is on: the one Sendspin runs on
@@ -110,6 +113,7 @@ class SqueezelitePlayerProvider(PlayerProvider):
             cli_command_handler=self._handle_cli_command,
             clock=self._server_time,
             initial_volume=self._get_initial_volume,
+            initial_power=self._get_initial_power,
         )
 
     async def loaded_in_mass(self) -> None:
@@ -177,9 +181,22 @@ class SqueezelitePlayerProvider(PlayerProvider):
         return mass_player.name if mass_player else None
 
     def _lookup_elapsed(self, player_id: str) -> float | None:
-        """Return the position in the track of a player as its Sendspin bridge has it, else None."""
+        """Return a player's position in the track from its Sendspin bridge or queue, else None."""
         bridge = self.bridge_manager.get_bridge(player_id)
-        return bridge.position_in_track if bridge else None
+        if bridge and (position := bridge.position_in_track) is not None:
+            return position
+        slimclient = self.slimproto.get_player(player_id) if self.slimproto else None
+        media = slimclient.current_media if slimclient else None
+        if media and (source_id := media.metadata.get("source_id")):
+            queue = self.mass.player_queues.get(cast("str", source_id))
+            # the end of the previous track can still play while the queue is on the next one
+            if (
+                queue
+                and queue.current_item
+                and queue.current_item.queue_item_id == media.metadata.get("queue_item_id")
+            ):
+                return queue.corrected_elapsed_time
+        return None
 
     async def _validate_all_ports(
         self, control_port: int, telnet_port: int | None, json_port: int | None
@@ -274,7 +291,8 @@ class SqueezelitePlayerProvider(PlayerProvider):
 
         A stop from a protocol-only device stops only that device, which then leaves the
         Sendspin session of its bridge. A client that plays for its Sendspin bridge acts on
-        the player that leads its Sendspin group.
+        the player that leads its Sendspin group. A level a device that has its volume on
+        its own protocol tells itself is taken over, and nothing is sent back.
 
         :param command: The CLI command as received from the client.
         :raises NotImplementedError: For any other command, an unknown player and a stop
@@ -303,6 +321,19 @@ class SqueezelitePlayerProvider(PlayerProvider):
                 # otherwise put its stream right back
                 self.bridge_manager.stop_streaming(protocol.protocol_id)
                 raise NotImplementedError
+            case ("mixer", "volume"):
+                level = command.args[1] if len(command.args) > 1 else None
+                # a device that has its volume on its own protocol tells every change of
+                # level here: a volume command in answer makes it read the level back,
+                # which undoes a change made in between
+                squeezelite_player = cast("SqueezelitePlayer", protocol)
+                if (
+                    isinstance(level, int)
+                    and level >= 0
+                    and squeezelite_player.take_reported_volume(level, command.sender_address)
+                ):
+                    return
+                raise NotImplementedError
             case _:
                 raise NotImplementedError
         player_id = (
@@ -330,3 +361,16 @@ class SqueezelitePlayerProvider(PlayerProvider):
             key=player_id, provider=self.instance_id, category=CACHE_CATEGORY_PREV_STATE
         )
         return cast("int", last_state[1]) if last_state else DEFAULT_PLAYER_VOLUME
+
+    async def _get_initial_power(self, client: SlimClient) -> bool | None:
+        """
+        Return the power state a slimproto player starts in on connect, None for the default (off).
+
+        A player that was on, or is new, starts on; one that was switched off stays off.
+
+        :param client: The connecting client, with its player id and device model known.
+        """
+        if is_protocol_only_device(client.device_model):
+            # audio protocols are powered on with the stream (see SqueezelitePlayer)
+            return None
+        return self.mass.config.get_protocol_value(client.player_id, CONF_STORED_POWER, True)

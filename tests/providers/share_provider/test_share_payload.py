@@ -109,6 +109,16 @@ async def test_build_track_payload_includes_duration_for_core_matching() -> None
     assert payload.duration == 218
 
 
+@pytest.mark.parametrize(("duration", "shared"), [(218, 218), (218.0, 218), (218.6, 219)])
+async def test_build_track_payload_holds_whole_seconds(duration: float, shared: int) -> None:
+    """A share holds a whole duration as it is, one with a fraction as the nearest second."""
+    payload = await _provider()._build_payload(_track(item_id="track", duration=duration))
+
+    assert payload.duration == shared
+    assert type(payload.duration) is int
+    assert SharePayload.from_base64(payload.to_base64()).duration == shared
+
+
 async def test_track_payload_preserves_separate_artist_credits() -> None:
     """New individual-track shares preserve structured credits for Core matching."""
     provider = _provider()

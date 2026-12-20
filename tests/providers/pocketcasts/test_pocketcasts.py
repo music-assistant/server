@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import ProviderUnavailableError, RetriesExhausted
-from music_assistant_models.media_items import PodcastEpisode
+from music_assistant_models.media_items import BrowseFolder, PodcastEpisode
 
-from music_assistant.providers.pocketcasts import PocketCastsProvider
+from music_assistant.providers.pocketcasts import SPECIAL_FOLDERS, PocketCastsProvider
 from music_assistant.providers.pocketcasts.api_client import PocketCastsClient
 from tests.common import use_real_create_task
 
@@ -130,6 +130,44 @@ async def test_sync_reports_resume_position(
 
     assert episodes[0].fully_played is False
     assert episodes[0].resume_position_ms == 300000
+
+
+async def test_listening_status_is_fetched_once_per_pass(
+    provider: PocketCastsProvider, client: AsyncMock
+) -> None:
+    """Listing podcasts back to back shares the account-wide status, and a save asks again."""
+    stored: dict[str, Any] = {}
+
+    async def get_with_freshness(key: str, **_kwargs: Any) -> tuple[Any, bool, bool]:
+        return (stored[key], True, True) if key in stored else (None, False, False)
+
+    async def store(key: str, data: Any, **_kwargs: Any) -> None:
+        stored[key] = data
+
+    async def drop(key: str, **_kwargs: Any) -> None:
+        stored.pop(key, None)
+
+    client.get_podcast_episodes.return_value = ("Podcast One", [_feed_episode(duration=1000)])
+    client.get_in_progress_episodes.return_value = []
+    client.get_history.return_value = []
+    cache = provider.mass.cache
+    with (
+        patch.object(cache, "get_with_freshness", get_with_freshness),
+        patch.object(cache, "set", store),
+        patch.object(cache, "delete", drop),
+    ):
+        episodes = [episode async for episode in provider.get_podcast_episodes("podcast-1")]
+        _ = [episode async for episode in provider.get_podcast_episodes("podcast-2")]
+        await provider.get_resume_position("podcast-1:episode-1", MediaType.PODCAST_EPISODE)
+        assert client.get_in_progress_episodes.await_count == 1
+        assert client.get_history.await_count == 1
+
+        await provider.on_played(
+            MediaType.PODCAST_EPISODE, "podcast-1:episode-1", False, 300, episodes[0]
+        )
+        _ = [episode async for episode in provider.get_podcast_episodes("podcast-1")]
+        assert client.get_in_progress_episodes.await_count == 2
+        assert client.get_history.await_count == 2
 
 
 async def test_get_podcast_episode_handles_null_fields(
@@ -348,6 +386,19 @@ async def test_single_episode_names_its_podcast(
     episode = await provider.get_podcast_episode("podcast-1:episode-1")
 
     assert episode.podcast.name == "Podcast One"
+
+
+async def test_special_folders_are_playable(
+    provider: PocketCastsProvider, client: AsyncMock
+) -> None:
+    """The special folders at the root, such as Up Next, can be played as a whole."""
+    client.get_subscribed_podcasts.return_value = []
+
+    items = await provider.browse("pocketcasts://")
+
+    folders = [item for item in items if isinstance(item, BrowseFolder)]
+    assert [folder.item_id for folder in folders] == list(SPECIAL_FOLDERS)
+    assert all(folder.is_playable for folder in folders)
 
 
 async def test_special_folder_episodes_name_their_podcast(

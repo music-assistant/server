@@ -16,13 +16,13 @@ from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.constants import CONF_PAUSE_TIMEOUT
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players.controller import PlayerController
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos.const import SOURCE_AIRPLAY, SOURCE_MUSIC_ASSISTANT
-from music_assistant.providers.sonos.player import SonosPlayer
-from tests.common import MockProvider, mock_player_mass
+from music_assistant.providers.sonos.player import SUPPORTED_FEATURES, SonosPlayer
+from tests.common import MockProvider, bare_queue_controller, bind_queue_id, mock_player_mass
 
 if TYPE_CHECKING:
     from aiosonos.api.models import (
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 # the speakers' own protocol ids, which their groups report
 SPEAKER = "RINCON_F0F6C1CC8D0401400"
 MEMBER = "RINCON_F0F6C1CC8D0501400"
-# the players of the speakers, with ids of their own: the ids of their queues
+# the players of the speakers, with ids of their own
 SPEAKER_PLAYER = "pl_speaker"
 MEMBER_PLAYER = "pl_member"
 OUR_SESSION = "session-ours"
@@ -45,10 +45,17 @@ OUR_SESSION = "session-ours"
 def _mass() -> MagicMock:
     """Return a mocked mass with the real players controller and a bare queues controller."""
     mass = mock_player_mass()
-    mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
+    mass.config.get_raw_core_config_value = MagicMock(
+        side_effect=lambda _domain, key, default=None: (
+            default if key == CONF_PAUSE_TIMEOUT else "GLOBAL"
+        )
+    )
     mass.streams.get_announcement_duration = AsyncMock(return_value=3)
+    # a speaker as it comes gets no track as a file
+    mass.streams.serves_in_parts = MagicMock(return_value=False)
+    mass.streams.pauses_in_place = MagicMock(return_value=False)
     mass.players = PlayerController(mass)
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.mass = mass
     queues.logger = MagicMock()
     queues._queue_data = {}
@@ -109,6 +116,8 @@ def _speaker(
     player.connected = True
     player._attr_available = True
     player._attr_powered = True
+    # the load the item ids in _report were served under
+    player.cloud_queue_item_generation = 1
     owner = Player(
         mass,
         player_id,
@@ -119,11 +128,12 @@ def _speaker(
     owner.add_protocol(player, ProtocolRole.NATIVE)
     player.set_player(owner)
     owner.set_initialized()
+    queue_id = bind_queue_id(mass.player_queues, player_id)
     queue = PlayerQueue(
-        queue_id=player_id, active=False, display_name=player_id, available=True, items=1
+        queue_id=queue_id, active=False, display_name=player_id, available=True, items=1
     )
-    item = QueueItem(queue_id=player_id, queue_item_id="abc", name="Shout", duration=200)
-    mass.player_queues._queue_data[player_id] = PlayerQueueData(queue=queue, items=[item])
+    item = QueueItem(queue_id=queue_id, queue_item_id="abc", name="Shout", duration=200)
+    mass.player_queues._queue_data[queue_id] = PlayerQueueData(queue=queue, items=[item])
     return player
 
 
@@ -133,7 +143,12 @@ def _session_api(player: SonosPlayer) -> MagicMock:
     return cast("MagicMock", client.api.playback_session)
 
 
-def _cloud_queue_container(queue_id: str = SPEAKER_PLAYER) -> dict[str, Any]:
+def _queue_id(mass: MagicMock, player_id: str = SPEAKER_PLAYER) -> str:
+    """Return the id of the queue of a speaker's player."""
+    return cast("str", mass.player_queues.queue_id_for(player_id))
+
+
+def _cloud_queue_container(queue_id: str) -> dict[str, Any]:
     """Return the container a speaker reports for a Music Assistant cloud queue."""
     return {
         "type": "trackList",
@@ -143,13 +158,13 @@ def _cloud_queue_container(queue_id: str = SPEAKER_PLAYER) -> dict[str, Any]:
     }
 
 
-def _stream_container() -> dict[str, Any]:
+def _stream_container(queue_id: str) -> dict[str, Any]:
     """Return the container a speaker reports for a Music Assistant queue played as one stream."""
     return {
         "type": "track",
         "name": "Shout",
         "service": {"name": "Music Assistant", "id": "mass"},
-        "id": {"objectId": f"mass:{SPEAKER_PLAYER}:abc"},
+        "id": {"objectId": f"mass:{queue_id}:abc"},
     }
 
 
@@ -162,6 +177,7 @@ def _report(
     group: SonosGroup,
     container: dict[str, Any],
     state: SonosPlayBackState = SonosPlayBackState.PLAYBACK_STATE_PLAYING,
+    item_id: str = "abc@1",
 ) -> None:
     """Let the speaker report what its group plays, through the library's event handlers."""
     group._handle_playback_status_update(
@@ -178,7 +194,7 @@ def _report(
     group._handle_metadata_status_update(
         cast(
             "MetadataStatus",
-            {"container": container, "currentItem": {"id": "abc@1", "track": {"name": "Shout"}}},
+            {"container": container, "currentItem": {"id": item_id, "track": {"name": "Shout"}}},
         )
     )
 
@@ -189,7 +205,9 @@ def _update(mass: MagicMock, *players: SonosPlayer) -> PlayerQueue:
         player.on_player_event(None)
     for player in players:
         mass.player_queues.on_player_update(_player(player), {})
-    return cast("PlayerQueue", mass.player_queues.get(_player(players[0]).player_id))
+    return cast(
+        "PlayerQueue", mass.player_queues.get(_queue_id(mass, _player(players[0]).player_id))
+    )
 
 
 def _player(protocol: SonosPlayer) -> Player:
@@ -198,12 +216,12 @@ def _player(protocol: SonosPlayer) -> Player:
     return protocol.player
 
 
-def _queue_media() -> PlayerMedia:
+def _queue_media(queue_id: str) -> PlayerMedia:
     """Return the media of the first item of a queue, as the queue controller hands it out."""
     return PlayerMedia(
         uri="library://track/1",
         media_type=MediaType.TRACK,
-        source_id=SPEAKER_PLAYER,
+        source_id=queue_id,
         queue_item_id="abc",
         queue_session_id="queue-session",
     )
@@ -228,7 +246,9 @@ async def _play(player: SonosPlayer, media: PlayerMedia, on_load: Callable[[], N
 
     group.play_cloud_queue = AsyncMock(side_effect=_load)  # type: ignore[method-assign]
     group.play_stream_url = AsyncMock(side_effect=_load)  # type: ignore[method-assign]
-    stream_url = "http://192.168.1.20:8097/flow/queue-session/RINCON/abc/RINCON.flac"
+    # the stream controller hands out one compressed stream in flow mode, a track otherwise
+    route = "flow/queue-session/RINCON/abc/RINCON.mp3" if player.flow_mode else "single/abc.wav"
+    stream_url = f"http://192.168.1.20:8097/{route}"
     cast("MagicMock", player.mass).streams.resolve_stream_url = AsyncMock(return_value=stream_url)
     await player.play_media(media)
 
@@ -250,9 +270,9 @@ def _evicted(player: SonosPlayer) -> None:
     player._on_session_error(SessionErrorEvent(SonosEventType.SESSION_ERROR, group.id, body))
 
 
-@pytest.mark.parametrize("container", [_cloud_queue_container(), _stream_container()])
+@pytest.mark.parametrize("container", [_cloud_queue_container, _stream_container])
 async def test_a_shutdown_leaves_a_session_we_did_not_start_playing(
-    container: dict[str, Any],
+    container: Callable[[str], dict[str, Any]],
 ) -> None:
     """
     Test a speaker playing a session we did not start reads as a source of its own.
@@ -264,7 +284,7 @@ async def test_a_shutdown_leaves_a_session_we_did_not_start_playing(
     player = _speaker(mass)
     group = player.client.player.group
     assert group is not None
-    _report(group, container)
+    _report(group, container(_queue_id(mass)))
 
     queue = _update(mass, player)
     await mass.player_queues.close()
@@ -283,19 +303,20 @@ async def test_a_shutdown_still_stops_our_own_queue(flow_mode: bool) -> None:
     """Test the queue we play on a speaker is stopped at shutdown, by leaving our session."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = player.client.player.group
     assert group is not None
-    container = _stream_container() if flow_mode else _cloud_queue_container()
+    container = _stream_container(queue_id) if flow_mode else _cloud_queue_container(queue_id)
     with _flow_mode(flow_mode):
-        await _play(player, _queue_media(), lambda: None)
+        await _play(player, _queue_media(queue_id), lambda: None)
     # the stream session the queue controller opens when it starts the queue
-    mass.player_queues._queue_data[SPEAKER_PLAYER].session_id = "queue-session"
+    mass.player_queues._queue_data[queue_id].session_id = "queue-session"
     _report(group, container)
 
     queue = _update(mass, player)
     await mass.player_queues.close()
 
-    assert _player(player).active_source == SPEAKER_PLAYER
+    assert _player(player).active_source == queue_id
     assert queue.active is True
     _session_api(player).leave_session.assert_awaited_once_with(OUR_SESSION)
     _session_api(player).create_session.assert_not_awaited()
@@ -305,9 +326,10 @@ def test_a_session_we_did_not_start_is_listed_as_a_source() -> None:
     """Test another server's session gets a passive entry and no item of our queue."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = player.client.player.group
     assert group is not None
-    _report(group, _cloud_queue_container())
+    _report(group, _cloud_queue_container(queue_id))
 
     player.on_player_event(None)
 
@@ -324,14 +346,15 @@ def test_our_own_queue_stays_our_queue(flow_mode: bool) -> None:
     """Test a speaker playing the queue we loaded, cloud queue or stream, plays our queue."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = player.client.player.group
     assert group is not None
     group.active_session_id = OUR_SESSION
     if flow_mode:
-        player._flow_queue_id = SPEAKER_PLAYER
+        player._flow_queue_id = queue_id
     else:
-        player.cloud_queue_id = SPEAKER_PLAYER
-    _report(group, _stream_container() if flow_mode else _cloud_queue_container())
+        player.cloud_queue_id = queue_id
+    _report(group, _stream_container(queue_id) if flow_mode else _cloud_queue_container(queue_id))
 
     queue = _update(mass, player)
 
@@ -346,10 +369,11 @@ def test_our_queue_stays_ours_when_the_library_lost_track_of_its_session() -> No
     """Test a reconnect, which drops the library's session, does not hand our queue away."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = player.client.player.group
     assert group is not None
-    player.cloud_queue_id = SPEAKER_PLAYER
-    _report(group, _cloud_queue_container())
+    player.cloud_queue_id = queue_id
+    _report(group, _cloud_queue_container(queue_id))
 
     queue = _update(mass, player)
 
@@ -361,11 +385,12 @@ def test_a_paused_session_of_ours_stays_ours() -> None:
     """Test our paused queue is still ours, reported idle like a session we stopped."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = player.client.player.group
     assert group is not None
     group.active_session_id = OUR_SESSION
-    player.cloud_queue_id = SPEAKER_PLAYER
-    _report(group, _cloud_queue_container(), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
+    player.cloud_queue_id = queue_id
+    _report(group, _cloud_queue_container(queue_id), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
 
     queue = _update(mass, player)
 
@@ -379,20 +404,23 @@ async def test_our_queue_is_ours_while_the_speaker_loads_it(flow_mode: bool) -> 
     """Test the speaker reporting a Music Assistant session while our play is still loading."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = player.client.player.group
     assert group is not None
-    _report(group, _cloud_queue_container())
+    _report(group, _cloud_queue_container(queue_id))
     player.on_player_event(None)
     assert player._attr_active_source == SOURCE_MUSIC_ASSISTANT
     sources_while_loading: list[str | None] = []
 
     def _report_while_loading() -> None:
-        _report(group, _stream_container() if flow_mode else _cloud_queue_container())
+        _report(
+            group, _stream_container(queue_id) if flow_mode else _cloud_queue_container(queue_id)
+        )
         player.on_player_event(None)
         sources_while_loading.append(player._attr_active_source)
 
     with _flow_mode(flow_mode):
-        await _play(player, _queue_media(), _report_while_loading)
+        await _play(player, _queue_media(queue_id), _report_while_loading)
 
     assert sources_while_loading == [None]
 
@@ -424,17 +452,18 @@ async def test_a_session_that_took_ours_over_is_not_our_queue() -> None:
     """Test another server taking the speaker over ends our queue there."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = player.client.player.group
     assert group is not None
     with _flow_mode(False):
-        await _play(player, _queue_media(), lambda: None)
-    mass.player_queues._queue_data[SPEAKER_PLAYER].session_id = "queue-session"
-    _report(group, _cloud_queue_container())
+        await _play(player, _queue_media(queue_id), lambda: None)
+    mass.player_queues._queue_data[queue_id].session_id = "queue-session"
+    _report(group, _cloud_queue_container(queue_id))
     assert _update(mass, player).state == PlaybackState.PLAYING
 
     _evicted(player)
     # the other server's queue for this speaker carries the same queue id
-    _report(group, _cloud_queue_container())
+    _report(group, _cloud_queue_container(queue_id))
     queue = _update(mass, player)
 
     assert _player(player).active_source == SOURCE_MUSIC_ASSISTANT
@@ -443,27 +472,28 @@ async def test_a_session_that_took_ours_over_is_not_our_queue() -> None:
 
 
 @pytest.mark.parametrize(
-    ("session_id", "queue_id", "expected"),
+    ("session_id", "plays_our_queue", "expected"),
     [
-        (OUR_SESSION, SPEAKER_PLAYER, None),
+        (OUR_SESSION, True, None),
         # the coordinator's connection dropped and came back
-        (None, SPEAKER_PLAYER, None),
-        (None, None, SOURCE_MUSIC_ASSISTANT),
+        (None, True, None),
+        (None, False, SOURCE_MUSIC_ASSISTANT),
     ],
 )
 def test_a_group_member_follows_whose_session_its_coordinator_plays(
-    session_id: str | None, queue_id: str | None, expected: str | None
+    session_id: str | None, plays_our_queue: bool, expected: str | None
 ) -> None:
     """Test the members of a group read the session as their coordinator does."""
     mass = _mass()
     leader = _speaker(mass)
+    queue_id = _queue_id(mass)
     member = _speaker(mass, MEMBER, MEMBER_PLAYER, leader=SPEAKER)
     cast("MagicMock", leader.client).player.group_members = [SPEAKER, MEMBER]
     group = leader.client.player.group
     assert group is not None
     group.active_session_id = session_id
-    leader.cloud_queue_id = queue_id
-    _report(group, _cloud_queue_container())
+    leader.cloud_queue_id = queue_id if plays_our_queue else None
+    _report(group, _cloud_queue_container(queue_id))
 
     _update(mass, leader, member)
 
@@ -475,16 +505,17 @@ def test_our_queue_over_airplay_is_still_our_queue() -> None:
     """Test our queue streamed to the speaker's AirPlay input, as by a Sendspin bridge too."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = player.client.player.group
     assert group is not None
-    _player(player).set_active_mass_source(SPEAKER_PLAYER)
+    _player(player).set_active_mass_source(queue_id)
     _player(player).set_active_output_protocol("airplay_protocol_player")
     _report(group, _airplay_container())
 
     queue = _update(mass, player)
 
     assert player._attr_active_source == SOURCE_AIRPLAY
-    assert _player(player).active_source == SPEAKER_PLAYER
+    assert _player(player).active_source == queue_id
     assert queue.active is True
     assert queue.state == PlaybackState.PLAYING
 
@@ -493,11 +524,12 @@ async def _play_our_queue(mass: MagicMock, player: SonosPlayer) -> SonosGroup:
     """Start our queue on the speaker as the controllers would, and let the speaker report it."""
     group = player.client.player.group
     assert group is not None
-    _player(player).set_active_mass_source(_player(player).player_id)
+    queue_id = _queue_id(mass, _player(player).player_id)
+    _player(player).set_active_mass_source(queue_id)
     with _flow_mode(False):
-        await _play(player, _queue_media(), lambda: None)
-    mass.player_queues._queue_data[_player(player).player_id].session_id = "queue-session"
-    _report(group, _cloud_queue_container())
+        await _play(player, _queue_media(queue_id), lambda: None)
+    mass.player_queues._queue_data[queue_id].session_id = "queue-session"
+    _report(group, _cloud_queue_container(queue_id))
     return group
 
 
@@ -516,45 +548,138 @@ async def test_play_after_we_stopped_our_queue_resumes_it(
     """Test the session we left on the speaker hands play back to our queue."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = await _play_our_queue(mass, player)
     _update(mass, player)
     await getattr(mass.players, command)(SPEAKER_PLAYER)
     _session_api(player).leave_session.assert_awaited_once_with(OUR_SESSION)
     # the speaker keeps showing what our session played
-    _report(group, _cloud_queue_container(), reported)
+    _report(group, _cloud_queue_container(queue_id), reported)
     queue = _update(mass, player)
     resume = AsyncMock()
     mass.player_queues.resume = resume
 
     await mass.players.cmd_play(SPEAKER_PLAYER)
 
-    assert _player(player).playback_state == PlaybackState.IDLE
-    assert _player(player).active_source == SPEAKER_PLAYER
+    # a pause shows until the queue plays on or the pause timeout passes
+    assert _player(player).playback_state == (
+        PlaybackState.PAUSED if command == "cmd_pause" else PlaybackState.IDLE
+    )
+    assert _player(player).active_source == queue_id
     assert queue.active is True
     # the pause, next, previous and seek commands go to the same queue
     assert mass.players.get_active_queue(_player(player)) is queue
-    resume.assert_awaited_once_with(SPEAKER_PLAYER)
+    resume.assert_awaited_once_with(queue_id)
     cast("MagicMock", player.client).api.playback.play.assert_not_awaited()
+
+
+async def _play_a_file(mass: MagicMock, player: SonosPlayer) -> SonosGroup:
+    """Start our queue on a speaker that gets its tracks as a file, and let it play."""
+    mass.streams.serves_in_parts.return_value = True
+    mass.streams.pauses_in_place.return_value = True
+    group = await _play_our_queue(mass, player)
+    _update(mass, player)
+    return group
+
+
+async def test_a_speaker_paused_in_a_file_reads_as_paused_and_plays_on() -> None:
+    """Test a pause in a track the speaker gets as a file is a pause, which play ends."""
+    mass = _mass()
+    player = _speaker(mass)
+    queue_id = _queue_id(mass)
+    # what a speaker can do is collected at its setup, which this speaker did not run
+    player._attr_supported_features = set(SUPPORTED_FEATURES)
+    group = await _play_a_file(mass, player)
+    resume = AsyncMock()
+    mass.player_queues.resume = resume
+
+    # paused on the speaker itself, in the Sonos app or by Music Assistant
+    _report(
+        group,
+        _cloud_queue_container(queue_id),
+        SonosPlayBackState.PLAYBACK_STATE_PAUSED,
+        player.wire_item_id("abc") or "",
+    )
+    queue = _update(mass, player)
+
+    assert _player(player).playback_state == PlaybackState.PAUSED
+    assert queue.active is True
+    assert queue.state == PlaybackState.PAUSED
+    # the queue stops a pause that outlasts the pause timeout
+    assert f"watch_pause_{queue_id}" in [
+        call.kwargs.get("task_id") for call in mass.create_task.call_args_list
+    ]
+
+    await mass.players.cmd_play(SPEAKER_PLAYER)
+
+    cast("MagicMock", player.client).api.playback.play.assert_awaited_once()
+    resume.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reported", ["during the stop", "after the stop"])
+async def test_a_speaker_stopped_in_a_file_reads_as_idle(reported: str) -> None:
+    """Test a stop is no pause, though the speaker reports it as one in the file it played."""
+    mass = _mass()
+    player = _speaker(mass)
+    queue_id = _queue_id(mass)
+    group = await _play_a_file(mass, player)
+    states: list[PlaybackState | None] = []
+
+    def _report_paused(*_args: object) -> None:
+        _report(group, _cloud_queue_container(queue_id), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
+        _update(mass, player)
+        states.append(_player(player).playback_state)
+
+    if reported == "during the stop":
+        _session_api(player).leave_session.side_effect = _report_paused
+    await mass.players.cmd_stop(SPEAKER_PLAYER)
+    if reported == "after the stop":
+        _report_paused()
+
+    assert states == [PlaybackState.IDLE]
+    assert _player(player).playback_state == PlaybackState.IDLE
+
+
+async def test_a_stop_ends_a_pause_in_a_file_without_a_report_of_the_speaker() -> None:
+    """Test a paused speaker is idle once stopped: it reports nothing new for the stop."""
+    mass = _mass()
+    player = _speaker(mass)
+    queue_id = _queue_id(mass)
+    group = await _play_a_file(mass, player)
+    _report(
+        group,
+        _cloud_queue_container(queue_id),
+        SonosPlayBackState.PLAYBACK_STATE_PAUSED,
+        player.wire_item_id("abc") or "",
+    )
+    _update(mass, player)
+    assert _player(player).playback_state == PlaybackState.PAUSED
+
+    await mass.players.cmd_stop(SPEAKER_PLAYER)
+
+    _session_api(player).leave_session.assert_awaited_once_with(OUR_SESSION)
+    assert _player(player).playback_state == PlaybackState.IDLE
 
 
 async def test_play_on_a_member_after_its_group_stopped_resumes_the_queue() -> None:
     """Test a member of a group we stopped hands play to the coordinator's queue."""
     mass = _mass()
     leader = _speaker(mass)
+    queue_id = _queue_id(mass)
     member = _speaker(mass, MEMBER, MEMBER_PLAYER, leader=SPEAKER)
     cast("MagicMock", leader.client).player.group_members = [SPEAKER, MEMBER]
     group = await _play_our_queue(mass, leader)
     _update(mass, leader, member)
     await mass.players.cmd_stop(MEMBER_PLAYER)
     _session_api(leader).leave_session.assert_awaited_once_with(OUR_SESSION)
-    _report(group, _cloud_queue_container(), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
+    _report(group, _cloud_queue_container(queue_id), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
     _update(mass, leader, member)
     resume = AsyncMock()
     mass.player_queues.resume = resume
 
     await mass.players.cmd_play(MEMBER_PLAYER)
 
-    resume.assert_awaited_once_with(SPEAKER_PLAYER)
+    resume.assert_awaited_once_with(queue_id)
     cast("MagicMock", leader.client).api.playback.play.assert_not_awaited()
 
 
@@ -562,9 +687,10 @@ async def test_play_after_our_queue_ran_out_resumes_it() -> None:
     """Test a queue that ended by itself is still ours to start again."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = await _play_our_queue(mass, player)
     _update(mass, player)
-    _report(group, _cloud_queue_container(), SonosPlayBackState.PLAYBACK_STATE_IDLE)
+    _report(group, _cloud_queue_container(queue_id), SonosPlayBackState.PLAYBACK_STATE_IDLE)
     queue = _update(mass, player)
     resume = AsyncMock()
     mass.player_queues.resume = resume
@@ -573,20 +699,21 @@ async def test_play_after_our_queue_ran_out_resumes_it() -> None:
 
     assert player._attr_active_source is None
     assert queue.active is True
-    resume.assert_awaited_once_with(SPEAKER_PLAYER)
+    resume.assert_awaited_once_with(queue_id)
 
 
 async def test_a_session_started_after_we_stopped_ours_is_not_ours() -> None:
     """Test another server playing after we stopped our queue is not taken for our queue."""
     mass = _mass()
     player = _speaker(mass)
+    queue_id = _queue_id(mass)
     group = await _play_our_queue(mass, player)
     _update(mass, player)
     await mass.players.cmd_stop(SPEAKER_PLAYER)
-    _report(group, _cloud_queue_container(), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
+    _report(group, _cloud_queue_container(queue_id), SonosPlayBackState.PLAYBACK_STATE_PAUSED)
     _update(mass, player)
 
-    _report(group, _cloud_queue_container())
+    _report(group, _cloud_queue_container(queue_id))
     queue = _update(mass, player)
     await mass.player_queues.close()
 

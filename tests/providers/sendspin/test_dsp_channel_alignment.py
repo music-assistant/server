@@ -30,6 +30,7 @@ from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
     _PipelineConfig,
 )
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -143,10 +144,11 @@ class _SessionHarness:
 
         player = MagicMock(protocol_id=LEADER_ID)
         player.mass.streams.get_stream = MagicMock(side_effect=lambda *_a, **_k: self._source())
+        use_queue_id_binding(player.mass.player_queues)
         self.session = SendspinPlaybackSession(player)
         session = self.session
         monkeypatch.setattr(playback, "import_module_in_thread", AsyncMock())
-        monkeypatch.setattr(session, "_get_start_streamdetails", MagicMock(return_value=None))
+        monkeypatch.setattr(session, "_get_item_streamdetails", MagicMock(return_value=None))
         monkeypatch.setattr(session, "_follow_session_sample_rate", AsyncMock())
         monkeypatch.setattr(
             session,

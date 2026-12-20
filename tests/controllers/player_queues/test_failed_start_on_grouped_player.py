@@ -39,21 +39,27 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
-import music_assistant.controllers.player_queues.stream_feeder as feeder_mod
+import music_assistant.controllers.player_queues.stream_slots as slots_mod
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import (
     MusicProvider,
     ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
 from music_assistant.models.player import Player, PlayerMedia
-from tests.common import MockProtocol, MockProvider, attach_mock, grouping_player_controller
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    attach_mock,
+    bare_queue_controller,
+    grouping_player_controller,
+)
 
 INSTANCE = "svc--one"
 PCM = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16)
@@ -183,7 +189,7 @@ class _Setup:
     def owner_of(self, player_id: str) -> str:
         """Return the id of the player that owns the given player's playback."""
         player = self.players._players[player_id]
-        return self.players._resolve_playback_owner(player).player_id
+        return self.players.get_playback_owner(player).player_id
 
     def refresh(self) -> None:
         """Derive every player's state again, the owner first."""
@@ -307,15 +313,13 @@ class _Setup:
         audio = StreamsAudio(self.mass)
         audio.get_stream_details = AsyncMock(side_effect=self._stream_details)  # type: ignore[method-assign]
         audio._get_media_stream = self._source  # type: ignore[method-assign]
-        audio._get_mapping_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
-        audio._has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
-        audio.get_stream_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
-        audio.has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
+        audio._source_selection.get_stream_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
+        audio._source_selection.has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
         return audio
 
     def _queue_controller(self) -> Any:
         """Build the queue controller over the players, with an empty queue for each."""
-        ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        ctrl: Any = bare_queue_controller()
         ctrl.logger = Mock()
         ctrl.mass = self.mass
         ctrl._queue_data = {
@@ -379,8 +383,12 @@ class _Setup:
 def _no_playback_sources() -> Any:
     """Leave out the active playback sources a real server would report."""
     with (
-        patch.object(audio_mod, "playback_sources", AsyncMock(return_value=(None, []))),
-        patch.object(feeder_mod, "visible_playback_sources", Mock(return_value=None)),
+        patch.object(
+            audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
+        ),
+        patch.object(
+            slots_mod, "playback_sources_for", Mock(return_value=PlaybackSources(None, []))
+        ),
     ):
         yield
 

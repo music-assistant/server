@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
@@ -40,6 +41,7 @@ from music_assistant.helpers.throttle_retry import (
     request_priority,
 )
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.provider import Provider
 from tests.common import set_music_source_access
 
 GET_CURRENT_USER = "music_assistant.controllers.music.media.base.get_current_user"
@@ -68,6 +70,7 @@ def _make_prov(
     prov.instance_id = instance_id
     prov.type = prov_type
     prov.supported_features = features or set()
+    prov.browse_group_translation_key = None
     return prov
 
 
@@ -183,6 +186,8 @@ async def test_browse_root_honors_admin_music_sources(mock_get_user: Mock) -> No
     music_b = _make_prov("m_b", ProviderType.MUSIC, {ProviderFeature.BROWSE})
     music_b.domain = "music_b"
     music_b.name = "Music B"
+    for provider in (music_a, music_b):
+        provider.get_browse_root_item = partial(Provider.get_browse_root_item, provider)
     mass.get_providers_supporting_feature.side_effect = lambda feature: (
         [music_a, music_b] if feature == ProviderFeature.BROWSE else []
     )
@@ -299,6 +304,30 @@ async def test_verify_item_uri_denies_provider_the_user_may_not_use(mock_get_use
     with patch.object(MusicController, "get_item", AsyncMock(return_value=Mock())) as get_item:
         assert await controller._handle_verify_item_uri("spotify://track/abc") is False
         get_item.assert_not_awaited()
+
+
+@patch("music_assistant.controllers.music.controller.get_current_user")
+async def test_verify_item_uri_bypasses_filter_for_live_source(mock_get_user: Mock) -> None:
+    """The live source of a plugin is no music source, so a user with limited sources verifies it."""
+    mock_get_user.return_value = _user(USER_A)
+    connect = _make_prov("spotify_connect--CoNnEcT1", ProviderType.PLUGIN)
+    connect.domain = "spotify_connect"
+    controller = MusicController.__new__(MusicController)
+    controller.mass = Mock(providers=[connect])
+    set_music_source_access(
+        controller.mass,
+        {"spotify--TPf9JZ2K": _private(USER_A), "tidal--HidDeN01": _private(USER_B)},
+    )
+    uri = "spotify_connect--CoNnEcT1://audio_source/player_a"
+
+    with patch.object(MusicController, "get_item", AsyncMock(return_value=Mock())) as get_item:
+        assert await controller._handle_verify_item_uri(uri) is True
+        get_item.assert_awaited_once_with(
+            media_type=MediaType.AUDIO_SOURCE,
+            item_id="player_a",
+            provider_instance_id_or_domain="spotify_connect--CoNnEcT1",
+            allow_update_metadata=False,
+        )
 
 
 def _controller_with_sources(

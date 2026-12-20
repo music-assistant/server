@@ -19,6 +19,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 from .test_play_request_timeout import _locked, _with_player_locks
 
@@ -33,7 +34,7 @@ def _controller(
     load_error: MusicAssistantError,
 ) -> tuple[PlayerQueuesController, AsyncMock, AsyncMock]:
     """Build a bare controller whose queue items all fail to load with the given error."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=4)
     queue_data = PlayerQueueData(queue=queue)
     queue_data.items = [
@@ -73,7 +74,7 @@ def _controller(
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
     # the queue's player is not in a group
-    ctrl.mass.players._resolve_playback_owner = Mock(side_effect=lambda player: player)
+    ctrl.mass.players.get_playback_owner = Mock(side_effect=lambda player: player)
     ctrl.logger = MagicMock()
     return ctrl, load_mock, stop_mock
 
@@ -100,7 +101,7 @@ async def test_a_refused_start_lets_go_of_its_player_and_the_group_holding_it(
     ctrl, load_mock, stop_mock = _controller(error)
     players = _with_player_locks(ctrl, {QUEUE_ID: "group"})
     # the queue's player plays along with its group
-    ctrl.mass.players._resolve_playback_owner = Mock(  # type: ignore[method-assign]
+    ctrl.mass.players.get_playback_owner = Mock(  # type: ignore[method-assign]
         return_value=Mock()
     )
     end_session = ctrl._end_session = Mock()  # type: ignore[method-assign]

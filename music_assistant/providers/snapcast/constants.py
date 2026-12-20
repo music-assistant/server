@@ -45,6 +45,7 @@ CONTROL_SOCKET_PATH_TEMPLATE = "/tmp/ma-snapcast-{queue_id}.sock"  # noqa: S108
 
 MASS_STREAM_PREFIX = "Music Assistant - "
 MASS_ANNOUNCEMENT_POSTFIX = " (announcement)"
+MASS_GROUP_POSTFIX = " (group)"
 SNAPWEB_DIR = pathlib.Path(__file__).parent.resolve().joinpath("snapweb")
 CONTROL_SCRIPT = pathlib.Path(__file__).parent.resolve().joinpath("control.py")
 
@@ -59,6 +60,14 @@ DEFAULT_SNAPCAST_FORMAT = AudioFormat(
     bit_depth=16,
     channels=2,
 )
+
+# The codecs of the built-in Snapserver, by the value of its codec setting.
+SNAPSERVER_CODEC_CONTENT_TYPES = {
+    "flac": ContentType.FLAC,
+    "ogg": ContentType.OGG,
+    "opus": ContentType.OPUS,
+    "pcm": ContentType.PCM_S16LE,
+}
 
 DEFAULT_SNAPCAST_PCM_FORMAT = AudioFormat(
     # the format that is used as intermediate pcm stream,

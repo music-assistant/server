@@ -123,6 +123,7 @@ class _World:
         ]
         view = PlayerView(
             player_id=player_id,
+            own_queue_id=player_id,
             name=f"Player {player_id}",
             type=values.pop("type", PlayerType.PLAYER),
             features=values.pop("features", frozenset({PlayerFeature.SET_MEMBERS})),
@@ -671,21 +672,46 @@ def test_a_member_of_another_make_groups_over_a_shared_protocol() -> None:
     assert _decided(world, "s", ("w",))[0] == [("airplay_s", ("airplay_w",), ())]
 
 
-@pytest.mark.parametrize(("order", "native"), [(("w", "b"), ()), (("b", "w"), ("sonos_b",))])
-def test_an_idle_mixed_batch_depends_on_its_order(
-    order: tuple[str, str], native: tuple[str, ...]
-) -> None:
-    """
-    On an idle leader the order of a mixed request decides who groups natively.
-
-    w only has AirPlay: asked first, it takes the group to AirPlay and b follows there;
-    asked second, b has joined natively already.
-    This is a known shortcoming, kept as it was; this test changes when it is fixed.
-    """
+@pytest.mark.parametrize("order", [("w", "b"), ("b", "w")])
+def test_an_idle_mixed_batch_joins_the_protocol_one_member_needs(order: tuple[str, str]) -> None:
+    """On an idle leader b follows w onto AirPlay, whatever the order they are asked in."""
     world = _World()
     _mixed(world)
-    calls, _ = _decided(world, "s", order)
-    assert _members(calls, "sonos_s") == ([(native, ())] if native else [])
+    assert _decided(world, "s", order)[0] == [("airplay_s", ("airplay_w", "airplay_b"), ())]
+
+
+def test_a_native_member_follows_the_protocol_a_later_member_prefers() -> None:
+    """Member b, asked before n whose preferred output takes the group to AirPlay, joins it too."""
+    world = _World()
+    _mixed(world)
+    world.protocol("sonos_n", "n", "sonos", role=ProtocolRole.NATIVE)
+    world.protocol("airplay_n", "n", "airplay")
+    world.player("n", "sonos_n", "airplay_n", preferred_output="airplay_n")
+    world.protocols["sonos_s"] = replace(
+        world.protocols["sonos_s"], can_group_with=frozenset({"sonos_b", "sonos_n"})
+    )
+    world.players["s"] = replace(world.players["s"], can_group_with=frozenset({"b", "n", "w"}))
+    assert _decided(world, "s", ("b", "n"))[0] == [("airplay_s", ("airplay_n", "airplay_b"), ())]
+
+
+def test_the_protocol_a_member_needs_wins_over_another_members_preferred_output() -> None:
+    """
+    The protocol one member needs carries a member that prefers another output.
+
+    y only has Sendspin, so b joins Sendspin too, although b prefers AirPlay and is asked first.
+    """
+    world = _World()
+    world.protocol("sonos_s", "s", "sonos", role=ProtocolRole.NATIVE, can=("sonos_b",))
+    world.protocol("airplay_s", "s", "airplay")
+    world.protocol("sendspin_s", "s", "sendspin")
+    world.player("s", "sonos_s", "airplay_s", "sendspin_s", can_group_with=frozenset({"b", "y"}))
+    world.protocol("sonos_b", "b", "sonos", role=ProtocolRole.NATIVE)
+    world.protocol("airplay_b", "b", "airplay")
+    world.protocol("sendspin_b", "b", "sendspin")
+    world.player("b", "sonos_b", "airplay_b", "sendspin_b", preferred_output="airplay_b")
+    world.protocol("sendspin_y", "y", "sendspin")
+    world.player("y", "sendspin_y")
+    assert _decided(world, "s", ("b", "y"))[0] == [("sendspin_s", ("sendspin_y", "sendspin_b"), ())]
 
 
 @pytest.mark.parametrize("order", [("w", "b"), ("b", "w")])
@@ -707,6 +733,50 @@ def test_a_member_that_prefers_native_grouping_groups_natively() -> None:
     world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
     world.players["b"] = replace(world.players["b"], preferred_output="airplay_b")
     assert _members(_decided(world, "s", ("b",))[0], "sonos_s") == [(("sonos_b",), ())]
+
+
+def test_a_member_that_prefers_native_grouping_joins_the_protocol_the_group_plays_on() -> None:
+    """A group playing on a protocol that groups takes such a member on that protocol."""
+    world = _World()
+    _mixed(world, leader_state=PLAYING, active_output="airplay_s", group_members=("s", "w"))
+    world.protocols["airplay_s"] = replace(
+        world.protocols["airplay_s"], group_members=("airplay_s", "airplay_w")
+    )
+    world.players["w"] = replace(world.players["w"], synced_to="s", active_output="airplay_w")
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    assert _decided(world, "s", ("b",))[0] == [("airplay_s", ("airplay_b",), ())]
+
+
+def test_a_member_that_prefers_native_grouping_follows_a_batch_onto_a_protocol() -> None:
+    """A member asked after one that took the group onto a protocol joins that protocol too."""
+    world = _World()
+    _mixed(world)
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    assert _decided(world, "s", ("w", "b"))[0] == [("airplay_s", ("airplay_w", "airplay_b"), ())]
+
+
+@pytest.mark.parametrize("way", ["no_grouping", "no_output"])
+def test_a_member_that_prefers_native_grouping_groups_natively_beside_a_protocol(
+    way: str,
+) -> None:
+    """
+    It groups natively when the group's protocol does not group, or it can not play on it.
+
+    :param way: What keeps it off the group's protocol.
+    """
+    world = _World()
+    _mixed(world, leader_state=PLAYING, active_output="airplay_s")
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    if way == "no_grouping":
+        world.protocols["airplay_s"] = replace(world.protocols["airplay_s"], features=PLAYS)
+    else:
+        world.players["b"] = replace(
+            world.players["b"],
+            outputs=tuple(
+                replace(o, available=o.domain != "airplay") for o in world.players["b"].outputs
+            ),
+        )
+    assert _decided(world, "s", ("b",))[0] == [("sonos_s", ("sonos_b",), ())]
 
 
 def test_a_members_preferred_output_carries_it() -> None:

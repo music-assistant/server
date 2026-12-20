@@ -329,24 +329,6 @@ class DigitallyImportedProvider(MusicProvider):
         msg = f"{self.domain}: Radio station not found: {prov_radio_id}"
         raise MediaNotFoundError(msg)
 
-    def _validate_item_id(self, item_id: str) -> tuple[str, str]:
-        """Validate and parse item ID into network and channel keys."""
-        try:
-            network_key, channel_key = item_id.split(":", 1)
-        except ValueError as err:
-            msg = f"{self.domain}: Invalid item ID format: {item_id} (expected 'network:channel')"
-            raise MediaNotFoundError(msg) from err
-
-        if network_key not in NETWORKS:
-            msg = f"{self.domain}: Invalid network key: {network_key}"
-            raise MediaNotFoundError(msg)
-
-        if not channel_key.strip():
-            msg = f"{self.domain}: Empty channel key in item ID: {item_id}"
-            raise MediaNotFoundError(msg)
-
-        return network_key, channel_key
-
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get streamdetails for a radio station."""
         if media_type != MediaType.RADIO:
@@ -397,6 +379,24 @@ class DigitallyImportedProvider(MusicProvider):
 
         self.logger.debug("%s: No matching path found, returning empty list", self.domain)
         return []
+
+    def _validate_item_id(self, item_id: str) -> tuple[str, str]:
+        """Validate and parse item ID into network and channel keys."""
+        try:
+            network_key, channel_key = item_id.split(":", 1)
+        except ValueError as err:
+            msg = f"{self.domain}: Invalid item ID format: {item_id} (expected 'network:channel')"
+            raise MediaNotFoundError(msg) from err
+
+        if network_key not in NETWORKS:
+            msg = f"{self.domain}: Invalid network key: {network_key}"
+            raise MediaNotFoundError(msg)
+
+        if not channel_key.strip():
+            msg = f"{self.domain}: Empty channel key in item ID: {item_id}"
+            raise MediaNotFoundError(msg)
+
+        return network_key, channel_key
 
     async def _browse_networks(self, base_path: str) -> list[MediaItemType | BrowseFolder]:
         """Browse available networks."""

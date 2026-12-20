@@ -4,8 +4,7 @@ Fail when a class defines a public (or dunder) method below a private one.
 ``AGENTS.md`` requires private methods to live at the bottom of a class and public methods at the
 top. Concretely: once a private (single/double-underscore, non-dunder) method appears in a class
 body, every later method must also be private — a public or dunder method below a private one is a
-violation. New code must follow this ordering; the classes that predate this check are grandfathered
-through ``scripts/lint_baselines/private_methods_not_last.txt`` and are reordered separately.
+violation. Vendored third-party code (``sonic_analysis/vendored_clap``) is skipped.
 
 Usage:
     uv run -m scripts.check_method_order
@@ -26,6 +25,9 @@ from scripts.lint_baseline import diff_baseline, load_baseline, render_baseline
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = REPO_ROOT / "music_assistant"
 BASELINE_PATH = REPO_ROOT / "scripts" / "lint_baselines" / "private_methods_not_last.txt"
+
+# Third-party code kept as close to upstream as possible, so it is not reordered.
+VENDORED_DIR = PACKAGE_ROOT / "providers" / "sonic_analysis" / "vendored_clap"
 
 _BASELINE_HEADER = (
     "Classes that define a public/dunder method below a private one, predating this check.\n"
@@ -91,8 +93,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _iter_python_files() -> list[Path]:
-    """Return all shipped Python files under the package."""
-    return sorted(PACKAGE_ROOT.rglob("*.py"))
+    """Return all shipped Python files under the package, except vendored code."""
+    return [
+        path for path in sorted(PACKAGE_ROOT.rglob("*.py")) if not path.is_relative_to(VENDORED_DIR)
+    ]
 
 
 def _class_violations(cls: ast.ClassDef) -> list[tuple[int, str]]:

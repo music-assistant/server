@@ -41,7 +41,7 @@ from music_assistant.providers.yandex_station.player import (
     YandexStationPlayer,
     _parse_yandex_track_id,
 )
-from tests.common import MockProvider, attach_mock, mock_player_mass
+from tests.common import MockProvider, attach_mock, mock_player_mass, use_queue_id_binding
 
 # ── Fixtures ──────────────────────────────────────────────────────────
 
@@ -104,6 +104,7 @@ def _make_intercept_player(
     mass.music.get_item = AsyncMock(return_value=fake_track)
     mass.player_queues = MagicMock()
     mass.player_queues.play_media = AsyncMock()
+    use_queue_id_binding(mass.player_queues)
     mass.players = MagicMock()
     mass.players.cmd_pause = AsyncMock()
     mass.players.cmd_volume_set = AsyncMock()

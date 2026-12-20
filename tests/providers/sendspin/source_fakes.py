@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from music_assistant_models.enums import PlaybackState
 
 from music_assistant.providers.sendspin.sources import SendspinSources
+from tests.common import UnlinkedQueueIds
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -92,7 +93,7 @@ class _FakePairingStore:
     async def record_by_client_id(self, client_id: str) -> Any:
         return object() if client_id in self.paired else None
 
-    async def trusted_unpaired(self, client_id: str) -> Any:
+    async def unpaired_approval(self, client_id: str) -> Any:
         if (roles := self.trusted.get(client_id)) is None:
             return None
         return SimpleNamespace(client_id=client_id, approved_roles=roles)
@@ -175,6 +176,19 @@ class _FakeProtocol:
         return self._config.defaults.get((self.protocol_id, key), default)
 
 
+class _FakeAudioSources:
+    """Audio source sessions stand-in, keeping its state on the players controller stand-in."""
+
+    def __init__(self, players: _FakePlayers) -> None:
+        self._players = players
+
+    def get(self, player_id: str) -> Any:
+        return self._players.source_sessions.get(player_id)
+
+    def refresh(self, player_id: str, source: Any) -> None:
+        self._players.refreshed.append((player_id, source))
+
+
 class _FakePlayers:
     """Players controller stand-in recording stop commands."""
 
@@ -183,6 +197,8 @@ class _FakePlayers:
         self.players: dict[str, _FakePlayer] = {}
         # the Sendspin protocols of the clients, by client id
         self.protocols: dict[str, _FakeProtocol] = {}
+        # the clients whose player the user disabled, by client id
+        self.disabled: set[str] = set()
         self.stop_started: asyncio.Event | None = None
         self.release_stop: asyncio.Event | None = None
         # live source sessions, keyed on the player playing one
@@ -191,6 +207,7 @@ class _FakePlayers:
         self.updated: list[str] = []
         # the rebuilt sources handed to a session, with the player it plays on
         self.refreshed: list[tuple[str, Any]] = []
+        self.audio_sources = _FakeAudioSources(self)
 
     def get_player(self, player_id: str, *args: Any, **kwargs: Any) -> _FakePlayer | None:
         return self.players.get(player_id)
@@ -198,17 +215,14 @@ class _FakePlayers:
     def get_protocol(self, protocol_id: str) -> _FakeProtocol | None:
         return self.protocols.get(protocol_id)
 
+    def wants_protocol(self, protocol_id: str, protocol: Any = None) -> bool:
+        return protocol_id not in self.disabled
+
     def get_active_queue(self, player: _FakePlayer) -> _FakeQueue:
         return player.queue
 
-    def get_audio_source_session(self, player_id: str) -> Any:
-        return self.source_sessions.get(player_id)
-
     def trigger_player_update(self, player_id: str, **_: Any) -> None:
         self.updated.append(player_id)
-
-    def refresh_source(self, player_id: str, source: Any) -> None:
-        self.refreshed.append((player_id, source))
 
     async def deselect_source(
         self,
@@ -230,7 +244,7 @@ class _FakePlayers:
             await self.release_stop.wait()
 
 
-class _FakePlayerQueues:
+class _FakePlayerQueues(UnlinkedQueueIds):
     """Queue controller stand-in recording play_media calls."""
 
     def __init__(self) -> None:

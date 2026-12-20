@@ -15,10 +15,17 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import locks as players_locks
-from tests.common import bare_player_controller
+from tests.common import bare_player_controller, bare_queue_controller
 
 QUEUE_ID = "q1"
 DURATION = 3600
+NOW = 1_000_000.0
+
+
+@pytest.fixture(autouse=True)
+def _frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Freeze the wall clock, so a playing queue is exactly as far along as its anchor says."""
+    monkeypatch.setattr(time, "time", lambda: NOW)
 
 
 def _controller(
@@ -31,7 +38,7 @@ def _controller(
     real_lock: bool = False,
 ) -> tuple[PlayerQueuesController, PlayerQueue, AsyncMock]:
     """Build a bare controller playing a single audiobook-sized item, with seek stubbed out."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=1)
     item = QueueItem(
         queue_id=QUEUE_ID, queue_item_id="item1", name="chapter one", duration=duration
@@ -94,7 +101,7 @@ async def test_skip_uses_live_position_while_playing() -> None:
     await ctrl.skip(QUEUE_ID, 10)
 
     # reading the stored anchor directly would give 110 and lose the two elapsed seconds
-    assert _seeked_position(seek) == pytest.approx(112, abs=1)
+    assert _seeked_position(seek) == 112
 
 
 async def test_skip_accounts_for_playback_speed() -> None:
@@ -103,7 +110,7 @@ async def test_skip_accounts_for_playback_speed() -> None:
 
     await ctrl.skip(QUEUE_ID, 10)
 
-    assert _seeked_position(seek) == pytest.approx(113, abs=1)
+    assert _seeked_position(seek) == 113
 
 
 async def test_skip_while_paused_uses_the_stored_position() -> None:

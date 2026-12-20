@@ -338,9 +338,10 @@ async def _attached_echo(scenario: Scenario) -> AlexaPlayer:
     return protocol
 
 
-def _flow_queue(scenario: Scenario, queue_id: str) -> PlayerQueue:
-    """Give the queue a flow stream of three tracks, by MA's clock 120 s into the second."""
+def _flow_queue(scenario: Scenario, player_id: str) -> PlayerQueue:
+    """Give a player's queue a flow stream of three tracks, by MA's clock 120 s into the second."""
     queues = scenario.mass.player_queues
+    queue_id = queues.queue_id_for(player_id)
     items = [
         QueueItem(queue_id=queue_id, queue_item_id=item_id, name=item_id, duration=240)
         for item_id in ("a", "b", "c")
@@ -357,6 +358,7 @@ def _flow_queue(scenario: Scenario, queue_id: str) -> PlayerQueue:
     queue.resume_pos = 120
     queue_data = PlayerQueueData(queue=queue, items=items)
     queue_data.flow_mode_stream_log = [PlayLogEntry("a", seconds_streamed=200), PlayLogEntry("b")]
+    queue_data.session_id = "session"
     queues._queue_data[queue_id] = queue_data
     return queue
 

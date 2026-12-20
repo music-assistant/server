@@ -191,8 +191,8 @@ class SmartFadesMixer:
             )
             trailing_silence_bytes = max(0, len(fade_out_data) - retained_bytes)
         except Exception as err:  # noqa: BLE001 - see the comment below
-            # a failed measurement degrades to the old late-boundary bookkeeping
-            # instead of killing the stream
+            # a failed measurement counts no trailing silence instead of killing
+            # the stream
             self.logger.warning("Measuring trailing silence failed: %s", err)
         smart_fade = StandardCrossFade(
             logger=self.logger,

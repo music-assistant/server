@@ -6,12 +6,13 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from music_assistant_models.enums import IdentifierType
+from music_assistant_models.enums import IdentifierType, MediaType, PlaybackState
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import DEFAULT_POWER_ON_STARTUP_TIME
 from music_assistant.controllers.players.power import EXTERNAL_POWER_OFF_STOP_DELAY
+from music_assistant.controllers.streams.announcements import AnnouncementRender
 
 from .harness import (
     MUSIC_PROVIDER,
@@ -21,6 +22,7 @@ from .harness import (
     Scenario,
     VisiblePlayer,
 )
+from .test_group_power_on import _rendered_clip
 
 DEN = {IdentifierType.MAC_ADDRESS: "00:11:22:33:44:55", IdentifierType.IP_ADDRESS: "192.168.1.30"}
 BATHROOM = {
@@ -192,6 +194,49 @@ async def test_play_on_a_switched_off_player_powers_it_on(scenario: Scenario) ->
     await play
 
     assert ("play_media", MEDIA) in pi.commands
+
+
+@pytest.mark.parametrize("comes_back", [True, False], ids=["device back", "device stays away"])
+async def test_a_live_announcement_switches_a_switched_off_player_on_first(
+    scenario: Scenario, comes_back: bool
+) -> None:
+    """
+    A live announcement to a player whose power is cut at its power control powers it on first.
+
+    The spoken clip is announced on the player as a live announcement does. That switches the
+    control on and waits for the start-up time of the player, with nothing sent to the device
+    meanwhile; then the player plays the clip. A device that is not back by then fails the
+    announcement as unreachable.
+
+    :param comes_back: Whether the device is back on the network within its start-up time.
+    """
+    pi, plug, player_id = await _switched_off_player(scenario)
+    if not comes_back:
+        scenario.expect_log("could not be reached")
+
+    with patch.object(AnnouncementRender, "_render", new=_rendered_clip):
+        clip = await scenario.command(
+            scenario.mass.players.play_announcement(
+                player_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+            )
+        )
+        assert plug.commands == [True]
+        if comes_back:
+            await scenario.register(pi)
+        await scenario.advance(DEFAULT_POWER_ON_STARTUP_TIME - 1)
+        assert not clip.done()
+        assert pi.commands == []
+        await scenario.advance(2)
+        if not comes_back:
+            with pytest.raises(PlayerUnavailableError, match="could not be reached"):
+                await clip
+            return
+        assert [command[1].media_type for command in pi.commands if command[0] == "play_media"] == [
+            MediaType.ANNOUNCEMENT
+        ]
+        await scenario.report(pi, playback_state=PlaybackState.IDLE, current_media=None)
+        await scenario.advance(5)
+        await clip
 
 
 async def test_a_stop_of_a_queue_whose_player_waits_for_its_device_goes_to_no_device(

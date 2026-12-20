@@ -26,7 +26,7 @@ def _make_provider(base_path: Path) -> LocalFileSystemProvider:
     return provider
 
 
-def _fake_track(name: str, duration: int = 200) -> MagicMock:
+def _fake_track(name: str, duration: float = 200) -> MagicMock:
     track = MagicMock(duration=duration)
     track.name = name
     return track
@@ -284,3 +284,20 @@ def test_move_feature_needs_write_access(base: Path, write_access: bool) -> None
     provider.write_access = write_access
 
     assert (ProviderFeature.PLAYLIST_TRACKS_MOVE in provider.supported_features) is write_access
+
+
+@pytest.mark.parametrize(("duration", "written"), [(200, "200"), (200.0, "200"), (200.6, "201")])
+async def test_add_playlist_tracks_writes_whole_seconds(
+    base: Path, duration: float, written: str
+) -> None:
+    """A whole duration is written as it is, one with a fraction as the nearest second."""
+    playlist = base / "party.m3u"
+    playlist.write_text(ORIGINAL, encoding="utf-8")
+    provider = _make_provider(base)
+    provider.get_track = AsyncMock(  # type: ignore[method-assign]
+        return_value=_fake_track("Added", duration)
+    )
+
+    await provider.add_playlist_tracks("party.m3u", ["some/added.mp3"])
+
+    assert f"\n#EXTINF:{written},Added\n" in playlist.read_text(encoding="utf-8")

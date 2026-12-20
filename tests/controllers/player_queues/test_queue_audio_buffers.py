@@ -108,20 +108,20 @@ async def test_a_buffer_that_replaces_one_that_is_read_is_recorded_next_to_it(ri
     await rig.settle()
 
 
-async def test_a_buffer_made_after_a_transfer_is_recorded_on_the_new_queue(rig: SlotRig) -> None:
+async def test_a_buffer_made_after_a_transfer_is_recorded_on_the_moved_queue(rig: SlotRig) -> None:
     """After a transfer the track's new buffer belongs to the queue that plays it now."""
     track, _upcoming = rig.play("track 0", "track 1")
     await rig.capture(track)
     await rig.transfer_to(OTHER_QUEUE_ID)
-    target = rig.queues._queue_data[OTHER_QUEUE_ID]
+    target = rig.queues._queue_data[rig.queues.queue_id_for(OTHER_QUEUE_ID)]
     target.session_id = "session-b"
     target.queue.index_in_buffer = target.queue.current_index
 
     new_capture = await rig.capture(track)
 
-    assert new_capture.queue_id == OTHER_QUEUE_ID
-    assert _record(rig, OTHER_QUEUE_ID) == [new_capture]
-    assert new_capture not in _record(rig)
+    assert new_capture.queue_id == QUEUE_ID
+    assert new_capture in _record(rig)
+    assert _record(rig, rig.queues.queue_id_for(QUEUE_ID)) == []
 
 
 # --- what stays on the record and what goes

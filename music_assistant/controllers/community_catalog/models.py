@@ -6,6 +6,7 @@ from base64 import b64encode
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+from urllib.parse import quote
 
 from mashumaro import DataClassDictMixin
 from music_assistant_models.config_entries import (
@@ -50,6 +51,8 @@ class IndexVersion(DataClassDictMixin):
     content_hash: str
     requirements: list[str]
     released: str
+    # the tag of its release on GitHub
+    tag: str | None = None
 
 
 @dataclass
@@ -71,6 +74,8 @@ class IndexProvider(DataClassDictMixin):
     versions: dict[str, IndexVersion] = field(default_factory=dict)
     # the reason, by version
     blocked_versions: dict[str, str] = field(default_factory=dict)
+    # the release notes of the latest version, as Markdown
+    notes: str | None = None
 
     @property
     def icon(self) -> str | None:
@@ -78,6 +83,17 @@ class IndexProvider(DataClassDictMixin):
         if not self.icon_svg:
             return None
         return f"data:image/svg+xml;base64,{b64encode(self.icon_svg.encode()).decode('ascii')}"
+
+    def release_url(self, version: str | None) -> str | None:
+        """
+        Return the GitHub page of the release of a version, None when the index has no tag for it.
+
+        :param version: The version to link to.
+        """
+        release = self.versions.get(version) if version else None
+        if release is None or not release.tag:
+            return None
+        return f"https://github.com/{self.repository}/releases/tag/{quote(release.tag)}"
 
     @property
     def offered_version(self) -> str | None:
@@ -149,6 +165,8 @@ class CommunityProvider(DataClassDictMixin):
     state: CommunityProviderState
     installed_version: str | None = None
     latest_version: str | None = None
+    # the version an update installs, whatever the state
+    update_version: str | None = None
     # the version that becomes active at the next start of the server
     pending_version: str | None = None
     # a version this server went back from; installed again only when the admin asks for it
@@ -157,6 +175,10 @@ class CommunityProvider(DataClassDictMixin):
     added: str | None = None
     # when latest_version was released
     released: str | None = None
+    # the GitHub page of the release of latest_version
+    release_url: str | None = None
+    # the release notes of latest_version as Markdown, only while an update to it is on offer
+    release_notes: str | None = None
     # what the catalog says about a provider it blocked or withdrew, and where it explains it
     reason: str | None = None
     reason_url: str | None = None

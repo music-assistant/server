@@ -5,9 +5,15 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
+import shutil
+import stat
 import subprocess
+import sys
 import tarfile
+import urllib.error
+import urllib.request
 import zipfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -21,21 +27,30 @@ from music_assistant.helpers.build_info import BUILD_INFO_FILE
 from music_assistant.helpers.catalog import CATALOG_NEW_FILE, read_new_domains
 from scripts.release_workflow import (
     APP_SECRETS_PATH,
+    BETA_WEBSITE_URL,
+    BLOG_FEED_TIMEOUT,
     OCI_REVISION_ANNOTATION,
     OCI_WHEEL_ANNOTATION,
     PROVIDERS_PATH,
+    WEBSITE_URL,
     GitRepository,
+    ReleaseSource,
     ReleaseWorkflowError,
+    blog_post_url,
     channel_branch,
     compare_frontend_versions,
     compare_release_versions,
     determine_auto_release,
+    fetch_blog_post_url,
     inspect_assets,
     is_current_release,
     main,
     new_providers,
+    next_release_line,
+    resolve_release_source,
     select_release,
     set_addon_version,
+    stable_blog_post_url,
     update_addon_release,
     verify_app_secrets,
     verify_build_info,
@@ -43,6 +58,7 @@ from scripts.release_workflow import (
 )
 
 ROOT = Path(__file__).parents[2]
+RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 SECRETS_BUNDLE = '{"salt": "c2FsdA==", "secrets": {"spotify_client_id": "dG9rZW4="}}'
 DEPENDENCY_AUTO_MERGE_WORKFLOW = (
     ROOT / ".github" / "workflows" / "auto-merge-dependency-updates.yml"
@@ -51,6 +67,7 @@ PINNED_ACTION_FILES = (
     ROOT / ".github" / "workflows" / "release.yml",
     ROOT / ".github" / "workflows" / "auto-release.yml",
     ROOT / ".github" / "workflows" / "build-base-image.yml",
+    ROOT / ".github" / "workflows" / "refresh-base-images.yml",
     ROOT / ".github" / "workflows" / "dev-image.yml",
     ROOT / ".github" / "workflows" / "dependabot-sync-manifests.yml",
     ROOT / ".github" / "workflows" / "pr-labels.yaml",
@@ -71,6 +88,72 @@ FORBIDDEN_LEGACY_IDENTIFIERS = tuple(
         ("-", ("music", "assistant", "machine")),
     )
 )
+# the workflow's steps use jq, which the runner has and the container of the tests lacks
+needs_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
+# answers the reads of `gh api` with STUB_STABLE_SHA and logs every write, as GitHub would
+STUB_GH = """#!/usr/bin/env python3
+import json, os, sys
+if "--method" in sys.argv:
+    with open(os.environ["STUB_GH_LOG"], "a", encoding="utf-8") as log:
+        log.write(" ".join(sys.argv[1:]) + "\\n")
+    sha = next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("sha="))
+    print(json.dumps({"object": {"sha": sha}}))
+else:
+    print(os.environ["STUB_STABLE_SHA"])
+"""
+PULL_REQUEST_URL = "https://github.com/music-assistant/server/pull/"
+BLOG_PATH = "/blog/2026/12/16/music-assistant-2-11/"
+BLOG_URL = f"https://www.music-assistant.io{BLOG_PATH}"
+BETA_BLOG_URL = f"https://beta.music-assistant.io{BLOG_PATH}"
+POST_2_11 = f"<item><title>Music Assistant 2.11: Party time</title><link>{BLOG_URL}</link></item>\n"
+# the feeds of both websites link their posts on the main website
+BLOG_FEED = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Music Assistant - News</title>
+{POST_2_11}<item><title>Community Day 2026: Save the date!</title>
+<link>https://www.music-assistant.io/blog/2026/08/13/community-day-2026-save-the-date/</link></item>
+<item><title>Music Assistant 2.10: Turn up the fun</title>
+<link>https://www.music-assistant.io/blog/2026/08/26/music-assistant-2-10/</link></item>
+</channel></rss>
+"""
+RELEASE_NOTES = """## ⚠️ Important Notes
+
+Back up before you update.
+
+---
+
+## 📦 Stable Release
+
+_Changes since [2.10.16](https://github.com/music-assistant/server/releases/tag/2.10.16)_
+
+### ⚠ Breaking Changes
+
+- Retire the local audio provider (by @chrisuthe in #5965)
+
+### 🚀 Features and enhancements
+
+- Show a WiiM stereo pair as one player (by @marcelveldt in #7988)
+
+### 🐛 Bugfixes
+
+- Fix #1 crash after a restart (by @MarvinSchenkel in #9031)
+
+### 🎨 Frontend Changes
+
+- Add a Live sources page (by @marcelveldt in [#3295](https://github.com/music-assistant/frontend/pull/3295))
+
+## :bow: Thanks to our contributors
+
+@MarvinSchenkel, @chrisuthe, @marcelveldt
+"""
+IMPORTANT_NOTES = "## ⚠️ Important Notes\n\nBack up before you update.\n\n---"
+BREAKING_CHANGES = (
+    "### ⚠ Breaking Changes\n\n"
+    f"- Retire the local audio provider (by @chrisuthe in [#5965]({PULL_REQUEST_URL}5965))"
+)
+BLOG_LINK = (
+    f"Read all about this release in our [release blog]({BLOG_URL}), or see the [release notes]"
+    "(https://github.com/music-assistant/server/releases/tag/2.11.0) for the full list of changes."
+)
 
 
 @pytest.fixture(name="repository")
@@ -86,9 +169,30 @@ def repository_fixture(tmp_path: Path) -> tuple[Path, GitRepository]:
 def test_channel_branch_is_explicit() -> None:
     """Release channels map to their intended source branches."""
     assert channel_branch("stable") == "stable"
-    assert channel_branch("rc") == "stable"
+    assert channel_branch("rc") == "rc"
     assert channel_branch("beta") == "dev"
     assert channel_branch("nightly") == "dev"
+
+
+@pytest.mark.parametrize(
+    ("channel", "version", "branch"),
+    [
+        ("stable", "2.11.0", "rc"),
+        ("stable", "2.10.17", "stable"),
+        ("rc", "2.11.0rc2", "rc"),
+        ("beta", "2.12.0b1", "dev"),
+        ("nightly", "2.12.0.dev2026121004", "dev"),
+    ],
+)
+def test_channel_branch_of_a_version(channel: str, version: str, branch: str) -> None:
+    """A stable X.Y.0 ships from rc, every other release from its channel's branch."""
+    assert channel_branch(channel, version) == branch
+
+
+def test_channel_branch_rejects_a_version_of_another_channel() -> None:
+    """The branch of a version is only resolved for a version of its channel."""
+    with pytest.raises(ReleaseWorkflowError, match="invalid for the stable channel"):
+        channel_branch("stable", "2.11.0rc1")
 
 
 def test_nightly_uses_tag_commit_range_and_avoids_tag_collision(
@@ -132,32 +236,29 @@ def test_nightly_requires_two_commits(repository: tuple[Path, GitRepository]) ->
     assert decision.should_release is False
 
 
-def test_beta_rejects_latest_tag_outside_source_history(
-    repository: tuple[Path, GitRepository],
+@pytest.mark.parametrize(("channel", "tag"), [("beta", "2.10.0b1"), ("stable", "2.9.9")])
+def test_auto_release_rejects_latest_tag_outside_source_history(
+    repository: tuple[Path, GitRepository], channel: str, tag: str
 ) -> None:
-    """A latest beta tag on another history cannot define a release range."""
+    """A latest channel tag on another history cannot define a release range."""
     path, git_repository = repository
     source_sha = _git(path, "rev-parse", "HEAD")
     _git(path, "checkout", "--orphan", "unrelated")
     (path / "state").unlink()
     _commit(path, "unrelated")
-    _git(path, "tag", "2.10.0b1")
+    _git(path, "tag", tag)
 
     with pytest.raises(ReleaseWorkflowError, match="not an ancestor"):
-        determine_auto_release(git_repository, "beta", source_sha)
+        determine_auto_release(git_repository, channel, source_sha)
 
 
-def test_stable_preserves_patch_versioning_across_diverged_branches(
+def test_stable_auto_release_increments_the_patch_of_its_line(
     repository: tuple[Path, GitRepository],
 ) -> None:
-    """Stable release discovery allows a branch cut but still increments patch."""
+    """A stable auto-release counts the commits after the latest stable tag on its branch."""
     path, git_repository = repository
-    _git(path, "branch", "stable")
-    _git(path, "checkout", "stable")
-    _commit(path, "stable patch")
     _git(path, "tag", "2.9.9")
-    _git(path, "checkout", "dev")
-    _commit(path, "development")
+    _commit(path, "stable patch")
 
     decision = determine_auto_release(git_repository, "stable", "HEAD")
 
@@ -181,17 +282,23 @@ def test_auto_release_skips_without_new_commits(
     assert decision.should_release is False
 
 
-def test_stable_auto_release_fails_when_unreleased_rc_exists(
+def test_stable_auto_release_continues_in_an_rc_window(
     repository: tuple[Path, GitRepository],
 ) -> None:
-    """An RC ahead of the latest stable tag blocks the automatic patch release."""
+    """An RC of the next line does not hold back a patch release of the current line."""
     path, git_repository = repository
     _git(path, "tag", "2.9.9")
+    _git(path, "checkout", "-b", "rc")
     _commit(path, "rc work")
     _git(path, "tag", "2.10.0rc2")
+    _git(path, "checkout", "-b", "stable", "2.9.9")
+    _commit(path, "backport")
 
-    with pytest.raises(ReleaseWorkflowError, match="Create Release"):
-        determine_auto_release(git_repository, "stable", "HEAD")
+    decision = determine_auto_release(git_repository, "stable", "HEAD")
+
+    assert decision.version == "2.9.10"
+    assert decision.previous_tag == "2.9.9"
+    assert decision.should_release is True
 
 
 def test_stable_auto_release_continues_after_rc_base_released(
@@ -210,10 +317,10 @@ def test_stable_auto_release_continues_after_rc_base_released(
     assert decision.previous_tag == "2.10.0"
 
 
-def test_rc_auto_release_ignores_the_stable_only_guard(
+def test_rc_auto_release_continues_from_the_previous_rc(
     repository: tuple[Path, GitRepository],
 ) -> None:
-    """The RC-window guard only blocks the stable channel, not the RC channel itself."""
+    """The next RC of a version follows the previous RC of that version."""
     path, git_repository = repository
     _git(path, "tag", "2.9.9")
     _commit(path, "beta work")
@@ -242,6 +349,221 @@ def test_current_release_combines_beta_and_rc_channels(
         False,
         "2.10.0rc1",
     )
+
+
+@pytest.mark.parametrize(
+    ("tags", "stable_line", "rc_line", "dev_line"),
+    [
+        # a beta phase: dev heads for 2.11, stable patches 2.10
+        (["2.10.0rc3", "2.10.0", "2.10.4", "2.11.0b9"], "2.10", "2.11", "2.11"),
+        # an RC window: stable still patches 2.10 while rc carries 2.11
+        (["2.10.4", "2.11.0b9", "2.11.0rc1"], "2.10", "2.11", "2.11"),
+        # right after 2.11.0, before the first 2.12 beta: rc still names the line of its last RC
+        (["2.10.4", "2.11.0b9", "2.11.0rc2", "2.11.0"], "2.11", "2.11", "2.12"),
+        # the next beta starts the next RC line
+        (["2.10.4", "2.11.0b9", "2.11.0rc2", "2.11.0", "2.12.0b1"], "2.11", "2.12", "2.12"),
+    ],
+)
+def test_next_release_line_of_a_branch(
+    tags: list[str], stable_line: str, rc_line: str, dev_line: str
+) -> None:
+    """A branch heads for the line of the next release auto-release cuts from it."""
+    assert next_release_line("stable", tags) == stable_line
+    assert next_release_line("rc", tags) == rc_line
+    assert next_release_line("dev", tags) == dev_line
+
+
+def test_stable_minor_release_ships_the_newest_rc(repository: tuple[Path, GitRepository]) -> None:
+    """A stable X.Y.0 ships the commit of its newest RC, and stable moves there afterwards."""
+    path, git_repository = repository
+    commits = _release_lines(path)
+    expected = ReleaseSource(commits["rc2"], stable_sha=commits["stable"])
+
+    assert resolve_release_source(git_repository, "stable", "2.11.0") == expected
+    assert (
+        resolve_release_source(git_repository, "stable", "2.11.0", commits["rc2"].upper())
+        == expected
+    )
+
+
+def test_stable_minor_release_refuses_a_commit_no_rc_tested(
+    repository: tuple[Path, GitRepository],
+) -> None:
+    """A stable X.Y.0 cannot ship a later commit of rc."""
+    path, git_repository = repository
+    commits = _release_lines(path)
+
+    with pytest.raises(ReleaseWorkflowError, match=r"2\.11\.0 ships 2\.11\.0rc2"):
+        resolve_release_source(git_repository, "stable", "2.11.0", commits["rc"])
+
+
+def test_stable_minor_release_needs_an_rc(repository: tuple[Path, GitRepository]) -> None:
+    """A stable X.Y.0 without an RC of its version has nothing to ship."""
+    path, git_repository = repository
+    _release_lines(path)
+
+    with pytest.raises(ReleaseWorkflowError, match=r"cut 2\.12\.0rc1 first"):
+        resolve_release_source(git_repository, "stable", "2.12.0")
+
+
+def test_stable_minor_release_refuses_unreleased_stable_commits(
+    repository: tuple[Path, GitRepository],
+) -> None:
+    """Moving stable to X.Y.0 must not drop stable commits that no release shipped."""
+    path, git_repository = repository
+    _release_lines(path)
+    _git(path, "checkout", "stable")
+    _set_remote_branch(path, "stable", _commit(path, "unreleased backport"))
+
+    with pytest.raises(ReleaseWorkflowError, match=r"1 commit\(s\) after 2\.10\.1"):
+        resolve_release_source(git_repository, "stable", "2.11.0")
+
+
+@pytest.mark.parametrize(
+    "pins",
+    [["1.7.4"], ["1.7.4", "1.7.5"], ["1.7.4", "latest"]],
+    ids=["moved", "moved twice", "moved back"],
+)
+def test_stable_minor_release_drops_base_image_pin_moves(
+    repository: tuple[Path, GitRepository], pins: list[str]
+) -> None:
+    """Moving stable to X.Y.0 may drop commits that only move the base image pin."""
+    path, git_repository = repository
+    _pin_base_image(path, "latest")
+    commits = _release_lines(path)
+    _git(path, "checkout", "stable")
+    for pin in pins:
+        _pin_base_image(path, pin)
+    stable_sha = _git(path, "rev-parse", "HEAD")
+    _set_remote_branch(path, "stable", stable_sha)
+
+    assert resolve_release_source(git_repository, "stable", "2.11.0") == ReleaseSource(
+        commits["rc2"], stable_sha=stable_sha
+    )
+
+
+@pytest.mark.parametrize("backport", ["another file", "another Dockerfile line"])
+def test_stable_minor_release_refuses_a_backport_next_to_a_base_image_pin_move(
+    repository: tuple[Path, GitRepository], backport: str
+) -> None:
+    """A base image pin move on stable does not let any other unreleased change be dropped."""
+    path, git_repository = repository
+    _pin_base_image(path, "latest")
+    _release_lines(path)
+    _git(path, "checkout", "stable")
+    _pin_base_image(path, "1.7.4")
+    if backport == "another file":
+        _commit(path, "unreleased backport")
+    else:
+        _pin_base_image(path, "1.7.4", "RUN echo backport\n")
+    _set_remote_branch(path, "stable", _git(path, "rev-parse", "HEAD"))
+
+    with pytest.raises(ReleaseWorkflowError, match=r"2 commit\(s\) after 2\.10\.1"):
+        resolve_release_source(git_repository, "stable", "2.11.0")
+
+
+def test_stable_minor_release_rerun_leaves_stable_alone(
+    repository: tuple[Path, GitRepository],
+) -> None:
+    """A rerun after stable moved to the release does not move stable again."""
+    path, git_repository = repository
+    commits = _release_lines(path)
+    _git(path, "tag", "2.11.0", commits["rc2"])
+    _set_remote_branch(path, "stable", commits["rc2"])
+
+    assert resolve_release_source(git_repository, "stable", "2.11.0") == ReleaseSource(
+        commits["rc2"], stable_sha=None
+    )
+
+
+def test_stable_patch_release_continues_from_the_previous_stable_release(
+    repository: tuple[Path, GitRepository],
+) -> None:
+    """A stable patch ships the head of stable, which must hold the previous stable release."""
+    path, git_repository = repository
+    commits = _release_lines(path)
+
+    assert resolve_release_source(git_repository, "stable", "2.10.2") == ReleaseSource(
+        commits["stable"], stable_sha=None
+    )
+
+    _set_remote_branch(path, "stable", _git(path, "rev-parse", "2.10.0"))
+    with pytest.raises(ReleaseWorkflowError, match=r"Previous 2\.10\.1 is not an ancestor"):
+        resolve_release_source(git_repository, "stable", "2.10.2")
+
+
+def test_rc_release_continues_from_the_previous_release(
+    repository: tuple[Path, GitRepository],
+) -> None:
+    """An RC ships the head of rc, which must hold the release its notes start from."""
+    path, git_repository = repository
+    _git(path, "tag", "2.11.0b1")
+    rc_sha = _commit(path, "fast-forwarded to dev")
+    _set_remote_branch(path, "rc", rc_sha)
+
+    assert resolve_release_source(git_repository, "rc", "2.11.0rc1") == ReleaseSource(
+        rc_sha, stable_sha=None
+    )
+
+    # a beta released from dev after rc was fast-forwarded
+    _commit(path, "after the fast-forward")
+    _git(path, "tag", "2.11.0b2")
+    with pytest.raises(ReleaseWorkflowError, match=r"Previous 2\.11\.0b2 is not an ancestor"):
+        resolve_release_source(git_repository, "rc", "2.11.0rc1")
+
+
+@pytest.mark.parametrize(
+    ("channel", "version"), [("beta", "2.12.0b1"), ("nightly", "2.12.0.dev2026121004")]
+)
+def test_dev_release_ships_a_commit_of_dev(
+    repository: tuple[Path, GitRepository], channel: str, version: str
+) -> None:
+    """A beta or nightly ships the head of dev, or a requested commit of dev."""
+    path, git_repository = repository
+    commits = _release_lines(path)
+    _set_remote_branch(path, "dev", commits["rc"])
+
+    assert resolve_release_source(git_repository, channel, version) == ReleaseSource(
+        commits["rc"], stable_sha=None
+    )
+    assert resolve_release_source(git_repository, channel, version, commits["rc2"]) == (
+        ReleaseSource(commits["rc2"], stable_sha=None)
+    )
+    with pytest.raises(ReleaseWorkflowError, match="is not part of dev"):
+        resolve_release_source(git_repository, channel, version, commits["stable"])
+
+
+@pytest.mark.parametrize("requested_sha", ["dev", "2.11.0rc2", "abc1234"])
+def test_release_source_must_be_a_full_sha(
+    repository: tuple[Path, GitRepository], requested_sha: str
+) -> None:
+    """A requested source is a full commit SHA, never a branch, a tag or a short SHA."""
+    path, git_repository = repository
+    _release_lines(path)
+    _set_remote_branch(path, "dev", _git(path, "rev-parse", "HEAD"))
+
+    with pytest.raises(ReleaseWorkflowError, match="full commit SHA"):
+        resolve_release_source(git_repository, "beta", "2.12.0b1", requested_sha)
+
+
+def test_resolve_source_writes_the_stable_promotion(
+    repository: tuple[Path, GitRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """resolve-source hands the release the source and the head of stable to move from."""
+    path, _ = repository
+    commits = _release_lines(path)
+    output = path / "github_output"
+    command = ["resolve-source", "--channel", "stable", "--version", "2.11.0"]
+    # the release workflow passes an empty source_sha as an empty argument
+    command += ["--requested-sha", "", "--repository", str(path), "--github-output", str(output)]
+    monkeypatch.setattr("sys.argv", ["release_workflow.py", *command])
+
+    assert main() == 0
+    assert output.read_text(encoding="utf-8").splitlines() == [
+        f"sha={commits['rc2']}",
+        "promote_stable=true",
+        f"stable_sha={commits['stable']}",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -608,8 +930,9 @@ def test_release_image_build_args_reach_the_build_info_file() -> None:
     passed = set(re.findall(r"^(\w+)=", build_step["with"]["build-args"], re.MULTILINE))
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
-    # a build arg the Dockerfile does not declare is silently ignored
-    assert passed <= set(re.findall(r"^ARG (\w+)", dockerfile, re.MULTILINE))
+    # a build arg the Dockerfile does not declare is silently ignored; BuildKit reads BUILDKIT_* itself
+    dockerfile_args = {name for name in passed if not name.startswith("BUILDKIT_")}
+    assert dockerfile_args <= set(re.findall(r"^ARG (\w+)", dockerfile, re.MULTILINE))
     assert {"MASS_VERSION", "MASS_REVISION", "MASS_WHEEL_SHA256"} <= passed
     assert f"> {BUILD_INFO_FILE}" in dockerfile
 
@@ -650,6 +973,213 @@ def test_addon_update_replaces_duplicate_version_and_retains_three(tmp_path: Pat
     assert first_result.count("# [older]") == 1
     assert "# [older]" in first_result
     assert "# [oldest]" in first_result
+
+
+def test_addon_changelog_links_server_pull_requests(tmp_path: Path) -> None:
+    """Home Assistant does not link a bare #1234, so the changelog links each server PR."""
+    config, changelog = _addon_files(tmp_path)
+    changelog.write_text(
+        "# [2.10.16] - 01.12.2026\n\n- Fix the queue (by @a in #8800)\n", encoding="utf-8"
+    )
+    notes = (
+        "- Fix #1 crash after a restart (by @b in #9031)\n"
+        "- Fix the menu (by @c in [#2646](https://github.com/music-assistant/frontend/pull/2646))\n"
+    )
+
+    update_addon_release(
+        config, changelog, version="2.11.1", release_date="17.12.2026", notes=notes
+    )
+    first_result = changelog.read_text(encoding="utf-8")
+    update_addon_release(
+        config, changelog, version="2.11.1", release_date="17.12.2026", notes=notes
+    )
+
+    assert changelog.read_text(encoding="utf-8") == first_result
+    assert first_result == (
+        "# [2.11.1] - 17.12.2026\n\n"
+        f"- Fix #1 crash after a restart (by @b in [#9031]({PULL_REQUEST_URL}9031))\n"
+        "- Fix the menu (by @c in [#2646](https://github.com/music-assistant/frontend/pull/2646))"
+        "\n\n\n# [2.10.16] - 01.12.2026\n\n"
+        f"- Fix the queue (by @a in [#8800]({PULL_REQUEST_URL}8800))\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("notes", "blog_url", "expected"),
+    [
+        (RELEASE_NOTES, BLOG_URL, f"{IMPORTANT_NOTES}\n\n{BREAKING_CHANGES}\n\n{BLOG_LINK}"),
+        (
+            re.sub(r"### ⚠ Breaking Changes\n\n.*\n\n", "", RELEASE_NOTES),
+            BLOG_URL,
+            f"{IMPORTANT_NOTES}\n\n{BLOG_LINK}",
+        ),
+        (
+            RELEASE_NOTES.replace(f"{IMPORTANT_NOTES}\n\n", ""),
+            BLOG_URL,
+            f"{BREAKING_CHANGES}\n\n{BLOG_LINK}",
+        ),
+        ("### 🐛 Bugfixes\n\n- Fix it (by @a in #1)\n", BLOG_URL, BLOG_LINK),
+    ],
+    ids=["both-sections", "important-notes", "breaking-changes", "no-sections"],
+)
+def test_addon_changelog_of_a_release_with_a_blog_post(
+    tmp_path: Path, notes: str, blog_url: str, expected: str
+) -> None:
+    """With a blog post the entry keeps the important notes and breaking changes, then links it."""
+    config, changelog = _addon_files(tmp_path)
+
+    update_addon_release(
+        config,
+        changelog,
+        version="2.11.0",
+        release_date="16.12.2026",
+        notes=notes,
+        blog_url=blog_url,
+    )
+
+    assert changelog.read_text(encoding="utf-8") == f"# [2.11.0] - 16.12.2026\n\n{expected}\n"
+
+
+def test_addon_changelog_without_a_blog_post_keeps_the_full_notes(tmp_path: Path) -> None:
+    """Without a blog post the entry holds the full release notes, with linked pull requests."""
+    config, changelog = _addon_files(tmp_path)
+
+    update_addon_release(
+        config, changelog, version="2.11.0", release_date="16.12.2026", notes=RELEASE_NOTES
+    )
+
+    expected = RELEASE_NOTES.strip()
+    for number in ("5965", "7988", "9031"):
+        expected = expected.replace(f"#{number})", f"[#{number}]({PULL_REQUEST_URL}{number}))")
+    assert changelog.read_text(encoding="utf-8") == f"# [2.11.0] - 16.12.2026\n\n{expected}\n"
+
+
+@pytest.mark.parametrize(
+    ("channel", "version", "blog_url", "summary"),
+    [
+        ("stable", "2.11.0", BLOG_URL, True),
+        ("stable", "2.11.0", None, False),
+        ("stable", "2.11.1", BLOG_URL, False),
+        ("beta", "2.12.0b1", BLOG_URL, False),
+        ("rc", "2.11.0rc1", BLOG_URL, False),
+        ("nightly", "2.12.0.dev2026121703", BLOG_URL, False),
+    ],
+    ids=["stable-minor", "stable-minor-without-blog", "stable-patch", "beta", "rc", "nightly"],
+)
+def test_update_addon_links_the_blog_of_a_stable_minor_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    channel: str,
+    version: str,
+    blog_url: str | None,
+    summary: bool,
+) -> None:
+    """Only a stable X.Y.0 looks up its blog post, and the full notes stay without one."""
+    config, changelog = _addon_files(tmp_path)
+    notes = tmp_path / "notes.md"
+    notes.write_text(RELEASE_NOTES, encoding="utf-8")
+    lookups: list[str] = []
+
+    def lookup(line: str) -> str | None:
+        lookups.append(line)
+        return blog_url
+
+    monkeypatch.setattr("scripts.release_workflow.stable_blog_post_url", lookup)
+    command = ["update-addon", "--config", str(config), "--changelog", str(changelog)]
+    command += ["--channel", channel, "--version", version, "--release-date", "16.12.2026"]
+    command += ["--notes", str(notes)]
+    monkeypatch.setattr("sys.argv", ["release_workflow.py", *command])
+
+    assert main() == 0
+
+    assert lookups == (["2.11"] if version == "2.11.0" else [])
+    result = changelog.read_text(encoding="utf-8")
+    assert ("Read all about this release in our [release blog]" in result) is summary
+    assert ("### 🐛 Bugfixes" in result) is not summary
+
+
+def test_release_workflow_tells_the_addon_update_its_channel() -> None:
+    """The add-on update needs the channel to know whether the release has a blog post."""
+    workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    step = _workflow_step(workflow, "update_addon", "Update add-on release")
+
+    assert step["env"]["CHANNEL"] == "${{ inputs.channel }}"
+    assert '--channel "$CHANNEL"' in step["run"]
+
+
+@pytest.mark.parametrize(
+    ("feed", "line", "website", "expected"),
+    [
+        (BLOG_FEED, "2.11", WEBSITE_URL, BLOG_URL),
+        (BLOG_FEED, "2.11", BETA_WEBSITE_URL, BETA_BLOG_URL),
+        (
+            BLOG_FEED,
+            "2.10",
+            WEBSITE_URL,
+            "https://www.music-assistant.io/blog/2026/08/26/music-assistant-2-10/",
+        ),
+        # matched by title when the link has another slug
+        (
+            BLOG_FEED.replace("music-assistant-2-11/", "party-time/"),
+            "2.11",
+            WEBSITE_URL,
+            "https://www.music-assistant.io/blog/2026/12/16/party-time/",
+        ),
+        # 2.1 never matches the 2.10 post
+        (BLOG_FEED, "2.1", WEBSITE_URL, None),
+        (BLOG_FEED, "2.12", WEBSITE_URL, None),
+    ],
+)
+def test_blog_post_url(feed: str, line: str, website: str, expected: str | None) -> None:
+    """The blog post of a release line is found by its link or title, on the given website."""
+    assert blog_post_url(feed, line, website) == expected
+
+
+def test_blog_feed_is_read_with_a_user_agent_the_website_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The website refuses Python's default user agent, so the feed request names ours."""
+    sent: list[urllib.request.Request] = []
+
+    def urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
+        assert timeout == BLOG_FEED_TIMEOUT
+        sent.append(request)
+        return io.BytesIO(BLOG_FEED.encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    assert fetch_blog_post_url("2.11", WEBSITE_URL) == BLOG_URL
+    assert [request.full_url for request in sent] == [f"{WEBSITE_URL}/blog/rss.xml"]
+    assert sent[0].get_header("User-agent", "").startswith("MusicAssistantRelease ")
+
+
+@pytest.mark.parametrize(
+    ("feeds", "expected"),
+    [
+        ({WEBSITE_URL: BLOG_FEED, BETA_WEBSITE_URL: BLOG_FEED}, BLOG_URL),
+        (
+            {WEBSITE_URL: BLOG_FEED.replace(POST_2_11, ""), BETA_WEBSITE_URL: BLOG_FEED},
+            BETA_BLOG_URL,
+        ),
+        ({BETA_WEBSITE_URL: BLOG_FEED}, BETA_BLOG_URL),
+        ({}, None),
+    ],
+    ids=["website", "website-without-post", "website-unreachable", "none"],
+)
+def test_stable_blog_post_url_uses_the_beta_website_until_the_website_has_it(
+    monkeypatch: pytest.MonkeyPatch, feeds: dict[str, str], expected: str | None
+) -> None:
+    """A stable release line links the website's post, or the beta website's until then."""
+
+    def urlopen(request: urllib.request.Request, **_kwargs: object) -> io.BytesIO:
+        website = request.full_url.removesuffix("/blog/rss.xml")
+        if website not in feeds:
+            raise urllib.error.URLError("unreachable")
+        return io.BytesIO(feeds[website].encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    assert stable_blog_post_url("2.11") == expected
 
 
 def test_addon_version_update_leaves_the_rest_of_the_config_alone(tmp_path: Path) -> None:
@@ -946,13 +1476,19 @@ def test_release_workflow_uses_minimum_preflight_permissions_and_expected_app() 
         "pull-requests": "read",
     }
     assert jobs["build_artifacts"]["permissions"] == {"contents": "write"}
-    assert workflow.count("actions/create-github-app-token@") == 6
-    assert workflow.count("outputs.installation-id") == 6
+    assert workflow.count("actions/create-github-app-token@") == 8
+    assert workflow.count("outputs.installation-id") == 8
     assert 'EXPECTED_APP_INSTALLATION_ID: "146062122"' in workflow
     assert set(re.findall(r"secrets\.([A-Z0-9_]+)", workflow)) == {
-        "MUSIC_ASSISTANT_BOT_PRIVATE_KEY"
+        "ANTHROPIC_API_KEY",
+        "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL",
+        "DISCORD_BETA_WEBHOOK_URL",
+        "MUSIC_ASSISTANT_BOT_PRIVATE_KEY",
     }
-    assert set(re.findall(r"vars\.([A-Z0-9_]+)", workflow)) == {"MUSIC_ASSISTANT_BOT_CLIENT_ID"}
+    assert set(re.findall(r"vars\.([A-Z0-9_]+)", workflow)) == {
+        "DISCORD_BETA_TESTERS_ROLE_ID",
+        "MUSIC_ASSISTANT_BOT_CLIENT_ID",
+    }
     assert "ref: main" not in workflow
     assert "HEAD:main" not in workflow
     assert "compare-release-versions" in workflow
@@ -1000,7 +1536,7 @@ def test_release_workflow_dispatch_source_sha_is_optional_for_recovery() -> None
     assert triggers["workflow_dispatch"]["inputs"]["source_sha"] == {
         "description": (
             "Exact full commit SHA for draft/published recovery; leave empty to "
-            "resolve the current channel branch head"
+            "resolve the current channel branch head (for a stable X.Y.0: its newest RC)"
         ),
         "required": False,
         "type": "string",
@@ -1012,37 +1548,151 @@ def test_release_workflow_dispatch_source_sha_is_optional_for_recovery() -> None
     }
 
 
-def test_release_workflow_exact_source_resolution_uses_requested_sha() -> None:
-    """Resolve exact source commit honors recovery SHAs and rejects bad ones."""
-    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    resolve_step = _workflow_step(
-        cast("dict[str, Any]", yaml.safe_load(workflow)),
-        "resolve",
-        "Resolve exact source commit",
+def test_release_workflow_resolves_the_exact_source_of_its_version() -> None:
+    """Resolve picks the branch and the exact source of the version, with the stable promotion."""
+    workflow = cast("dict[str, Any]", yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8")))
+    branch_step = _workflow_step(workflow, "resolve", "Resolve source branch")
+    source_step = _workflow_step(workflow, "resolve", "Resolve exact source commit")
+
+    assert branch_step["env"]["VERSION"] == "${{ inputs.version }}"
+    assert '--version "$VERSION"' in branch_step["run"]
+    assert source_step["env"] == {
+        "CHANNEL": "${{ inputs.channel }}",
+        "REQUESTED_SHA": "${{ inputs.source_sha }}",
+        "VERSION": "${{ inputs.version }}",
+    }
+    assert "release_workflow.py resolve-source" in source_step["run"]
+    assert '--requested-sha "$REQUESTED_SHA"' in source_step["run"]
+    assert "--repository source" in source_step["run"]
+    outputs = workflow["jobs"]["resolve"]["outputs"]
+    assert outputs["source_sha"] == "${{ steps.source.outputs.sha }}"
+    assert outputs["promote_stable"] == "${{ steps.source.outputs.promote_stable }}"
+    assert outputs["stable_sha"] == "${{ steps.source.outputs.stable_sha }}"
+
+
+@pytest.mark.parametrize(
+    ("channel", "version"),
+    [
+        ("stable", "2.10.17"),
+        ("rc", "2.11.0rc2"),
+        ("beta", "2.12.0b1"),
+        ("nightly", "2.12.0.dev2026121004"),
+    ],
+)
+def test_release_publishes_all_but_stable_as_prerelease(
+    tmp_path: Path, channel: str, version: str
+) -> None:
+    """Every release except a stable one is published as a prerelease."""
+    returncode, outputs, log = _run_release_step(
+        tmp_path, "resolve", "Validate version", {"CHANNEL": channel, "VERSION": version}
     )
 
-    assert resolve_step["env"] == {"REQUESTED_SHA": "${{ inputs.source_sha }}"}
-    resolve_run = str(resolve_step["run"])
+    assert returncode == 0, log
+    assert outputs == {"is_prerelease": str(channel != "stable").lower()}
 
-    expected_resolution = """\
-if [ -n "$REQUESTED_SHA" ]; then
-  requested_sha=$(printf '%s' "$REQUESTED_SHA" |
-    tr '[:upper:]' '[:lower:]')
-  if ! [[ "$requested_sha" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "source_sha must be a full commit SHA" >&2
-    exit 1
-  fi
-  source_sha=$(git -C source rev-parse "$requested_sha^{commit}")
-  if ! git -C source merge-base --is-ancestor "$source_sha" "$branch_sha"; then
-    echo "$source_sha is not part of ${{ steps.branch.outputs.branch }}" >&2
-    exit 1
-  fi
-else
-  source_sha="$branch_sha"
-fi
-echo "sha=$source_sha" >> "$GITHUB_OUTPUT"
-"""
-    assert expected_resolution in resolve_run
+
+def test_release_tests_and_builds_on_the_base_image_of_its_source() -> None:
+    """The release tests and builds its exact source on the base image its Dockerfile pins."""
+    workflow = cast("dict[str, Any]", yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8")))
+    checkout_step = _workflow_step(workflow, "exact_image", "Check out release source")
+    build_step = _workflow_step(workflow, "exact_image", "Build and push exact image")
+
+    assert workflow["jobs"]["preflight"]["with"] == {
+        "ref": "${{ needs.resolve.outputs.source_sha }}"
+    }
+    assert checkout_step["with"]["ref"] == "${{ needs.resolve.outputs.source_sha }}"
+    assert build_step["with"]["file"] == "source/Dockerfile"
+    assert "BASE_IMAGE_VERSION" not in build_step["with"]["build-args"]
+
+
+@pytest.mark.parametrize(
+    ("base_image_arg", "version"),
+    [
+        ("ARG BASE_IMAGE_VERSION=1.2.3", "1.2.3"),
+        ("ARG BASE_IMAGE_VERSION=latest", None),
+        ("", None),
+    ],
+)
+def test_tests_run_on_the_base_image_the_dockerfile_pins(
+    tmp_path: Path, base_image_arg: str, version: str | None
+) -> None:
+    """The test workflow runs in the base image version the Dockerfile pins, and needs one."""
+    (tmp_path / "Dockerfile").write_text(
+        f"{base_image_arg}\nFROM ghcr.io/music-assistant/base:$BASE_IMAGE_VERSION\n",
+        encoding="utf-8",
+    )
+
+    returncode, outputs, log = _run_test_container_step(tmp_path)
+
+    if version is None:
+        assert returncode == 1, log
+        assert "::error::Dockerfile must pin ARG BASE_IMAGE_VERSION" in log
+        assert "base_image_version" not in outputs
+    else:
+        assert returncode == 0, log
+        assert outputs == {"base_image_version": version, "shards": "[1,2,3]"}
+
+
+def test_dockerfile_pins_the_base_image_its_tests_run_on(tmp_path: Path) -> None:
+    """The repository's Dockerfile pins a base image version the test workflow accepts."""
+    shutil.copy(ROOT / "Dockerfile", tmp_path / "Dockerfile")
+
+    returncode, outputs, log = _run_test_container_step(tmp_path)
+
+    assert returncode == 0, log
+    assert re.fullmatch(r"\d+\.\d+\.\d+", outputs["base_image_version"])
+
+
+def test_release_workflow_moves_stable_after_the_release() -> None:
+    """Only a published stable X.Y.0 moves stable, with a token of the expected App."""
+    jobs = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    job = jobs["promote_stable"]
+
+    assert job["needs"] == ["resolve", "publish_release"]
+    assert job["if"] == "needs.resolve.outputs.promote_stable == 'true'"
+    assert job["permissions"] == {}
+    token, identity, move = job["steps"]
+    assert token["with"]["repositories"] == "${{ github.repository }}"
+    assert token["with"]["permission-contents"] == "write"
+    assert '[ "$APP_SLUG" != "$EXPECTED_APP_SLUG" ]' in identity["run"]
+    assert move["env"]["GH_TOKEN"] == "${{ steps.stable_token.outputs.token }}"
+
+
+@pytest.mark.parametrize(
+    ("current", "returncode", "moved"),
+    [
+        pytest.param("resolved", 0, True, marks=needs_jq),
+        ("source", 0, False),
+        ("other", 1, False),
+    ],
+)
+def test_release_workflow_moves_stable_only_from_the_head_it_resolved(
+    tmp_path: Path, current: str, returncode: int, moved: bool
+) -> None:
+    """Stable moves from the head resolve saw; a rerun passes, and a moved stable stops it."""
+    shas = {"source": "a" * 40, "resolved": "b" * 40, "other": "c" * 40}
+    result, _, log = _run_release_step(
+        tmp_path,
+        "promote_stable",
+        "Move stable",
+        {
+            "SOURCE_SHA": shas["source"],
+            "STABLE_SHA": shas["resolved"],
+            "STUB_STABLE_SHA": shas[current],
+            "VERSION": "2.11.0",
+        },
+    )
+
+    assert result == returncode, log
+    writes = (tmp_path / "gh.log").read_text(encoding="utf-8").splitlines()
+    assert writes == (
+        [
+            "api --method PATCH repos/music-assistant/server/git/refs/heads/stable "
+            f"-f sha={shas['source']} -F force=true"
+        ]
+        if moved
+        else []
+    )
 
 
 def test_release_workflow_discovers_exact_drafts_from_paginated_releases() -> None:
@@ -1171,6 +1821,164 @@ def test_release_workflow_docs_dispatch_never_fails_the_release() -> None:
     assert "::warning" in warning["run"]
 
 
+def test_release_workflow_provider_repositories_dispatch_never_fails_the_release() -> None:
+    """
+    The provider template and the unmaintained providers hear about each nightly and beta.
+
+    Neither dispatch can fail the release.
+    """
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(workflow)["jobs"]
+    job = jobs["notify_provider_repositories"]
+
+    assert job["needs"] == ["resolve", "publish_release"]
+    assert job["if"] == (
+        "needs.resolve.outputs.is_current == 'true' && "
+        "(inputs.channel == 'nightly' || inputs.channel == 'beta')"
+    )
+    assert job["permissions"] == {}
+    assert not any(
+        "notify_provider_repositories" in str(other.get("needs", "")) for other in jobs.values()
+    )
+    *guarded_steps, warning = job["steps"]
+    assert all(step["continue-on-error"] is True for step in guarded_steps)
+    repositories = ["community-provider-template", "unmaintained-providers"]
+    assert guarded_steps[0]["with"]["repositories"].split() == repositories
+    dispatch = guarded_steps[-1]["run"]
+    assert "server-release" in dispatch
+    assert f"for repo in {' '.join(repositories)}; do" in dispatch
+    assert '"repos/music-assistant/$repo/dispatches"' in dispatch
+    assert warning["if"] == "steps.dispatch.outcome != 'success'"
+    assert "::warning" in warning["run"]
+
+
+def test_release_workflow_discord_announcement_never_fails_the_release() -> None:
+    """
+    Discord hears about a release after its add-on update, from the run that published it.
+
+    The announcement cannot fail the release.
+    """
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(workflow)["jobs"]
+    job = jobs["announce_release"]
+
+    assert job["needs"] == ["resolve", "update_addon"]
+    assert job["if"] == (
+        "inputs.channel != 'nightly' && needs.resolve.outputs.release_state != 'published'"
+    )
+    assert job["permissions"] == {"contents": "read"}
+    assert not any("announce_release" in str(other.get("needs", "")) for other in jobs.values())
+    *guarded_steps, warning = job["steps"]
+    assert all(step["continue-on-error"] is True for step in guarded_steps)
+    assert "python3 -m scripts.release_announcement" in guarded_steps[-1]["run"]
+    install = next(step for step in guarded_steps if "anthropic" in step.get("run", ""))
+    assert re.search(r"pip install anthropic==\d+\.\d+\.\d+$", install["run"].strip())
+    assert warning["if"] == "steps.announce.outcome != 'success'"
+    assert "::warning" in warning["run"]
+    workflow_call = _workflow_triggers(yaml.safe_load(workflow))["workflow_call"]
+    auto_release = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "auto-release.yml").read_text(encoding="utf-8")
+    )
+    for secret in (
+        "ANTHROPIC_API_KEY",
+        "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL",
+        "DISCORD_BETA_WEBHOOK_URL",
+    ):
+        assert workflow_call["secrets"][secret] == {"required": False}
+        assert secret in auto_release["jobs"]["trigger-release"]["secrets"]
+
+
+def _release_lines(path: Path) -> dict[str, str]:
+    """
+    Build a released 2.10 line on stable and 2.11 RCs on rc, both as ``origin/<branch>``.
+
+    rc is ahead of its newest RC, 2.11.0rc2, as after a fast-forward to dev for the next one.
+    """
+    _git(path, "tag", "2.10.0")
+    _git(path, "checkout", "-b", "stable")
+    commits = {"stable": _commit(path, "stable fix")}
+    _git(path, "tag", "2.10.1")
+    _git(path, "checkout", "dev")
+    _commit(path, "feature")
+    _git(path, "tag", "2.11.0b1")
+    _commit(path, "first rc")
+    _git(path, "tag", "2.11.0rc1")
+    commits["rc2"] = _commit(path, "second rc")
+    _git(path, "tag", "2.11.0rc2")
+    commits["rc"] = _commit(path, "fast-forwarded to dev")
+    for branch in ("stable", "rc"):
+        _set_remote_branch(path, branch, commits[branch])
+    return commits
+
+
+def _addon_files(tmp_path: Path) -> tuple[Path, Path]:
+    config = tmp_path / "config.yaml"
+    config.write_text("name: Test\nversion: old\nstage: stable\n", encoding="utf-8")
+    return config, tmp_path / "CHANGELOG.md"
+
+
+def _set_remote_branch(path: Path, branch: str, sha: str) -> None:
+    _git(path, "update-ref", f"refs/remotes/origin/{branch}", sha)
+
+
+def _run_release_step(
+    tmp_path: Path, job_name: str, step_name: str, env: Mapping[str, str]
+) -> tuple[int, dict[str, str], str]:
+    workflow = cast("dict[str, Any]", yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8")))
+    # the runner fills in the workflow's env expressions; each stands in as its own name here
+    script = re.sub(
+        r"\$\{\{ env\.(\w+) \}\}",
+        lambda match: match.group(1),
+        _workflow_step(workflow, job_name, step_name)["run"],
+    )
+    (tmp_path / ".release-workflow").symlink_to(ROOT)
+    return _run_script(tmp_path, script, env)
+
+
+def _run_test_container_step(tmp_path: Path) -> tuple[int, dict[str, str], str]:
+    workflow = cast(
+        "dict[str, Any]",
+        yaml.safe_load((ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")),
+    )
+    step = _workflow_step(workflow, "changes", "Determine test container and shards")
+    return _run_script(tmp_path, step["run"], {"MODE": "full"})
+
+
+def _run_script(
+    tmp_path: Path, script: str, env: Mapping[str, str]
+) -> tuple[int, dict[str, str], str]:
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    stub = stub_dir / "gh"
+    stub.write_text(STUB_GH, encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    output_file = tmp_path / "github_output"
+    output_file.write_text("", encoding="utf-8")
+    (tmp_path / "gh.log").write_text("", encoding="utf-8")
+    result = subprocess.run(  # noqa: S603
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],  # noqa: S607
+        capture_output=True,
+        check=False,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            # the steps run the release script, which needs this interpreter, not the system's
+            "PATH": os.pathsep.join(
+                [str(stub_dir), str(Path(sys.executable).parent), os.environ["PATH"]]
+            ),
+            "GITHUB_OUTPUT": str(output_file),
+            "GITHUB_REPOSITORY": "music-assistant/server",
+            "RUNNER_TEMP": str(tmp_path),
+            "STUB_GH_LOG": str(tmp_path / "gh.log"),
+            **env,
+        },
+        text=True,
+    )
+    lines = output_file.read_text(encoding="utf-8").splitlines()
+    outputs = dict(line.split("=", 1) for line in lines)
+    return result.returncode, outputs, result.stdout + result.stderr
+
+
 def _api_asset(path: Path) -> dict[str, str | int]:
     return {
         "name": path.name,
@@ -1213,6 +2021,15 @@ def _commit(path: Path, message: str) -> str:
     _git(path, "add", "state")
     _git(path, "commit", "-m", message)
     return _git(path, "rev-parse", "HEAD")
+
+
+def _pin_base_image(path: Path, version: str, extra: str = "") -> None:
+    (path / "Dockerfile").write_text(
+        f"ARG BASE_IMAGE_VERSION={version}\nFROM ghcr.io/music-assistant/base:x\n{extra}",
+        encoding="utf-8",
+    )
+    _git(path, "add", "Dockerfile")
+    _git(path, "commit", "-m", f"pin base image {version}")
 
 
 def _git(path: Path, *args: str) -> str:

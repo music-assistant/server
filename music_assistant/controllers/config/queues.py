@@ -22,7 +22,10 @@ from music_assistant.controllers.config.helpers import (
     _raw_config_to_store,
     _with_translation_owner,
 )
-from music_assistant.controllers.player_queues.constants import CONF_AUTOPLAY_PLAYLIST
+from music_assistant.controllers.player_queues.constants import (
+    CONF_AUTOPLAY_PLAYLIST,
+    QUEUE_ID_PATTERN,
+)
 from music_assistant.helpers.api import api_command
 
 if TYPE_CHECKING:
@@ -42,10 +45,16 @@ class PlayerQueueConfigMixin:
 
     @api_command("config/player_queues", required_scope=Scope.CONFIG_PLAYERS_READ)
     def get_player_queue_configs(self) -> list[PlayerQueueConfig]:
-        """Return all (stored) queue configurations."""
+        """Return the stored configuration of each queue that is the queue of its player."""
+        queues = self.mass.player_queues
         return [
             self._parse_player_queue_config(queue_id, raw_conf)
             for queue_id, raw_conf in list(self.get(CONF_PLAYER_QUEUES, {}).items())
+            # settings stored under a player id whose queue has an id of its own are not
+            # that queue's
+            if queues.queue_id_for(player_id := queues.player_id_for(queue_id)) == queue_id
+            # and a queue with an id of its own is listed once its player is known
+            and not (player_id == queue_id and QUEUE_ID_PATTERN.fullmatch(queue_id))
         ]
 
     @api_command("config/player_queues/get", required_scope=Scope.CONFIG_PLAYERS_READ)

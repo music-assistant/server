@@ -24,6 +24,7 @@ from music_assistant.providers.musiccast.musiccast import (
 )
 from music_assistant.providers.musiccast.player import MusicCastPlayer
 from music_assistant.providers.musiccast.provider import MusicCastPlayerHelper, MusicCastProvider
+from tests.common import use_queue_id_binding
 
 # the real server with fake providers, for the tests of MusicCast zones on a running server
 from tests.scenarios.conftest import scenario  # noqa: F401
@@ -66,6 +67,7 @@ class FakeMusicCastDevice:
             group_client_list=[],
             group_server_zone="main",
             group_update_lock=asyncio.Lock(),
+            capabilities=[],
         )
 
     @staticmethod
@@ -82,6 +84,7 @@ class FakeMusicCastDevice:
             sound_program=None,
             sound_program_list=[],
             capabilities=[],
+            signal_info=None,
         )
 
     async def fetch(self) -> None:
@@ -187,6 +190,7 @@ class MusicCastNetwork:
         )
         mass.create_task.side_effect = self._create_task
         mass.streams.base_url = "http://ma:8097"
+        use_queue_id_binding(mass.player_queues)
         mass.config.get_base_protocol_config.side_effect = self._protocol_config
         self.mass = mass
         config = MagicMock(instance_id="musiccast")

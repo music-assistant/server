@@ -13,6 +13,7 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
 )
 
+from music_assistant.controllers.provider_proxy import on_shared_app
 from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
 
 from .constants import BASE_URL, JSONAPI_CONTENT_TYPE, OPEN_API_URL
@@ -79,9 +80,12 @@ class TidalAPIClient:
             query["replaceMedia"] = replace_media
         headers = kwargs.pop("headers", {})
         headers["Accept"] = JSONAPI_CONTENT_TYPE
-        data = await self.get(
-            endpoint, base_url=OPEN_API_URL, params=query, headers=headers, **kwargs
-        )
+        # the provider proxy may answer a catalog request of MA's own app once it names the
+        # country, as the proxy's token has no account to take it from
+        with on_shared_app(bool(self.auth.country_code)):
+            data = await self.get(
+                endpoint, base_url=OPEN_API_URL, params=query, headers=headers, **kwargs
+            )
         # A valid JSON:API read always carries a top-level "data"; an empty body
         # ({"success": True}) or error document lacks it, so raise instead of
         # returning a silently empty result that would be cached as a no-match.
@@ -205,7 +209,7 @@ class TidalAPIClient:
             method, url, headers=headers, params=params, **kwargs
         ) as response:
             if response.status != 401:
-                return await self._handle_response(response)
+                return await self._handle_response(response, endpoint)
 
         # The token was rejected before its known expiry (e.g. invalidated
         # server-side): force a refresh and retry the request once.
@@ -217,14 +221,16 @@ class TidalAPIClient:
         async with self.mass.http_session.request(
             method, url, headers=headers, params=params, **kwargs
         ) as response:
-            return await self._handle_response(response)
+            return await self._handle_response(response, endpoint)
 
-    async def _handle_response(self, response: ClientResponse) -> tuple[dict[str, Any], str]:
+    async def _handle_response(
+        self, response: ClientResponse, endpoint: str
+    ) -> tuple[dict[str, Any], str]:
         """Handle API response and common error conditions."""
         if response.status == 401:
             raise LoginFailed("Authentication failed")
         if response.status == 404:
-            raise MediaNotFoundError(f"Item not found: {response.url}")
+            raise MediaNotFoundError(f"Item not found: {endpoint}")
         if response.status == 429:
             retry_after = int(response.headers.get("Retry-After", 30))
             raise RateLimited("Tidal Rate limit reached", backoff_time=retry_after)

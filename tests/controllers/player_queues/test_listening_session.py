@@ -21,6 +21,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue_1"
 PROVIDER = "test--1"
@@ -64,7 +65,9 @@ MEDIA_ITEMS: dict[str, Audiobook | PodcastEpisode | Track] = {
 }
 
 
-def _controller(userid: str | None, served: bool) -> PlayerQueuesController:
+def _controller(
+    userid: str | None, served: bool, episode_2_userid: str | None = None
+) -> PlayerQueuesController:
     items = [
         QueueItem(
             queue_id=QUEUE_ID,
@@ -72,10 +75,11 @@ def _controller(userid: str | None, served: bool) -> PlayerQueuesController:
             name=media_item.name,
             duration=media_item.duration,
             media_item=media_item,
+            userid=episode_2_userid if item_id == "episode_2" and episode_2_userid else userid,
         )
         for item_id, media_item in MEDIA_ITEMS.items()
     ]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Queue", available=True, items=len(items)
@@ -84,7 +88,6 @@ def _controller(userid: str | None, served: bool) -> PlayerQueuesController:
         QUEUE_ID: PlayerQueueData(
             queue=queue,
             items=items,
-            userid=userid,
             served_item_ids=dict.fromkeys(MEDIA_ITEMS) if served else {},
         )
     }
@@ -97,11 +100,11 @@ def _controller(userid: str | None, served: bool) -> PlayerQueuesController:
 def _play(
     ctrl: PlayerQueuesController,
     reports: tuple[tuple[int, PlaybackState, str, bool], ...],
-) -> list[tuple[str, str, int, int]]:
+) -> list[tuple[str, str, str, int, int]]:
     """
     Feed player reports as (clock offset, state, queue item, available).
 
-    Returns the written sessions as (item_id, media_type, start offset, seconds).
+    Returns the written sessions as (item_id, media_type, userid, start offset, seconds).
     """
     start = time.time()
     clock = Mock(return_value=start)
@@ -121,6 +124,7 @@ def _play(
                 # changes with every report, like a playing player's position does
                 corrected_elapsed_time=elapsed,
                 group_members=[],
+                fake_paused=False,
             )
             ctrl._update_queue_from_player(player)  # type: ignore[arg-type]
     upsert = cast("Mock", ctrl.mass.music.database.upsert)
@@ -128,6 +132,7 @@ def _play(
         (
             call.args[1]["item_id"],
             call.args[1]["media_type"],
+            call.args[1]["userid"],
             round(call.args[1]["timestamp"] - start),
             call.args[1]["seconds"],
         )
@@ -175,17 +180,30 @@ def test_audiobook_playing_time_is_written_per_session(
         ),
     )
 
-    assert [(start, seconds) for _, _, start, seconds in sessions] == expected
-    assert {(item_id, media_type) for item_id, media_type, _, _ in sessions} <= {
-        ("book_1", "audiobook")
-    }
+    assert [(start, seconds) for *_, start, seconds in sessions] == expected
+    assert {session[:3] for session in sessions} <= {("book_1", "audiobook", "user_1")}
 
 
-def test_episodes_count_for_their_podcast_and_tracks_not_at_all() -> None:
-    """Episodes of one podcast played in a row form one session of the podcast."""
+@pytest.mark.parametrize(
+    ("episode_2_userid", "expected"),
+    [
+        ("user_1", [("podcast_1", "podcast", "user_1", 0, 40)]),
+        (
+            "user_2",
+            [
+                ("podcast_1", "podcast", "user_1", 0, 20),
+                ("podcast_1", "podcast", "user_2", 20, 20),
+            ],
+        ),
+    ],
+)
+def test_episodes_count_for_their_podcast_and_tracks_not_at_all(
+    episode_2_userid: str, expected: list[tuple[str, str, str, int, int]]
+) -> None:
+    """Episodes of one podcast played in a row form one session per user who added them."""
     playing = PlaybackState.PLAYING
     sessions = _play(
-        _controller("user_1", served=True),
+        _controller("user_1", served=True, episode_2_userid=episode_2_userid),
         (
             (0, playing, "episode_1", True),
             (20, playing, "episode_2", True),
@@ -194,4 +212,4 @@ def test_episodes_count_for_their_podcast_and_tracks_not_at_all() -> None:
         ),
     )
 
-    assert sessions == [("podcast_1", "podcast", 0, 40)]
+    assert sessions == expected

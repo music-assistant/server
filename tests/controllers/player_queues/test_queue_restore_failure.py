@@ -18,6 +18,7 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant.controllers.player_queues.constants import CACHE_CATEGORY_PLAYER_QUEUE_STATE
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bind_queue_id_for_registration, use_queue_id_binding
 
 
 def _controller(cache_get: AsyncMock) -> Any:
@@ -29,6 +30,7 @@ def _controller(cache_get: AsyncMock) -> Any:
     queues = MagicMock()
     queues._queue_data = {}
     queues.mass.cache.get = cache_get
+    use_queue_id_binding(queues)
     return queues
 
 
@@ -36,9 +38,12 @@ def _player(queues: Any, player_id: str = "p1") -> Any:
     """
     Build a live player stand-in with the state fields the queue snapshot is built from.
 
+    The player has its queue id, as when it registers.
+
     :param queues: The queue-controller stand-in, whose players controller gets the player.
     :param player_id: The id of the player.
     """
+    bind_queue_id_for_registration(queues, player_id)
     player = SimpleNamespace(player_id=player_id, name="Player A", available=True)
     queues.mass.players.get_player = MagicMock(
         side_effect=lambda queried_id: player if queried_id == player_id else None
@@ -52,7 +57,8 @@ async def test_player_gets_a_queue_when_the_state_lookup_fails() -> None:
 
     await PlayerQueuesController.on_player_register(queues, _player(queues))
 
-    assert queues._queue_data["p1"].queue.queue_id == "p1"
+    queue_id = queues.queue_id_for("p1")
+    assert queues._queue_data[queue_id].queue.queue_id == queue_id
     queues.logger.warning.assert_called_once()
 
 
@@ -62,7 +68,8 @@ async def test_player_gets_a_queue_when_the_items_lookup_fails() -> None:
 
     await PlayerQueuesController.on_player_register(queues, _player(queues))
 
-    assert queues._queue_data["p1"].queue.queue_id == "p1"
+    queue_id = queues.queue_id_for("p1")
+    assert queues._queue_data[queue_id].queue.queue_id == queue_id
     queues.logger.warning.assert_called_once()
 
 
