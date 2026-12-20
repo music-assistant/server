@@ -1545,3 +1545,26 @@ async def test_leadership_transfer_runs_as_the_server(mock_mass: MagicMock) -> N
         "leader", "member", auto_play=False
     )
     assert acting_users == [None, None]
+
+
+async def test_a_cleared_queue_that_still_reads_as_playing_is_not_handed_over(
+    mock_mass: MagicMock,
+) -> None:
+    """The new leader of a leader without music is released, and nothing moves or starts on it."""
+    controller = PlayerController(mock_mass)
+    mock_mass.players = controller
+    provider = MockProvider("test", instance_id="test", mass=mock_mass)
+    leader = _player(_attach(provider, "leader", "Leader"))
+    _attach(provider, "member", "Member")
+    queue = _queue_stub("leader")
+    queue.items = 0
+    controller.get_active_queue = MagicMock(return_value=queue)  # type: ignore[method-assign]
+    controller.cmd_ungroup = AsyncMock()  # type: ignore[method-assign]
+    mock_mass.player_queues.transfer_queue = AsyncMock()
+    mock_mass.player_queues.resume = AsyncMock()
+
+    await controller._transfer_ad_hoc_leadership(leader, ["member"])
+
+    controller.cmd_ungroup.assert_awaited_once_with("member")
+    mock_mass.player_queues.transfer_queue.assert_not_awaited()
+    mock_mass.player_queues.resume.assert_not_awaited()

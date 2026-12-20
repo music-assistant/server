@@ -400,7 +400,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
             that should keep playing under a new leader.
         """
         active_queue = self.get_active_queue(leader)
-        was_playing = active_queue is not None and active_queue.state == PlaybackState.PLAYING
+        # a queue that was just cleared can still read as playing: it has no music to hand over
+        moved_queue = active_queue if active_queue is not None and active_queue.items else None
+        was_playing = moved_queue is not None and moved_queue.state == PlaybackState.PLAYING
         new_leader_id = elect_ad_hoc_leader(
             grouping_snapshot(self), leader.player_id, remaining_members
         )
@@ -413,7 +415,7 @@ class GroupCommandsMixin(_PlayerControllerBase):
         # The user's permission was checked on the player they acted on; the new leader
         # is the server's choice, so these steps run as the server.
         with system_auth_context():
-            if active_queue is not None and active_queue.items:
+            if moved_queue is not None:
                 # Move the queue to the new leader. transfer_queue frees the new leader from
                 # the old leader's group and stops the old leader; the playback position
                 # survives because stop() stores it in resume_pos.
