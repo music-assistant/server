@@ -74,11 +74,11 @@ MC_NETUSB_SOURCE_IDS = [
     "juke",
     "radiko",
 ]
-MC_CONTROL_SOURCE_IDS = MC_NETUSB_SOURCE_IDS
-MC_CONTROL_SOURCE_IDS.append(
+MC_CONTROL_SOURCE_IDS = [
+    *MC_NETUSB_SOURCE_IDS,
     # tuner can be controlled, will change the station
     "tuner",
-)
+]
 
 # for most sound modes we can just split at '_' and capitalize
 # here are some exceptions:
