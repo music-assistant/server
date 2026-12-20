@@ -113,6 +113,7 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
+    LEVEL_CROSSFADE_LOOKAHEAD,
     LIVE_SOURCE_INPUT_BURST,
     LOUDNESS_ESTIMATE_WAIT_SECONDS,
     MIN_VOICE_OVER_DURATION,
@@ -142,6 +143,7 @@ from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.smart_fades.level_crossfade import LevelCrossFade
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
     confirmed_source_length,
@@ -460,6 +462,8 @@ def fade_window_seconds(crossfade_mode: CrossfadeMode, standard_crossfade_durati
     """
     if crossfade_mode == CrossfadeMode.SMART_CROSSFADE:
         return SMART_CROSSFADE_DURATION
+    if crossfade_mode == CrossfadeMode.LEVEL_CROSSFADE:
+        return LEVEL_CROSSFADE_LOOKAHEAD
     return standard_crossfade_duration
 
 
@@ -2893,6 +2897,15 @@ class StreamsAudio:
                                 frame_aligned_pcm_size(
                                     fade_in_share_seconds(timing_info), pcm_format
                                 ),
+                            )
+                        elif isinstance(crossfade_smart_fade, LevelCrossFade):
+                            # Like a standard fade, LevelCrossFade passes everything after the
+                            # boundary through untouched. When overlap is zero and leading silence
+                            # was trimmed, include the short anti-click ramp window so the mix
+                            # receives audible frames to ramp before handing off to the body.
+                            incoming_crossfade_size = min(
+                                incoming_crossfade_size,
+                                crossfade_smart_fade.incoming_crossfade_bytes,
                             )
                         queue_track.streamdetails.seek_position = (
                             raw_seek_position

@@ -322,6 +322,25 @@ def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
     )
 
 
+# Tail window inspected for level-triggered crossfade cueing and silence trimming, in seconds.
+LEVEL_CROSSFADE_LOOKAHEAD: Final[int] = 20
+
+# Level-triggered crossfade configuration keys (stored under the player_queues core module)
+CONF_LEVEL_CROSSFADE_PRESET: Final[str] = "level_crossfade_preset"
+CONF_LEVEL_CROSSFADE_TRIGGER_DB: Final[str] = "level_crossfade_trigger_db"
+CONF_LEVEL_CROSSFADE_MAX_OVERLAP: Final[str] = "level_crossfade_max_overlap"
+CONF_LEVEL_CROSSFADE_FADE_OUT_CURVE: Final[str] = "level_crossfade_fade_out_curve"
+CONF_LEVEL_CROSSFADE_FADE_IN_PCT: Final[str] = "level_crossfade_fade_in_pct"
+
+LEVEL_CROSSFADE_PRESET_CUSTOM: Final[str] = "custom"
+
+DEFAULT_LEVEL_CROSSFADE_PRESET: Final[str] = "radio"
+DEFAULT_LEVEL_CROSSFADE_TRIGGER_DB: Final[int] = -25
+DEFAULT_LEVEL_CROSSFADE_MAX_OVERLAP: Final[float] = 8.5
+DEFAULT_LEVEL_CROSSFADE_FADE_OUT_CURVE: Final[float] = 1.7
+DEFAULT_LEVEL_CROSSFADE_FADE_IN_PCT: Final[int] = 0
+
+
 def _get_default_buffer_size() -> str:
     # Unknown memory (0.0) picks the conservative Minimal default, unlike the
     # available-presets list which fails open — meets_memory_target() also fails open,

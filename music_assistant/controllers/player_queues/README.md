@@ -948,8 +948,13 @@ the global value.
 | `autoplay_mode` | global and per queue | `auto` | `autoplay.py` |
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
-| `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
+| `crossfade_mode` | global and per queue | smart crossfade when available, else standard (`standard_crossfade`, `smart_crossfade`, `level_crossfade`) | the Streams Controller |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
+| `level_crossfade_preset` | global | `radio` (`radio`, `club`, `gentle`, `gap_killer`, `custom`) | `smart_fades/level_crossfade/config.py`, for level-triggered crossfade |
+| `level_crossfade_trigger_db` | global | -25 dB (-48 to -1) | `smart_fades/level_crossfade/config.py`, when preset is `custom` |
+| `level_crossfade_max_overlap` | global | 8.5 seconds (0-20; 0 trims silence only) | `smart_fades/level_crossfade/config.py`, advanced, when preset is `custom` |
+| `level_crossfade_fade_out_curve` | global | 1.7 (1-4) | `smart_fades/level_crossfade/config.py`, advanced, when preset is `custom` |
+| `level_crossfade_fade_in_pct` | global | 0% (0-100) | `smart_fades/level_crossfade/config.py`, advanced, when preset is `custom` |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
 

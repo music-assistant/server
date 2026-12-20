@@ -19,6 +19,10 @@ from music_assistant.controllers.streams.smart_fades.fades import (
     VoiceOverFade,
 )
 from music_assistant.controllers.streams.smart_fades.helpers import detect_effective_audio_end
+from music_assistant.controllers.streams.smart_fades.level_crossfade import (
+    build_level_crossfade,
+    level_crossfade_config_from_mass,
+)
 from music_assistant.controllers.streams.smart_fades.vocal import (
     PROTECTIVE_VOCAL_CONFIG,
     VocalMask,
@@ -68,7 +72,7 @@ class SmartFadesMixer:
         :param fade_out_streamdetails: Stream details for the outgoing track.
         :param pcm_format: Audio format of both input buffers (and mix output).
         :param standard_crossfade_duration: Duration in seconds for standard crossfade.
-        :param mode: Smart fades mode (SMART_CROSSFADE, STANDARD_CROSSFADE or VOICE_OVER).
+        :param mode: Smart fades mode (SMART_CROSSFADE, LEVEL_CROSSFADE, STANDARD_CROSSFADE or VOICE_OVER).
         :param fade_out_data: PCM buffer of the outgoing track's tail.
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
         """
@@ -91,6 +95,14 @@ class SmartFadesMixer:
                 fade_in_streamdetails=fade_in_streamdetails,
                 fade_out_streamdetails=fade_out_streamdetails,
                 fade_out_bytes_len=len(fade_out_data),
+                fade_in_bytes_len=fade_in_bytes_len,
+                pcm_format=pcm_format,
+            )
+        elif mode == CrossfadeMode.LEVEL_CROSSFADE:
+            smart_fade = await self._build_level_crossfade(
+                fade_in_streamdetails=fade_in_streamdetails,
+                fade_out_streamdetails=fade_out_streamdetails,
+                fade_out_data=fade_out_data,
                 fade_in_bytes_len=fade_in_bytes_len,
                 pcm_format=pcm_format,
             )
@@ -348,3 +360,23 @@ class SmartFadesMixer:
         frame_size = pcm_format.channels * pcm_format.bit_depth // 8
         retained_frames = math.ceil(retained_seconds * pcm_format.pcm_sample_size / frame_size)
         return min(fade_out_bytes_len, retained_frames * frame_size)
+
+    async def _build_level_crossfade(
+        self,
+        fade_in_streamdetails: StreamDetails,
+        fade_out_streamdetails: StreamDetails,
+        fade_out_data: bytes,
+        fade_in_bytes_len: int,
+        pcm_format: AudioFormat,
+    ) -> SmartFade | None:
+        """Attempt to build a LevelCrossFade, returning ``None`` to fall back to standard."""
+        config = level_crossfade_config_from_mass(self.streams.mass)
+        return await build_level_crossfade(
+            logger=self.logger,
+            fade_in_streamdetails=fade_in_streamdetails,
+            fade_out_streamdetails=fade_out_streamdetails,
+            fade_out_data=fade_out_data,
+            fade_in_bytes_len=fade_in_bytes_len,
+            pcm_format=pcm_format,
+            config=config,
+        )

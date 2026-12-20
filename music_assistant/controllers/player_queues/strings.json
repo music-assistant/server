@@ -42,18 +42,54 @@
     },
     "crossfade_mode": {
       "label": "Crossfade mode",
-      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.",
+      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.\n\nLevel-triggered crossfade measures each outgoing track's audio level directly and trims leading and trailing silence for crisp, asymmetric transitions without stepping on cold endings or quiet intros, with no audio analysis provider required.",
       "options": {
         "standard_crossfade": "Standard crossfade",
         "smart_crossfade": "Smart crossfade",
+        "level_crossfade": "Level-triggered crossfade",
         "global": "Global"
       },
       "option_descriptions": {
+        "level_crossfade": "Triggers transitions from the outgoing track's audio level and trims silence without requiring audio analysis.",
         "global": "Follow the default for all players."
       },
       "disabled_reasons": {
         "smart_crossfade": "Not available on this server: smart crossfade needs the smart fades analysis provider and a larger audio buffer (balanced or higher)."
       }
+    },
+    "level_crossfade_preset": {
+      "label": "Level-triggered preset",
+      "description": "Listening profile for level-triggered crossfade. Choose Custom to adjust the tuning controls below.",
+      "options": {
+        "radio": "Radio",
+        "club": "Club",
+        "gentle": "Gentle blend",
+        "gap_killer": "Gap killer only",
+        "custom": "Custom"
+      },
+      "option_descriptions": {
+        "radio": "Waits for a quiet drop, starts the next track at full volume, and ducks the outgoing tail smoothly.",
+        "club": "Overlaps earlier and tighter for continuous high-energy playback.",
+        "gentle": "Fades the next track in softly alongside a smooth outgoing fade.",
+        "gap_killer": "Trims dead silence between tracks with zero overlap.",
+        "custom": "Use the Trigger level and advanced controls below."
+      }
+    },
+    "level_crossfade_trigger_db": {
+      "label": "Trigger level (dB)",
+      "description": "How far the outgoing track drops before starting the next track. Higher values (such as -12 dB) overlap earlier; lower values (such as -25 dB) wait longer to protect cold endings and quiet outros."
+    },
+    "level_crossfade_max_overlap": {
+      "label": "Maximum overlap (seconds)",
+      "description": "Caps the longest overlap allowed on long fade-outs. Set to 0 to trim silence without overlapping."
+    },
+    "level_crossfade_fade_out_curve": {
+      "label": "Fade-out shape",
+      "description": "Controls how quickly the outgoing track fades down. 1.0 is a straight fade; higher values duck down faster at the start so the next track stands out."
+    },
+    "level_crossfade_fade_in_pct": {
+      "label": "Fade-in ramp (%)",
+      "description": "Percentage of the overlap spent ramping the incoming track up. 0% starts the next track right away at full volume; 100% fades it in across the full overlap."
     },
     "smart_shuffle_enabled": {
       "label": "Smart shuffle",

@@ -27,13 +27,17 @@ from music_assistant.controllers.streams.audio import (
     pcm_frame_size,
     tail_crossfade_mode,
 )
-from music_assistant.controllers.streams.constants import MIN_VOICE_OVER_DURATION
+from music_assistant.controllers.streams.constants import (
+    LEVEL_CROSSFADE_LOOKAHEAD,
+    MIN_VOICE_OVER_DURATION,
+)
 from music_assistant.controllers.streams.smart_fades.fades import (
     SmartCrossFade,
     StandardCrossFade,
     VoiceOverFade,
 )
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.smart_fades.level_crossfade import LevelCrossFade
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 
 PCM_16_STEREO = AudioFormat(
@@ -85,13 +89,14 @@ def test_frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat, expecte
     ("crossfade_mode", "expected"),
     [
         (CrossfadeMode.SMART_CROSSFADE, SMART_CROSSFADE_DURATION),
+        (CrossfadeMode.LEVEL_CROSSFADE, LEVEL_CROSSFADE_LOOKAHEAD),
         (CrossfadeMode.STANDARD_CROSSFADE, 8),
         # a mode without a window of its own takes the standard one
         (CrossfadeMode.VOICE_OVER, 8),
     ],
 )
 def test_fade_window_seconds(crossfade_mode: CrossfadeMode, expected: float) -> None:
-    """A smart fade has a window of its own; every other mode takes the standard one."""
+    """Smart and level-triggered modes have windows of their own; others take the standard one."""
     assert fade_window_seconds(crossfade_mode, 8) == expected
 
 
@@ -172,6 +177,7 @@ def test_applied_crossfade_mode_of_a_standard_fade(requested_mode: CrossfadeMode
     ("fade_class", "requested_mode"),
     [
         (SmartCrossFade, CrossfadeMode.SMART_CROSSFADE),
+        (LevelCrossFade, CrossfadeMode.LEVEL_CROSSFADE),
         (VoiceOverFade, CrossfadeMode.VOICE_OVER),
     ],
 )

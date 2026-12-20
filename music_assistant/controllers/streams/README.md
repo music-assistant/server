@@ -98,6 +98,7 @@ controllers/streams/
   smart_fades/         - Smart crossfade planning and mixing
     mixer.py           - SmartFadesMixer: loads both analysis rows, picks the fade, runs the mix
     fades.py           - SmartCrossFade, StandardCrossFade and VoiceOverFade: the ffmpeg mix per mode
+    level_crossfade/   - Pure-NumPy level-triggered asymmetric crossfade (config, DSP, streaming fade)
     planner/           - Transition planner, pure over the stored analysis (no audio bytes)
       planner.py       - SmartCrossFadePlanner: pipeline, rescue pass, fallbacks, per-transition log line
       context.py       - TransitionContext: per-transition facts (anchors, tier, vocals, kicks, segue facts)
@@ -480,7 +481,7 @@ In a queue with crossfade or smart fades the stream of a track is more than the 
 - One pass runs at a time. While it runs for a player that is still there, a request of another player reads beside it: the track's own audio from the buffer, up to where a pass starts at the latest or as far as a pass has passed the track's own audio, and the end once it is kept. When that request gets further first, a pass that waits for no request takes the place of the running one: it reads the track on as its source delivers it and makes the end, and every request reads the track's own audio behind it from the buffer, the one that drove the pass as well. So no request waits for another player to read on, nor for a source that still delivers the track to have delivered all of it. A request that waits for a mix looks every half second whether its player is still there, and a pass that waits for no request makes no mix once every player has gone.
 - The track's own audio is read from a whole number of seconds after the lead-in, one to two seconds before the audio that is asked: a whole frame in every format, so the same samples as in the pass from the start, at the same volume normalization gain (see Volume Normalization). The tail that is held back for a fade is cut at exactly the fade window, so every pass starts the fade at the same moment. A pass never starts inside that tail: a request into the last seconds of a track reads the track from before it, so the mix is the one a playthrough makes. A source that still delivers the track has its audio passed on before the tail is held back, so a pass can have handed out audio of the tail. A pass after it then starts just before that audio, and the end starts after it: what a request got as the track's own audio stays that for every request.
 - The file declares the track from its start to its end, and four seconds more with smart fades, which can slow the end of a track down. Once the fade into the track is known the size is what the fade left of the track, and once the end is made it is the real size. The body ends where the mix has taken over.
-- Kept as PCM, for the track that plays and the one after it: the lead-in and the end, each at most the fade window (8 seconds by default, 45 with smart fades).
+- Kept as PCM, for the track that plays and the one after it: the lead-in and the end, each at most the fade window (8 seconds by default, 20 with level-triggered crossfade, 45 with smart fades).
 - A track that comes around again while its file is still kept (a queue that repeats one track, or two) would get the file of its play before, with those mixes in it. Such a queue keeps the stream without a length.
 
 An item that declares a tail overlap keeps the stream without a length. The track it plays into is a file that starts with that mix.
@@ -601,6 +602,7 @@ A provider can report what plays in a live source or on a radio station with `Au
 Smart fades mix the outgoing track's held-back tail (up to 45 seconds) with the incoming track's head in one ffmpeg process, in both flow mode (continuous stream) and per-item mode (gapless playback). A source that hands its audio over just-in-time (`StreamDetails.is_realtime`) holds that tail back out of what it banks ahead of playback, and the head start of the player comes out of the same bank: at the first track changes of a session on such a source there is less than the fade window left to hold back, or nothing, and the fade is shorter or left out. A player that reads far ahead of play time leaves the source room for that tail by reading ahead of it a little at first (the Sendspin provider does). `SmartFadesMixer.build()` picks the fade for each boundary from the crossfade mode:
 
 - `SMART_CROSSFADE`: `SmartCrossFade` plans the transition with `SmartCrossFadePlanner` and renders it with `TransitionRenderer`
+- `LEVEL_CROSSFADE`: `LevelCrossFade` measures the outgoing tail's sliding RMS envelope and trims leading/trailing silence (with a sustained quiet-intro guard) in pure NumPy without requiring audio analysis or spawning ffmpeg
 - `STANDARD_CROSSFADE`: `StandardCrossFade`, a fixed-length overlap after stripping trailing silence
 - `VOICE_OVER`: `VoiceOverFade`, a declared transition that plays as declared and is never planned
 
@@ -608,7 +610,7 @@ The crossfade mode of a queue comes from `StreamsController.get_crossfade_mode()
 
 An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as `VOICE_OVER` into the item it was planned against, whatever the queue's crossfade setting: on the flow stream, and per item on a player that plays gapless and gets its next item ahead of time, where the incoming item's request takes the smart fade stream to pick the mix up. A plugin about to queue such items asks for the queue's boundaries to be mixed with `set_boundary_mix_required`, so that a flow stream blends its items from its start. That leaves the playback method alone: a player that does not mix item boundaries plays such an item whole, without the overlap.
 
-A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the planner raises `SmartFadeNotApplicable` (the held-back tail falls silent within its first 8 seconds, or no candidate fits), or when the build fails.
+A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the planner raises `SmartFadeNotApplicable` (the held-back tail falls silent within its first 8 seconds, or no candidate fits), or when the build fails. A level-triggered crossfade falls back to the standard crossfade if building the transition fails (for example on an unsupported PCM format).
 
 ### Planner Pipeline
 
