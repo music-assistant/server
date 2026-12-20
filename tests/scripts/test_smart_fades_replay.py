@@ -260,6 +260,32 @@ def test_replayer_reports_a_segue_and_its_cause(
     assert (row["rhythm_clash_bars"] > 0.0) is kick_in_head
 
 
+def test_replayer_keeps_the_vocal_segue_length_and_curves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A vocal segue has an ideal overlap in seconds and no bar count."""
+    monkeypatch.setattr(CandidateSelector, "select", CandidateSelector.select)
+    monkeypatch.setattr(CandidateSelector, "_score", CandidateSelector._score)
+    outgoing, incoming = ("out", "filesystem--x"), ("in", "filesystem--x")
+    tail = analysis_with_bands([0.5] * 1710 + [0.01] * 90, 0.3, 0.3, 0.3)
+    tail.rms_energy = [0.5] * 1710 + [0.1] * 90
+    tail.vocal_activity = [0.05] * 1800
+    head = analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=144.0)
+    head.vocal_activity = [0.9] * 38 + [0.05] * 1762
+    analyses = {outgoing: tail, incoming: head}
+    tracks = {key: TrackInfo(name=key[0]) for key in analyses}
+
+    row = Replayer(analyses, tracks, ceiling=45.0).replay(outgoing, incoming)
+
+    assert row["style"] == "VOCAL_SEGUE"
+    assert row["bars"] == ""
+    assert row["segue_ideal_s"] == 12.0
+    assert row["cause"] == "segue: short quiet material"
+    bass = _plan_row("FULL_BLEND", 8.0, "neither", "blend: short top rung", style="BASS_BLEND")
+    summary = summarize([row, bass], tracks, "header")
+    assert "VOCAL_SEGUE" in summary
+    assert "nofade/cbr" in summary
+    assert "BASS_BLEND" in summary
+
+
 def test_replayer_reports_a_preferred_shorter_blend(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pair permits a long blend but its two loud keys clash."""
     monkeypatch.setattr(CandidateSelector, "select", CandidateSelector.select)

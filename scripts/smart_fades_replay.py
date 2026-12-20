@@ -147,7 +147,8 @@ CAUSES = (
     "segue: shrunk for a clash",
     "segue: short quiet material",
 )
-STYLES = ("BLEND", "SEGUE", "FILTER_OUT", "ECHO_OUT", "CUT")
+SEGUE_STYLES = ("SEGUE", "VOCAL_SEGUE")
+STYLES = ("BLEND", "BASS_BLEND", *SEGUE_STYLES, "FILTER_OUT", "ECHO_OUT", "CUT")
 VOCAL_CLASSES = ("both sing", "outgoing only", "incoming only", "neither", "unknown")
 # shipped via and source of the plans that no selection pass won
 _UNPHRASED = {
@@ -642,7 +643,7 @@ def _bucket_pool(
 def _plan_facts(ctx: TransitionContext, plan: TransitionPlan, passes: list[_SelectionPass]) -> Row:
     """Tier, style, shape, curves and provenance of a shipped plan."""
     quick_fade = plan.tier.name == "QUICK_FADE"
-    segue = plan.style.name == "SEGUE"
+    segue = plan.style.name in SEGUE_STYLES
     strategy = plan.metrics.strategy.name
     winner = next((p.winner for p in passes if p.winner is not None), None)
     bars: int | str = ""
@@ -771,7 +772,7 @@ def _cause(row: Row, main: _SelectionPass) -> str:
     """Name what kept the shipped fade as short as it is; meaningful for short fades only."""
     if row["shipped_via"] != "main":
         return "rejection -> rescue/fallback/handoff"
-    if row["style"] == "SEGUE":
+    if row["style"] in SEGUE_STYLES:
         if row["overlap_s"] < row["segue_ideal_s"] - 1e-3:
             return "segue: shrunk for a clash"
         return "segue: short quiet material"
@@ -842,7 +843,9 @@ def _transition_style_section(plans: list[Row]) -> list[str]:
             f"{100 * np.mean(values < 4):5.1f}% {100 * np.mean(values < SHORT_FADE_SECONDS):5.1f}%"
         )
     curves = Counter(
-        f"{row['fadeout_curve']}/{row['fadein_curve']}" for row in plans if row["style"] == "SEGUE"
+        f"{row['fadeout_curve']}/{row['fadein_curve']}"
+        for row in plans
+        if row["style"] in SEGUE_STYLES
     )
     lines.append(f"  segue curves: {dict(curves.most_common())}")
     return lines
