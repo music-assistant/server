@@ -109,7 +109,7 @@ async def test_the_hook_sees_the_stored_details(
         )
         return False
 
-    monkeypatch.setattr(provider, "_replace_changed_track", replace)
+    monkeypatch.setattr(provider, "replace_changed_track", replace)
     _list_version(provider, "v2")
     await provider._sync_library_tracks()
 
@@ -123,7 +123,7 @@ async def test_a_replaced_track_is_left_to_the_hook(
     (track_id,) = await provider._sync_library_tracks()
     # a missing album link would otherwise make the sync update the track
     await music.database.delete(DB_TABLE_ALBUM_TRACKS, {"track_id": track_id})
-    monkeypatch.setattr(provider, "_replace_changed_track", AsyncMock(return_value=True))
+    monkeypatch.setattr(provider, "replace_changed_track", AsyncMock(return_value=True))
     updates = AsyncMock(wraps=music.tracks.update_item_in_library)
     monkeypatch.setattr(music.tracks, "update_item_in_library", updates)
 
@@ -142,7 +142,7 @@ async def test_a_track_written_over_by_the_hook_stays_in_the_library(
         await music.tracks.update_item_in_library(sync_details.item_id, prov_track, overwrite=True)
         return True
 
-    monkeypatch.setattr(provider, "_replace_changed_track", replace)
+    monkeypatch.setattr(provider, "replace_changed_track", replace)
     await provider._sync_library_tracks()
 
     track = await music.tracks.get_library_item(track_id)
