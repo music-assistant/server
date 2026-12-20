@@ -6,6 +6,10 @@ from unittest.mock import AsyncMock
 import pytest
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.providers.musiccast.constants import (
+    CONF_PLAYER_HANDLE_SOURCE_DISABLED,
+    CONF_PLAYER_TURN_OFF_ON_LEAVE,
+)
 from music_assistant.providers.musiccast.player import UpnpUpdateHelper
 
 from .conftest import FakeAVTransport, MusicCastNetwork, add_capabilities
@@ -59,16 +63,41 @@ async def test_transport_command_goes_to_what_plays(
 
 
 @pytest.mark.parametrize(
-    ("zone2_power", "expected_zone2_input"),
+    ("zone2_power", "zone2_settings", "zone2_disabled", "expected_zone2"),
     [
-        pytest.param("on", "audio1", id="powered-zone-hands-over-net"),
-        pytest.param("standby", "server", id="zone-in-standby-left-alone"),
+        pytest.param("on", {}, False, ("audio1", "on"), id="powered-zone-hands-over-net"),
+        pytest.param("standby", {}, False, ("server", "standby"), id="zone-in-standby-left-alone"),
+        pytest.param(
+            "on",
+            {CONF_PLAYER_HANDLE_SOURCE_DISABLED: True},
+            False,
+            ("server", "on"),
+            id="zone-handling-disabled",
+        ),
+        pytest.param("on", {}, True, ("server", "on"), id="zone-player-disabled"),
+        pytest.param(
+            "on",
+            {CONF_PLAYER_TURN_OFF_ON_LEAVE: True},
+            False,
+            ("audio1", "standby"),
+            id="zone-turned-off-on-leave",
+        ),
     ],
 )
 async def test_play_media_takes_net_from_other_zone(
-    network: MusicCastNetwork, avt: FakeAVTransport, zone2_power: str, expected_zone2_input: str
+    network: MusicCastNetwork,
+    avt: FakeAVTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    zone2_power: str,
+    zone2_settings: dict[str, bool],
+    zone2_disabled: bool,
+    expected_zone2: tuple[str, str],
 ) -> None:
-    """Playing on a zone moves a powered other zone off the net input the device has once."""
+    """Playing on a zone moves a powered other zone off the net input, as its settings say."""
+    monkeypatch.setattr("music_assistant.providers.musiccast.player.asyncio.sleep", AsyncMock())
+    network.config_values.update(zone2_settings)
+    if zone2_disabled:
+        network.disabled.add("A___zone2")
     url = "http://ma:8097/single/session/pl_living/item/A___main.flac"
     network.mass.streams.resolve_stream_url = AsyncMock(return_value=url)
     player = network.player("A___main")
@@ -78,7 +107,7 @@ async def test_play_media_takes_net_from_other_zone(
 
     await player.play_media(PlayerMedia(uri="pl_living_item_1"))
 
-    assert zones["zone2"].input == expected_zone2_input
+    assert (zones["zone2"].input, zones["zone2"].power) == expected_zone2
     assert zones["main"].input == "server"
     # a stop first, so a play right after another does not wedge the renderer
     assert avt.requests == ["stop", f"set_url {url}", "play"]

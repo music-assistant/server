@@ -1,13 +1,15 @@
 """Tests for the MusicCast player state updates and polling."""
 
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from aiohttp import ClientError
 from aiomusiccast.capabilities import BinarySetter, EntityType
+from aiomusiccast.exceptions import MusicCastConnectionException, MusicCastGroupException
 from aiomusiccast.musiccast_data import MusicCastSignalInfo
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
 from music_assistant_models.player import PlayerMedia, PlayerOptionType
@@ -15,7 +17,11 @@ from music_assistant_models.player import PlayerMedia, PlayerOptionType
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod, PlaybackQuality
 from music_assistant.controllers.players.power import _CONTINUES_PLAYBACK
 from music_assistant.helpers.upnp import AVTransport
-from music_assistant.providers.musiccast.constants import CONF_PLAYER_AUTO_ADVANCE
+from music_assistant.providers.musiccast.constants import (
+    CONF_PLAYER_AUTO_ADVANCE,
+    CONF_PLAYER_SWITCH_SOURCE_NON_NET,
+)
+from music_assistant.providers.musiccast.musiccast import MusicCastPlayerState
 from music_assistant.providers.musiccast.player import (
     MusicCastPlayer,
     UpnpUpdateHelper,
@@ -110,6 +116,40 @@ async def test_poll_restores_udp_for_reenabled_player(
     await player.poll()
 
     assert device.transport is not None
+
+
+@pytest.mark.parametrize(
+    ("error", "polled", "expected_available"),
+    [
+        pytest.param(MusicCastConnectionException, False, False, id="command-connection-lost"),
+        pytest.param(MusicCastGroupException, False, True, id="command-group-error"),
+        pytest.param(MusicCastConnectionException, True, False, id="poll-connection-lost"),
+    ],
+)
+async def test_lost_connection_makes_every_zone_of_the_receiver_unavailable(
+    network: MusicCastNetwork,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+    polled: bool,
+    expected_available: bool,
+) -> None:
+    """A lost connection marks all zones of the receiver unavailable and stops its UDP updates."""
+    monkeypatch.setattr(MusicCastPlayer, "update_state", MagicMock())
+    zone_ids = ["A___main", "A___zone2", "A___zone3", "B___main"]
+    for player_id in zone_ids:
+        network.player(player_id)._attr_available = True
+    player = network.player("A___main")
+    device = player.physical_device.device
+    device.transport = object()
+    monkeypatch.setattr(device, "fetch", AsyncMock(side_effect=error))
+    monkeypatch.setattr(device, "turn_on", AsyncMock(side_effect=error))
+
+    await (player.poll() if polled else player.power(True))
+
+    assert [network.player(x)._attr_available for x in zone_ids] == [expected_available] * 3 + [
+        True
+    ]
+    assert (device.transport is not None) is expected_available
 
 
 def _attach_to_new_player(player: MusicCastPlayer) -> None:
@@ -211,6 +251,70 @@ async def test_zone_state_maps_to_playback_state(
 
 
 @pytest.mark.parametrize(
+    ("main_input", "netusb_playback", "expected_state"),
+    [
+        pytest.param("spotify", "play", MusicCastPlayerState.PLAYING, id="main-playing"),
+        pytest.param("spotify", "pause", MusicCastPlayerState.PAUSED, id="main-paused"),
+        pytest.param("spotify", "stop", MusicCastPlayerState.IDLE, id="main-stopped"),
+        pytest.param("audio1", "stop", MusicCastPlayerState.PLAYING, id="main-on-input"),
+    ],
+)
+def test_zone_on_main_sync_follows_the_net_playback_of_main(
+    network: MusicCastNetwork,
+    main_input: str,
+    netusb_playback: str,
+    expected_state: MusicCastPlayerState,
+) -> None:
+    """A zone synced to main pauses and stops with the net source main plays."""
+    data = network.player("A___main").physical_device.device.data
+    data.netusb_input = "spotify"
+    data.netusb_playback = netusb_playback
+    data.zones["main"].input = main_input
+    data.zones["zone2"].input = "main_sync"
+
+    assert network.player("A___zone2").zone_device.state is expected_state
+
+
+@pytest.mark.parametrize(
+    ("next_netusb_track", "track_changed"),
+    [
+        pytest.param("Song 1", False, id="same-track-cached"),
+        pytest.param("Song 2", True, id="next-track-refreshed"),
+    ],
+)
+async def test_next_track_refreshes_the_cached_upnp_media_info(
+    network: MusicCastNetwork,
+    avt: FakeAVTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    next_netusb_track: str,
+    track_changed: bool,
+) -> None:
+    """The media info is asked at most every 5 s, at once when the receiver moves to its next track."""
+    first_uri = "http://ma:8097/single/session/pl_living/item_1/A___main.flac"
+    next_uri = "http://ma:8097/single/session/pl_living/item_2/A___main.flac"
+    player = network.player("A___main")
+    _attach_to_new_player(player)
+    data = player.physical_device.device.data
+    data.zones["main"].input = "server"
+    data.netusb_track = "Song 1"
+    player.upnp_update_helper = UpnpUpdateHelper(
+        last_poll=time.time(), controlled_by_mass=True, current_uri=first_uri
+    )
+    monkeypatch.setattr(player, "update_state", MagicMock())
+    await player.set_dynamic_attributes()
+
+    # the receiver played its queued next url gapless
+    data.netusb_track = next_netusb_track
+    avt.current_uri = next_uri
+    await player.set_dynamic_attributes()
+
+    assert player.upnp_update_helper is not None
+    assert player.upnp_update_helper.current_uri == (next_uri if track_changed else first_uri)
+    # the queue reads its current item from the uri
+    assert network.mass.player_queues.on_player_update.called is track_changed
+
+
+@pytest.mark.parametrize(
     ("server_input", "server_controlled_by_mass", "expected_media", "expected_source"),
     [
         pytest.param(
@@ -260,6 +364,60 @@ async def test_group_client_shows_what_its_server_plays(
     assert client.current_media is not None
     assert (client.current_media.uri, client.current_media.title) == expected_media
     assert client._attr_active_source == expected_source
+
+
+def _main_serves_main_of_b(network: MusicCastNetwork) -> None:
+    link(network.player("A___main").zone_device, network.player("B___main").zone_device)
+
+
+def _zone_synced_to_main(network: MusicCastNetwork) -> None:
+    network.player("A___zone2").zone_device.zone_data.input = "main_sync"
+
+
+@pytest.mark.parametrize(
+    ("setup", "expected"),
+    [
+        pytest.param(
+            _main_serves_main_of_b,
+            {
+                "A___main": (["A___main", "B___main"], None, True),
+                "B___main": ([], "A___main", True),
+            },
+            id="network-group",
+        ),
+        pytest.param(
+            _zone_synced_to_main,
+            {
+                "A___main": (["A___main", "A___zone2"], None, True),
+                "A___zone2": ([], None, False),
+            },
+            id="zone-synced-to-main",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("avt")
+async def test_group_leader_lists_its_members(
+    network: MusicCastNetwork,
+    monkeypatch: pytest.MonkeyPatch,
+    setup: Callable[[MusicCastNetwork], None],
+    expected: dict[str, tuple[list[str], str | None, bool]],
+) -> None:
+    """The leader lists the group, a member lists none, and a zone synced to main leads no group."""
+    monkeypatch.setattr(MusicCastPlayer, "update_state", MagicMock())
+    setup(network)
+
+    players = {player_id: network.player(player_id) for player_id in expected}
+    for player in players.values():
+        await player.set_dynamic_attributes()
+
+    assert {
+        player_id: (
+            player._attr_group_members,
+            player.synced_to,
+            PlayerFeature.SET_MEMBERS in player._attr_supported_features,
+        )
+        for player_id, player in players.items()
+    } == expected
 
 
 async def test_capabilities_become_player_options(
@@ -338,8 +496,29 @@ async def test_input_without_metadata_drops_the_previous_media(
     assert player.current_media.image_url is None
 
 
-async def test_end_of_track_advances_the_queue_of_the_player(network: MusicCastNetwork) -> None:
-    """A receiver that went idle at the end of a track advances the queue of its player."""
+@pytest.mark.parametrize(
+    ("playback_state", "current_item_id", "has_next_item", "queue_active", "advances"),
+    [
+        pytest.param(PlaybackState.IDLE, "item_1", True, True, True, id="still-idle"),
+        pytest.param(PlaybackState.PLAYING, "item_1", True, True, False, id="playing-again"),
+        pytest.param(PlaybackState.IDLE, "item_2", True, True, False, id="other-item"),
+        pytest.param(PlaybackState.IDLE, "item_1", False, True, False, id="no-next-item"),
+        pytest.param(PlaybackState.IDLE, "item_1", True, False, False, id="queue-inactive"),
+    ],
+)
+async def test_end_of_track_advances_the_queue_of_the_player(
+    network: MusicCastNetwork,
+    playback_state: PlaybackState,
+    current_item_id: str,
+    has_next_item: bool,
+    queue_active: bool,
+    advances: bool,
+) -> None:
+    """
+    A receiver that went idle at the end of a track advances the queue of its player.
+
+    It advances only if nothing changed by the time the delayed advance runs.
+    """
     player = network.player("A___main")
     # a receiver is handed its next track, so plays from its own queue by default
     player._attr_supported_features.add(PlayerFeature.ENQUEUE)
@@ -358,13 +537,20 @@ async def test_end_of_track_advances_the_queue_of_the_player(network: MusicCastN
     player._attr_playback_state = PlaybackState.IDLE
 
     player._maybe_advance_on_track_end()
+    player._attr_playback_state = playback_state
+    queue.current_item.queue_item_id = current_item_id
+    if not has_next_item:
+        queue.next_item = None
+    queue.active = queue_active
     await player._advance_queue_after_idle("item_1")
 
     network.mass.config.get_protocol_value.assert_called_once_with(
         player.protocol_id, CONF_PLAYER_AUTO_ADVANCE, default=True
     )
     network.mass.call_later.assert_called_once()
-    network.mass.player_queues.next.assert_awaited_once_with("pl_living")
+    assert network.mass.player_queues.next.await_args_list == (
+        [call("pl_living")] if advances else []
+    )
 
 
 async def test_the_auto_advance_setting_is_shown_only_with_the_player_queue(
@@ -385,6 +571,47 @@ async def test_the_auto_advance_setting_is_shown_only_with_the_player_queue(
     )
     # the setting it depends on is in the same settings, with the player queue as default
     assert entries[CONF_PLAYBACK_METHOD].default_value == PlaybackMethod.PLAYER_QUEUE.value
+
+
+@pytest.mark.parametrize(
+    ("input_names", "single_zone", "expected_switch_sources"),
+    [
+        pytest.param({}, False, [("audio1", "audio1"), ("audio2", "audio2")], id="unnamed"),
+        pytest.param(
+            {"audio1": "TV", "audio2": "TV"},
+            False,
+            [("audio1", "TV (audio1)"), ("audio2", "TV (audio2)")],
+            id="same-name-twice",
+        ),
+        pytest.param(
+            {"audio1": "audio2"},
+            False,
+            [("audio1", "audio2 (audio1)"), ("audio2", "audio2")],
+            id="name-of-other-input",
+        ),
+        pytest.param({"audio1": "TV"}, True, None, id="receiver-without-zones"),
+    ],
+)
+async def test_switch_source_setting_offers_the_non_net_inputs_by_name(
+    network: MusicCastNetwork,
+    input_names: dict[str, str],
+    single_zone: bool,
+    expected_switch_sources: list[tuple[str, str]] | None,
+) -> None:
+    """A receiver with zones offers its non-net inputs by names that tell them apart."""
+    player = network.player("A___main")
+    physical_device = player.physical_device
+    physical_device.device.data.input_names = input_names
+    if single_zone:
+        del physical_device.zone_devices["zone2"]
+        del physical_device.zone_devices["zone3"]
+
+    entries = {x.key: x for x in await player.get_config_entries()}
+
+    switch_source = entries.get(CONF_PLAYER_SWITCH_SOURCE_NON_NET)
+    assert (
+        None if switch_source is None else [(x.value, x.title) for x in switch_source.options]
+    ) == expected_switch_sources
 
 
 @pytest.mark.parametrize(
