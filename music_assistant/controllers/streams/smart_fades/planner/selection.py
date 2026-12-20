@@ -22,13 +22,14 @@ from dataclasses import dataclass, replace
 from statistics import fmean
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
-from music_assistant.controllers.streams.smart_fades.bands import window_duty
+from music_assistant.controllers.streams.smart_fades.bands import window_duty, window_fraction
 from music_assistant.controllers.streams.smart_fades.helpers import (
     MIX_OUT_ENERGY_FRACTION,
     detect_rise_point,
     sustained_energy_floor,
 )
 from music_assistant.controllers.streams.smart_fades.models import (
+    BAND_RMS_BANDS,
     DRESSED_STYLES,
     BandProfile,
     TransitionPlan,
@@ -239,7 +240,7 @@ class CandidateSelector:
                 original.plan, other.candidate.plan, ctx, arrival
             ):
                 best, best_cost = other, cost
-        if best is winner or _keep_drum_blend(original, best.candidate, ctx):
+        if best is winner or _keep_instrumental_overlap(original, best.candidate, ctx, rise):
             return winner
         self._logger.log(
             VERBOSE_LOG_LEVEL,
@@ -354,13 +355,13 @@ def _line_carries_entry(plan: TransitionPlan, ctx: TransitionContext) -> bool:
     )
 
 
-def _keep_drum_blend(winner: Candidate, shorter: Candidate, ctx: TransitionContext) -> bool:
-    """Keep an eight-bar drum passage when the songs' overall keys disagree."""
+def _keep_instrumental_overlap(
+    winner: Candidate, shorter: Candidate, ctx: TransitionContext, rise: float
+) -> bool:
+    """Keep a supporting bass or drum part when the songs' overall keys disagree."""
     plan, other = winner.plan, shorter.plan
-    bars = winner.spec.bars
     if (
-        plan.style is not TransitionStyle.BLEND
-        or bars != 8
+        plan.style not in (TransitionStyle.BLEND, TransitionStyle.SEGUE)
         or plan.tempo_plan
         or other.crossfade_duration >= plan.crossfade_duration
         or plan.outgoing_end != other.outgoing_end
@@ -370,7 +371,6 @@ def _keep_drum_blend(winner: Candidate, shorter: Candidate, ctx: TransitionConte
         or not ctx.vocal_in_scoring
         or ctx.kick_out is None
         or ctx.kick_in is None
-        or not _both_decks_kick(ctx, plan)
     ):
         return False
     duration = plan.crossfade_duration
@@ -379,6 +379,38 @@ def _keep_drum_blend(winner: Candidate, shorter: Candidate, ctx: TransitionConte
     if _covered_seconds(
         ctx.vocal_out_scoring.windows, start, plan.outgoing_end
     ) or _covered_seconds(ctx.vocal_in_scoring.windows, cue, cue + duration):
+        return False
+
+    if plan.style is TransitionStyle.SEGUE:
+        # A shorter fade can miss the last sustained beat. Keep that beat
+        # under the intro only when the two full-level passages stay apart.
+        anchor = ctx.mix_out_anchor
+        beat = 60.0 / ctx.outgoing.bpm
+        if (
+            anchor is None
+            or not start + beat <= anchor <= other.outgoing_end - other.crossfade_duration + beat
+            or anchor > start + rise
+            or not (ctx.out_kickless or ctx.in_kickless)
+            or winner.metrics.rhythm_clash_bars
+            or ctx.segue is None
+            or duration <= ctx.segue.overlap
+            or plan.fadeout_curve != "qsin"
+            or plan.fadein_curve != "qsin"
+            or ctx.outgoing_profile is None
+            or ctx.incoming_profile is None
+        ):
+            return False
+        tail, end = ctx.buffer_offset + start, ctx.buffer_offset + plan.outgoing_end
+        # Require more than an equal share of the bands and a stronger
+        # bass part than either song's lead range.
+        return window_fraction(ctx.outgoing_profile, "low", tail, end) > max(
+            1 / len(BAND_RMS_BANDS),
+            window_fraction(ctx.outgoing_profile, "mid", tail, end),
+            window_fraction(ctx.incoming_profile, "mid", cue, cue + duration),
+        )
+
+    bars = winner.spec.bars
+    if bars != 8 or not _both_decks_kick(ctx, plan):
         return False
 
     import numpy as np  # noqa: PLC0415

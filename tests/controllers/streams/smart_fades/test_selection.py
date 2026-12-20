@@ -851,6 +851,35 @@ class TestOverlapChoice:
 
         assert _pick(ctx, cut, long, medium, short).candidate is medium
 
+    @pytest.mark.parametrize(
+        "change", ["none", "rises", "voice", "lead", "late", "missing", "both-kick"]
+    )
+    def test_segue_can_begin_under_the_last_bass_phrase(self, change: str) -> None:
+        """A longer intro can start before the outgoing bass fades without doubling the leads."""
+        mid = 0.9 if change == "lead" else 0.1
+        ctx = dataclasses.replace(
+            _overlap_context("F#"),
+            tier=TransitionTier.QUICK_FADE,
+            buffer_offset=195.0,
+            mix_out_anchor=40.0 if change == "late" else 34.0,
+            outgoing_profile=build_band_profile(analysis_with_bands(0.5, 0.4, 0.1, 0.1)),
+            incoming_profile=None
+            if change == "missing"
+            else build_band_profile(analysis_with_bands(0.1, 0.4, mid, 0.1)),
+            kick_out=((15.0, 34.0),),
+            kick_in=((6.0, 15.0),) if change == "both-kick" else (),
+            in_kickless=change != "both-kick",
+            out_kickless=False,
+            vocal_out_scoring=VocalMask([(30.0, 32.0)] if change == "voice" else []),
+            vocal_in_scoring=VocalMask([]),
+        )
+        build = 2 if change == "rises" else 7
+        ctx.incoming.analysis.rms_energy = [0.5] * build + [1.0] * (60 - build)
+        ctx.incoming.analysis.duration = 60.0
+        long, short = _segue(15.0), _segue(10.0)
+
+        assert _pick(ctx, long, short).candidate is (long if change == "none" else short)
+
     def test_keep_a_quiet_piano_intro_under_the_segue_until_it_builds(self) -> None:
         """Without a groove, the quiet opening needs the outgoing track's support."""
         ctx = dataclasses.replace(
