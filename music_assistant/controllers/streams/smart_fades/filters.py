@@ -422,6 +422,7 @@ class StreamingCrossfadeFilter(Filter):
         fadeout_curve: str = "qsin",
         fadein_curve: str = "qsin",
         limit_db: float | None = None,
+        limit_window: tuple[float, float] | None = None,
     ):
         """
         Initialize streaming crossfade filter.
@@ -432,12 +433,14 @@ class StreamingCrossfadeFilter(Filter):
         :param fadeout_curve: afade curve applied to the outgoing stream.
         :param fadein_curve: afade curve applied to the incoming stream.
         :param limit_db: Peak ceiling in dB the mix is limited to; None leaves it unlimited.
+        :param limit_window: Apply the ceiling only between these times in seconds.
         """
         self.crossfade_samples = crossfade_samples
         self.pre_crossfade_samples = pre_crossfade_samples
         self.fadeout_curve = fadeout_curve
         self.fadein_curve = fadein_curve
         self.limit_db = limit_db
+        self.limit_window = limit_window
         super().__init__(logger)
 
     def apply(self, input_fadein_label: str, input_fadeout_label: str) -> list[str]:
@@ -450,7 +453,17 @@ class StreamingCrossfadeFilter(Filter):
             fadeout_chain += f",atrim=end_sample={pre + ns}"
             fadein_chain += f",adelay={pre}S:all=1"
         mix = "[xfade_out][xfade_in]amix=inputs=2:normalize=0"
-        if self.limit_db is not None:
+        if self.limit_db is not None and self.limit_window is not None:
+            # Keep latency compensation active throughout. Bypassing the
+            # filter itself would drop or repeat samples at the switches.
+            start, end = self.limit_window
+            if end > start:
+                mix += (
+                    f",asendcmd=c='{start:.6f} alimiter@xf limit {self.limit_db}dB;"
+                    f" {end:.6f} alimiter@xf limit 1'"
+                )
+            mix += ",alimiter@xf=limit=1:level=false:latency=true"
+        elif self.limit_db is not None:
             mix += f",alimiter=limit={self.limit_db}dB:level=false:latency=true"
         # equal-power qsin curves; the default tri/tri dips ~3dB mid-fade on uncorrelated
         # material. The final output stays unlabeled: this filter ends the chain and an

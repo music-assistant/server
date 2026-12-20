@@ -38,6 +38,11 @@ from music_assistant.controllers.streams.smart_fades.models import (
 if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
 
+# Commands take effect at a frame boundary (up to 93 ms at 44.1 kHz).
+# Leave room for that frame and the limiter's 50 ms release before the
+# outgoing input ends. amix can stop advancing timestamps at that point.
+_LIMITER_MARGIN_SECONDS = 0.15
+
 
 class TransitionRenderer:
     """Renders a ``TransitionPlan`` into an FFmpeg filter chain and timing info."""
@@ -81,7 +86,9 @@ class TransitionRenderer:
         pre_crossfade_samples = int(
             max(0.0, fade_out_seconds - crossfade_seconds) * pcm_format.sample_rate
         )
-        filters = self._build_filters(plan, crossfade_samples, pre_crossfade_samples)
+        filters = self._build_filters(
+            plan, crossfade_samples, pre_crossfade_samples, pcm_format.sample_rate
+        )
         timing = CrossfadeTimingInfo(
             pre_crossfade_duration=max(0.0, fade_out_seconds - crossfade_seconds),
             crossfade_duration=crossfade_seconds,
@@ -91,7 +98,11 @@ class TransitionRenderer:
         return filters, timing
 
     def _build_filters(
-        self, plan: TransitionPlan, crossfade_samples: int, pre_crossfade_samples: int
+        self,
+        plan: TransitionPlan,
+        crossfade_samples: int,
+        pre_crossfade_samples: int,
+        sample_rate: int,
     ) -> list[Filter]:
         """Assemble the ordered filter chain from the plan."""
         filters: list[Filter] = []
@@ -133,12 +144,21 @@ class TransitionRenderer:
         # the streaming blend is positioned at the planned pre-point, so it can
         # emit while the incoming window is still arriving; the hard cut at the
         # planned end keeps any time-stretch drift out of the incoming audio.
-        # An echo adds full-level taps. A vocal segue or an early bass
-        # release raises one side while the other can still be at full gain.
-        limit = plan.echo is not None or plan.style in (
+        # Even two equal-power curves can sum above full scale on aligned
+        # kicks. Leave extra headroom during the overlap, but release the
+        # limiter before rejoining the rest of the incoming track.
+        limit_db = MIX_CEILING_DB if plan.echo is not None else None
+        limit_window = None
+        if plan.style in (
+            TransitionStyle.BLEND,
+            TransitionStyle.SEGUE,
             TransitionStyle.VOCAL_SEGUE,
             TransitionStyle.BASS_BLEND,
-        )
+        ):
+            start = pre_crossfade_samples / sample_rate
+            end = start + crossfade_samples / sample_rate
+            limit_db = MIX_CEILING_DB
+            limit_window = (max(start, _LIMITER_MARGIN_SECONDS), end - _LIMITER_MARGIN_SECONDS)
         filters.append(
             StreamingCrossfadeFilter(
                 logger=self.logger,
@@ -146,7 +166,8 @@ class TransitionRenderer:
                 pre_crossfade_samples=pre_crossfade_samples,
                 fadeout_curve=plan.fadeout_curve,
                 fadein_curve=plan.fadein_curve,
-                limit_db=MIX_CEILING_DB if limit else None,
+                limit_db=limit_db,
+                limit_window=limit_window,
             )
         )
         return filters

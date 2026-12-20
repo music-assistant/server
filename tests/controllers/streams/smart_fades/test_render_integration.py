@@ -487,11 +487,47 @@ async def test_short_incoming_window_gets_a_complete_bass_swap() -> None:
 
 
 @pytest.mark.asyncio
-async def test_early_bass_blend_limits_overlapping_kicks() -> None:
-    """A pair of in-phase kicks can sum above full scale during an early bass release."""
+@pytest.mark.parametrize("style", [TransitionStyle.VOCAL_SEGUE, TransitionStyle.BASS_BLEND])
+async def test_loud_solo_audio_at_the_buffer_edges_keeps_its_level(style: TransitionStyle) -> None:
+    """Joining the rendered window to raw PCM must not introduce a sudden gain step."""
     plan = TransitionPlan(
         tier=TransitionTier.FULL_BLEND,
-        style=TransitionStyle.BASS_BLEND,
+        style=style,
+        fade_out_window=8.0,
+        crossfade_duration=4.0,
+    )
+    # Put the cut at a peak instead of a zero crossing.
+    signal = np.roll(_tone(60.0, 8.0, level=1.0), 2 * round(SR / (4 * 60)))
+    mix = await _render_plan(plan, signal, signal)
+    np.testing.assert_allclose(mix[:SR], signal[:SR], atol=1e-5)
+    np.testing.assert_allclose(mix[-SR:], signal[-SR:], atol=1e-5)
+
+
+@pytest.mark.asyncio
+async def test_blend_limiter_releases_even_without_solo_audio() -> None:
+    """Keep both ends at full scale when the mix fills the input buffers."""
+    plan = TransitionPlan(
+        tier=TransitionTier.FULL_BLEND,
+        style=TransitionStyle.BLEND,
+        fade_out_window=4.0,
+        crossfade_duration=4.0,
+    )
+    signal = np.roll(_tone(60.0, 4.0, level=1.0), 2 * round(SR / (4 * 60)))
+    mix = await _render_plan(plan, signal, signal)
+    assert len(mix) == len(signal)
+    assert mix[0] == pytest.approx(signal[0], abs=0.005)
+    assert mix[-1] == pytest.approx(signal[-1], abs=0.005)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "style", [TransitionStyle.BASS_BLEND, TransitionStyle.BLEND, TransitionStyle.SEGUE]
+)
+async def test_blend_limits_overlapping_kicks(style: TransitionStyle) -> None:
+    """A pair of in-phase kicks can sum above full scale over a long overlap."""
+    plan = TransitionPlan(
+        tier=TransitionTier.FULL_BLEND,
+        style=style,
         fade_out_window=10.0,
         crossfade_duration=8.0,
     )
