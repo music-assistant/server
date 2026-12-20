@@ -119,6 +119,9 @@ _ECHO_OUT_MIN_GAP_PERCENT: float = 20.0
 class SegueFacts:
     """Where the outgoing tail and the incoming head are quiet enough to overlap."""
 
+    # Measured lengths before snapping the cue points inside the quiet material.
+    measured_tail: float
+    measured_head: float
     # seconds below the segue level before the audible end; the whole room when
     # the buffer is quiet throughout
     quiet_tail: float
@@ -698,6 +701,8 @@ def _segue_facts(
     )
     quiet_tail = audio_end - point
     return SegueFacts(
+        measured_tail=max(0.0, audio_end - raw_point),
+        measured_head=raw_rise,
         quiet_tail=quiet_tail,
         quiet_head=quiet_head,
         snapped_out=snapped_out,

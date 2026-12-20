@@ -409,18 +409,25 @@ class TestSegueScenarios:
             ctx, dataclasses.replace(plan, crossfade_duration=9.0)
         )
 
-    def test_an_early_downbeat_needs_music_to_carry_the_segue(self) -> None:
-        """Keep the standard fade if both sides stay quiet for the entire handover."""
+    @pytest.mark.parametrize(
+        ("out_bpm", "in_bpm", "rise"),
+        [(120.0, 151.0, 10.0), (100.0, 155.0, 5.5)],
+        ids=["quiet-throughout", "rise-snaps-inside-overlap"],
+    )
+    def test_an_early_downbeat_needs_music_to_carry_the_segue(
+        self, out_bpm: float, in_bpm: float, rise: float
+    ) -> None:
+        """A rise snapped inside the segue can still leave both sides quiet throughout."""
         out = _track(
-            120.0,
+            out_bpm,
             rms=_envelope(0.5, (203.5, DURATION, 0.12)),
             low=_envelope(0.5, (203.5, DURATION, 0.01)),
             vocals=_vocals(),
         )
         inc = _track(
-            151.0,
-            rms=_envelope(0.5, (0.0, 10.0, 0.12)),
-            low=_envelope(0.5, (0.0, 10.0, 0.01)),
+            in_bpm,
+            rms=_envelope(0.5, (0.0, rise, 0.12)),
+            low=_envelope(0.5, (0.0, rise, 0.01)),
             vocals=_vocals(),
         )
 

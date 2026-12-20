@@ -274,10 +274,12 @@ def _has_clear_handover(ctx: TransitionContext, plan: TransitionPlan) -> bool:
         outgoing.windows, plan.outgoing_end - duration / 3, ctx.audio_end
     ):
         return False
-    # Require some quiet room, with at least one track carrying the handover.
-    tail = ctx.segue.quiet_tail - plan.metrics.audible_outgoing_trim
-    head = ctx.segue.quiet_head - cue
-    if max(tail, head) <= 0.0 or min(tail, head) >= duration:
+    # A snapped cue can shorten the quiet window but cannot make the music
+    # rise sooner. Check the actual levels before trusting the handover.
+    trim = plan.metrics.audible_outgoing_trim
+    if max(ctx.segue.quiet_tail - trim, ctx.segue.quiet_head - cue) <= 0.0:
+        return False
+    if min(ctx.segue.measured_tail - trim, ctx.segue.measured_head - cue) >= duration:
         return False
     if plan.style is TransitionStyle.SEGUE:
         return (

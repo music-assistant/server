@@ -21,7 +21,6 @@ from music_assistant.controllers.streams.smart_fades.planner.candidates import (
     CandidateSpec,
 )
 from music_assistant.controllers.streams.smart_fades.planner.context import (
-    SegueFacts,
     TransitionContext,
     build_transition_context,
 )
@@ -39,6 +38,7 @@ from music_assistant.models.audio_analysis import AudioAnalysisData
 from tests.controllers.streams.smart_fades.planner_rig import (
     analysis_with_bands,
     build_test_candidate,
+    segue_facts,
 )
 
 
@@ -422,7 +422,7 @@ def _overlap_context(key: str | None = "C") -> TransitionContext:
         incoming=dataclasses.replace(
             ctx.incoming, analysis=AudioAnalysisData(key=key, mode="major")
         ),
-        segue=SegueFacts(quiet_tail=0.0, quiet_head=0.0, snapped_out=False, overlap=0.0),
+        segue=segue_facts(0.0, 0.0),
     )
 
 
@@ -613,7 +613,7 @@ class TestOverlapChoice:
         """Either track can be quiet for much of the overlap."""
         ctx = dataclasses.replace(
             _overlap_context("F#"),
-            segue=SegueFacts(quiet_tail=5.0, quiet_head=3.0, snapped_out=True, overlap=8.0),
+            segue=segue_facts(5.0, 3.0, snapped=True),
         )
         long = build_test_candidate(duration=16.0, fade_end=45.0)
         short = build_test_candidate(duration=8.0, fade_end=45.0, bars=4)
@@ -624,7 +624,7 @@ class TestOverlapChoice:
         """A long quiet ending already trimmed away needs room to fade."""
         ctx = dataclasses.replace(
             _overlap_context("F#"),
-            segue=SegueFacts(quiet_tail=4.5, quiet_head=0.0, snapped_out=True, overlap=4.5),
+            segue=segue_facts(4.5, 0.0, snapped=True),
         )
         long = build_test_candidate(duration=16.0, fade_end=38.5, trim=6.5)
         short = build_test_candidate(duration=8.0, fade_end=38.5, trim=6.5, bars=4)
@@ -775,7 +775,7 @@ class TestOverlapChoice:
         ctx = dataclasses.replace(
             _overlap_context(),
             tier=TransitionTier.QUICK_FADE,
-            segue=SegueFacts(quiet_tail=0.0, quiet_head=2.34, snapped_out=False, overlap=2.34),
+            segue=segue_facts(0.0, 2.34),
             vocal_in_scoring=VocalMask([phrase]),
         )
         late = build_test_candidate(
@@ -820,9 +820,7 @@ class TestOverlapChoice:
             vocal_in_scoring=VocalMask([]),
             kick_out=((37.0, 45.0),),
             kick_in=((0.0, 8.0),),
-            segue=SegueFacts(
-                quiet_tail=0.0, quiet_head=quiet_head, snapped_out=False, overlap=quiet_head
-            ),
+            segue=segue_facts(0.0, quiet_head),
         )
         long, short = _filter_pair()
 
@@ -907,7 +905,7 @@ class TestOverlapChoice:
         ctx = dataclasses.replace(
             _overlap_context("F#"),
             tier=TransitionTier.QUICK_FADE,
-            segue=SegueFacts(quiet_tail=0.0, quiet_head=8.0, snapped_out=False, overlap=8.0),
+            segue=segue_facts(0.0, 8.0),
         )
         ctx.incoming.analysis.rms_energy = [0.1] * 8 + [0.45] * 12 + [1.0] * 40
         ctx.incoming.analysis.duration = 60.0
@@ -922,7 +920,7 @@ class TestOverlapChoice:
             _overlap_context("F#"),
             tier=TransitionTier.QUICK_FADE,
             natural_entry=7.0,
-            segue=SegueFacts(quiet_tail=4.5, quiet_head=0.0, snapped_out=True, overlap=4.5),
+            segue=segue_facts(4.5, 0.0, snapped=True),
         )
         ctx.incoming.analysis.duration = 60.0
         ctx.incoming.analysis.rms_energy = [0.5] * 8 + [1.0] * 52
@@ -935,7 +933,7 @@ class TestOverlapChoice:
         ctx = dataclasses.replace(
             _overlap_context("F#"),
             tier=TransitionTier.QUICK_FADE,
-            segue=SegueFacts(quiet_tail=0.0, quiet_head=2.0, snapped_out=False, overlap=2.0),
+            segue=segue_facts(0.0, 2.0),
         )
         ctx.incoming.analysis.duration = 60.0
         ctx.incoming.analysis.rms_energy = [0.2] * 2 + [0.5] * 3 + [0.2] * 8 + [1.0] * 47
@@ -948,7 +946,7 @@ class TestOverlapChoice:
         ctx = dataclasses.replace(
             _overlap_context("F#"),
             tier=TransitionTier.QUICK_FADE,
-            segue=SegueFacts(quiet_tail=4.0, quiet_head=2.0, snapped_out=True, overlap=6.0),
+            segue=segue_facts(4.0, 2.0, snapped=True),
         )
         ctx.incoming.analysis.duration = 60.0
         ctx.incoming.analysis.rms_energy = [0.1] * 2 + [0.5] * 2 + [0.02] * 6 + [1.0] * 50
