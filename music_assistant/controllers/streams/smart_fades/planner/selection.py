@@ -36,7 +36,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
 )
 from music_assistant.controllers.streams.smart_fades.vocal import SHORT_FADE_SECONDS
 
-from .candidates import Candidate, _both_decks_kick, _covered_seconds, _quiet_over
+from .candidates import Candidate, CandidateFactory, _both_decks_kick, _covered_seconds, _quiet_over
 from .context import TransitionContext
 from .policies import (
     VOCAL_PICKUP_SECONDS,
@@ -188,7 +188,12 @@ class CandidateSelector:
     ) -> ScoredCandidate:
         """Prefer a clearer handover when it outweighs the original length advantage."""
         original = winner.candidate
-        if ctx.segue is None or len(survivors) == 1:
+        if ctx.segue is None:
+            return winner
+        pickup = self._opening_pickup(original, ctx)
+        if pickup is not None:
+            survivors = [*survivors, pickup]
+        elif len(survivors) == 1:
             return winner
         # A later rise can only reduce the penalty. Skip smoothing the whole
         # track when even an immediate start would leave the winner alone.
@@ -222,11 +227,16 @@ class CandidateSelector:
         for other in survivors:
             if other.candidate is original or other.total_penalty >= best_cost:
                 continue
-            if not _comparable_overlap(original, other.candidate, ctx, entry):
+            arrival, required_entry = rise, entry
+            if other is pickup and _line_carries_entry(other.candidate.plan, ctx):
+                # The singing can arrive before the first full groove.
+                arrival = min(rise, other.candidate.plan.crossfade_duration)
+                required_entry = min(entry, arrival)
+            if not _comparable_overlap(original, other.candidate, ctx, required_entry):
                 continue
             cost = other.total_penalty + overlap_penalty(other.candidate, ctx, rise)
             if cost < best_cost and _supports_handover(
-                original.plan, other.candidate.plan, ctx, rise
+                original.plan, other.candidate.plan, ctx, arrival
             ):
                 best, best_cost = other, cost
         if best is winner or _keep_drum_blend(original, best.candidate, ctx):
@@ -246,6 +256,41 @@ class CandidateSelector:
             best_cost,
         )
         return replace(best, replaced_cut=winner.replaced_cut)
+
+    def _opening_pickup(
+        self, original: Candidate, ctx: TransitionContext
+    ) -> ScoredCandidate | None:
+        """Try the uncut opening at the winning cue when a downbeat skips a sung line."""
+        plan = original.plan
+        cue = plan.fadein_trim_start or 0.0
+        if (
+            plan.style not in (TransitionStyle.CUT, TransitionStyle.FILTER_OUT)
+            or cue <= VOCAL_PICKUP_SECONDS
+            or not ctx.vocal_collision_reliable
+            or not ctx.vocal_in_scoring
+            or not ctx.vocal_out_scoring
+            or ctx.kick_in is None
+            or ctx.kick_out is None
+            or skipped_opening_vocals(ctx, 0.0, cue) <= VOCAL_PICKUP_SECONDS
+        ):
+            return None
+        # A phrase lost entirely under the first, low-gain third of the
+        # fade would still be inaudible after moving the cue.
+        audible = plan.crossfade_duration / 3
+        if not any(
+            start < cue and end - max(start, audible) > VOCAL_PICKUP_SECONDS
+            for start, end in ctx.vocal_in_scoring.windows
+        ):
+            return None
+        candidate = CandidateFactory(ctx, self._logger).build(replace(original.spec, entry_s=0.0))
+        if (
+            candidate is None
+            or candidate.plan.crossfade_duration != plan.crossfade_duration
+            or candidate.plan.outgoing_end != plan.outgoing_end
+        ):
+            return None
+        scored = self._score(candidate, ctx)
+        return None if scored.rejected else scored
 
     def _score(self, candidate: Candidate, ctx: TransitionContext) -> ScoredCandidate:
         """Evaluate every policy on one candidate and log its full scoreboard entry."""
@@ -290,6 +335,23 @@ class CandidateSelector:
             verdicts=verdicts,
             rejected=rejected,
         )
+
+
+def _line_carries_entry(plan: TransitionPlan, ctx: TransitionContext) -> bool:
+    """Require a full beat of audible singing across the handover."""
+    finish = plan.crossfade_duration
+    half = 30.0 / ctx.incoming.bpm
+    analysis = ctx.incoming.analysis
+    return bool(
+        analysis.rms_energy
+        and analysis.duration
+        and ctx.vocal_in_scoring
+        and any(
+            start <= finish - half and end >= finish + half
+            for start, end in ctx.vocal_in_scoring.windows
+        )
+        and not _quiet_over(analysis, finish - half, finish + half)
+    )
 
 
 def _keep_drum_blend(winner: Candidate, shorter: Candidate, ctx: TransitionContext) -> bool:

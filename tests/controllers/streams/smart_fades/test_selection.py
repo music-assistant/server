@@ -15,10 +15,15 @@ from music_assistant.controllers.streams.smart_fades.models import (
     TransitionStyle,
     TransitionTier,
 )
-from music_assistant.controllers.streams.smart_fades.planner.candidates import Candidate
+from music_assistant.controllers.streams.smart_fades.planner.candidates import (
+    Candidate,
+    CandidateFactory,
+    CandidateSpec,
+)
 from music_assistant.controllers.streams.smart_fades.planner.context import (
     SegueFacts,
     TransitionContext,
+    build_transition_context,
 )
 from music_assistant.controllers.streams.smart_fades.planner.policies import (
     Policy,
@@ -683,6 +688,49 @@ class TestOverlapChoice:
             _pick(dataclasses.replace(ctx, vocal_collision_reliable=False), late, early).candidate
             is late
         )
+
+    @pytest.mark.parametrize("style", [TransitionStyle.CUT, TransitionStyle.FILTER_OUT])
+    @pytest.mark.parametrize(
+        "case", ["singing", "late-band", "pause", "kicks", "collision", "unknown", "fleeting"]
+    )
+    def test_restore_the_first_line_before_the_only_entry(
+        self, style: TransitionStyle, case: str
+    ) -> None:
+        """A missing entry option should not force a cut through the opening words."""
+        outgoing = analysis_with_bands(0.5, 0.1, 0.1, 0.1)
+        incoming = analysis_with_bands(0.5, 0.1, 0.1, 0.1, bpm=153.0)
+        incoming.beats = [t + 1.25 for t in incoming.beats or ()]
+        incoming.downbeats = [t + 1.25 for t in incoming.downbeats or ()]
+        logger = logging.getLogger(__name__)
+        ctx = build_transition_context(outgoing, incoming, 45.0, logger)
+        ctx = dataclasses.replace(
+            ctx,
+            kick_out=((0.0, 45.0),),
+            kick_in=((0.0, 1.1),) if case == "kicks" else (),
+            vocal_out_scoring=VocalMask([(41.2, 42.0)] if case == "collision" else []),
+            vocal_in_scoring=VocalMask([(0.1, 1.3 if case == "collision" else 6.0)]),
+        )
+        if case == "unknown":
+            ctx = dataclasses.replace(ctx, vocal_out_scoring=None)
+        if case == "fleeting":
+            ctx = dataclasses.replace(ctx, vocal_in_scoring=VocalMask([(0.0, 0.8)]))
+        if case == "pause":
+            incoming.rms_energy = [0.5] * 8 + [0.0] * 16 + [0.5] * 1776
+        if case == "late-band":
+            # The singer is already audible while the backing is still building.
+            incoming.rms_energy = [0.25] * 45 + [0.5] * 1755
+            ctx = dataclasses.replace(ctx, natural_entry=6.0)
+        spec = CandidateSpec(ctx.tier, 1, None, None, style=style, ideal_bars=1)
+        only = CandidateFactory(ctx, logger).build(spec)
+        assert only is not None
+        assert only.plan.fadein_trim_start == 1.25
+
+        chosen = _pick(ctx, only).candidate
+
+        assert chosen.plan.fadein_trim_start == (0.0 if case in ("singing", "late-band") else 1.25)
+        assert chosen.plan.style is style
+        assert chosen.plan.crossfade_duration == only.plan.crossfade_duration
+        assert chosen.plan.outgoing_end == only.plan.outgoing_end
 
     def test_recovering_a_pickup_cannot_leave_the_cut_in_a_pause(self) -> None:
         """An earlier cue can expose silence even when the fade length stays the same."""
