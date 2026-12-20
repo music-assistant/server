@@ -388,3 +388,26 @@ async def test_zone_switch_fallback_source(
     assert (None if switch_source is None else switch_source.default_value) == (
         None if rejected else expected_input
     )
+
+
+def _zone_on_main_sync(network: MusicCastNetwork) -> None:
+    _zone(network, "A___zone2").zone_data.input = "main_sync"
+
+
+@pytest.mark.parametrize(
+    ("setup", "player_id"),
+    [
+        pytest.param(_zone_on_main_sync, "A___zone2", id="zone-switches-input"),
+        pytest.param(_main_in_group, "B___main", id="main-leaves-network-group"),
+    ],
+)
+async def test_ungroup_leaves_the_group_of_main(
+    network: MusicCastNetwork, setup: Callable[[MusicCastNetwork], None], player_id: str
+) -> None:
+    """A zone leaves main_sync by switching input, a main leaves the network group it is in."""
+    setup(network)
+
+    await network.player(player_id).ungroup()
+
+    assert not _zone(network, player_id).is_client
+    assert _zone(network, "A___main").musiccast_group == [_zone(network, "A___main")]
