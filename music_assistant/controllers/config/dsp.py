@@ -72,6 +72,14 @@ class DSPConfigMixin:
         dsp_config.enabled = False
         return dsp_config
 
+    @api_command("config/players/dsp/all", required_scope=Scope.CONFIG_PLAYERS_READ)
+    def get_player_dsp_configs(self) -> dict[str, DSPConfig]:
+        """Return the DSP Configuration of every player the user can see, by player id."""
+        return {
+            player.player_id: self.get_player_dsp_config(player.player_id)
+            for player in self.mass.players.all_players()
+        }
+
     @api_command("config/players/dsp/save", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def save_dsp_config(self, player_id: str, config: DSPConfig) -> DSPConfig:
         """

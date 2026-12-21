@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.dsp import (
@@ -25,6 +25,7 @@ from music_assistant.controllers.config.dsp import (
     MAX_IR_SECONDS,
     DSPConfigMixin,
 )
+from music_assistant.helpers.json import json_dumps, json_loads
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -104,6 +105,27 @@ async def test_apply_preset_and_manual_save_reset_identity() -> None:
     saved = await config.save_dsp_config("player-1", applied)
     assert saved.preset_id is None
     assert config.get_player_dsp_config("player-1").preset_id is None
+
+
+async def test_get_player_dsp_configs_of_visible_players() -> None:
+    """All visible players are returned with their saved or default DSP config."""
+    config = _DSPConfigStore()
+    await config.save_dsp_presets(
+        DSPConfigPreset(name="Warm", preset_id="warm", config=DSPConfig())
+    )
+    applied = await config.apply_dsp_preset("player_1", "warm")
+    await config.apply_dsp_preset("hidden_player", "warm")
+    visible_players = [
+        SimpleNamespace(player_id="player_1"),
+        SimpleNamespace(player_id="player_2"),
+    ]
+    with patch.object(
+        config.mass.players, "all_players", return_value=visible_players, create=True
+    ):
+        configs = config.get_player_dsp_configs()
+
+    assert configs == {"player_1": applied, "player_2": DSPConfig(enabled=False)}
+    assert json_loads(json_dumps(configs))["player_1"]["preset_id"] == "warm"
 
 
 async def test_toggling_enabled_keeps_preset_identity() -> None:
