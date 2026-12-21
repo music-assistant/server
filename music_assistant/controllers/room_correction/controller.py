@@ -609,7 +609,7 @@ class RoomCorrectionController(CoreController):
             raise web.HTTPNotFound
         if request.method == "GET" and not signal.fetched.done():
             signal.fetched.set_result(asyncio.get_running_loop().time())
-        sent = partial(self._signal_sent, token)
+        sent = partial(self._signal_sent, token, signal.playing)
         if (codec := ContentType.try_parse(extension)) not in SIGNAL_CODECS:
             codec = signal.codec
         if codec == ContentType.WAV:
@@ -639,17 +639,18 @@ class RoomCorrectionController(CoreController):
         sent()
         return response
 
-    def _signal_sent(self, token: str) -> None:
+    def _signal_sent(self, token: str, asked_to_play: bool) -> None:
         """
         Stop serving a test signal that a player was sent in full to play it.
 
         A player that asks again after that would play the start of the signal once more.
 
         :param token: The token of the signal.
+        :param asked_to_play: Whether the request came after the play command returned. One
+            that came before is the player looking at the file, also when it ends later.
         """
-        signal = self._signals.get(token)
-        if signal is not None and signal.playing:
-            del self._signals[token]
+        if asked_to_play:
+            self._signals.pop(token, None)
 
     async def _end_session(
         self,

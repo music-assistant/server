@@ -927,8 +927,8 @@ async def test_test_signal_is_withdrawn_once_it_was_sent_whole_to_be_played(
     sent_whole = asyncio.Event()
     signal_sent = controller._signal_sent
 
-    def _signal_sent(token: str) -> None:
-        signal_sent(token)
+    def _signal_sent(token: str, asked_to_play: bool) -> None:
+        signal_sent(token, asked_to_play)
         sent_whole.set()
 
     monkeypatch.setattr(controller, "_signal_sent", _signal_sent)
@@ -956,6 +956,39 @@ async def test_test_signal_is_withdrawn_once_it_was_sent_whole_to_be_played(
                 await sent_whole.wait()
 
     assert statuses == [200, 206, 200, 206, 206, 404]
+
+
+async def test_test_signal_looked_at_until_after_the_play_command_returned_is_still_played(
+    controller: RoomCorrectionController, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A look at the signal that ends after the play command returned leaves it for the play."""
+    path = tmp_path / "signal.wav"
+    sf.write(path, np.zeros((480, 1), dtype=np.float32), 48000, subtype="PCM_24")
+    signal = controller.publish_signal(
+        str(path),
+        AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=1),
+        ContentType.FLAC,
+    )
+
+    async def _encoded(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield b"look"
+        # the play command returns while the player still reads its first request
+        signal.playing = True
+        yield b"ed at"
+
+    monkeypatch.setattr(controller_module, "get_ffmpeg_stream", _encoded)
+    app = web.Application()
+    app.router.add_get(f"{SIGNAL_ROUTE_PREFIX}/{{name}}", controller._serve_signal)
+    url = f"{SIGNAL_ROUTE_PREFIX}/{signal.token}.flac"
+
+    async with TestClient(TestServer(app)) as client:
+        statuses = []
+        for _ in range(3):
+            response = await client.get(url)
+            await response.read()
+            statuses.append(response.status)
+
+    assert statuses == [200, 200, 404]
 
 
 async def test_failed_analysis_gives_the_player_back_before_the_session_ends(
