@@ -51,6 +51,7 @@ from music_assistant_models.player_queue import PlayLogEntry
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
     CONF_CROSSOVER_FREQUENCY,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_SUBWOOFER_LEVEL,
@@ -64,6 +65,7 @@ from music_assistant.controllers.streams.audio_processing import (
     get_normalization_details,
 )
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
+from music_assistant.helpers import dsp
 from music_assistant.helpers.dsp import ComplexFilter
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import (
@@ -1399,7 +1401,9 @@ def test_player_output_plan_excludes_neutral_filters() -> None:
     )
 
 
-def _convolution_plan(known_ir_ids: list[str]) -> AudioOutputPlan:
+def _convolution_plan(
+    known_ir_ids: list[str], ir_rate: int = 0, stream_rate: int = 48000
+) -> AudioOutputPlan:
     """Build an output plan for a player convolving with impulse response "abc123"."""
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
@@ -1408,10 +1412,12 @@ def _convolution_plan(known_ir_ids: list[str]) -> AudioOutputPlan:
         enabled=True,
         filters=[ConvolutionFilter(enabled=True, ir_id="abc123")],
     )
-    mass.config.get_dsp_irs.return_value = [{"ir_id": ir_id} for ir_id in known_ir_ids]
+    mass.config.get_dsp_irs.return_value = [
+        {"ir_id": ir_id, "sample_rate": ir_rate} for ir_id in known_ir_ids
+    ]
     mass.config.get_protocol_value.return_value = "stereo"
     audio = StreamsAudio(cast("Any", mass))
-    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, stream_rate, 32)
     return audio.get_player_output_plan(
         "player-1",
         audio_format,
@@ -1437,6 +1443,24 @@ def test_player_output_plan_keeps_convolution_with_known_ir() -> None:
     assert len(plan.output_details.dsp.filters) == 1
     complex_filters = [param for param in plan.filter_params if isinstance(param, ComplexFilter)]
     assert [f.inputs[0].path for f in complex_filters] == ["/storage/dsp_irs/abc123.wav"]
+
+
+def test_player_output_plan_convolves_at_the_rate_of_the_stored_impulse_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream at another rate than its impulse response is convolved at the IR's rate."""
+    # an ffmpeg with libsoxr, which the server then resamples every stream with
+    monkeypatch.setattr(
+        dsp, "get_global_cache_value", lambda key: key == CACHE_ATTR_LIBSOXR_PRESENT
+    )
+    plan = _convolution_plan(known_ir_ids=["abc123"], ir_rate=44100, stream_rate=96000)
+
+    convolution = next(
+        index for index, param in enumerate(plan.filter_params) if isinstance(param, ComplexFilter)
+    )
+    soxr = "aresample=resampler=soxr:precision=30"
+    assert plan.filter_params[convolution - 1] == f"{soxr}:osr=44100"
+    assert plan.filter_params[convolution + 1] == f"{soxr}:osr=96000"
 
 
 def test_player_output_plan_prefers_rendering_player_channels() -> None:

@@ -2,8 +2,9 @@
 
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.dsp import (
     AudioChannel,
@@ -22,8 +23,9 @@ from music_assistant_models.dsp import (
     ToneControlFilter,
     TransposeFilter,
 )
+from music_assistant_models.helpers import get_global_cache_value
 
-from music_assistant.constants import DSP_IR_ID_RE
+from music_assistant.constants import CACHE_ATTR_LIBSOXR_PRESENT, DSP_IR_ID_RE
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items.audio_format import AudioFormat
@@ -68,7 +70,11 @@ class ComplexFilter:
 
 
 def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
-    dsp_filter: DSPFilter, input_format: AudioFormat, *, ir_dir: str
+    dsp_filter: DSPFilter,
+    input_format: AudioFormat,
+    *,
+    ir_dir: str,
+    irs: Mapping[str, Mapping[str, Any]],
 ) -> list[str | ComplexFilter]:
     """
     Convert a DSP filter model to FFmpeg filter parameters.
@@ -77,6 +83,8 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
     :param input_format: Input audio format (sample rate/channels).
     :param ir_dir: Directory holding convolution impulse responses, used to resolve a
         ConvolutionFilter's ir_id to a file path.
+    :param irs: The stored impulse response records by id, which give a ConvolutionFilter
+        the sample rate of its impulse response.
     :return: Ordered chain of FFmpeg filter strings and/or ComplexFilter fragments.
     """
     filter_params: list[str | ComplexFilter] = []
@@ -269,17 +277,32 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
 
     # the id rule also rejects the empty "no impulse response selected" value
     if isinstance(dsp_filter, ConvolutionFilter) and DSP_IR_ID_RE.match(dsp_filter.ir_id):
+        ir_rate = irs.get(dsp_filter.ir_id, {}).get("sample_rate", 0)
+        # resampling the IR changes the norm irnorm divides by, so the stream is convolved at
+        # the IR's own rate
+        conv_rate = ir_rate or input_format.sample_rate
         # afir takes the impulse response as its second input; irnorm holds it at
         # unity gain, which afir's deprecated gtype no longer does
         ir_input = ComplexFilterInput(
             path=os.path.join(ir_dir, f"{dsp_filter.ir_id}.wav"),
-            filters=f"aresample={input_format.sample_rate}",
+            filters=f"{get_resampler_filter()}:osr={conv_rate}",
         )
+        if conv_rate != input_format.sample_rate:
+            filter_params.append(f"{get_resampler_filter()}:osr={conv_rate}")
         filter_params.append(ComplexFilter(body="afir=irnorm=1", inputs=[ir_input]))
+        if conv_rate != input_format.sample_rate:
+            filter_params.append(f"{get_resampler_filter()}:osr={input_format.sample_rate}")
         if dsp_filter.gain != 0:
             filter_params.append(f"volume={dsp_filter.gain}dB")
 
     return filter_params
+
+
+def get_resampler_filter() -> str:
+    """Return the aresample filter of the resampler the server converts sample rates with."""
+    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
+        return "aresample=resampler=soxr:precision=30"
+    return "aresample=resampler=swr"
 
 
 def _pass_biquad_params(*, high_pass: bool, w_0: float, alpha: float, channels: str = "") -> str:
