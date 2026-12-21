@@ -57,6 +57,14 @@ For local development you provide the system dependencies yourself — **Python 
   </picture>
 </a>
 
+## Translation management
+
+We use Lokalise to manage the translations of the Music Assistant server.
+
+[<img src="https://github.com/lokalise/i18n-ally/raw/screenshots/lokalise-logo.png?raw=true" alt="Lokalise logo" width="275px">](https://lokalise.com)
+
+To help translate Music Assistant into your language, see https://contributors.music-assistant.io/without-code/translate/.
+
 ---
 
 [![A project from the Open Home Foundation](https://www.openhomefoundation.org/badges/ohf-project.png)](https://www.openhomefoundation.org/)
