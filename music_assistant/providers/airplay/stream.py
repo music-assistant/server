@@ -2804,7 +2804,7 @@ class AirPlayStream:
                 # a command that came first restarted the stream or took the leadership away
                 return
             if self._receiver_closed:
-                # another sender took the receiver: it leaves its group instead of handing it over
+                # another sender took the receiver: it leaves its group instead of staying a member
                 await players._handle_set_members(leader, player_ids_to_remove=[player_id])
             else:
                 await players.handle_session_leader_loss(leader, owner)
