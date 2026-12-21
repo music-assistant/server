@@ -740,9 +740,16 @@ class HomeAssistantOAuthProvider(LoginProvider):
 
         :param pending: The started sign-in.
         """
+        external_url = self.mass.webserver.external_url
         if pending.redirect_target == "app":
             # the remote browser opens this URL, so it must reach Home Assistant from anywhere
             ha_url = await self._get_public_ha_url()
+        elif external_url and pending.redirect_uri.startswith(f"{external_url}/"):
+            # the browser returns to the External URL, so it may be away from home. Without a
+            # public Home Assistant URL the sign-in keeps the URL that works from home
+            ha_url = await self._get_public_ha_url()
+            if not ha_url:
+                ha_url = await self._get_server_target_ha_url()
         else:
             ha_url = await self._get_server_target_ha_url()
         if not ha_url:
