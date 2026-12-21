@@ -1571,7 +1571,8 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             "skip": ["translated_subs", "dash"],
             "player_client": ["web_music"],
         }
-        # Login checks and brand accounts need the webpage and config that fast skips.
+        # Login checks and brand accounts need the webpage that fast skips.
+        # Without the client config yt-dlp gets web_music formats without a URL.
         # Premium web_music formats stream without a GVS PO token; missing_pot keeps them.
         if (
             self.config.get_value(CONF_STREAM_PROFILE) == STREAM_PROFILE_FAST
@@ -1579,7 +1580,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             and self._yt_user is None
         ):
             youtube_args |= {
-                "player_skip": ["webpage", "configs", "initial_data"],
+                "player_skip": ["webpage", "initial_data"],
                 "fetch_pot": ["never"],
                 "formats": ["missing_pot"],
             }
