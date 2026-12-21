@@ -631,7 +631,8 @@ class AlbumTracks:
                     and path not in self._synced
                     and path not in removed
                 }:
-                    read_folder = await self._folder(album_folder)
+                    if (read_folder := await self._folder_if_there(album_folder)) is None:
+                        continue
                     files.update(
                         (path, read_folder.files[path])
                         for path in paths
@@ -675,15 +676,18 @@ class AlbumTracks:
         names_before = await asyncio.to_thread(
             read_file_names, {path: Path(path).stem for path in earlier}
         )
-        names_now = (await self._folder(folder)).names
-        return {path for path, name in names_before.items() if names_now.get(path) != name}
+        if (read := await self._folder_if_there(folder)) is None:
+            return set()
+        return {path for path, name in names_before.items() if read.names.get(path) != name}
 
     async def _folder_album_changed(self, folder: str, before: dict[str, TrackSummary]) -> set[str]:
         """Return the files of a folder without an album tag, when it gives another album now."""
         if not any(summary.album is None for summary in before.values()):
             return set()
+        if (read := await self._folder_if_there(folder)) is None:
+            return set()
         album_before = await asyncio.to_thread(_folder_album_key, before)
-        album_now = await asyncio.to_thread(_folder_album_key, (await self._folder(folder)).tracks)
+        album_now = await asyncio.to_thread(_folder_album_key, read.tracks)
         if album_before == album_now:
             return set()
         return {path for path, summary in before.items() if summary.album is None}
@@ -983,6 +987,13 @@ class AlbumTracks:
             while len(self._folders) > MAX_FOLDERS_IN_MEMORY:
                 self._folders.popitem(last=False)
         return await asyncio.shield(task)
+
+    async def _folder_if_there(self, folder: str) -> _Folder | None:
+        """Return the read folder, or None when it is gone."""
+        # the folder of files this sync found removed may be gone with them
+        with suppress(MusicAssistantError, OSError):
+            return await self._folder(folder)
+        return None
 
     async def _read_folder(self, folder: str) -> _Folder:
         """Read the summaries of the audio files of a folder, from the cache where it can."""
