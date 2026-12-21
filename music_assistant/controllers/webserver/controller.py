@@ -111,7 +111,7 @@ from .helpers.auth_middleware import (
 from .helpers.auth_providers import BuiltinLoginProvider, get_ha_user_role
 from .helpers.login_flow import AuthTransport, RedirectTarget
 from .provider_pages import PROVIDER_PAGE_ROUTE, ProviderPageManager
-from .remote_access import RemoteAccessManager
+from .remote_access import RESERVED_CHANNEL_LABELS, RemoteAccessManager
 from .sendspin_proxy import SendspinProxyHandler
 from .websocket_client import WebsocketClientHandler
 
@@ -627,7 +627,7 @@ class WebserverController(CoreController):
         """
         if webrtc_channel is None:
             return self._server.register_dynamic_route(path, handler, method)
-        if webrtc_channel in ("", "ma-api", "sendspin", "http_proxy") or ":" in webrtc_channel:
+        if not webrtc_channel or ":" in webrtc_channel or webrtc_channel in RESERVED_CHANNEL_LABELS:
             msg = f"Invalid WebRTC channel name {webrtc_channel!r}"
             raise ValueError(msg)
         if method != "GET" or path.endswith("*"):

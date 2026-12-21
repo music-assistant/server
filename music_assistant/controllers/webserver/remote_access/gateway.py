@@ -35,6 +35,8 @@ from music_assistant_models.errors import InsufficientPermissions
 
 from music_assistant.constants import MASS_LOGGER_NAME, VERBOSE_LOG_LEVEL
 
+from . import CHANNEL_HTTP_PROXY, CHANNEL_SENDSPIN
+
 if TYPE_CHECKING:
     from aiolibdatachannel import DataChannel
 
@@ -88,9 +90,6 @@ HTTP_PROXY_DROPPED_HEADERS: Final = frozenset(
     }
 )
 
-# Labels of the data channels the gateway routes, next to the client's own API channel
-CHANNEL_SENDSPIN = "sendspin"
-CHANNEL_HTTP_PROXY = "http_proxy"
 # Prefix of the labels that open a WebSocket route a plugin registered: ws:<name>:<unique id>
 CHANNEL_WEBSOCKET_PREFIX = "ws:"
 
