@@ -744,7 +744,7 @@ def _announcement_player(
     return controller, player
 
 
-@pytest.mark.parametrize("action", ["resume", "transfer", "next"])
+@pytest.mark.parametrize("action", ["resume", "transfer", "next", "stop"])
 async def test_announcement_during_spotify_playback(action: str) -> None:
     """A delayed pause keeps the device selected until the user moves playback elsewhere."""
     backend = FakeBackend()
@@ -791,6 +791,15 @@ async def test_announcement_during_spotify_playback(action: str) -> None:
     await controller._play_announcement(
         player, PlayerMedia(uri="clip", media_type=MediaType.ANNOUNCEMENT, duration=2)
     )
+    if action == "stop":
+        controller._handle_cmd_stop = AsyncMock()
+        controller.trigger_player_update = MagicMock()
+        await controller.cmd_stop(_PLAYER_ID)
+        if daemon.pending_play_media_task:
+            await daemon.pending_play_media_task
+        mass.player_queues.play_media.assert_not_awaited()
+        assert ("deactivate", None) in backend.calls
+        return
     if action != "transfer":
         assert daemon.pending_play_media_task is not None
         await daemon.pending_play_media_task

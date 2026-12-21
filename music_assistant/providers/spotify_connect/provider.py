@@ -623,6 +623,8 @@ class SpotifyConnectProvider(PluginProvider):
             return
         # a stop still waiting for the player would hit what it plays next
         self._cancel_pending_pause_stop(daemon)
+        if daemon.pending_play_media_task is not asyncio.current_task():
+            self._cancel_pending_play_media(daemon)
         if not daemon.spotify_session_active:
             return
         # Released whether or not a stream is still winding down: a paused source

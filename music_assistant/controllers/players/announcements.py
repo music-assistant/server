@@ -1153,8 +1153,12 @@ class AnnouncementsMixin(_PlayerControllerBase):
         if not (active := self._get_active_audio_source(player)):
             return
         source, provider = active
-        if not await provider.resume_after_announcement(source.item_id, player.player_id):
-            await self.select_source(player.player_id, session.active_source)
+        if await provider.resume_after_announcement(source.item_id, player.player_id):
+            # Until the provider reselects the source, Stop has no stream to close.
+            if session.playback_session_id == source_session_id:
+                session.paused = True
+            return
+        await self.select_source(player.player_id, session.active_source)
 
     async def _unmute_and_set_announcement_volume(
         self,
