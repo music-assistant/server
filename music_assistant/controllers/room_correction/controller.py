@@ -491,6 +491,8 @@ class RoomCorrectionController(CoreController):
             # the session may have ended while the version was designed
             if self.sessions.get(session_id) is not session:
                 raise api_error(InvalidCommand, ErrorCode.UNKNOWN_SESSION)
+            # the player may have gone under another leader while the version was designed
+            self._check_player_access(session.player_id)
             player_id = self._owner_id(session.player_id)
             name = name or self._default_name(player_id, session.mode)
             profile = await self.profiles.add(player_id, name, *saved)

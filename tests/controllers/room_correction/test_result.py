@@ -23,6 +23,7 @@ from music_assistant_models.dsp import (
 from music_assistant_models.enums import ContentType, EventType, MediaType, PlaybackState
 from music_assistant_models.errors import (
     ActionUnavailable,
+    InsufficientPermissions,
     InvalidCommand,
     InvalidDataError,
     PlayerCommandFailed,
@@ -68,6 +69,7 @@ from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.room_correction.analysis import smooth_power
 from music_assistant.helpers.room_correction.models import FREQ_HZ
 from music_assistant.helpers.room_correction.target import SPREAD_MIN_SPOTS, TargetCurve
+from tests.common import as_user
 from tests.controllers.room_correction.common import (
     BASS_TIMING,
     DETAILED,
@@ -1692,6 +1694,48 @@ async def test_result_of_a_grouped_player_can_still_be_saved(
     profile = await controller.save_profile(session.session_id, BASS_TIMING, "Sofa")
 
     assert profile.variant == BASS_TIMING
+
+
+async def test_save_checks_the_access_again_once_the_version_is_designed(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A player that went under a leader the user may not use meanwhile gets no profile there."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    design = session.profile
+
+    async def _grouped_while_designed(*args: Any, **kwargs: Any) -> Any:
+        saved = await design(*args, **kwargs)
+        monkeypatch.setattr(
+            controller.mass.config, "get_player_dsp_config_id", lambda _player_id: "leader"
+        )
+        return saved
+
+    monkeypatch.setattr(session, "profile", _grouped_while_designed)
+
+    with as_user([PLAYER_ID]), pytest.raises(InsufficientPermissions):
+        await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
+
+    assert controller.profiles.player_profiles("leader") == []
+    assert controller.profiles.player_profiles(PLAYER_ID) == []
+
+
+async def test_a_user_whose_player_went_under_a_leader_they_may_not_use_can_discard_its_result(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Giving the result up only needs the session's own player, a preview the leader too."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    monkeypatch.setattr(
+        controller.mass.config, "get_player_dsp_config_id", lambda _player_id: "leader"
+    )
+
+    with as_user([PLAYER_ID]):
+        with pytest.raises(InsufficientPermissions):
+            await controller.preview(session.session_id, PARAMETRIC)
+        await controller.discard_session(session.session_id)
+
+    assert session.session_id not in controller.sessions
 
 
 async def test_room_session_offers_only_level_variants(
