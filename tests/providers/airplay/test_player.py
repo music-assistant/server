@@ -2853,7 +2853,9 @@ async def test_the_members_that_play_on_report_the_media_of_the_session_their_le
     stream.running = leader_stream_running
     stream.session.remove_client = AsyncMock()
     radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
-    leader._attr_current_media = radio
+    stream.session.media = radio
+    # a leader without a stream can have dropped its own media (a power off report)
+    leader._attr_current_media = radio if leader_stream_running else None
 
     await leader.set_members(player_ids_to_remove=["leader"])
 

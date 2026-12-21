@@ -1039,7 +1039,7 @@ class AirPlayPlayer(PlayerProtocol):
                         # which the members that play on report from here on
                         for member_id in remaining_members:
                             if member := self.provider.get_protocol(member_id):
-                                member._attr_current_media = self._attr_current_media
+                                member._attr_current_media = session.media
                     elif stream_session:
                         # The whole group is being removed, tear the session down
                         await stream_session.stop()
