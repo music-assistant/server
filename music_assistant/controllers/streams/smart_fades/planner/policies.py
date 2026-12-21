@@ -357,15 +357,19 @@ def _drum_blend(candidate: Candidate, ctx: TransitionContext, ratio: float) -> b
         return False
     start = plan.outgoing_end - duration * ratio
     drums = []
-    for profile, span in spans:
+    ends = (ctx.buffer_offset + plan.outgoing_end, cue + duration)
+    for (profile, span), end in zip(spans, ends, strict=True):
         power = profile.total_power[span]
         low = profile.bar_power["low"][span]
         active = profile.active[span]
         # Allow a closing accent as the next song fades in. After the
         # first bar hold the mids to half the usual limit on both decks.
-        mid = profile.bar_power["mid"][span]
-        if (active & (mid >= PROMINENT_MID_FRACTION * power)).any() or (
-            active[1:] & (mid[1:] >= PROMINENT_MID_FRACTION / 2 * power[1:])
+        # A short last bar or an extended fade can expose the next phrase.
+        rest = slice(span.start + 1, profile.bar_starts.searchsorted(end))
+        mid = profile.bar_power["mid"]
+        if (active[0] and mid[span.start] >= PROMINENT_MID_FRACTION * power[0]) or (
+            profile.active[rest]
+            & (mid[rest] >= PROMINENT_MID_FRACTION / 2 * profile.total_power[rest])
         ).any():
             return False
         kicks = active & (low > 0) & (low >= _LOW_ANCHOR_BAR_FRACTION * profile.reference["low"])

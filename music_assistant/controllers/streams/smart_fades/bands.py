@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 _ACTIVE_FLOOR_FRACTION = 0.0625
 _MIN_BASS_PULSE = 0.2
 _MIN_ATTACK_PULSE = 0.05
+_PULSE_SECTIONS = 4
 
 
 def build_band_profile(analysis: AudioAnalysisData) -> BandProfile | None:
@@ -92,12 +93,26 @@ def has_drum_pulse(analysis: AudioAnalysisData, start: float, end: float, beat: 
     if start < 0 or end > analysis.duration or start >= end:
         return False
     span = slice(math.ceil(start / step), math.ceil(end / step))
+    if span.stop - span.start < _PULSE_SECTIONS:
+        return False
     power = np.square([low[span], body[span], mid[span]])
     # Remove the steady level before folding power onto one beat. A partial
     # cycle at either edge can otherwise make a constant note look pulsed.
-    phase = np.arange(power.shape[1]) * (2j * np.pi * step / beat)
-    bass, *attack = (power - power.mean(axis=1, keepdims=True)) @ np.exp(phase)
-    if abs(bass) <= _MIN_BASS_PULSE * power[0].sum():
+    times = (np.arange(span.start, span.stop) + 0.5) * step - start
+    phase = np.exp(times * (2j * np.pi / beat))
+    bass, *attack = (power - power.mean(axis=1, keepdims=True)) @ phase
+    # A pulse closer to the offbeat than the beat may fight the other deck.
+    if bass.real <= 0 or abs(bass) <= _MIN_BASS_PULSE * power[0].sum():
+        return False
+    # One accent can dominate the projection, even across a section boundary.
+    # Require the bass to pulse in all but one of the four two-bar sections.
+    strong = 0
+    for part in np.array_split(np.arange(len(times)), _PULSE_SECTIONS):
+        low_power = power[0, part]
+        pulse = (low_power - low_power.mean()) @ phase[part]
+        if abs(pulse) > _MIN_BASS_PULSE * low_power.sum():
+            strong += 1
+    if strong < _PULSE_SECTIONS - 1:
         return False
     # Measure just the part of each attack band that peaks with the bass.
     return all(

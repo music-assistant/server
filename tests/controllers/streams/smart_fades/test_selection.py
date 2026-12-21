@@ -546,6 +546,10 @@ class TestOverlapChoice:
             ("outro", True),
             ("sustained", False),
             ("offbeat", False),
+            ("single_accent", False),
+            ("split_accent", False),
+            ("between_beats", False),
+            ("short_bar", False),
             ("flat", False),
             ("no_bass", False),
             ("break", False),
@@ -569,14 +573,26 @@ class TestOverlapChoice:
         tail = 0.6 + 0.35 * np.cos(2 * np.pi * times / (0.5 * ratio))
         # The last eight outgoing bars span 16.64 seconds of source time.
         # Taking 16 seconds instead misses the first downbeat by more than a beat.
+        outro = change in ("outro", "short_bar")
         outgoing = analysis_with_bands(
             0.0 if change == "no_bass" else tail,
-            tail * 0.2 if change == "outro" else 0.45,
+            tail * 0.2 if outro else 0.45,
             tail * 0.15,
             0.1,
             bpm=120 / ratio,
             key="C",
         )
+        high = np.full_like(kick, 0.0 if change == "no_hats" else 0.1)
+        if change in ("single_accent", "split_accent"):
+            # A sustained note with one loud attack, possibly across a section boundary.
+            kick.fill(0.13)
+            if change == "single_accent":
+                kick[15] = 0.94
+            else:
+                kick[59:61] = 0.94
+            high = kick * 0.1
+        if change == "between_beats":
+            kick = 1.2 - kick
         mid = kick * 0.15
         body = kick * 0.2
         if change == "flat":
@@ -587,14 +603,19 @@ class TestOverlapChoice:
             mid = (1.2 - kick) * 0.15
         if change in ("lead", "phrase"):
             mid[(times >= 6) & (times < 8)] = 0.8 if change == "lead" else 0.32
+        if change == "short_bar":
+            mid[(times >= 15.5) & (times < 16)] = 0.95
         incoming = analysis_with_bands(
             0.6 if change == "sustained" else kick,
-            0.45 if change == "outro" else body,
+            0.45 if outro else body,
             mid,
-            0.0 if change == "no_hats" else 0.1,
+            high,
             duration=600 if change == "coarse" else length,
             key="F#",
         )
+        if change == "short_bar":
+            assert incoming.downbeats
+            incoming.downbeats[8:] = [t - 0.5 for t in incoming.downbeats[8:]]
         profile = build_band_profile(incoming)
         assert profile is not None
         if change == "drift":
