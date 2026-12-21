@@ -51,7 +51,7 @@ from music_assistant.providers.squeezelite.bridge_role import (
     SLIMPROTO_BRIDGE_ROLE_ID,
     SlimprotoBridgeRole,
 )
-from music_assistant.providers.squeezelite.bridge_sync import MAX_START_JUMP_MS, START_JUMP_MS
+from music_assistant.providers.squeezelite.bridge_sync import START_JUMP_MS
 from music_assistant.providers.squeezelite.player import SqueezelitePlayer
 from music_assistant.providers.squeezelite.provider import SqueezelitePlayerProvider
 from music_assistant.providers.squeezelite.sendspin_bridge import (
@@ -732,9 +732,13 @@ class _Rig:
         await _settle()
         return session
 
-    def knows_start_offset(self, offset_us: int) -> None:
+    def knows_start_offset(self, offset_us: int, *, output_hold: bool = False) -> None:
         """Let the bridge manager know how much later than told the player starts."""
         self.manager._start_offsets_us[PLAYER_ID] = offset_us
+        if output_hold:
+            self.manager._output_holds.add(PLAYER_ID)
+        else:
+            self.manager._output_holds.discard(PLAYER_ID)
 
     async def start_hires(self) -> None:
         """Register the bridge of a player that plays up to 48 kHz / 24 bit, which Sendspin picks."""
@@ -1145,6 +1149,41 @@ async def test_the_role_is_set_up_for_the_player(rig: _Rig) -> None:
     assert rig.role.get_min_buffer_us() == BRIDGE_MIN_BUFFER_MS * 1000
     assert rig.role.get_player_volume() == 35
     assert rig.role.get_player_muted() is False
+
+
+async def test_a_stored_output_hold_is_part_of_the_startup_lead(rig: _Rig) -> None:
+    """The first audio has to arrive before a player is told to start by its output hold."""
+    rig.knows_start_offset(2_170_000, output_hold=True)
+
+    await rig.bridge.start()
+
+    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + 2_170) * 1_000
+    assert rig.role.get_min_buffer_us() == BRIDGE_MIN_BUFFER_MS * 1_000
+
+
+async def test_an_ordinary_offset_does_not_lengthen_the_startup_lead(rig: _Rig) -> None:
+    """A late start of a fraction of a second is already inside the fixed startup lead."""
+    rig.knows_start_offset(200_000)
+
+    await rig.bridge.start()
+
+    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
+
+
+async def test_the_startup_lead_follows_the_output_hold(rig: _Rig) -> None:
+    """The lead grows when the hold is stored, and returns when nothing of the hold is left."""
+    await rig.bridge.start()
+    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
+
+    rig.manager.set_start_offset_us(PLAYER_ID, 2_170_000)
+    rig.manager.mark_output_hold(PLAYER_ID)
+    rig.bridge._apply_sendspin_lead()
+    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + 2_170) * 1_000
+
+    rig.manager.set_start_offset_us(PLAYER_ID, 0)
+    rig.bridge._apply_sendspin_lead()
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
 
 
 async def test_no_bridge_on_another_clock_than_that_of_sendspin(rig: _Rig) -> None:
@@ -3901,15 +3940,36 @@ async def test_the_start_offset_of_a_player_is_restored_before_its_bridge(rig: _
 
     await rig.manager.evaluate_bridge(rig.protocol)
 
-    assert [step[0] for step in steps.mock_calls][:2] == ["restore", "register"]
-    rig.mass.cache.get.assert_awaited_once_with(
+    assert [step[0] for step in steps.mock_calls][:3] == ["restore", "restore", "register"]
+    rig.mass.cache.get.assert_any_await(
         key=PLAYER_ID, provider="squeezelite", category=CACHE_CATEGORY_START_OFFSET
     )
     assert rig.manager.get_start_offset_us(PLAYER_ID) == 420_000
+    assert not rig.manager.has_output_hold(PLAYER_ID)
     session = await rig.start_playing()
     rig.client.unpause_at.assert_awaited_once_with(rig.jiffies(session.start_us - 420_000))
     # what the player does from here on moves it, as an offset that was learned
     assert rig.manager.learn_start_offset(PLAYER_ID, -10.0) == 410_000
+
+
+async def test_a_cached_offset_past_the_jump_is_an_output_hold(rig: _Rig) -> None:
+    """An offset stored past the jump, before the flag existed, is an output hold."""
+    rig.mass.cache.get.side_effect = [2_170_000, None]
+
+    await rig.manager.evaluate_bridge(rig.protocol)
+
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 2_170_000
+    assert rig.manager.has_output_hold(PLAYER_ID)
+
+
+async def test_a_cached_output_hold_flag_is_restored(rig: _Rig) -> None:
+    """The flag, not the size, says that a stored offset came from an output hold."""
+    rig.mass.cache.get.side_effect = [200_000, True]
+
+    await rig.manager.evaluate_bridge(rig.protocol)
+
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 200_000
+    assert rig.manager.has_output_hold(PLAYER_ID)
 
 
 async def test_a_start_offset_that_is_known_is_not_restored(rig: _Rig) -> None:
@@ -3934,46 +3994,6 @@ async def test_a_cache_without_a_start_offset_leaves_none(rig: _Rig, cached: Any
     assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
     # and learns from its first start as from any other
     assert rig.manager.learn_start_offset(PLAYER_ID, 80.0) == 10_000
-
-
-async def test_a_start_that_is_far_off_restarts_the_stream(rig: _Rig) -> None:
-    """A start error the loop does not correct makes the session unusable."""
-    session = await rig.start_playing()
-    rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000 + 3_000_000)
-
-    rig.play(session, 1.5, late_ms=int(MAX_START_JUMP_MS) + 500)
-    await _settle()
-
-    assert rig.session is not session
-    assert session.ended
-    assert rig.client.play_url.await_count == 2
-    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
-
-
-@pytest.mark.parametrize("late_ms", [3000, -3000])
-async def test_a_player_that_stays_off_its_timeline_has_its_stream_restarted(
-    rig: _Rig, late_ms: int
-) -> None:
-    """A player that stalled without running dry stays off its timeline: it gets a new stream."""
-    session = await rig.start_playing()
-    rig.clock.advance_us(session.start_us - rig.now_us + 4_000_000)
-    rig.play(session, 10)
-    await _settle()
-    assert rig.session is session
-
-    # four seconds of reports that are all far off
-    rig.play(session, 4.25, late_ms=late_ms)
-    await _settle()
-    assert rig.session is session
-    # the player answers its status requests all along
-    rig.map_clock()
-
-    rig.play(session, 0.25, late_ms=late_ms)
-    await _settle()
-
-    assert rig.session is not session
-    assert session.ended
-    assert rig.client.play_url.await_count == 2
 
 
 async def test_a_start_that_is_corrected_in_a_jump_is_no_reason_to_restart(rig: _Rig) -> None:

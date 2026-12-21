@@ -65,7 +65,14 @@ from music_assistant.providers.sendspin.helpers import (
 
 from .bridge_flac import BLOCK_FRAMES, FlacEncoder
 from .bridge_role import SLIMPROTO_BRIDGE_ROLE_ID, SlimprotoBridgeRole
-from .bridge_sync import MAX_START_JUMP_MS, START_JUMP_MS, PlayerClock, SyncLoop
+from .bridge_sync import (
+    MAX_START_JUMP_MS,
+    SETTLE_S,
+    START_JUMP_MS,
+    START_TOLERANCE_MS,
+    PlayerClock,
+    SyncLoop,
+)
 from .player import is_bridge_tool
 
 if TYPE_CHECKING:
@@ -146,9 +153,11 @@ START_TIMEOUT_SECONDS: float = 10.0
 # mapping of the player's clock, the flush, the stream request with its HTTP connect, the
 # preroll that fills the player to its threshold and a start MIN_START_AHEAD_US ahead,
 # plus what the player is known to start late. What is left of it is the lead-in the
-# start is corrected in. The buffer is the least Sendspin keeps the bridge supplied with
-# during the stream, which delays what every player of its group plays: the stream lead
-# is filled from what a buffered source delivers beyond it.
+# start is corrected in. A stored output hold is added: the player is told to start that
+# much earlier, and the first audio has to be in hand by then. The buffer is the least
+# Sendspin keeps the bridge supplied with during the stream, which delays what every
+# player of its group plays: the stream lead is filled from what a buffered source
+# delivers beyond it.
 BRIDGE_REQUIRED_LEAD_MS: int = 2000
 BRIDGE_MIN_BUFFER_MS: int = 2000
 
@@ -203,6 +212,32 @@ MAX_PENDING_CHUNKS: int = 4_000
 # has played.
 MAX_TIMELINE_ERROR_MS: float = 100.0
 MAX_OFF_TIMELINE_US: int = 4_000_000
+# A full output buffer is a lateness that stays put. The start jump corrects a start,
+# and a lateness that shows after that start is the buffer. A stall keeps growing.
+# One Sendspin stream may apply the hold this many times.
+OUTPUT_DELAY_STABLE_MS: float = 80.0
+OUTPUT_DELAY_STABLE_US: int = 800_000
+# The shortest hold is the timeline band. The sync loop follows a shorter lateness,
+# and the next start treats an early reading as this hold only from the band on.
+OUTPUT_DELAY_MIN_US: int = round(MAX_TIMELINE_ERROR_MS * 1000)
+# How far before the command a fill reading may sit. This is the margin the sync
+# loop already uses: a wider one meets a report only after that bound is lifted,
+# which is after the fill check has ended.
+OUTPUT_DELAY_TOLERANCE_US: int = START_TOLERANCE_MS * 1_000
+# Elapsed time is whole milliseconds, and the sync loop adds half a millisecond.
+# A hold at the timeline band can measure that much less early and still be the hold.
+OUTPUT_DELAY_MEASURE_US: int = 2_000
+OUTPUT_DELAY_MIN_REPORTS: int = 4
+MAX_OUTPUT_DELAY_US: int = 5_000_000
+# The sync loop withholds a timeline error until the player has settled. The buffer
+# is still filling for the stable interval after that, so a report the bridge checks
+# can still be the hold.
+OUTPUT_DELAY_FILL_US: int = round(SETTLE_S * 1_000_000) + OUTPUT_DELAY_STABLE_US
+# The buffer shows its lateness once it has filled, which takes as long as the hold.
+# A player that is still on its timeline after the longest hold that is stored has no
+# such buffer. A lateness after that is a stall.
+OUTPUT_DELAY_REVEAL_US: int = MAX_OUTPUT_DELAY_US
+MAX_OUTPUT_DELAY_ADJUSTMENTS: int = 2
 
 # A stream that fails is restarted, and its player stays in its Sendspin group for as long
 # as its streams play this much before they fail, by what the player reports to have
@@ -225,6 +260,71 @@ RECONNECT_REJOIN_WINDOW: float = 60.0
 
 # The cache category of what was learned about the start of a player, by protocol id.
 CACHE_CATEGORY_START_OFFSET = 2
+# Whether that offset was stored from an output hold, by the same protocol id.
+CACHE_CATEGORY_OUTPUT_HOLD = 3
+
+
+def _stable_hold_us(
+    reports: deque[tuple[int, float]], server_us: int, report_ms: float
+) -> int | None:
+    """
+    Return a lateness that has stayed put for the stable interval, None otherwise.
+
+    A step larger than ``OUTPUT_DELAY_STABLE_MS`` starts the interval again. The
+    reports that span it have to sit within that band too: a smaller step on every
+    report is still a stall. A lateness the start jump can correct is a hold once
+    it has outlasted that jump. A shorter one than ``OUTPUT_DELAY_MIN_US`` is not,
+    because the next start would not treat it as this hold.
+
+    :param reports: The reports of this interval, ``(server time, error in ms)``.
+    :param server_us: Server time of the new report.
+    :param report_ms: The error of the new report, positive when the player is late.
+    """
+    if reports and abs(report_ms - reports[-1][1]) > OUTPUT_DELAY_STABLE_MS:
+        reports.clear()
+    reports.append((server_us, report_ms))
+    # Keep the report that opens the interval, and drop only what is older than it.
+    while (
+        len(reports) > OUTPUT_DELAY_MIN_REPORTS
+        and server_us - reports[1][0] >= OUTPUT_DELAY_STABLE_US
+    ):
+        reports.popleft()
+    if (
+        len(reports) < OUTPUT_DELAY_MIN_REPORTS
+        or server_us - reports[0][0] < OUTPUT_DELAY_STABLE_US
+    ):
+        return None
+    # The climb stays in the window. Once it has aged out, a level delay is a hold.
+    errors_ms = [ms for _, ms in reports]
+    if max(errors_ms) - min(errors_ms) > OUTPUT_DELAY_STABLE_MS:
+        return None
+    hold_us = round(sum(errors_ms) / len(errors_ms) * 1000)
+    # An early run is a start that was too soon. A shorter lateness than the minimum
+    # is inside the band the next start does not treat as this hold.
+    if hold_us < OUTPUT_DELAY_MIN_US:
+        return None
+    return min(hold_us, MAX_OUTPUT_DELAY_US)
+
+
+def _is_commanded_lead(error_us: int, offset_us: int, *, held: bool) -> bool:
+    """
+    Return whether an early error is the reading of an output hold.
+
+    An offset learned from a late start is not a hold. An early start then reduces it.
+    An error closer to the timeline than the shortest hold is not this reading, unless
+    the hold itself is that short and the error is only the measurement short of it.
+
+    :param error_us: The error in microseconds, positive when the player is late.
+    :param offset_us: The start offset the player was told to start by.
+    :param held: Whether that offset was stored from an output hold.
+    """
+    if not held or offset_us < OUTPUT_DELAY_MIN_US:
+        return False
+    earliest_us = -offset_us - OUTPUT_DELAY_TOLERANCE_US
+    # A large hold has to be at least the minimum early. One at that minimum can
+    # measure a couple of milliseconds less early and still be the buffer filling.
+    latest_us = max(-OUTPUT_DELAY_MIN_US, -offset_us + OUTPUT_DELAY_MEASURE_US)
+    return earliest_us < error_us <= latest_us
 
 
 def get_bridge_client_id(player: SqueezelitePlayer) -> str | None:
@@ -542,6 +642,15 @@ class SendspinSqueezeliteBridge:
         self._rejoined = False
         # a FLAC stream failed before it played long enough: the player is sent PCM
         self._flac_failed = False
+        # recent timeline errors, (server time, error in ms), for the output-hold check
+        self._delay_reports: deque[tuple[int, float]] = deque()
+        # reports in a row on the timeline, when that run opened, and whether it has
+        # lasted longer than an output buffer can take to fill
+        self._on_timeline_reports = 0
+        self._on_timeline_since_us: int | None = None
+        self._heard_timeline = False
+        # times the output hold has moved the start offset on this Sendspin stream
+        self._delay_adjustments = 0
 
     @property
     def is_registered(self) -> bool:
@@ -663,10 +772,7 @@ class SendspinSqueezeliteBridge:
             self._bridge_role.limit_bit_depth(self._bit_depth_limit)
             # its default format, until Sendspin prefers another one for a session
             self._bridge_role.set_preferred_format(None)
-            self._bridge_role.set_timing(
-                required_lead_time_ms=BRIDGE_REQUIRED_LEAD_MS,
-                min_buffer_ms=BRIDGE_MIN_BUFFER_MS,
-            )
+            self._apply_sendspin_lead()
         self.protocol.sendspin_bridge = self
 
         self.logger.info(
@@ -856,9 +962,11 @@ class SendspinSqueezeliteBridge:
         starts, seeks or resumes, new media, and the bridge joining a playing group.
         """
         self.logger.debug("Sendspin stream start request for %s", self.protocol.display_name)
-        # Each Sendspin stream gets its own recovery budget: a failure on the previous
-        # one says nothing about the player on this one.
+        # Each Sendspin stream gets its own recovery budget: a failure or a measured
+        # hold on the previous one says nothing about the player on this one.
         self._quick_failures = 0
+        self._delay_adjustments = 0
+        self._delay_reports.clear()
         # Joining a session by any means supersedes a pending re-join.
         self._cancel_rejoin()
         self._begin_session()
@@ -947,6 +1055,11 @@ class SendspinSqueezeliteBridge:
         :param audio_format: The format of that stream. A new stream comes in the format
             the role of the bridge asks Sendspin for, as the codec the player is set to.
         """
+        # The reports belong to the session that measured them.
+        self._delay_reports.clear()
+        self._on_timeline_reports = 0
+        self._on_timeline_since_us = None
+        self._heard_timeline = False
         if (old := self._session) is not None:
             # no stop for the player: the stream request of the new session flushes it
             self._close_session(old, keep_media=True)
@@ -1171,9 +1284,11 @@ class SendspinSqueezeliteBridge:
             silence = self._align(session, loop, now_us)
             # once its start is corrected, its audio follows at once
             return silence if session.aligning else silence + self._next_block(session)
-        # negative until the start
-        since_start_us = now_us - session.start_us
-        played = session.frames(max(0, since_start_us))
+        # The player reads from the command. The hold puts that before the timeline,
+        # so the audio that fills the output buffer is sent early.
+        read_from_us = session.command_us
+        since_read_us = now_us - read_from_us
+        played = session.frames(max(0, since_read_us))
         cursor = loop.frames_consumed
         # the stream is as far ahead as the player can decode it
         decodable = cursor - session.frames_held
@@ -1186,13 +1301,13 @@ class SendspinSqueezeliteBridge:
         if pcm := session.take(cursor, frames):
             session.starved = False
         else:
-            # counted from the real time to the start: silence sent while the player still
-            # waits for it would take the place of audio that is yet to arrive. And from
-            # all that went out: audio for what follows it can arrive until it is this
-            # close to being played, or until what the player can decode of it is that close.
+            # Silence stands in for audio that is due at the audible start. Counting
+            # it from the command would fill the output hold with silence, and the
+            # audio would be dropped when it arrived.
+            since_audible_us = now_us - session.start_us
             starved_until = max(
-                session.frames(since_start_us + STARVED_LEAD_US),
-                session.frames(since_start_us + STARVED_DECODE_LEAD_US) + session.frames_held,
+                session.frames(since_audible_us + STARVED_LEAD_US),
+                session.frames(since_audible_us + STARVED_DECODE_LEAD_US) + session.frames_held,
             )
             if (frames := min(starved_until - cursor, max_frames)) <= 0:
                 return b""
@@ -1398,7 +1513,11 @@ class SendspinSqueezeliteBridge:
         report_ms = loop.on_report(
             server_us, status.elapsed_milliseconds, self._player_clock.generation
         )
-        if measured_ms is not None and loop.start_error_ms != measured_ms:
+        # The jump is scheduled by the report, before this reading is recognised as
+        # the early start the bridge requested. Drop it before the writer sends it.
+        self._drop_commanded_silence(loop)
+        self._drop_revealed_buffer(session, loop, measured_ms)
+        if measured_ms is not None and loop.start_error_ms != measured_ms and loop.pending_jump:
             self.logger.debug(
                 "%s moved its start from %+.1f ms to %+.1f ms off its timeline: corrected in place",
                 self.protocol.display_name,
@@ -1431,26 +1550,41 @@ class SendspinSqueezeliteBridge:
                 loop.drift_ppm,
                 self._player_clock.drift_ppm,
             )
-        if report_ms is not None:
-            if abs(report_ms) <= MAX_TIMELINE_ERROR_MS:
-                session.off_timeline_since_us = None
-            elif session.off_timeline_since_us is None:
-                session.off_timeline_since_us = server_us
-            elif server_us - session.off_timeline_since_us > MAX_OFF_TIMELINE_US:
-                self._recover(session, f"it stays {report_ms:.0f} ms off its timeline")
-                return
-        if session.start_error_taken or (start_error_ms := loop.start_error_ms) is None:
+        if report_ms is not None and self._follow_timeline_error(session, server_us, report_ms):
+            return
+        # The start error of an output hold is its buffer filling. Learned, that
+        # negative error is taken whole and the hold is wiped. An ordinary offset is learned.
+        if (
+            session.start_error_taken
+            or (start_error_ms := loop.start_error_ms) is None
+            or self._start_is_commanded_lead(start_error_ms)
+        ):
             return
         if abs(start_error_ms) > MAX_START_JUMP_MS:
+            # A late start past the jump can be the output buffer. It is known after
+            # three reports, and the hold after 0.8 s, so the timeline check decides.
+            # An early start is not a buffer.
+            if start_error_ms > 0:
+                return
             self._recover(session, f"it started {start_error_ms:.0f} ms off its timeline")
             return
         # a start that may still step is not learned from yet
         if not loop.start_final:
             return
+        # The hold is the buffer. A residual inside the timeline band is the
+        # measurement, and a negative one would be taken whole off the hold.
+        if abs(
+            start_error_ms
+        ) <= MAX_TIMELINE_ERROR_MS and self.provider.bridge_manager.has_output_hold(
+            self.protocol.protocol_id
+        ):
+            session.start_error_taken = True
+            return
         session.start_error_taken = True
         offset_us = self.provider.bridge_manager.learn_start_offset(
             self.protocol.protocol_id, start_error_ms
         )
+        self._apply_sendspin_lead()
         self.logger.debug(
             "%s started %+.1f ms off its timeline, its next start is told %.0f ms earlier",
             self.protocol.display_name,
@@ -1483,6 +1617,201 @@ class SendspinSqueezeliteBridge:
             self.logger.warning(
                 "Failed to handle the pause of %s: %s", self.protocol.display_name, err
             )
+
+    def _follow_timeline_error(
+        self, session: BridgeSession, server_us: int, report_ms: float
+    ) -> bool:
+        """
+        Follow one timeline error.
+
+        :param session: The session the report belongs to.
+        :param server_us: Server time of the report.
+        :param report_ms: The error of the report, positive when the player is late.
+        :return: Whether this session was replaced.
+        """
+        if abs(report_ms) <= MAX_TIMELINE_ERROR_MS:
+            session.off_timeline_since_us = None
+            self._on_timeline_reports += 1
+            if self._on_timeline_since_us is None:
+                self._on_timeline_since_us = server_us
+            # The buffer reads on time while it fills, so a short run does not close
+            # the measurement. It closes once the run has lasted the reveal interval.
+            if (
+                self._on_timeline_reports >= OUTPUT_DELAY_MIN_REPORTS
+                and server_us - self._on_timeline_since_us >= OUTPUT_DELAY_REVEAL_US
+            ):
+                self._heard_timeline = True
+            self._delay_reports.clear()
+            return False
+        self._on_timeline_reports = 0
+        self._on_timeline_since_us = None
+        # The buffer is still filling after the player has settled. An early reading
+        # in that window is the hold, not a start that was too soon.
+        if self._output_buffer_is_filling(session, server_us) and self._start_is_commanded_lead(
+            report_ms
+        ):
+            session.off_timeline_since_us = None
+            self._delay_reports.clear()
+            return False
+        # A lateness before the reveal interval has passed is the output buffer.
+        # One after the player has held its timeline is a stall, so the stream restarts.
+        # A correction the loop has in flight still shows in the report until the player
+        # reaches it, and that reading is not the buffer.
+        if self._correction_in_flight(session, report_ms):
+            self._delay_reports.clear()
+        elif not self._heard_timeline:
+            hold_us = _stable_hold_us(self._delay_reports, server_us, report_ms)
+            if hold_us is not None and self._adopt_output_hold(session, hold_us):
+                return True
+        if session.off_timeline_since_us is None:
+            session.off_timeline_since_us = server_us
+        elif server_us - session.off_timeline_since_us > MAX_OFF_TIMELINE_US:
+            if report_ms < 0:
+                self.provider.bridge_manager.learn_start_offset(
+                    self.protocol.protocol_id, report_ms
+                )
+                self._apply_sendspin_lead()
+            self._recover(session, f"it stays {report_ms:.0f} ms off its timeline")
+            return True
+        return False
+
+    def _adopt_output_hold(self, session: BridgeSession, hold_us: int) -> bool:
+        """
+        Start the player earlier by its output hold and restart the session on that start.
+
+        :param session: The session that measured the hold.
+        :param hold_us: The hold in microseconds, positive when the player is late.
+        :return: Whether the session was restarted on the new start.
+        """
+        if session is not self._session or session.ended:
+            return False
+        if self._delay_adjustments >= MAX_OUTPUT_DELAY_ADJUSTMENTS:
+            return False
+        current = self.provider.bridge_manager.get_start_offset_us(self.protocol.protocol_id)
+        updated = min(MAX_OUTPUT_DELAY_US, current + hold_us)
+        if updated == current:
+            return False
+        self.provider.bridge_manager.set_start_offset_us(self.protocol.protocol_id, updated)
+        self.provider.bridge_manager.mark_output_hold(self.protocol.protocol_id)
+        self._apply_sendspin_lead()
+        self._delay_adjustments += 1
+        self._delay_reports.clear()
+        self.logger.info(
+            "%s holds %.0f ms in its output: its start is told %.0f ms earlier",
+            self.protocol.display_name,
+            hold_us / 1000,
+            updated / 1000,
+        )
+        self._begin_session(session.unplayed(self._clock.now_us()), session.audio_format)
+        return True
+
+    def _apply_sendspin_lead(self) -> None:
+        """Tell Sendspin how long before the audible start the first audio has to arrive."""
+        if self._bridge_role is None:
+            return
+        manager = self.provider.bridge_manager
+        # The fixed lead covers a cold start. The player is told to start the output
+        # hold earlier than that, so the first audio has to move forward with it.
+        hold_ms = 0
+        if manager.has_output_hold(self.protocol.protocol_id):
+            hold_ms = manager.get_start_offset_us(self.protocol.protocol_id) // 1_000
+        self._bridge_role.set_timing(
+            required_lead_time_ms=BRIDGE_REQUIRED_LEAD_MS + hold_ms,
+            min_buffer_ms=BRIDGE_MIN_BUFFER_MS,
+        )
+
+    def _output_buffer_is_filling(self, session: BridgeSession, server_us: int) -> bool:
+        """
+        Return whether the output buffer of a session is still filling.
+
+        Reports start once the player has settled. The fill lasts for the stable
+        interval after that.
+
+        :param session: The session the report belongs to.
+        :param server_us: Server time of the report.
+        """
+        return server_us < session.start_us + OUTPUT_DELAY_FILL_US
+
+    def _correction_in_flight(self, session: BridgeSession, report_ms: float) -> bool:
+        """
+        Return whether a start correction will land and the report still shows it.
+
+        A filtered error inside the timeline band is not enough: the filter is slow, and
+        a buffer that has only just shown would be missed. The report has to disagree
+        with that filtered error, which is what a correction already in the stream looks
+        like until the player reaches it.
+
+        :param session: The session the report belongs to.
+        :param report_ms: The error of the report, positive when the player is late.
+        """
+        if (loop := session.loop) is None:
+            return False
+        if loop.pending_jump:
+            return True
+        predicted_ms = loop.predicted_ms
+        if predicted_ms is None or abs(predicted_ms) > MAX_TIMELINE_ERROR_MS:
+            return False
+        return abs(report_ms - predicted_ms) > MAX_TIMELINE_ERROR_MS
+
+    def _drop_revealed_buffer(
+        self, session: BridgeSession, loop: SyncLoop, measured_ms: float | None
+    ) -> None:
+        """
+        Drop a jump for a buffer that showed after an on-time start.
+
+        A step shortly after the start is a player correcting its origin, and that jump
+        stands. A step that leaves an on-time start for a late plateau is the output
+        buffer. Applying the jump would take it out of the audio, so the hold would
+        never be stored.
+
+        :param session: The session the report belongs to.
+        :param loop: The sync loop of that session.
+        :param measured_ms: The start error before this report, when one was known.
+        """
+        start_error_ms = loop.start_error_ms
+        if (
+            measured_ms is None
+            or start_error_ms is None
+            or start_error_ms == measured_ms
+            or abs(measured_ms) > MAX_TIMELINE_ERROR_MS
+            or round(start_error_ms * 1000) < OUTPUT_DELAY_MIN_US
+            or loop.pending_jump <= 0
+        ):
+            return
+        loop.discard_pending_jump()
+        # Learned, the late error would be added to the offset as well as the hold.
+        session.start_error_taken = True
+
+    def _drop_commanded_silence(self, loop: SyncLoop) -> None:
+        """
+        Drop a silence insertion for the early start the bridge requested.
+
+        The sync loop schedules it as soon as the start is measured. A hold below the
+        start jump is early by that much while the buffer fills, which is inside the
+        range the loop corrects. The silence would undo the earlier start.
+
+        :param loop: The sync loop of the session the report belongs to.
+        """
+        if (
+            (start_error_ms := loop.start_error_ms) is not None
+            and loop.pending_jump < 0
+            and self._start_is_commanded_lead(start_error_ms)
+        ):
+            loop.discard_pending_jump()
+
+    def _start_is_commanded_lead(self, start_error_ms: float) -> bool:
+        """
+        Return whether a start error is the early reading of an output hold.
+
+        :param start_error_ms: The start error, positive when the player was late.
+        """
+        manager = self.provider.bridge_manager
+        offset_us = manager.get_start_offset_us(self.protocol.protocol_id)
+        return _is_commanded_lead(
+            round(start_error_ms * 1000),
+            offset_us,
+            held=manager.has_output_hold(self.protocol.protocol_id),
+        )
 
     def _recover(self, session: BridgeSession, reason: str) -> None:
         """
@@ -1675,6 +2004,8 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         super().__init__(provider)
         # protocol id -> how much later than told its player starts, in microseconds
         self._start_offsets_us: dict[str, int] = {}
+        # protocol ids whose offset was stored from an output hold
+        self._output_holds: set[str] = set()
         # protocol id -> the group the bridge of a disconnected player was in, and until
         # when (loop time) the bridge of its next connection returns to it
         self._groups_to_return_to: dict[str, tuple[SendspinGroup, float]] = {}
@@ -1767,6 +2098,49 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         """
         return self._start_offsets_us.get(protocol_id, 0)
 
+    def has_output_hold(self, protocol_id: str) -> bool:
+        """
+        Return whether the start offset of a player was stored from an output hold.
+
+        :param protocol_id: The id of the squeezelite protocol.
+        """
+        return protocol_id in self._output_holds
+
+    def mark_output_hold(self, protocol_id: str) -> None:
+        """
+        Remember that the start offset of a player was stored from an output hold.
+
+        :param protocol_id: The id of the squeezelite protocol.
+        """
+        if protocol_id in self._output_holds:
+            return
+        self._output_holds.add(protocol_id)
+        self._cache_output_hold(protocol_id, held=True)
+
+    def set_start_offset_us(self, protocol_id: str, offset_us: int) -> None:
+        """
+        Remember how much later than told a player starts.
+
+        :param protocol_id: The id of the squeezelite protocol.
+        :param offset_us: How much earlier the player is told to start, in microseconds.
+        """
+        offset_us = max(0, offset_us)
+        if offset_us == 0 and protocol_id in self._output_holds:
+            # Nothing is left of the hold: the next early start is learned again.
+            self._output_holds.discard(protocol_id)
+            self._cache_output_hold(protocol_id, held=False)
+        if offset_us == self._start_offsets_us.get(protocol_id):
+            return
+        self._start_offsets_us[protocol_id] = offset_us
+        self.mass.create_task(
+            self.mass.cache.set(
+                key=protocol_id,
+                data=offset_us,
+                provider=self.provider.instance_id,
+                category=CACHE_CATEGORY_START_OFFSET,
+            )
+        )
+
     def learn_start_offset(self, protocol_id: str, start_error_ms: float) -> int:
         """
         Take in how far off its timeline a player started a stream.
@@ -1782,16 +2156,7 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         # of milliseconds longer, and following those would start the next ones early.
         # A player does not start before it is told to.
         offset_us = max(0, offset_us + (error_us if error_us < 0 else error_us // 8))
-        if offset_us != self._start_offsets_us.get(protocol_id):
-            self._start_offsets_us[protocol_id] = offset_us
-            self.mass.create_task(
-                self.mass.cache.set(
-                    key=protocol_id,
-                    data=offset_us,
-                    provider=self.provider.instance_id,
-                    category=CACHE_CATEGORY_START_OFFSET,
-                )
-            )
+        self.set_start_offset_us(protocol_id, offset_us)
         return offset_us
 
     def qualifies(self, protocol: PlayerProtocol) -> bool:
@@ -1810,6 +2175,22 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         # a bridge tool plays to a device of another protocol, which is bridged over that
         return not is_bridge_tool(squeezelite_player.client.device_model)
 
+    def _cache_output_hold(self, protocol_id: str, *, held: bool) -> None:
+        """
+        Store whether the start offset of a player came from an output hold.
+
+        :param protocol_id: The id of the squeezelite protocol.
+        :param held: Whether the offset was stored from an output hold.
+        """
+        self.mass.create_task(
+            self.mass.cache.set(
+                key=protocol_id,
+                data=held,
+                provider=self.provider.instance_id,
+                category=CACHE_CATEGORY_OUTPUT_HOLD,
+            )
+        )
+
     async def _restore_start_offset(self, protocol_id: str) -> None:
         """
         Take the start offset of a player from the cache, unless it is known already.
@@ -1823,8 +2204,16 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
             provider=self.provider.instance_id,
             category=CACHE_CATEGORY_START_OFFSET,
         )
+        held = await self.mass.cache.get(
+            key=protocol_id,
+            provider=self.provider.instance_id,
+            category=CACHE_CATEGORY_OUTPUT_HOLD,
+        )
         if isinstance(offset_us, int):
             self._start_offsets_us.setdefault(protocol_id, offset_us)
+            # A value past the jump was stored by the hold before the flag was.
+            if held is True or (held is None and offset_us > int(MAX_START_JUMP_MS * 1000)):
+                self._output_holds.add(protocol_id)
 
     def _own_client_id(self, protocol: PlayerProtocol) -> str | None:
         """Return the Sendspin client_id a bridge gives the device of a squeezelite player."""

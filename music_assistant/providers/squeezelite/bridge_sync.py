@@ -63,8 +63,10 @@ _START_REPORTS = 3
 _START_SKIP_MS = 200
 _START_AGREE_MS = 5.0
 # a report may put the start this much (ms) before the instant the player was told to start:
-# what the first mapping of its clock and the whole milliseconds of a report can be off
-_START_TOLERANCE_MS = 20
+# what the first mapping of its clock and the whole milliseconds of a report can be off.
+# The bridge uses the same margin for an output hold: a wider one classed a genuinely
+# early start as the buffer filling once this bound was lifted.
+START_TOLERANCE_MS = 20
 # A WiiM may step its position after its start was measured too: it counts some 200 ms too
 # much until up to 1.1 s after its start instant. A step that first shows within this time
 # (ms) after the start instant, of reports that agree and are this much (ms) off the
@@ -288,7 +290,7 @@ class SyncLoop:
         # lowest error a report of this stream can show while nothing is corrected yet
         self._earliest_ms = -inf
         if told_us is not None:
-            self._earliest_ms = (told_us - start_us) / 1000 - _START_TOLERANCE_MS
+            self._earliest_ms = (told_us - start_us) / 1000 - START_TOLERANCE_MS
         # stream frame p carries source frame p + offset. The ledger holds the offset per
         # stream position, (position, offset from there on), for what is not played yet.
         self._ledger: deque[tuple[int, int]] = deque([(0, 0)])
@@ -333,6 +335,11 @@ class SyncLoop:
     def error_ms(self) -> float | None:
         """Return the filtered error of what the player plays now, or None while unknown."""
         return self._error_ms
+
+    @property
+    def predicted_ms(self) -> float | None:
+        """Return the error left once what was sent has been played, or None while unknown."""
+        return self._predicted_ms
 
     @property
     def start_error_ms(self) -> float | None:
@@ -495,6 +502,10 @@ class SyncLoop:
     def lift_start_bound(self) -> None:
         """Take the start error from whatever the player reports next, whenever that puts its start."""
         self._earliest_ms = -inf
+
+    def discard_pending_jump(self) -> None:
+        """Drop a start correction that ``process`` has not sent yet."""
+        self._pending_jump = 0
 
     def _correct(self, pcm: bytes) -> bytes:
         """Drop or repeat the single frames that are due in a block at the current rate."""
