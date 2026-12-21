@@ -92,7 +92,7 @@ def has_drum_pulse(analysis: AudioAnalysisData, start: float, end: float, beat: 
         return False
     if start < 0 or end > analysis.duration or start >= end:
         return False
-    span = slice(math.ceil(start / step), math.ceil(end / step))
+    span = slice(math.ceil(start / step), min(len(low), math.ceil(end / step)))
     if span.stop - span.start < _PULSE_SECTIONS:
         return False
     power = np.square([low[span], body[span], mid[span]])
