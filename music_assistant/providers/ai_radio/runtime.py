@@ -387,7 +387,6 @@ class AIRadioRuntimeMixin:
         """Evaluate OPTIONAL section guards."""
         min_gap_songs = coerce_int(guards.get("min_gap_songs"), 0)
         min_gap_minutes = coerce_int(guards.get("min_gap_minutes"), 0)
-        max_per_60min = coerce_int(guards.get("max_per_60min"), 0)
         required_placeholders = guards.get("require_placeholders_present", [])
         events = history.get(section_id, [])
         song_local = slot.next_index if slot.next_index is not None else len(tracks)
@@ -401,10 +400,6 @@ class AIRadioRuntimeMixin:
         # not always the latest
         if min_gap_minutes > 0 and events:
             if minute_global - max(event[1] for event in events) < min_gap_minutes:
-                return False
-        if max_per_60min > 0:
-            in_window = [event for event in events if (minute_global - event[1]) <= 60.0]
-            if len(in_window) >= max_per_60min:
                 return False
         if isinstance(required_placeholders, list):
             for token in required_placeholders:

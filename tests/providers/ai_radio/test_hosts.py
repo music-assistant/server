@@ -527,7 +527,6 @@ def test_morning_show_preset_section_order_matches_frontend_compiler() -> None:
                         "guards": {
                             "min_gap_songs": 3,
                             "min_gap_minutes": 0,
-                            "max_per_60min": 0,
                             "require_placeholders_present": [],
                         },
                     }
@@ -539,7 +538,6 @@ def test_morning_show_preset_section_order_matches_frontend_compiler() -> None:
                         "guards": {
                             "min_gap_songs": 0,
                             "min_gap_minutes": 60,
-                            "max_per_60min": 0,
                             "require_placeholders_present": ["<weather_hourly>", "<timestamp>"],
                         },
                     }
@@ -551,7 +549,6 @@ def test_morning_show_preset_section_order_matches_frontend_compiler() -> None:
                         "guards": {
                             "min_gap_songs": 0,
                             "min_gap_minutes": 60,
-                            "max_per_60min": 0,
                             "require_placeholders_present": ["<timestamp>"],
                         },
                     }
@@ -579,7 +576,6 @@ def test_music_nerd_preset_compiles_its_recurring_segments_as_optional() -> None
                         "guards": {
                             "min_gap_songs": 2,
                             "min_gap_minutes": 0,
-                            "max_per_60min": 0,
                             "require_placeholders_present": [],
                         },
                     }
@@ -591,7 +587,6 @@ def test_music_nerd_preset_compiles_its_recurring_segments_as_optional() -> None
                         "guards": {
                             "min_gap_songs": 1,
                             "min_gap_minutes": 0,
-                            "max_per_60min": 0,
                             "require_placeholders_present": [],
                         },
                     }
@@ -812,3 +807,72 @@ def test_resolve_preset_tag_accepts_menu_copy_under_other_id() -> None:
 
     assert host["preset_id"] == "morning_show"
     assert host["preset_hash"] == bundle_hash
+
+
+@pytest.mark.parametrize(
+    ("guards", "expected"),
+    [
+        ({"max_per_60min": 1}, {"min_gap_minutes": 60}),
+        ({"max_per_60min": 2}, {"min_gap_minutes": 30}),
+        ({"max_per_60min": 1, "min_gap_minutes": 120}, {"min_gap_minutes": 120}),
+        ({"max_per_60min": 0}, {}),
+        ({"max_per_60min": "abc"}, {}),
+    ],
+)
+def test_normalize_host_converts_max_per_60min_to_min_gap_minutes(
+    guards: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """Turn a per hour limit into the minute gap it implies and drop the old key."""
+    dummy = DummyHosts()
+    dummy._sections = {"News": _section("News")}
+    payload = _host(["News"])
+    payload["section_order"] = [
+        {
+            "when": "between_songs",
+            "flow": [{"OPTIONAL": {"section": "News", "chance": 1.0, "guards": guards}}],
+        }
+    ]
+
+    normalized = dummy._normalize_host(payload)
+
+    assert normalized["section_order"][0]["flow"][0]["OPTIONAL"]["guards"] == expected
+
+
+def test_normalize_host_accepts_a_flow_item_whose_optional_is_not_an_object() -> None:
+    """A MUST item that carries a stray OPTIONAL value still normalizes."""
+    dummy = DummyHosts()
+    dummy._sections = {"News": _section("News")}
+    payload = _host(["News"])
+    payload["section_order"] = [
+        {"when": "between_songs", "flow": [{"MUST": "News", "OPTIONAL": None}]}
+    ]
+
+    normalized = dummy._normalize_host(payload)
+
+    assert normalized["section_order"] == payload["section_order"]
+
+
+def test_load_hosts_keeps_an_untouched_preset_copy_tagged_in_the_new_guard_shape(
+    tmp_path: Any,
+) -> None:
+    """A preset copy stored with max_per_60min loads converted, still tagged, and is rewritten."""
+    writer = _preset_dummy(tmp_path)
+    asyncio.run(writer._seed_preset_hosts())
+    host = writer._hosts["morning_show"]
+    for item in host["section_order"][1]["flow"]:
+        guards = item["OPTIONAL"]["guards"]
+        guards["max_per_60min"] = 1 if guards.pop("min_gap_minutes") else 0
+    host["preset_hash"] = _preset_content_hash(host, writer._sections)
+    asyncio.run(writer._write_hosts())
+
+    reader = _preset_dummy(tmp_path)
+    reader._sections = writer._sections
+    asyncio.run(reader._load_hosts())
+    assert "max_per_60min" not in reader._hosts_file.read_text()
+    asyncio.run(reader._refresh_preset_hosts())
+
+    loaded = reader._hosts["morning_show"]
+    assert loaded["preset_id"] == "morning_show"
+    assert (
+        loaded["section_order"] == _compile_preset_host(_preset("morning_show"))[0]["section_order"]
+    )

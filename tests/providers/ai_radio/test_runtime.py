@@ -1324,7 +1324,7 @@ def test_passes_optional_guards_handles_non_numeric_guard_values() -> None:
 
     result = runtime._passes_optional_guards(
         section_id="Weather_Short",
-        guards={"min_gap_songs": "abc", "min_gap_minutes": "nope", "max_per_60min": "xyz"},
+        guards={"min_gap_songs": "abc", "min_gap_minutes": "nope"},
         history={},
         slot=slot,
         tracks=[{}, {}, {}],
@@ -1364,7 +1364,6 @@ def test_passes_optional_guards_holds_a_section_for_min_gap_minutes(
         guards={
             "min_gap_songs": 0,
             "min_gap_minutes": 120,
-            "max_per_60min": 0,
             "require_placeholders_present": [],
         },
         history={"News": events},

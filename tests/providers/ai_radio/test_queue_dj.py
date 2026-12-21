@@ -385,11 +385,15 @@ def _hourly_host() -> dict[str, Any]:
                     "OPTIONAL": {
                         "section": "Weather",
                         "chance": 1.0,
-                        "guards": {"max_per_60min": 1},
+                        "guards": {"min_gap_minutes": 60},
                     }
                 },
                 {
-                    "OPTIONAL": {"section": "News", "chance": 1.0, "guards": {"max_per_60min": 1}},
+                    "OPTIONAL": {
+                        "section": "News",
+                        "chance": 1.0,
+                        "guards": {"min_gap_minutes": 60},
+                    },
                 },
             ],
         }
@@ -1817,7 +1821,7 @@ async def test_a_probed_duration_behind_the_play_head_moves_no_break(
 
 
 async def test_hourly_host_speaks_again_after_a_clear_and_refill(tmp_path: Path) -> None:
-    """A max_per_60min guard must not keep muting the DJ off the old queue's high-water mark."""
+    """A min_gap_minutes guard must not keep muting the DJ off the old queue's high-water mark."""
     old_items = [_track(index) for index in range(24)]
     dummy = _make_replan_dj(
         tmp_path, list(old_items), current_index=19, index_in_buffer=19, host=_hourly_host()
@@ -2652,7 +2656,7 @@ def _news_dj(tmp_path: Path, items: list[FakeQueueItem], **kwargs: Any) -> Repla
     host = _hourly_host()
     host["section_ids"] = ["News", "Smoother"]
     host["section_order"][0]["flow"] = [
-        {"OPTIONAL": {"section": "News", "chance": 1.0, "guards": {"max_per_60min": 1}}}
+        {"OPTIONAL": {"section": "News", "chance": 1.0, "guards": {"min_gap_minutes": 60}}}
     ]
     dummy = _make_replan_dj(tmp_path, items, host=host, **kwargs)
     for section in _hourly_sections():
