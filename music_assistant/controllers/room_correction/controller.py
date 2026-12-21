@@ -495,7 +495,7 @@ class RoomCorrectionController(CoreController):
             name = name or self._default_name(player_id, session.mode)
             profile = await self.profiles.add(player_id, name, *saved)
             try:
-                await session.end_preview(follow=False)
+                await session.end_preview_for_save()
                 await self._apply_setting(player_id, True, profile.profile_id)
             finally:
                 # the profile is stored, so its session ends also when playback failed to follow

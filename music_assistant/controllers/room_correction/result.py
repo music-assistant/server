@@ -155,6 +155,8 @@ class Result(Measuring):
         self._release_dsp_live: Callable[[], None] | None = None
         # whether the player was grouped when the result was last sent
         self._grouped = False
+        # set once a save ends the preview, the session closes then and takes no new preview
+        self._saving = False
         self._unsubscribe: Callable[[], None] | None = None
 
     @property
@@ -330,6 +332,11 @@ class Result(Measuring):
         if follow:
             await self._follow_switch()
         self._notify()
+
+    async def end_preview_for_save(self) -> None:
+        """End the preview for a save, which closes the session, and refuse every later one."""
+        self._saving = True
+        await self.end_preview(follow=False)
 
     async def profile(
         self,
@@ -745,6 +752,7 @@ class Result(Measuring):
         :param variant: The version to play.
         :param overrides: The design options that differ from the result's.
         """
+        self._require_not_saving()
         self._auto_preview = True
         await self._play_key(self._key(variant, overrides))
 
@@ -950,6 +958,11 @@ class Result(Measuring):
     def _switching(self) -> bool:
         """Return True until the player plays the last preview switch."""
         return self._switch_pending or asyncio.get_running_loop().time() < self._heard_at
+
+    def _require_not_saving(self) -> None:
+        """Raise once a save ended the preview, a preview would outlive the session's files."""
+        if self._saving:
+            raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
 
     def _forget_switch(self) -> None:
         """Stop waiting for the last preview switch to be heard."""

@@ -2078,6 +2078,37 @@ async def test_saved_session_is_closed_for_every_command(
     assert PLAYER_ID not in mass.streams.audio._room_correction_previews
 
 
+async def test_preview_sent_while_a_save_switches_the_player_is_refused(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preview that comes in while a save switches to its profile leaves the profile playing."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    await controller.preview(session.session_id, DETAILED)
+    switching = asyncio.Event()
+    switched = asyncio.Event()
+
+    async def _slow_switch(*_args: Any, **_kwargs: Any) -> None:
+        if not switching.is_set():
+            switching.set()
+            await switched.wait()
+
+    monkeypatch.setattr(mass.config, "follow_dsp_change", _slow_switch)
+    saving = asyncio.create_task(controller.save_profile(session.session_id, DETAILED, "Sofa"))
+    await switching.wait()
+    try:
+        late = await asyncio.gather(
+            controller.preview(session.session_id, PARAMETRIC), return_exceptions=True
+        )
+    finally:
+        switched.set()
+    await saving
+
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+    assert isinstance(late[0], InvalidCommand)
+    assert session.state == SessionState.APPLIED
+
+
 async def test_save_forgets_a_switch_that_is_not_heard_yet(
     mass: MusicAssistant, controller: RoomCorrectionController
 ) -> None:
