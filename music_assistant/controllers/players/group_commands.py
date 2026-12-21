@@ -262,6 +262,27 @@ class GroupCommandsMixin(_PlayerControllerBase):
             raise UnsupportedFeaturedException(f"Player {player.name} is not a group player")
         await self.remove(player_id)
 
+    async def handle_session_leader_loss(self, player: Player, protocol: PlayerProtocol) -> None:
+        """
+        Take a player whose protocol lost the stream of the session it leads out of that session.
+
+        The group player it plays in hands the session to a member when it can, and keeps the
+        player as a member. Otherwise the player leaves its group, which plays on under another
+        member or ends. Skips permission checks; the caller holds the
+        get_group_and_player_lock of the player.
+
+        :param player: The player that leads the session.
+        :param protocol: Its protocol that lost the stream.
+        """
+        group = self.get_player(player.active_group) if player.active_group else None
+        if (
+            group
+            and group.own_protocol
+            and await group.own_protocol.on_session_leader_lost(protocol)
+        ):
+            return
+        await self._handle_set_members(player, player_ids_to_remove=[player.player_id])
+
     def _handle_membership_cleanup_on_state_change(
         self, player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None:
