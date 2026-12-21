@@ -133,6 +133,27 @@ async def test_get_recommendations_returns_rows_without_items(
     assert mixed_row.provider == provider.instance_id
 
 
+async def test_get_recommendations_skips_untitled_section(
+    provider: YoutubeMusicProvider,
+    fake_cache: _FakeCache,
+) -> None:
+    """A home section without a title is skipped instead of failing the whole list."""
+    _stub_mixed_for_you(provider)
+    home_data = [
+        {"title": None, "contents": [{"playlistId": "PL456", "title": "Untitled Mix"}]},
+        *_make_home_data(),
+    ]
+    with patch(GET_HOME_PATH, new_callable=AsyncMock, return_value=home_data):
+        result = await provider.get_recommendations()
+    await fake_cache.flush()
+
+    assert [f.item_id for f in result] == [
+        f"{provider.instance_id}_Listen again",
+        f"{provider.instance_id}_Quick picks",
+        f"{provider.instance_id}_mixed_for_you",
+    ]
+
+
 async def test_rows_and_items_share_one_cached_payload_fetch(
     provider: YoutubeMusicProvider,
     fake_cache: _FakeCache,
