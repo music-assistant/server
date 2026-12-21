@@ -1706,9 +1706,9 @@ queue and Den over and plays the queue again where it played. With a paused queu
 Kitchen steps out of its playing session for Office to lead it on (GROUP-8). While Kitchen's
 device takes its time, Kitchen reports that its position started over and that it is idle: the
 queue plays on from the place it reached. When the track ends while Office takes Den over, the
-queue shows the next track as soon as Office has it. When Kitchen fails to step out, the command fails, and
-Kitchen keeps its group and its queue, which plays on. When Office fails to take Den over, the
-command fails, and Office plays the queue on with Den beside it.
+queue shows the next track as soon as Office has it. When Kitchen fails to step out, the command
+fails, and Kitchen keeps its group and its queue, which plays on. When Office fails to take Den
+over, the command fails, and Office plays the queue on with Den beside it.
 
 - End-to-end: **no**: it needs a device that is slow to step out of its session, or fails at it.
 - Proven by:

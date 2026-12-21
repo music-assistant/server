@@ -997,6 +997,20 @@ itself off, taken by an external source), the group dissolves and the leader sto
 group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
+A playing queue reaches the new leader in one of two ways. When the new leader can lead the
+session on (`_session_to_hand_over`), the leader steps out of the session and nothing stops: the
+queue moves to the new leader while it plays (`move_playing_queue`), in the same playback session,
+and the new leader takes the other members over. That needs a protocol that hands its session over
+(`can_hand_over_session`), a queue that plays the session as one stream (in flow mode, or a radio
+station or live source on a protocol that is handed no next item), a session that holds exactly the
+members that stay, each on the session's protocol, a new leader that can play that stream as it is
+(on a protocol without `MULTI_DEVICE_DSP`: no DSP of its own and the same output channels) and no
+overlay on the leader's queue or the new leader's. The check and the steps run under the playback
+locks of the leader and of every member that stays. A step-out that fails leaves the group and both
+queues as they were; a take-over that fails leaves the new leader playing the queue alone. In every
+other case the leader stops and the new leader starts the queue again where it was, with a short
+gap.
+
 ## Locking
 
 Player commands are serialized per player and purpose with `get_player_lock` ([locks.py](locks.py)):
