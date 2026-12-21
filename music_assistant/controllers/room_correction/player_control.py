@@ -29,6 +29,7 @@ from music_assistant_models.player import PlayerMedia
 from . import audio_utils
 from .constants import (
     PLAYER_STOP_TIMEOUT_SECONDS,
+    SIGNAL_CODECS,
     SIGNAL_FETCH_WAIT_SECONDS,
     SIGNAL_LEAD_IN_SECONDS,
     SIGNAL_TITLE,
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from music_assistant_models.event import MassEvent
+
+    from music_assistant.models.player_protocol import PlayerProtocol
 
     from .engine import StimulusSignal
 
@@ -229,7 +232,7 @@ class PlayerControl(SessionBase):
 
     def _signal_format(self, sample_rate: int) -> tuple[int, int, ContentType]:
         """
-        Return the sample rate and bit depth to write a test signal at, and the player's codec.
+        Return the sample rate and bit depth to write a test signal at, and the codec to send it in.
 
         :param sample_rate: The rate the signal was rendered at, kept when the player takes it.
         """
@@ -242,7 +245,7 @@ class PlayerControl(SessionBase):
         if sample_rate not in rates:
             sample_rate = max((rate for rate in rates if rate < sample_rate), default=min(rates))
         bit_depth = max(depth for rate, depth in formats if rate == sample_rate)
-        return sample_rate, 24 if bit_depth >= 24 else 16, protocol.output_codec
+        return sample_rate, 24 if bit_depth >= 24 else 16, _signal_codec(protocol)
 
     async def _stop_player(self) -> None:
         """
@@ -410,3 +413,12 @@ class PlayerControl(SessionBase):
         """Return True while the player plays."""
         player = self.mass.players.get_player(self.player_id)
         return player is not None and player.state.playback_state == PlaybackState.PLAYING
+
+
+def _signal_codec(protocol: PlayerProtocol) -> ContentType:
+    """Return the codec of the protocol's playback quality, or one it plays that a signal can be."""
+    if (codec := protocol.output_codec) in SIGNAL_CODECS:
+        return codec
+    # a provider that takes PCM from the server, such as AirPlay, decodes the signal itself
+    playable = (playable_format.codec for playable_format in protocol.playable_formats)
+    return next((codec for codec in playable if codec in SIGNAL_CODECS), ContentType.FLAC)

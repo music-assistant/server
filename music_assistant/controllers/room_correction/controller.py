@@ -61,6 +61,7 @@ from .constants import (
     SESSIONS_DIRNAME,
     SHUTDOWN_FILES_TIMEOUT,
     SHUTDOWN_RESTORE_TIMEOUT,
+    SIGNAL_CODECS,
     SIGNAL_ROUTE_PREFIX,
     SPOTS_MAX,
     TEST_VOLUME_CAP,
@@ -84,8 +85,6 @@ if TYPE_CHECKING:
     from .models import StoredProfile
     from .session import RoomCorrectionSession
 
-# the codecs a player's output codec setting offers
-SIGNAL_CODECS = (ContentType.FLAC, ContentType.WAV, ContentType.MP3, ContentType.AAC)
 UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 SENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 

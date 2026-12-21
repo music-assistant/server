@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Final
 
+from music_assistant_models.enums import ContentType
 from music_assistant_models.room_correction import (
     RoomCorrectionCapturePlatform,
     RoomCorrectionErrorCode,
@@ -36,6 +37,8 @@ EQUALIZER_APO_FILENAME: Final = "equalizer_apo.txt"
 SHUTDOWN_FILES_TIMEOUT: Final = 10.0
 # test signals are served from the stream server, which players can reach without credentials
 SIGNAL_ROUTE_PREFIX: Final = "/room_correction"
+# the codecs the server sends a test signal in
+SIGNAL_CODECS: Final = (ContentType.FLAC, ContentType.WAV, ContentType.MP3, ContentType.AAC)
 
 ANALYSIS_SAMPLE_RATE: Final = 48000
 MIN_CAPTURE_SAMPLE_RATE: Final = 8000

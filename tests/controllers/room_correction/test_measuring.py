@@ -1047,11 +1047,15 @@ async def test_recording_runs_on_for_the_slowest_start_seen_and_the_spread(
 
 
 @pytest.mark.parametrize(
-    ("supported", "codec", "played"),
+    ("supported", "codec", "playable", "played"),
     [
-        ([(44100, 16), (22050, 16)], "mp3", (44100, "PCM_16", "mp3")),
-        ([(44100, 24), (48000, 24), (96000, 24)], "flac", (48000, "PCM_24", "flac")),
+        ([(44100, 16), (22050, 16)], "mp3", ["mp3"], (44100, "PCM_16", "mp3")),
+        ([(44100, 24), (48000, 24), (96000, 24)], "flac", ["flac"], (48000, "PCM_24", "flac")),
+        # AirPlay plays only ALAC, and its provider decodes the signal itself
+        ([(44100, 16)], "alac", ["alac"], (44100, "PCM_16", "flac")),
+        ([(48000, 24)], "ogg", ["ogg", "mp3"], (48000, "PCM_24", "mp3")),
     ],
+    ids=["mp3", "flac", "alac", "ogg"],
 )
 async def test_test_signal_has_a_format_the_player_takes(
     mass: MusicAssistant,
@@ -1060,13 +1064,15 @@ async def test_test_signal_has_a_format_the_player_takes(
     monkeypatch: pytest.MonkeyPatch,
     supported: list[tuple[int, int]],
     codec: str,
+    playable: list[str],
     played: tuple[int, str, str],
 ) -> None:
-    """A player gets the signal at a rate and depth it supports, in the codec it is set to."""
+    """A player gets the signal at a rate and depth it supports, in a codec it is set to or plays."""
     session = await start_session(controller)
     player.resolve_output_protocol = lambda: SimpleNamespace(
         get_supported_sample_rates=lambda: supported,
         output_codec=ContentType.try_parse(codec),
+        playable_formats=[SimpleNamespace(codec=ContentType.try_parse(name)) for name in playable],
     )
     formats: list[tuple[int, str, str]] = []
 
