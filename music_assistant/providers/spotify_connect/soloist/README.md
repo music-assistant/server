@@ -15,7 +15,7 @@ changes — at the cost of a managed binary download and a per-user API key.
    PulseAudio module-pipe-sink ──▶ FIFO (s32le / 44.1 kHz / 2ch)
         │
         ▼
-   MA streams controller  (NAMED_PIPE: ffmpeg reads the FIFO, -readrate paced)
+   MA streams controller  (NAMED_PIPE + needs_pacing: ffmpeg reads the FIFO, -readrate paced)
         │
         ▼
    Music Assistant player
