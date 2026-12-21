@@ -48,7 +48,8 @@ def _pilot_delays(
 ) -> list[tuple[FloatArray, FloatArray, FloatArray]]:
     """Return per pilot segment the schedule times, delays and their noise, in s and us."""
     fs = schedule.spec.fs
-    hop = int(HOP_S * fs)
+    # the phase is sampled every hop // UNWRAP_STEPS, so the hop is a multiple of it
+    hop = int(HOP_S * fs) // UNWRAP_STEPS * UNWRAP_STEPS
     pad = int(PAD_S * fs)
     tracks: list[tuple[FloatArray, FloatArray, FloatArray]] = []
     for p in schedule.pilots:
