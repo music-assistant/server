@@ -1341,6 +1341,16 @@ async def test_get_stream_details_built_from_backend_stream_source() -> None:
     assert details.expiration == 0
 
 
+async def test_get_stream_details_ask_to_be_paced() -> None:
+    """A Connect backend delivers its audio faster than it plays, so the core must pace it."""
+    backend = FakeBackend()
+    provider, _daemon, _mass = _make_provider(backend, playing=True)
+
+    details = await provider.get_stream_details(_PLAYER_ID, MediaType.AUDIO_SOURCE)
+
+    assert details.needs_pacing
+
+
 async def test_go_librespot_stream_source_is_custom_with_nobuffer() -> None:
     """The go-librespot backend delivers audio as a CUSTOM source with unbuffered input."""
     source = await object.__new__(GoLibrespotBackend).get_stream_source()

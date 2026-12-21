@@ -1722,9 +1722,11 @@ async def test_ffmpeg_error_path_prefers_source_failure(
 async def test_get_media_stream_adds_realtime_pacing_for_audio_source(
     patch_ffmpeg: type[_FakeFFMpeg],
 ) -> None:
-    """A live AudioSource gets realtime pacing with a small initial burst of headroom."""
+    """A live AudioSource that needs pacing gets realtime pacing with a small initial burst."""
+    streamdetails = _flac_streamdetails()
+    streamdetails.needs_pacing = True
     audio = _make_audio_controller()
-    await _drain(audio.get_media_stream(_flac_streamdetails(), _make_pcm_format()))
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
 
     assert patch_ffmpeg.last_instance is not None
     assert patch_ffmpeg.last_instance.extra_input_args == [
@@ -1736,22 +1738,16 @@ async def test_get_media_stream_adds_realtime_pacing_for_audio_source(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "provider_pacing_args",
-    [["-readrate", "1.0", "-readrate_initial_burst", "2"], ["-re"]],
-    ids=["readrate", "re"],
-)
-async def test_get_media_stream_respects_provider_pacing_args(
+async def test_get_media_stream_does_not_pace_audio_source_without_needs_pacing(
     patch_ffmpeg: type[_FakeFFMpeg],
-    provider_pacing_args: list[str],
 ) -> None:
-    """Provider-supplied -re/-readrate args suppress the automatic AudioSource pacing."""
-    streamdetails = _flac_streamdetails(extra_input_args=list(provider_pacing_args))
+    """A live AudioSource a sender pushes at playback pace is read as it arrives."""
+    streamdetails = _flac_streamdetails(extra_input_args=["-fflags", "nobuffer"])
     audio = _make_audio_controller()
     await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
 
     assert patch_ffmpeg.last_instance is not None
-    assert patch_ffmpeg.last_instance.extra_input_args == provider_pacing_args
+    assert patch_ffmpeg.last_instance.extra_input_args == ["-fflags", "nobuffer"]
 
 
 _SKIP_ARGS = ["-skip_initial_bytes", "31911863"]
