@@ -1658,8 +1658,9 @@ the queue moves to Office while it plays, at the place it reached, and Office ta
 speaker is told to stop or to play. A client sees Office playing its queue with the music, and
 Kitchen idle with an empty queue; no update shows the music stopped. This works for music that
 plays as one stream and for a radio station. A sleep timer set on Kitchen to the end of the track
-is cleared, and one that runs for a while stays on Kitchen. Otherwise (GROUP-87) Kitchen stops
-first, and Office plays the queue again from the place it stopped.
+is cleared, and one that runs for a while stays on Kitchen. Kitchen steps out the same way when
+its provider takes it out of the group, as for a speaker that fails while it leads. Otherwise
+(GROUP-87) Kitchen stops first, and Office plays the queue again from the place it stopped.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
@@ -1673,6 +1674,7 @@ first, and Office plays the queue again from the place it stopped.
   - `test_grouping.py::test_a_new_leader_with_dsp_leads_on_where_each_speaker_applies_its_own_dsp`
   - `test_grouping.py::test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_is_led_on_by_the_new_leader`
+  - `test_grouping.py::test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session`
 
 ### GROUP-87 · A leader steps out of its session only when the member can lead it on as it is
 
@@ -1706,9 +1708,9 @@ queue and Den over and plays the queue again where it played. With a paused queu
 Kitchen steps out of its playing session for Office to lead it on (GROUP-8). While Kitchen's
 device takes its time, Kitchen reports that its position started over and that it is idle: the
 queue plays on from the place it reached. When the track ends while Office takes Den over, the
-queue shows the next track as soon as Office has it. When Kitchen fails to step out, the command
-fails, and Kitchen keeps its group and its queue, which plays on. When Office fails to take Den
-over, the command fails, and Office plays the queue on with Den beside it.
+queue shows the next track as soon as Office has it. When Kitchen's device refuses to step out,
+the command fails, and Kitchen keeps its group and its queue, which plays on. When Office's device
+refuses to take Den over, the command fails, and Office plays the queue on with Den beside it.
 
 - End-to-end: **no**: it needs a device that is slow to step out of its session, or fails at it.
 - Proven by:
@@ -1736,12 +1738,14 @@ Kitchen leads Office and Den, and its queue has no items. Office still holds a t
 of its own from before it joined. The user unchecks Kitchen in the member list of the group:
 Office leads Den and shows its own queue with that track. Nothing moves and nothing plays.
 Kitchen stands alone with its empty queue. Of a group of two, Office stands alone with its own
-queue, as when the group dissolves.
+queue, as when the group dissolves. Office keeps its own queue too when Kitchen's speaker still
+plays a queue that was cleared without a stop: there is no music to hand over.
 
 - End-to-end: **possible with** a third player of one kind. Clear the leader's queue, then take
   it out with `players/cmd/set_members`.
 - Proven by:
-  `test_grouping.py::test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped`
+  - `test_grouping.py::test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped`
+  - `test_grouping.py::test_a_leader_whose_playing_queue_was_cleared_hands_no_queue_over`
 
 ### GROUP-86 · A member taken out together with its leader leaves it too
 

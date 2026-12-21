@@ -491,7 +491,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         """
         queues = self.mass.player_queues
         queue = queues.get(queues.queue_id_for(leader.player_id))
-        if queue is None or queue.state != PlaybackState.PLAYING:
+        # a queue that was just cleared can still read as playing: it has no music to hand over
+        if queue is None or not queue.items or queue.state != PlaybackState.PLAYING:
             return None
         queue_data = queues.queue_data(queue.queue_id)
         # a queue that reads as playing just after a stop has no session left, and a step
@@ -501,8 +502,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         session = leader.resolve_output_protocol()
         if session is None or not session.can_hand_over_session:
             return None
-        # a next item that was handed to the device ahead of time would open through the new
-        # leader; a radio station or a live source never plays as one stream
+        # only a stream that plays on by itself is handed over: the flow stream of the queue, or
+        # a radio station or live source (never in flow mode) on a protocol that is handed no
+        # next item ahead of time, which would open through the new leader
         live_item = queue.current_item is not None and queue.current_item.media_type in (
             MediaType.RADIO,
             MediaType.AUDIO_SOURCE,
@@ -514,18 +516,15 @@ class GroupCommandsMixin(_PlayerControllerBase):
         domain = session.provider.domain
         protocols: dict[str, PlayerProtocol] = {}
         for member_id in remaining_members:
-            member = self.get_player(member_id)
-            protocol = (
-                next(
-                    (
-                        attached
-                        for attached in member.attached_protocols.values()
-                        if attached.provider.domain == domain
-                    ),
-                    None,
-                )
-                if member
-                else None
+            if (member := self.get_player(member_id)) is None:
+                return None
+            protocol = next(
+                (
+                    attached
+                    for attached in member.attached_protocols.values()
+                    if attached.provider.domain == domain
+                ),
+                None,
             )
             if protocol is None:
                 return None

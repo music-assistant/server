@@ -1334,6 +1334,9 @@ async def test_a_leader_whose_step_out_fails_keeps_its_group_and_its_queue(
     assert _music(scenario, kitchen_id)[:3] == music[:3]
     assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
     assert _music(scenario, office_id)[0] == PlaybackState.IDLE
+    assert _state(scenario, kitchen_id).group_members == [kitchen_id, *member_ids]
+    for member_id in member_ids:
+        assert _state(scenario, member_id).synced_to == kitchen_id
 
 
 async def test_a_new_leader_that_fails_to_take_the_others_over_plays_the_queue_on(
@@ -1365,6 +1368,68 @@ async def test_a_new_leader_that_fails_to_take_the_others_over_plays_the_queue_o
     assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
     assert _state(scenario, den_id).playback_state == PlaybackState.PLAYING
     assert _state(scenario, den_id).synced_to is None
+
+
+async def test_a_leader_whose_playing_queue_was_cleared_hands_no_queue_over(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose queue was cleared without a stop has no music to hand over when it leaves.
+
+    Its speaker still plays, but Office keeps the queue of its own, with what it holds.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    queues.clear(kitchen_queue_id, skip_stop=True)
+    assert _music(scenario, kitchen_id)[::2] == (PlaybackState.PLAYING, 0)
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert (queues.queue_id_for(kitchen_id), queues.queue_id_for(office_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
+    assert _state(scenario, office_id).synced_to is None
+
+
+async def test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader that its provider takes out of its group steps out of the session as well.
+
+    That is how a speaker that fails while it leads a group leaves it: the provider holds the
+    lock of the speaker and asks for the removal itself. Office leads the session on with Den.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_a_session(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    players = scenario.mass.players
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    session_id = queues.queue_data(kitchen_queue_id).session_id
+    kitchen = players.get_player(kitchen_id)
+    assert kitchen is not None
+
+    async def _leave() -> None:
+        async with players.get_group_and_player_lock(kitchen_id):
+            await players._handle_set_members(kitchen, player_ids_to_remove=[kitchen_id])
+
+    command = await scenario.command(_leave())
+    await scenario.idle()
+    await command
+
+    assert scenario.timeline == [
+        ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])),
+        ("sonos_office", ("set_members", ["sonos_den"], None)),
+    ]
+    assert queues.queue_id_for(office_id) == kitchen_queue_id
+    assert queues.queue_data(kitchen_queue_id).session_id == session_id
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    assert _state(scenario, den_id).synced_to == office_id
 
 
 # seconds a sleep timer set for a while runs, which ends before the track does

@@ -1006,10 +1006,10 @@ station or live source on a protocol that is handed no next item), a session tha
 members that stay, each on the session's protocol, a new leader that can play that stream as it is
 (on a protocol without `MULTI_DEVICE_DSP`: no DSP of its own and the same output channels) and no
 overlay on the leader's queue or the new leader's. The check and the steps run under the playback
-locks of the leader and of every member that stays. A step-out that fails leaves the group and both
-queues as they were; a take-over that fails leaves the new leader playing the queue alone. In every
-other case the leader stops and the new leader starts the queue again where it was, with a short
-gap.
+locks of the leader and of every member that stays. When the step-out fails, the queue stays with
+the leader; when the take-over fails, it stays with the new leader. Either way both queues follow
+what their players report from then on. In every other case the leader stops and the new leader
+starts the queue again where it was, with a short gap.
 
 ## Locking
 
