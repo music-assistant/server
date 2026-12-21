@@ -62,10 +62,10 @@ async def test_artist_albums_sort_newest_show_first(provider: NugsProvider) -> N
 @pytest.mark.parametrize(
     "date_fields",
     [
-        {"performanceDate": "2026-12-12T00:00:00"},  # releases/recent show
-        {"performanceDate": None, "albumReleaseDate": "2026-12-12T00:00:00"},  # studio album
-        {"performanceDate": "12/12/2026", "performanceDateYear": "2026"},  # shows/{id}
-        {"performanceDate": None, "releaseDateFormatted": "2026/12/12"},  # shows/{id} album
+        {"performanceDate": "2026-12-05T00:00:00"},  # releases/recent show
+        {"performanceDate": None, "albumReleaseDate": "2026-12-05T00:00:00"},  # studio album
+        {"performanceDate": "12/5/2026", "performanceDateYear": "2026"},  # shows/{id}
+        {"performanceDate": None, "releaseDateFormatted": "2026/12/05"},  # shows/{id} album
     ],
 )
 def test_parse_album_release_date(provider: NugsProvider, date_fields: dict[str, Any]) -> None:
@@ -74,5 +74,5 @@ def test_parse_album_release_date(provider: NugsProvider, date_fields: dict[str,
         {"id": "1", "title": "Show", "artistID": None, "artistName": None, **date_fields}
     )
 
-    assert album.metadata.release_date == datetime(2026, 12, 12, tzinfo=UTC)
+    assert album.metadata.release_date == datetime(2026, 12, 5, tzinfo=UTC)
     assert album.year == 2026
