@@ -225,6 +225,13 @@ evenly to the 30 seconds over the next 10 minutes. The source gets ahead of the 
 the first track changes fade the way they do on a player that reads at play time. On a queue
 that does not crossfade, the session sends 30 seconds ahead of every source.
 
+A session that starts within 5 minutes of a DSP save of one of its players
+(`DSP_LIVE_AFTER_SAVE_SECONDS`) sends less ahead, so that the next DSP change is heard soon:
+2 seconds, or the longest minimum buffer or required lead of a member plus 1 second when that
+is more (`_switching_buffer_limit_us`). It goes back to 30 seconds once no member had a save
+for 5 minutes, and a session that started with the long buffer keeps it and restarts for a
+DSP change.
+
 The push stream schedules new audio at least the lead its players need ahead of now (the
 longest required lead time or minimum buffer of a member, such as a bridge that starts its
 device), and moves the play timeline of every player on when audio comes later than that. All
@@ -471,9 +478,11 @@ their channels in order.
   it reports the mono sum of a center speaker, and a player that splits the bass is never shown
   as bit perfect.
 - While a main speaker is away the other main speakers play every channel, and while the
-  subwoofer is away the main speakers play the full range; such a change starts the stream
-  again, as a DSP change does. A set is unavailable while none of its main speakers is
-  connected, and the playback it leads stops then. The subwoofer is in the group only while a
+  subwoofer is away the main speakers play the full range. In a session that sends less ahead
+  after a DSP save of the set (see [Sending ahead](#sending-ahead)) the speakers that play on
+  switch to their new channels without a restart; in any other session such a change starts the
+  stream again. A set is unavailable while none of its main speakers is connected, and the
+  playback it leads stops then. The subwoofer is in the group only while a
   main speaker is, so it never plays on alone, also not for a player the set follows; it is
   back with the first main speaker. The silent client gets no pipeline and does not count for
   the sample rate of the session.
