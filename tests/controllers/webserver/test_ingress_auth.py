@@ -1052,6 +1052,29 @@ async def test_ha_login_returning_to_the_external_url_opens_a_public_home_assist
     assert query["redirect_uri"] == [redirect_uri]
 
 
+async def test_ha_login_returning_to_the_external_url_keeps_a_public_plugin_url(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A HA login that returns to the External URL keeps a hass provider URL that is public."""
+    mass = auth_manager.mass
+    ha_config: HomeAssistantProviderConfig = {"ha_url": EXTERNAL_HA_URL}
+    provider = HomeAssistantOAuthProvider(mass, "homeassistant", ha_config)
+    redirect_uri = f"{EXTERNAL_MA_URL}/auth/callback?provider_id=homeassistant"
+    pending = auth_manager.pending_logins.start(
+        "homeassistant", AuthTransport.DIRECT, redirect_uri, idp_code_verifier="ha_verifier"
+    )
+    hass_provider = _connected_hass_provider({"external": "https://stale.example.org"})
+
+    with (
+        _webserver_urls(BASE_MA_URL, EXTERNAL_MA_URL),
+        patch.object(mass, "get_provider", return_value=hass_provider),
+    ):
+        auth_url = await provider.build_authorization_url(pending)
+
+    assert auth_url is not None
+    assert auth_url.startswith(f"{EXTERNAL_HA_URL}/auth/authorize?")
+
+
 async def test_ha_network_urls_are_reused_between_sign_in_listings(
     auth_manager: AuthenticationManager,
 ) -> None:
