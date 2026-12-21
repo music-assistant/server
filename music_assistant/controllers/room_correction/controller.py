@@ -889,7 +889,7 @@ class RoomCorrectionController(CoreController):
         player_id = profile.player_id
         try:
             previewed = session.preview is not None
-            await session.end_preview(follow=False)
+            await session.end_preview_for_save()
             playing_profile = self.playing_profile(player_id)
             playing = playing_profile is not None and playing_profile.profile_id == profile_id
             if previewed or playing:

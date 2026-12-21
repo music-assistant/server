@@ -288,3 +288,37 @@ async def test_edited_taps_are_stored_under_another_file_than_the_ones_they_repl
     # the taps before the last change stay for a stream that is about to open them
     assert [Path(stage.ir_path).is_file() for stage in (first, *stages)] == [False, True, True]
     assert reloaded == stages[1]
+
+
+async def test_preview_sent_while_an_edit_save_switches_the_player_is_refused(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preview that comes in while a changed profile is switched to leaves the profile playing."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    saved = await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
+    data = await controller.edit_profile(saved.profile_id)
+    edit = controller.sessions[data.session_id]
+    await controller.preview(edit.session_id, DETAILED)
+    switching = asyncio.Event()
+    switched = asyncio.Event()
+
+    async def _slow_switch(*_args: Any, **_kwargs: Any) -> None:
+        if not switching.is_set():
+            switching.set()
+            await switched.wait()
+
+    monkeypatch.setattr(mass.config, "follow_dsp_change", _slow_switch)
+    saving = asyncio.create_task(controller.save_profile(edit.session_id, DETAILED))
+    await switching.wait()
+    try:
+        late = await asyncio.gather(
+            controller.preview(edit.session_id, PARAMETRIC), return_exceptions=True
+        )
+    finally:
+        switched.set()
+    await saving
+
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+    assert isinstance(late[0], InvalidCommand)
+    assert edit.state == SessionState.APPLIED
