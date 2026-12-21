@@ -84,7 +84,7 @@ def test_loudness_plays_at_its_place_with_the_boost_of_the_volume() -> None:
     assert plan.output_details.dsp.filters == [TONE]
     assert plan.filter_params == [
         *loudness_params(bass_db),
-        *filter_to_ffmpeg_params(TONE, PCM_FORMAT, ir_dir=""),
+        *filter_to_ffmpeg_params(TONE, PCM_FORMAT, ir_dir="", irs={}),
     ]
     assert plan.dsp_param_count == len(plan.filter_params)
 
