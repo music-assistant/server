@@ -204,10 +204,9 @@ Manages individual WebSocket connections:
    `authorization_url` (the command also returns its `state` and `expires_at`). A start while 100
    sign-ins are pending is refused (HTTP 429 on the HTTP route)
 2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. When
-   the sign-in returns to the External URL and the usual Home Assistant URL only works at home,
-   Home Assistant opens on its external or Cloud URL when that is public. The server sends its
-   own PKCE pair to Home Assistant on every sign-in, and uses the origin of the callback URL as
-   `client_id`
+   the sign-in returns to the External URL, Home Assistant opens on its external or Cloud URL when
+   that is public. The server sends its own PKCE pair to Home Assistant on every sign-in, and uses
+   the origin of the callback URL as `client_id`
 3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state, on the
    External URL when the sign-in started there or over Remote Access (judged by the return URL,
    or for a native app by how its websocket connection came in), else on the base URL
