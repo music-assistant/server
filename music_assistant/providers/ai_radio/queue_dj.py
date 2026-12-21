@@ -850,14 +850,25 @@ class AIRadioQueueDJMixin:
 
     def _restore_dj_history(self, state: DJQueueState, items: list[QueueItem], now: float) -> None:
         """Remember recent airings even if a restored clip later leaves the queue."""
+        latest_older: dict[str, float] = {}
         for item in items:
             stamp = item.extra_attributes.get(ATTR_AIRED_AT)
-            if stamp is None or now - float(stamp) >= GUARD_WINDOW_SECONDS:
+            if stamp is None:
                 continue
             for section_id in self._dj_section_ids(item):
+                if now - float(stamp) >= GUARD_WINDOW_SECONDS:
+                    latest_older[section_id] = max(
+                        float(stamp), latest_older.get(section_id, float(stamp))
+                    )
+                    continue
                 times = state.aired_sections.setdefault(section_id, [])
                 if stamp not in times:
                     times.append(float(stamp))
+        # the minutes guard can span more than the window, so a section keeps its latest airing
+        for section_id, stamp in latest_older.items():
+            times = state.aired_sections.setdefault(section_id, [])
+            if not times:
+                times.append(stamp)
         state.history_restored = True
 
     def _dj_window(self, items: list[QueueItem], guard_index: int) -> list[QueueItem]:
