@@ -277,6 +277,19 @@ def test_context_mix_out_anchor_is_downbeat_snapped() -> None:
     assert float(np.min(np.abs(context.outgoing.downbeats - anchor))) < 0.05
 
 
+def test_context_keeps_a_usable_mix_out_when_the_downbeat_is_too_early() -> None:
+    """A downbeat at seven seconds must not discard an otherwise usable 8.5s anchor."""
+    bins = np.full(1800, 0.5, dtype=np.float32)
+    bins[np.linspace(0, 240.0, 1800) >= 203.5] = 0.2
+
+    ctx = _context(_analysis(120.0, rms_energy=bins), _analysis(120.0))
+
+    assert ctx.audio_end == 45.0
+    assert ctx.default_anchor == pytest.approx(8.5, abs=0.1)
+    assert ctx.mix_out_anchor == ctx.default_anchor
+    assert ctx.early_downbeat
+
+
 def test_context_quiet_audible_outro_anchors_at_its_audible_end(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

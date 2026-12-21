@@ -343,7 +343,10 @@ class SmartCrossFade(SmartFade):
             fade_out_bytes_len / pcm_format.pcm_sample_size,
         )
         self.plan = self.planner.plan(
-            self.fade_out_analysis, self.fade_in_analysis, buffer_duration
+            self.fade_out_analysis,
+            self.fade_in_analysis,
+            buffer_duration,
+            fade_in_duration=fade_in_bytes_len / pcm_format.pcm_sample_size,
         )
         self.filters, self.timing_info = self.renderer.render(
             self.plan, pcm_format, fade_in_bytes_len
