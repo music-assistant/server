@@ -530,7 +530,7 @@ One encode runs for the stream, in fragmented MP4 as for VOD, and its fragments 
 
 No stream of provider audio to a player leaves the server much faster than it plays. This is a guard of the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md): Music Assistant streams audio for listening, not for collecting, so pulling a catalogue takes as long as listening to it. The [rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/) say the same to provider authors. The pacing is deliberate and must stay: do not loosen it to fix slow buffering. Each way a stream goes out has a mechanism of its own, with its numbers in `constants.py`:
 
-- **A stream without a length** (an item that goes out as neither a file nor HLS, the flow stream, a live source, a live HLS stream) is paced by ffmpeg's readrate (`output_pacing_args`). It hands over a head start at once and then runs at playback speed. After a stall of the server or of the player's reads it makes up the lag at twice playback speed, never further ahead than its head start. The head start follows the kind of source (`PacingProfile`, `STREAM_HEAD_START`): 1 second for a live source, as what a player holds ahead of it is listening delay; 5 for a radio station, which hands its audio over as it is broadcast; 10 for any other source and for the flow stream. A single buffered track that goes out with the live DSP stage is paced by the server between its two processes instead, with the same head start and pace (see [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)).
+- **A stream without a length** (an item that goes out as neither a file nor HLS, the flow stream, a live source, a live HLS stream) is paced by ffmpeg's readrate (`output_pacing_args`). It hands over a head start at once and then runs at playback speed. After a stall of the server or of the player's reads it makes up the lag at twice playback speed, never further ahead of the time since it started than its head start: a player that paused without closing the stream holds the pause on top of the head start. The head start follows the kind of source (`PacingProfile`, `STREAM_HEAD_START`): 1 second for a live source, as what a player holds ahead of it is listening delay; 5 for a radio station, which hands its audio over as it is broadcast; 10 for any other source and for the flow stream. A single buffered track that goes out with the live DSP stage is paced by the server between its two processes instead, with the same head start and pace (see [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)).
 - The head start is the cushion a player holds at a start, at a track boundary and through a stall. Past it a stream goes at playback speed: a player that never stops reading (the flow stream) must not run ever further ahead, which some receivers do not survive. A live HLS stream rounds its head start up to whole segments (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)). The universal group and the MSX bridge pace the streams they serve with the same arguments.
 - **A file** is paced by its allowance (`FileStream.burst`). Audio the file never sent goes out no further ahead than its head start (`FILE_HEAD_START`: 60 seconds, 12 for a source that hands its audio over just-in-time) plus `ALLOWANCE_RATE` (1.1) seconds for every second since its first request. Audio it sent before is free, so a player that seeks back, resumes or takes over a group gets it at once. Each encode hands over its burst and then runs at playback speed by the same readrate. See [A Track as a File](#a-track-as-a-file).
 - **An HLS stream with a length** holds each request for a segment (`HlsStream.hold_seconds`); its encode has no readrate of its own. A segment never sent counts against the same allowance as a file. A segment also waits until it starts within `LEAD_CAP_SECONDS` (30 seconds) of where the player is estimated to play, so a player that asks for every listed segment at once keeps its allowance for a seek. See [A Track as HLS](#a-track-as-hls).
@@ -771,6 +771,11 @@ Playback restarts instead:
   that cannot start, also when another stream of the player took it. A stream that starts at the
   moment of the save takes the change as it starts, and keeps the filters it started with when
   that fails
+- when the player would hear the change more than 5 s (`DSP_LIVE_HEARD_MARGIN_SECONDS`) after
+  the head start of its stream, which counts as at least the 10 s of a buffered track: after
+  15 s, and after 17 s on a live HLS stream, whose head start is rounded up to whole segments.
+  Such a player holds more than the head start, as one that paused without closing its stream
+  or one that reports a position that sticks, and the restart is heard sooner
 
 How restarts for a DSP change behave:
 
@@ -781,6 +786,40 @@ How restarts for a DSP change behave:
   same way. A player whose queue a stop or pause command halted since the restart does not
   count as one that starts: a change then waits for nothing, and the next play reads it.
 - A restart never starts a player again that was stopped or paused meanwhile.
+
+When a changed DSP config is heard:
+
+- The newest stored DSP config of a player is followed by one `PLAYER_DSP_APPLIED` for that
+  player: after a save, and after a removed preset or impulse response changed the config of
+  the player. Its data is the seconds (float) from the event until the listener hears the
+  stored config. A config that a newer one replaced before its event was sent gets none, and
+  so does the config of a player that was removed.
+- A client shows a change as pending from its own save, or from the
+  `PLAYER_DSP_CONFIG_UPDATED` of someone else's, until the applied event has arrived and its
+  seconds have passed. The event can arrive before the result of the save command, so an
+  event that arrives while the client's own save for that player still waits counts for that
+  save.
+- A stream that takes the change tells when its player plays the frame the new chain plays
+  from, which `FilterHandover.hand_over()` returns, also for a chain that plays already.
+  - A stream served over HTTP places that frame by the position the protocol it is served to
+    reports: the frame lies as far ahead as its seconds from the start of the stream exceed
+    that position. The stream of the item after the playing one adds the length of the
+    playing item's stream, known once that item was handed over in full.
+  - A Sendspin session places it by the time at which the commit with that frame plays, and
+    tells no time when that commit does not come within the time a handover gets to land.
+- The earliest time a stream tells counts. A stream that cannot tell leaves it to the others:
+  a paused player, one that reported no position yet. When none can tell, the change counts
+  as heard now.
+- A restart counts as heard when its play command returned. A change made within
+  `DSP_RESTART_SETTLE_SECONDS` after a restart counts as heard once the restarted stream is
+  found to have read it, and else when the handover or the restart that follows tells.
+- The event comes no later than `DSP_APPLIED_TIMEOUT_SECONDS` after the config was stored,
+  then with 0. A config that changes nothing of what plays sends it with 0 at once. On a
+  paused stream that takes the change, that lasts about a second.
+- After a restart the event comes before the player has started the new stream, so the
+  change is heard later than told by the time the player takes to start.
+- A stream of a queue item tells no time once the session handed another stream of that item
+  over in full, as with repeat one, since the position does not tell which of the two plays.
 
 Pacing: a flow stream, a realtime stream (also every stream its provider gives as a radio
 stream) and a live HLS stream with the stage are paced by the encoding process as any other

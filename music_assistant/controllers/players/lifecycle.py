@@ -35,7 +35,6 @@ from music_assistant_models.errors import (
 from music_assistant.constants import (
     ATTR_FAKE_POWER,
     CONF_CACHED_ARP_MAC,
-    CONF_PLAYER_DSP,
     CONF_PLAYERS,
     CONF_REPORTED_MAC,
     CONF_SESSION_ONLY,
@@ -981,8 +980,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._update_group_memberships(player_id)
         for protocol_id in protocol_ids:
             self.mass.config.remove_protocol_record(protocol_id)
-        for key in (f"{CONF_PLAYERS}/{player_id}", f"{CONF_PLAYER_DSP}/{player_id}"):
-            self.mass.config.remove(key)
+        self.mass.config.remove(f"{CONF_PLAYERS}/{player_id}")
+        self.mass.config.remove_player_dsp_config(player_id)
         self.mass.player_queues.forget_queue_config(player_id)
         self._build_legacy_id_index()
         # a user access filter is an allow-list of player ids, so it must not be left
