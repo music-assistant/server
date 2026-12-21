@@ -47,7 +47,6 @@ from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_HANDLE_SOURCE_DISABLED,
     CONF_PLAYER_SWITCH_SOURCE_NON_NET,
     CONF_PLAYER_TURN_OFF_ON_LEAVE,
-    MC_CAPABILITIES,
     MC_CONTROL_SOURCE_IDS,
     MC_DEVICE_UPNP_CTRL_ENDPOINT,
     MC_DEVICE_UPNP_PORT,
@@ -474,12 +473,8 @@ class MusicCastPlayer(PlayerProtocol):
         # see https://github.com/vigonotion/aiomusiccast/blob/main/aiomusiccast/capabilities.py
         # capability can be any instance of OptionSetter, BinarySetter, NumberSetter, NumberSensor,
         # BinarySensor, TextSensor
-        # the type hint of the lib's zone_data.capabilities is wrong (_not_ list[str])
         self._attr_options = []
-        for capability in cast(
-            "list[MC_CAPABILITIES]",
-            zone_data.capabilities,
-        ):
+        for capability in self.zone_device.capabilities:
             if isinstance(capability, MCBinarySensor):
                 self._attr_options.append(
                     PlayerOption(
@@ -560,6 +555,26 @@ class MusicCastPlayer(PlayerProtocol):
                         options=UniqueList(options),
                     )
                 )
+
+        if (signal_info := zone_data.signal_info) is not None:
+            self._attr_options.append(
+                PlayerOption(
+                    key="audio_input_format",
+                    translation_key="audio_input_format",
+                    name="Audio input format",
+                    type=PlayerOptionType.STRING,
+                    value=", ".join(
+                        x
+                        for x in (
+                            signal_info.format,
+                            signal_info.sample_rate,
+                            signal_info.bit_depth,
+                        )
+                        if x
+                    ),
+                    read_only=True,
+                )
+            )
 
         if update_state:
             self.update_state()
@@ -735,12 +750,7 @@ class MusicCastPlayer(PlayerProtocol):
 
     async def set_option(self, option_key: str, option_value: PlayerOptionValueType) -> None:
         """Set player option."""
-        if self.zone_device.zone_data is None:
-            return
-        for capability in cast(
-            "list[MC_CAPABILITIES]",
-            self.zone_device.zone_data.capabilities,
-        ):
+        for capability in self.zone_device.capabilities:
             if str(capability.id) != option_key:
                 continue
             if not isinstance(capability, MCBinarySetter | MCNumberSetter | MCOptionSetter):
@@ -919,14 +929,11 @@ class MusicCastPlayer(PlayerProtocol):
 
         zone_entries: list[ConfigEntry] = []
         if len(self.physical_device.zone_devices) > 1:
-            source_options: list[ConfigValueOption] = []
-            allowed_sources = self._get_allowed_sources_zone_switch(self.zone_device)
-            for (
-                source_id,
-                source_name,
-            ) in self.zone_device.source_mapping.items():
-                if source_id in allowed_sources:
-                    source_options.append(ConfigValueOption(source_id, title=source_name))
+            source_mapping = self.zone_device.source_mapping
+            source_options = [
+                ConfigValueOption(source_id, title=source_mapping[source_id])
+                for source_id in self._get_allowed_sources_zone_switch(self.zone_device)
+            ]
             if len(source_options) == 0:
                 # this should never happen
                 self.logger.error(
@@ -1083,11 +1090,8 @@ class MusicCastPlayer(PlayerProtocol):
                 "Will use the first available source."
             )
             self.logger.error(msg)
-            # same order as the default of the config entry
-            assert zone_player.zone_data is not None  # for type checking
-            _source = next(
-                source for source in zone_player.zone_data.input_list if source in _allowed_sources
-            )
+            # the default of the config entry
+            _source = _allowed_sources[0]
 
         await mass_player.select_source(_source)
         _turn_off = mass_player.get_config_value(CONF_PLAYER_TURN_OFF_ON_LEAVE, return_type=bool)
@@ -1100,14 +1104,17 @@ class MusicCastPlayer(PlayerProtocol):
         assert device_id is not None
         return f"{device_id}{PLAYER_ZONE_SPLITTER}{zone_player.zone_name}"
 
-    def _get_allowed_sources_zone_switch(self, zone_player: MusicCastZoneDevice) -> set[str]:
-        """Return non net sources for a zone player."""
+    def _get_allowed_sources_zone_switch(self, zone_player: MusicCastZoneDevice) -> list[str]:
+        """Return non net sources for a zone player, the first one is the default."""
         assert zone_player.zone_data is not None, "zone data missing"
-        _input_sources: set[str] = set(zone_player.zone_data.input_list)
         _net_sources = set(MC_NETUSB_SOURCE_IDS)
         _net_sources.add(MC_SOURCE_MC_LINK)  # mc grouping source
         _net_sources.add(MC_SOURCE_MAIN_SYNC)  # main zone sync
-        return _input_sources.difference(_net_sources)
+        # input order with the tuner last, the default only of a zone without another input
+        return sorted(
+            (x for x in zone_player.zone_data.input_list if x not in _net_sources),
+            key=lambda source_id: source_id == "tuner",
+        )
 
     async def _set_player_unavailable(self) -> None:
         """Set this player and associated zone players unavailable."""

@@ -132,11 +132,13 @@ Returning to playing or paused, or selecting a source, before that timeout cance
 preserving the selected queue through transient device stops during playback transitions.
 
 A player holds a queue as its source by the id of the queue: its own queue when nothing else is
-its source, the queue it selected, or the queue of its group. The entry of its own queue in its
-source list has the id of the player, as that is how a client names the queue, and so has the
-media of a live source, which is keyed on the player it plays on. The source a player remembers
-after such media is its queue, so the queue is its source again as soon as the live source ends.
-`get_source_list_entry` finds the entry of a source by either id.
+its source, or the queue of its group. Selecting the queue of another player as its source, by the
+id of that player or of the queue, moves that queue to it as `transfer_queue` does, so the player
+holds that music in its own queue. The entry of its own queue in its source list has the id of
+the player, as that is how a client names the queue, and so has the media of a live source, which
+is keyed on the player it plays on. The source a player remembers after such media is its queue,
+so the queue is its source again as soon as the live source ends. `get_source_list_entry` finds
+the entry of a source by either id.
 
 ### PlayerState (API model)
 
@@ -464,9 +466,9 @@ player (`enabled`), the values of the entries it declares, the audio settings of
 the controller stores about its device (MAC addresses, identifiers, the protocol it rides on) and
 its setup data.
 DSP settings stay per player under `player_dsp/{player_id}`. Queue settings are kept under
-`player_queues/{queue_id}`, the id of the player's queue, which is the player id unless the queue
-has an id of its own (see the queue controller's README). A player id that is not minted can also
-be the id of one of its protocols; both records then have that id.
+`player_queues/{queue_id}`, the id of the player's queue (see the queue controller's README). A
+player id that is not minted can also be the id of one of its protocols; both records then have
+that id.
 
 The edge lives on the protocol record and nowhere else: a player finds its protocols through the
 records that name it.
@@ -743,7 +745,8 @@ members as they are:
 
 - a play on a group player that plays already, which is ignored, as on any player;
 - a next, a previous, a seek or a skip on a group player that plays;
-- a selection of a queue as its source, which starts nothing;
+- a selection of a queue as its source that starts nothing: its own queue, or the queue of
+  another player that does not play;
 - what a command runs under the lock of the group;
 - playback that the server continues by itself (`without_member_power_on`): the next items of a
   queue that played out and a restart of what plays for a changed setting.
@@ -963,12 +966,18 @@ entry; the plan decides how. A group player's provider (sync group, universal gr
 own members, its leader and when it forms, and reaches the plan through `_handle_set_members` on
 its leader.
 
-A sync leader that leaves its own group while its own queue plays or is paused hands the group to
-a member. Of the members left that can be played to, the new leader is the first that renders
-audio and can play on the protocol the group plays on, else the first that renders audio. It takes
-the queue over, the other members join it, and it plays on when the music was playing. Without
-such a member, or with an idle queue, the group dissolves and the leader stops. How a sync group
-replaces a leader it loses is in
+A sync leader that leaves its own group while it plays its own queue hands the group to a member
+when that queue plays or is paused, and also when it is idle if the leader is taken out on request
+(unchecked in the member list of the group, which reaches the server as `players/cmd/set_members`).
+Members taken out in the same change leave the leader as well, after the hand-over.
+Of the members left that can be played to, the new leader is the first that renders audio and can
+play on the protocol the group plays on, else the first that renders audio. It takes a queue with
+items over (a stopped one stays stopped at its position), the other members join it, and it plays
+on when the music was playing. With an empty queue nothing moves: the new leader is released from
+the old leader's group, keeps its own queue, and the other members join it. Without such a member,
+or with an idle queue when the leader leaves in another way (ungrouped, powered off, reporting
+itself off, taken by an external source), the group dissolves and the leader stops. How a sync
+group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
 ## Locking
@@ -1052,9 +1061,9 @@ A command holds the lock of the player it works on, and of no player it only pas
   on), does not take the lock of the players it takes, so a player that a transfer holds can still
   get another owner. The transfer then starts the target once it let go of both players, as a
   play action of its own, which takes the new owner's lock first.
-- The hand-over of a playing sync leader's queue to a new leader takes no lock of its own. It runs
+- The hand-over of a sync leader's group to a new leader takes no lock of its own. It runs
   under the locks its caller holds (a member change on the old leader, such as its ungroup, holds
-  that leader's); the queue move inside it holds both leaders while it moves the queue, and the
+  that leader's); a queue move inside it holds both leaders while it moves the queue, and the
   regroup and the resume take their own locks, so a play action can come between them.
 
 Either way the command never holds a player's lock while it waits for the lock of that player's

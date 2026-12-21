@@ -122,6 +122,11 @@ class SnapcastMAStream:
         return self._source_id
 
     @property
+    def filter_settings_owner(self) -> str | None:
+        """Return the id of the player whose DSP settings this stream plays with."""
+        return self._filter_settings_owner
+
+    @property
     def stream_id(self) -> str | None:
         """Return the Snapcast stream identifier, if registered."""
         if self.snap_stream:

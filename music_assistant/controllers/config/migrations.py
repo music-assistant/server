@@ -681,7 +681,8 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
             changed = True
 
     # Move queue-scoped settings (crossfade duration, volume normalization) from the per-player
-    # config to the new per-queue config (queue_id == player_id, so the id maps 1:1).
+    # config to the new per-queue config, under the player id: the queue of the player moves
+    # them to its own id when the player registers.
     # TODO: remove after 2.11 release
     if _migrate_player_queue_settings(data):
         changed = True

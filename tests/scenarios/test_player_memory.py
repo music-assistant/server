@@ -93,20 +93,31 @@ async def test_stopping_again_starts_the_5_seconds_over(scenario: Scenario) -> N
 
 
 async def test_a_source_selected_while_stopped_is_kept(scenario: Scenario) -> None:
-    """A source selected after the player stopped is not forgotten 5 s after that stop."""
+    """
+    A source selected after the player stopped is not forgotten 5 s after that stop.
+
+    The paused queue of the kitchen is selected, which moves it to the player: the player names
+    its own queue, which holds that queue's music now, as its source at once and after the 5 s.
+    """
     _speaker, player_id = await _stopped_player(scenario)
     kitchen = scenario.provider("sonos").protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
     await scenario.register(kitchen)
     kitchen_id = scenario.single_player(kitchen).player_id
+    queues = scenario.mass.player_queues
+    await scenario.play(kitchen_id)
+    await queues.pause(kitchen_id)
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
 
     await scenario.advance(1)
+    assert _active_source(scenario, player_id) == "group_queue"
     # a client names the queue of the kitchen by the id of its player
     await scenario.mass.players.select_source(player_id, kitchen_id)
-    await scenario.idle()
+    await scenario.settle()
 
-    assert _active_source(scenario, player_id) == scenario.mass.player_queues.queue_id_for(
-        kitchen_id
-    )
+    assert queues.queue_id_for(player_id) == kitchen_queue_id
+    assert _active_source(scenario, player_id) == kitchen_queue_id
+    await scenario.idle()
+    assert _active_source(scenario, player_id) == kitchen_queue_id
 
 
 @pytest.mark.parametrize("device", ["is back", "never came"])

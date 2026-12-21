@@ -21,6 +21,7 @@ from music_assistant.constants import (
     CONF_GROUP_MEMBERS,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
+    CONF_PLAYER_QUEUE_IDS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
     CONF_PROVIDERS,
@@ -97,6 +98,8 @@ async def _attach(
         mass=cast("MagicMock", mass),
     )
     player, protocol = attach_mock(provider, protocol_id, "Player", player_id=PLAYER_ID)
+    # the players controller gives the player its queue id before the queue registers
+    mass.player_queues.ensure_queue_id(PLAYER_ID)
     await mass.player_queues.on_player_register(player)
     return player, protocol
 
@@ -189,13 +192,15 @@ async def test_remove_of_a_live_player_detaches_its_protocols_and_wipes_its_queu
     _store_player(mass)
     _store_protocol(mass, NATIVE_ID)
     _, protocol = await _attach(mass)
+    queue_id = mass.player_queues.queue_id_for(PLAYER_ID)
     removed: list[str] = []
 
     async def _on_remove() -> None:
         removed.append(protocol.protocol_id)
 
     protocol.on_remove = _on_remove  # type: ignore[method-assign]
-    await _store_queue_cache(mass, PLAYER_ID)
+    await _store_queue_cache(mass, queue_id)
+    assert mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is not None
 
     await mass.config.remove_player_config(PLAYER_ID)
 
@@ -203,10 +208,12 @@ async def test_remove_of_a_live_player_detaches_its_protocols_and_wipes_its_queu
     assert mass.players.get_protocol(NATIVE_ID) is None
     assert protocol.player is None
     assert removed == [NATIVE_ID]
-    assert mass.player_queues.get(PLAYER_ID) is None
+    assert mass.player_queues.get(queue_id) is None
     _assert_player_wiped(mass)
+    assert mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is None
+    assert PLAYER_ID not in mass.config.get(CONF_PLAYER_QUEUE_IDS, {})
     assert _stored_protocols(mass) == []
-    assert await _get_queue_cache(mass, PLAYER_ID) == [None, None]
+    assert await _get_queue_cache(mass, queue_id) == [None, None]
 
 
 async def test_removed_protocol_that_is_not_attached_leaves_the_outputs_of_its_player(
