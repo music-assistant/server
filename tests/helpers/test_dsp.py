@@ -2,6 +2,7 @@
 
 import math
 
+import pytest
 from music_assistant_models.dsp import (
     AudioChannel,
     BalanceFilter,
@@ -23,16 +24,27 @@ from music_assistant_models.dsp import (
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
+from music_assistant.constants import CACHE_ATTR_LIBSOXR_PRESENT
+from music_assistant.helpers import dsp
 from music_assistant.helpers.dsp import (
     ComplexFilter,
     ComplexFilterInput,
     filter_to_ffmpeg_params,
 )
-from music_assistant.helpers.ffmpeg import get_ffmpeg_args
+from music_assistant.helpers.ffmpeg import get_ffmpeg_args, get_ffmpeg_resample_filter
 
 INPUT_FORMAT = AudioFormat(sample_rate=48000)
 MONO_INPUT_FORMAT = AudioFormat(sample_rate=48000, channels=1)
 IR_DIR = "/irs"
+SOXR = "aresample=resampler=soxr:precision=30"
+
+
+@pytest.fixture
+def libsoxr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the server resample as with an ffmpeg that has libsoxr."""
+    monkeypatch.setattr(
+        dsp, "get_global_cache_value", lambda key: key == CACHE_ATTR_LIBSOXR_PRESENT
+    )
 
 
 def test_gain_filter() -> None:
@@ -397,41 +409,67 @@ def test_compressor_knee_db_maps_to_linear_factor() -> None:
     assert f":knee={10 ** (18.0 / 20)}:" in soft_params[0]
 
 
+@pytest.mark.usefixtures("libsoxr")
 def test_convolution_filter() -> None:
     """Test that a convolution filter maps to an afir fragment pulling in the IR."""
     dsp_filter = ConvolutionFilter(enabled=True, ir_id="abc123")
     assert filter_to_ffmpeg_params(dsp_filter, INPUT_FORMAT, ir_dir=IR_DIR, irs={}) == [
         ComplexFilter(
             body="afir=irnorm=1",
-            inputs=[ComplexFilterInput(path="/irs/abc123.wav", filters="aresample=48000")],
+            inputs=[ComplexFilterInput(path="/irs/abc123.wav", filters=f"{SOXR}:osr=48000")],
         )
     ]
 
 
+@pytest.mark.usefixtures("libsoxr")
 def test_convolution_filter_with_gain() -> None:
     """Test that a non-zero convolution gain appends a trailing volume filter."""
     dsp_filter = ConvolutionFilter(enabled=True, ir_id="abc123", gain=3.0)
     assert filter_to_ffmpeg_params(dsp_filter, INPUT_FORMAT, ir_dir=IR_DIR, irs={}) == [
         ComplexFilter(
             body="afir=irnorm=1",
-            inputs=[ComplexFilterInput(path="/irs/abc123.wav", filters="aresample=48000")],
+            inputs=[ComplexFilterInput(path="/irs/abc123.wav", filters=f"{SOXR}:osr=48000")],
         ),
         "volume=3.0dB",
     ]
 
 
+@pytest.mark.usefixtures("libsoxr")
 def test_convolution_filter_convolves_a_faster_stream_at_its_ir_rate() -> None:
     """Test that a stream above the IR's rate is convolved at the IR's rate."""
     dsp_filter = ConvolutionFilter(enabled=True, ir_id="abc123")
     stream_format = AudioFormat(sample_rate=96000)
     irs = {"abc123": {"sample_rate": 48000}}
     assert filter_to_ffmpeg_params(dsp_filter, stream_format, ir_dir=IR_DIR, irs=irs) == [
-        "aresample=48000",
+        f"{SOXR}:osr=48000",
         ComplexFilter(
             body="afir=irnorm=1",
-            inputs=[ComplexFilterInput(path="/irs/abc123.wav", filters="aresample=48000")],
+            inputs=[ComplexFilterInput(path="/irs/abc123.wav", filters=f"{SOXR}:osr=48000")],
         ),
-        "aresample=96000",
+        f"{SOXR}:osr=96000",
+    ]
+
+
+@pytest.mark.parametrize("soxr_present", [True, False])
+def test_convolution_resamples_a_stream_as_the_rest_of_the_server_does(
+    monkeypatch: pytest.MonkeyPatch, soxr_present: bool
+) -> None:
+    """The stream goes to the IR's rate and back with the resampler of the output stage."""
+    monkeypatch.setattr(
+        dsp,
+        "get_global_cache_value",
+        lambda key: soxr_present and key == CACHE_ATTR_LIBSOXR_PRESENT,
+    )
+    dsp_filter = ConvolutionFilter(enabled=True, ir_id="abc123")
+    stream_format = AudioFormat(sample_rate=96000, bit_depth=32)
+    ir_format = AudioFormat(sample_rate=48000, bit_depth=32)
+    irs = {"abc123": {"sample_rate": 48000}}
+
+    params = filter_to_ffmpeg_params(dsp_filter, stream_format, ir_dir=IR_DIR, irs=irs)
+
+    assert [params[0], params[2]] == [
+        get_ffmpeg_resample_filter(stream_format, ir_format),
+        get_ffmpeg_resample_filter(ir_format, stream_format),
     ]
 
 

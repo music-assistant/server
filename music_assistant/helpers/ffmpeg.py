@@ -16,11 +16,15 @@ from typing import TYPE_CHECKING, Final, NoReturn
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
-from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
+from music_assistant_models.helpers import set_global_cache_values
 
-from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
+from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
+    MASS_USER_AGENT,
+    VERBOSE_LOG_LEVEL,
+)
 
-from .dsp import ComplexFilter, ComplexFilterInput
+from .dsp import ComplexFilter, ComplexFilterInput, get_resampler_filter
 from .json import json_loads
 from .process import AsyncProcess, check_output
 from .util import close_async_generator
@@ -30,7 +34,6 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger("ffmpeg")
 MINIMAL_FFMPEG_VERSION = 8
-CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
 # Maximum seconds to spend detecting the format of a source before it is decoded.
@@ -681,10 +684,7 @@ def get_ffmpeg_resample_filter(
         input_format.bit_depth > 16 and output_format.bit_depth == 16
     ):
         return None
-    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
-        resample_filter = "aresample=resampler=soxr:precision=30"
-    else:
-        resample_filter = "aresample=resampler=swr"
+    resample_filter = get_resampler_filter()
     if input_format.sample_rate != output_format.sample_rate:
         resample_filter += f":osr={output_format.sample_rate}"
     if output_format.bit_depth == 16 and input_format.bit_depth > 16:

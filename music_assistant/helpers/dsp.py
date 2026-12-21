@@ -23,8 +23,9 @@ from music_assistant_models.dsp import (
     ToneControlFilter,
     TransposeFilter,
 )
+from music_assistant_models.helpers import get_global_cache_value
 
-from music_assistant.constants import DSP_IR_ID_RE
+from music_assistant.constants import CACHE_ATTR_LIBSOXR_PRESENT, DSP_IR_ID_RE
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items.audio_format import AudioFormat
@@ -284,17 +285,24 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         # unity gain, which afir's deprecated gtype no longer does
         ir_input = ComplexFilterInput(
             path=os.path.join(ir_dir, f"{dsp_filter.ir_id}.wav"),
-            filters=f"aresample={conv_rate}",
+            filters=f"{get_resampler_filter()}:osr={conv_rate}",
         )
         if conv_rate != input_format.sample_rate:
-            filter_params.append(f"aresample={conv_rate}")
+            filter_params.append(f"{get_resampler_filter()}:osr={conv_rate}")
         filter_params.append(ComplexFilter(body="afir=irnorm=1", inputs=[ir_input]))
         if conv_rate != input_format.sample_rate:
-            filter_params.append(f"aresample={input_format.sample_rate}")
+            filter_params.append(f"{get_resampler_filter()}:osr={input_format.sample_rate}")
         if dsp_filter.gain != 0:
             filter_params.append(f"volume={dsp_filter.gain}dB")
 
     return filter_params
+
+
+def get_resampler_filter() -> str:
+    """Return the aresample filter of the resampler the server converts sample rates with."""
+    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
+        return "aresample=resampler=soxr:precision=30"
+    return "aresample=resampler=swr"
 
 
 def _pass_biquad_params(*, high_pass: bool, w_0: float, alpha: float, channels: str = "") -> str:

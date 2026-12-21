@@ -47,6 +47,7 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
     CONF_BACKGROUND_SCAN_CONCURRENCY,
     CONF_BIND_IP,
     CONF_BIND_PORT,
@@ -162,7 +163,6 @@ from music_assistant.helpers.audio import (
 )
 from music_assistant.helpers.ffmpeg import (
     CACHE_ATTR_FFMPEG_VERSION,
-    CACHE_ATTR_LIBSOXR_PRESENT,
     check_ffmpeg_version,
     get_ffmpeg_stream,
 )
