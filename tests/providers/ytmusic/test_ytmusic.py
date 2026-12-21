@@ -1100,7 +1100,7 @@ async def test_late_stream_does_not_overwrite_reconfigured_cookie(
 
 
 FAST_ARGS = {
-    "player_skip": ["webpage", "configs", "initial_data"],
+    "player_skip": ["webpage", "initial_data"],
     "fetch_pot": ["never"],
     "formats": ["missing_pot"],
 }
