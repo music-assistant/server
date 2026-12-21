@@ -1826,20 +1826,26 @@ async def test_pair_cancel_plays_the_joint_design_then_the_cross_feed(
     np.testing.assert_allclose(correction_taps(controller, off), [[1.0]])
 
 
-async def test_sound_changes_while_grouped_with_pair_cancel_on(
+async def test_pair_cancel_and_sound_change_while_grouped(
     controller: RoomCorrectionController, player: PlayerDouble
 ) -> None:
-    """Grouping refuses turning pair cancel on, not every later change of a result that has it."""
+    """Grouping stops only the preview: pair cancel is still offered and the design still changes."""
     controller.engine.pair_cancel = True  # type: ignore[union-attr]
     session = await start_session(controller)
     await measure_to_result(session)
-    await controller.design(session.session_id, options={PAIR_CANCEL: True})
     player.state.group_members = [PLAYER_ID, "player-2"]
+    assert session.result is not None
+    offered = PAIR_CANCEL in session.result.available_options
 
+    await controller.design(session.session_id, options={PAIR_CANCEL: True})
     data = await controller.design(session.session_id, sound=sound_setting(bass_db=1.5))
 
+    assert offered
     assert data.result is not None
-    assert data.result.design.sound.bass_db == 1.5
+    assert (data.result.design.options[PAIR_CANCEL], data.result.design.sound.bass_db) == (
+        True,
+        1.5,
+    )
 
 
 async def test_ending_a_pair_cancel_preview_removes_its_taps(
