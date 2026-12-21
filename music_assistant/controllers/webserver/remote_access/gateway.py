@@ -471,15 +471,16 @@ class WebRTCGateway:
         elif msg_type == "client-connected":
             session_id = message.get("sessionId")
             if session_id:
-                await self._create_session(session_id)
-                # Send session-ready with fresh ICE servers for the client
-                fresh_ice_servers = await self._get_fresh_ice_servers()
+                # Each peer needs its own lookup, but neither depends on the other.
+                async with asyncio.TaskGroup() as task_group:
+                    task_group.create_task(self._create_session(session_id))
+                    client_ice_servers = task_group.create_task(self._get_fresh_ice_servers())
                 if self._signaling_ws:
                     await self._signaling_ws.send_json(
                         {
                             "type": "session-ready",
                             "sessionId": session_id,
-                            "iceServers": fresh_ice_servers,
+                            "iceServers": client_ice_servers.result(),
                         }
                     )
         elif msg_type == "client-disconnected":
