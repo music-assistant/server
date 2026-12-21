@@ -1128,6 +1128,34 @@ async def test_server_stop_gives_the_volume_back_but_no_music(
     cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
 
 
+async def test_a_player_that_fails_to_be_put_back_at_a_stop_leaves_the_others_put_back(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unexpected error while one session ends at a stop is logged, the next one still ends."""
+    add_second_player(mass, player, monkeypatch)
+    sessions = [
+        controller.sessions[(await controller.start_session(player_id)).session_id]
+        for player_id in (PLAYER_ID, "player-2")
+    ]
+    end_session = controller._end_session
+
+    async def _end_failing(session: Any, *args: Any, **kwargs: Any) -> None:
+        if session.player_id == PLAYER_ID:
+            raise RuntimeError("player broke")
+        await end_session(session, *args, **kwargs)
+
+    monkeypatch.setattr(controller, "_end_session", _end_failing)
+
+    await controller.close()
+
+    assert sessions[1].state == SessionState.CANCELLED
+    assert "player broke" in caplog.text
+
+
 async def test_one_analysis_runs_at_a_time_on_the_whole_server(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
