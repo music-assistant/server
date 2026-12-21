@@ -329,7 +329,7 @@ def _analyze_recording(
     heard = _heard_channels(hits, spec, issues)
     if not heard:
         return _refused(spec, issues)
-    if hits[-1].arrival + MARKER_S * spec.fs > len(rec):
+    if _ends_early(rec, schedule, hits[-1]):
         # the recording ends before the schedule does
         issues.append(Issue("recording_hiccup", "repeat", detail={"samples": "too_few"}))
         return _refused(spec, issues, _marker_offset_s(hits, heard, spec.fs))
@@ -431,6 +431,21 @@ def _refused(
 ) -> SpotResult:
     """Return the result of a recording that measures no speaker."""
     return SpotResult({}, spec.fs, 0.0, issues, False, PilotGate(), marker_offset_s=marker_offset_s)
+
+
+def _ends_early(rec: FloatArray, schedule: Schedule, last: _MarkerHit) -> bool:
+    """Return True when `rec` stops before the last marker or before the last sweep's tail."""
+    spec = schedule.spec
+    # the quieter sweeps of the level check come after the last marker
+    end_n = max(
+        last.sched_n + MARKER_S * spec.fs,
+        *(
+            (e.start_s + sweep_duration(spec) + SWEEP_TAIL_S) * spec.fs
+            for e in schedule.events
+            if e.kind == "sweep"
+        ),
+    )
+    return last.arrival - last.sched_n + end_n > len(rec)
 
 
 def _marker_offset_s(hits: list[_MarkerHit], heard: list[str], fs: int) -> float:

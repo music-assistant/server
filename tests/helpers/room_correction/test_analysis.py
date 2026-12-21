@@ -259,6 +259,19 @@ def test_recording_that_ends_before_the_schedule_is_measured_again(
     assert result.marker_offset_s == pytest.approx(LEAD_S, abs=0.01)
 
 
+def test_recording_that_ends_in_the_last_quieter_sweep_is_measured_again(
+    seat_schedule: Schedule,
+) -> None:
+    """A recording cut in the quieter sweep after the last marker measures no speaker."""
+    last = max((e for e in seat_schedule.events if e.kind == "sweep"), key=lambda e: e.start_s)
+    cut_s = LEAD_S + last.start_s + float(sweep_time(seat_schedule.spec, 1000.0))
+
+    result = analyze_spot(_record(seat_schedule)[: int(cut_s * FS)], FS, seat_schedule)
+
+    assert ("recording_hiccup", "repeat") in {(i.code, i.severity) for i in result.issues}
+    assert result.channels == {}
+
+
 @pytest.mark.parametrize("broken", [np.nan, np.inf])
 def test_recording_with_a_broken_sample_is_measured_again(
     schedule: Schedule, broken: float
