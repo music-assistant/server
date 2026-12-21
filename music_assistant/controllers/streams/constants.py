@@ -326,13 +326,14 @@ def _get_default_buffer_size() -> str:
     # Unknown memory (0.0) picks the conservative Minimal default, unlike the
     # available-presets list which fails open — meets_memory_target() also fails open,
     # so the 0.0 case is handled explicitly here before consulting it.
+    # Return the plain string value: a config entry can't serialize the enum member.
     if TOTAL_SYSTEM_MEMORY_GB == 0.0:
-        return BufferSize.MINIMAL
+        return BufferSize.MINIMAL.value
     if meets_memory_target(TOTAL_SYSTEM_MEMORY_GB, MAXIMUM_MIN_RAM_GB):
-        return BufferSize.MAXIMUM
+        return BufferSize.MAXIMUM.value
     if meets_memory_target(TOTAL_SYSTEM_MEMORY_GB, BALANCED_MIN_RAM_GB):
-        return BufferSize.BALANCED
-    return BufferSize.MINIMAL
+        return BufferSize.BALANCED.value
+    return BufferSize.MINIMAL.value
 
 
 CONF_BUFFER_SIZE_DEFAULT: Final[str] = _get_default_buffer_size()

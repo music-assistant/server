@@ -3,6 +3,8 @@
 from unittest.mock import patch
 
 import pytest
+from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.controllers.streams import constants
 from music_assistant.controllers.streams.constants import BufferSize
@@ -57,3 +59,13 @@ def test_default_buffer_size(total_gb: float, expected: BufferSize) -> None:
     """The auto-selected default follows the same ~4GB/~8GB cutoffs as the available presets."""
     with patch.object(constants, "TOTAL_SYSTEM_MEMORY_GB", total_gb):
         assert constants._get_default_buffer_size() == expected
+
+
+@pytest.mark.parametrize("total_gb", [0.0, 2.0, 4.0, 16.0])
+def test_default_buffer_size_serializes(total_gb: float) -> None:
+    """The default is a plain string that a config entry can serialize."""
+    with patch.object(constants, "TOTAL_SYSTEM_MEMORY_GB", total_gb):
+        default = constants._get_default_buffer_size()
+    assert type(default) is str
+    entry = ConfigEntry(key="buffer_size", type=ConfigEntryType.STRING, default_value=default)
+    assert entry.to_dict()["default_value"] == default
