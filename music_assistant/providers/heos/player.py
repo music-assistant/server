@@ -260,6 +260,12 @@ class HeosPlayer(PlayerProtocol):
         """Handle PAUSE command on the player."""
         await self._device.pause()
 
+    async def can_restart_lost_stream(self) -> bool:
+        """Check the device source before restarting an MA URL stream."""
+        # HEOS reports play state and now-playing separately; the player state can lag a takeover.
+        await self._device.refresh_now_playing_media()
+        return self._device.now_playing_media.source_id == const.MUSIC_SOURCE_LOCAL_MUSIC
+
     async def next_track(self) -> None:
         """Handle NEXT_TRACK command on the player."""
         await self._device.play_next()

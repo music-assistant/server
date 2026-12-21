@@ -118,6 +118,30 @@ def test_external_source_now_playing_still_updates_media() -> None:
     assert protocol._attr_current_media.title == "External Track"
 
 
+@pytest.mark.parametrize(
+    ("source_id", "can_restart"),
+    [
+        (heos_const.MUSIC_SOURCE_SPOTIFY, False),
+        (heos_const.MUSIC_SOURCE_LOCAL_MUSIC, True),
+    ],
+    ids=["spotify", "local_stream"],
+)
+async def test_lost_stream_recovery_reads_the_current_heos_source(
+    source_id: int, can_restart: bool
+) -> None:
+    """A fresh source reply overrides the local stream cached before a Spotify takeover."""
+    device_media = _url_stream_now_playing()
+    protocol = _make_player(device_media)
+    device = cast("MagicMock", protocol._device)
+
+    async def refresh_now_playing_media() -> None:
+        device_media.source_id = source_id
+
+    device.refresh_now_playing_media = AsyncMock(side_effect=refresh_now_playing_media)
+
+    assert await protocol.can_restart_lost_stream() is can_restart
+
+
 def test_external_source_is_ignored_during_ma_playback_transition() -> None:
     """Suppress external-source media updates while MA playback is starting."""
     protocol = _make_player(_external_now_playing(None))

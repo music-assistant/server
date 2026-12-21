@@ -442,11 +442,16 @@ class QueueStreamRequests:
         if self._stream_reopened(queue_id, session_id, player_id):
             return
         protocol = self.mass.players.get_output_protocol(player_id)
-        if protocol is not None and protocol.needs_poll:
-            # a player without state events may have been stopped at the device since its
-            # last poll
+        if protocol is not None:
             try:
-                await protocol.poll()
+                if protocol.needs_poll:
+                    # A player without state events may have been stopped since its last poll.
+                    await protocol.poll()
+                    await asyncio.sleep(LOST_STREAM_POLL_SETTLE)
+                    if self._stream_reopened(queue_id, session_id, player_id):
+                        return
+                if not await protocol.can_restart_lost_stream():
+                    return
             except PlayerUnavailableError:
                 self.streams.logger.debug(
                     "Not restarting the lost stream of %s: it is unavailable",
@@ -455,13 +460,12 @@ class QueueStreamRequests:
                 return
             except Exception as err:
                 self.streams.logger.warning(
-                    "Not restarting the lost stream of %s: polling it failed: %s",
+                    "Not restarting the lost stream of %s: checking playback failed: %s",
                     protocol.display_name,
                     err,
                     exc_info=err if self.streams.logger.isEnabledFor(10) else None,
                 )
                 return
-            await asyncio.sleep(LOST_STREAM_POLL_SETTLE)
             if self._stream_reopened(queue_id, session_id, player_id):
                 return
         self.mass.player_queues.restart_lost_flow_stream(
