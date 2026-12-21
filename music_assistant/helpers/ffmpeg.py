@@ -59,11 +59,18 @@ _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
 # so every input we open has to bring its own copy.
 _INPUT_READ_ARGS: Final[list[str]] = [
     "-protocol_whitelist",
-    "file,hls,http,https,tcp,tls,crypto,pipe,data,fd,rtp,udp,concat",
+    "file,hls,http,https,tcp,tls,crypto,pipe,data,fd,rtp,udp",
     "-probesize",
     "8096",
     "-analyzeduration",
     "500000",  # 0.5 seconds should be enough to detect the format
+]
+# A URL input stays on the network: whatever it points ffmpeg at next (a playlist entry,
+# a segment) can not open a local file or descriptor.
+_URL_INPUT_READ_ARGS: Final[list[str]] = [
+    "-protocol_whitelist",
+    "hls,http,https,tcp,tls,crypto,data,rtp,udp",
+    *_INPUT_READ_ARGS[2:],
 ]
 
 # Regex patterns to extract audio format details from ffmpeg's stderr output.
@@ -709,7 +716,7 @@ def get_ffmpeg_args(  # noqa: PLR0915
     ]
     # collect args for the main input, mirroring how _build_filtergraph_args opens the
     # extra inputs: the read args lead the group so the caller can still override them
-    input_args = [*_INPUT_READ_ARGS, *extra_input_args]
+    input_args = [*_input_read_args(input_path), *extra_input_args]
     input_args += tls_verify_args(input_path, verify_ssl)
     input_args += user_agent_args(input_path, extra_input_args)
     if "-f" not in extra_input_args:
@@ -1125,7 +1132,12 @@ def _build_filtergraph_args(
         flush_pending()
         source_labels: list[str] = []
         for extra_input in item.inputs:
-            input_args += [*_INPUT_READ_ARGS, *extra_input.input_args, "-i", extra_input.path]
+            input_args += [
+                *_input_read_args(extra_input.path),
+                *extra_input.input_args,
+                "-i",
+                extra_input.path,
+            ]
             source = f"{next_input}:a"
             next_input += 1
             if extra_input.filters:
@@ -1211,6 +1223,11 @@ def _mask_log_word(match: re.Match[str]) -> str:
     if word[0] in "'\"":
         return f"{word[0]}{_mask_source(word[1:-1])}{word[0]}"
     return _mask_source(word)
+
+
+def _input_read_args(input_path: str) -> list[str]:
+    """Return the read args ffmpeg opens the given input with."""
+    return _URL_INPUT_READ_ARGS if "://" in input_path else _INPUT_READ_ARGS
 
 
 def _sets_user_agent(input_args: Sequence[str]) -> bool:
