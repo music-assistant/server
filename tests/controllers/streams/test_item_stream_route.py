@@ -103,7 +103,7 @@ async def test_a_player_that_seeks_on_any_accept_ranges_gets_no_accept_ranges(
     rig: SingleItemRig,
 ) -> None:
     """A player that would seek on `Accept-Ranges: none` gets its stream without the header."""
-    rig.player.seeks_on_accept_ranges = True
+    rig.player.omit_accept_ranges_header = True
 
     resp, body = await rig.fetch()
 

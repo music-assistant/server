@@ -74,7 +74,7 @@ async def test_announcement_is_served_with_the_content_length_of_the_output_that
     """An announcement for the player is served as its rendering protocol expects."""
     await _playing_through_dlna(scenario)
 
-    fixed_content_length = scenario.mass.streams._announcement_requires_content_length(
+    protocol = scenario.mass.streams._announcement_protocol(
         PLAYER_ID,
         {
             "announcement_url": "",
@@ -84,4 +84,5 @@ async def test_announcement_is_served_with_the_content_length_of_the_output_that
         },
     )
 
-    assert fixed_content_length is True
+    assert protocol is not None
+    assert protocol.requires_content_length is True

@@ -320,7 +320,7 @@ class SingleItemRig:
             group_members=[],
             fetches_files=True,
             requires_complete_files=False,
-            seeks_on_accept_ranges=False,
+            omit_accept_ranges_header=False,
         )
         self.player.get_supported_sample_rates.return_value = [(44100, 16), (48000, 24)]
         # the pacing arguments of every encode that was started
@@ -580,7 +580,7 @@ class CrossfadeQueueRig:
             group_members=[],
             fetches_files=True,
             requires_complete_files=False,
-            seeks_on_accept_ranges=False,
+            omit_accept_ranges_header=False,
             supported_features={PlayerFeature.GAPLESS_PLAYBACK},
         )
 
@@ -931,7 +931,7 @@ def single_item_handler_stopping_early(
             )
         )
         protocol.requires_content_length = False
-        protocol.seeks_on_accept_ranges = False
+        protocol.omit_accept_ranges_header = False
         controller._update_audio_processing_context = MagicMock()
 
         def _capture_ffmpeg_args(**kwargs: Any) -> None:
@@ -981,7 +981,7 @@ def flow_handler_stopping_at_encode(
     mass.config.get_protocol_value.return_value = "disabled"
     protocol = MagicMock(protocol_id="player-1", display_name="Player", group_members=[])
     protocol.requires_content_length = False
-    protocol.seeks_on_accept_ranges = False
+    protocol.omit_accept_ranges_header = False
     mass.players.get_output_protocol.return_value = protocol
 
     audio = MagicMock()
@@ -1102,7 +1102,7 @@ def native_handler_stopping_at_output_plan(
     protocol.group_members = group_members
     protocol.supported_features = set()
     protocol.requires_content_length = False
-    protocol.seeks_on_accept_ranges = False
+    protocol.omit_accept_ranges_header = False
     mass.players.get_output_protocol.return_value = protocol
     # the queue's player is no group that shares one stream with its members
     mass.players.get_player.return_value.own_protocol.get_shared_stream.return_value = None
@@ -1152,7 +1152,7 @@ def serve_flac_as_hls(ctrl: Any, player: MagicMock) -> None:
     player.output_codec_for.return_value = ContentType.FLAC
     player.flow_mode = False
     player.requires_content_length = False
-    player.seeks_on_accept_ranges = False
+    player.omit_accept_ranges_header = False
     ctrl._hls_streams = KeptStreams()
     ctrl._live_hls_streams = KeptStreams()
 

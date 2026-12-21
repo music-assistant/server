@@ -1169,8 +1169,11 @@ class StreamsController(CoreController):
         fmt = request.match_info["fmt"]
         audio_format = AudioFormat(content_type=ContentType.try_parse(fmt))
 
-        fixed_content_length = self._announcement_requires_content_length(player_id, announce_data)
-        headers = stream_headers(self._announcement_protocol(player_id, announce_data) or player)
+        announce_player = self._announcement_protocol(player_id, announce_data)
+        fixed_content_length = (
+            announce_player is not None and announce_player.requires_content_length
+        )
+        headers = stream_headers(announce_player or player)
 
         # return early if this is not a GET request:
         # players often probe the url with a HEAD request before fetching it and
@@ -3477,22 +3480,6 @@ class StreamsController(CoreController):
             ),
             alters_audio=queue_item.streamdetails.fade_in,
         )
-
-    def _announcement_requires_content_length(
-        self, player_id: str, announce_data: AnnounceData
-    ) -> bool:
-        """
-        Return whether an announcement stream must be served with a fixed content length.
-
-        Announcement urls are registered under the id of the player, but the stream
-        may be fetched by one of its protocols; the protocol that performs the fetch
-        tells whether it needs one.
-
-        :param player_id: The id the announcement url is registered under.
-        :param announce_data: The data of the announcement.
-        """
-        announce_player = self._announcement_protocol(player_id, announce_data)
-        return announce_player is not None and announce_player.requires_content_length
 
     def _announcement_protocol(
         self, player_id: str, announce_data: AnnounceData

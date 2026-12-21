@@ -237,7 +237,7 @@ def stream_headers(player: PlayerProtocol) -> dict[str, str]:
 
     :param player: The protocol that renders the stream.
     """
-    if player.seeks_on_accept_ranges:
+    if player.omit_accept_ranges_header:
         return {k: v for k, v in DEFAULT_STREAM_HEADERS.items() if k != "Accept-Ranges"}
     return DEFAULT_STREAM_HEADERS
 

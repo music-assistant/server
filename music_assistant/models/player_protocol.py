@@ -405,13 +405,8 @@ class PlayerProtocol(ABC):
         return True
 
     @property
-    def seeks_on_accept_ranges(self) -> bool:
-        """
-        Return if the player takes any Accept-Ranges header as a sign it can seek in a stream.
-
-        Set this for a player that also seeks on `Accept-Ranges: none`. A stream without a
-        length goes out to it without the header, so it reads the stream from start to end.
-        """
+    def omit_accept_ranges_header(self) -> bool:
+        """Return whether to omit `Accept-Ranges: none` on non-seekable streams."""
         return False
 
     @property
