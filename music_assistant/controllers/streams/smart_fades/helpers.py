@@ -78,7 +78,7 @@ def detect_effective_audio_end(
     )
 
 
-def local_bpm(beats: npt.NDArray[np.float32], fallback_bpm: float) -> float:
+def local_bpm(beats: npt.NDArray[np.float64], fallback_bpm: float) -> float:
     """
     Return the tempo of the beat grid in a window of a track.
 
@@ -127,11 +127,11 @@ def local_bpm(beats: npt.NDArray[np.float32], fallback_bpm: float) -> float:
 
 
 def extrapolate_downbeats(
-    downbeats: npt.NDArray[np.float32],
+    downbeats: npt.NDArray[np.float64],
     buffer_size: float = SMART_CROSSFADE_DURATION,
     bpm: float | None = None,
     beats_per_bar: int = 4,
-) -> npt.NDArray[np.float32]:
+) -> npt.NDArray[np.float64]:
     """
     Extrapolate downbeats based on actual intervals when detection is incomplete.
 
@@ -173,7 +173,7 @@ def extrapolate_downbeats(
                 current_pos += interval
 
             if extrapolated:
-                return np.concatenate([downbeats, np.array(extrapolated, dtype=np.float32)])
+                return np.concatenate([downbeats, np.array(extrapolated, dtype=np.float64)])
 
             return downbeats
         # else: interval doesn't match BPM, fall through to return original
@@ -206,7 +206,7 @@ def extrapolate_downbeats(
         current_pos += median_interval
 
     if extrapolated:
-        return np.concatenate([downbeats, np.array(extrapolated, dtype=np.float32)])
+        return np.concatenate([downbeats, np.array(extrapolated, dtype=np.float64)])
 
     return downbeats
 
@@ -214,7 +214,7 @@ def extrapolate_downbeats(
 def compute_gradual_tempo_steps(
     start_ratio: float,
     end_ratio: float,
-    downbeats: npt.NDArray[np.float32],
+    downbeats: npt.NDArray[np.float64],
     max_step_pct: float = 0.005,
 ) -> list[tuple[float, float]]:
     """
@@ -281,7 +281,7 @@ def generate_synthetic_timestamps(
     bpm: float,
     n_min: int = 4,
     beats_per_bar: int = 4,
-) -> npt.NDArray[np.float32]:
+) -> npt.NDArray[np.float64]:
     """
     Generate evenly-spaced synthetic timing points for gradual stretch.
 
@@ -297,7 +297,7 @@ def generate_synthetic_timestamps(
 
     bar_duration = beats_per_bar * (60.0 / bpm)
     n_points = max(n_min, int(stretch_duration / bar_duration))
-    return np.linspace(0, stretch_duration, n_points, dtype=np.float32)
+    return np.linspace(0, stretch_duration, n_points, dtype=np.float64)
 
 
 def sustained_energy_floor(rms_energy: npt.NDArray[np.float32]) -> float:
@@ -404,7 +404,7 @@ def detect_rise_point(
 def detect_groove_entry(
     rms_energy: npt.NDArray[np.float32] | list[float] | None,
     track_duration: float | None,
-    downbeats: npt.NDArray[np.float32],
+    downbeats: npt.NDArray[np.float32 | np.float64],
     k_sigma: float = 1.5,
 ) -> float:
     """

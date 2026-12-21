@@ -680,7 +680,7 @@ class CandidateFactory:
         ctx = self._ctx
         anchor = anchor_s if anchor_s is not None else ctx.default_anchor
         effective_end, fadeout_trim = self._tail_end(min(anchor, ctx.audio_end))
-        protective = np.asarray(ctx.protective_downbeats, dtype=np.float32)
+        protective = np.asarray(ctx.protective_downbeats, dtype=np.float64)
         return _AnchoredTail(
             effective_end=effective_end,
             fadeout_trim=fadeout_trim,
@@ -704,8 +704,8 @@ class CandidateFactory:
         """Choose where the incoming track enters, aligned to its beat grid."""
 
         def calculate_beat_positions(
-            fade_out_beats: npt.NDArray[np.float32],
-            fade_in_beats: npt.NDArray[np.float32],
+            fade_out_beats: npt.NDArray[np.float64],
+            fade_in_beats: npt.NDArray[np.float64],
             num_beats: int,
         ) -> float | None:
             """Calculate start positions from beat arrays."""
@@ -1200,7 +1200,7 @@ class CandidateFactory:
         """Whether a buffer-local position sits within tolerance of an outgoing downbeat."""
         import numpy as np  # noqa: PLC0415
 
-        downbeats = np.asarray(self._ctx.protective_downbeats, dtype=np.float32)
+        downbeats = np.asarray(self._ctx.protective_downbeats, dtype=np.float64)
         return bool(len(downbeats) and np.min(np.abs(downbeats - position)) <= tolerance)
 
 
@@ -1210,9 +1210,9 @@ class _AnchoredTail:
 
     effective_end: float
     fadeout_trim: FadeOutTrim | None
-    beats: npt.NDArray[np.float32]
-    downbeats: npt.NDArray[np.float32]
-    extrapolated_downbeats: npt.NDArray[np.float32]
+    beats: npt.NDArray[np.float64]
+    downbeats: npt.NDArray[np.float64]
+    extrapolated_downbeats: npt.NDArray[np.float64]
 
 
 def _vocal_duties(ctx: TransitionContext) -> tuple[float, float] | None:
