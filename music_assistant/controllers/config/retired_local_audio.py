@@ -12,8 +12,6 @@ Unlike the `settings.json` migrations in `migrations.py`, answering that questio
 library and cache databases, so this runs from `MusicAssistant.start()` once the core
 controllers are up - and before the providers load, so the tombstone never gets the chance
 to record an INCOMPATIBLE status.
-
-TODO: remove after 2.11 release
 """
 
 from __future__ import annotations
