@@ -14,9 +14,11 @@ import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+from music_assistant.controllers.streams.smart_fades.bands import has_drum_pulse
 from music_assistant.controllers.streams.smart_fades.helpers import CLASH_AFFINITY, camelot_affinity
 from music_assistant.controllers.streams.smart_fades.models import (
     DRESSED_STYLES,
+    BandProfile,
     TransitionPlan,
     TransitionStyle,
     TransitionTier,
@@ -34,7 +36,7 @@ from .candidates import (
     _choose_fadeout_curve,
     _covered_seconds,
 )
-from .context import TransitionContext
+from .context import _LOW_ANCHOR_BAR_FRACTION, TransitionContext
 
 # Ambition ordering of the transition tiers, most ambitious first
 _TIER_ORDER: tuple[TransitionTier, ...] = (
@@ -47,6 +49,13 @@ _TIER_ORDER: tuple[TransitionTier, ...] = (
 # bars can outweigh that step, while a brief pickup still fits in the fade.
 _BLEND_CLASH_BARS = 4
 _BLEND_PENALTY_PER_BAR = 6.0
+# Allow two bars for a pickup or a tail, but require one consistent drum
+# part across the rest of the phrase. Fractions are of each bar's power.
+PHRASE_BARS = 8
+_DRUM_BARS = 6
+DRUM_BASS_FRACTION = 0.75
+_DRUM_HIGH_FRACTION = 0.005
+PROMINENT_MID_FRACTION = 0.25
 _SEGUE_CLASH_BARS = 2
 _SEGUE_PENALTY_PER_BAR = 4.0
 _FILTER_CLASH_BARS = 0.5
@@ -294,6 +303,94 @@ def default_policies() -> tuple[Policy, ...]:
     )
 
 
+def aligned_blend_bars(
+    ctx: TransitionContext, plan: TransitionPlan, bar: float
+) -> list[tuple[BandProfile, slice]]:
+    """Locate the eight bars on both grids in playback time, or return no match."""
+    import numpy as np  # noqa: PLC0415
+
+    ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
+    start = ctx.buffer_offset + plan.outgoing_end - plan.crossfade_duration * ratio
+    tolerance = (60.0 / max(ctx.outgoing.bpm * ratio, ctx.incoming.bpm)) / 8
+    offsets = np.arange(PHRASE_BARS) * bar
+    outgoing_grid = None
+    spans = []
+    for profile, position, speed in (
+        (ctx.outgoing_profile, start, ratio),
+        (ctx.incoming_profile, plan.fadein_trim_start or 0.0, 1.0),
+    ):
+        if profile is None:
+            return []
+        first = profile.bar_starts.searchsorted(position - tolerance * speed)
+        span = slice(first, first + PHRASE_BARS)
+        starts = (profile.bar_starts[span] - position) / speed
+        if (
+            len(starts) != PHRASE_BARS
+            or np.any(np.abs(starts - offsets) > tolerance)
+            or (outgoing_grid is not None and np.any(np.abs(starts - outgoing_grid) > tolerance))
+        ):
+            return []
+        outgoing_grid = starts
+        spans.append((profile, span))
+    return spans
+
+
+def _drum_blend(candidate: Candidate, ctx: TransitionContext, ratio: float) -> bool:
+    """Check for a steady drum part before shortening a mix for key alone."""
+    plan = candidate.plan
+    cue = plan.fadein_trim_start or 0.0
+    duration = plan.crossfade_duration
+    bar = ctx.incoming.beats_per_bar * 60.0 / ctx.incoming.bpm
+    if (
+        candidate.spec.bars != PHRASE_BARS
+        or ctx.cross_meter
+        or not ctx.vocal_collision_reliable
+        or not ctx.vocal_in_scoring
+        or not ctx.vocal_out_scoring
+        or candidate.metrics.collision_seconds
+        or abs(duration - PHRASE_BARS * bar) > bar / 2
+        or _covered_seconds(ctx.vocal_in_scoring.windows, cue, cue + duration)
+    ):
+        return False
+    spans = aligned_blend_bars(ctx, plan, bar)
+    if not spans:
+        return False
+    start = plan.outgoing_end - duration * ratio
+    drums = []
+    for profile, span in spans:
+        power = profile.total_power[span]
+        low = profile.bar_power["low"][span]
+        active = profile.active[span]
+        # Allow a closing accent as the next song fades in. After the
+        # first bar hold the mids to half the usual limit on both decks.
+        mid = profile.bar_power["mid"][span]
+        if (active & (mid >= PROMINENT_MID_FRACTION * power)).any() or (
+            active[1:] & (mid[1:] >= PROMINENT_MID_FRACTION / 2 * power[1:])
+        ).any():
+            return False
+        kicks = active & (low >= _LOW_ANCHOR_BAR_FRACTION * profile.reference["low"])
+        if kicks.sum() < _DRUM_BARS:
+            return False
+        hats = profile.bar_power["high"][span] >= _DRUM_HIGH_FRACTION * power
+        drums.append((kicks & hats & (low >= DRUM_BASS_FRACTION * power)).sum() >= _DRUM_BARS)
+
+    outro, intro = drums
+    if intro and has_drum_pulse(
+        ctx.incoming.analysis, cue, cue + duration, 60.0 / ctx.incoming.bpm
+    ):
+        return True
+    return (
+        bool(outro)
+        and not _covered_seconds(ctx.vocal_out_scoring.windows, start, plan.outgoing_end)
+        and has_drum_pulse(
+            ctx.outgoing.analysis,
+            ctx.buffer_offset + start,
+            ctx.buffer_offset + plan.outgoing_end,
+            60.0 / ctx.outgoing.bpm,
+        )
+    )
+
+
 def overlap_penalty(candidate: Candidate, ctx: TransitionContext, rise: float) -> float:
     """Weigh lost phrases and crowded overlaps against length within the winning style."""
     plan = candidate.plan
@@ -314,7 +411,8 @@ def overlap_penalty(candidate: Candidate, ctx: TransitionContext, rise: float) -
             loud_bars = ((duration - head) * ratio - tail) / bar
             if plan.style is TransitionStyle.SEGUE:
                 return _SEGUE_PENALTY_PER_BAR * max(0.0, loud_bars - _SEGUE_CLASH_BARS)
-            penalty = _BLEND_PENALTY_PER_BAR * max(0.0, loud_bars - _BLEND_CLASH_BARS)
+            if loud_bars > _BLEND_CLASH_BARS and not _drum_blend(candidate, ctx, ratio):
+                penalty = _BLEND_PENALTY_PER_BAR * (loud_bars - _BLEND_CLASH_BARS)
     elif plan.style is TransitionStyle.FILTER_OUT:
         penalty = _FILTER_PENALTY_PER_BAR * max(
             0.0, candidate.metrics.rhythm_clash_bars - _FILTER_CLASH_BARS

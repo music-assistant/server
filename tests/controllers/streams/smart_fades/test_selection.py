@@ -539,6 +539,83 @@ class TestOverlapChoice:
             long if change in ("none", "staggered") else short
         )
 
+    @pytest.mark.parametrize(
+        ("change", "keep"),
+        [
+            ("intro", True),
+            ("outro", True),
+            ("sustained", False),
+            ("offbeat", False),
+            ("break", False),
+            ("coarse", False),
+            ("phrase", False),
+            ("no_hats", False),
+            ("lead", False),
+            ("voice", False),
+            ("unreliable", False),
+            ("drift", False),
+            ("no_profile", False),
+            ("trim", False),
+        ],
+    )
+    def test_tempo_blend_over_a_drum_part(self, change: str, keep: bool) -> None:
+        """Only waive the key cost for a clear beat in the actual, speed-adjusted overlap."""
+        ratio = 1.04
+        times = np.arange(1800) * 240.0 / 1800
+        kick = 0.6 + 0.35 * np.cos(2 * np.pi * times / 0.5)
+        tail = 0.6 + 0.35 * np.cos(2 * np.pi * times / (0.5 * ratio))
+        # The last eight outgoing bars span 16.64 seconds of source time.
+        # Taking 16 seconds instead misses the first downbeat by more than a beat.
+        outgoing = analysis_with_bands(
+            tail,
+            tail * 0.2 if change == "outro" else 0.45,
+            tail * 0.15,
+            0.1,
+            bpm=120 / ratio,
+            key="C",
+        )
+        mid = kick * 0.15
+        if change == "offbeat":
+            mid = (1.2 - kick) * 0.15
+        if change in ("lead", "phrase"):
+            mid[(times >= 6) & (times < 8)] = 0.8 if change == "lead" else 0.32
+        incoming = analysis_with_bands(
+            0.6 if change == "sustained" else kick,
+            0.45 if change == "outro" else kick * 0.2,
+            mid,
+            0.0 if change == "no_hats" else 0.1,
+            duration=600 if change == "coarse" else 240,
+            key="F#",
+        )
+        profile = build_band_profile(incoming)
+        assert profile is not None
+        if change == "drift":
+            profile.bar_starts[5:] += 0.2
+        if change == "break":
+            profile.active[3:6] = False
+        ctx = _overlap_context()
+        ctx = dataclasses.replace(
+            ctx,
+            outgoing=dataclasses.replace(ctx.outgoing, analysis=outgoing, bpm=120 / ratio),
+            incoming=dataclasses.replace(ctx.incoming, analysis=incoming),
+            buffer_offset=195.0,
+            outgoing_profile=build_band_profile(outgoing),
+            incoming_profile=None if change == "no_profile" else profile,
+            kick_out=((20.0, 45.0),),
+            kick_in=((0.0, 20.0),),
+            vocal_out_scoring=VocalMask([]),
+            vocal_in_scoring=VocalMask([(3.0, 6.0)] if change == "voice" else []),
+            vocal_collision_reliable=change != "unreliable",
+        )
+        ramp = TempoPlan([(0.0, 1.0), (12.0, ratio)])
+        end = 115 * 2 * ratio - ctx.buffer_offset
+        long = build_test_candidate(
+            duration=16.0, fade_end=end, trim=5.0 if change == "trim" else 0.0
+        )
+        short = build_test_candidate(duration=8.0, fade_end=end, bars=4)
+        long.plan.tempo_plan = short.plan.tempo_plan = ramp
+        assert _pick(ctx, long, short).candidate is (long if keep else short)
+
     def test_a_sparse_bass_intro_can_still_carry_a_clashing_phrase(self) -> None:
         """A prominent bar in the middle of the intro needs room even when both kicks match."""
         times = np.arange(1800) * 240.0 / 1800

@@ -9,6 +9,7 @@ cross-track-comparable quantity the stored data supports.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from music_assistant.controllers.streams.smart_fades.models import BAND_RMS_BANDS, BandProfile
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
 # bars quieter than 1/16th of the track's p95 power carry no usable signal
 _ACTIVE_FLOOR_FRACTION = 0.0625
+_MIN_BASS_PULSE = 0.2
 
 
 def build_band_profile(analysis: AudioAnalysisData) -> BandProfile | None:
@@ -72,6 +74,30 @@ def build_band_profile(analysis: AudioAnalysisData) -> BandProfile | None:
         total_power=total,
         active=active,
         reference=reference,
+    )
+
+
+def has_drum_pulse(analysis: AudioAnalysisData, start: float, end: float, beat: float) -> bool:
+    """Check for a kick whose bass and attack recur together at the beat rate."""
+    import numpy as np  # noqa: PLC0415
+
+    low, body, mid = analysis.band_rms_low, analysis.band_rms_low_mid, analysis.band_rms_mid
+    if not low or not body or not mid or not analysis.duration:
+        return False
+    step = analysis.duration / len(low)
+    if step >= beat / 2:
+        # Fewer than two samples per beat cannot resolve the pulse.
+        return False
+    if start < 0 or end > analysis.duration or start >= end:
+        return False
+    span = slice(math.ceil(start / step), math.ceil(end / step))
+    power = np.square([low[span], body[span], mid[span]])
+    # Fold power onto one beat. A sustained note cancels around the circle.
+    # A kick reinforces one phase across bands, unlike an offbeat bassline.
+    phase = np.arange(power.shape[1]) * (2j * np.pi * step / beat)
+    bass, *attack = power @ np.exp(phase)
+    return bool(abs(bass) > _MIN_BASS_PULSE * power[0].sum()) and all(
+        (part * bass.conjugate()).real > 0 for part in attack
     )
 
 

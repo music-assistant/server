@@ -40,10 +40,14 @@ from music_assistant.controllers.streams.smart_fades.vocal import SHORT_FADE_SEC
 from .candidates import Candidate, CandidateFactory, _both_decks_kick, _covered_seconds, _quiet_over
 from .context import TransitionContext
 from .policies import (
+    DRUM_BASS_FRACTION,
+    PHRASE_BARS,
+    PROMINENT_MID_FRACTION,
     VOCAL_PICKUP_SECONDS,
     Policy,
     Verdict,
     VocalTruncationPolicy,
+    aligned_blend_bars,
     overlap_penalty,
     skipped_opening_vocals,
 )
@@ -59,8 +63,6 @@ _PAUSE_FRACTION = 10 ** (-12 / 20)
 # An eight-bar exception to the key clash penalty needs a bass-led rhythm
 # on both decks, a clear drum part in every bar and no prominent lead.
 _BASS_LED_FRACTION = 0.5
-_DRUM_BASS_FRACTION = 0.75
-_PROMINENT_MID_FRACTION = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,41 +414,22 @@ def _keep_instrumental_overlap(
         )
 
     bars = winner.spec.bars
-    if bars != 8 or not _both_decks_kick(ctx, plan):
+    if bars != PHRASE_BARS or not _both_decks_kick(ctx, plan):
         return False
 
     import numpy as np  # noqa: PLC0415
 
-    # Check each pair of bars as it will play. Averaging a whole intro can
-    # hide a lead phrase or a beat grid that drifts away from the other deck.
-    offsets = np.arange(bars) * (duration / bars)
     bass = np.zeros(bars, dtype=bool)
-    tolerance = (60.0 / max(ctx.outgoing.bpm, ctx.incoming.bpm)) / 8
-    outgoing_grid = None
-    for profile, position in (
-        (ctx.outgoing_profile, ctx.buffer_offset + start),
-        (ctx.incoming_profile, cue),
-    ):
-        if profile is None:
+    for profile, span in aligned_blend_bars(ctx, plan, duration / bars):
+        if not profile.active[span].all():
             return False
-        first = profile.bar_starts.searchsorted(position - tolerance)
-        span = slice(first, first + bars)
-        starts = profile.bar_starts[span] - position
-        if (
-            len(starts) != bars
-            or not profile.active[span].all()
-            or np.any(np.abs(starts - offsets) > tolerance)
-            or (outgoing_grid is not None and np.any(np.abs(starts - outgoing_grid) > tolerance))
-        ):
-            return False
-        outgoing_grid = starts
         power = profile.total_power[span]
         low = profile.bar_power["low"][span] / power
         if low.mean() < _BASS_LED_FRACTION or np.any(
-            profile.bar_power["mid"][span] >= _PROMINENT_MID_FRACTION * power
+            profile.bar_power["mid"][span] >= PROMINENT_MID_FRACTION * power
         ):
             return False
-        bass |= low >= _DRUM_BASS_FRACTION
+        bass |= low >= DRUM_BASS_FRACTION
     return bool(bass.all())
 
 
