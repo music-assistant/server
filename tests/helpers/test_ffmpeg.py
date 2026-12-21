@@ -2102,8 +2102,9 @@ async def test_probe_audio_stream_opens_the_input_like_the_decoder(
         codec=ContentType.FLAC, sample_rate=96000, bit_depth=24, channels=2
     )
     assert proc.args[0] == "ffprobe"
-    read_args_start = proc.args.index(_INPUT_READ_ARGS[0])
-    assert proc.args[read_args_start : read_args_start + len(_INPUT_READ_ARGS)] == _INPUT_READ_ARGS
+    read_args_start = proc.args.index(_URL_INPUT_READ_ARGS[0])
+    read_args_end = read_args_start + len(_URL_INPUT_READ_ARGS)
+    assert proc.args[read_args_start:read_args_end] == _URL_INPUT_READ_ARGS
     assert proc.args.index("-user_agent") < proc.args.index("-i")
     # the source's own user agent replaces ours
     assert _user_agents(proc.args) == ["test"]

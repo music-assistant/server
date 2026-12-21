@@ -57,20 +57,23 @@ _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
 # so every input we open has to bring its own copy.
-_INPUT_READ_ARGS: Final[list[str]] = [
-    "-protocol_whitelist",
-    "file,hls,http,https,tcp,tls,crypto,pipe,data,fd,rtp,udp",
+_STREAM_PROTOCOLS: Final = "hls,http,https,tcp,tls,crypto,data,rtp,udp"
+_PROBE_ARGS: Final[list[str]] = [
     "-probesize",
     "8096",
     "-analyzeduration",
     "500000",  # 0.5 seconds should be enough to detect the format
 ]
-# An input with a URL scheme stays on the network: whatever it points ffmpeg at next (a
-# playlist entry, a segment) can not open a local file or descriptor.
+_INPUT_READ_ARGS: Final[list[str]] = [
+    "-protocol_whitelist",
+    f"{_STREAM_PROTOCOLS},file,pipe,fd",
+    *_PROBE_ARGS,
+]
+# URL inputs and their playlist entries must not open local files or descriptors.
 _URL_INPUT_READ_ARGS: Final[list[str]] = [
     "-protocol_whitelist",
-    "hls,http,https,tcp,tls,crypto,data,rtp,udp",
-    *_INPUT_READ_ARGS[2:],
+    _STREAM_PROTOCOLS,
+    *_PROBE_ARGS,
 ]
 
 # Regex patterns to extract audio format details from ffmpeg's stderr output.
@@ -475,7 +478,7 @@ async def probe_audio_stream(
         "-hide_banner",
         "-loglevel",
         "error",
-        *_INPUT_READ_ARGS,
+        *_input_read_args(input_path),
         *extra_input_args,
         *tls_verify_args(input_path, verify_ssl),
         *user_agent_args(input_path, extra_input_args),

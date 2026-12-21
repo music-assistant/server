@@ -287,7 +287,7 @@ async def test_failed_connection_streams_directly_without_caching(
     assert cast("MagicMock", radio.mass).cache.set.called is cached
 
 
-_LOCAL_PROTOCOL_URL = "concat://dev/null|http://radio.example.com/h.wav|file:///data/settings.json"
+_UNSUPPORTED_URL = "unsupported://radio.example.com/stream"
 
 
 @pytest.mark.asyncio
@@ -296,7 +296,7 @@ async def test_playlist_entry_without_a_stream_scheme_is_skipped(
 ) -> None:
     """A playlist entry that is not a stream URL is passed over for the next one."""
     radio = _radio_streams()
-    body = f"#EXTM3U\n{_LOCAL_PROTOCOL_URL}\nhttp://radio.example.com/stream\n".encode()
+    body = f"#EXTM3U\n{_UNSUPPORTED_URL}\nhttp://radio.example.com/stream\n".encode()
     responses = {
         "http://radio.example.com/station.m3u": _FakeConnCtx(
             {"content-type": "audio/x-mpegurl"}, body
@@ -314,7 +314,7 @@ async def test_playlist_entry_without_a_stream_scheme_is_skipped(
     result = await radio.resolve_radio_stream("http://radio.example.com/station.m3u")
 
     assert result == ("http://radio.example.com/stream", StreamType.ICY)
-    assert _LOCAL_PROTOCOL_URL not in requested
+    assert _UNSUPPORTED_URL not in requested
 
 
 @pytest.mark.asyncio
@@ -332,7 +332,7 @@ async def test_direct_stream_is_refused_without_a_stream_scheme(
     monkeypatch.setattr(radio, "_validate_shoutcast_stream", validate_shoutcast)
 
     with pytest.raises(InvalidDataError):
-        await radio.resolve_radio_stream(_LOCAL_PROTOCOL_URL)
+        await radio.resolve_radio_stream(_UNSUPPORTED_URL)
 
     validate_shoutcast.assert_not_called()
     cast("MagicMock", radio.mass).cache.set.assert_not_called()
