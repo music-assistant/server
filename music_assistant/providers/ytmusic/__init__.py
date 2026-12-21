@@ -1572,7 +1572,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             "player_client": ["web_music"],
         }
         # Login checks and brand accounts need the webpage that fast skips.
-        # Without the client config yt-dlp gets web_music formats without a URL.
+        # Fast keeps the client config, without it yt-dlp gets web_music formats without a URL.
         # Premium web_music formats stream without a GVS PO token; missing_pot keeps them.
         if (
             self.config.get_value(CONF_STREAM_PROFILE) == STREAM_PROFILE_FAST
