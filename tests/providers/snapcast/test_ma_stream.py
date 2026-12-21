@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Self
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.dsp import DSPConfig
 from music_assistant_models.enums import ContentType
 
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.providers.snapcast.constants import (
     DEFAULT_SNAPCAST_FORMAT,
     snapcast_sampleformat_query,
@@ -288,6 +291,41 @@ def test_output_plan_is_registered_for_all_snapcast_members() -> None:
         call.args[0] for call in provider.mass.streams.audio_processing.update_output.call_args_list
     }
     assert registered_ids == {"leader", "pl_child"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reads_by", ["stream start", "filter update"])
+async def test_a_snapcast_stream_tells_which_dsp_config_it_started_with(
+    fake_provider: MagicMock, reads_by: str
+) -> None:
+    """A DSP change made during a restart that the restarted stream read needs no restart."""
+    mass = fake_provider.mass
+    mass.players.get_output_protocol.return_value = None
+    mass.players.audio_sources.get.return_value = None
+    mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="session-1")
+    mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.config.get_protocol_value.return_value = "stereo"
+    mass.streams.audio = StreamsAudio(cast("Any", mass))
+    fake_provider._use_builtin_server = True
+    fake_provider._snapcast_server_host = "127.0.0.1"
+    fake_provider._snapserver = MagicMock(groups=[])
+    mass.create_task.side_effect = asyncio.ensure_future
+    mass.closing = True
+    stream = _make_stream(fake_provider, name="music")
+    stream.media.source_id = "queue-1"
+    stream.media.queue_session_id = "session-1"
+    stream.snap_stream = MagicMock(identifier="music-1", path="tcp://0.0.0.0:4953")
+    # the change was saved before the restarted stream read its plan
+    changed_at = time.monotonic() - 1.0
+
+    if reads_by == "stream start":
+        stream._filter_settings_owner = "snap-1"
+        with patch("music_assistant.providers.snapcast.ma_stream.FFMpeg", _FakeFFMpeg):
+            await stream._streamer_task_impl()
+    else:
+        stream.update_filter_settings(from_player="snap-1")
+
+    assert mass.streams.audio.dsp_read_since("snap-1", changed_at)
 
 
 @pytest.mark.asyncio
