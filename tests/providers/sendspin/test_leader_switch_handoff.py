@@ -181,9 +181,9 @@ async def _leave_the_group_while_playing(
     leader.provider.get_client_session_format = AsyncMock(return_value=None)
     session, push_stream = _session(monkeypatch, leader)
     leader.playback_session = session
-    reported, left = asyncio.Event(), asyncio.Event()
+    reports: list[_Report] = []
 
-    async def _report_then_hold(_self: SendspinPlaybackSession) -> None:
+    async def _report_then_leave(_self: SendspinPlaybackSession) -> None:
         call_later = cast("MagicMock", leader.mass.call_later)
         report = next(
             call.args[1]
@@ -192,20 +192,15 @@ async def _leave_the_group_while_playing(
         )
         push_stream.now = now_us(_self)
         await report()
-        reported.set()
-        # no timeline update runs until the leader has left
-        await left.wait()
+        reports.append(_report_of(leader))
+        # the leader leaves before any next timeline update
+        await SendspinPlayer.set_members(leader, player_ids_to_remove=["living"])
+        reports.append(_report_of(member))
 
-    monkeypatch.setattr(SendspinPlaybackSession, "_wait_for_buffer_drain", _report_then_hold)
+    monkeypatch.setattr(SendspinPlaybackSession, "_wait_for_buffer_drain", _report_then_leave)
     assert session.set_next_media(second)
     session.playback_task = asyncio.create_task(session._run_playback(first))
-    await reported.wait()
-    owner_reported = _report_of(leader)
-
-    await SendspinPlayer.set_members(leader, player_ids_to_remove=["living"])
-
-    member_reports = _report_of(member)
-    assert member.playback_session is session
-    left.set()
     await session.playback_task
+    assert member.playback_session is session
+    owner_reported, member_reports = reports
     return owner_reported, member_reports
