@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import aiohttp
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
@@ -143,6 +144,17 @@ class TestGetHlsSubstream:
         )
         substream = await controller.get_hls_substream("https://radio.example.com/master.m3u8")
         assert substream.path == "https://forwarded.example.com/high.m3u8"
+
+    @pytest.mark.asyncio
+    async def test_substream_without_a_stream_scheme_is_refused(self) -> None:
+        """A child playlist that is not a stream URL is never handed on to be played."""
+        playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nfile:/data/live.m3u8\n"
+        controller = _streams_audio(
+            playlist.encode(), charset="utf-8", real_url="https://radio.example.com/master.m3u8"
+        )
+
+        with pytest.raises(InvalidDataError):
+            await controller.get_hls_substream("https://radio.example.com/master.m3u8")
 
 
 def _playlist(durations: list[float], titles: list[str] | None = None) -> str:

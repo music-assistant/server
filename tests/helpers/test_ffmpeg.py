@@ -23,6 +23,7 @@ from music_assistant.helpers.audio import build_concat_filelist, create_streamin
 from music_assistant.helpers.dsp import ComplexFilter, ComplexFilterInput
 from music_assistant.helpers.ffmpeg import (
     _INPUT_READ_ARGS,
+    _URL_INPUT_READ_ARGS,
     CACHE_ATTR_FFMPEG_VERSION,
     FFMpeg,
     FFMpegStreamInfo,
@@ -1331,9 +1332,10 @@ def _write_tone(path: Path) -> None:
     [
         ("{tone}", True),
         ("file://{tone}", False),
+        ("file:{tone}", False),
         ("concat:{tone}|{tone}", False),
     ],
-    ids=["local-path", "file-url", "concat-protocol"],
+    ids=["local-path", "file-url", "file-url-without-host", "concat-protocol"],
 )
 def test_url_input_does_not_open_local_files(
     tmp_path: Path, input_template: str, opens: bool
@@ -1776,6 +1778,14 @@ def test_build_filtergraph_complex_between_simple_runs() -> None:
             "[dsp4]",
         ],
     )
+
+
+def test_build_filtergraph_url_input_stays_on_the_network() -> None:
+    """An extra input read from a URL gets the network-only read args."""
+    input_args, _ = _build_filtergraph_args(
+        [ComplexFilter("amix", [ComplexFilterInput("https://example.com/chime.mp3")])]
+    )
+    assert input_args == [*_URL_INPUT_READ_ARGS, "-i", "https://example.com/chime.mp3"]
 
 
 def test_build_filtergraph_multiple_inputs() -> None:

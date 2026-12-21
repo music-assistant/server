@@ -438,6 +438,8 @@ class RadioStreams:
         substream = substreams[0]
         if not urlparse(substream.path).scheme:
             substream.path = urljoin(url, substream.path)
+        if not _is_stream_url(substream.path):
+            raise InvalidDataError(f"Unsupported HLS substream URL: {substream.path}")
         return substream
 
     async def get_shoutcast_stream(  # noqa: PLR0915

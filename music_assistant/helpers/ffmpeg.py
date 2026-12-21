@@ -65,8 +65,8 @@ _INPUT_READ_ARGS: Final[list[str]] = [
     "-analyzeduration",
     "500000",  # 0.5 seconds should be enough to detect the format
 ]
-# A URL input stays on the network: whatever it points ffmpeg at next (a playlist entry,
-# a segment) can not open a local file or descriptor.
+# An input with a URL scheme stays on the network: whatever it points ffmpeg at next (a
+# playlist entry, a segment) can not open a local file or descriptor.
 _URL_INPUT_READ_ARGS: Final[list[str]] = [
     "-protocol_whitelist",
     "hls,http,https,tcp,tls,crypto,data,rtp,udp",
@@ -84,6 +84,7 @@ _FFMPEG_BIT_RATE_RE: Final = re.compile(r"(\d+) kb/s")
 _FFMPEG_EXPLICIT_BIT_DEPTH_RE: Final = re.compile(r"\((\d+) bit\)")
 _FFMPEG_SAMPLE_FMT_RE: Final = re.compile(r"\b(u8p?|s16p?|s24p?|s32p?|fltp?|dblp?)\b")
 _FFMPEG_DURATION_RE: Final = re.compile(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)")
+_URL_SCHEME_RE: Final = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 
 # Mapping from ffmpeg sample format token to bit depth.
 # Note: planar variants (suffix 'p') describe memory layout only.
@@ -1227,7 +1228,7 @@ def _mask_log_word(match: re.Match[str]) -> str:
 
 def _input_read_args(input_path: str) -> list[str]:
     """Return the read args ffmpeg opens the given input with."""
-    return _URL_INPUT_READ_ARGS if "://" in input_path else _INPUT_READ_ARGS
+    return _URL_INPUT_READ_ARGS if _URL_SCHEME_RE.match(input_path) else _INPUT_READ_ARGS
 
 
 def _sets_user_agent(input_args: Sequence[str]) -> bool:
