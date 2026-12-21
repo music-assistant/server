@@ -331,6 +331,37 @@ def test_analysis_masks_impulse_noise(schedule: Schedule) -> None:
     assert _flatness_db(result, "A") < 1.0
 
 
+def test_frequencies_left_with_one_clean_repeat_get_the_noise_of_the_room(
+    schedule: Schedule,
+) -> None:
+    """Sudden sounds in two repeats leave one, whose SNR is not read as noise free."""
+    rumble = sig.sosfilt(
+        sig.butter(4, 120, "lowpass", fs=FS, output="sos"),
+        np.random.default_rng(1).standard_normal(len(_record(schedule))),
+    )
+    clean = _record(schedule) + rumble * 0.6 / np.std(rumble)
+    sweeps = [
+        e for e in schedule.events if e.kind == "sweep" and e.channel == "A" and e.repeat >= 0
+    ]
+    at_80_hz_s = float(sweep_time(schedule.spec, 80.0))
+    hit = clean.copy()
+    for repeat, before_s, seed in ((0, 0.1, 2), (1, 0.0, 3)):
+        n0 = int((LEAD_S + sweeps[repeat].start_s + at_80_hz_s - before_s) * FS)
+        n = int(0.1 * FS)
+        thump = sig.sosfilt(
+            sig.butter(4, 200, "lowpass", fs=FS, output="sos"),
+            np.random.default_rng(seed).standard_normal(n),
+        )
+        hit[n0 : n0 + n] += thump / np.std(thump) * 4 * np.hanning(n)
+
+    measured = analyze_spot(clean, FS, schedule).channels["A"]
+    left_one = analyze_spot(hit, FS, schedule).channels["A"]
+
+    band = (FREQ_HZ >= 45) & (FREQ_HZ <= 100)
+    assert left_one.repeats_used == 1
+    assert np.nanmax(left_one.snr_db[band]) <= np.nanmax(measured.snr_db[band])
+
+
 def test_bass_thump_masks_only_the_bass(schedule: Schedule) -> None:
     """A thump in the bass while the sweep plays the midrange masks nothing the thump reached."""
     rec = _record(schedule)

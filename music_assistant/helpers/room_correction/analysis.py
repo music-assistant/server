@@ -585,6 +585,8 @@ def _analyze_channel(  # noqa: PLR0915
         # Noise puts half its power into the magnitude.
         dev = np.sqrt(2) * (mags - np.sum(mags * mask, axis=0) / n_inc)
     var = np.sum(np.abs(dev * mask) ** 2, axis=0) / np.maximum(n_inc - 1, 1)
+    # one clean repeat has no spread to tell its noise, so the room's noise stands in
+    var = np.where(n_inc >= 2, var, np.abs(room_noise) ** 2)
     # the SNR is how far the average stands above the scatter between the repeats
     if n_full >= 2:
         p_sig = smooth_power(np.abs(h_avg) ** 2, SNR_SMOOTH_OCT)
