@@ -202,7 +202,7 @@ class RoomCorrectionController(CoreController):
     @api_command("room_correction/session/cancel", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def cancel_session(self, session_id: str) -> None:
         """End a session."""
-        await self._end_session(self._get_session(session_id))
+        await self._end_session(self._get_session(session_id, ending=True))
 
     @api_command("room_correction/profiles/list", required_scope=Scope.CONFIG_PLAYERS_READ)
     def list_profiles(self, player_id: str) -> list[RoomCorrectionProfile]:
@@ -283,6 +283,15 @@ class RoomCorrectionController(CoreController):
         if (profile_id or enabled) and (profile is None or profile.player_id != owner_id):
             raise api_error(InvalidCommand, ErrorCode.UNKNOWN_PROFILE)
         return await self._apply_setting(owner_id, enabled, chosen)
+
+    def may_use_session(self, user: User | None, session: RoomCorrectionSession) -> bool:
+        """
+        Return whether a user may use a session, as its commands check.
+
+        :param user: The user, None for an unauthenticated caller.
+        :param session: The session.
+        """
+        return self._may_use_player(user, session.player_id)
 
     def selected_profile(self, player_id: str) -> StoredProfile | None:
         """Return the profile chosen for the room correction of a player, also while it is off."""
@@ -464,16 +473,23 @@ class RoomCorrectionController(CoreController):
         if (owner_id := self._owner_id(player_id)) != player_id:
             self.mass.players.check_player_access(owner_id)
 
-    def _get_session(self, session_id: str, command: bool = True) -> RoomCorrectionSession:
+    def _get_session(
+        self, session_id: str, command: bool = True, ending: bool = False
+    ) -> RoomCorrectionSession:
         """
         Return a session, raising when it is unknown or its player is not the user's.
 
         :param session_id: The session.
         :param command: Looked up for a command, which keeps the session from the idle close.
+        :param ending: Looked up to end the session, which only needs access to its own player,
+            not to the leader it may be grouped under since.
         """
         if (session := self.sessions.get(session_id)) is None:
             raise api_error(InvalidCommand, ErrorCode.UNKNOWN_SESSION)
-        self._check_player_access(session.player_id)
+        if ending:
+            self.mass.players.check_player_access(session.player_id)
+        else:
+            self._check_player_access(session.player_id)
         if command:
             self._arm_idle_close(session_id)
         return session

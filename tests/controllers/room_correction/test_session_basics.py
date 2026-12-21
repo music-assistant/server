@@ -178,6 +178,43 @@ async def test_a_user_limited_to_other_players_cannot_reach_their_sessions(
     assert [session.session_id for session in listed] == [data.session_id]
 
 
+async def test_a_user_whose_player_went_under_a_leader_they_may_not_use_can_only_end_it(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The commands also need the player that holds the DSP, ending the session only its own."""
+    data = await controller.start_session(PLAYER_ID)
+    monkeypatch.setattr(
+        controller.mass.config, "get_player_dsp_config_id", lambda _player_id: "leader"
+    )
+
+    with as_user([PLAYER_ID]):
+        with pytest.raises(InsufficientPermissions):
+            controller.get_session(data.session_id)
+        listed = controller.list_sessions()
+        await controller.cancel_session(data.session_id)
+
+    assert listed == []
+    assert data.session_id not in controller.sessions
+
+
+async def test_capture_client_of_a_user_who_may_not_use_the_leader_is_refused(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The microphone of a session follows the rule of its commands, the leader included."""
+    data = await controller.start_session(PLAYER_ID)
+    monkeypatch.setattr(
+        controller.mass.config, "get_player_dsp_config_id", lambda _player_id: "leader"
+    )
+
+    async with capture_server(
+        controller, monkeypatch, UserRole.SERVICE, player_filter=[PLAYER_ID]
+    ) as client:
+        ws = await connect_capture(client, capture_hello(data.session_id))
+        closing = await ws.receive()
+
+    assert (closing.type, closing.extra) == (WSMsgType.CLOSE, "Not allowed to use this player")
+
+
 async def test_capture_client_of_a_user_limited_to_other_players_is_refused(
     controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:

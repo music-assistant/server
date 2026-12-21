@@ -38,7 +38,6 @@ from music_assistant_models.room_correction import (
 from orjson import dumps
 from scipy import signal
 
-from music_assistant.controllers.webserver.helpers.auth_middleware import has_player_access
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 from .constants import (
@@ -364,7 +363,6 @@ class CaptureHandler:
         :param handshake: The handshake of the capture route.
         """
         self.controller = controller
-        self.mass = controller.mass
         self.logger = handshake.logger
         self._handshake = handshake
         # the clients that hold a ring of audio
@@ -425,8 +423,7 @@ class CaptureHandler:
         if session is None or session.state in ENDED_STATES:
             await self._reject(request, ws, ErrorCode.UNKNOWN_SESSION)
             return None
-        player_id = session.player_id
-        if not has_player_access(user, player_id, self.mass.players.get_player(player_id)):
+        if not self.controller.may_use_session(user, session):
             await self._reject(request, ws, "Not allowed to use this player")
             return None
         if session.state in RESULT_STATES:
