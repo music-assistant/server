@@ -10,7 +10,7 @@
   "requirements": [
     "transformers==5.25.1",
     "huggingface-hub==2.4.0",
-    "PyYAML==6.0.3",
+    "PyYAML==6.0.5",
     "torchlibrosa==0.1.0"
   ],
   "credits": [
