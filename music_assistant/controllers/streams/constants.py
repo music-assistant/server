@@ -14,13 +14,11 @@ from music_assistant.constants import (
     DB_TABLE_AUDIO_ANALYSIS,
     DB_TABLE_AUDIO_ANALYSIS_FAILURES,
     DB_TABLE_SETTINGS,
-    DEFAULT_STREAM_HEADERS,
 )
 from music_assistant.helpers.util import get_total_system_memory, meets_memory_target
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.player_protocol import PlayerProtocol
 
 # What the volume normalization preference falls back to: Automatic.
 DEFAULT_VOLUME_NORMALIZATION_MODE: Final = VolumeNormalizationMode.FALLBACK_DYNAMIC
@@ -229,17 +227,6 @@ _CATCHUP: Final[str] = "2"
 # REALTIME_COLD_START_MAX_REMAINING seconds left.
 REALTIME_COLD_START_BANK: Final[int] = 5
 REALTIME_COLD_START_MAX_REMAINING: Final[int] = 60
-
-
-def stream_headers(player: PlayerProtocol) -> dict[str, str]:
-    """
-    Return the default headers of a stream without a length for the player that fetches it.
-
-    :param player: The protocol that renders the stream.
-    """
-    if player.omit_accept_ranges_header:
-        return {k: v for k, v in DEFAULT_STREAM_HEADERS.items() if k != "Accept-Ranges"}
-    return DEFAULT_STREAM_HEADERS
 
 
 def pacing_profile(media_type: MediaType, is_realtime: bool = False) -> PacingProfile:

@@ -362,8 +362,8 @@ async def test_a_reader_that_leaves_closes_the_stream_it_read_from(
     assert closed == [True]
 
 
-def test_announcement_prefers_fetching_protocol() -> None:
-    """The fetching protocol determines the announcement headers when known."""
+def test_announcement_fixed_content_length_prefers_fetching_player() -> None:
+    """The protocol that fetches the announcement tells whether it needs a content length."""
     controller = StreamsController.__new__(StreamsController)
     controller.mass = mass = MagicMock()
     fetcher = _protocol_requiring_content_length(False)
@@ -372,15 +372,16 @@ def test_announcement_prefers_fetching_protocol() -> None:
     mass.players.get_player = MagicMock(side_effect={"player": _rendering_through(rendering)}.get)
 
     # a known fetcher (e.g. an audio protocol of the player) decides
-    assert controller._announcement_protocol("player", _announce_data("fetcher")) is fetcher
+    assert not controller._announcement_requires_content_length("player", _announce_data("fetcher"))
 
     # without a recorded fetcher, resolve against the protocol the player renders through
-    assert controller._announcement_protocol("player", _announce_data(None)) is rendering
+    assert controller._announcement_requires_content_length("player", _announce_data(None))
 
     # a dangling fetcher id falls back to the protocol the player renders through
-    assert controller._announcement_protocol("player", _announce_data("ghost")) is rendering
+    assert controller._announcement_requires_content_length("player", _announce_data("ghost"))
 
-    assert controller._announcement_protocol("unknown", _announce_data(None)) is None
+    # unknown player resolves to no fixed content length
+    assert not controller._announcement_requires_content_length("unknown", _announce_data(None))
 
 
 def _rendering_through(protocol: MagicMock) -> MagicMock:

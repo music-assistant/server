@@ -99,18 +99,6 @@ async def test_a_stream_names_each_parameter_of_its_format_once(rig: SingleItemR
     assert resp.headers["Content-Type"] == get_mime_type(WAV_16.output_format_str)
 
 
-async def test_a_player_that_seeks_on_any_accept_ranges_gets_no_accept_ranges(
-    rig: SingleItemRig,
-) -> None:
-    """A player that would seek on `Accept-Ranges: none` gets its stream without the header."""
-    rig.player.omit_accept_ranges_header = True
-
-    resp, body = await rig.fetch()
-
-    assert "Accept-Ranges" not in resp.headers
-    assert body == CHUNK * 3
-
-
 async def test_a_stream_ends_when_playback_moves_on_while_it_plays(rig: SingleItemRig) -> None:
     """The audio of another session is not sent, and the item was not served to its end."""
 

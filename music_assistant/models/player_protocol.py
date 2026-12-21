@@ -405,11 +405,6 @@ class PlayerProtocol(ABC):
         return True
 
     @property
-    def omit_accept_ranges_header(self) -> bool:
-        """Return whether to omit `Accept-Ranges: none` on non-seekable streams."""
-        return False
-
-    @property
     def shows_stream_titles(self) -> bool:
         """
         Return if the player shows the titles sent inside the stream of a radio station.

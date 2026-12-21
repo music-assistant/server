@@ -384,7 +384,6 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
 | `shows_stream_titles` | The titles of a radio station or a live source inside its stream (see [Titles in the Stream](#titles-in-the-stream)) | Sonos S1 and S2 speakers |
-| `omit_accept_ranges_header` | Non-seekable streams without the `Accept-Ranges: none` header, which the player would take as permission to seek | MPD |
 
 #### The Length of a Source
 
