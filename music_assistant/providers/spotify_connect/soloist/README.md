@@ -71,7 +71,8 @@ a FIFO. The daemon is spawned with `PULSE_SERVER`/`PULSE_SINK` pointing at its s
 
 - `get_stream_source()` is a **pure read** (it runs when stream details are resolved): it returns
   the FIFO as a `NAMED_PIPE` source or raises when no usable sink exists. ffmpeg reads the
-  FIFO directly and is the single pacing owner (`-readrate` with a small initial burst).
+  FIFO directly and is the single pacing owner: the streams controller gives it `-readrate`
+  with a small initial burst, as the provider's stream details set `needs_pacing`.
 - A **generation watcher** detects a restarted pulse daemon and recreates the sink;
   recreation always respawns the soloist daemon (it holds the sink name in its spawn env).
 - Failed sink volume operations **fail closed**: sink and daemon are torn down and rebuilt
