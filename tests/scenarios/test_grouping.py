@@ -4,26 +4,40 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from aiosonos.exceptions import CommandTimeout
+from music_assistant_models.dsp import DSPConfig
 from music_assistant_models.enums import (
+    EventType,
     IdentifierType,
+    MediaType,
     PlaybackState,
     PlayerFeature,
     PlayerType,
     QueueOption,
+    SleepTimerMode,
+    StreamType,
 )
 from music_assistant_models.errors import (
     InsufficientPermissions,
     PlayerCommandFailed,
     UnsupportedFeaturedException,
 )
+from music_assistant_models.media_items import ProviderMapping, Radio
 from music_assistant_models.player import PlayerSource
+from music_assistant_models.player_queue import PlayLogEntry
 
-from music_assistant.constants import DEFAULT_POWER_ON_STARTUP_TIME
+from music_assistant.constants import (
+    CONF_OUTPUT_CHANNELS,
+    CONF_PLAYBACK_METHOD,
+    DEFAULT_POWER_ON_STARTUP_TIME,
+    PlaybackMethod,
+)
 from music_assistant.controllers.players.power import EXTERNAL_POWER_OFF_STOP_DELAY
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from tests.common import as_user
 
 from .harness import (
@@ -36,12 +50,25 @@ from .harness import (
     Role,
     Scenario,
 )
-from .test_paused_queue import OTHER_TRACK_URI, PLAYED_SECONDS, Position, _position
+from .test_paused_queue import (
+    OTHER_TRACK_URI,
+    PLAYED_SECONDS,
+    TRACK_SECONDS,
+    Position,
+    _fetch_the_flow_stream,
+    _play_in_flow_mode,
+    _position,
+)
+from .test_stopped_queue import _play_track_by_track
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine
 
+    from music_assistant_models.event import MassEvent
     from music_assistant_models.player import Player as PlayerState
+    from music_assistant_models.streamdetails import StreamDetails
+
+    from music_assistant.models.music_provider import MusicProvider
 
 GROUPING = frozenset({*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS})
 
@@ -561,6 +588,886 @@ async def test_a_stopped_leader_that_is_ungrouped_or_powered_off_dissolves_its_g
     for player_id in (kitchen_id, office_id, den_id):
         assert _state(scenario, player_id).synced_to is None
         assert _state(scenario, player_id).group_members == []
+
+
+# a station the test music provider serves once a test lets it (see _serve_a_station)
+STATION_URI = f"{MUSIC_PROVIDER}://radio/station"
+
+type LeaderLeave = Literal["uncheck", "ungroup", "power_off", "power_off_at_device"]
+LEADER_LEAVES: tuple[LeaderLeave, ...] = ("uncheck", "ungroup", "power_off", "power_off_at_device")
+
+
+def _serve_a_station(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the test music provider serve the station of STATION_URI, from a local file."""
+    provider = cast("MusicProvider | None", scenario.mass.get_provider(MUSIC_PROVIDER))
+    assert provider is not None
+    get_stream_details = provider.get_stream_details
+
+    async def _get_stream_details(item_id: str, media_type: MediaType) -> StreamDetails:
+        details = await get_stream_details(item_id, media_type)
+        if media_type == MediaType.RADIO:
+            details.stream_type = StreamType.LOCAL_FILE
+        return details
+
+    async def _get_radio(prov_radio_id: str) -> Radio:
+        return Radio(
+            item_id=prov_radio_id,
+            provider=provider.instance_id,
+            name="Station",
+            provider_mappings={
+                ProviderMapping(
+                    item_id=prov_radio_id,
+                    provider_domain=MUSIC_PROVIDER,
+                    provider_instance=provider.instance_id,
+                )
+            },
+        )
+
+    monkeypatch.setattr(provider, "get_radio", _get_radio)
+    monkeypatch.setattr(provider, "get_stream_details", _get_stream_details)
+
+
+async def _kitchen_leads_a_session(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    *member_names: str,
+    media: Literal["music", "radio"] = "music",
+    method: PlaybackMethod = PlaybackMethod.CONTINUOUS,
+    features: frozenset[PlayerFeature] = frozenset(),
+) -> tuple[str, list[str]]:
+    """
+    Group speakers under Kitchen on a protocol that hands its session over, and play its queue.
+
+    Music plays as the speakers play a queue (see method): as one flow stream that Kitchen
+    fetched by default. A station plays as itself. It plays PLAYED_SECONDS, and the timeline
+    starts after that. Office keeps a queue of its own from before it joined (see
+    _kitchen_leads).
+
+    :param member_names: The speakers that follow Kitchen, Office first.
+    :param media: What Kitchen's queue plays.
+    :param method: How the speakers play a queue; with the player queue they take their next
+        item ahead of time, as Sendspin does with legacy clients disabled.
+    :param features: Features the speakers have besides grouping.
+    :return: The id of Kitchen and those of its members, in order.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    kitchen_id, member_ids = await _kitchen_leads(scenario, *member_names, kitchen_queue="empty")
+    kitchen = scenario.protocol("sonos_kitchen")
+    if method == PlaybackMethod.PLAYER_QUEUE:
+        features |= {PlayerFeature.ENQUEUE}
+    for name in ("Kitchen", *member_names):
+        speaker = scenario.protocol(f"sonos_{name.lower()}")
+        if features:
+            await scenario.report(speaker, supported_features={*GROUPING, *features})
+        scenario.mass.config.set_protocol_value(
+            speaker.protocol_id, CONF_PLAYBACK_METHOD, method.value
+        )
+    if media == "radio":
+        _serve_a_station(scenario, monkeypatch)
+        await scenario.play(kitchen_id, STATION_URI)
+    elif method == PlaybackMethod.CONTINUOUS:
+        await _play_in_flow_mode(scenario, kitchen, kitchen_id)
+    else:
+        await _play_track_by_track(scenario, kitchen, kitchen_id)
+    await scenario.advance(PLAYED_SECONDS)
+    scenario.timeline.clear()
+    return kitchen_id, member_ids
+
+
+async def _leader_leaves(scenario: Scenario, kitchen_id: str, action: LeaderLeave) -> None:
+    """
+    Let Kitchen leave the group it leads.
+
+    :param action: How it leaves: unchecked in the member list, ungrouped, switched off, or
+        switched off on the device itself.
+    """
+    players = scenario.mass.players
+    if action == "power_off_at_device":
+        kitchen = scenario.protocol("sonos_kitchen")
+        await scenario.report(
+            kitchen, supported_features={*GROUPING, PlayerFeature.POWER}, powered=True
+        )
+        await scenario.report(kitchen, powered=False)
+        await scenario.idle()
+        return
+    if action == "uncheck":
+        leave = _uncheck(scenario, kitchen_id)
+    elif action == "ungroup":
+        leave = players.cmd_ungroup(kitchen_id)
+    else:
+        leave = players.cmd_power(kitchen_id, False)
+    # a command can wait a while for a device to confirm what it was told
+    command = await scenario.command(leave)
+    await scenario.idle()
+    await command
+
+
+def _uncheck(scenario: Scenario, player_id: str) -> Coroutine[Any, Any, None]:
+    """Return the command a client sends to uncheck a leader in the member list of its group."""
+    set_members = cast(
+        "Callable[..., Coroutine[Any, Any, None]]",
+        scenario.mass.command_handlers["players/cmd/set_members"].target,
+    )
+    return set_members(target_player=player_id, player_ids_to_remove=[player_id])
+
+
+def _music(scenario: Scenario, player_id: str) -> tuple[PlaybackState, str | None, int, float]:
+    """Return the state, current item, item count and position of the queue of a player."""
+    queue = scenario.queue(player_id)
+    assert queue is not None
+    item_id = queue.current_item.queue_item_id if queue.current_item else None
+    return queue.state, item_id, queue.items, queue.corrected_elapsed_time
+
+
+@pytest.mark.parametrize("media", ["music", "radio"])
+@pytest.mark.parametrize("action", LEADER_LEAVES)
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_playing_leader_that_leaves_steps_out_of_its_session_which_plays_on(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    member_names: tuple[str, ...],
+    action: LeaderLeave,
+    media: Literal["music", "radio"],
+) -> None:
+    """
+    A leader that leaves its playing group steps out of the session, which never stops.
+
+    Office takes the queue over while it plays, at the position it reached, in the same
+    session, and leads Den; no speaker is told to stop or to play anything. Kitchen stands
+    alone, idle, with the queue Office had, emptied.
+
+    :param member_names: The speakers that follow Kitchen.
+    :param action: How Kitchen leaves its group.
+    :param media: What Kitchen's queue plays.
+    """
+    kitchen_id, member_ids = await _kitchen_leads_a_session(
+        scenario, monkeypatch, *member_names, media=media
+    )
+    office_id, other_ids = member_ids[0], member_ids[1:]
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    session_id = queues.queue_data(kitchen_queue_id).session_id
+    state, item_id, items, elapsed = _music(scenario, kitchen_id)
+    started_at = scenario.wall_time()
+
+    await _leader_leaves(scenario, kitchen_id, action)
+
+    assert [entry for entry in scenario.timeline if entry[1][0] != "power"] == [
+        ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])),
+        *([("sonos_office", ("set_members", ["sonos_den"], None))] if other_ids else []),
+    ]
+    assert (queues.queue_id_for(office_id), queues.queue_id_for(kitchen_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert queues.queue_data(kitchen_queue_id).session_id == session_id
+    office_music = _music(scenario, office_id)
+    assert office_music[:3] == (state, item_id, items)
+    assert office_music[3] == pytest.approx(elapsed + scenario.wall_time() - started_at, abs=1)
+    assert state == PlaybackState.PLAYING
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, office_id).active_source == kitchen_queue_id
+    assert _state(scenario, office_id).group_members == (
+        [office_id, *other_ids] if other_ids else []
+    )
+    for other_id in other_ids:
+        assert _state(scenario, other_id).synced_to == office_id
+    assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, kitchen_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+def _record_sent_updates(scenario: Scenario, names: dict[str, str]) -> list[tuple[object, ...]]:
+    """
+    Record each player and queue update from now on, by value, as a client gets it.
+
+    An update holds what the websocket sends at the moment it goes out, with each queue named
+    by its player, as ("player", name, state, active source, members) or ("queue", name, state,
+    current item, item count, position).
+
+    :param names: The name of each player, by player id.
+    :return: The list the updates are added to.
+    """
+    mass = scenario.mass
+    sent: list[tuple[object, ...]] = []
+
+    def _on_event(event: MassEvent) -> None:
+        assert event.object_id is not None
+        with api_output_context(mass, None):
+            data = event.data.to_dict()
+        if event.event == EventType.QUEUE_UPDATED:
+            name = names[mass.player_queues.player_id_for(event.object_id)]
+            item = data["current_item"]
+            position = (
+                data["elapsed_time"] + scenario.wall_time() - data["elapsed_time_last_updated"]
+            )
+            sent.append(
+                (
+                    "queue",
+                    name,
+                    data["state"],
+                    item["queue_item_id"] if item else None,
+                    data["items"],
+                    round(position, 1),
+                )
+            )
+        else:
+            members = [names[member_id] for member_id in data["group_members"]]
+            source = names.get(data["active_source"], data["active_source"])
+            sent.append(("player", names[event.object_id], data["playback_state"], source, members))
+
+    mass.subscribe(_on_event, (EventType.PLAYER_UPDATED, EventType.QUEUE_UPDATED))
+    return sent
+
+
+def _first(sent: list[tuple[object, ...]], kind: str, name: str) -> tuple[object, ...]:
+    """Return the first update of a kind ("player" or "queue") for the player of a name."""
+    return next(update for update in sent if update[:2] == (kind, name))
+
+
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_client_sees_the_music_play_on_while_its_leader_steps_out(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, member_names: tuple[str, ...]
+) -> None:
+    """
+    A client never sees the music stop while the leader of its group steps out of the session.
+
+    The first updates show Office playing its queue, which holds the music at the place it
+    reached, and Kitchen idle with an empty queue. No update shows the music stopped.
+
+    :param member_names: The speakers that follow Kitchen.
+    """
+    kitchen_id, member_ids = await _kitchen_leads_a_session(scenario, monkeypatch, *member_names)
+    names = {kitchen_id: "Kitchen", **dict(zip(member_ids, member_names, strict=True))}
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+    sent = _record_sent_updates(scenario, names)
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    music = [update for update in sent if update[0] == "queue" and update[3] == item_id]
+    assert music
+    assert {update[2] for update in music} == {PlaybackState.PLAYING}
+    assert _first(sent, "queue", "Office") == (
+        "queue",
+        "Office",
+        PlaybackState.PLAYING,
+        item_id,
+        items,
+        round(elapsed, 1),
+    )
+    assert _first(sent, "queue", "Kitchen") == ("queue", "Kitchen", PlaybackState.IDLE, None, 0, 0)
+    assert _first(sent, "player", "Office") == (
+        "player",
+        "Office",
+        PlaybackState.PLAYING,
+        "Office",
+        list(member_names) if len(member_names) > 1 else [],
+    )
+    assert _first(sent, "player", "Kitchen") == (
+        "player",
+        "Kitchen",
+        PlaybackState.IDLE,
+        "Kitchen",
+        [],
+    )
+
+
+def _sent(scenario: Scenario) -> list[tuple[str, str]]:
+    """Return the protocol id and the name of each command the devices received, in order."""
+    return [(protocol_id, command[0]) for protocol_id, command in scenario.timeline]
+
+
+# what the speakers of a group of three get when Kitchen leaves and its queue starts again on
+# Office: Kitchen lets Office go and stops, Office takes Den over and plays the queue
+RESTARTED_ON_OFFICE = [
+    ("sonos_kitchen", "set_members"),
+    ("sonos_kitchen", "stop"),
+    ("sonos_kitchen", "set_members"),
+    ("sonos_office", "set_members"),
+    ("sonos_office", "play_media"),
+]
+
+
+class _Session(NamedTuple):
+    """A group that Kitchen leads in a session, for a test to change before Kitchen leaves."""
+
+    scenario: Scenario
+    monkeypatch: pytest.MonkeyPatch
+    kitchen_id: str
+    office_id: str
+
+
+async def _pause(session: _Session) -> None:
+    """Pause Kitchen's queue, as a client does."""
+    queues = session.scenario.mass.player_queues
+    await queues.pause(queues.queue_id_for(session.kitchen_id))
+    await session.scenario.idle()
+
+
+async def _stop_reported_late(session: _Session) -> None:
+    """Stop Kitchen's queue while its device reports the stop only later: the queue still plays."""
+    kitchen = session.scenario.protocol("sonos_kitchen")
+    session.monkeypatch.setattr(kitchen, "stop", AsyncMock())
+    queues = session.scenario.mass.player_queues
+    await queues.stop(queues.queue_id_for(session.kitchen_id))
+    await session.scenario.settle()
+
+
+async def _next(session: _Session) -> None:
+    """Press Next on Kitchen's queue, which holds a second track, and leave it no time."""
+    queues = session.scenario.mass.player_queues
+    await queues.play_media(session.kitchen_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await queues.next(queues.queue_id_for(session.kitchen_id))
+
+
+async def _no_hand_over(session: _Session) -> None:
+    """Let the speakers' protocol keep no session for another leader."""
+    session.monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: False))
+
+
+async def _den_drops_off(session: _Session) -> None:
+    """Let Den drop off the network while Kitchen's device keeps it in the session."""
+    scenario = session.scenario
+    kitchen, den = scenario.protocol("sonos_kitchen"), scenario.protocol("sonos_den")
+    await scenario.report(den, available=False)
+    await scenario.idle()
+    await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_office", "sonos_den"])
+    await scenario.idle()
+
+
+async def _dsp_on_office(session: _Session) -> None:
+    """Switch the DSP of Office on; Kitchen fetches the flow stream that starts again for it."""
+    scenario = session.scenario
+    await scenario.mass.config.save_dsp_config(session.office_id, DSPConfig(enabled=True))
+    await scenario.idle()
+    await _fetch_the_flow_stream(scenario, scenario.protocol("sonos_kitchen"), session.kitchen_id)
+
+
+async def _office_plays_left(session: _Session) -> None:
+    """Let Office play only the left channel."""
+    session.scenario.mass.config.set_protocol_value("sonos_office", CONF_OUTPUT_CHANNELS, "left")
+
+
+async def _overlay_on_kitchen(session: _Session) -> None:
+    """Let Kitchen's queue mix in its overlay."""
+    queue = session.scenario.queue(session.kitchen_id)
+    assert queue is not None
+    queue.overlay_enabled = True
+
+
+async def _overlay_on_office(session: _Session) -> None:
+    """Let Office's own queue mix in its overlay."""
+    queue = session.scenario.queue(session.office_id)
+    assert queue is not None
+    queue.overlay_enabled = True
+
+
+type Flip = Callable[[_Session], Awaitable[None]]
+
+
+@pytest.mark.parametrize(
+    ("flip", "media", "method", "member_names", "sent"),
+    [
+        pytest.param(
+            _pause,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE[:-1],
+            id="paused",
+        ),
+        pytest.param(
+            _stop_reported_late,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "set_members"),
+                ("sonos_office", "set_members"),
+                ("sonos_office", "play_media"),
+            ],
+            id="stopped",
+        ),
+        pytest.param(
+            _next,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="next",
+        ),
+        pytest.param(
+            None,
+            "music",
+            PlaybackMethod.PLAYER_QUEUE,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="enqueue-music",
+        ),
+        pytest.param(
+            None,
+            "radio",
+            PlaybackMethod.PLAYER_QUEUE,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="enqueue-radio",
+        ),
+        pytest.param(
+            None,
+            "music",
+            PlaybackMethod.TRACK_BY_TRACK,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="track-by-track",
+        ),
+        pytest.param(
+            _no_hand_over,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="no-hand-over",
+        ),
+        pytest.param(
+            _den_drops_off,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "stop"),
+                ("sonos_office", "play_media"),
+            ],
+            id="unavailable-member-in-session",
+        ),
+        pytest.param(
+            _dsp_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="dsp",
+        ),
+        pytest.param(
+            _dsp_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office",),
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "stop"),
+                ("sonos_office", "play_media"),
+            ],
+            id="dsp-on-the-last-member",
+        ),
+        pytest.param(
+            _office_plays_left,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="output-channels",
+        ),
+        pytest.param(
+            _overlay_on_kitchen,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="overlay-on-leader",
+        ),
+        pytest.param(
+            _overlay_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="overlay-on-new-leader",
+        ),
+    ],
+)
+async def test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_it_first(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    flip: Flip | None,
+    media: Literal["music", "radio"],
+    method: PlaybackMethod,
+    member_names: tuple[str, ...],
+    sent: list[tuple[str, str]],
+) -> None:
+    """
+    A leader that leaves a session Office can not simply lead on hands its group over as before.
+
+    Kitchen lets Office go and stops; Office takes Den over and plays the queue again when it
+    played. That is the case while the queue is paused, just stopped, or steps to its next
+    track; when the speakers take their next item ahead of time or play track by
+    track; when the protocol keeps no session for another leader; when the session still feeds
+    a member that dropped off; when Office plays with DSP or other output channels than
+    Kitchen on a protocol without multi-device DSP; and when either queue mixes in an overlay.
+
+    :param flip: What makes the session one Office can not simply lead on, None when the
+        playback method does.
+    :param media: What Kitchen's queue plays.
+    :param method: How the speakers play a queue.
+    :param member_names: The speakers that follow Kitchen.
+    :param sent: The commands the speakers get, in order.
+    """
+    kitchen_id, member_ids = await _kitchen_leads_a_session(
+        scenario, monkeypatch, *member_names, media=media, method=method
+    )
+    if flip is not None:
+        await flip(_Session(scenario, monkeypatch, kitchen_id, member_ids[0]))
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert _sent(scenario) == sent
+
+
+async def test_a_new_leader_with_dsp_leads_on_where_each_speaker_applies_its_own_dsp(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A member with DSP takes the session over on a protocol that applies DSP per speaker.
+
+    Office has its DSP on, and the speakers have multi-device DSP: Kitchen steps out, and
+    Office leads Den on without a stop.
+    """
+    kitchen_id, (office_id, _) = await _kitchen_leads_a_session(
+        scenario,
+        monkeypatch,
+        "Office",
+        "Den",
+        features=frozenset({PlayerFeature.MULTI_DEVICE_DSP}),
+    )
+    await _dsp_on_office(_Session(scenario, monkeypatch, kitchen_id, office_id))
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert scenario.timeline == [
+        ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])),
+        ("sonos_office", ("set_members", ["sonos_den"], None)),
+    ]
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+
+
+async def test_a_member_taken_out_together_with_its_playing_leader_is_not_led_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A member taken out together with its playing leader leaves the session too.
+
+    Kitchen hands its group over as before: it lets Office go and stops, Office plays the queue
+    again, and Den stands alone.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_a_session(
+        scenario, monkeypatch, "Office", "Den"
+    )
+
+    await _take_out_in_the_member_list(scenario, kitchen_id, den_id)
+
+    assert _sent(scenario)[:2] == [("sonos_kitchen", "set_members"), ("sonos_kitchen", "stop")]
+    assert ("sonos_office", "play_media") in _sent(scenario)
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).group_members == []
+        assert _state(scenario, player_id).synced_to is None
+
+
+async def test_a_leader_with_a_member_beside_its_session_stops_before_it_hands_it_over(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose group has a member on another protocol than the session stops it first.
+
+    Kitchen plays to Office and Study over AirPlay and to Den natively, beside the session. When
+    Kitchen leaves, its queue stops and starts again on the member that takes over.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    _, kitchen_airplay, (kitchen_id, office_id, den_id, study_id) = await _sonos_with_airplay(
+        scenario
+    )
+    await scenario.mass.players.cmd_set_members(
+        kitchen_id, player_ids_to_add=[den_id, office_id, study_id]
+    )
+    await scenario.idle()
+    await _play_in_flow_mode(scenario, kitchen_airplay, kitchen_id)
+    scenario.timeline.clear()
+    # Den, the first member, takes over, and can not lead Study, which groups over AirPlay only
+    scenario.expect_log("can not be grouped with")
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert ("airplay_kitchen", ("set_members", None, ["airplay_kitchen"])) not in scenario.timeline
+    assert "stop" in [command for _, command in _sent(scenario)]
+    assert "play_media" in [command for _, command in _sent(scenario)]
+
+
+def _slow_step_out(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Let Kitchen's device take two seconds to step out of its session.
+
+    It steps out after one second, and confirms the step-out a second after that.
+    """
+    kitchen = scenario.protocol("sonos_kitchen")
+    set_members = kitchen.set_members
+
+    async def _set_members(
+        player_ids_to_add: list[str] | None = None, player_ids_to_remove: list[str] | None = None
+    ) -> None:
+        if player_ids_to_remove == [kitchen.protocol_id]:
+            await asyncio.sleep(1)
+            await set_members(player_ids_to_add, player_ids_to_remove)
+            await asyncio.sleep(1)
+            return
+        await set_members(player_ids_to_add, player_ids_to_remove)
+
+    monkeypatch.setattr(kitchen, "set_members", _set_members)
+
+
+async def test_a_queue_changing_hands_follows_no_report_of_its_old_leader(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The queue of a leader that steps out follows neither its position nor its idle report.
+
+    While its device takes its time to step out, Kitchen reports that its position started
+    over, and then that it is idle. The queue plays on from the place it reached, and Office
+    takes it on from there.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    kitchen = scenario.protocol("sonos_kitchen")
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+    _slow_step_out(scenario, monkeypatch)
+
+    leaves = await scenario.command(_uncheck(scenario, kitchen_id))
+    await scenario.report(kitchen, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time())
+    await scenario.advance(0.9)
+    after_the_position = _music(scenario, kitchen_id)
+    await scenario.advance(1)
+    after_the_idle_report = _music(scenario, kitchen_id)
+    await scenario.idle()
+    await leaves
+
+    assert after_the_position[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert after_the_position[3] == pytest.approx(elapsed + 0.9, abs=0.2)
+    assert after_the_idle_report[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert after_the_idle_report[3] == pytest.approx(elapsed + 1.9, abs=0.2)
+    assert _music(scenario, office_id)[:3] == (PlaybackState.PLAYING, item_id, items)
+
+
+async def test_a_queue_changing_hands_follows_the_track_that_ended_meanwhile(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A queue whose track ends while it changes hands shows the next track once it is handed over.
+
+    The queue plays two tracks as one flow stream, and Office takes Den over slowly while the
+    first track ends.
+    """
+    kitchen_id, (office_id, _) = await _kitchen_leads_a_session(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    queues = scenario.mass.player_queues
+    queue_id = queues.queue_id_for(kitchen_id)
+    await queues.play_media(queue_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    first, second = queues.items(queue_id)
+    queues.queue_data(queue_id).flow_mode_stream_log = [
+        PlayLogEntry(first.queue_item_id, duration=TRACK_SECONDS, seconds_streamed=TRACK_SECONDS),
+        PlayLogEntry(second.queue_item_id, duration=TRACK_SECONDS),
+    ]
+    await scenario.advance(TRACK_SECONDS - PLAYED_SECONDS - 1)
+    office = scenario.protocol("sonos_office")
+    set_members = office.set_members
+
+    async def _take_over_slowly(
+        player_ids_to_add: list[str] | None = None, player_ids_to_remove: list[str] | None = None
+    ) -> None:
+        await asyncio.sleep(2)
+        await set_members(player_ids_to_add, player_ids_to_remove)
+
+    monkeypatch.setattr(office, "set_members", _take_over_slowly)
+    assert _position(scenario, kitchen_id).uri == TEST_TRACK_URI
+
+    leaves = await scenario.command(_uncheck(scenario, kitchen_id))
+    await scenario.advance(2)
+
+    assert leaves.done()
+    assert _position(scenario, office_id).uri == OTHER_TRACK_URI
+    await leaves
+
+
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_leader_whose_step_out_fails_keeps_its_group_and_its_queue(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, member_names: tuple[str, ...]
+) -> None:
+    """
+    A leader whose device fails to step out of its session keeps playing it, and says so.
+
+    The error reaches the caller; Kitchen keeps its queue, which plays on, and Office keeps
+    its own.
+
+    :param member_names: The speakers that follow Kitchen.
+    """
+    kitchen_id, member_ids = await _kitchen_leads_a_session(scenario, monkeypatch, *member_names)
+    office_id = member_ids[0]
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    music = _music(scenario, kitchen_id)
+    step_out = AsyncMock(side_effect=PlayerCommandFailed("no answer"))
+    monkeypatch.setattr(scenario.protocol("sonos_kitchen"), "set_members", step_out)
+
+    with pytest.raises(PlayerCommandFailed, match="no answer"):
+        await _take_out_in_the_member_list(scenario, kitchen_id)
+    await scenario.idle()
+
+    step_out.assert_awaited_once_with(player_ids_to_remove=["sonos_kitchen"])
+    assert (queues.queue_id_for(kitchen_id), queues.queue_id_for(office_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert _music(scenario, kitchen_id)[:3] == music[:3]
+    assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
+    assert _music(scenario, office_id)[0] == PlaybackState.IDLE
+
+
+async def test_a_new_leader_that_fails_to_take_the_others_over_plays_the_queue_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A new leader whose device fails to take the other members over plays the music on alone.
+
+    The error reaches the caller; Office holds the queue, which plays on, and Den plays on
+    beside it.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_a_session(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    _, item_id, items, _ = _music(scenario, kitchen_id)
+    office = scenario.protocol("sonos_office")
+    monkeypatch.setattr(
+        office, "set_members", AsyncMock(side_effect=PlayerCommandFailed("no answer"))
+    )
+
+    with pytest.raises(PlayerCommandFailed, match="no answer"):
+        await _take_out_in_the_member_list(scenario, kitchen_id)
+    await scenario.idle()
+
+    assert queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _music(scenario, office_id)[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, den_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, den_id).synced_to is None
+
+
+# seconds a sleep timer set for a while runs, which ends before the track does
+SLEEP_SECONDS = 40
+
+
+@pytest.mark.parametrize(
+    ("mode", "stays_on_kitchen"),
+    [(SleepTimerMode.END_OF_ITEM, False), (SleepTimerMode.DURATION, True)],
+)
+async def test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: SleepTimerMode,
+    stays_on_kitchen: bool,
+) -> None:
+    """
+    A sleep timer set on a leader that steps out never stops the music it hands over.
+
+    A timer to the end of the track is cleared, on the queue and on Kitchen; a timer that runs
+    for a while stays on Kitchen. Office plays on without one.
+
+    :param mode: The kind of timer set on Kitchen.
+    :param stays_on_kitchen: Whether the timer is still set on Kitchen afterwards.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    players.set_sleep_timer(kitchen_id, seconds=SLEEP_SECONDS, mode=mode)
+    await scenario.settle()
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert _sent(scenario) == [("sonos_kitchen", "set_members")]
+    assert queues.queue_data(kitchen_queue_id).sleep_timer_target is None
+    assert (players.get_sleep_timer(kitchen_id) is not None) is stays_on_kitchen
+    assert players.get_sleep_timer(office_id) is None
+    await scenario.advance(SLEEP_SECONDS)
+    assert players.get_sleep_timer(kitchen_id) is None
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+
+
+async def test_a_member_on_a_sendspin_bridge_is_led_on_by_the_new_leader(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A member that plays through a Sendspin bridge stays in the session the new leader leads on.
+
+    Office, a Home Assistant player, follows Kitchen through its Sendspin protocol. Den, an
+    AirPlay speaker, follows through the Sendspin bridge that rides on it. Kitchen steps out,
+    and Office takes Den's bridge over; nothing stops.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    sendspin = await scenario.add_provider("sendspin")
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    can_group_with = {sendspin.instance_id}
+    kitchen = sendspin.protocol(
+        "sendspin_kitchen",
+        "Kitchen",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    office = hass.protocol("hass_office", "Office", identifiers=_device(50))
+    office_sendspin = sendspin.protocol(
+        "sendspin_office",
+        "Office",
+        role="audio",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    den = airplay.protocol("airplay_den", "Den", identifiers=_device(51))
+    den_bridge = sendspin.protocol(
+        "sendspin_bridge_den",
+        "Den",
+        role="audio",
+        underlying_protocol_id="airplay_den",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    for protocol in (kitchen, office, office_sendspin, den, den_bridge):
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id = _player_id(scenario, kitchen)
+    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.idle()
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+    await _play_in_flow_mode(scenario, kitchen, kitchen_id)
+    scenario.timeline.clear()
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert scenario.timeline == [
+        ("sendspin_kitchen", ("set_members", None, ["sendspin_kitchen"])),
+        ("sendspin_office", ("set_members", ["sendspin_bridge_den"], None)),
+    ]
+    assert scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _active_output(scenario, den_id) == "sendspin_bridge_den"
 
 
 async def _mixed_makes(scenario: Scenario) -> tuple[FakeProtocol, str, str]:
