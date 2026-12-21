@@ -98,9 +98,6 @@ LOGGER = logging.getLogger(__name__)
 # referenced by their migration
 LEGACY_PLAYER_ID_AUTO = "__auto__"
 
-# shared prefix of the removed per-player Bose SoundTouch preset keys
-LEGACY_BOSE_PRESET_KEY_PREFIX = "preset_"
-
 # removed MSX Bridge provider config keys, only referenced by their migration
 LEGACY_MSX_BRIDGE_KEYS = ("enable_player_grouping", "enable_sendspin_bridge")
 
@@ -667,7 +664,7 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # provider key whose config had already been removed (e.g. removing an unsupported provider
     # while a load/retry was still in flight), leaving an entry with only a last_error and no
     # 'domain'. Such stubs are dead data and crash get_provider_configs on startup.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     all_provider_configs = data.get(CONF_PROVIDERS, {})
     if isinstance(all_provider_configs, dict):
         orphaned = [
@@ -683,33 +680,27 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # Move queue-scoped settings (crossfade duration, volume normalization) from the per-player
     # config to the new per-queue config, under the player id: the queue of the player moves
     # them to its own id when the player registers.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_player_queue_settings(data):
         changed = True
 
     # Promote local_audio attribution stubs to regular players and fold the settings of
     # their (now obsolete) universal player wrappers back onto them.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_local_audio_attribution_stubs(data):
         changed = True
 
     # Give Apple TVs paired before native power control existed the current
     # default ("native") instead of the stale "none" that hid their power button.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_airplay_apple_power_control(data):
         changed = True
 
         # Move player-owned credential/pairing keys (AirPlay creds, Fully Kiosk / MPD password)
     # from the player config `values` into the player's encrypted `setup_data`, so those reads
     # switch to Player.get_setup_value now that pairing/credentials are owned by the setup flows.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_player_setup_data(data):
-        changed = True
-
-    # Drop the per-player Bose SoundTouch preset mappings; presets are now mapped once on
-    # the provider config and shared by all its speakers.
-    # TODO: remove after 2.11 release
-    if _migrate_bose_soundtouch_presets(data):
         changed = True
 
     # Rewrite stored player icons from legacy values (mdi-* names and pre-1.0 picker
@@ -1768,41 +1759,6 @@ def _migrate_msx_bridge_settings(data: dict[str, Any]) -> bool:
         if len(kept_ids) != len(cached_ids):
             player_values[LEGACY_LINKED_PROTOCOL_IDS] = kept_ids
             changed = True
-    return changed
-
-
-def _migrate_bose_soundtouch_presets(data: dict[str, Any]) -> bool:
-    """
-    Remove the per-player Bose SoundTouch preset mappings.
-
-    The physical preset buttons are now mapped once on the provider config, so the same
-    button plays the same content on every speaker. The old per-player values are dropped
-    rather than promoted: several speakers can hold conflicting mappings and there is no
-    correct winner, so the user maps the buttons once more on the provider.
-    """
-    all_player_configs = data.get(CONF_PLAYERS, {})
-    if not isinstance(all_player_configs, dict):
-        return False
-    changed = False
-    for player_id, player_cfg in all_player_configs.items():
-        if not isinstance(player_cfg, dict):
-            continue
-        if str(player_cfg.get("provider", "")).split("--", 1)[0] != "bose_soundtouch":
-            continue
-        values = player_cfg.get("values")
-        if not isinstance(values, dict):
-            continue
-        preset_keys = [key for key in values if key.startswith(LEGACY_BOSE_PRESET_KEY_PREFIX)]
-        if not preset_keys:
-            continue
-        for key in preset_keys:
-            del values[key]
-        LOGGER.info(
-            "Removed the per-player preset mappings for Bose SoundTouch player %s; "
-            "map the preset buttons on the provider settings instead",
-            player_id,
-        )
-        changed = True
     return changed
 
 
