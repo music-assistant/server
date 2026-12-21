@@ -50,8 +50,7 @@ dependencies = [
   "torch==2.13.0",
   "torchaudio==2.11.1",
   "gql[all]==4.4.0",
-  # our fork adds certificate_pem/key_pem (persistent DTLS identity), which upstream has not released yet
-  "aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@950e7f0fef33000e701bae48e4872913cebbcc9a",
+  "aiolibdatachannel==2026.12.20",
   "pyjwt[crypto]>=2.10.1",
 ]
 description = "Music Assistant"

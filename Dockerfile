@@ -50,9 +50,9 @@ COPY requirements_all.txt .
 #         rm -rf /var/lib/apt/lists/*; \
 #     fi
 
-# TODO: Remove git and the compilers once aiolibdatachannel and yappi are installed from PyPI
+# yappi is built from a Git checkout.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends git gcc g++ && \
+    apt-get install -y --no-install-recommends git gcc libc6-dev && \
     rm -rf /var/lib/apt/lists/*
 
 # ensure UV is installed
