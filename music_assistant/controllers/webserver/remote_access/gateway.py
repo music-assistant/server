@@ -31,9 +31,11 @@ from aiolibdatachannel import (
     StateChangeEvent,
     install_python_logger,
 )
+from music_assistant_models.errors import InsufficientPermissions
 
 from music_assistant.constants import MASS_LOGGER_NAME, VERBOSE_LOG_LEVEL
-from music_assistant.controllers.streams.live_announcements import LIVE_ANNOUNCEMENT_ROUTE
+
+from . import CHANNEL_HTTP_PROXY, CHANNEL_SENDSPIN
 
 if TYPE_CHECKING:
     from aiolibdatachannel import DataChannel
@@ -88,10 +90,6 @@ HTTP_PROXY_DROPPED_HEADERS: Final = frozenset(
     }
 )
 
-# Labels of the data channels the gateway routes, next to the client's own API channel
-CHANNEL_SENDSPIN = "sendspin"
-CHANNEL_LIVE_ANNOUNCEMENT = "live_announcement"
-CHANNEL_HTTP_PROXY = "http_proxy"
 # Prefix of the labels that open a WebSocket route a plugin registered: ws:<name>:<unique id>
 CHANNEL_WEBSOCKET_PREFIX = "ws:"
 
@@ -138,7 +136,7 @@ class WebRTCSession:
     # Main API channel (ma-api) - bridges to local MA WebSocket API
     data_channel: DataChannel | None = None
     local_ws: aiohttp.ClientWebSocketResponse | None = None
-    # Channels served by label (sendspin, live announcements, http proxy)
+    # Channels served by their full label.
     channels: dict[str, _ServedChannel] = field(default_factory=dict)
     # Client message being reassembled from __chunk__ frames (one at a time, in order)
     chunk_group: _InboundChunkGroup | None = None
@@ -207,8 +205,7 @@ class WebRTCGateway:
         :param sendspin_forwarding_callback: Callback returning, for a session id and the
             WebSocket its Sendspin channel is forwarded over, what to hold while it is.
         :param websocket_route_callback: Callback returning, for a session id and the name in
-            a ``ws:<name>:<unique id>`` channel label, the local WebSocket path to bridge that
-            channel to, or None when the session may not open it.
+            a bare or ``ws:<name>:<unique id>`` label, the registered WebSocket path or None.
         """
         self.http_session = http_session
         self.signaling_url = signaling_url
@@ -222,15 +219,10 @@ class WebRTCGateway:
         self._sendspin_forwarding_callback = sendspin_forwarding_callback
         self._websocket_route_callback = websocket_route_callback
 
-        # Data channel label -> the handler that serves it. The bridged labels each name a
-        # local WebSocket; the live announcement route sits on the same webserver as the
-        # ma-api WebSocket. The http proxy is served in-process instead of bridged.
+        # Data channel label -> the handler that serves it. The sendspin label is bridged to a
+        # local WebSocket; the http proxy is served in-process instead of bridged.
         self._channel_handlers: dict[str, _ChannelHandler] = {
             CHANNEL_SENDSPIN: self._bridge_sendspin,
-            CHANNEL_LIVE_ANNOUNCEMENT: partial(
-                self._bridge_websocket,
-                target=_BridgeTarget(_ws_url_for_path(self.local_ws_url, LIVE_ANNOUNCEMENT_ROUTE)),
-            ),
             CHANNEL_HTTP_PROXY: self._serve_http_proxy,
         }
 
@@ -838,7 +830,15 @@ class WebRTCGateway:
     async def _accept_channels(self, session: WebRTCSession) -> None:
         """Accept incoming data channels and start their handlers."""
         async for channel in session.pc.incoming_data_channels():
-            if (handler := self._channel_handlers.get(channel.label)) is not None:
+            try:
+                handler = self._channel_handlers.get(
+                    channel.label
+                ) or self._websocket_route_handler(session.session_id, channel.label)
+            except InsufficientPermissions:
+                # A registered label offered before sign-in must not become the API channel.
+                channel.close()
+                continue
+            if handler is not None:
                 if channel.label in session.channels:
                     # replacing the entry would leave the running handler untracked, and
                     # tearing either one down would then orphan the other's resources
@@ -852,10 +852,10 @@ class WebRTCGateway:
                 served = _ServedChannel(label=channel.label, channel=channel)
                 session.channels[channel.label] = served
                 session.pc.spawn_task(handler(session, served, channel))
-            elif channel.label.startswith(CHANNEL_WEBSOCKET_PREFIX):
-                self._accept_websocket_route_channel(session, channel)
-            elif session.data_channel is None:
-                # the browser opens its API channel first, whatever label it gives it
+            elif session.data_channel is None and not channel.label.startswith(
+                CHANNEL_WEBSOCKET_PREFIX
+            ):
+                # The first unrecognised bare label is the API channel.
                 session.data_channel = channel
                 session.pc.spawn_task(self._bridge_ma_api(session, channel))
             else:
@@ -868,29 +868,20 @@ class WebRTCGateway:
                 )
                 channel.close()
 
-    def _accept_websocket_route_channel(self, session: WebRTCSession, channel: DataChannel) -> None:
-        """Bridge a ws:<name>:<unique id> channel to the WebSocket route registered as name."""
-        name, _, open_id = channel.label.removeprefix(CHANNEL_WEBSOCKET_PREFIX).partition(":")
-        path = (
-            self._websocket_route_callback(session.session_id, name)
-            if self._websocket_route_callback
-            else None
-        )
-        if not open_id or path is None or channel.label in session.channels:
-            self.logger.warning(
-                "Refusing data channel '%s' for session %s", channel.label, session.session_id
-            )
-            channel.close()
-            return
-        served = _ServedChannel(label=channel.label, channel=channel)
-        session.channels[channel.label] = served
-        session.pc.spawn_task(
-            self._bridge_websocket(
-                session,
-                served,
-                channel,
-                target=_BridgeTarget(_ws_url_for_path(self.local_ws_url, path)),
-            )
+    def _websocket_route_handler(self, session_id: str, label: str) -> _ChannelHandler | None:
+        """Resolve a bare or per-open label to its registered WebSocket bridge."""
+        if self._websocket_route_callback is None:
+            return None
+        name = label
+        if label.startswith(CHANNEL_WEBSOCKET_PREFIX):
+            name, _, open_id = label.removeprefix(CHANNEL_WEBSOCKET_PREFIX).partition(":")
+            if not open_id:
+                return None
+        path = self._websocket_route_callback(session_id, name)
+        if path is None:
+            return None
+        return partial(
+            self._bridge_websocket, target=_BridgeTarget(_ws_url_for_path(self.local_ws_url, path))
         )
 
     async def _bridge_ma_api(self, session: WebRTCSession, channel: DataChannel) -> None:

@@ -25,6 +25,7 @@ from aiolibdatachannel import (
     RTCError,
 )
 from cryptography.hazmat.primitives import serialization
+from music_assistant_models.errors import InsufficientPermissions
 
 from music_assistant.constants import CONF_CORE, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.webserver.remote_access import (
@@ -1638,9 +1639,10 @@ async def test_live_announcement_channel_bridges_to_the_webserver(
     """A live announcement channel reaches the webserver route that takes the audio."""
     http_session = _FakeHttpSession()
     sendspin_forwarding = Mock()
-    gateway = _routing_gateway(
+    gateway = _live_announcement_gateway(
         cert_pems,
         http_session,
+        "announce-session",
         local_ws_url=local_ws_url,
         sendspin_forwarding_callback=sendspin_forwarding,
     )
@@ -1866,6 +1868,97 @@ async def test_a_reused_websocket_route_label_is_refused(cert_pems: tuple[str, s
         assert first.closed is False
     finally:
         await gateway._close_session("reuse-session")
+
+
+LIVE_ANNOUNCEMENT_URL = "ws://127.0.0.1:8095/live_announcement"
+
+
+def _live_announcement_gateway(
+    cert_pems: tuple[str, str],
+    http_session: _FakeHttpSession,
+    signed_in_session: str,
+    **kwargs: Any,
+) -> WebRTCGateway:
+    """Create a routing gateway where only the given session may open live_announcement."""
+    gateway = _routing_gateway(cert_pems, http_session, **kwargs)
+
+    def lookup(session_id: str, name: str) -> str | None:
+        if name != "live_announcement":
+            return None
+        if session_id != signed_in_session:
+            raise InsufficientPermissions
+        return "/live_announcement"
+
+    gateway._websocket_route_callback = lookup
+    return gateway
+
+
+@pytest.mark.parametrize(
+    ("first_label", "second_label"),
+    [
+        ("live_announcement", "live_announcement"),
+        ("live_announcement", "ws:live_announcement:2"),
+        ("ws:live_announcement:1", "live_announcement"),
+        ("ws:live_announcement:1", "ws:live_announcement:2"),
+    ],
+)
+async def test_live_announcement_channels_are_tracked_by_full_label(
+    cert_pems: tuple[str, str],
+    first_label: str,
+    second_label: str,
+) -> None:
+    """Only identical labels collide, and closing one frees its label for reuse."""
+    http_session = _FakeHttpSession()
+    gateway = _live_announcement_gateway(cert_pems, http_session, "announce-session")
+    session, pc = _register_routed_session(gateway, "announce-session")
+    first = _FakeBidiChannel(label=first_label)
+    pc.offer_channel(_FakeBidiChannel())
+    pc.offer_channel(first)
+    try:
+        await _wait_for(lambda: LIVE_ANNOUNCEMENT_URL in http_session.websockets)
+        local_ws = http_session.websockets[LIVE_ANNOUNCEMENT_URL]
+
+        second = _FakeBidiChannel(label=second_label)
+        pc.offer_channel(second)
+        await _wait_for(
+            lambda: second.closed or http_session.dialed.count(LIVE_ANNOUNCEMENT_URL) > 1
+        )
+        assert second.closed == (first_label == second_label)
+        assert first.closed is False
+
+        first.close()
+        await _wait_for(lambda: local_ws.closed and first_label not in session.channels)
+        assert "announce-session" in gateway.sessions
+        pc.offer_channel(_FakeBidiChannel(label=first_label))
+        await _wait_for(lambda: first_label in session.channels)
+        assert set(session.channels) == {first_label, second_label}
+    finally:
+        await gateway._close_session("announce-session")
+
+
+@pytest.mark.parametrize("opened_first", [True, False])
+@pytest.mark.parametrize("label", ["live_announcement", "ws:live_announcement:1"])
+async def test_a_live_announcement_channel_needs_a_signed_in_session(
+    cert_pems: tuple[str, str], opened_first: bool, label: str
+) -> None:
+    """Until its session signs in, live_announcement is refused and never taken for the API."""
+    http_session = _FakeHttpSession()
+    gateway = _live_announcement_gateway(cert_pems, http_session, "other-session")
+    session, pc = _register_routed_session(gateway, "unsigned-session")
+    api_channel = _FakeBidiChannel()
+    channel = _FakeBidiChannel(label=label)
+    if not opened_first:
+        pc.offer_channel(api_channel)
+        await _wait_for(lambda: session.local_ws is not None)
+    pc.offer_channel(channel)
+    if opened_first:
+        pc.offer_channel(api_channel)
+    try:
+        await _wait_for(lambda: channel.closed and session.local_ws is not None)
+        assert session.data_channel is cast("DataChannel", api_channel)
+        assert http_session.dialed == [f"{LOCAL_WS_URL}?webrtc_session_id=unsigned-session"]
+    finally:
+        await gateway._close_session("unsigned-session")
 
 
 async def test_remote_access_gateway_looks_up_websocket_routes_on_the_webserver(
