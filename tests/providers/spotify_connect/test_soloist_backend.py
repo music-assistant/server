@@ -18,7 +18,6 @@ import pytest
 from music_assistant_models.enums import ContentType, RepeatMode, StreamType
 from music_assistant_models.errors import AudioError
 
-from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
 from music_assistant.providers.spotify_connect.base import (
     AUDIO_QUALITY_HIGH,
     AUDIO_QUALITY_LOSSLESS,
@@ -820,8 +819,8 @@ async def test_event_resets_restart_counter() -> None:
     assert backend._restart_error_count == 0
 
 
-async def test_get_stream_source_named_pipe_with_readrate_pacing() -> None:
-    """The stream source is the sink FIFO as a named pipe, paced by ffmpeg readrate."""
+async def test_get_stream_source_is_the_sink_fifo_without_pacing_args() -> None:
+    """The stream source is the sink FIFO as a named pipe; the core paces it, not its args."""
     backend, _events = _make_backend()
     server: Any = _FakeServer()
     sink: Any = _FakeSink()
@@ -833,12 +832,7 @@ async def test_get_stream_source_named_pipe_with_readrate_pacing() -> None:
 
     assert source.stream_type is StreamType.NAMED_PIPE
     assert source.path == str(sink.fifo_path)
-    assert source.extra_input_args == [
-        "-readrate",
-        "1",
-        "-readrate_initial_burst",
-        str(LIVE_SOURCE_INPUT_BURST),
-    ]
+    assert source.extra_input_args == []
 
 
 @pytest.mark.parametrize("sink_generation", [1, 0])

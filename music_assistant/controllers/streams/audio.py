@@ -1670,14 +1670,15 @@ class StreamsAudio:
         AudioSources are live/realtime: bytes flow at the producer's pace, with
         no pre-buffering, no loudness hydration, no volume normalization, no
         crossfade/fade-in, no playback-speed shift, no next-track preload. The
-        path stays as small as possible to keep end-to-end latency low.
+        path stays as small as possible to keep end-to-end latency low. A source
+        whose stream details set ``needs_pacing`` is held to playback speed.
 
         Fast path: when the source PCM format already matches the consumer's
-        ``pcm_format``, the provider's bytes are paced in Python and forwarded
-        directly — no ffmpeg in the data path.
+        ``pcm_format``, the provider's bytes are forwarded directly — no ffmpeg
+        in the data path.
 
         Slow path: when formats differ, ffmpeg resamples/recodes the stream
-        (with ``-readrate`` pacing) via ``get_media_stream``.
+        via ``get_media_stream``.
 
         :param streamdetails: The stream details of the source to stream.
         :param pcm_format: Output PCM format the consumer wants.
@@ -4737,13 +4738,8 @@ class StreamsAudio:
         # pipe that ffmpeg reads itself and a compressed custom stream, which the pacer of
         # _open_audio_source_generator passes on unpaced; its PCM is paced there already.
         # The initial burst grants a small bounded read-ahead so downstream
-        # jitter does not immediately underrun the player. Providers that need
-        # different pacing can pass their own -re/-readrate args to override.
-        if (
-            streamdetails.media_type == MediaType.AUDIO_SOURCE
-            and "-re" not in extra_input_args
-            and "-readrate" not in extra_input_args
-        ):
+        # jitter does not immediately underrun the player.
+        if streamdetails.media_type == MediaType.AUDIO_SOURCE and streamdetails.needs_pacing:
             extra_input_args += [
                 "-readrate",
                 "1",
@@ -5453,8 +5449,8 @@ class StreamsAudio:
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
         if streamdetails.audio_format == pcm_format:
-            async with aclosing(self._open_audio_source_generator(streamdetails)) as paced:
-                async for chunk in paced:
+            async with aclosing(self._open_audio_source_generator(streamdetails)) as pcm:
+                async for chunk in pcm:
                     yield chunk
             return
         # format mismatch → fall back to ffmpeg for resampling (still small chunks)
@@ -5475,7 +5471,7 @@ class StreamsAudio:
         seek_position: int = 0,
     ) -> AsyncGenerator[bytes]:
         """
-        Open the raw PCM generator for an AudioSource, paced at its own sample rate.
+        Open the raw PCM generator for an AudioSource, held to playback speed if it needs pacing.
 
         :param streamdetails: Details of the AudioSource to stream.
         :param seek_position: Requested seek offset in seconds.
@@ -5494,6 +5490,8 @@ class StreamsAudio:
             audio_source = read_named_pipe(streamdetails.path)
         else:
             raise AudioError(f"Unsupported stream_type {streamdetails.stream_type} for AudioSource")
+        if not streamdetails.needs_pacing:
+            return audio_source
         # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
         # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
         # backend) fills every buffer behind it with audio that a skip has to play out.

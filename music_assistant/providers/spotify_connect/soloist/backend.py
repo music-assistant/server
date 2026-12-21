@@ -27,7 +27,6 @@ from music_assistant_models.enums import ContentType, RepeatMode, StreamType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.pulse_capture import (
     CAPTURE_CHANNELS,
@@ -380,9 +379,8 @@ class SoloistBackend(SpotifyConnectBackend):
         read here — (re)creation is owned by the daemon supervisor and the
         generation watcher.
 
-        ffmpeg reads the FIFO directly and is the single pacing owner:
-        ``-readrate 1`` paces the read to realtime with a small initial burst
-        as jitter headroom — nothing else may sleep-pace this audio path.
+        The streams controller reads the FIFO at playback speed, as the provider's
+        stream details set ``needs_pacing``; nothing else may pace this audio path.
 
         :raises AudioError: No usable capture sink is currently available.
         """
@@ -390,16 +388,7 @@ class SoloistBackend(SpotifyConnectBackend):
         server = self._server
         if sink is None or server is None or self._sink_generation != server.generation:
             raise AudioError("Spotify Connect capture sink is not available")
-        return BackendStreamSource(
-            stream_type=StreamType.NAMED_PIPE,
-            path=str(sink.fifo_path),
-            extra_input_args=[
-                "-readrate",
-                "1",
-                "-readrate_initial_burst",
-                str(LIVE_SOURCE_INPUT_BURST),
-            ],
-        )
+        return BackendStreamSource(stream_type=StreamType.NAMED_PIPE, path=str(sink.fifo_path))
 
     async def discard_unread_audio(self) -> None:
         """Empty the capture sink's FIFO of the audio left from before this stream."""

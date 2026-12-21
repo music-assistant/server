@@ -322,6 +322,12 @@ class MyDemoPluginprovider(PluginProvider):
         # mass.players.audio_sources.update_metadata(owner_player_id, ...), with the
         # owner_player_id that on_source_selected received.
         #
+        # Set needs_pacing=True when your source can deliver audio faster than
+        # it plays (a decoder, a sink that is read on demand, or this demo's
+        # silence); the server then holds it to playback speed. Leave it off
+        # for audio a sender pushes at playback pace (a receiver such as
+        # AirPlay or VBAN).
+        #
         # Silence-during-pause contract:
         # - stream_type=CUSTOM: the server wraps your audio generator with a
         #   silence-keepalive, so you can just stop yielding bytes while the
@@ -346,6 +352,7 @@ class MyDemoPluginprovider(PluginProvider):
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.CUSTOM,
             stream_metadata=StreamMetadata(title=self.name),
+            needs_pacing=True,
         )
 
     async def get_audio_stream(

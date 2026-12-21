@@ -413,6 +413,7 @@ class SpotifyConnectProvider(PluginProvider):
             stream_metadata=daemon.stream_metadata,
             extra_input_args=stream_source.extra_input_args,
             expiration=0,
+            needs_pacing=True,
         )
 
     async def get_audio_stream(
