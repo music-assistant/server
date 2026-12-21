@@ -14,7 +14,7 @@ aiojellyfin==0.14.1
 aiolibdatachannel==2026.12.20
 aiomusiccast==0.16.0
 aiosendspin[server]==14.0.0
-aioslimproto==3.6.14
+aioslimproto==3.7.0
 aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
