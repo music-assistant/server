@@ -5,6 +5,9 @@
   },
   "errors": {
     "unknown_profile": "This room correction profile does not exist.",
-    "profile_name_missing": "A room correction profile needs a name."
+    "profile_name_missing": "A room correction profile needs a name.",
+    "grouped_player": "Ungroup the player first, room correction works on a player that plays alone.",
+    "unknown_session": "This measurement does not exist.",
+    "session_exists": "This player already has a room correction measurement."
   }
 }
