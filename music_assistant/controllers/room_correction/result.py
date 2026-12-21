@@ -269,13 +269,15 @@ class Result(Measuring):
         :param options: The design options to change, the others keep their value.
         """
         self._require_state(RESULT_STATES)
-        new_sound = self.sound if sound is None else _checked_sound(sound)
-        new_options = replace(self.options, **self._overrides(options))
+        # a change builds on the one still being designed, which it replaces
+        target_sound, target_options = self._target
+        new_sound = target_sound if sound is None else _checked_sound(sound)
+        new_options = replace(target_options, **self._overrides(options))
         new_sound = self._offered_sound(new_sound, new_options)
-        turns_on = new_options.pair_cancel and not self.options.pair_cancel
+        turns_on = new_options.pair_cancel and not target_options.pair_cancel
         if turns_on and (refusal := self._pair_cancel_refusal()):
             raise api_error(ActionUnavailable, refusal)
-        if (new_sound, new_options) == (self.sound, self.options):
+        if (new_sound, new_options) == self._target == (self.sound, self.options):
             return
         await self._redesign(new_sound, new_options, None)
 

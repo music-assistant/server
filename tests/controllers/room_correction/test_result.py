@@ -1181,6 +1181,43 @@ async def test_designs_of_the_shown_result_stay_while_a_newer_change_is_designed
     assert session.result.design.options[FULL_RANGE] is True
 
 
+@pytest.mark.parametrize(
+    ("second_change", "expected"),
+    [
+        # turned back off before the first design is ready
+        ({DIP_LIFT: False}, {DIP_LIFT: False, FULL_RANGE: False}),
+        # another option turned on meanwhile keeps the first one
+        ({FULL_RANGE: True}, {DIP_LIFT: True, FULL_RANGE: True}),
+    ],
+)
+async def test_option_changed_while_an_earlier_change_is_designed_ends_as_the_user_left_it(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    second_change: dict[str, bool],
+    expected: dict[str, bool],
+) -> None:
+    """A change sent while an earlier one is designed builds on it, and the earlier never shows."""
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
+    session = await start_session(controller)
+    await measure_to_result(session)
+
+    async with session.controller.engine_lock:
+        first = asyncio.create_task(controller.design(session.session_id, options={DIP_LIFT: True}))
+        while not session._target[1].dip_lift:
+            await asyncio.sleep(0)
+        second = asyncio.create_task(controller.design(session.session_id, options=second_change))
+        while not (second.done() or session._design_count > 1):
+            await asyncio.sleep(0)
+    results = await asyncio.gather(first, second, return_exceptions=True)
+
+    assert not [result for result in results if isinstance(result, BaseException)]
+    assert session.result is not None
+    assert {
+        option: session.result.design.options[option] for option in (DIP_LIFT, FULL_RANGE)
+    } == expected
+
+
 async def test_version_picked_during_a_design_change_is_designed_for_the_new_options(
     mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
