@@ -23,6 +23,7 @@ from music_assistant_models.room_correction import (
 )
 
 from music_assistant.controllers.room_correction import controller as controller_module
+from music_assistant.controllers.room_correction import profiles as profiles_module
 from music_assistant.controllers.room_correction.constants import (
     ENDED_FILENAME,
     PLAYING_SIGNAL_FILENAME,
@@ -351,6 +352,48 @@ async def test_kept_recordings_stay_at_start_while_a_profile_cannot_be_read(
     await controller.setup(MagicMock())
 
     assert orphan.is_dir()
+
+
+async def test_kept_recordings_stay_at_start_while_the_profiles_cannot_be_listed(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the list of profiles any kept folder may belong to one, so the start deletes none."""
+    orphan = Path(controller._sessions_dir(kept=True), "orphan")
+    orphan.mkdir(parents=True)
+    await controller.close()
+
+    def _unlistable(_profiles_dir: str) -> None:
+        raise PermissionError("no access to the profiles")
+
+    monkeypatch.setattr(profiles_module, "_read_profiles", _unlistable)
+
+    await controller.setup(MagicMock())
+
+    assert orphan.is_dir()
+
+
+@pytest.mark.parametrize("failing", ["_delete_folders_without_profile", "_folder_names"])
+async def test_room_correction_starts_when_the_kept_recordings_cannot_be_cleaned_up(
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing: str,
+) -> None:
+    """A step of the start that fails on the kept folders is logged, and the routes still come."""
+    session = await start_session(controller, keep_recordings=True)
+    await measure_step(session)
+    await controller.close()
+
+    def _fail(*_args: Any) -> None:
+        raise PermissionError("no access to the kept recordings")
+
+    monkeypatch.setattr(controller_module, failing, _fail)
+
+    await controller.setup(MagicMock())
+
+    assert controller._unregister
+    assert Path(session.session_dir, "check_level.flac").is_file()
+    assert "no access to the kept recordings" in caplog.text
 
 
 async def test_kept_recordings_download_as_a_zip_of_the_session_folder(

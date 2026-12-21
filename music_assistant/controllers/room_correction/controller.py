@@ -192,13 +192,21 @@ class RoomCorrectionController(CoreController):
         await asyncio.to_thread(shutil.rmtree, self._sessions_dir(kept=False), ignore_errors=True)
         # a profile this server cannot read, such as one a newer version wrote, may own a folder
         if every_profile_read:
-            await asyncio.to_thread(
-                _delete_folders_without_profile,
-                self._sessions_dir(kept=True),
-                self.profiles.session_ids(),
+            try:
+                await asyncio.to_thread(
+                    _delete_folders_without_profile,
+                    self._sessions_dir(kept=True),
+                    self.profiles.session_ids(),
+                )
+            except Exception:
+                self.logger.exception("Could not delete the kept recordings without a profile")
+        try:
+            self._kept_sessions = await asyncio.to_thread(
+                _folder_names, self._sessions_dir(kept=True)
             )
-        self._kept_sessions = await asyncio.to_thread(_folder_names, self._sessions_dir(kept=True))
-        await self._prune_unsaved()
+            await self._prune_unsaved()
+        except Exception:
+            self.logger.exception("Could not read the kept room correction recordings")
         self._unregister = [
             self.mass.webserver.register_dynamic_route(CAPTURE_ROUTE, self._handle_capture, "GET"),
             self.mass.webserver.register_dynamic_route(
