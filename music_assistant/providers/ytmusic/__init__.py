@@ -1095,6 +1095,10 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             # building model objects from the raw payload is CPU-bound; run off the event loop
             folders: list[RecommendationFolder] = []
             for section in recommendations:
+                if not section.get("title"):
+                    # an untitled home section has no name or id to show it under
+                    self.logger.debug("Skipping untitled home section: %s", section)
+                    continue
                 folder = RecommendationFolder(
                     name=section["title"],
                     item_id=f"{self.instance_id}_{section['title']}",
