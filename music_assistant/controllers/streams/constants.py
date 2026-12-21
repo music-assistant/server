@@ -337,7 +337,7 @@ def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
     )
 
 
-def _get_default_buffer_size() -> str:
+def _get_default_buffer_size() -> BufferSize:
     # Unknown memory (0.0) picks the conservative Minimal default, unlike the
     # available-presets list which fails open — meets_memory_target() also fails open,
     # so the 0.0 case is handled explicitly here before consulting it.
@@ -350,7 +350,7 @@ def _get_default_buffer_size() -> str:
     return BufferSize.MINIMAL
 
 
-CONF_BUFFER_SIZE_DEFAULT: Final[str] = _get_default_buffer_size()
+CONF_BUFFER_SIZE_DEFAULT: Final[BufferSize] = _get_default_buffer_size()
 CONF_ALLOW_CROSSFADE_SAME_ALBUM: Final[str] = "allow_crossfade_same_album"
 CONF_SMART_FADES_LOG_LEVEL: Final[str] = "smart_fades_log_level"
 CONF_STREAM_SOURCE_MODE: Final[str] = "stream_source_mode"
