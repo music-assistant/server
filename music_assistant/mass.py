@@ -435,6 +435,7 @@ class MusicAssistant:
         # one-off: drop the retired local_audio provider on installs that never played
         # through it. Needs the databases, so it cannot run with the settings migrations,
         # and must precede the provider load so its tombstone never flashes a banner.
+        # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
         await cleanup_retired_local_audio(self)
         # turn the SMB and NFS music sources into Local files sources on a storage location. Runs
         # at every start and only does something when such a source exists. Needs the library
@@ -446,6 +447,7 @@ class MusicAssistant:
         # the access records that now live on the sources. Needs the users from the auth
         # database, so it cannot run with the settings migrations, and must precede the
         # provider load so no provider is served a record that is still to be written.
+        # TODO: remove once direct upgrades from 2.10 and earlier are unsupported
         await migrate_provider_access(self)
         # one-off: store the continuous stream as playback method of the players that played one
         # for crossfade or the audio overlay. Needs the cached queues, so it cannot run with the
@@ -465,6 +467,7 @@ class MusicAssistant:
         # those never resolve, so the frontend cannot render them and the user cannot remove
         # them. Reads the provider config, so it must not wait for the providers to load.
         # Only needed for installs broken before provider removal started cleaning up.
+        # TODO: remove once direct upgrades from 2.10 and earlier are unsupported
         await self.music.cleanup_stale_provider_shortcuts()
         # the providers schedule audio on the timeline clock, so it gets its rate first
         TimelineRateKeeper(self).start()

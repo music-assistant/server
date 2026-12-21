@@ -664,6 +664,7 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # provider key whose config had already been removed (e.g. removing an unsupported provider
     # while a load/retry was still in flight), leaving an entry with only a last_error and no
     # 'domain'. Such stubs are dead data and crash get_provider_configs on startup.
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     all_provider_configs = data.get(CONF_PROVIDERS, {})
     if isinstance(all_provider_configs, dict):
         orphaned = [
@@ -679,22 +680,26 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # Move queue-scoped settings (crossfade duration, volume normalization) from the per-player
     # config to the new per-queue config, under the player id: the queue of the player moves
     # them to its own id when the player registers.
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_player_queue_settings(data):
         changed = True
 
     # Promote local_audio attribution stubs to regular players and fold the settings of
     # their (now obsolete) universal player wrappers back onto them.
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_local_audio_attribution_stubs(data):
         changed = True
 
     # Give Apple TVs paired before native power control existed the current
     # default ("native") instead of the stale "none" that hid their power button.
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_airplay_apple_power_control(data):
         changed = True
 
         # Move player-owned credential/pairing keys (AirPlay creds, Fully Kiosk / MPD password)
     # from the player config `values` into the player's encrypted `setup_data`, so those reads
     # switch to Player.get_setup_value now that pairing/credentials are owned by the setup flows.
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_player_setup_data(data):
         changed = True
 
