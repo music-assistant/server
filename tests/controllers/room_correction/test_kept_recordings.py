@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import zipfile
 from pathlib import Path
@@ -23,11 +24,13 @@ from music_assistant_models.room_correction import (
 
 from music_assistant.controllers.room_correction import controller as controller_module
 from music_assistant.controllers.room_correction.constants import (
+    ENDED_FILENAME,
     PLAYING_SIGNAL_FILENAME,
     ErrorCode,
     SessionState,
 )
 from music_assistant.controllers.room_correction.session_base import StepError
+from music_assistant.helpers.datetime import utc_timestamp
 from tests.controllers.room_correction.common import (
     PARAMETRIC,
     PLAYER_ID,
@@ -175,7 +178,7 @@ async def test_the_api_model_carries_every_key_of_a_profile(
 async def test_recordings_go_with_the_result_unless_the_player_keeps_them(
     controller: RoomCorrectionController, ending: str, keep: bool
 ) -> None:
-    """The keep setting keeps the recordings of a saved result, a discarded one always loses them."""
+    """The keep setting keeps the recordings of a result, saved or discarded."""
     session = await start_session(controller, keep_recordings=keep)
     await measure_to_result(session)
     assert Path(session.session_dir, "pos0.flac").is_file() is keep
@@ -186,7 +189,7 @@ async def test_recordings_go_with_the_result_unless_the_player_keeps_them(
     else:
         await controller.discard_session(session.session_id)
 
-    assert Path(session.session_dir).is_dir() is (keep and ending == "save")
+    assert Path(session.session_dir).is_dir() is keep
     assert session.session_dir.startswith(controller.mass.storage_path) is keep
 
 
@@ -264,6 +267,74 @@ async def test_measurement_folder_without_a_profile_is_swept_at_start(
 
     assert not orphan.exists()
     assert Path(saved.session_dir, "pos0.flac").is_file()
+
+
+async def test_unsaved_kept_measurement_stays_until_the_next_one_of_its_player_ends(
+    controller: RoomCorrectionController,
+) -> None:
+    """A kept measurement that ends unsaved keeps its recordings, the newest per player."""
+    first = await start_session(controller, keep_recordings=True)
+    await measure_step(first)
+    assert first.snapshot().recordings_kept
+
+    second = await start_session(controller, keep_recordings=True)
+    replaced_kept = Path(first.session_dir, ENDED_FILENAME).is_file()
+    await measure_step(second)
+    await controller.discard_session(second.session_id)
+
+    assert replaced_kept
+
+    assert not Path(first.session_dir).exists()
+    assert Path(second.session_dir, "check_level.flac").is_file()
+    assert Path(second.session_dir, ENDED_FILENAME).is_file()
+
+
+async def test_unsaved_kept_measurement_goes_after_a_week_or_with_its_player(
+    controller: RoomCorrectionController,
+) -> None:
+    """At start a kept measurement that ended unsaved stays for a week, the newest per player."""
+    sessions_dir = Path(controller._sessions_dir(kept=True))
+    now = utc_timestamp()
+    for name, player_id, days_ago in (
+        ("newest", PLAYER_ID, 6),
+        ("older", PLAYER_ID, 6.5),
+        ("expired", "player-2", 8),
+        ("other", "player-3", 1),
+    ):
+        (sessions_dir / name).mkdir(parents=True)
+        (sessions_dir / name / ENDED_FILENAME).write_text(
+            json.dumps({"player_id": player_id, "ended_at": now - days_ago * 24 * 3600})
+        )
+    await controller.close()
+
+    await controller.setup(MagicMock())
+
+    assert (sessions_dir / "newest").is_dir()
+    assert not (sessions_dir / "older").exists()
+    assert not (sessions_dir / "expired").exists()
+    controller.remove_player_profiles(PLAYER_ID)
+    await controller.close()
+    assert not (sessions_dir / "newest").exists()
+    assert (sessions_dir / "other").is_dir()
+
+
+async def test_kept_measurement_open_at_shutdown_stays_when_its_player_is_not_given_back(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server stop that cannot restore the player in time keeps the recordings past a restart."""
+    session = await start_session(controller, keep_recordings=True)
+    await measure_step(session)
+    monkeypatch.setattr(controller_module, "SHUTDOWN_RESTORE_TIMEOUT", 0.01)
+
+    async def _player_not_given_back(_resume_music: bool) -> None:
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(session, "cancel", _player_not_given_back)
+
+    await controller.close()
+    await controller.setup(MagicMock())
+
+    assert Path(session.session_dir, "check_level.flac").is_file()
 
 
 async def test_kept_recordings_stay_at_start_while_a_profile_cannot_be_read(
@@ -344,7 +415,7 @@ async def test_recordings_download_needs_a_user_who_may_change_players(
 async def test_recordings_download_needs_access_to_the_player(
     controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A user limited to other players gets the recordings of neither a session nor a profile."""
+    """A user limited to other players gets the recordings of no session or profile of this one."""
     limited = SimpleNamespace(role=UserRole.SERVICE, username="limited", player_filter=["player-2"])
     allowed = SimpleNamespace(role=UserRole.SERVICE, username="allowed", player_filter=[PLAYER_ID])
     open_session = await start_session(controller, keep_recordings=True)
@@ -361,8 +432,15 @@ async def test_recordings_download_needs_access_to_the_player(
             controller_module, "get_authenticated_user", AsyncMock(return_value=user)
         )
         statuses.append((await download_recordings(controller, open_session.session_id))[0])
+    unsaved = await start_session(controller, keep_recordings=True)
+    await controller.discard_session(unsaved.session_id)
+    for user in (limited, allowed):
+        monkeypatch.setattr(
+            controller_module, "get_authenticated_user", AsyncMock(return_value=user)
+        )
+        statuses.append((await download_recordings(controller, unsaved.session_id))[0])
 
-    assert statuses == [403, 200, 403, 200]
+    assert statuses == [403, 200, 403, 200, 403, 200]
 
 
 async def test_kept_recordings_of_a_merged_player_go_with_the_player_that_stays(
