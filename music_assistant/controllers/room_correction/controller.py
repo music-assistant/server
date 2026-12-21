@@ -29,6 +29,7 @@ from .constants import (
     PROFILES_DIRNAME,
     PROFILES_ROUTE_PREFIX,
     ROOM_CORRECTION_DIRNAME,
+    SHUTDOWN_FILES_TIMEOUT,
     ErrorCode,
     api_error,
 )
@@ -66,8 +67,15 @@ class RoomCorrectionController(CoreController):
 
     async def setup(self, config: CoreConfig) -> None:
         """Load the stored profiles and register the profile download route."""
-        for entry, reason in (await self.profiles.load()).items():
-            self.logger.warning("Skipping %s in the room correction profiles: %s", entry, reason)
+        try:
+            skipped = await self.profiles.load()
+        except OSError as err:
+            self.logger.warning("Could not read the room correction profiles: %s", err)
+        else:
+            for entry, reason in skipped.items():
+                self.logger.warning(
+                    "Skipping %s in the room correction profiles: %s", entry, reason
+                )
         self._unregister = [
             self.mass.webserver.register_dynamic_route(
                 f"{PROFILES_ROUTE_PREFIX}/*", self._serve_profile_file, "GET"
@@ -75,12 +83,17 @@ class RoomCorrectionController(CoreController):
         ]
 
     async def close(self) -> None:
-        """Unregister the profile download route and finish the pending profile file changes."""
+        """Unregister the download route and give pending profile file changes time to end."""
         for unregister in self._unregister:
             unregister()
         self._unregister = []
         if self._file_tasks:
-            await asyncio.wait(self._file_tasks)
+            _, pending = await asyncio.wait(self._file_tasks, timeout=SHUTDOWN_FILES_TIMEOUT)
+            if pending:
+                self.logger.warning(
+                    "Stopping before %d room correction profile file changes finished",
+                    len(pending),
+                )
 
     @api_command("room_correction/profiles/list", required_scope=Scope.CONFIG_PLAYERS_READ)
     def list_profiles(self, player_id: str) -> list[RoomCorrectionProfile]:

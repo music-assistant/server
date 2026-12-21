@@ -35,6 +35,7 @@ from music_assistant_models.room_correction import (
 )
 
 from music_assistant.constants import CONF_PLAYERS
+from music_assistant.controllers.room_correction import controller as controller_module
 from music_assistant.controllers.room_correction import profiles as profiles_module
 from music_assistant.controllers.room_correction.models import (
     ProfileCorrection,
@@ -193,6 +194,63 @@ async def test_stored_profiles_are_found_again_and_what_cannot_play_is_skipped_w
     assert reloaded.player_profiles(PLAYER_ID) == [profile]
     assert list(skipped) == [entry]
     assert reason in skipped[entry]
+
+
+async def test_a_profile_whose_reading_fails_in_another_way_is_skipped_with_its_reason(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unexpected error while reading one profile skips only that profile."""
+    profile = await _add(mass)
+    broken = await _add(mass, "Kitchen")
+    read_profile = profiles_module._read_profile
+
+    def _read_failing(folder: Path) -> StoredProfile:
+        if folder.name == broken.profile_id:
+            raise RuntimeError("numpy is missing")
+        return read_profile(folder)
+
+    monkeypatch.setattr(profiles_module, "_read_profile", _read_failing)
+    reloaded = ProfileStore(mass.room_correction.profiles.profiles_dir)
+    skipped = await reloaded.load()
+
+    assert reloaded.player_profiles(PLAYER_ID) == [profile]
+    assert list(skipped) == [broken.profile_id]
+    assert "numpy is missing" in skipped[broken.profile_id]
+
+
+async def test_room_correction_starts_without_profiles_when_their_folder_cannot_be_listed(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A profiles folder the server may not list is logged, and room correction still starts."""
+
+    def _unlistable(profiles_dir: str) -> None:
+        raise PermissionError(f"no access to {profiles_dir}")
+
+    monkeypatch.setattr(profiles_module, "_read_profiles", _unlistable)
+    controller = mass.room_correction
+    await controller.close()
+
+    await controller.setup(controller.config)
+
+    assert controller.profiles.player_profiles(PLAYER_ID) == []
+    assert "no access to" in caplog.text
+
+
+async def test_a_stop_waits_only_so_long_for_a_profile_file_change(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A profile file change that hangs is logged, and the server stops without it."""
+    await _add(mass)
+    started, release = _hold_profile_writes(monkeypatch)
+    monkeypatch.setattr(controller_module, "SHUTDOWN_FILES_TIMEOUT", 0.1)
+    mass.players._merge_player_config("player-new", PLAYER_ID, set())
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        await asyncio.wait_for(mass.room_correction.close(), 5)
+    finally:
+        release.set()
+
+    assert "1 room correction profile file changes" in caplog.text
 
 
 async def test_a_second_profile_of_the_same_name_gets_the_date(mass: MusicAssistant) -> None:

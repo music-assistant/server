@@ -23,6 +23,8 @@ PROFILE_FORMAT_VERSION: Final = 1
 # the files of a profile are downloaded here, on the authenticated webserver
 PROFILES_ROUTE_PREFIX: Final = "/room_correction/profiles"
 EQUALIZER_APO_FILENAME: Final = "equalizer_apo.txt"
+# how long a stopping server waits for the pending profile file changes
+SHUTDOWN_FILES_TIMEOUT: Final = 10.0
 
 
 ErrorCode = RoomCorrectionErrorCode

@@ -495,7 +495,10 @@ class MusicAssistant:
         self._set_state(CoreState.STOPPING)
         self._loop_watchdog.stop()
         if (room_correction := getattr(self, "room_correction", None)) is not None:
-            await room_correction.close()
+            try:
+                await room_correction.close()
+            except Exception:
+                LOGGER.exception("Error while closing the room_correction controller")
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates

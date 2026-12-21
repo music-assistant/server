@@ -53,7 +53,11 @@ class ProfileStore:
         self._files_lock = asyncio.Lock()
 
     async def load(self) -> dict[str, str]:
-        """Read every stored profile, returning why each other entry of the folder is skipped."""
+        """
+        Read every stored profile, returning why each other entry of the folder is skipped.
+
+        :raises OSError: When the folder cannot be listed.
+        """
         self._index, skipped = await asyncio.to_thread(_read_profiles, self.profiles_dir)
         return skipped
 
@@ -218,6 +222,9 @@ def _read_profiles(profiles_dir: str) -> tuple[dict[str, StoredProfile], dict[st
             profiles[folder.name] = _read_profile(folder)
         except ValueError as err:
             skipped[folder.name] = str(err)
+        except Exception as err:  # noqa: BLE001
+            # one folder that breaks the reading in another way must not keep the server down
+            skipped[folder.name] = f"it could not be read: {err!r}"
     return profiles, skipped
 
 
