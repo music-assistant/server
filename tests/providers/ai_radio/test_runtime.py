@@ -1324,7 +1324,7 @@ def test_passes_optional_guards_handles_non_numeric_guard_values() -> None:
 
     result = runtime._passes_optional_guards(
         section_id="Weather_Short",
-        guards={"min_gap_songs": "abc", "max_per_60min": "xyz"},
+        guards={"min_gap_songs": "abc", "min_gap_minutes": "nope", "max_per_60min": "xyz"},
         history={},
         slot=slot,
         tracks=[{}, {}, {}],
@@ -1334,6 +1334,48 @@ def test_passes_optional_guards_handles_non_numeric_guard_values() -> None:
     )
 
     assert result is True
+
+
+@pytest.mark.parametrize(
+    ("events", "minute_mark", "expected"),
+    [
+        ([(0, 0.0)], 119.0, False),
+        ([(0, 0.0)], 120.0, True),
+        # the queue DJ lists an airing from outside the queue first, also when it is the latest
+        ([(0, 100.0), (0, 0.0)], 125.0, False),
+    ],
+)
+def test_passes_optional_guards_holds_a_section_for_min_gap_minutes(
+    events: list[tuple[int, float]], minute_mark: float, expected: bool
+) -> None:
+    """A section with min_gap_minutes airs again only once that many minutes have passed."""
+    runtime = DummyRuntime()
+    slot = Slot(
+        when="between_songs",
+        at_index=1,
+        prev_index=0,
+        next_index=1,
+        very_next_index=2,
+        minute_mark=minute_mark,
+    )
+
+    result = runtime._passes_optional_guards(
+        section_id="News",
+        guards={
+            "min_gap_songs": 0,
+            "min_gap_minutes": 120,
+            "max_per_60min": 0,
+            "require_placeholders_present": [],
+        },
+        history={"News": events},
+        slot=slot,
+        tracks=[{}, {}, {}],
+        placeholders={},
+        track_index_offset=0,
+        minute_offset=0.0,
+    )
+
+    assert result is expected
 
 
 async def test_fetch_source_tracks_skips_tracks_with_no_resolvable_uri(caplog: Any) -> None:

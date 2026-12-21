@@ -526,6 +526,7 @@ def test_morning_show_preset_section_order_matches_frontend_compiler() -> None:
                         "chance": 2 / 3,
                         "guards": {
                             "min_gap_songs": 3,
+                            "min_gap_minutes": 0,
                             "max_per_60min": 0,
                             "require_placeholders_present": [],
                         },
@@ -537,7 +538,8 @@ def test_morning_show_preset_section_order_matches_frontend_compiler() -> None:
                         "chance": 1.0,
                         "guards": {
                             "min_gap_songs": 0,
-                            "max_per_60min": 1,
+                            "min_gap_minutes": 60,
+                            "max_per_60min": 0,
                             "require_placeholders_present": ["<weather_hourly>", "<timestamp>"],
                         },
                     }
@@ -548,7 +550,8 @@ def test_morning_show_preset_section_order_matches_frontend_compiler() -> None:
                         "chance": 1.0,
                         "guards": {
                             "min_gap_songs": 0,
-                            "max_per_60min": 1,
+                            "min_gap_minutes": 60,
+                            "max_per_60min": 0,
                             "require_placeholders_present": ["<timestamp>"],
                         },
                     }
@@ -575,6 +578,7 @@ def test_music_nerd_preset_compiles_its_recurring_segments_as_optional() -> None
                         "chance": 1.0,
                         "guards": {
                             "min_gap_songs": 2,
+                            "min_gap_minutes": 0,
                             "max_per_60min": 0,
                             "require_placeholders_present": [],
                         },
@@ -586,6 +590,7 @@ def test_music_nerd_preset_compiles_its_recurring_segments_as_optional() -> None
                         "chance": 0.2,
                         "guards": {
                             "min_gap_songs": 1,
+                            "min_gap_minutes": 0,
                             "max_per_60min": 0,
                             "require_placeholders_present": [],
                         },

@@ -905,7 +905,7 @@ class AIRadioQueueDJMixin:
             for section_id in section_ids:
                 history.setdefault(section_id, []).append((songs, minute))
         # a break whose clip left the queue, or plays again, still aired: it counts for the
-        # per hour guard and goes in front, so the songs guard keeps reading the queue's own
+        # time based guards and goes in front, so the songs guard keeps reading the queue's own
         for section_id, aired_times in aired_sections.items():
             earlier = [
                 (AIRED_ELSEWHERE_SONG, aired_at / 60.0)

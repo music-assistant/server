@@ -386,6 +386,7 @@ class AIRadioRuntimeMixin:
     ) -> bool:
         """Evaluate OPTIONAL section guards."""
         min_gap_songs = coerce_int(guards.get("min_gap_songs"), 0)
+        min_gap_minutes = coerce_int(guards.get("min_gap_minutes"), 0)
         max_per_60min = coerce_int(guards.get("max_per_60min"), 0)
         required_placeholders = guards.get("require_placeholders_present", [])
         events = history.get(section_id, [])
@@ -395,6 +396,11 @@ class AIRadioRuntimeMixin:
 
         if min_gap_songs > 0 and events:
             if song_global - events[-1][0] < min_gap_songs:
+                return False
+        # the queue DJ puts airings from outside the queue in front, so the last event is
+        # not always the latest
+        if min_gap_minutes > 0 and events:
+            if minute_global - max(event[1] for event in events) < min_gap_minutes:
                 return False
         if max_per_60min > 0:
             in_window = [event for event in events if (minute_global - event[1]) <= 60.0]

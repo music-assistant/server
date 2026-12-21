@@ -667,7 +667,7 @@ def _strip_preset_tag(host: dict[str, Any]) -> None:
 def _optional_flow_item(section_id: str, segment: _PresetSegment) -> dict[str, Any]:
     """Translate a recurring segment's cadence into an OPTIONAL flow item with guards."""
     plays = segment.plays
-    max_per_60min = 0
+    min_gap_minutes = 0
     if plays.kind == "every_n_songs":
         songs = max(1, plays.value)
         chance = min(1.0, 2 / songs)
@@ -675,10 +675,9 @@ def _optional_flow_item(section_id: str, segment: _PresetSegment) -> dict[str, A
         # consecutive gaps are one song apart, so the cadence is the gap itself
         min_gap_songs = songs
     elif plays.kind == "every_n_min":
-        minutes = max(1, plays.value)
         chance = 1.0
         min_gap_songs = 0
-        max_per_60min = round(60 / minutes)
+        min_gap_minutes = max(1, plays.value)
     else:
         chance = min(100, max(0, plays.value)) / 100
         min_gap_songs = 1
@@ -688,7 +687,8 @@ def _optional_flow_item(section_id: str, segment: _PresetSegment) -> dict[str, A
             "chance": chance,
             "guards": {
                 "min_gap_songs": min_gap_songs,
-                "max_per_60min": max_per_60min,
+                "min_gap_minutes": min_gap_minutes,
+                "max_per_60min": 0,
                 "require_placeholders_present": [
                     token for token in GUARD_PLACEHOLDER_TOKENS if token in segment.prompt
                 ],
