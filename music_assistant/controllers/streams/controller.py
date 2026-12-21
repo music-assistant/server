@@ -106,6 +106,7 @@ from music_assistant.controllers.streams.constants import (
     get_standard_crossfade_duration,
     output_pacing_args,
     pacing_profile,
+    stream_headers,
 )
 from music_assistant.controllers.streams.delivery import ItemDelivery, item_stream_mix_refusal
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError, root_cause
@@ -1169,13 +1170,14 @@ class StreamsController(CoreController):
         audio_format = AudioFormat(content_type=ContentType.try_parse(fmt))
 
         fixed_content_length = self._announcement_requires_content_length(player_id, announce_data)
+        headers = stream_headers(self._announcement_protocol(player_id, announce_data) or player)
 
         # return early if this is not a GET request:
         # players often probe the url with a HEAD request before fetching it and
         # rendering the announcement for such a probe would run the entire (costly)
         # TTS/ffmpeg chain twice for a single announcement.
         if request.method != "GET":
-            resp = web.StreamResponse(status=200, reason="OK", headers=DEFAULT_STREAM_HEADERS)
+            resp = web.StreamResponse(status=200, reason="OK", headers=headers)
             resp.content_type = get_mime_type(audio_format.output_format_str)
             await resp.prepare(request)
             return resp
@@ -1194,10 +1196,10 @@ class StreamsController(CoreController):
             return web.Response(
                 body=bytes(data),
                 content_type=get_mime_type(audio_format.output_format_str),
-                headers=DEFAULT_STREAM_HEADERS,
+                headers=headers,
             )
 
-        resp = web.StreamResponse(status=200, reason="OK", headers=DEFAULT_STREAM_HEADERS)
+        resp = web.StreamResponse(status=200, reason="OK", headers=headers)
         resp.content_type = get_mime_type(audio_format.output_format_str)
         await resp.prepare(request)
 
@@ -1602,7 +1604,7 @@ class StreamsController(CoreController):
             else None
         )
         headers = {
-            **DEFAULT_STREAM_HEADERS,
+            **stream_headers(player),
             **(icy.headers if icy else {}),
             "icy-name": sanitize_http_header_value(queue_item.name),
             "contentFeatures.dlna.org": dlna_features,
@@ -1993,7 +1995,7 @@ class StreamsController(CoreController):
         # only advertised when the client actually requested ICY metadata, rather
         # than on every flow response.
         headers = {
-            **DEFAULT_STREAM_HEADERS,
+            **stream_headers(player),
             **(icy.headers if icy else {}),
             "contentFeatures.dlna.org": DLNA_CONTENT_FEATURES_REALTIME,
             "Content-Type": get_mime_type(plan.output_format.output_format_str),
@@ -3489,14 +3491,19 @@ class StreamsController(CoreController):
         :param player_id: The id the announcement url is registered under.
         :param announce_data: The data of the announcement.
         """
+        announce_player = self._announcement_protocol(player_id, announce_data)
+        return announce_player is not None and announce_player.requires_content_length
+
+    def _announcement_protocol(
+        self, player_id: str, announce_data: AnnounceData
+    ) -> PlayerProtocol | None:
+        """Return the protocol that fetches an announcement stream, None when it is gone."""
         announce_player = None
         if announce_player_id := announce_data.get("announce_player_id"):
             announce_player = self.mass.players.get_protocol(announce_player_id)
         if announce_player is None and (player := self.mass.players.get_player(player_id)):
             announce_player = player.resolve_output_protocol()
-        if announce_player is None:
-            return False
-        return announce_player.requires_content_length
+        return announce_player
 
     def _icy_framing(
         self,

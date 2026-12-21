@@ -133,6 +133,11 @@ class MPDPlayer(PlayerProtocol):
         return [fmt for fmt in super().playable_formats if fmt.codec != ContentType.FLAC]
 
     @property
+    def seeks_on_accept_ranges(self) -> bool:
+        """Return True, MPD takes any Accept-Ranges header as a sign it can seek in a stream."""
+        return True
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.COMPRESSED

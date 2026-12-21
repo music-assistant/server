@@ -15,12 +15,13 @@ from aiohttp import web
 from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 
-from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
+from music_assistant.constants import DLNA_CONTENT_FEATURES_REALTIME
 from music_assistant.controllers.streams.constants import (
     DECLARED_STREAM_LENGTH_SECONDS,
     STREAM_HEAD_START,
     PacingProfile,
     output_pacing_args,
+    stream_headers,
 )
 from music_assistant.controllers.streams.errors import AudioSourceSupersededError, root_cause
 from music_assistant.controllers.streams.file_stream import is_connected
@@ -58,7 +59,9 @@ if TYPE_CHECKING:
     from music_assistant.models.player_protocol import PlayerProtocol
 
 
-def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str, str]:
+def _audio_source_headers(
+    player: PlayerProtocol, source_name: str, output_format_str: str
+) -> dict[str, str]:
     """
     Return the response headers for a live audio source stream.
 
@@ -66,11 +69,12 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
     flags. ``icy-name`` is sanitized of every control character, not just
     newlines, because aiohttp rejects the rest as a header injection attempt.
 
+    :param player: The player that fetches the stream.
     :param source_name: Name of the source as shown on the player it plays on.
     :param output_format_str: Output format to derive the content type from.
     """
     return {
-        **DEFAULT_STREAM_HEADERS,
+        **stream_headers(player),
         "icy-name": sanitize_http_header_value(source_name),
         "contentFeatures.dlna.org": DLNA_CONTENT_FEATURES_REALTIME,
         "Content-Type": get_mime_type(output_format_str),
@@ -417,7 +421,7 @@ class LiveSources:
             head_fmt = ContentType.WAV.value
         source_name = self._audio_source_name(session, player)
         resp = web.StreamResponse(
-            status=200, reason="OK", headers=_audio_source_headers(source_name, head_fmt)
+            status=200, reason="OK", headers=_audio_source_headers(player, source_name, head_fmt)
         )
         await resp.prepare(request)
         return resp
@@ -455,7 +459,7 @@ class LiveSources:
             reason="OK",
             headers={
                 **(icy.headers if icy else {}),
-                **_audio_source_headers(source_name, output_format.output_format_str),
+                **_audio_source_headers(player, source_name, output_format.output_format_str),
             },
         )
         if player.requires_content_length:

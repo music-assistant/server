@@ -33,13 +33,12 @@ from music_assistant.constants import (
     CONF_DYNAMIC_GROUP_MEMBERS,
     CONF_GROUP_MEMBERS,
     CONF_POWER_CONTROL,
-    DEFAULT_STREAM_HEADERS,
     DLNA_CONTENT_FEATURES_REALTIME,
     PlaybackMethod,
 )
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
-from music_assistant.controllers.streams.constants import pacing_profile
+from music_assistant.controllers.streams.constants import pacing_profile, stream_headers
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.util import TaskManager
@@ -899,7 +898,7 @@ class UniversalGroupPlayer(PlayerProtocol):
             media_type=MediaType.FLOW_STREAM,
         )
         headers = {
-            **DEFAULT_STREAM_HEADERS,
+            **stream_headers(output_protocol or self),
             "contentFeatures.dlna.org": DLNA_CONTENT_FEATURES_REALTIME,
             "Content-Type": get_mime_type(output_format.output_format_str),
         }
