@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 # bars quieter than 1/16th of the track's p95 power carry no usable signal
 _ACTIVE_FLOOR_FRACTION = 0.0625
 _MIN_BASS_PULSE = 0.2
+_MIN_ATTACK_PULSE = 0.05
 
 
 def build_band_profile(analysis: AudioAnalysisData) -> BandProfile | None:
@@ -92,12 +93,16 @@ def has_drum_pulse(analysis: AudioAnalysisData, start: float, end: float, beat: 
         return False
     span = slice(math.ceil(start / step), math.ceil(end / step))
     power = np.square([low[span], body[span], mid[span]])
-    # Fold power onto one beat. A sustained note cancels around the circle.
-    # A kick reinforces one phase across bands, unlike an offbeat bassline.
+    # Remove the steady level before folding power onto one beat. A partial
+    # cycle at either edge can otherwise make a constant note look pulsed.
     phase = np.arange(power.shape[1]) * (2j * np.pi * step / beat)
-    bass, *attack = power @ np.exp(phase)
-    return bool(abs(bass) > _MIN_BASS_PULSE * power[0].sum()) and all(
-        (part * bass.conjugate()).real > 0 for part in attack
+    bass, *attack = (power - power.mean(axis=1, keepdims=True)) @ np.exp(phase)
+    if abs(bass) <= _MIN_BASS_PULSE * power[0].sum():
+        return False
+    # Measure just the part of each attack band that peaks with the bass.
+    return all(
+        (part * bass.conjugate()).real > _MIN_ATTACK_PULSE * abs(bass) * band.sum()
+        for part, band in zip(attack, power[1:], strict=True)
     )
 
 

@@ -368,7 +368,7 @@ def _drum_blend(candidate: Candidate, ctx: TransitionContext, ratio: float) -> b
             active[1:] & (mid[1:] >= PROMINENT_MID_FRACTION / 2 * power[1:])
         ).any():
             return False
-        kicks = active & (low >= _LOW_ANCHOR_BAR_FRACTION * profile.reference["low"])
+        kicks = active & (low > 0) & (low >= _LOW_ANCHOR_BAR_FRACTION * profile.reference["low"])
         if kicks.sum() < _DRUM_BARS:
             return False
         hats = profile.bar_power["high"][span] >= _DRUM_HIGH_FRACTION * power

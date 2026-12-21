@@ -546,6 +546,8 @@ class TestOverlapChoice:
             ("outro", True),
             ("sustained", False),
             ("offbeat", False),
+            ("flat", False),
+            ("no_bass", False),
             ("break", False),
             ("coarse", False),
             ("phrase", False),
@@ -561,13 +563,14 @@ class TestOverlapChoice:
     def test_tempo_blend_over_a_drum_part(self, change: str, keep: bool) -> None:
         """Only waive the key cost for a clear beat in the actual, speed-adjusted overlap."""
         ratio = 1.04
-        times = np.arange(1800) * 240.0 / 1800
+        length = 241 if change == "flat" else 240
+        times = np.arange(1800) * length / 1800
         kick = 0.6 + 0.35 * np.cos(2 * np.pi * times / 0.5)
         tail = 0.6 + 0.35 * np.cos(2 * np.pi * times / (0.5 * ratio))
         # The last eight outgoing bars span 16.64 seconds of source time.
         # Taking 16 seconds instead misses the first downbeat by more than a beat.
         outgoing = analysis_with_bands(
-            tail,
+            0.0 if change == "no_bass" else tail,
             tail * 0.2 if change == "outro" else 0.45,
             tail * 0.15,
             0.1,
@@ -575,16 +578,21 @@ class TestOverlapChoice:
             key="C",
         )
         mid = kick * 0.15
+        body = kick * 0.2
+        if change == "flat":
+            # A fractional number of cycles leaves a residual even at a constant level.
+            body.fill(0.12)
+            mid.fill(0.09)
         if change == "offbeat":
             mid = (1.2 - kick) * 0.15
         if change in ("lead", "phrase"):
             mid[(times >= 6) & (times < 8)] = 0.8 if change == "lead" else 0.32
         incoming = analysis_with_bands(
             0.6 if change == "sustained" else kick,
-            0.45 if change == "outro" else kick * 0.2,
+            0.45 if change == "outro" else body,
             mid,
             0.0 if change == "no_hats" else 0.1,
-            duration=600 if change == "coarse" else 240,
+            duration=600 if change == "coarse" else length,
             key="F#",
         )
         profile = build_band_profile(incoming)
