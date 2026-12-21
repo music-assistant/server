@@ -223,6 +223,7 @@ class BlindCompare(Result):
         stays, so the player's events and its delay never tell whether the sound changed.
         """
         async with self._label_lock:
+            self._require_not_saving()
             block = self._running_block()
             dsp_config_id = self.mass.config.get_player_dsp_config_id(self.player_id)
             # the first label may restart a stream that began before the session, no later one

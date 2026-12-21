@@ -568,3 +568,36 @@ async def test_taps_of_a_dropped_blind_block_go_when_the_preview_ends(
     await controller.preview(session.session_id, None)
 
     assert (written, len(list(Path(session.session_dir).glob("preview_*.wav")))) == (4, 0)
+
+
+async def test_blind_block_sent_while_a_save_switches_the_player_is_refused(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A block that comes in while a save switches to its profile leaves the profile playing."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    follow = mass.config.follow_dsp_change
+    switching = asyncio.Event()
+    switched = asyncio.Event()
+
+    async def _slow_switch(player_id: str, **kwargs: Any) -> None:
+        if not switching.is_set():
+            switching.set()
+            await switched.wait()
+        await follow(player_id, **kwargs)
+
+    monkeypatch.setattr(mass.config, "follow_dsp_change", _slow_switch)
+    saving = asyncio.create_task(controller.save_profile(session.session_id, DETAILED, "Sofa"))
+    await switching.wait()
+    try:
+        late = await asyncio.gather(
+            controller.start_blind(
+                session.session_id, [{"variant": "detailed"}, {"variant": "parametric"}]
+            ),
+            return_exceptions=True,
+        )
+    finally:
+        switched.set()
+    await saving
+
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+    assert isinstance(late[0], InvalidCommand)
