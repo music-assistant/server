@@ -8,6 +8,10 @@
       "label": "Keep remastered versions apart",
       "description": "When enabled, a track or album named as a remaster (for example \"Remastered 2009\" in its title) is kept as a separate item in your library instead of being merged with the original, or with a remaster from another year. Tracks and albums that were already merged stay merged."
     },
+    "use_genre_tags_as_is": {
+      "label": "Use genre tags as they are",
+      "description": "When enabled, every genre tag becomes a genre exactly as it is tagged, instead of being folded into the curated genre catalog, and aliases, merging genres and restoring the default genres are unavailable. Changing this setting deletes all genres, including your own genres, aliases, manual genre assignments, exclusions, favorites, dislikes, custom images and descriptions, and rebuilds them from your tags in the background."
+    },
     "reset_db": {
       "label": "Reset library database",
       "description": "This will issue a full reset of the library database and trigger a full sync. Only use this option as a last resort if you are seeing issues with the library database."
@@ -40,6 +44,7 @@
     "album_not_available_on_music_services": "This album is not available on any of your music services",
     "item_type_not_favorite": "This kind of item can not be a favorite.",
     "item_type_not_library_item": "This kind of item can not be added to the library.",
+    "genre_tags_as_is_active": "This is not available while genre tags are used as they are.",
     "service_could_not_be_reached": "Could not reach {0}. Please try again later.",
     "track_not_available_on_music_services": "This track is not available on any of your music services"
   }

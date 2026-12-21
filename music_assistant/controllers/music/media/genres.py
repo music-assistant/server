@@ -57,6 +57,7 @@ from music_assistant.constants import (
     GENRE_ICONS_DIR_NAME,
     RESOURCES_DIR,
 )
+from music_assistant.controllers.music.constants import CONF_GENRE_REBUILD_DUE
 from music_assistant.controllers.music.helpers import genre_lookup_table, search_name_match_clause
 from music_assistant.controllers.music.listing import resolve_listing_sort
 from music_assistant.controllers.tasks.context import update_current_task_progress_text
@@ -102,6 +103,7 @@ GENRE_BUCKETS: tuple[tuple[MediaType | None, tuple[tuple[str, MediaType], ...]],
     (MediaType.PODCAST, ((DB_TABLE_PODCASTS, MediaType.PODCAST),)),
 )
 GENRE_SCAN_TASK_ID = "genre_mapping_scan"
+GENRE_TAGS_AS_IS_ERROR_KEY = "genre_tags_as_is_active"
 
 # lifetime of the cached per-taxonomy genre lookup used by sync_media_item_genres;
 # kept short so user edits to genres/aliases are picked up quickly by a running sync
@@ -780,7 +782,15 @@ class GenreController(MediaControllerBase[Genre]):
         :param content_type: Restrict a non-destructive restore to a single taxonomy:
                             "music", "podcast" or "audiobook". None or "all" restores every
                             taxonomy. Ignored when full_restore is True.
+
+        While genre tags are used as they are, a partial restore is refused and a full restore
+        seeds nothing: the mappings are rebuilt from the tags.
+
+        :raises InvalidDataError: When a partial restore is asked for while genre tags are
+            used as they are.
         """
+        if not full_restore:
+            self._raise_if_tags_as_is()
         if full_restore:
             self.logger.warning("Performing FULL restore - deleting all existing genres")
             # the table wipe below would orphan any user-uploaded custom images,
@@ -808,10 +818,11 @@ class GenreController(MediaControllerBase[Genre]):
                 raise ValueError(msg)
 
         created_ids: list[int] = []
-        for taxonomy_content_type, mapping in taxonomies:
-            created_ids.extend(
-                await self._seed_default_genres(taxonomy_content_type, mapping, full_restore)
-            )
+        if not self.mass.music.use_genre_tags_as_is:
+            for taxonomy_content_type, mapping in taxonomies:
+                created_ids.extend(
+                    await self._seed_default_genres(taxonomy_content_type, mapping, full_restore)
+                )
 
         if created_ids:
             await self.mass.music.database.commit()
@@ -909,7 +920,9 @@ class GenreController(MediaControllerBase[Genre]):
 
         :param genre_id: Database ID of the genre.
         :param alias: Alias string to add.
+        :raises InvalidDataError: When genre tags are used as they are.
         """
+        self._raise_if_tags_as_is()
         db_id = int(genre_id)
         genre = await self.get_library_item(db_id)
         aliases = list(genre.genre_aliases) if genre.genre_aliases else []
@@ -1122,7 +1135,9 @@ class GenreController(MediaControllerBase[Genre]):
         :param genre_id: Database ID of the source genre.
         :param alias: The alias string to promote.
         :return: The newly created Genre.
+        :raises InvalidDataError: When genre tags are used as they are.
         """
+        self._raise_if_tags_as_is()
         db_genre_id = int(genre_id)
         source_genre = await self.get_library_item(db_genre_id)
         alias_norm = create_safe_string(alias, True, True)
@@ -1194,7 +1209,9 @@ class GenreController(MediaControllerBase[Genre]):
 
         :param genre_ids: List of genre IDs to merge into the target.
         :param target_genre_id: Database ID of the genre to merge into.
+        :raises InvalidDataError: When genre tags are used as they are.
         """
+        self._raise_if_tags_as_is()
         target_id = int(target_genre_id)
         source_ids = [int(gid) for gid in genre_ids]
 
@@ -1368,6 +1385,17 @@ class GenreController(MediaControllerBase[Genre]):
             "message": "Genre mapping scan triggered",
             "last_scan": self._last_scan_time,
         }
+
+    async def rebuild_genre_library(self) -> None:
+        """Queue a full rebuild of the genre library after the tags-as-is setting changed."""
+        self._sync_lookup_cache.clear()
+        self._rebuild_pending = True
+        self.resume_pending_rebuild()
+
+    def resume_pending_rebuild(self) -> None:
+        """Queue the genre scan if a rebuild of the genre library is still due."""
+        if self._rebuild_pending and not self._genre_scan_running:
+            self._queue_genre_mapping_scan_task()
 
     async def get_scanner_status(self) -> dict[str, Any]:
         """
@@ -1723,12 +1751,13 @@ class GenreController(MediaControllerBase[Genre]):
             # Add discovered raw names as aliases to their resolved genres so that future
             # searches by raw name (e.g. "Synthpop") find the parent genre even when the stored
             # alias differs (e.g. "synth-pop").
-            genre_new_aliases: dict[int, list[str]] = {}
-            for raw_name, gids in raw_name_to_genres.items():
-                for gid in gids:
-                    genre_new_aliases.setdefault(gid, []).append(raw_name)
-            for gid, new_aliases in genre_new_aliases.items():
-                await self._ensure_aliases(gid, new_aliases)
+            if not self.mass.music.use_genre_tags_as_is:
+                genre_new_aliases: dict[int, list[str]] = {}
+                for raw_name, gids in raw_name_to_genres.items():
+                    for gid in gids:
+                        genre_new_aliases.setdefault(gid, []).append(raw_name)
+                for gid, new_aliases in genre_new_aliases.items():
+                    await self._ensure_aliases(gid, new_aliases)
 
             if not raw_name_to_genres:
                 continue
@@ -1925,12 +1954,13 @@ class GenreController(MediaControllerBase[Genre]):
                 continue
 
             # Add discovered raw names as aliases to their resolved genres
-            genre_new_aliases: dict[int, list[str]] = {}
-            for raw_name, gids in raw_name_to_genres.items():
-                for gid in gids:
-                    genre_new_aliases.setdefault(gid, []).append(raw_name)
-            for gid, new_aliases in genre_new_aliases.items():
-                await self._ensure_aliases(gid, new_aliases)
+            if not self.mass.music.use_genre_tags_as_is:
+                genre_new_aliases: dict[int, list[str]] = {}
+                for raw_name, gids in raw_name_to_genres.items():
+                    for gid in gids:
+                        genre_new_aliases.setdefault(gid, []).append(raw_name)
+                for gid, new_aliases in genre_new_aliases.items():
+                    await self._ensure_aliases(gid, new_aliases)
 
             # Build a lookup with n:n pairs and INSERT only for unmapped items
             async with genre_lookup_table(db, raw_name_to_genres) as genre_lookup:
@@ -2192,6 +2222,8 @@ class GenreController(MediaControllerBase[Genre]):
             genre_id = int(row["item_id"])
             if row["search_name"]:
                 primary_name_to_genre[row["search_name"]] = genre_id
+            if self.mass.music.use_genre_tags_as_is:
+                continue
             aliases = json.loads(row["genre_aliases"]) if row["genre_aliases"] else []
             for alias in aliases:
                 norm = create_safe_string(alias.strip(), True, True)
@@ -2319,38 +2351,40 @@ class GenreController(MediaControllerBase[Genre]):
             if primary:
                 return [int(primary[0]["item_id"])]
 
-            # Search genre_aliases JSON columns (case-insensitive, can match multiple)
-            rows = await self.mass.music.database.get_rows_from_query(
-                f"SELECT item_id FROM {DB_TABLE_GENRES} "
-                "WHERE is_excluded = 0 AND content_type IS :content_type AND EXISTS("
-                "SELECT 1 FROM json_each(genre_aliases) "
-                "WHERE LOWER(json_each.value) = LOWER(:alias_name)"
-                ")",
-                {"alias_name": name_value, "content_type": content_type_value},
-                limit=0,
-            )
-            for row in rows:
-                gid = int(row["item_id"])
-                if gid not in found_ids:
-                    found_ids.append(gid)
+            # aliases are not used while the tags are used as they are
+            if not self.mass.music.use_genre_tags_as_is:
+                # Search genre_aliases JSON columns (case-insensitive, can match multiple)
+                rows = await self.mass.music.database.get_rows_from_query(
+                    f"SELECT item_id FROM {DB_TABLE_GENRES} "
+                    "WHERE is_excluded = 0 AND content_type IS :content_type AND EXISTS("
+                    "SELECT 1 FROM json_each(genre_aliases) "
+                    "WHERE LOWER(json_each.value) = LOWER(:alias_name)"
+                    ")",
+                    {"alias_name": name_value, "content_type": content_type_value},
+                    limit=0,
+                )
+                for row in rows:
+                    gid = int(row["item_id"])
+                    if gid not in found_ids:
+                        found_ids.append(gid)
 
-            # Also check via normalized comparison (create_safe_string).
-            # This catches genres that stages 1-2 miss due to normalization
-            # differences, e.g. genre A has "synthpop", genre B has "synth-pop"
-            # — both normalize to "synthpop" but LOWER can't bridge the gap.
-            all_genres = await self.mass.music.database.get_rows_from_query(
-                f"SELECT item_id, genre_aliases FROM {DB_TABLE_GENRES} "
-                "WHERE is_excluded = 0 AND content_type IS :content_type",
-                {"content_type": content_type_value},
-                limit=0,
-            )
-            for row in all_genres:
-                aliases = json.loads(row["genre_aliases"]) if row["genre_aliases"] else []
-                for alias in aliases:
-                    if create_safe_string(alias.strip(), True, True) == search_name:
-                        gid = int(row["item_id"])
-                        if gid not in found_ids:
-                            found_ids.append(gid)
+                # Also check via normalized comparison (create_safe_string).
+                # This catches genres that stages 1-2 miss due to normalization
+                # differences, e.g. genre A has "synthpop", genre B has "synth-pop"
+                # — both normalize to "synthpop" but LOWER can't bridge the gap.
+                all_genres = await self.mass.music.database.get_rows_from_query(
+                    f"SELECT item_id, genre_aliases FROM {DB_TABLE_GENRES} "
+                    "WHERE is_excluded = 0 AND content_type IS :content_type",
+                    {"content_type": content_type_value},
+                    limit=0,
+                )
+                for row in all_genres:
+                    aliases = json.loads(row["genre_aliases"]) if row["genre_aliases"] else []
+                    for alias in aliases:
+                        if create_safe_string(alias.strip(), True, True) == search_name:
+                            gid = int(row["item_id"])
+                            if gid not in found_ids:
+                                found_ids.append(gid)
 
             if found_ids:
                 return found_ids
@@ -2447,8 +2481,22 @@ class GenreController(MediaControllerBase[Genre]):
 
         try:
             self.logger.debug("Starting genre mapping scan...")
-            update_current_task_progress_text("Scanning unmapped genre metadata")
-            self._last_scan_mapped = await self._bulk_scan_unmapped_genres()
+            # a setting switch during the scan sets the flag again, so go around once more
+            while True:
+                if self._rebuild_pending:
+                    update_current_task_progress_text("Rebuilding the genre library")
+                    self._rebuild_pending = False
+                    rebuilt = False
+                    try:
+                        await self._rebuild_genre_library()
+                        rebuilt = True
+                    finally:
+                        if not rebuilt:
+                            self._rebuild_pending = True
+                update_current_task_progress_text("Scanning unmapped genre metadata")
+                self._last_scan_mapped = await self._bulk_scan_unmapped_genres()
+                if not self._rebuild_pending:
+                    break
             update_current_task_progress_text(f"Mapped {self._last_scan_mapped} genre reference(s)")
             self.logger.info(
                 "Genre mapping scan completed: %d items mapped (%.1fs)",
@@ -2462,6 +2510,33 @@ class GenreController(MediaControllerBase[Genre]):
                 str(err),
                 exc_info=err if self.logger.isEnabledFor(logging.DEBUG) else None,
             )
+
+    async def _rebuild_genre_library(self) -> None:
+        """Wipe all genre data and rebuild it from the tags, seeding the catalog unless as-is."""
+        await self.restore_default_genres(full_restore=True)
+        # a sync may have cached ids from before the wipe
+        self._sync_lookup_cache.clear()
+
+    def _raise_if_tags_as_is(self) -> None:
+        """Refuse an alias based change while the genre tags are used as they are."""
+        if self.mass.music.use_genre_tags_as_is:
+            msg = "Not available while genre tags are used as they are"
+            raise InvalidDataError(msg, translation_key=GENRE_TAGS_AS_IS_ERROR_KEY)
+
+    @property
+    def _rebuild_pending(self) -> bool:
+        """Return whether the genre library is due to be rebuilt."""
+        return bool(
+            self.mass.config.get_raw_core_config_value(
+                self.mass.music.domain, CONF_GENRE_REBUILD_DUE, False
+            )
+        )
+
+    @_rebuild_pending.setter
+    def _rebuild_pending(self, value: bool) -> None:
+        self.mass.config.set_raw_core_config_value(
+            self.mass.music.domain, CONF_GENRE_REBUILD_DUE, value
+        )
 
     async def _delete_custom_images_of_rows(self, rows: list[Mapping[str, Any]]) -> None:
         """
