@@ -1035,8 +1035,8 @@ class AirPlayPlayer(PlayerProtocol):
                             await session.remove_client(
                                 endpoint, reason="leader removed from group"
                             )
-                        # only the player that started the session holds its media,
-                        # which the members that play on report from here on
+                        # the members that play on got no play command for this session,
+                        # so they take its media from the session itself
                         for member_id in remaining_members:
                             if member := self.provider.get_protocol(member_id):
                                 member._attr_current_media = session.media
