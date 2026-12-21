@@ -703,8 +703,8 @@ class SendspinPlaybackSession:
 
         Used during dynamic leader switching to keep the push stream alive
         while the old leader is removed from the sendspin group. The PushStream
-        and all internal state (pipelines, history, join-catchup) stay intact;
-        only the owning player reference is updated and the new leader leaves the member set.
+        and all internal state (pipelines, history, join-catchup) stay intact; the new
+        leader takes over the playing media and its position, and leaves the member set.
 
         Cleans up the old leader's pipeline/channel state so its FFmpeg
         processor is released.
@@ -714,6 +714,9 @@ class SendspinPlaybackSession:
         old_leader_id = self.player.protocol_id
         # the session follows its items through the player's current media
         new_player._attr_current_media = self.player.current_media
+        # only the owner is given the position, so the new owner's own is stale
+        new_player._attr_elapsed_time = self.player.elapsed_time
+        new_player._attr_elapsed_time_last_updated = self.player.elapsed_time_last_updated
         self.player = new_player
         # Release the old leader's DSP pipeline -- it's no longer in the group
         # and _refresh_member_mappings won't touch it since it only iterates
