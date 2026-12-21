@@ -441,20 +441,20 @@ class NugsProvider(MusicProvider):
                     remotely_accessible=True,
                 )
             )
-        year = album_obj.get("performanceDateYear")
-        if not year:
-            # studio albums carry no performance date; releases spell their date
-            # albumReleaseDate (2000-01-01T00:00:00), shows/{id} releaseDateFormatted (2000/01/01)
-            date = (
-                album_obj.get("performanceDate")
-                or album_obj.get("albumReleaseDate")
-                or album_obj.get("albumreleaseDate")
-                or album_obj.get("releaseDateFormatted")
-            )
-            if date and (year_match := re.match(r"\d{4}", date)):
-                year = year_match[0]
-        if year:
+        # studio albums carry no performance date; releases spell their dates 2000-01-01T00:00:00,
+        # shows/{id} performanceDate 01/01/2000 and releaseDateFormatted 2000/01/01
+        date = (
+            album_obj.get("performanceDate")
+            or album_obj.get("albumReleaseDate")
+            or album_obj.get("albumreleaseDate")
+            or album_obj.get("releaseDateFormatted")
+        )
+        if date and (release_date := _parse_date(date)):
+            album.metadata.release_date = release_date
+        if year := album_obj.get("performanceDateYear"):
             album.year = int(year)
+        elif album.metadata.release_date:
+            album.year = album.metadata.release_date.year
 
         # No album type info in this provider so try and infer it
         album.album_type = infer_album_type(album.name, album.version)
@@ -1008,3 +1008,13 @@ class NugsProvider(MusicProvider):
             albums = [self._parse_album(item) for item in recent_data["items"]]
         folder.items = UniqueList(albums)
         return folder
+
+
+def _parse_date(date: str) -> datetime | None:
+    """Return the date in any of the spellings of the Nugs API, None when it has another."""
+    with suppress(ValueError):
+        return datetime.fromisoformat(date).replace(tzinfo=UTC)
+    for date_format in ("%m/%d/%Y", "%Y/%m/%d"):
+        with suppress(ValueError):
+            return datetime.strptime(date, date_format).replace(tzinfo=UTC)
+    return None
