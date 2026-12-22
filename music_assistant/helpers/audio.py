@@ -159,6 +159,28 @@ def align_audio_to_frame_boundary(audio_data: bytes, pcm_format: AudioFormat) ->
     return audio_data
 
 
+def take_aligned_pcm(pending: bytearray, pcm_format: AudioFormat) -> bytes:
+    """
+    Return the whole frames held in pending and leave a partial frame behind.
+
+    A pipe read can split a frame. Stereo F32 frames are 8 bytes, so a short
+    read of 8192 bytes is still whole. Six-channel F32 frames are 24 bytes, and
+    8192 leaves 8 bytes that belong with the next read.
+
+    :param pending: PCM bytes collected so far. Whole frames are removed.
+    :param pcm_format: Format of the audio in pending.
+    """
+    frame_size = (pcm_format.bit_depth // 8) * pcm_format.channels
+    if frame_size <= 0:
+        aligned = bytes(pending)
+        pending.clear()
+        return aligned
+    aligned_len = len(pending) - (len(pending) % frame_size)
+    aligned = bytes(pending[:aligned_len])
+    del pending[:aligned_len]
+    return aligned
+
+
 async def strip_silence(
     audio_data: bytes,
     pcm_format: AudioFormat,

@@ -1259,6 +1259,33 @@ async def test_ffmpeg_stream_ignores_cancelled_stdin_feeder() -> None:
     assert b"".join(chunks) == b"\x00" * _BYTES_PER_SECOND
 
 
+async def test_ffmpeg_stream_yields_whole_surround_frames() -> None:
+    """A 5.1 PCM stream yields only whole 24-byte frames, including after a short pipe read."""
+    surround = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=6
+    )
+    frame_size = 24
+    # 8192 is a common short pipe read and is not a multiple of 24.
+    payload = (bytes(range(256)) * 40)[:8200]
+
+    async def source() -> AsyncGenerator[bytes]:
+        yield payload
+
+    chunks = await _collect_chunks(
+        get_ffmpeg_stream(
+            audio_input=source(),
+            input_format=surround,
+            output_format=surround,
+        )
+    )
+
+    assert chunks
+    assert all(len(chunk) % frame_size == 0 for chunk in chunks)
+    joined = b"".join(chunks)
+    assert len(joined) % frame_size == 0
+    assert joined == payload[: len(payload) - (len(payload) % frame_size)]
+
+
 async def test_cancelled_stdin_feeder_does_not_hang_on_a_full_pipe() -> None:
     """A cancelled stdin feeder blocked on a full pipe returns instead of waiting on the EOF."""
 
