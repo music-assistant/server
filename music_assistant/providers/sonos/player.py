@@ -65,6 +65,7 @@ from music_assistant.constants import (
     MASS_LOGO_ONLINE,
     OUTPUT_PROTOCOL_NATIVE,
     VERBOSE_LOG_LEVEL,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
     create_sample_rates_config_entry,
@@ -190,7 +191,7 @@ RAN_DRY_WARNING_AT = 3
 # the reason a speaker gives for losing its connection to an item
 LOST_CONNECTION_REASON = "ERROR_LOST_CONNECTION"
 
-# a speaker that plays a radio station or live source from its stream url starts its count at 0
+# a speaker that plays a stream without an end from its stream url starts its count at 0
 # again as it plays the next title in the stream (measured on a Sonos Move 2, from 1:00 and 0:55
 # back to 0:00): a position this many seconds behind where the count had got to is such a restart
 STREAM_COUNT_RESTART_JUMP = 5
@@ -330,7 +331,7 @@ class SonosPlayer(PlayerProtocol):
         self._queue_session_id: str | None = None
         # the live source or stream of a universal group that load plays, as handed over
         self._loaded_stream: PlayerMedia | None = None
-        # a radio station or live source loaded over the stream url: the seconds the speaker
+        # a stream without an end loaded over the stream url: the seconds the speaker
         # played before its count last started at 0 again (None for anything else), and the
         # position it last reported while it played on, with the time.time() it was read at
         self._stream_url_offset: float | None = None
@@ -391,9 +392,9 @@ class SonosPlayer(PlayerProtocol):
         return bool(group.playback_actions.raw_data.get("canSeek", False))
 
     @property
-    def shows_stream_titles(self) -> bool:
-        """Return True: a speaker shows the titles in a stream it plays from its stream url."""
-        return True
+    def default_icy_metadata(self) -> IcyMetadata:
+        """Return basic: a speaker shows the titles in a stream it plays from its stream url."""
+        return IcyMetadata.BASIC
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -2429,9 +2430,9 @@ class SonosPlayer(PlayerProtocol):
         """
         Return the position a group reports, run on where the speaker starts its count anew.
 
-        In a radio station or live source from its stream url, the speaker starts its count at 0
-        again at every new title in the stream: what it played before is added. Any other
-        position is returned as reported.
+        In a stream without an end from its stream url (a radio station, a live source or a queue
+        in flow mode), the speaker starts its count at 0 again at every new title in the stream:
+        what it played before is added. Any other position is returned as reported.
 
         :param group: The group this player coordinates, as a connection reports it.
         """
@@ -3108,7 +3109,8 @@ class SonosPlayer(PlayerProtocol):
             raise
         if flow_queue_id and not self._bind_loaded_session(flow_queue_id):
             return
-        if media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
+        has_no_end = media.media_type in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+        if has_no_end or self._is_flow_url(stream_url):
             self._stream_url_offset, self._stream_url_last_position = 0.0, None
         self._bind_loaded_stream(media)
         # same post-success sweep as the cloud-queue branch: a queue in flow mode

@@ -31,6 +31,7 @@ from soco.data_structures import DidlAudioBroadcast
 
 from music_assistant.constants import (
     VERBOSE_LOG_LEVEL,
+    IcyMetadata,
     PlaybackQuality,
 )
 from music_assistant.helpers.upnp import create_didl_metadata
@@ -158,9 +159,9 @@ class SonosPlayer(PlayerProtocol):
         return True
 
     @property
-    def shows_stream_titles(self) -> bool:
-        """Return True: a speaker shows the titles in an endless MP3 stream it plays as radio."""
-        return True
+    def default_icy_metadata(self) -> IcyMetadata:
+        """Return basic: a speaker shows the titles in an endless MP3 stream it plays as radio."""
+        return IcyMetadata.BASIC
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

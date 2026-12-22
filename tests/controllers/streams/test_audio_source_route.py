@@ -21,6 +21,7 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat, AudioSource
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.players.audio_source_sessions import (
     AudioSourceSession,
     AudioSourceSessions,
@@ -114,7 +115,7 @@ def _controller(
     player = MagicMock()
     player.protocol_id = CONSUMER_ID
     # a player that shows the titles in a stream gets them framed into its audio
-    player.shows_stream_titles = False
+    player.icy_metadata = IcyMetadata.DISABLED
     ctrl.mass.players.get_output_protocol = MagicMock(return_value=player)
     owner = MagicMock(player_id=OWNER_ID)
     owner.own_protocol.get_shared_stream.return_value = None
@@ -482,7 +483,7 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
     ctrl.audio.get_audio_source_stream.return_value = _source()
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
     player.requires_content_length = False
-    player.shows_stream_titles = False
+    player.icy_metadata = IcyMetadata.DISABLED
     player.live_stream_head_start.return_value = 0
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
@@ -527,7 +528,7 @@ async def test_a_live_source_names_each_parameter_of_its_format_once(
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
     player.requires_content_length = False
-    player.shows_stream_titles = False
+    player.icy_metadata = IcyMetadata.DISABLED
     player.live_stream_head_start.return_value = 0
     monkeypatch.setattr(web, "StreamResponse", _UnsentStreamResponse)
 
