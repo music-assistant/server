@@ -493,6 +493,7 @@ async def test_reconfigure_clearing_the_username_removes_the_stored_login(
 
     await _reconfigure(mass_minimal, instance_id, {CONF_USERNAME: "", CONF_PASSWORD: ""}, refresh)
 
+    assert refresh.await_args is not None
     assert refresh.await_args.kwargs["authorization"] is None
     setup_data = mass_minimal.config.get(f"{CONF_PROVIDERS}/{instance_id}/setup_data")
     assert setup_data[CONF_USERNAME] is None
@@ -511,6 +512,7 @@ async def test_reconfigure_with_a_new_login_reads_the_feed_with_it(
     )
 
     refresh.assert_awaited_once()
+    assert refresh.await_args is not None
     assert refresh.await_args.kwargs["authorization"] == encode_basic_auth("me", "new")
     setup_data = mass_minimal.config.get(f"{CONF_PROVIDERS}/{instance_id}/setup_data")
     assert mass_minimal.config.decrypt_string(setup_data[CONF_PASSWORD]) == "new"
@@ -555,6 +557,7 @@ async def test_reconfigure_with_a_new_username_and_blank_password_uses_the_store
         mass_minimal, instance_id, {CONF_USERNAME: "someone", CONF_PASSWORD: ""}, refresh
     )
 
+    assert refresh.await_args is not None
     assert refresh.await_args.kwargs["authorization"] == encode_basic_auth("someone", "pw")
 
 
