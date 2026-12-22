@@ -135,8 +135,14 @@ class BlindCompare(Result):
         except BaseException:
             self._drop_block()
             # a block that never played leaves no sound of it on the player, whose error counts
-            with suppress(Exception):
+            try:
                 await self.end_preview()
+            except Exception:
+                self.logger.exception(
+                    "Could not end the preview of session %s after its blind comparison failed, "
+                    "the player may still play it",
+                    self.session_id,
+                )
             raise
         # the files of a block before this one play no more
         await self._delete_retired()

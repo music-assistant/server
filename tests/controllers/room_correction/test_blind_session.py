@@ -7,6 +7,7 @@ import itertools
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from music_assistant_models.enums import ContentType, EventType, PlaybackState
@@ -553,6 +554,26 @@ async def test_blind_block_whose_first_label_fails_leaves_no_sound_of_it(
     assert controller.get_blind(session.session_id) is None
     assert controller.get_session(session.session_id).preview is None
     assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+
+
+async def test_failed_cleanup_of_a_blind_block_is_logged_next_to_the_first_error(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The command fails with the error of the first label, and the log tells of the second."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    errors = [PlayerCommandFailed("no first label"), PlayerCommandFailed("no way back")]
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock(side_effect=errors))
+
+    with pytest.raises(PlayerCommandFailed, match="no first label"):
+        await controller.start_blind(
+            session.session_id, [{"variant": "parametric"}, {"variant": "detailed"}]
+        )
+
+    logged = [record for record in caplog.records if "Could not end the preview" in record.message]
+    assert [str(record.exc_info[1]) for record in logged if record.exc_info] == ["no way back"]
 
 
 async def test_taps_of_a_dropped_blind_block_go_when_the_preview_ends(
