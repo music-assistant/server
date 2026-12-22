@@ -277,6 +277,24 @@ async def test_time_left_while_measuring_includes_the_analyses_still_waiting(
     assert (progress.stage, progress.seconds_left) == ("measuring", 20)
 
 
+async def test_time_left_ends_with_the_analysis_of_the_last_spot(
+    mass: MusicAssistant, controller: RoomCorrectionController
+) -> None:
+    """The last update of an analyzed spot counts no analysis, as nothing sends another one."""
+    session = await start_session(controller, mode=RoomCorrectionMode.ROOM)
+    while session.next_spot < session.spots_recommended - 1:
+        await measure_step(session)
+    updates: list[int | None] = []
+    mass.subscribe(
+        lambda event: updates.append(event.data.measurement_seconds_left),
+        EventType.ROOM_CORRECTION_SESSION_UPDATED,
+    )
+    await measure_step(session)
+    await asyncio.sleep(0)
+
+    assert updates[-1] == 0
+
+
 async def test_measurement_time_left_counts_the_spots_still_to_measure(
     controller: RoomCorrectionController,
 ) -> None:

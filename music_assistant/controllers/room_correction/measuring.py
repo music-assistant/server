@@ -799,7 +799,8 @@ class Measuring(PlayerControl):
     def _analyses_end(self, now: float) -> float:
         """Return the loop time the spot analyses that run or wait are expected to be done."""
         spot_s = self._seconds(REFERENCE_SPOT_ANALYSIS_SECONDS)
-        waiting = sum(not task.done() for task in self._analyses)
+        # by the spots, since the task of an analysis still runs while it sends its own end
+        waiting = sum(item.status == RoomCorrectionSpotStatus.ANALYZING for item in self.spots)
         end = now
         if self._analysis_started is not None:
             end = max(now, self._analysis_started + spot_s)
