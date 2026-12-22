@@ -442,8 +442,16 @@ stream counts as lost is described in
 [A Request for a Queue Stream](../streams/README.md#a-request-for-a-queue-stream)). A session
 restarts once, and a queue at most `LOST_FLOW_RESTART_LIMIT` times within
 `LOST_FLOW_RESTART_WINDOW` seconds; a queue halted by a command, a step or start that has not
-played yet, a fully generated flow stream and a player switched off at its power control do not
-restart. The restart waits for the playback lock and gives up when a command went first.
+played yet, a fully generated flow stream, an item whose audio already went out in full and a
+player switched off at its power control do not restart. The restart waits for the playback lock and gives up when a command went first.
+
+When a player asks again for a radio item whose audio already went out to it in full in the
+session, such as a station whose source ended, the streams controller refuses the request and asks
+the queue to move past the item (`move_past_ended_item`). The queue starts the next item, or stops
+the player when there is none: the item stays the current one and the queue is not ended, as a
+station can be played again. Repeated requests share one move. The move waits for the playback
+lock and gives up when a command went first, a step or start has not played yet, or the queue
+moved to another item or session.
 
 A queue stops once `SOURCE_FAILURE_LIMIT` of its items in a row got no audio from their source
 (`report_source_failure`) without audio of an item reaching the player in between, so it does not

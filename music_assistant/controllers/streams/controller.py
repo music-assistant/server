@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from functools import partial, wraps
 from ipaddress import ip_address
 from math import ceil
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 from aiofiles.os import wrap
 from aiohttp import web
@@ -1062,6 +1062,7 @@ class StreamsController(CoreController):
         # the sweeps over open requests read the item from here, however the URL named it
         request[REQUEST_QUEUE_ITEM_ID] = queue_item_id
         if queue_item.media_type == MediaType.RADIO:
+            self._refuse_ended_radio(request, player, queue_item)
             # a radio stream does not end by itself, so a player may ask to continue the one it lost
             self._refuse_lost_stream_continuation(request, queue_item_id)
         hls_part = request.match_info.get("hls_part")
@@ -1890,14 +1891,43 @@ class StreamsController(CoreController):
                 "Denying flow stream request from %s: its session already streamed to the end",
                 player.display_name,
             )
-            if request.headers.get("Range") and (range_start := request.http_range.start):
-                # a Cast receiver resumes a stream that closed short of its declared length;
-                # a 404 makes it drop its buffer, a 416 lets it play out and finish
-                raise web.HTTPRequestRangeNotSatisfiable(
-                    headers={"Content-Range": f"bytes */{range_start}"}
-                )
-            raise web.HTTPNotFound(reason=f"Flow stream already finished: {session_id}")
+            _refuse_ended_stream(request, f"Flow stream already finished: {session_id}")
         self._refuse_lost_stream_continuation(request)
+
+    def _refuse_ended_radio(
+        self, request: web.Request, player: PlayerProtocol, queue_item: QueueItem
+    ) -> None:
+        """
+        Refuse a request for a radio item that already streamed to its end, and move its queue on.
+
+        :param request: The request of the player.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param queue_item: The radio item the request is for.
+        :raises web.HTTPNotFound: When all of the item's audio already went out to a player in
+            the playback session of the request.
+        :raises web.HTTPRequestRangeNotSatisfiable: When it did, and the player resumes at an
+            offset.
+        """
+        queue_id = request.match_info["queue_id"]
+        session_id = request.match_info["session_id"]
+        if (
+            request.method != "GET"
+            # a player fetches the parts of an HLS stream until it played out what it holds
+            or request.match_info.get("hls_part") is not None
+            or not self.served_to_end(queue_id, session_id, queue_item.queue_item_id)
+        ):
+            return
+        # the source of the station ended; a player that opens its stream again (Sonos
+        # reconnects to a stream url that ended) would replay it from its start, over and over
+        self.logger.debug(
+            "Denying the stream of %s to %s: it already streamed to its end",
+            queue_item.name,
+            player.display_name,
+        )
+        self.mass.player_queues.move_past_ended_item(queue_id, session_id, queue_item.queue_item_id)
+        _refuse_ended_stream(
+            request, f"Radio item already streamed to its end: {queue_item.queue_item_id}"
+        )
 
     def _refuse_lost_stream_continuation(
         self, request: web.Request, queue_item_id: str | None = None
@@ -4160,6 +4190,24 @@ def _resolve_queue_item(
         if not queue_item:
             raise web.HTTPNotFound(reason=f"Unknown Queue item: {queue_item_id}")
     return queue_item
+
+
+def _refuse_ended_stream(request: web.Request, reason: str) -> NoReturn:
+    """
+    Refuse a request for a stream that already went out to its end.
+
+    :param request: The request of the player.
+    :param reason: The reason the refusal gives.
+    :raises web.HTTPRequestRangeNotSatisfiable: When the player resumes at an offset.
+    :raises web.HTTPNotFound: For any other request.
+    """
+    if request.headers.get("Range") and (range_start := request.http_range.start):
+        # a Cast receiver resumes a stream that closed short of its declared length;
+        # a 404 makes it drop its buffer, a 416 lets it play out and finish
+        raise web.HTTPRequestRangeNotSatisfiable(
+            headers={"Content-Range": f"bytes */{range_start}"}
+        )
+    raise web.HTTPNotFound(reason=reason)
 
 
 def _queue_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:
