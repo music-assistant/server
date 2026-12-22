@@ -1047,9 +1047,12 @@ def _stream_url(uri: str) -> str:
     """Return the url the speaker fetches, also for a stream SoCo started as radio."""
     # play_uri with force_radio swaps the scheme for x-rincon-mp3radio, which the speaker
     # reports back and which the queue cannot match to its stream url
-    if uri.startswith(f"{RADIO_URI_SCHEME}:"):
-        return f"http{uri.removeprefix(RADIO_URI_SCHEME)}"
-    return uri
+    prefix = f"{RADIO_URI_SCHEME}://"
+    if not uri.startswith(prefix):
+        return uri
+    # a speaker can report the scheme of the url as well: x-rincon-mp3radio://http://...
+    url = uri.removeprefix(prefix)
+    return url if url.startswith("http://") else f"http://{url}"
 
 
 def _timespan_secs(timespan: str | None) -> int | None:

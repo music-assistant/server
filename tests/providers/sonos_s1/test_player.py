@@ -402,12 +402,14 @@ async def test_avtransport_event_queries_the_speaker_off_the_event_loop(
     assert query_threads[0] != threading.get_ident()
 
 
+@pytest.mark.parametrize("scheme", ["", "http://"], ids=["swapped", "added"])
 def test_a_stream_started_as_radio_reports_the_url_it_was_started_with(
-    sonos_player: SonosPlayer,
+    sonos_player: SonosPlayer, scheme: str
 ) -> None:
     """The queue can follow a radio stream, which the speaker reports as x-rincon-mp3radio."""
     stream_url = "http://192.168.1.2:8097/single/sessionabc/queue1/item1/player1.mp3"
-    _set_track_info(sonos_player, stream_url.replace("http", "x-rincon-mp3radio", 1), "0:00:42")
+    reported_url = stream_url.replace("http://", f"x-rincon-mp3radio://{scheme}", 1)
+    _set_track_info(sonos_player, reported_url, "0:00:42")
 
     sonos_player._set_basic_track_info()
 
