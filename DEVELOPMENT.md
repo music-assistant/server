@@ -21,4 +21,22 @@ https://contributors.music-assistant.io
 - The `README.md` in the folder of a controller or provider explains its design, such as the [players controller](music_assistant/controllers/players/README.md), which also holds the contract for player providers.
 - The demo providers in `music_assistant/providers/_demo_*` are annotated starting points for a new provider.
 
+## Surround playback
+
+A player that takes more than stereo lists those channel counts on each lossless
+`PlayableFormat`. The counts the server stores are 2, 4, 6 and 8. Six is 5.1 and
+eight is 7.1. Four is quad: front left, front right, back left, back right.
+
+Once surround output is chosen, the server sends one fixed format in FLAC and
+WAVE order. A stereo or mono source is placed on the front pair, unless the
+upmix level is all speakers: left speakers then copy front left, right speakers
+copy front right, the centre is an optional average of the two, and the
+subwoofer is either silent or that average through a low-pass. A source with
+more than two channels is not upmixed. The first demo player, `demo_0`, lists
+those counts.
+
+On a stream wider than stereo, balance, stereo width, crossfeed and convolution
+are skipped. Equalizer bands named for the front pair still apply to that pair.
+Gain, tone controls, compressor and limiter run on every channel.
+
 To change this guide, open a pull request on [the contributors site](https://github.com/music-assistant/contributors.music-assistant.io).
