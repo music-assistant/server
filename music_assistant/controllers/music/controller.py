@@ -1791,7 +1791,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return None
         return item
 
-    @api_command("music/favorites/set_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/set_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def set_item_favorite(
         self,
         item: str | MediaItemType | ItemMapping,
@@ -1876,7 +1878,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     provider.set_favorite(prov_mapping.item_id, full_item.media_type, favorite)
                 )
 
-    @api_command("music/favorites/add_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/add_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def add_item_to_favorites(
         self,
         item: str | MediaItemType | ItemMapping,
@@ -1884,7 +1888,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """Add an item to the favorites."""
         await self.set_item_favorite(item, True)
 
-    @api_command("music/favorites/remove_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/remove_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def remove_item_from_favorites(
         self,
         media_type: MediaType,
