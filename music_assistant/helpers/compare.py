@@ -1455,7 +1455,10 @@ def _artist_credited(name: str, credit_groups: set[frozenset[str]]) -> bool:
 
 def _artist_credit_key(name: str) -> str:
     """Return a stable key for an artist credit."""
-    return create_safe_string(name, True, True) or "".join(name.split()).casefold()
+    return (
+        create_safe_string(_without_leading_the(name), True, True)
+        or "".join(name.split()).casefold()
+    )
 
 
 def _credit_artist_parts(name: str) -> tuple[str, ...]:

@@ -313,6 +313,25 @@ def test_compare_artist_ignores_leading_the() -> None:
     assert compare.compare_artist(artist_a, artist_b) is False
 
 
+def test_artist_credits_ignore_leading_the() -> None:
+    """A leading 'The' does not block a station credit or a track's artist credits."""
+    wilburys = (
+        media_items.ItemMapping(
+            item_id="1", provider="spotify", name="Traveling Wilburys", media_type=MediaType.ARTIST
+        ),
+    )
+    assert compare.compare_artist_credit("The Traveling Wilburys", wilburys) is True
+    assert compare.compare_artist_credit("The Who", wilburys) is False
+
+    iheart = _provider_track(
+        "1", "iheartradio", name="Last Night", artist_names=("The Traveling Wilburys",)
+    )
+    spotify = _provider_track(
+        "2", "spotify", name="Last Night", artist_names=("Traveling Wilburys",)
+    )
+    assert compare.compare_track_evidence(iheart, spotify) == compare.TrackMatchConfidence.LIKELY
+
+
 def test_compare_album() -> None:
     """Test album comparison."""
     album_a = media_items.Album(
