@@ -65,7 +65,7 @@ from music_assistant.helpers.plugin_engines import (
     create_ai_engine_config_entries,
     resolve_ai_engine_setting,
 )
-from music_assistant.helpers.provider_access import visible_music_sources
+from music_assistant.helpers.provider_access import has_visible_source, visible_music_sources
 from music_assistant.helpers.track_filter import filter_tracks
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.providers.smart_playlist.evaluator import SmartPlaylistEvaluator
@@ -77,6 +77,7 @@ from music_assistant.providers.smart_playlist.helpers import (
     validate_rules,
     write_json,
 )
+from music_assistant.providers.smart_playlist.source_evaluator import SmartPlaylistCycleError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -331,7 +332,7 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         if rules is None:
             return []
         if resolved_id in _evaluating_playlists.get():
-            raise InvalidDataError("Smart playlist sources contain a cycle")
+            raise SmartPlaylistCycleError("Smart playlist sources contain a cycle")
         token = _evaluating_playlists.set((*_evaluating_playlists.get(), resolved_id))
         try:
             return await self._playlist_sample(resolved_id, rules)
@@ -367,7 +368,8 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         user = get_current_user()
         user_id = user.user_id if user else None
         uri = self._next_dynamic_album_source_uri(resolved_id, user_id, source_uris)
-        album = await self.mass.music.get_item_by_uri(uri)
+        async with self.mass.cache.handle_refresh(False):
+            album = await self.mass.music.get_item_by_uri(uri)
         if not isinstance(album, Album):
             raise InvalidDataError(f"Smart playlist album source {uri} did not resolve to an album")
         return album
@@ -689,10 +691,19 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
                         for mapping in playlist.provider_mappings
                         if mapping.provider_instance == self.instance_id
                     )
-        for playlist_id, rules in list(self._rules_store.items()):
-            if visible_ids is not None and playlist_id not in visible_ids:
-                continue
-            visible_rules = await self._for_current_user(rules)
+        playlists = [
+            (playlist_id, rules)
+            for playlist_id, rules in list(self._rules_store.items())
+            if visible_ids is None or playlist_id in visible_ids
+        ]
+        visible_library_sources = (
+            await self._visible_library_sources([rules for _, rules in playlists])
+            if visible_ids is not None
+            else None
+        )
+        for playlist_id, rules in playlists:
+            await asyncio.sleep(0)
+            visible_rules = await self._for_current_user(rules, visible_library_sources)
             result.append(
                 {
                     "playlist_id": playlist_id,
@@ -1018,16 +1029,52 @@ class SmartPlaylistProvider(SmartPlaylistEvaluator):
         """Return whether the calling user may see the smart playlist of this library item."""
         return library_item is None or self.mass.music.playlists.visible_to_caller(library_item)
 
-    async def _for_current_user(self, rules: SmartPlaylistRules) -> SmartPlaylistRules:
+    async def _visible_library_sources(
+        self, rules_list: list[SmartPlaylistRules]
+    ) -> dict[MediaType, set[str]]:
+        """Find the selected library tracks and albums visible to the current user."""
+        library_sources: dict[MediaType, set[str]] = {}
+        for rules in rules_list:
+            for uri in rules.source_uris:
+                await asyncio.sleep(0)
+                media_type, provider, item_id = await parse_uri(uri)
+                if provider == "library" and media_type in (MediaType.TRACK, MediaType.ALBUM):
+                    library_sources.setdefault(media_type, set()).add(item_id)
+        visible: dict[MediaType, set[str]] = {}
+        for media_type, item_ids in library_sources.items():
+            controller = self.mass.music.get_controller(media_type)
+            items = await controller.get_library_items_by_query(
+                limit=0,
+                extra_query_parts=[f"{controller.db_table}.item_id IN :source_ids"],
+                extra_query_params={"source_ids": tuple(item_ids)},
+            )
+            visible[media_type] = set()
+            for item in items:
+                await asyncio.sleep(0)
+                if has_visible_source(self.mass, item.provider_mappings, get_current_user()):
+                    visible[media_type].add(item.item_id)
+        return visible
+
+    async def _for_current_user(
+        self,
+        rules: SmartPlaylistRules,
+        visible_library_sources: dict[MediaType, set[str]] | None = None,
+    ) -> SmartPlaylistRules:
         """Return rules without sources and folders hidden from the current user."""
         visible_sources = rules.source_uris
         if get_current_user() is not None:
+            if visible_library_sources is None:
+                visible_library_sources = await self._visible_library_sources([rules])
             visible_sources = []
             for uri in rules.source_uris:
+                await asyncio.sleep(0)
                 try:
                     media_type, provider, item_id = await parse_uri(uri)
                     if media_type == MediaType.PLAYLIST:
                         await self._source_library_playlist(item_id, provider)
+                    elif provider == "library" and media_type in visible_library_sources:
+                        if item_id not in visible_library_sources[media_type]:
+                            continue
                     elif provider == "library":
                         await self.mass.music.get_item_by_uri(uri)
                     else:

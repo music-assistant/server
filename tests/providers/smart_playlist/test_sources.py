@@ -34,6 +34,8 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.unique_list import UniqueList
 
+from music_assistant.controllers.cache.constants import BYPASS_CACHE
+from music_assistant.controllers.cache.controller import CacheController
 from music_assistant.controllers.music.media.playlists import PlaylistController
 from music_assistant.providers.smart_playlist import (
     SmartPlaylistProvider,
@@ -43,6 +45,7 @@ from music_assistant.providers.smart_playlist.helpers import (
     LOGIC_OR,
     SmartPlaylistRules,
 )
+from music_assistant.providers.smart_playlist.source_evaluator import SmartPlaylistCycleError
 from tests.common import set_music_source_access
 from tests.providers.smart_playlist.helpers import (
     _library_track,
@@ -652,7 +655,14 @@ async def test_indirect_smart_playlist_source_cycle_is_rejected() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error", [MediaNotFoundError("gone"), UnsupportedFeaturedException("not saved")]
+    "error",
+    [
+        MediaNotFoundError("gone"),
+        UnsupportedFeaturedException("not saved"),
+        TimeoutError("timeout"),
+        ConnectionError("offline"),
+        InvalidDataError("invalid provider data"),
+    ],
 )
 async def test_selected_sources_continue_after_unavailable_source(
     caplog: pytest.LogCaptureFixture, error: Exception
@@ -670,6 +680,83 @@ async def test_selected_sources_continue_after_unavailable_source(
     rules = SmartPlaylistRules(source_uris=["library://playlist/1", "library://track/1"])
     assert await plugin._evaluate_sources(rules, None) == [track]
     assert "Cannot use smart playlist source" in caplog.text
+    assert mass.cache.handle_refresh.call_args_list == [((False,), {}), ((False,), {})]
+
+
+@pytest.mark.asyncio
+async def test_cycle_is_not_skipped_as_a_provider_error() -> None:
+    """A source cycle still fails even when another source could be played."""
+    mass = MagicMock()
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, MagicMock(domain="smart_playlist"), config, set())
+    cast("Any", plugin)._tracks_for_source = AsyncMock(side_effect=SmartPlaylistCycleError("cycle"))
+    with pytest.raises(InvalidDataError, match="cycle"):
+        await plugin._evaluate_sources(
+            SmartPlaylistRules(source_uris=["library://playlist/1", "library://track/2"]), None
+        )
+
+
+@pytest.mark.asyncio
+async def test_source_lookup_uses_cache_during_refresh() -> None:
+    """Source lookups use cached data and restore the caller's refresh context."""
+    mass = MagicMock()
+    mass.cache.handle_refresh.side_effect = lambda bypass: CacheController.handle_refresh(
+        mass.cache, bypass
+    )
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, MagicMock(domain="smart_playlist"), config, set())
+
+    async def lookup(*_args: Any, **_kwargs: Any) -> list[Track]:
+        assert BYPASS_CACHE.get() is False
+        return []
+
+    cast("Any", plugin)._tracks_for_source = lookup
+    token = BYPASS_CACHE.set(True)
+    try:
+        assert (
+            await plugin._evaluate_sources(
+                SmartPlaylistRules(source_uris=["library://track/1"]), None
+            )
+            == []
+        )
+        assert BYPASS_CACHE.get() is True
+    finally:
+        BYPASS_CACHE.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_visible_library_sources_are_batched_across_playlists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only visible and existing library items are returned by the batched lookup."""
+    mass = MagicMock()
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, MagicMock(domain="smart_playlist"), config, set())
+    _mock_current_user(
+        monkeypatch, lambda: User(user_id="guest", username="guest", role=UserRole.USER)
+    )
+    visible = _library_track("1")
+    hidden = _library_track("2")
+    mass.music.get_controller.return_value.get_library_items_by_query = AsyncMock(
+        return_value=[visible, hidden]
+    )
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.provider.has_visible_source",
+        lambda _mass, mappings, _user: mappings is visible.provider_mappings,
+    )
+    result = await plugin._visible_library_sources(
+        [
+            SmartPlaylistRules(source_uris=["library://track/1", "library://track/2"]),
+            SmartPlaylistRules(source_uris=["library://track/1", "library://track/3"]),
+        ]
+    )
+    assert result == {MediaType.TRACK: {"1"}}
+    query = mass.music.get_controller.return_value.get_library_items_by_query
+    query.assert_awaited_once()
+    assert set(query.await_args.kwargs["extra_query_params"]["source_ids"]) == {"1", "2", "3"}
 
 
 @pytest.mark.asyncio
@@ -1230,6 +1317,7 @@ async def test_clean_missing_sources_preserves_private_and_offline_sources(
     mass.music.get_item_by_uri = AsyncMock(return_value=_library_track("10"))
     mass.music.resolve_visible_provider.side_effect = ProviderUnavailableError
     controller = MagicMock()
+    controller.get_library_items_by_query = AsyncMock(return_value=[_library_track("10")])
     controller.get_library_item_by_prov_id = AsyncMock(
         side_effect=lambda item_id, _provider: None if item_id == "7" else MagicMock()
     )
