@@ -271,8 +271,9 @@ async def test_alias_based_actions_are_refused_while_tags_are_used_as_is(
     second = await genres.add_item_to_library(_make_genre("Second"))
     await _set_as_is(mass, True)
 
-    with pytest.raises(InvalidDataError):
+    with pytest.raises(InvalidDataError) as err:
         await genres.add_alias(first.item_id, "Alias")
+    assert err.value.translation_owner == "core.music"
     with pytest.raises(InvalidDataError):
         await genres.promote_alias_to_genre(first.item_id, "Alias")
     with pytest.raises(InvalidDataError):

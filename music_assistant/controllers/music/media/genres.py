@@ -2520,8 +2520,12 @@ class GenreController(MediaControllerBase[Genre]):
     def _raise_if_tags_as_is(self) -> None:
         """Refuse an alias based change while the genre tags are used as they are."""
         if self.mass.music.use_genre_tags_as_is:
-            msg = "Not available while genre tags are used as they are"
-            raise InvalidDataError(msg, translation_key=GENRE_TAGS_AS_IS_ERROR_KEY)
+            msg = "Not available while genres are kept exactly as tagged"
+            raise InvalidDataError(
+                msg,
+                translation_key=GENRE_TAGS_AS_IS_ERROR_KEY,
+                translation_owner=self.translation_owner,
+            )
 
     @property
     def _rebuild_pending(self) -> bool:
