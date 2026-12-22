@@ -122,6 +122,14 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   all. A request that finds the engine gone (a resume after a pause, a seek the engine
   would not take, a normalization switch that changed) gets a fresh run, which seeks the
   same way before any audio is released.
+- **An episode plays from where it was asked to**: Spotify keeps a resume point for podcast
+  episodes and audiobook chapters, and the engine starts them there by itself. A run asked
+  for the start of one waits for the engine's first `playing` report, with the audio held in
+  the cushion. At the start of the item that audio is kept, so nothing is lost and no seek
+  is needed; further in, or with no report within 5 s (`_START_POSITION_TIMEOUT_S`), it is
+  dropped and the engine is sought to 0. A `buffering` report does not count: the engine can
+  report 0 while it loads and then play from further in. Tracks have no resume point and
+  skip all this.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
   is it. A request for another item while a stream holds the run is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
