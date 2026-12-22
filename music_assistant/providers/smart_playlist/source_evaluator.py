@@ -6,6 +6,7 @@ import asyncio
 import random
 import time
 from contextlib import suppress
+from dataclasses import replace
 
 from music_assistant_models.enums import (
     AlbumType,
@@ -42,6 +43,10 @@ from music_assistant.providers.smart_playlist.helpers import (
 from music_assistant.providers.smart_playlist.source_filters import SourceFilters
 
 CACHE_CATEGORY_SOURCE_TRACK = 2
+
+
+class _DynamicSourceError(InvalidDataError):
+    """A dynamic playlist cannot be used with ordered source playback."""
 
 
 def _filter_by_explicit(tracks: list[Track], explicit_rule: bool | None) -> list[Track]:
@@ -130,6 +135,7 @@ class SourceEvaluator(PluginProvider):
                 MediaNotFoundError,
                 ProviderUnavailableError,
                 UnsupportedFeaturedException,
+                _DynamicSourceError,
             ) as err:
                 self.logger.warning("Cannot use smart playlist source %s: %s", uri, err)
                 continue
@@ -146,7 +152,9 @@ class SourceEvaluator(PluginProvider):
             if rules.preserve_source_order:
                 album_folders = await self._source_album_folders(folder_tracks)
                 ordered_groups.extend(
-                    ordered_folder_groups(folder_tracks, visible_folders, album_folders)
+                    await asyncio.to_thread(
+                        ordered_folder_groups, folder_tracks, visible_folders, album_folders
+                    )
                 )
             else:
                 tracks.extend(folder_tracks)
@@ -214,7 +222,7 @@ class SourceEvaluator(PluginProvider):
                 "Only playlists saved in the library can be used as smart playlist sources"
             )
         if preserve_source_order and item.is_dynamic:
-            raise InvalidDataError(
+            raise _DynamicSourceError(
                 "Dynamic playlists cannot be used as sources when preserving source track order"
             )
         return item
@@ -246,6 +254,7 @@ class SourceEvaluator(PluginProvider):
         """Apply library rules to a selected source pool without importing the tracks."""
         source_ids: dict[str, set[str]] = {}
         for track in tracks:
+            await asyncio.sleep(0)
             if track.provider != "library":
                 source_ids.setdefault(track.provider, set()).add(track.item_id)
                 for mapping in track.provider_mappings:
@@ -277,9 +286,11 @@ class SourceEvaluator(PluginProvider):
                     return match
             return None
 
-        async def entity_keys(ids: list[int], media_type: MediaType) -> set[tuple[str, str]]:
+        async def entity_keys(
+            ids: list[int], media_type: MediaType
+        ) -> tuple[set[tuple[str, str]], list[int]]:
             if not ids:
-                return set()
+                return set(), []
             controller = self.mass.music.get_controller(media_type)
             items = await controller.get_library_items_by_query(
                 limit=0,
@@ -288,19 +299,30 @@ class SourceEvaluator(PluginProvider):
             )
             missing_ids = set(ids) - {int(item.item_id) for item in items}
             if missing_ids:
-                raise MediaNotFoundError(
-                    f"Selected {media_type.value} filter {min(missing_ids)} is unavailable"
+                self.logger.warning(
+                    "Ignoring unavailable %s filters: %s", media_type.value, sorted(missing_ids)
                 )
             keys: set[tuple[str, str]] = set()
             for item in items:
                 keys.add(("library", item.item_id))
                 keys.update((m.provider_instance, m.item_id) for m in item.provider_mappings)
-            return keys
+            return keys, [item_id for item_id in ids if item_id not in missing_ids]
 
-        artist_keys = await entity_keys(rules.artist_ids, MediaType.ARTIST)
-        album_keys = await entity_keys(rules.album_ids, MediaType.ALBUM)
-        excluded_artist_keys = await entity_keys(rules.excluded_artist_ids, MediaType.ARTIST)
-        excluded_album_keys = await entity_keys(rules.excluded_album_ids, MediaType.ALBUM)
+        (artist_keys, artist_ids), (album_keys, album_ids) = (
+            await entity_keys(rules.artist_ids, MediaType.ARTIST),
+            await entity_keys(rules.album_ids, MediaType.ALBUM),
+        )
+        (excluded_artist_keys, excluded_artist_ids), (excluded_album_keys, excluded_album_ids) = (
+            await entity_keys(rules.excluded_artist_ids, MediaType.ARTIST),
+            await entity_keys(rules.excluded_album_ids, MediaType.ALBUM),
+        )
+        rules = replace(
+            rules,
+            artist_ids=artist_ids,
+            album_ids=album_ids,
+            excluded_artist_ids=excluded_artist_ids,
+            excluded_album_ids=excluded_album_ids,
+        )
         folder_ids = (
             {
                 track.item_id
