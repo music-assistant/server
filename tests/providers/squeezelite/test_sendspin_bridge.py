@@ -38,7 +38,7 @@ from aioslimproto.client import SlimClient
 from aioslimproto.models import ButtonCode, PlayerStatus, RemoteCode, SlimEvent
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
-from music_assistant_models.enums import ContentType, IdentifierType, MediaType
+from music_assistant_models.enums import ContentType, IdentifierType
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
@@ -51,7 +51,7 @@ from music_assistant.providers.squeezelite.bridge_role import (
     SLIMPROTO_BRIDGE_ROLE_ID,
     SlimprotoBridgeRole,
 )
-from music_assistant.providers.squeezelite.bridge_sync import START_JUMP_MS
+from music_assistant.providers.squeezelite.bridge_sync import MAX_START_JUMP_MS, START_JUMP_MS
 from music_assistant.providers.squeezelite.player import SqueezelitePlayer
 from music_assistant.providers.squeezelite.provider import SqueezelitePlayerProvider
 from music_assistant.providers.squeezelite.sendspin_bridge import (
@@ -67,7 +67,6 @@ from music_assistant.providers.squeezelite.sendspin_bridge import (
     LEAD_IN_US,
     MAX_BLOCK_US,
     MAX_FLAC_BLOCKS,
-    MAX_OUTPUT_DELAY_US,
     MAX_PENDING_AUDIO_US,
     MAX_PENDING_CHUNKS,
     MAX_PENDING_STATUS,
@@ -142,6 +141,29 @@ async def _wait_for(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(5):
         while not condition():
             await asyncio.sleep(0.01)
+
+
+def _play_from_output(rig: _Rig, session: BridgeSession, *, held_ms: int, seconds: float) -> None:
+    """
+    Let a player whose output holds audio play from the instant it is told to start.
+
+    It reports the time since then until it played more than its output holds, and what is
+    heard from there on. It stops with the session.
+
+    :param rig: The bridge of the player.
+    :param session: The session it plays.
+    :param held_ms: How much its output holds.
+    :param seconds: How long it plays.
+    """
+    rig.clock.advance_us(max(0, session.command_us - rig.now_us))
+    for _ in range(round(seconds * 20)):
+        if session.ended:
+            return
+        rig.drain(session)
+        rig.clock.advance_us(50_000)
+        played_ms = (rig.now_us - session.command_us) // 1000
+        elapsed_ms = played_ms if played_ms <= held_ms else played_ms - held_ms
+        rig.bridge.handle_slim_event(rig.status(elapsed_ms=elapsed_ms))
 
 
 def _frame_us(frames: int) -> int:
@@ -733,13 +755,9 @@ class _Rig:
         await _settle()
         return session
 
-    def knows_start_offset(self, offset_us: int, *, output_hold: bool = False) -> None:
+    def knows_start_offset(self, offset_us: int) -> None:
         """Let the bridge manager know how much later than told the player starts."""
         self.manager._start_offsets_us[PLAYER_ID] = offset_us
-        if output_hold:
-            self.manager._output_holds.add(PLAYER_ID)
-        else:
-            self.manager._output_holds.discard(PLAYER_ID)
 
     async def start_hires(self) -> None:
         """Register the bridge of a player that plays up to 48 kHz / 24 bit, which Sendspin picks."""
@@ -1152,126 +1170,19 @@ async def test_the_role_is_set_up_for_the_player(rig: _Rig) -> None:
     assert rig.role.get_player_muted() is False
 
 
-async def test_a_stored_output_hold_is_part_of_the_startup_lead(rig: _Rig) -> None:
-    """The first audio has to arrive before a player is told to start by its output hold."""
-    rig.knows_start_offset(2_170_000, output_hold=True)
-
-    await rig.bridge.start()
-
-    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + 2_170) * 1_000
-    assert rig.role.get_min_buffer_us() == BRIDGE_MIN_BUFFER_MS * 1_000
-
-
-async def test_an_ordinary_offset_does_not_lengthen_the_startup_lead(rig: _Rig) -> None:
-    """A late start of a fraction of a second is already inside the fixed startup lead."""
-    rig.knows_start_offset(200_000)
-
-    await rig.bridge.start()
-
-    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
-
-
-async def test_a_live_source_puts_the_hold_in_the_minimum_buffer(rig: _Rig) -> None:
-    """A live queue schedules the minimum buffer. A stored hold has to be inside it."""
-    rig.knows_start_offset(2_170_000, output_hold=True)
-    rig.protocol.player.current_media = replace(_media("Radio"), media_type=MediaType.RADIO)
-
-    await rig.bridge.start()
-
-    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + 2_170) * 1_000
-    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + 2_170) * 1_000
-
-
-async def test_a_live_source_reserves_the_longest_hold_until_it_is_known(rig: _Rig) -> None:
-    """The buffer can show during a live opening. The restart still needs that audio ahead."""
-    rig.protocol.player.current_media = replace(_media("Radio"), media_type=MediaType.RADIO)
-
-    await rig.bridge.start()
-
-    reserve_ms = MAX_OUTPUT_DELAY_US // 1_000
-    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
-    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + reserve_ms) * 1_000
-
-
-async def test_a_queue_radio_item_is_live_before_the_player_media_changes(rig: _Rig) -> None:
-    """The stream starts while the player still shows the previous track. The queue item is radio."""
-    rig.knows_start_offset(2_170_000, output_hold=True)
-    rig.protocol.player.current_media = replace(_media("One"), media_type=MediaType.TRACK)
-    queue = MagicMock()
-    queue.current_item = MagicMock(media_type=MediaType.RADIO)
-    rig.mass.players.get_active_queue.return_value = queue
-
-    await rig.bridge.start()
-
-    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + 2_170) * 1_000
-
-
-async def test_an_unknown_queue_item_falls_back_to_the_player_media(rig: _Rig) -> None:
-    """A queue item whose type is not known yet does not hide a live player media."""
-    rig.protocol.player.current_media = replace(_media("Radio"), media_type=MediaType.RADIO)
-    queue = MagicMock()
-    queue.current_item = MagicMock(media_type=MediaType.UNKNOWN)
-    rig.mass.players.get_active_queue.return_value = queue
-
-    await rig.bridge.start()
-
-    reserve_ms = MAX_OUTPUT_DELAY_US // 1_000
-    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + reserve_ms) * 1_000
-
-
-async def test_an_ordinary_offset_on_a_live_source_still_reserves_the_longest_hold(
-    rig: _Rig,
+@pytest.mark.parametrize(
+    ("offset_us", "longer_ms"), [(0, 0), (250_000, 0), (420_000, 170), (2_000_000, 1750)]
+)
+async def test_a_player_that_starts_late_gets_its_audio_earlier(
+    rig: _Rig, offset_us: int, longer_ms: int
 ) -> None:
-    """A late start of a fraction of a second is not the hold. The live buffer still reserves it."""
-    rig.knows_start_offset(200_000)
-    rig.protocol.player.current_media = replace(_media("Radio"), media_type=MediaType.RADIO)
+    """Both the lead of a buffered source and the buffer of a live one cover its start offset."""
+    rig.mass.cache.get.return_value = offset_us
 
-    await rig.bridge.start()
+    await rig.manager.evaluate_bridge(rig.protocol)
 
-    reserve_ms = MAX_OUTPUT_DELAY_US // 1_000
-    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
-    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + reserve_ms) * 1_000
-
-
-async def test_a_live_stream_start_raises_the_minimum_buffer_from_the_queue(rig: _Rig) -> None:
-    """The first audio is scheduled after the stream start. The queue item is already radio."""
-    rig.knows_start_offset(2_170_000, output_hold=True)
-    await rig.bridge.start()
-    rig.protocol.player.current_media = replace(_media("One"), media_type=MediaType.TRACK)
-    queue = MagicMock()
-    queue.current_item = MagicMock(media_type=MediaType.RADIO)
-    rig.mass.players.get_active_queue.return_value = queue
-
-    rig.bridge._on_stream_start(MagicMock())
-
-    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + 2_170) * 1_000
-
-
-async def test_a_buffered_source_keeps_the_minimum_buffer(rig: _Rig) -> None:
-    """A track can be sent further ahead. Raising its minimum buffer would delay the group."""
-    rig.knows_start_offset(2_170_000, output_hold=True)
-    rig.protocol.player.current_media = replace(_media("One"), media_type=MediaType.TRACK)
-
-    await rig.bridge.start()
-
-    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + 2_170) * 1_000
-    assert rig.role.get_min_buffer_us() == BRIDGE_MIN_BUFFER_MS * 1_000
-
-
-async def test_the_startup_lead_follows_the_output_hold(rig: _Rig) -> None:
-    """The lead grows when the hold is stored, and returns when nothing of the hold is left."""
-    await rig.bridge.start()
-    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
-
-    rig.manager.set_start_offset_us(PLAYER_ID, 2_170_000)
-    rig.manager.mark_output_hold(PLAYER_ID)
-    rig.bridge._apply_sendspin_lead()
-    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + 2_170) * 1_000
-
-    rig.manager.set_start_offset_us(PLAYER_ID, 0)
-    rig.bridge._apply_sendspin_lead()
-    assert not rig.manager.has_output_hold(PLAYER_ID)
-    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
+    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + longer_ms) * 1000
+    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + longer_ms) * 1000
 
 
 async def test_no_bridge_on_another_clock_than_that_of_sendspin(rig: _Rig) -> None:
@@ -2665,6 +2576,33 @@ async def test_a_player_is_kept_a_short_lead_of_silence_from_when_it_is_told_to_
     assert session.loop.frames_sent == round(0.51 * SECOND) + ALIGN_LEAD_FRAMES
 
 
+async def test_a_player_whose_output_holds_seconds_is_kept_the_lead_from_when_it_is_told(
+    rig: _Rig,
+) -> None:
+    """Its output takes the stream from that instant on, long before any of it is heard."""
+    rig.knows_start_offset(2_000_000)
+    session = await rig.start_playing(first_chunk_ahead_us=3_750_000, frames=5 * SECOND)
+    loop = session.loop
+    assert loop is not None
+    assert session.command_us == session.start_us - 2_000_000
+
+    # its audio follows the lead-in at once: too little time is left to correct it in there
+    sent = _frames(rig.drain(session))
+    assert loop.frames_sent == START_LEAD_FRAMES
+    assert sent == [
+        *[-1] * (LEAD_IN_FRAMES - PREROLL_FRAMES),
+        *range(START_LEAD_FRAMES - LEAD_IN_FRAMES),
+    ]
+    rig.clock.advance_us(session.command_us - rig.now_us + 1_000_000)
+    rig.drain(session)
+    assert loop.frames_sent == SECOND + START_LEAD_FRAMES
+
+    # and so does the silence it is sent when there is no audio left
+    rig.clock.advance_us(6_000_000)
+    rig.drain(session)
+    assert loop.frames_sent == 7 * SECOND + STARVED_LEAD_FRAMES
+
+
 async def test_after_its_start_the_player_is_kept_the_lead_ahead(rig: _Rig) -> None:
     """The stream follows the timeline: what was played is replaced."""
     session = await rig.start_playing(frames=10 * SECOND)
@@ -4028,36 +3966,15 @@ async def test_the_start_offset_of_a_player_is_restored_before_its_bridge(rig: _
 
     await rig.manager.evaluate_bridge(rig.protocol)
 
-    assert [step[0] for step in steps.mock_calls][:3] == ["restore", "restore", "register"]
-    rig.mass.cache.get.assert_any_await(
+    assert [step[0] for step in steps.mock_calls][:2] == ["restore", "register"]
+    rig.mass.cache.get.assert_awaited_once_with(
         key=PLAYER_ID, provider="squeezelite", category=CACHE_CATEGORY_START_OFFSET
     )
     assert rig.manager.get_start_offset_us(PLAYER_ID) == 420_000
-    assert not rig.manager.has_output_hold(PLAYER_ID)
     session = await rig.start_playing()
     rig.client.unpause_at.assert_awaited_once_with(rig.jiffies(session.start_us - 420_000))
     # what the player does from here on moves it, as an offset that was learned
     assert rig.manager.learn_start_offset(PLAYER_ID, -10.0) == 410_000
-
-
-async def test_a_cached_offset_past_the_jump_is_an_output_hold(rig: _Rig) -> None:
-    """An offset stored past the jump, before the flag existed, is an output hold."""
-    rig.mass.cache.get.side_effect = [2_170_000, None]
-
-    await rig.manager.evaluate_bridge(rig.protocol)
-
-    assert rig.manager.get_start_offset_us(PLAYER_ID) == 2_170_000
-    assert rig.manager.has_output_hold(PLAYER_ID)
-
-
-async def test_a_cached_output_hold_flag_is_restored(rig: _Rig) -> None:
-    """The flag, not the size, says that a stored offset came from an output hold."""
-    rig.mass.cache.get.side_effect = [200_000, True]
-
-    await rig.manager.evaluate_bridge(rig.protocol)
-
-    assert rig.manager.get_start_offset_us(PLAYER_ID) == 200_000
-    assert rig.manager.has_output_hold(PLAYER_ID)
 
 
 async def test_a_start_offset_that_is_known_is_not_restored(rig: _Rig) -> None:
@@ -4082,6 +3999,46 @@ async def test_a_cache_without_a_start_offset_leaves_none(rig: _Rig, cached: Any
     assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
     # and learns from its first start as from any other
     assert rig.manager.learn_start_offset(PLAYER_ID, 80.0) == 10_000
+
+
+async def test_a_start_that_is_far_off_restarts_the_stream(rig: _Rig) -> None:
+    """A start error the loop does not correct makes the session unusable."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000 + 3_000_000)
+
+    rig.play(session, 1.5, late_ms=int(MAX_START_JUMP_MS) + 500)
+    await _settle()
+
+    assert rig.session is not session
+    assert session.ended
+    assert rig.client.play_url.await_count == 2
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+
+
+@pytest.mark.parametrize("late_ms", [3000, -3000])
+async def test_a_player_that_stays_off_its_timeline_has_its_stream_restarted(
+    rig: _Rig, late_ms: int
+) -> None:
+    """A player that stalled without running dry stays off its timeline: it gets a new stream."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 4_000_000)
+    rig.play(session, 10)
+    await _settle()
+    assert rig.session is session
+
+    # four seconds of reports that are all far off
+    rig.play(session, 4.25, late_ms=late_ms)
+    await _settle()
+    assert rig.session is session
+    # the player answers its status requests all along
+    rig.map_clock()
+
+    rig.play(session, 0.25, late_ms=late_ms)
+    await _settle()
+
+    assert rig.session is not session
+    assert session.ended
+    assert rig.client.play_url.await_count == 2
 
 
 async def test_a_start_that_is_corrected_in_a_jump_is_no_reason_to_restart(rig: _Rig) -> None:
@@ -4128,6 +4085,156 @@ async def test_a_player_that_steps_after_its_start_was_measured_is_corrected_wit
     # learned from where it plays, not from the start it showed first
     assert rig.manager.get_start_offset_us(PLAYER_ID) == 163_000 + 103_500 // 8
     assert "Kitchen moved its start from -130.5 ms to +103.5 ms off its timeline" in caplog.text
+
+
+async def test_a_player_whose_output_holds_seconds_is_restarted_once(
+    flac_rig: _Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It is told that much earlier from then on, with audio that is there by that time."""
+    caplog.set_level(logging.DEBUG, logger="test.squeezelite")
+    rig = flac_rig
+    client = rig.grouped()
+    await rig.bridge.start()
+    session = await rig.start_playing(frames=20 * SECOND)
+
+    _play_from_output(rig, session, held_ms=2000, seconds=3)
+    await _settle()
+
+    restarted = rig.session
+    assert restarted is not session
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(2_000_000, abs=1000)
+    assert rig.role.get_required_lead_time_us() == pytest.approx(3_750_000, abs=1000)
+    assert rig.role.get_min_buffer_us() == pytest.approx(3_750_000, abs=1000)
+    # its decoder had no part in it
+    assert restarted.mime_type == "audio/flac"
+    assert "it started 2000 ms off its timeline" in caplog.text
+
+    await rig.await_start()
+    assert restarted.command_us == restarted.start_us - rig.manager.get_start_offset_us(PLAYER_ID)
+    rig.clock.advance_us(restarted.command_us - rig.now_us)
+    _play_from_output(rig, restarted, held_ms=2000, seconds=12)
+    await _settle()
+
+    assert rig.session is restarted
+    assert rig.client.play_url.await_count == 2
+    assert restarted.loop is not None
+    assert restarted.loop.error_ms == pytest.approx(0.0, abs=1.0)
+    client.quiesce_to_solo_stopped.assert_not_called()
+
+
+async def test_a_player_whose_output_holds_a_little_is_corrected_without_a_restart(
+    rig: _Rig,
+) -> None:
+    """It has audio left to correct its start in, and is told all of it earlier the next time."""
+    await rig.bridge.start()
+    session = await rig.start_playing(frames=20 * SECOND)
+
+    _play_from_output(rig, session, held_ms=400, seconds=8)
+    await _settle()
+
+    assert rig.session is session
+    assert session.loop is not None
+    assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(400_000, abs=1000)
+    assert rig.role.get_required_lead_time_us() == pytest.approx(2_150_000, abs=1000)
+
+
+async def test_a_correction_is_waited_for_until_it_went_through_the_output(rig: _Rig) -> None:
+    """What an output holds differs a little per sample rate: that is no reason for a restart."""
+    rig.knows_start_offset(4_000_000)
+    session = await rig.start_playing(first_chunk_ahead_us=5_750_000, frames=30 * SECOND)
+
+    _play_from_output(rig, session, held_ms=4350, seconds=15)
+    await _settle()
+
+    assert rig.session is session
+    assert session.loop is not None
+    assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(4_350_000, abs=1000)
+
+
+async def test_an_output_that_holds_seconds_is_learned_from_reports_that_scatter(
+    flac_rig: _Rig,
+) -> None:
+    """As recorded on a busy PulseAudio: no three of its reports agree, but all are far off."""
+    rig = flac_rig
+    session = await rig.start_playing(frames=20 * SECOND)
+    reports = [(245, 257), (295, 307), (346, 358), (397, 409), (647, 659), (898, 910)]
+    reports += [(1149, 1161), (53, 1411), (335, 1662), (620, 1915), (742, 2165), (758, 2415)]
+    reports += [(997, 2666), (1266, 2917), (1533, 3167), (1803, 3418), (1916, 3668)]
+    reports += [(1951, 3703), (2085, 3919), (2345, 4170), (2606, 4420), (2864, 4671)]
+    reports += [(3126, 4923), (3255, 5174), (3512, 5426)]
+
+    for elapsed_ms, at_ms in reports:
+        if session.ended:
+            break
+        rig.clock.advance_us(session.start_us + at_ms * 1000 - rig.now_us)
+        rig.bridge.handle_slim_event(rig.status(elapsed_ms=elapsed_ms))
+        rig.drain(session)
+    await _settle()
+
+    assert rig.session is not session
+    assert rig.session.mime_type == "audio/flac"
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(1_900_000, abs=20_000)
+
+
+@pytest.mark.parametrize(
+    ("late_ms", "learned_us"), [(-2177, 0), (-1000, 1_177_000), (-5368, 2_177_000)]
+)
+async def test_a_start_is_early_by_no_more_than_the_player_was_told(
+    flac_rig: _Rig, late_ms: int, learned_us: int
+) -> None:
+    """A player that counts from an earlier stream says nothing about its start."""
+    rig = flac_rig
+    rig.knows_start_offset(2_177_000)
+    session = await rig.start_playing(first_chunk_ahead_us=3_900_000, frames=20 * SECOND)
+    rig.clock.advance_us(session.start_us - rig.now_us + ALIGN_TIMEOUT_US)
+
+    rig.play(session, 1, late_ms=late_ms)
+    await _settle()
+
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(learned_us, abs=1000)
+    # one that is too far off is restarted, as PCM when its decoder may be what is wrong
+    assert (rig.session is session) == (late_ms == -1000)
+    assert (rig.session.mime_type == "audio/flac") == (late_ms != -5368)
+
+
+@pytest.mark.parametrize(("late_ms", "longer_ms"), [(40, 1750), (-60, 1750), (500, 2250)])
+async def test_a_start_that_differs_a_little_leaves_the_group_its_lead(
+    rig: _Rig, late_ms: int, longer_ms: int
+) -> None:
+    """Every raise of it is a gap at all players of a live source."""
+    rig.knows_start_offset(2_000_000)
+    await rig.bridge.start()
+    session = await rig.start_playing(first_chunk_ahead_us=3_750_000, frames=20 * SECOND)
+
+    _play_from_output(rig, session, held_ms=2000 + late_ms, seconds=5)
+
+    offset_us = rig.manager.get_start_offset_us(PLAYER_ID)
+    assert offset_us == pytest.approx((2000 + late_ms) * 1000, abs=1000)
+    lead_us = (BRIDGE_MIN_BUFFER_MS + longer_ms) * 1000
+    assert rig.role.get_min_buffer_us() == pytest.approx(lead_us, abs=1000)
+
+
+@pytest.mark.parametrize("held_ms", [0, 330])
+async def test_a_player_that_moved_to_another_output_is_told_later_again(
+    rig: _Rig, held_ms: int
+) -> None:
+    """It starts early by what its output holds less, which silence makes up for."""
+    rig.knows_start_offset(1_900_000)
+    await rig.bridge.start()
+    session = await rig.start_playing(first_chunk_ahead_us=3_650_000, frames=30 * SECOND)
+
+    rig.clock.advance_us(session.command_us - rig.now_us)
+    _play_from_output(rig, session, held_ms=held_ms, seconds=12)
+    await _settle()
+
+    assert rig.session is session
+    assert session.loop is not None
+    assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(held_ms * 1000, abs=1000)
+    longer_us = max(0, held_ms - 250) * 1000
+    assert rig.role.get_min_buffer_us() == pytest.approx(2_000_000 + longer_us, abs=1000)
 
 
 async def test_reports_that_are_off_now_and_then_are_no_reason_to_restart(rig: _Rig) -> None:
