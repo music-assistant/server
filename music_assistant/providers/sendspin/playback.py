@@ -22,7 +22,12 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.constants import PlaybackMethod
 from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
-from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
+from music_assistant.helpers.audio import (
+    arriving_audio_format,
+    iter_pcm_slices,
+    resample_pcm_audio,
+    take_aligned_pcm,
+)
 from music_assistant.helpers.dsp_loudness import plays_loudness
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
@@ -1485,11 +1490,16 @@ class SendspinPlaybackSession:
                         self.player.protocol_id,
                     )
                 )
+                pending_pcm = bytearray()
                 async for chunk in audio_source:
                     if not chunk:
                         continue
+                    pending_pcm.extend(chunk)
+                    aligned = take_aligned_pcm(pending_pcm, self._pcm_format)
+                    if not aligned:
+                        continue
                     for slice_chunk in iter_pcm_slices(
-                        chunk, self._pcm_format, target_duration_ms=_PRODUCER_SLICE_US // 1000
+                        aligned, self._pcm_format, target_duration_ms=_PRODUCER_SLICE_US // 1000
                     ):
                         if not slice_chunk:
                             continue

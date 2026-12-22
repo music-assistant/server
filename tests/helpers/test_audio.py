@@ -483,6 +483,28 @@ def test_audio_is_cut_back_to_whole_frames(size: int, expected: int) -> None:
     assert len(audio_helper.align_audio_to_frame_boundary(bytes(size), _CD_QUALITY)) == expected
 
 
+_SURROUND_51_F32 = AudioFormat(
+    content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=6
+)
+
+
+def test_a_short_read_keeps_the_partial_surround_frame_for_the_next_read() -> None:
+    """8192 bytes of 5.1 F32 leave 8 bytes, and those 8 join the next read as one frame."""
+    pending = bytearray(b"\x01" * 8192)
+
+    first = audio_helper.take_aligned_pcm(pending, _SURROUND_51_F32)
+
+    assert len(first) == 8184
+    assert len(first) % 24 == 0
+    assert pending == b"\x01" * 8
+
+    pending.extend(b"\x02" * 16)
+    second = audio_helper.take_aligned_pcm(pending, _SURROUND_51_F32)
+
+    assert second == b"\x01" * 8 + b"\x02" * 16
+    assert pending == b""
+
+
 @pytest.mark.parametrize(
     ("line", "expected"),
     [

@@ -604,13 +604,24 @@ async def get_ffmpeg_stream(
     ) as ffmpeg_proc:
         # read final chunks from stdout
         iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
+        pending_pcm = bytearray()
+        align_pcm = output_format.content_type.is_pcm()
+        from .audio import take_aligned_pcm  # noqa: PLC0415
+
         async for chunk in iterator:
+            aligned = chunk
+            if align_pcm:
+                # a short pipe read can split a surround frame; hold the tail for the next read
+                pending_pcm.extend(chunk)
+                aligned = take_aligned_pcm(pending_pcm, output_format)
+                if not aligned:
+                    continue
             if wave_header:
                 # sent with the first audio, so a stream without audio stays empty
-                yield wave_header + chunk
+                yield wave_header + aligned
                 wave_header = b""
                 continue
-            yield chunk
+            yield aligned
         # reap the process before trusting returncode: a stream aborted mid-decode (e.g.
         # excessive decode errors) closes stdout early, which ends the loop above before
         # the OS process has actually exited, leaving returncode as None if checked directly
@@ -663,8 +674,14 @@ async def get_ffmpeg_overlay_stream(
         pass_fds=pass_fds,
     ) as ffmpeg_proc:
         iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
+        pending_pcm = bytearray()
+        from .audio import take_aligned_pcm  # noqa: PLC0415
+
         async for chunk in iterator:
-            yield chunk
+            pending_pcm.extend(chunk)
+            aligned = take_aligned_pcm(pending_pcm, pcm_format)
+            if aligned:
+                yield aligned
         # reap the process before trusting returncode: a stream aborted mid-decode (e.g.
         # excessive decode errors) closes stdout early, which ends the loop above before
         # the OS process has actually exited, leaving returncode as None if checked directly
