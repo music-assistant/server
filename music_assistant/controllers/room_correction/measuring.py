@@ -454,7 +454,13 @@ class Measuring(PlayerControl):
                 now = loop.time()
                 if now < noise_start + LIVE_LEVEL_WINDOW_SECONDS or self._level_stop.is_set():
                     continue
-                recording = await capture.record(now - LIVE_LEVEL_WINDOW_SECONDS, now)
+                try:
+                    recording = await capture.record(now - LIVE_LEVEL_WINDOW_SECONDS, now)
+                except StepError:
+                    # a phone that is gone by now was no longer needed once the noise was to stop
+                    if self._level_stop.is_set():
+                        break
+                    raise
                 level = await asyncio.to_thread(
                     self.engine.live_level, floor, recording, ANALYSIS_SAMPLE_RATE
                 )

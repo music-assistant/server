@@ -49,6 +49,7 @@ from music_assistant.controllers.room_correction.constants import (
     SessionState,
 )
 from music_assistant.controllers.room_correction.engine import RoomCorrectionEngine, StepResult
+from music_assistant.controllers.room_correction.session_base import StepError
 from music_assistant.helpers.room_correction.checks import MAX_LATENCY_S
 from music_assistant.helpers.room_correction.models import LiveLevel
 from tests.controllers.room_correction.common import (
@@ -589,6 +590,52 @@ async def test_measure_during_live_level_runs_the_phone_check(
     assert session.checks.level is not None
     assert session.snapshot().live_level is None
     assert session.snapshot().state == SessionState.READY
+
+
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ("stop_level", None),
+        # the measurement that waits for the step needs the phone
+        ("measure", ErrorCode.CAPTURE_LOST),
+        (None, ErrorCode.CAPTURE_LOST),
+    ],
+)
+async def test_phone_that_goes_while_its_level_is_read_fails_the_step_only_before_the_stop(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str | None,
+    error: ErrorCode | None,
+) -> None:
+    """A stopped live level step has all it needs, also when its last reading never arrives."""
+    patch_session(monkeypatch, "LIVE_LEVEL_UPDATE_SECONDS", 0.01)
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    record = capture.record
+
+    async def _record(start: float, end: float) -> Any:
+        audio = await record(start, end)
+        if not capture.connected:
+            raise StepError(ErrorCode.CAPTURE_LOST)
+        return audio
+
+    monkeypatch.setattr(capture, "record", _record)
+    heard = next_event(mass, lambda data: data.live_level is not None)
+    controller.start_level(session.session_id)
+    await heard
+    capture.block.clear()
+    capture.recording.clear()
+    await capture.recording.wait()
+
+    if command is not None:
+        getattr(controller, command)(session.session_id)
+    await session.detach_capture(capture)  # type: ignore[arg-type]
+    capture.block.set()
+    assert session._task is not None
+    await asyncio.wait([session._task], timeout=5)
+
+    assert (session.state, session.error) == (SessionState.WAITING_FOR_MIC, error)
 
 
 async def test_player_lost_while_playing_ends_the_step_with_its_code(
