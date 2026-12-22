@@ -157,6 +157,11 @@ class Correction:
     # `desired_db`, with a bass boost undone again at the low end of `corrected_range_hz`
     shelves: list[Shelf] = field(default_factory=list)
 
+    def below_low_limit(self, freq_hz: FloatArray) -> BoolArray:
+        """Return which frequencies lie below the speaker's roll-off, none when it has none."""
+        f_lo = self.corrected_range_hz[0]
+        return (freq_hz < f_lo) & (f_lo > RANGE_FLOOR_HZ)
+
     def shelves_db(self, freq_hz: FloatArray, fs: int) -> FloatArray:
         """Return the response of `shelves` at `freq_hz`."""
         return sum(

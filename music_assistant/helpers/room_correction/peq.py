@@ -14,7 +14,6 @@ from .pair_cancel import peak_gain
 from .target import (
     LOW_BOOST_DB,
     PEAK_WEIGHT,
-    RANGE_FLOOR_HZ,
     TRANSITION_HZ,
     Correction,
     TargetCurve,
@@ -196,7 +195,7 @@ def _fit_channel(
     max_boost = np.maximum(LOW_BOOST_DB, corr.boost_db)
     if corr.own_bass is not None:
         max_boost = np.where(corr.own_bass, corr.boost_db, max_boost)
-    max_boost = np.where((freqs < f_lo) & (f_lo > RANGE_FLOOR_HZ), 0.0, max_boost)
+    max_boost = np.where(corr.below_low_limit(freqs), 0.0, max_boost)
 
     def unpack(v: FloatArray) -> list[tuple[float, float, float]]:
         return [

@@ -9,11 +9,14 @@ import scipy.signal as sig
 from music_assistant.helpers.room_correction.fir import design_fir
 from music_assistant.helpers.room_correction.models import (
     FREQ_HZ,
+    FIRVariant,
     RoomChannel,
     RoomResult,
 )
+from music_assistant.helpers.room_correction.modes import ModalBand
 from music_assistant.helpers.room_correction.target import (
     TargetCurve,
+    desired_corrections,
     sound_target,
 )
 
@@ -45,6 +48,33 @@ def _ringing_ir(reflection_n: int) -> np.ndarray:
     h[ONSET_N:] += 0.05 * np.exp(-t / 0.3) * np.sin(2 * np.pi * 42 * t)
     ir: np.ndarray = sig.lfilter(*sig.butter(4, 40, "highpass", fs=FS), h)
     return ir
+
+
+@pytest.mark.parametrize(
+    "modes",
+    # beside the narrow cut of a ringing mode, the rest of the correction would lift the bass
+    [[], [ModalBand(36.0, 20.0, -12.0, 0.6)]],
+)
+@pytest.mark.parametrize("variant", ["detailed", "bass_timing", "full_timing"])
+def test_nothing_is_boosted_below_the_speakers_low_limit(
+    variant: FIRVariant, modes: list[ModalBand]
+) -> None:
+    """The bass a speaker cannot play is never lifted, while the bass above it is filled."""
+    roll_off = np.clip(np.log2(FREQ_HZ / 60) * 24, -30, 0)
+    irs = [_ringing_ir(reflection_n) for reflection_n in (150, 230, 400)]
+    channel = RoomChannel(roll_off, np.ones(len(FREQ_HZ)), 0.0, 0.0, irs, ONSET_N)
+    room = RoomResult(FREQ_HZ, {"A": channel}, [0, 1, 2], [])
+    f_lo = desired_corrections(room, TargetCurve(), 8000.0)["A"].corrected_range_hz[0]
+
+    design = design_fir(room, variant, TargetCurve(), modes={"A": modes})
+
+    _, response = sig.freqz(design.taps[:, 0].astype(np.float64), worN=FREQ_HZ, fs=FS)
+    gain = 20 * np.log10(np.abs(response))
+    # the taps carry the headroom for their largest gain
+    gain -= np.interp(1000.0, FREQ_HZ, gain)
+    # the taps are too short to end a boost at once, a sixth of an octave is enough
+    assert gain[f_lo / 2 ** (1 / 6) >= FREQ_HZ].max() < 0.3
+    assert np.interp(1.2 * f_lo, FREQ_HZ, gain) > 2.0
 
 
 def test_phase_variants_keep_level_magnitude() -> None:
