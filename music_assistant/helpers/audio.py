@@ -874,8 +874,7 @@ def get_normalization_mode(
     """
     Get the volume normalization mode for a given queue and stream.
 
-    For a stream that prefers its album's loudness, the album's value is the measurement; only
-    Automatic falls back to the stream's own value while the album has none.
+    For a stream that prefers its album's loudness, only the album's value is the measurement.
 
     :param preference: The configured normalization preference for the stream's media type
         (tracks or radio), from the streams core config.
@@ -909,8 +908,8 @@ def get_normalization_mode(
     )
     measured = streamdetails.loudness is not None
     if streamdetails.prefer_album_loudness:
-        # until the album's value is known, Automatic plays each track on its own
-        measured = streamdetails.loudness_album is not None or (measured and automatic)
+        # a track's own value would change the balance between the tracks of the album
+        measured = streamdetails.loudness_album is not None
 
     # Automatic without a measurement: a gain from the best estimate
     if not measured and automatic:

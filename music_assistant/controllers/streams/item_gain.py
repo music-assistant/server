@@ -3,10 +3,10 @@ The volume normalization gain of an item played with Automatic normalization.
 
 An item without a loudness value of its own starts at one gain, chosen from the best estimate
 before its first sample. It may get one slow correction while it plays, on audio that no
-reader has had yet. The gain is a function of the position in the item, so every stream of
-the item (a seek, a resume, a second reader, the fade into it and its own audio after the
-fade) gets the same gain at the same position. The gain lives as long as the stream details
-of the item.
+reader has had yet; the tracks of an album play at one gain without corrections. The gain is a
+function of the position in the item, so every stream of the item (a seek, a resume, a second
+reader, the fade into it and its own audio after the fade) gets the same gain at the same
+position. The gain lives as long as the stream details of the item.
 """
 
 from __future__ import annotations
