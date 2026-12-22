@@ -976,6 +976,61 @@ async def test_unsaved_result_survives_cancel_and_ends_on_discard_for_every_clie
     assert states[-1] == SessionState.CANCELLED
 
 
+async def test_result_discarded_while_playback_fails_to_follow_ends_all_the_same(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preview that playback does not leave keeps no session, file or hold on the DSP."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    await controller.preview(session.session_id, DETAILED)
+    monkeypatch.setattr(
+        mass.config, "follow_dsp_change", AsyncMock(side_effect=PlayerCommandFailed("no stream"))
+    )
+    cancelled = next_event(mass, lambda data: data.state == SessionState.CANCELLED)
+
+    await controller.discard_session(session.session_id)
+
+    await cancelled
+    assert controller.list_sessions() == []
+    assert not Path(session.session_dir).exists()
+    assert session._release_dsp_live is None
+
+
+async def test_preview_ended_while_playback_fails_to_follow_is_over_for_every_client(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The command tells of the failure, and everyone else that the preview ended."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    await controller.preview(session.session_id, DETAILED)
+    monkeypatch.setattr(
+        mass.config, "follow_dsp_change", AsyncMock(side_effect=PlayerCommandFailed("no stream"))
+    )
+    ended = next_event(mass, lambda data: data.preview is None)
+
+    with pytest.raises(PlayerCommandFailed):
+        await controller.preview(session.session_id, None)
+
+    async with asyncio.timeout(5):
+        await ended
+    assert session._release_dsp_live is None
+
+
+async def test_session_whose_player_cannot_be_given_back_still_lets_the_microphone_go(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session that no command reaches any more never goes on recording the room."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    monkeypatch.setattr(session, "_end_measuring", AsyncMock(side_effect=RuntimeError("broken")))
+
+    with pytest.raises(RuntimeError, match="broken"):
+        await controller.discard_session(session.session_id)
+
+    assert (session.state, capture.closed) == (SessionState.CANCELLED, True)
+
+
 async def test_idle_unsaved_result_stops_its_preview_and_stays(
     mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:

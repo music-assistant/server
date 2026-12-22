@@ -329,9 +329,12 @@ class Result(Measuring):
         self._preview_key = None
         self._forget_switch()
         self.mass.streams.audio.set_room_correction_preview(self.player_id, None)
-        if follow:
-            await self._follow_switch()
-        self._notify()
+        try:
+            if follow:
+                await self._follow_switch()
+        finally:
+            # the preview is over, also when playback failed to follow
+            self._notify()
 
     async def end_preview_for_save(self) -> None:
         """End the preview for a save, which closes the session, and refuse every later one."""
@@ -439,7 +442,14 @@ class Result(Measuring):
         """
         self._stop_following()
         await super()._stop(resume_music)
-        await self.end_preview()
+        try:
+            await self.end_preview()
+        except MusicAssistantError as err:
+            self.logger.warning(
+                "Could not return player %s from its preview while it plays: %s",
+                self.player_id,
+                err,
+            )
         self._forget_switch()
 
     async def _compute(self) -> None:

@@ -449,9 +449,11 @@ class RoomCorrectionController(CoreController):
         :param options: Design options that differ from the result's for this preview only.
         """
         session = self._get_session(session_id)
-        await session.set_preview(variant, options)
-        if variant is None:
-            session.release_dsp_live()
+        try:
+            await session.set_preview(variant, options)
+        finally:
+            if variant is None:
+                session.release_dsp_live()
         return session.snapshot()
 
     @api_command("room_correction/profiles/list", required_scope=Scope.CONFIG_PLAYERS_READ)

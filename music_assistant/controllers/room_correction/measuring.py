@@ -287,7 +287,12 @@ class Measuring(PlayerControl):
 
         :param resume_music: Also resume the music that measuring stopped.
         """
-        await self._stop(resume_music)
+        try:
+            await self._stop(resume_music)
+        except Exception:
+            # no command reaches the session any more, so it ends and lets the microphone go
+            await super().cancel()
+            raise
         await super().cancel()
 
     @property
