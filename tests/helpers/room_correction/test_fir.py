@@ -77,6 +77,29 @@ def test_nothing_is_boosted_below_the_speakers_low_limit(
     assert np.interp(1.2 * f_lo, FREQ_HZ, gain) > 2.0
 
 
+@pytest.mark.parametrize("own_bass", [False, True])
+@pytest.mark.parametrize("variant", ["detailed", "bass_timing", "full_timing"])
+def test_nothing_is_boosted_beside_cuts_in_bass_the_speaker_processes_itself(
+    variant: FIRVariant, own_bass: bool
+) -> None:
+    """The bass between two narrow cuts is lifted only while the speaker does not process it itself."""
+    irs = [_ringing_ir(reflection_n) for reflection_n in (150, 230, 400)]
+    channel = RoomChannel(np.zeros(len(FREQ_HZ)), np.ones(len(FREQ_HZ)), 0.0, 0.0, irs, ONSET_N)
+    if own_bass:
+        channel.own_bass = FREQ_HZ < 200
+    room = RoomResult(FREQ_HZ, {"A": channel}, [0, 1, 2], [])
+    flat = TargetCurve(low_shelf_db=0.0, tilt_db_per_octave=0.0, follow_offset_db_per_octave=None)
+    modes = [ModalBand(60.0, 10.0, -12.0, 0.6), ModalBand(72.0, 10.0, -12.0, 0.6)]
+
+    design = design_fir(room, variant, flat, modes={"A": modes})
+
+    _, response = sig.freqz(design.taps[:, 0].astype(np.float64), worN=FREQ_HZ, fs=FS)
+    gain = 20 * np.log10(np.abs(response))
+    gain -= np.interp(1000.0, FREQ_HZ, gain)
+    most = gain[(FREQ_HZ > 30) & (FREQ_HZ < 180)].max()
+    assert most < 0.1 if own_bass else most > 0.8
+
+
 def test_phase_variants_keep_level_magnitude() -> None:
     """The timing versions change only phase: their magnitude matches detailed within 0.05 dB at 1/6 octave."""
     irs = [_ringing_ir(reflection_n) for reflection_n in (150, 230, 400)]

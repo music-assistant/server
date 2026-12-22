@@ -192,10 +192,7 @@ def _fit_channel(
         bands.append(best[2])
     if not bands:
         return []
-    max_boost = np.maximum(LOW_BOOST_DB, corr.boost_db)
-    if corr.own_bass is not None:
-        max_boost = np.where(corr.own_bass, corr.boost_db, max_boost)
-    max_boost = np.where(corr.below_low_limit(freqs), 0.0, max_boost)
+    max_boost = np.where(corr.takes_no_boost(freqs), 0.0, np.maximum(LOW_BOOST_DB, corr.boost_db))
 
     def unpack(v: FloatArray) -> list[tuple[float, float, float]]:
         return [

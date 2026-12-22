@@ -146,8 +146,9 @@ def design_firs(  # noqa: PLR0913
         corr = corrections[ch]
         modal = modes.get(ch, [])
         rest_db = corr.desired_db - smoothed_db(offset_modes.get(ch, []), room.freq_hz, room.fs)
-        # a desired boost only fades out below the low limit, where the EQ holds its bands at 0 dB
-        rest_db = np.where(corr.below_low_limit(room.freq_hz), np.minimum(rest_db, 0.0), rest_db)
+        # a desired boost only fades out below the low limit, and beside a narrow cut the rest
+        # lifts what the smoothed cut takes too much; the EQ holds its bands at 0 dB there
+        rest_db = np.where(corr.takes_no_boost(room.freq_hz), np.minimum(rest_db, 0.0), rest_db)
         gain_db = (
             np.interp(
                 np.log(np.maximum(f, 1.0)), np.log(room.freq_hz), rest_db, left=0.0, right=0.0
