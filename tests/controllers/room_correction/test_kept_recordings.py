@@ -100,6 +100,40 @@ async def test_repeated_spot_keeps_the_recording_of_each_attempt(
     assert (folder / "pos0_try1.json").exists()
 
 
+@pytest.mark.parametrize(
+    ("failing", "kept"),
+    [
+        ("level recording", ["check_quiet.flac"]),
+        ("quiet analysis", ["check_level.flac", "check_quiet.flac"]),
+        ("level analysis", ["check_level.flac", "check_quiet.flac", "check_quiet.json"]),
+    ],
+)
+async def test_phone_check_that_fails_keeps_what_was_there_by_then(
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    kept: list[str],
+) -> None:
+    """Each recording is kept once the phone made it, whatever fails after it."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture, keep_recordings=True)
+    broken = MagicMock(side_effect=RuntimeError("broken"))
+    if failing == "level recording":
+        silence = await capture.record(0.0, 1.0)
+        monkeypatch.setattr(
+            capture, "record", AsyncMock(side_effect=[silence, StepError(ErrorCode.CAPTURE_LOST)])
+        )
+    elif failing == "quiet analysis":
+        monkeypatch.setattr(controller.engine, "quiet_check", broken)
+    else:
+        monkeypatch.setattr(controller.engine, "level_step_check", broken)
+
+    await measure_step(session)
+
+    assert session.error is not None
+    assert sorted(path.name for path in Path(session.session_dir).iterdir()) == kept
+
+
 @pytest.mark.parametrize("keep", [False, True])
 @pytest.mark.parametrize(
     ("command", "error"), [("stop_level", None), ("measure", ErrorCode.CAPTURE_LOST)]

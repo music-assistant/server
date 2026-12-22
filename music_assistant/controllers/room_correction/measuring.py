@@ -453,17 +453,20 @@ class Measuring(PlayerControl):
         finally:
             self.checks = replace(self.checks, quiet_live=None)
         self._notify()
+        # each kept as soon as it is there, so a later failure costs no recording
+        await self._store("check_quiet", quiet_recording)
         level_recording = await self._play_and_record(level_signal)
+        await self._store("check_level", level_recording)
         quiet = await self.controller.run_engine(
             partial(self.engine.quiet_check, quiet_recording, ANALYSIS_SAMPLE_RATE)
         )
+        await self._store("check_quiet", data=quiet.data)
         level = await self.controller.run_engine(
             partial(
                 self.engine.level_step_check, level_recording, ANALYSIS_SAMPLE_RATE, level_signal
             )
         )
-        await self._store("check_quiet", quiet_recording, quiet.data)
-        await self._store("check_level", level_recording, level.data)
+        await self._store("check_level", data=level.data)
         self.checks = RoomCorrectionChecks(
             quiet=RoomCorrectionQuietCheck(ok=quiet.ok),
             level=RoomCorrectionLevelCheck(ok=level.ok, hint=_volume_hint(level)),
