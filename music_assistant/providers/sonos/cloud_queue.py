@@ -70,12 +70,14 @@ class SonosCloudQueue:
             request.path,
             request.query,
         )
+        # sonos_queue/<queue>/<tag>/v2.3/<endpoint>, or sonos_queue/<speaker>/v2.3/<endpoint>
         path_parts = request.path.strip("/").split("/")
-        if len(path_parts) != 4 or path_parts[0] != "sonos_queue":
+        if len(path_parts) not in (4, 5) or path_parts[0] != "sonos_queue":
             return web.Response(status=404)
-        if not (sonos_player := self._speaker_for(path_parts[1])):
+        tag = path_parts[2] if len(path_parts) == 5 else None
+        if not (sonos_player := self._speaker_for(path_parts[1], tag)):
             return web.Response(status=501)
-        endpoint = path_parts[3]
+        endpoint = path_parts[-1]
         if endpoint == "itemWindow":
             return await self._handle_sonos_queue_itemwindow(sonos_player, request)
         if endpoint == "version":
@@ -286,19 +288,25 @@ class SonosCloudQueue:
             item["policies"] = {"canSeek": True}
         return item
 
-    def _speaker_for(self, path_id: str) -> SonosPlayer | None:
+    def _speaker_for(self, path_id: str, tag: str | None) -> SonosPlayer | None:
         """
         Return the speaker a cloud queue path is served for.
 
-        :param path_id: The id the path names: a speaker, or a group whose queue a speaker
-            has loaded.
+        :param path_id: The id the path names: the queue a speaker was loaded with, or for a
+            path without a tag the speaker itself.
+        :param tag: The tag of a path that names a queue: the speaker that holds it now
+            serves the path, whichever queue it holds.
         """
         return next(
             (
                 speaker
                 for speaker in self.provider.protocols
                 if isinstance(speaker, SonosPlayer)
-                and path_id in (speaker.protocol_id, speaker.group_queue_id)
+                and (
+                    speaker.cloud_queue_path_tag == tag
+                    if tag is not None
+                    else speaker.protocol_id == path_id
+                )
             ),
             None,
         )

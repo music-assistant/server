@@ -138,10 +138,13 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player.mass = mass
     player.logger = logging.getLogger("test.sonos.cloud_queue")
     player._protocol_id = "sonos_player"
+    # the only speaker of its household
+    player._provider = MagicMock(protocols=[player])
     player._player = None
     player.connected = True
     player.cloud_queue_id = QUEUE_ID
-    player.group_queue_id = None
+    player.cloud_queue_path_tag = None
+    player._renders_group_queue = False
     player._stepping_out = False
     player._taken_over_item_id = None
     player._loaded_session_id = "session"
