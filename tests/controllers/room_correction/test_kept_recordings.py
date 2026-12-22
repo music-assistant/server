@@ -98,13 +98,22 @@ async def test_repeated_spot_keeps_the_recording_of_each_attempt(
     assert (folder / "pos0_try1.json").exists()
 
 
-async def test_live_level_of_a_session_that_keeps_nothing_records_nothing_at_its_end(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize(
+    ("command", "error"), [("stop_level", None), ("measure", ErrorCode.CAPTURE_LOST)]
+)
+async def test_live_level_stands_when_the_phone_goes_as_the_noise_stops(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    error: ErrorCode | None,
+    keep: bool,
 ) -> None:
-    """A microphone that goes as the noise stops does not fail a step that has all it needs."""
+    """Only a measurement that waits for the step needs the phone, not the recording to keep."""
     patch_session(monkeypatch, "LIVE_LEVEL_UPDATE_SECONDS", 0.01)
     capture = FakeCapture()
-    session = await start_session(controller, capture)
+    session = await start_session(controller, capture, keep_recordings=keep)
     record = capture.record
 
     async def _record(start: float, end: float) -> Any:
@@ -117,11 +126,14 @@ async def test_live_level_of_a_session_that_keeps_nothing_records_nothing_at_its
     controller.start_level(session.session_id)
     await heard
 
-    controller.stop_level(session.session_id)
+    getattr(controller, command)(session.session_id)
+    await session.detach_capture(capture)  # type: ignore[arg-type]
     assert session._task is not None
     await asyncio.wait([session._task])
 
-    assert (session.state, session.error) == (SessionState.READY, None)
+    assert (session.state, session.error) == (SessionState.WAITING_FOR_MIC, error)
+    assert (session.live_level is None) is (command == "measure")
+    assert not Path(session.session_dir, "live_level.flac").exists()
 
 
 async def test_live_level_follows_the_volume_until_stopped(

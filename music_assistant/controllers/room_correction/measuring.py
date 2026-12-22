@@ -546,16 +546,18 @@ class Measuring(PlayerControl):
         if self.live_level is not None:
             self.live_level = replace(self.live_level, timed_out=not self._level_stop.is_set())
         if self.keep_recordings:
-            await self._store(
-                "live_level",
-                await capture.record(begin, stopped),
-                {
-                    "floor_start": floor_start - begin,
-                    "floor_seconds": LIVE_LEVEL_FLOOR_SECONDS,
-                    "noise_start": noise_start - begin,
-                    "curve": curve,
-                },
-            )
+            # the level stands without its recording, which a phone that is gone by now cannot give
+            with suppress(StepError):
+                await self._store(
+                    "live_level",
+                    await capture.record(begin, stopped),
+                    {
+                        "floor_start": floor_start - begin,
+                        "floor_seconds": LIVE_LEVEL_FLOOR_SECONDS,
+                        "noise_start": noise_start - begin,
+                        "curve": curve,
+                    },
+                )
         if self._measure_after_level:
             self._measure_after_level = False
             await self._run_phone_check()
