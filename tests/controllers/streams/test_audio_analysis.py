@@ -72,6 +72,37 @@ async def test_distribute_chunk_calls_all_providers() -> None:
     p2.process_pcm_chunk.assert_awaited_once_with(session_key, b"\x00" * 1024)
 
 
+@pytest.mark.asyncio
+async def test_a_surround_chunk_is_folded_before_a_provider_sees_it() -> None:
+    """
+    A six-channel chunk reaches the provider as stereo of one third the bytes.
+
+    Four channels sit between stereo and 5.1. The provider is started with the
+    stereo format, which is what AcoustID accepts on the next start.
+    """
+    controller = _make_controller()
+    session_key = "track://provider/surround"
+    source = AudioFormat(sample_rate=48000, bit_depth=16, channels=6)
+    provider = _make_aa_provider("prov-1")
+    provider.start_analysis = AsyncMock(return_value=True)
+    provider.media_types = frozenset(MediaType)
+    controller.mass.get_provider = MagicMock(return_value=provider)  # type: ignore[method-assign]
+    streamdetails = _make_streamdetails(path="/music/surround.flac")
+    accepted = await controller._start_analysis_on_providers(
+        session_key, streamdetails, source, [provider]
+    )
+    assert accepted == {"prov-1"}
+    started = provider.start_analysis.await_args.kwargs["audio_format"]
+    assert started.channels == 2
+    controller._active_sessions[session_key] = accepted
+    wide = b"\x01\x00" * 6 * 8
+    await controller._distribute_chunk(session_key, wide)
+    folded = provider.process_pcm_chunk.await_args.args[1]
+    assert len(folded) == len(wide) // 3
+    controller._finalize_providers(session_key)
+    assert session_key not in controller._session_pcm_format
+
+
 def test_ensure_inference_runtime_configured_is_idempotent() -> None:
     """The inference runtime (torch thread caps) is configured once per controller."""
     controller = _make_controller()
