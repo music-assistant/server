@@ -342,9 +342,14 @@ def bare_player_controller() -> PlayerController:
 
 
 def bare_queue_controller() -> PlayerQueuesController:
-    """Return a queue controller built without its initializer, with only its id binding set up."""
+    """
+    Return a queue controller built without its initializer.
+
+    Only its id binding is set up, and no queue changes hands (see `changing_hands`).
+    """
     queues = PlayerQueuesController.__new__(PlayerQueuesController)
     use_queue_id_binding(queues)
+    queues._queues_changing_hands = set()
     return queues
 
 

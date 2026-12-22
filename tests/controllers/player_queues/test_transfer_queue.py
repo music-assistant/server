@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Awaitable, Callable, Generator
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import AlbumType, PlaybackState, PlayerType
+from music_assistant_models.enums import (
+    AlbumType,
+    EventType,
+    PlaybackState,
+    PlayerType,
+    SleepTimerMode,
+)
 from music_assistant_models.errors import (
     PlayerCommandFailed,
     PlayerUnavailableError,
@@ -27,7 +34,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_as_part_of_album,
     played_from_album,
 )
-from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from tests.common import (
@@ -37,6 +44,9 @@ from tests.common import (
     virtual_loop_clock,
 )
 
+from .test_flow_position_jump import QUEUE_ID as FLOW_QUEUE_ID
+from .test_flow_position_jump import _controller as _flow_controller
+from .test_flow_position_jump import _player as _flow_player
 from .test_queue_snapshot import QUEUE_ID, _mix_in_a_used_up_album, _track
 from .test_queue_snapshot import _controller as _content_controller
 
@@ -1224,3 +1234,153 @@ async def test_transfer_queue_from_an_empty_queue_leaves_the_target_as_it_is() -
     assert target_data.queue.current_item is target_items[0]
     assert target_data.queue.resume_pos == 7
     players.cmd_ungroup.assert_not_awaited()
+
+
+def _playing_move() -> tuple[PlayerQueuesController, MagicMock, MagicMock]:
+    """
+    Build the content transfer with its source queue playing in a session, and its two players.
+
+    Both players name the source queue as their source, as a leader and a member of its group do.
+    """
+    ctrl, _ = _content_transfer()
+    source_player = MagicMock(player_id="src", active_source=QUEUE_ID, fake_paused=False)
+    target_player = MagicMock(player_id="tgt", active_source=QUEUE_ID, fake_paused=False)
+    players = cast("MagicMock", ctrl.mass.players)
+    players.get_player.side_effect = {"src": source_player, "tgt": target_player}.get
+    players.iter_players.return_value = [source_player, target_player]
+    moved = ctrl._queue_data[QUEUE_ID]
+    moved.queue.state = PlaybackState.PLAYING
+    moved.session_id = "session"
+    return ctrl, source_player, target_player
+
+
+async def test_a_queue_that_plays_on_is_signalled_once_both_queues_are_complete() -> None:
+    """
+    The target player learns that it plays the moved queue first, then both queues are signalled.
+
+    By then the target player holds the moved queue, still playing in its session, and the source
+    player the target queue, idle; clearing it is the first queue signal. The source player
+    forgets the moved queue last; the target player is not told to forget it.
+    """
+    ctrl, source_player, target_player = _playing_move()
+    signals: list[tuple[Any, ...]] = []
+
+    def _target_plays(queue_id: str) -> None:
+        moved, emptied = _queue_of(ctrl, "tgt"), _queue_of(ctrl, "src")
+        signals.append(
+            (
+                "target plays",
+                queue_id,
+                (moved.queue.queue_id, moved.queue.state, moved.session_id),
+                (emptied.queue.queue_id, emptied.queue.state, emptied.queue.active),
+            )
+        )
+
+    target_player.set_active_mass_source.side_effect = _target_plays
+    cast("MagicMock", ctrl.mass).signal_event.side_effect = (
+        lambda event, object_id=None, **_kwargs: signals.append((event, object_id))
+    )
+    source_player.forget_active_mass_source.side_effect = lambda *queue_ids: signals.append(
+        ("source forgets", *queue_ids)
+    )
+    source_player.update_state.side_effect = lambda: signals.append(("source publishes",))
+
+    ctrl.move_playing_queue(QUEUE_ID, "tgt")
+
+    assert signals == [
+        (
+            "target plays",
+            QUEUE_ID,
+            (QUEUE_ID, PlaybackState.PLAYING, "session"),
+            ("tgt", PlaybackState.IDLE, False),
+        ),
+        (EventType.QUEUE_ITEMS_UPDATED, "tgt"),
+        (EventType.QUEUE_UPDATED, "tgt"),
+        (EventType.QUEUE_ITEMS_UPDATED, QUEUE_ID),
+        (EventType.QUEUE_UPDATED, QUEUE_ID),
+        ("source forgets", QUEUE_ID, "tgt"),
+        ("source publishes",),
+    ]
+    target_player.forget_active_mass_source.assert_not_called()
+
+
+async def test_moving_a_playing_queue_clears_a_sleep_timer_that_waits_for_its_item() -> None:
+    """
+    A sleep timer that stops the moved queue at the end of its item ends with the move.
+
+    The queue gets its next item back, and the timer the source player shows is reset.
+    """
+    ctrl, source_player, _ = _playing_move()
+    moved = ctrl._queue_data[QUEUE_ID]
+    current_item = moved.queue.current_item
+    assert current_item is not None
+    moved.sleep_timer_target = SleepTimerTarget(
+        SleepTimerMode.END_OF_ITEM, current_item.queue_item_id, 60.0
+    )
+    moved.queue.next_item = None
+
+    ctrl.move_playing_queue(QUEUE_ID, "tgt")
+
+    # read through the controller: the move changed what the test set on the queue
+    after = ctrl._queue_data[QUEUE_ID]
+    assert after.sleep_timer_target is None
+    assert after.queue.next_item is moved.items[2]
+    cast("MagicMock", ctrl.mass).cancel_timer.assert_any_call(f"sleep_timer_stop_{QUEUE_ID}")
+    cast("MagicMock", ctrl.mass.players).reset_sleep_timer.assert_called_once_with(source_player)
+
+
+def test_a_queue_changing_hands_follows_no_report_of_a_player() -> None:
+    """A report of the player of a queue that changes hands leaves the queue as it is."""
+    ctrl = _flow_controller()
+    queue = ctrl._queue_data[FLOW_QUEUE_ID].queue
+    queue.state = PlaybackState.PLAYING
+    cast("MagicMock", ctrl.mass.players).get_player.return_value = None
+
+    with ctrl.changing_hands(FLOW_QUEUE_ID):
+        ctrl.on_player_update(_flow_player(PlaybackState.IDLE, 0), {})
+
+        assert (queue.state, queue.active, queue.current_index, queue.elapsed_time) == (
+            PlaybackState.PLAYING,
+            True,
+            1,
+            10,
+        )
+
+
+def test_a_queue_changing_hands_follows_no_position_correction_of_a_player() -> None:
+    """A position correction of the player of a queue that changes hands leaves the queue alone."""
+    ctrl = _flow_controller()
+    queue = ctrl._queue_data[FLOW_QUEUE_ID].queue
+    queue.state = PlaybackState.PLAYING
+    cast("MagicMock", ctrl.mass.players).get_player.return_value = None
+
+    with ctrl.changing_hands(FLOW_QUEUE_ID):
+        ctrl.on_player_elapsed_time_corrected(_flow_player(PlaybackState.PLAYING, 150))
+
+        assert (queue.current_index, queue.elapsed_time) == (1, 10)
+
+
+@pytest.mark.parametrize("ends", ["normally", "with an error"])
+def test_a_queue_that_changed_hands_follows_the_player_it_belongs_to_then(ends: str) -> None:
+    """
+    Once the hand-over ends, the queue follows the report of the player it belongs to by then.
+
+    :param ends: How the block of the hand-over ends.
+    """
+    ctrl = _flow_controller()
+    queue = ctrl._queue_data[FLOW_QUEUE_ID].queue
+    queue.state = PlaybackState.PLAYING
+    new_player = _flow_player(PlaybackState.PLAYING, 150)
+    new_player.player_id = "player-2"
+    cast("MagicMock", ctrl.mass.players).get_player.side_effect = {"player-2": new_player}.get
+
+    with (
+        pytest.raises(RuntimeError) if ends == "with an error" else contextlib.nullcontext(),
+        ctrl.changing_hands(FLOW_QUEUE_ID),
+    ):
+        ctrl._bind_queue_id("player-2", FLOW_QUEUE_ID)
+        if ends == "with an error":
+            raise RuntimeError
+
+    assert queue.current_index == 0
+    assert queue.elapsed_time == pytest.approx(150)
