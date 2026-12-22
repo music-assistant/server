@@ -295,7 +295,12 @@ class PlayerControl(SessionBase):
         # what plays now was started by someone else, who keeps it, as a group keeps its player
         if self._playback_taken:
             # it may have started without the DSP while the bypass was set
-            await self.mass.config.follow_dsp_change(self.player_id)
+            try:
+                await self.mass.config.follow_dsp_change(self.player_id)
+            except MusicAssistantError as err:
+                self.logger.warning(
+                    "Could not give player %s its DSP back while it plays: %s", self.player_id, err
+                )
             return
         if self.grouped:
             return

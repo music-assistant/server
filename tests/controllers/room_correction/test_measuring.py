@@ -22,7 +22,7 @@ from music_assistant_models.enums import (
     PlaybackState,
     PlayerType,
 )
-from music_assistant_models.errors import ActionUnavailable, InvalidCommand
+from music_assistant_models.errors import ActionUnavailable, InvalidCommand, PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.room_correction import (
@@ -896,6 +896,34 @@ async def test_other_media_started_during_a_test_signal_keeps_playing(
     assert player.state.volume_level == 35
     assert overrides[-1] is False
     follow_dsp_change.assert_awaited_once_with(PLAYER_ID)
+
+
+async def test_step_ended_by_other_media_tells_so_when_playback_does_not_follow_the_dsp(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The step fails for what ended it and leaves no signal file, and the session goes on."""
+    monkeypatch.setattr(
+        mass.config, "follow_dsp_change", AsyncMock(side_effect=PlayerCommandFailed("no stream"))
+    )
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    capture.block.clear()
+    capture.recording.clear()
+    session.measure()
+    await capture.recording.wait()
+
+    player.state.current_media = PlayerMedia(uri="http://server/single/other.flac")
+    player.state.playback_state = PlaybackState.PLAYING
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    assert (session.state, session.error) == (SessionState.READY, ErrorCode.PLAYBACK_FAILED)
+    assert list(Path(session.session_dir).iterdir()) == []
 
 
 async def test_player_that_joins_a_group_during_a_test_signal_ends_the_step_as_grouped(
