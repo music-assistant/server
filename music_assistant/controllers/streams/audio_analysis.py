@@ -60,6 +60,7 @@ from music_assistant.controllers.streams.stream_sources import rank_provider_map
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import pcm_container_bit_depth
 from music_assistant.helpers.datetime import local_clock_time_to_utc, utc_timestamp
+from music_assistant.helpers.surround import analysis_channels, fold_to_stereo_pcm
 from music_assistant.helpers.util import inference_thread_budget, is_arm
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
@@ -379,6 +380,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         # Serializes use of the TEMP table that holds the library's filesystem track keys.
         self._candidate_keys_lock = asyncio.Lock()
         self._active_sessions: dict[str, set[str]] = {}
+        # Source PCM format of each analysis session. A surround buffer is folded to
+        # stereo before a provider sees it, and the fold needs the source width.
+        self._session_pcm_format: dict[str, AudioFormat] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
         # Realtime session key -> queue id, insertion-ordered, so the session cap is applied
         # per queue (concurrent queues don't evict each other's still-playing analysis).
@@ -1785,6 +1789,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             streamdetails.audio_format,
             content_type=ContentType.from_bit_depth(source_bit_depth),
             bit_depth=pcm_container_bit_depth(source_bit_depth),
+            # the same stereo fold a stereo player measures, so a surround file
+            # scanned in the background matches a playback that has not turned
+            # surround output on
+            channels=min(streamdetails.audio_format.channels, 2),
         )
 
         accepted = await self._start_analysis_on_providers(
@@ -2009,6 +2017,12 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     ) -> set[str]:
         """Call start_analysis on each provider, returning IDs of those that accepted."""
         self._mark_analysis_activity()
+        self._session_pcm_format[session_key] = audio_format
+        analysis_format = audio_format
+        if audio_format.channels > 2:
+            analysis_format = dataclasses.replace(
+                audio_format, channels=analysis_channels(audio_format.channels)
+            )
         provider_ids: set[str] = set()
         for provider in providers:
             if not self._is_offered(provider, streamdetails, source):
@@ -2017,7 +2031,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 if await provider.start_analysis(
                     session_id=session_key,
                     streamdetails=streamdetails,
-                    audio_format=audio_format,
+                    audio_format=analysis_format,
                 ):
                     provider_ids.add(provider.instance_id)
             except Exception as err:  # noqa: BLE001 - see the comment below
@@ -2047,17 +2061,43 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             return source is not None and source.allow_audio_analysis
         return True
 
+    def _analysis_pcm(self, session_key: str, pcm_data: bytes) -> bytes:
+        """
+        Return the PCM a provider of this session is given.
+
+        A surround buffer is folded to stereo once. Audio that is already mono or
+        stereo, and a session whose format is no longer stored, pass through.
+
+        :param session_key: Active-session key of the analysis.
+        :param pcm_data: PCM read from the buffer or the live source.
+        """
+        audio_format = self._session_pcm_format.get(session_key)
+        if audio_format is None or audio_format.channels <= 2:
+            return pcm_data
+        return fold_to_stereo_pcm(
+            pcm_data,
+            audio_format.channels,
+            audio_format.bit_depth // 8,
+            float_samples=audio_format.content_type == ContentType.PCM_F32LE,
+        )
+
+    def _drop_analysis_format(self, session_key: str) -> None:
+        """Forget the source format of a session that has ended."""
+        self._session_pcm_format.pop(session_key, None)
+
     def _finalize_providers(self, session_key: str) -> None:
         """Finalize each provider in the session."""
         for provider_id in list(self._active_sessions.get(session_key, ())):
             self._end_provider(session_key, provider_id, finalize=True)
         self._active_sessions.pop(session_key, None)
+        self._drop_analysis_format(session_key)
 
     def _cancel_providers(self, session_key: str) -> None:
         """Cancel each provider in the session."""
         for provider_id in list(self._active_sessions.get(session_key, ())):
             self._end_provider(session_key, provider_id, finalize=False)
         self._active_sessions.pop(session_key, None)
+        self._drop_analysis_format(session_key)
 
     def _end_provider(self, session_key: str, provider_id: str, finalize: bool) -> None:
         """Take a provider out of a session, finalizing or cancelling its analysis."""
@@ -2215,6 +2255,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             and self._takes_part(session_key, provider)
         ):
             return
+        pcm_data = self._analysis_pcm(session_key, pcm_data)
         failure: tuple[str, datetime | None] | None = None
         try:
             await asyncio.wait_for(

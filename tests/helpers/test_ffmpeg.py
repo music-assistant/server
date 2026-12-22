@@ -91,7 +91,7 @@ def test_get_ffmpeg_args_downmixes_multichannel_for_single_channel_output() -> N
     args = get_ffmpeg_args(input_format, output_format, ["pan=mono|c0=0.5*FL+0.5*FR"])
 
     filter_graph = args[args.index("-af") + 1]
-    assert filter_graph.index("aformat=channel_layouts=stereo") < filter_graph.index(
+    assert filter_graph.index("aresample=ochl=stereo:rematrix_maxval=1") < filter_graph.index(
         "pan=mono|c0=0.5*FL+0.5*FR"
     )
 
