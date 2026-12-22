@@ -606,7 +606,7 @@ CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     default_value=8,
     category="crossfade",
     depends_on=CONF_CROSSFADE_MODE,
-    depends_on_value=CrossfadeMode.STANDARD_CROSSFADE.value,
+    depends_on_value=CrossfadeMode.STANDARD_CROSSFADE,
 )
 
 
@@ -735,7 +735,7 @@ CONF_ENTRY_ENABLE_ICY_METADATA = ConfigEntry(
         ConfigValueOption("full"),
     ],
     depends_on=CONF_PLAYBACK_METHOD,
-    depends_on_value=PlaybackMethod.CONTINUOUS.value,
+    depends_on_value=PlaybackMethod.CONTINUOUS,
     default_value="disabled",
     category="protocol_generic",
     advanced=True,
@@ -771,7 +771,7 @@ CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
     requires_reload=True,
     depends_on=CONF_PLAYBACK_METHOD,
     # the player queue is the one playback method that mixes item streams into each other
-    depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
+    depends_on_value=PlaybackMethod.PLAYER_QUEUE,
 )
 
 CONF_ENTRY_WARN_PREVIEW = ConfigEntry(

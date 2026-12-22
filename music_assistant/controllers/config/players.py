@@ -2021,10 +2021,9 @@ def create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
         key=CONF_PLAYBACK_QUALITY,
         type=ConfigEntryType.STRING,
         options=[
-            ConfigValueOption(level.value, disabled=level not in codecs)
-            for level in PlaybackQuality
+            ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality
         ],
-        default_value=player.default_playback_quality.value,
+        default_value=player.default_playback_quality,
         category="protocol_generic",
         requires_reload=True,
     )
@@ -2046,12 +2045,9 @@ def _create_live_source_quality_config_entry(player: PlayerProtocol) -> ConfigEn
                 SAME_AS_PLAYBACK_QUALITY,
                 disabled=not player.live_sources_can_follow_playback_quality,
             ),
-            *(
-                ConfigValueOption(level.value, disabled=level not in codecs)
-                for level in PlaybackQuality
-            ),
+            *(ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality),
         ],
-        default_value=SAME_AS_PLAYBACK_QUALITY if default is None else default.value,
+        default_value=SAME_AS_PLAYBACK_QUALITY if default is None else default,
         category="protocol_generic",
         advanced=True,
         requires_reload=True,
@@ -2071,10 +2067,7 @@ def _create_radio_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
         options=[
             ConfigValueOption(FOLLOW_THE_STATION),
             ConfigValueOption(SAME_AS_PLAYBACK_QUALITY),
-            *(
-                ConfigValueOption(level.value, disabled=level not in codecs)
-                for level in PlaybackQuality
-            ),
+            *(ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality),
         ],
         default_value=FOLLOW_THE_STATION,
         category="protocol_generic",
@@ -2094,10 +2087,9 @@ def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
         key=CONF_PLAYBACK_METHOD,
         type=ConfigEntryType.STRING,
         options=[
-            ConfigValueOption(method.value, disabled=method not in methods)
-            for method in PlaybackMethod
+            ConfigValueOption(method, disabled=method not in methods) for method in PlaybackMethod
         ],
-        default_value=player.default_playback_method.value,
+        default_value=player.default_playback_method,
         category="protocol_generic",
         requires_reload=True,
     )
