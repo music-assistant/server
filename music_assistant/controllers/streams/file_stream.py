@@ -69,10 +69,10 @@ _MP3_SAMPLE_RATES: Final = (44100, 48000, 32000)
 # The last bytes of an MP3 file, where a renderer looks for an ID3v1 tag.
 ID3V1_TAG_SIZE: Final[int] = 128
 
-# Seconds a file declares on top of the length its source reports to a fraction of a second.
+# Seconds a file declares on top of the length ffmpeg reads from the header of its source.
 # A source can decode to a little more audio than that: ffmpeg reports the length in
 # hundredths of a second, and what it decodes was measured up to 5 ms longer.
-PRECISE_LENGTH_MARGIN: Final[float] = 0.1
+PRECISE_LENGTH_MARGIN: Final[float] = 0.02
 
 # The most silence a file is filled up with, in seconds. Ending a file early costs a player
 # that needs its files complete the audio it still holds, which is about that much, so a file
@@ -114,11 +114,11 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     """
     Return the length a file declares for a queue item, in frames.
 
-    Exact once the whole item has been decoded. Else the length its source reports to a
-    fraction of a second plus a small margin, unless the item's duration or the one in its
-    stream details says there is more. Else the longest of the three plus one second: a
-    file that is declared too long only ends early while one that is declared too short
-    cuts music.
+    Exact once the whole item has been decoded. Else the length an earlier stream measured
+    or its provider reported, or the one ffmpeg reads from its source to a fraction of a
+    second plus a small margin, unless the item's duration or the one in its stream details
+    says there is more. Else the longest of the three plus one second: a file that is
+    declared too long only ends early while one that is declared too short cuts music.
 
     :param queue_item: The queue item, with its stream details resolved.
     :param sample_rate: Sample rate of the file.
@@ -133,12 +133,14 @@ def declared_frames(queue_item: QueueItem, sample_rate: int) -> int:
     else:
         # the item can list a shorter duration than the audio that plays has
         source_duration = buffer.source_duration if buffer is not None else None
+        exact = buffer is not None and buffer.source_duration_exact
         longest = max(queue_item.duration, streamdetails.duration or 0, source_duration or 0)
         # only the source reports the length of the audio that plays; the other two can be
-        # those of another version of the song. With a fraction it is precise, and it stands
-        # when neither of them is longer than rounding it to the nearest second explains
-        if source_duration and source_duration % 1 and source_duration >= longest - 0.5:
-            seconds = source_duration + PRECISE_LENGTH_MARGIN
+        # those of another version of the song. A measured or reported length is exact, one
+        # ffmpeg reads is precise with a fraction, and it stands when neither of them is
+        # longer than rounding it to the nearest second explains
+        if source_duration and (exact or source_duration % 1) and source_duration >= longest - 0.5:
+            seconds = source_duration if exact else source_duration + PRECISE_LENGTH_MARGIN
         else:
             seconds = longest + 1
     return max(round((seconds - int(streamdetails.seek_position)) * sample_rate), 0)
@@ -290,6 +292,8 @@ class FileStream:
         self._earlier_sizes: list[int] = []
         # where the audio ended, in a file that is silence from there up to its size
         self.audio_end: int | None = None
+        # whether a player asked for a part of the file, rather than only probed it
+        self.fetched = False
         self._head_start = head_start
         self._first_request = time.monotonic()
         # the request an encode of this file runs for, by the address it comes from

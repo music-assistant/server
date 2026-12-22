@@ -371,7 +371,10 @@ async def test_a_mixed_track_is_never_filled_up_to_its_declared_size(
     """A file with a mix ends where the mix takes over, whoever renders it."""
     declared = rig.offset(TRACK_SECONDS)
     real = rig.offset(TRACK_SECONDS - TRIMMED)
-    head, _ = await rig.fetch("a", method="HEAD")
+    # the player asked for the file and left at once
+    request, download = rig.request("a")
+    download.hang_up()
+    first = await StreamsController.serve_queue_item_stream(rig.ctrl, request)
     # a protocol that needs complete files renders the file from here on, as the new leader
     # of a group does
     rig.player.requires_complete_files = True
@@ -379,7 +382,7 @@ async def test_a_mixed_track_is_never_filled_up_to_its_declared_size(
 
     resp, body = await rig.fetch("a")
 
-    assert head.content_length == resp.content_length == declared
+    assert first.content_length == resp.content_length == declared
     assert len(body) == real
     assert rig.file("a").audio_end is None
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:

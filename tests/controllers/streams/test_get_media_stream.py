@@ -38,7 +38,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
-from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
+from music_assistant.controllers.streams.file_stream import declared_frames
 from music_assistant.controllers.streams.inband_titles import (
     apply_heard_inband_title,
     record_inband_title,
@@ -1239,7 +1239,8 @@ async def test_get_media_stream_gives_its_buffer_the_length_an_earlier_stream_me
     # a source that seeks by itself may start before the position, with more audio to come
     # than the measured length leaves, so its file keeps the second of room
     assert audio_buffer.source_duration == (215.487 if remembered else None)
-    seconds = 215.487 + PRECISE_LENGTH_MARGIN if remembered else 215 + 1
+    assert audio_buffer.source_duration_exact is remembered
+    seconds = 215.487 if remembered else 215 + 1
     assert declared_frames(queue_item, 44100) == round((seconds - seek_position) * 44100)
 
 
@@ -1265,8 +1266,14 @@ async def test_get_media_stream_does_not_wait_for_the_length_an_earlier_stream_m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("reported", "expected"),
-    [(215, 215.487), (215.52, 215.487), (216.4, 215.487), (216.6, 216.6), (214.4, 214.4)],
+    ("reported", "expected", "exact"),
+    [
+        (215, 215.487, True),
+        (215.52, 215.487, True),
+        (216.4, 215.487, True),
+        (216.6, 216.6, False),
+        (214.4, 214.4, False),
+    ],
     ids=[
         "in-whole-seconds",
         "with-a-fraction",
@@ -1280,13 +1287,22 @@ async def test_get_media_stream_keeps_a_measured_length_over_the_one_ffmpeg_read
     patch_track_ffmpeg: type[_TrackFFMpeg],
     reported: float,
     expected: float,
+    exact: bool,
 ) -> None:
-    """A measured length stands, unless the source reports the length of other audio."""
+    """A measured length stands, and is exact, unless the source reports the length of other audio."""
     monkeypatch.setattr(patch_track_ffmpeg, "reported_duration", reported)
     audio = _make_audio_controller()
     await store_measured_duration(audio.mass, _TRACK_URI, 215.487)
+    audio_buffer = AudioBuffer(_make_pcm_format())
 
-    assert await _source_duration_at_first_audio(audio, _custom_streamdetails()) == expected
+    stream = audio.get_media_stream(
+        _custom_streamdetails(), _make_pcm_format(), slot_holder=audio_buffer
+    )
+    await anext(stream)
+    await stream.aclose()
+
+    assert audio_buffer.source_duration == expected
+    assert audio_buffer.source_duration_exact is exact
 
 
 @pytest.mark.asyncio
@@ -1337,6 +1353,7 @@ async def test_get_media_stream_keeps_the_length_a_provider_reports_over_a_measu
     await stream.aclose()
 
     assert audio_buffer.source_duration == 215.6
+    assert audio_buffer.source_duration_exact
 
 
 @pytest.mark.asyncio

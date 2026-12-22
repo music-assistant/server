@@ -96,6 +96,18 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
             if streams[known].mix is not None and known in unread:
                 streams.pop(known).close()
 
+    def discard(self, player_id: str, stream: StreamT) -> None:
+        """
+        Stop keeping a stream a player fetches, and give up what it keeps.
+
+        :param player_id: The id the player fetches the stream under.
+        :param stream: The stream to let go of.
+        """
+        streams = self._streams.get(player_id, {})
+        for key in [key for key, kept in streams.items() if kept is stream]:
+            del streams[key]
+        stream.close()
+
     def release(self, owner_id: str, current_session_id: str | None) -> None:
         """
         Release the kept streams of an owner that belong to a session it moved past.
