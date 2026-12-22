@@ -38,6 +38,7 @@ from music_assistant.controllers.config.troubleshoot import (
 from music_assistant.controllers.config.troubleshoot.helpers import (
     PLAYER_SAVED_STEP_ID,
     PROVIDER_SAVED_STEP_ID,
+    STREAMS_SAVED_STEP_ID,
     TRANSLATION_OWNER,
 )
 from music_assistant.controllers.config.troubleshoot.player import get_group_leader_values
@@ -171,6 +172,10 @@ class SetupFlowMixin:
             values: dict[str, ConfigValueType],
             instance_id: str | None = None,
         ) -> ProviderConfig: ...
+
+        async def save_core_config(  # noqa: D102
+            self, domain: str, values: dict[str, ConfigValueType]
+        ) -> Any: ...
 
         async def _create_provider_instance(
             self,
@@ -379,6 +384,8 @@ class SetupFlowMixin:
 
         - ``saved`` or ``provider_saved``: the chosen settings of the player or provider are
           saved; the result holds its ``player_id`` or ``instance_id``.
+        - ``streams_saved``: the chosen settings of the stream server are saved, such as the
+          address players fetch the audio from; the result holds the ``player_id``.
         - ``reconfigure``: the provider needs the user to sign in again; the result holds the
           ``instance_id`` to start ``config/providers/reconfigure`` for.
         - the step a problem of a player protocol hands over on, such as ``sendspin_sync``:
@@ -736,10 +743,17 @@ class SetupFlowMixin:
         On the saved step of a player the values are keyed like the config of the player, and a
         player synced to a group leader gets them saved on the leader as well, which fetches the
         audio for the group. On the saved step of a provider they are keyed like the config of
-        the provider. Any other step saves nothing: its values are the result for the client.
+        the provider. On the saved step of the stream server they are keyed like its config. Any
+        other step saves nothing: its values are the result for the client.
         """
         if session.finish_step_id == PLAYER_SAVED_STEP_ID:
             return await self._save_troubleshoot_player_values(session, values)
+        if session.finish_step_id == STREAMS_SAVED_STEP_ID:
+            try:
+                await self.save_core_config(self.mass.streams.domain, values)
+            except Exception as err:
+                raise _setup_flow_error(err) from err
+            return {"player_id": str(session.context.player_id)}
         if session.finish_step_id == PROVIDER_SAVED_STEP_ID:
             instance_id = session.context.instance_id
             assert instance_id is not None  # set once the flow is at a provider

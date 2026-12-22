@@ -9,6 +9,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ProviderStatus
 
 if TYPE_CHECKING:
+    from music_assistant_models.auth import Scope
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
 
     from music_assistant.mass import MusicAssistant
@@ -27,6 +28,9 @@ REPORT_STEP_ID: Final[str] = "report_issue"
 PLAYER_SAVED_STEP_ID: Final[str] = "saved"
 # FINISH step once the chosen settings of a provider are saved; its result holds the instance_id
 PROVIDER_SAVED_STEP_ID: Final[str] = "provider_saved"
+# FINISH step once the chosen settings of the stream server are saved; its result holds the
+# player_id
+STREAMS_SAVED_STEP_ID: Final[str] = "streams_saved"
 
 PROBLEM_NOT_LISTED: Final[str] = "not_listed"
 # the problem the user describes in their own words, to ask an AI engine about
@@ -48,6 +52,23 @@ PROVIDER_ERROR_STATUSES: Final = (
     ProviderStatus.AUTH_REQUIRED,
     ProviderStatus.INCOMPATIBLE,
 )
+
+
+def caller_has_scope(scope: Scope) -> bool:
+    """
+    Return whether the calling user holds a scope; an internal caller holds every scope.
+
+    :param scope: The scope.
+    """
+    # imported here: the webserver helpers pull in the full auth stack,
+    # which must not be imported with the config controller at startup
+    from music_assistant.controllers.webserver.helpers.auth_middleware import (  # noqa: PLC0415
+        get_current_user,
+        has_scope,
+    )
+
+    user = get_current_user()
+    return user is None or has_scope(user, scope)
 
 
 def set_target(
