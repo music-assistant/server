@@ -1080,9 +1080,18 @@ class RoomCorrectionController(CoreController):
             if kept:
                 # marked first, so a player that is not given back in time at shutdown costs
                 # no recordings
-                await asyncio.to_thread(
-                    _mark_ended, session.session_dir, session.player_id, utc_timestamp()
-                )
+                try:
+                    await asyncio.to_thread(
+                        _mark_ended, session.session_dir, session.player_id, utc_timestamp()
+                    )
+                except OSError as err:
+                    # the player and the microphone are let go of all the same
+                    self.logger.error(
+                        "Could not mark the kept recordings of session %s as ended, "
+                        "a later start deletes them: %s",
+                        session.session_id,
+                        err,
+                    )
             if session.state not in ENDED_STATES:
                 session.error = reason
                 await session.cancel(resume_music)

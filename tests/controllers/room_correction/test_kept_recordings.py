@@ -33,9 +33,11 @@ from music_assistant.controllers.room_correction.constants import (
 from music_assistant.controllers.room_correction.session_base import StepError
 from music_assistant.helpers.datetime import utc_timestamp
 from tests.controllers.room_correction.common import (
+    ORIGINAL_VOLUME,
     PARAMETRIC,
     PLAYER_ID,
     FakeCapture,
+    PlayerDouble,
     measure_step,
     measure_to_result,
     next_event,
@@ -300,6 +302,28 @@ async def test_unsaved_kept_measurement_stays_until_the_next_one_of_its_player_e
     assert not Path(first.session_dir).exists()
     assert Path(second.session_dir, "check_level.flac").is_file()
     assert Path(second.session_dir, ENDED_FILENAME).is_file()
+
+
+async def test_session_that_cannot_be_marked_as_ended_still_lets_go_of_player_and_microphone(
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A full disk costs the recordings, never the player or a microphone that goes on recording."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture, volume=20, keep_recordings=True)
+    await measure_step(session)
+    volume_while_measuring = player.state.volume_level
+    monkeypatch.setattr(
+        controller_module, "write_json", MagicMock(side_effect=OSError("No space left on device"))
+    )
+
+    await controller.discard_session(session.session_id)
+
+    assert (volume_while_measuring, player.state.volume_level) == (20, ORIGINAL_VOLUME)
+    assert (session.state, capture.closed) == (SessionState.CANCELLED, True)
+    assert "No space left on device" in caplog.text
 
 
 async def test_unsaved_kept_measurement_goes_after_a_week_or_with_its_player(
