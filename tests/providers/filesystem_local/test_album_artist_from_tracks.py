@@ -516,3 +516,42 @@ async def test_an_added_file_reads_only_the_files_of_its_own_album_again(
 
     assert await _sync(provider, library) == ["2-1.mp3", "2-2.mp3", "2-3.mp3", "2-4.mp3"]
     assert "Album 2 / Various Artists" in await _albums(mass)
+
+
+async def _files_without_track(mass: MusicAssistant, library: Library) -> list[str]:
+    """
+    Return the files of the library that no library track maps to.
+
+    :param mass: The server that holds the library.
+    :param library: The folder of the source.
+    """
+    paths = sorted(Path(path).relative_to(library.root).as_posix() for path in library.tags)
+    return [
+        path
+        for path in paths
+        if await mass.music.tracks.get_library_item_by_prov_id(path, INSTANCE_ID) is None
+    ]
+
+
+async def test_an_album_kept_in_two_folders_settles_after_a_change(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """Two copies of an album without album artist tags are not read again sync after sync."""
+    for folder in ("Backup", "Music"):
+        for number in (1, 2, 3):
+            library.add(
+                f"{folder}/Hits/{number}.mp3", artist="Queen", album="Hits", track=str(number)
+            )
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    assert await _files_without_track(mass, library) == []
+
+    # a change in each copy, so both folders read their other files again in one sync
+    library.change("Music/Hits/1.mp3", artist="Queen", album="Hits", track="1", genre="Rock")
+    library.change("Backup/Hits/2.mp3", artist="Queen", album="Hits", track="2", genre="Rock")
+    await _sync(provider, library)
+    # one more sync, for a file the change left without a track to be added again
+    await _sync(provider, library)
+
+    assert await _sync(provider, library) == []
+    assert await _files_without_track(mass, library) == []
