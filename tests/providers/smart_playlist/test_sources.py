@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -301,9 +302,12 @@ async def test_ordered_sources_reject_dynamic_playlists(stage: str) -> None:
     mass.music.playlists.visible_to_caller.return_value = True
     mass.music.playlists.tracks = AsyncMock()
     rules = SmartPlaylistRules(source_uris=["library://playlist/1"], preserve_source_order=True)
-    action = plugin._validate_source_playlists if stage == "validation" else plugin._evaluate_rules
-    with pytest.raises(InvalidDataError, match="Dynamic playlists"):
-        await action(rules)
+    if stage == "validation":
+        with pytest.raises(InvalidDataError, match="Dynamic playlists"):
+            await plugin._validate_source_playlists(rules)
+    else:
+        with pytest.raises(MediaNotFoundError, match="None of the selected"):
+            await plugin._evaluate_rules(rules)
     mass.music.playlists.tracks.assert_not_awaited()
 
 
@@ -417,9 +421,9 @@ async def test_selected_library_track_missing_metadata_remains_eligible() -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_filter", [False, True])
-async def test_selected_source_entity_filters_use_batch_lookups(missing_filter: bool) -> None:
-    """Several artist filters use one lookup and a missing filter raises explicitly."""
+@pytest.mark.parametrize("available_ids", [[10, 20], [10], []])
+async def test_selected_source_entity_filters_use_batch_lookups(available_ids: list[int]) -> None:
+    """Missing artist filters are ignored without changing the saved rules."""
     mass = MagicMock()
     manifest = MagicMock()
     manifest.domain = "smart_playlist"
@@ -432,17 +436,13 @@ async def test_selected_source_entity_filters_use_batch_lookups(missing_filter: 
     controller.get_library_item = AsyncMock()
     controller.get_library_items_by_query = AsyncMock(
         return_value=[
-            MagicMock(item_id=str(item_id), provider_mappings=[])
-            for item_id in ([10] if missing_filter else [10, 20])
+            MagicMock(item_id=str(item_id), provider_mappings=[]) for item_id in available_ids
         ]
     )
     mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
     rules = SmartPlaylistRules(artist_ids=[10, 20])
-    if missing_filter:
-        with pytest.raises(MediaNotFoundError, match="artist filter 20"):
-            await plugin._filter_source_tracks([track], rules, None)
-    else:
-        assert await plugin._filter_source_tracks([track], rules, None) == [track]
+    assert await plugin._filter_source_tracks([track], rules, None) == [track]
+    assert rules.artist_ids == [10, 20]
     controller.get_library_item.assert_not_awaited()
     controller.get_library_items_by_query.assert_awaited_once()
     assert set(
@@ -450,6 +450,65 @@ async def test_selected_source_entity_filters_use_batch_lookups(missing_filter: 
             "source_filter_ids"
         ]
     ) == {10, 20}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logic", [LOGIC_AND, LOGIC_OR])
+async def test_missing_entity_filters_leave_other_filters_active(
+    logic: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Deleted inclusions and exclusions are ignored without relaxing remaining rules."""
+    mass = MagicMock()
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, MagicMock(domain="smart_playlist"), config, set())
+    matching = _library_track("1")
+    matching.artists = UniqueList(
+        [ItemMapping(media_type=MediaType.ARTIST, item_id="10", provider="library", name="A")]
+    )
+    different = _library_track("2")
+    different.artists = UniqueList(
+        [ItemMapping(media_type=MediaType.ARTIST, item_id="20", provider="library", name="B")]
+    )
+    mass.music.get_controller.return_value.get_library_items_by_query = AsyncMock(
+        side_effect=lambda **kwargs: [
+            MagicMock(item_id=str(item_id), provider_mappings=[])
+            for item_id in kwargs["extra_query_params"]["source_filter_ids"]
+            if item_id == 10
+        ]
+    )
+    mass.music.genres.tracks_in_genres = AsyncMock(return_value=set())
+    rules = SmartPlaylistRules(artist_ids=[10, 99], excluded_album_ids=[88], logic=logic)
+
+    assert await plugin._filter_source_tracks([matching, different], rules, None) == [matching]
+    assert rules.artist_ids == [10, 99]
+    assert "99" in caplog.text
+    assert "88" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_source_id_collection_yields_before_library_lookup() -> None:
+    """Collecting source identifiers allows other event-loop tasks to run."""
+    mass = MagicMock()
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, MagicMock(domain="smart_playlist"), config, set())
+    track = _library_track("1")
+    track.provider = "service"
+    scheduled = asyncio.Event()
+
+    async def lookup(**_kwargs: Any) -> None:
+        assert scheduled.is_set()
+        raise RuntimeError("lookup reached")
+
+    async def set_event() -> None:
+        scheduled.set()
+
+    mass.music.tracks.get_library_items_by_prov_id = AsyncMock(side_effect=lookup)
+    task = asyncio.create_task(set_event())
+    with pytest.raises(RuntimeError, match="lookup reached"):
+        await plugin._filter_source_tracks([track], SmartPlaylistRules(), None)
+    await task
 
 
 @pytest.mark.asyncio
@@ -611,6 +670,44 @@ async def test_selected_sources_continue_after_unavailable_source(
     rules = SmartPlaylistRules(source_uris=["library://playlist/1", "library://track/1"])
     assert await plugin._evaluate_sources(rules, None) == [track]
     assert "Cannot use smart playlist source" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ordered_sources_skip_a_playlist_that_became_dynamic(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A newly dynamic source does not prevent other sources from playing."""
+    mass = MagicMock()
+    manifest = MagicMock(domain="smart_playlist")
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    track = _library_track("1")
+    playlist = Playlist(
+        item_id="1",
+        provider="library",
+        name="Dynamic",
+        is_dynamic=True,
+        provider_mappings={
+            ProviderMapping(
+                item_id="p", provider_instance="service", provider_domain="service", in_library=True
+            )
+        },
+    )
+    mass.music.playlists.get_visible_library_item_by_prov_id = AsyncMock(return_value=playlist)
+    mass.music.playlists.visible_to_caller.return_value = True
+    mass.music.get_item_by_uri = AsyncMock(return_value=track)
+    cast("Any", plugin)._filter_source_tracks = AsyncMock(return_value=[track])
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.source_evaluator.random.shuffle", lambda _: None
+    )
+    rules = SmartPlaylistRules(
+        source_uris=["library://playlist/1", "library://track/1"],
+        preserve_source_order=True,
+    )
+
+    assert await plugin._evaluate_sources(rules, None) == [track]
+    assert "Dynamic playlists cannot be used" in caplog.text
 
 
 @pytest.mark.asyncio
