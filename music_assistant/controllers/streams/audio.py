@@ -4122,6 +4122,8 @@ class StreamsAudio:
             if (
                 (details := item.streamdetails) is not None
                 and details.prefer_album_loudness
+                # a target changed since then needs a new gain
+                and details.target_loudness == queue_item.streamdetails.target_loudness
                 and (item_gain := self.item_gains.get(details)) is not None
             ):
                 return item_gain.start_gain
