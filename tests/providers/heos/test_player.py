@@ -697,6 +697,39 @@ def _attached_to_a_player(protocol: HeosPlayer) -> Player:
     return player
 
 
+async def test_lost_stream_recovery_publishes_spotify_takeover() -> None:
+    """A Spotify takeover replaces the published MA queue and its media."""
+    protocol = _kitchen_with_den()
+    spotify = str(heos_const.MUSIC_SOURCE_SPOTIFY)
+    cast("Any", protocol.provider).music_source_list = [
+        PlayerSource(id=spotify, name="Spotify", can_play_pause=True)
+    ]
+    await protocol.build_source_list()
+    player = _attached_to_a_player(protocol)
+    protocol._attr_active_source = protocol.protocol_id
+    protocol._ma_controls_playback = True
+    protocol._attr_current_media = PlayerMedia(
+        uri="http://ma/stream/foo", media_type=MediaType.TRACK, title="MA Track"
+    )
+    protocol._update_player_state()
+    protocol.update_state()
+
+    device = cast("MagicMock", protocol._device)
+
+    async def refresh_now_playing_media() -> None:
+        now_playing = _external_now_playing(None)
+        now_playing.source_id = heos_const.MUSIC_SOURCE_SPOTIFY
+        now_playing.song = "Spotify Track"
+        device.now_playing_media = now_playing
+
+    device.refresh_now_playing_media = AsyncMock(side_effect=refresh_now_playing_media)
+
+    assert await protocol.can_restart_lost_stream() is False
+    assert player.active_source == spotify
+    assert player.current_media is not None
+    assert player.current_media.title == "Spotify Track"
+
+
 @pytest.mark.parametrize(
     ("station", "expected"),
     [("Kitchen - Line In 1", KITCHEN_LINE_IN), ("Den - Line In 1", DEN_LINE_IN)],

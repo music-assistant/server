@@ -80,9 +80,9 @@ class HeosPlayer(PlayerProtocol):
 
     @property
     def trusts_reported_source(self) -> bool:
-        """Return whether a source the device lists counts as a takeover: an input only."""
-        # a local music source can be Music Assistant's own stream, which HEOS reports as one
-        return self._device.now_playing_media.source_id == const.MUSIC_SOURCE_AUX_INPUT
+        """Return whether a listed source can take over the Music Assistant queue."""
+        # HEOS reports Music Assistant's own URL stream as local music.
+        return self._device.now_playing_media.source_id != const.MUSIC_SOURCE_LOCAL_MUSIC
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -264,6 +264,8 @@ class HeosPlayer(PlayerProtocol):
         """Check the device source before restarting an MA URL stream."""
         # HEOS reports play state and now-playing separately; the player state can lag a takeover.
         await self._device.refresh_now_playing_media()
+        self._update_player_current_media()
+        self.update_state()
         return self._device.now_playing_media.source_id == const.MUSIC_SOURCE_LOCAL_MUSIC
 
     async def next_track(self) -> None:
