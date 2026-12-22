@@ -473,6 +473,64 @@ async def test_one_measured_spot_is_enough_to_finish(
     assert session.state == SessionState.RESULT
 
 
+async def test_session_with_every_spot_left_out_tells_why_it_failed(
+    controller: RoomCorrectionController,
+) -> None:
+    """A computation without a spot ends the session, whose error stays once that step is over."""
+    session = await start_session(controller)
+    await measure_step(session)
+    while session.next_spot < session.spots_max:
+        session.skip_spot()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    data = session.snapshot()
+    assert (data.state, data.error) == (SessionState.FAILED, ErrorCode.TOO_FEW_SPOTS)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_result_tells_that_its_player_was_grouped_while_it_was_computed(
+    controller: RoomCorrectionController, player: PlayerDouble, grouped: bool
+) -> None:
+    """The result says why it has no preview, and nothing of a step that failed before it."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    await measure_step(session)
+    await session.detach_capture(capture)  # type: ignore[arg-type]
+    session.error = ErrorCode.CAPTURE_LOST
+    await session.controller.engine_lock.acquire()
+    controller.finish_session(session.session_id)
+    if grouped:
+        player.state.group_members = [PLAYER_ID, "player-2"]
+    session.controller.engine_lock.release()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    data = session.snapshot()
+    error = ErrorCode.GROUPED_PLAYER if grouped else None
+    assert (data.state, data.error) == (SessionState.RESULT, error)
+
+
+async def test_error_of_a_step_is_gone_for_every_client_once_the_next_one_starts(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client that did not send the command sees the error go too, before the step gets far."""
+    session = await start_session(controller)
+    session.error = ErrorCode.PLAYBACK_FAILED
+    stopping = asyncio.Event()
+    monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock(side_effect=stopping.wait))
+    cleared = next_event(mass, lambda data: data.error is None)
+
+    controller.measure(session.session_id)
+
+    async with asyncio.timeout(5):
+        await cleared
+    stopping.set()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+
 async def test_quick_result_refuses_timing_variants(
     controller: RoomCorrectionController,
 ) -> None:
