@@ -49,6 +49,7 @@ def _create_provider(
     provider.config = MagicMock(get_value=MagicMock(side_effect=config_values.get))
     provider.media_content_type = "music"
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.logger = MagicMock()
     provider.available = True
     provider.base_path = "/media"

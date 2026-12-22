@@ -10,12 +10,14 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import ProviderUnavailableError
 
 from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.helpers.tags import AudioTags
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import CACHE_CATEGORY_LYRICS_FILES
+from music_assistant.providers.filesystem_local.helpers import FileSystemItem
 
 INSTANCE_ID = "filesystem_local--music"
 PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags"
@@ -278,6 +280,60 @@ async def test_a_lyrics_file_change_waits_for_its_track_to_be_stored(
 
     assert await _sync(provider) == 1
     assert await _stored_lyrics(mass) == new_lyrics
+    assert await _sync(provider) == 0
+
+
+async def test_a_lyrics_file_that_fails_to_read_is_read_again_on_the_next_sync(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A .lrc file whose download fails during a sync is read again once the source is back."""
+    music = tmp_path / "music"
+    _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
+    provider = await _load_provider(mass, music)
+    await _sync(provider)
+    _write(music / TRACK_PATH.replace(".mp3", ".lrc"), LYRICS.encode(), 1_950_000_000)
+    read_file = provider._read_file
+
+    async def _read_file(path: str) -> bytes:
+        if path.endswith(".lrc"):
+            raise ProviderUnavailableError("WebDAV request timed out")
+        return await read_file(path)
+
+    with patch.object(provider, "_read_file", new=_read_file):
+        assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) is None
+
+    assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) == LYRICS
+    assert await _sync(provider) == 0
+
+
+async def test_a_track_that_fails_to_resolve_leaves_its_lyrics_file_to_the_next_sync(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A track the source cannot reach skips only its new .lrc file, until the next sync."""
+    music = tmp_path / "music"
+    other_track_path = "The Band/Second Album/Other Song.mp3"
+    _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
+    _write(music / other_track_path, b"dummy audio", 1_900_000_000)
+    provider = await _load_provider(mass, music)
+    await _sync(provider)
+    _write(music / TRACK_PATH.replace(".mp3", ".lrc"), LYRICS.encode(), 1_950_000_000)
+    _write(music / other_track_path.replace(".mp3", ".lrc"), OTHER_LYRICS.encode(), 1_950_000_000)
+    resolve = provider.resolve
+
+    async def _resolve(file_path: str) -> FileSystemItem:
+        if file_path == TRACK_PATH:
+            raise ProviderUnavailableError("WebDAV request timed out")
+        return await resolve(file_path)
+
+    with patch.object(provider, "resolve", new=_resolve):
+        assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass, other_track_path) == OTHER_LYRICS
+    assert await _stored_lyrics(mass) is None
+
+    assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) == LYRICS
     assert await _sync(provider) == 0
 
 

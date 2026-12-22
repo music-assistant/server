@@ -330,6 +330,9 @@ class LocalFileSystemProvider(MusicProvider):
         # the lyrics files found by this sync's walk, by their path without the extension; None
         # outside a sync, where a track checks for its own lyrics file
         self._sync_lyrics_files: dict[str, FileSystemItem] | None = None
+        # this sync's lyrics file changes, by their path without the extension: the new change
+        # token (None once removed), recorded once the track read with it is stored
+        self._sync_lyrics_changes: dict[str, str | None] = {}
         # folders already warned about a missing ALBUMARTIST tag, reset at the start of
         # each sync so every sync reports the current state of the library once per album
         self._missing_album_artist_warned: set[str] = set()
@@ -752,9 +755,6 @@ class LocalFileSystemProvider(MusicProvider):
         metadata_files: list[FileSystemItem] = []
         # relative_path of every representative queued because of a metadata-file change
         force_refresh_tracks: set[str] = set()
-        # the new change token of every added or changed lyrics file (None once removed), by its
-        # path without the extension; recorded once the track read with it is stored
-        lyrics_changes: dict[str, str | None] = {}
         # signature of every audiobook folder, stored with the books read from their whole folder
         folder_signatures: dict[str, str] = {}
         # collects the errors raised while walking the tree; any error means the
@@ -805,7 +805,6 @@ class LocalFileSystemProvider(MusicProvider):
                     file_checksums,
                     cur_filenames,
                     items_to_process,
-                    lyrics_changes,
                     scan_complete=not scan_errors.incomplete,
                 )
             if force_refresh_tracks or self._reread_all_files or self._reread_paths:
@@ -886,13 +885,7 @@ class LocalFileSystemProvider(MusicProvider):
             async def _process(item: FileSystemItem, prev_checksum: str | None) -> None:
                 nonlocal processed_count
                 if await self._process_item_async(
-                    item,
-                    prev_checksum,
-                    cur_filenames,
-                    cue_stems,
-                    prev_filenames,
-                    folder_signatures,
-                    lyrics_changes,
+                    item, prev_checksum, cur_filenames, cue_stems, prev_filenames, folder_signatures
                 ):
                     cur_filenames.add(item.relative_path)
                 processed_count += 1
@@ -939,6 +932,7 @@ class LocalFileSystemProvider(MusicProvider):
             self._sync_nfo_by_dir = {}
             self._sync_nfo_index_ready = False
             self._sync_lyrics_files = None
+            self._sync_lyrics_changes = {}
 
         # do not run deletions on a clean but empty scan of a previously non-empty library
         # (wrong share mounted, empty backup mount, ...)
@@ -2327,12 +2321,12 @@ class LocalFileSystemProvider(MusicProvider):
         file_checksums: dict[str, str],
         cur_filenames: set[str],
         items_to_process: list[tuple[FileSystemItem, str | None]],
-        lyrics_changes: dict[str, str | None],
         scan_complete: bool,
     ) -> None:
         """Collect the added, changed and removed lyrics files and queue their tracks."""
         lyrics_files = self._lyrics_files_by_stem(metadata_files)
         self._sync_lyrics_files = lyrics_files
+        lyrics_changes = self._sync_lyrics_changes
         registrations = await self.cache.get_all(
             provider=self.instance_id, category=CACHE_CATEGORY_LYRICS_FILES
         )
@@ -2359,12 +2353,16 @@ class LocalFileSystemProvider(MusicProvider):
                 continue
             try:
                 track_item = await self.resolve(track_path)
-            except MediaNotFoundError, OSError:
+            except Exception as err:  # noqa: BLE001 - a remote source can fail on one file
+                # left unrecorded, so the next sync tries this track again
+                self.logger.warning(
+                    "Failed to read %s for its changed lyrics file: %s", track_path, str(err)
+                )
                 continue
             items_to_process.append((track_item, file_checksums.get(track_path)))
         # a lyrics file without a track has no reread to wait for
         for stem in trackless:
-            await self._record_lyrics_file(stem, lyrics_changes)
+            await self._record_lyrics_file(stem)
 
     async def _read_lyrics_file(self, file_item: FileSystemItem) -> str | None:
         """Return the content of the lyrics file next to an audio file, if it has one."""
@@ -2385,13 +2383,15 @@ class LocalFileSystemProvider(MusicProvider):
             return raw.decode(await detect_charset(raw), errors="replace")
         except Exception as err:  # noqa: BLE001 - lyrics are optional, sources vary
             self.logger.warning("Failed to read lyrics file %s: %s", lyrics_path, str(err))
+            # left unrecorded, so the next sync reads the file again
+            self._sync_lyrics_changes.pop(stem, None)
             return None
 
-    async def _record_lyrics_file(self, stem: str, lyrics_changes: dict[str, str | None]) -> None:
+    async def _record_lyrics_file(self, stem: str) -> None:
         """Record the pending change of a lyrics file, by its path without the extension."""
-        if stem not in lyrics_changes:
+        if stem not in self._sync_lyrics_changes:
             return
-        if (token := lyrics_changes.pop(stem)) is None:
+        if (token := self._sync_lyrics_changes.pop(stem)) is None:
             await self.cache.delete(
                 key=stem, category=CACHE_CATEGORY_LYRICS_FILES, provider=self.instance_id
             )
@@ -3036,7 +3036,6 @@ class LocalFileSystemProvider(MusicProvider):
         cue_stems: set[str] | None = None,
         prev_filenames: set[str] | None = None,
         folder_signatures: dict[str, str] | None = None,
-        lyrics_changes: dict[str, str | None] | None = None,
     ) -> bool:
         """
         Process a single item asynchronously.
@@ -3050,8 +3049,6 @@ class LocalFileSystemProvider(MusicProvider):
             ids of a CUE sheet that fails to parse.
         :param folder_signatures: Signature of each audiobook folder in this scan, stored
             with a book that takes its chapters from the files in its folder.
-        :param lyrics_changes: The lyrics files this scan found added, changed or removed,
-            recorded once the track they belong to is stored.
         """
         try:
             self.logger.log(VERBOSE_LOG_LEVEL, "Processing: %s", item.relative_path)
@@ -3097,10 +3094,8 @@ class LocalFileSystemProvider(MusicProvider):
                     self._album_tracks.processed(item.relative_path)
                 # TODO: implement favorite status based on rating ?
                 await self._add_track_to_library(track, changed=prev_checksum is not None)
-                if lyrics_changes:
-                    await self._record_lyrics_file(
-                        item.relative_path.rpartition(".")[0], lyrics_changes
-                    )
+                if self._sync_lyrics_changes:
+                    await self._record_lyrics_file(item.relative_path.rpartition(".")[0])
                 return True
 
             if item.ext in AUDIOBOOK_EXTENSIONS and self.media_content_type == "audiobooks":

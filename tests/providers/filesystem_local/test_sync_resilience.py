@@ -48,6 +48,7 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
     provider.config = mock_config
     provider.media_content_type = "music"
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.logger = MagicMock()
     provider.available = True
     provider.base_path = "/media"
