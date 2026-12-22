@@ -11,6 +11,7 @@ import asyncio
 import logging
 import os
 import re
+import sys
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
@@ -449,6 +450,7 @@ class StreamsController(CoreController):
         """
         if (buffer := streamdetails.buffer) is not None:
             buffer.source_duration = seconds
+            buffer.source_duration_exact = True
 
     def is_smart_fades_active(self, queue: PlayerQueue) -> bool:
         """Return whether the queue's effective crossfade mode is smart crossfade."""
@@ -2157,12 +2159,18 @@ class StreamsController(CoreController):
         url_player_id = request.match_info["player_id"]
         key = _queue_item_key(request, queue_item)
         file = self._file_streams.get(url_player_id, key)
-        if file is not None and file.output_format.content_type != plan.output_format.content_type:
+        from_first_byte = _asks_from_first_byte(request)
+        if file is not None and (
             # a url names the codec of its file: the item was fetched in another one before,
             # by a url that was made for another item at its position or before it was loaded
-            file.close()
+            file.output_format.content_type != plan.output_format.content_type
+            # a probe settles nothing: the first request for the audio from the first byte
+            # declares the length from what is known by then
+            or (request.method == "GET" and from_first_byte and not file.fetched)
+        ):
+            self._file_streams.discard(url_player_id, file)
             file = None
-        requested_again = file is not None
+        requested_again = file is not None and file.fetched
         if file is None:
             frames, mix = self._declared_length(
                 request,
@@ -2177,6 +2185,8 @@ class StreamsController(CoreController):
             file = FileStream(plan.pcm_format, plan.output_format, frames, FILE_HEAD_START[profile])
             file.mix = mix
             self._file_streams.add(url_player_id, key, file)
+        if request.method == "GET":
+            file.fetched = True
         if file.mix is not None and (max_size := file.mix.max_size) is not None:
             # what the mixes left of the track is known before a request reaches its end
             file.end_at(file.offset_of(max_size))
@@ -3938,3 +3948,13 @@ def _source_read_out(queue_item: QueueItem, mix: MixedTrack | None) -> bool:
     assert queue_item.streamdetails is not None
     buffer = queue_item.streamdetails.buffer
     return buffer is not None and buffer.eof and not buffer.has_error
+
+
+def _asks_from_first_byte(request: web.Request) -> bool:
+    """
+    Return whether a request for the file of a queue item asks for it from its first byte.
+
+    :param request: The request for the file.
+    """
+    part = parse_range(request.headers.get("Range"), sys.maxsize)
+    return part is None or part.start == 0
