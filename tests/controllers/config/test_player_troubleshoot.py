@@ -690,6 +690,30 @@ async def test_published_address_is_not_offered_without_a_better_one(
     assert _setting_entries(step) == {CONF_PLAYBACK_QUALITY: "compressed"}
 
 
+async def test_published_address_is_not_offered_when_other_players_rely_on_it(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another player on the network of the published address keeps that address."""
+    _attach_player_on_network(mass)
+    other, protocol = _attach_player(
+        mass, player_id="pl_other", protocol_id="own_2", name="Other player"
+    )
+    protocol._attr_device_info.ip_address = "192.168.2.30"
+    other.refresh_state(signal_event=False)
+    _use_streams(mass, monkeypatch)
+    networks = {PUBLISHED_IP: "192.168.2.", ROUTED_IP: "192.168.3."}
+    monkeypatch.setattr(
+        player_troubleshoot,
+        "is_on_local_subnet",
+        AsyncMock(side_effect=lambda local, target: target.startswith(networks[local])),
+    )
+
+    step = await _pick(mass, "dropouts")
+
+    assert step.step_id == "dropouts"
+    assert _setting_entries(step) == {CONF_PLAYBACK_QUALITY: "compressed"}
+
+
 async def test_pause_between_tracks_proposes_the_continuous_stream(mass: MusicAssistant) -> None:
     """A pause between tracks is offered the continuous stream, which is saved on submit."""
     _attach_player(mass)

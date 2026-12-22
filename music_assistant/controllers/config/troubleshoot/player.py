@@ -383,6 +383,15 @@ async def _get_publish_ip_change(mass: MusicAssistant, player: Player) -> Config
         or not await is_on_local_subnet(source_ip, player_ip)
     ):
         return None
+    for other in mass.players.iter_players():
+        other_ip = other.device_info.ip_address
+        if other is player or not other_ip:
+            continue
+        # a player on the network of the published address would no longer reach it
+        if await is_on_local_subnet(publish_ip, other_ip) and not await is_on_local_subnet(
+            source_ip, other_ip
+        ):
+            return None
     config = await mass.config.get_core_config(mass.streams.domain)
     return replace(config.values[CONF_PUBLISH_IP], value=source_ip)
 
