@@ -1692,6 +1692,7 @@ queue and Den over and plays the queue again where it played. With a paused queu
 | Den dropped off, while Kitchen still feeds it | the session is not the group that stays |
 | Den is taken out with Kitchen | the session is not the group that stays |
 | Den follows beside the session on another protocol | the session is not the group that stays |
+| Den can not play on the session's protocol right now, while Den itself stays available | the session could go on with Den, and the queue with Office |
 | Office has its DSP on, or other output channels than Kitchen, on a protocol without multi-device DSP | the stream was made for Kitchen |
 | Kitchen's or Office's queue mixes in an overlay | the overlay goes with each speaker |
 
@@ -1702,6 +1703,7 @@ queue and Den over and plays the queue again where it played. With a paused queu
   - `test_grouping.py::test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_it_first`
   - `test_grouping.py::test_a_member_taken_out_together_with_its_playing_leader_is_not_led_on`
   - `test_grouping.py::test_a_leader_with_a_member_beside_its_session_stops_before_it_hands_it_over`
+  - `test_grouping.py::test_a_leader_with_a_member_that_can_not_play_on_the_session_stops_before_it_hands_it_over`
 
 ### GROUP-89 · A queue that changes hands while it plays follows only the speaker that took it
 

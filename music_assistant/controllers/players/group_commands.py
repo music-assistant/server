@@ -480,8 +480,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Return the session a leader that leaves its group can step out of, for a member to lead.
 
         That is a session that plays the leader's own queue as one stream, on a protocol that
-        hands its session over, to exactly the members that stay, and whose stream the new
-        leader can play as it is.
+        hands its session over, to exactly the members that stay, which can all play on it now,
+        and whose stream the new leader can play as it is.
 
         :param leader: The leader that leaves its group.
         :param new_leader_id: The member that takes the group over.
@@ -526,7 +526,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
                 ),
                 None,
             )
-            if protocol is None:
+            # when a member can not play on the session, the provider may pass the session on to
+            # that member while the queue goes to the new leader
+            if protocol is None or not protocol.available_for_playback:
                 return None
             protocols[member_id] = protocol
         live_ids = set(session.live_session_members) - {session.protocol_id}

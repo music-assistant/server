@@ -1207,6 +1207,76 @@ async def test_a_leader_with_a_member_beside_its_session_stops_before_it_hands_i
     assert "play_media" in [command for _, command in _sent(scenario)]
 
 
+async def test_a_leader_with_a_member_that_can_not_play_on_the_session_stops_before_it_hands_it_over(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose member can not play on the session's protocol right now stops it first.
+
+    Kitchen, a Home Assistant player, plays through its Sendspin protocol to Den and Office,
+    Sonos speakers that follow through the Sendspin bridge on their AirPlay receiver. Den's
+    receiver drops off, while Den stays available through Sonos: Sendspin could pass the session
+    on to Den, and the queue would go to Office. When Kitchen leaves, its queue stops and starts
+    again on Office, which takes Den over.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    _, (office, den) = await _speakers(scenario, "Office", "Den")
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    can_group_with = {sendspin.instance_id}
+    kitchen = hass.protocol("hass_kitchen", "Kitchen", identifiers=_device(50))
+    kitchen_sendspin = sendspin.protocol(
+        "sendspin_kitchen",
+        "Kitchen",
+        role="audio",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    protocols = [kitchen, kitchen_sendspin]
+    for name, number in (("Office", 10), ("Den", 11)):
+        receiver = f"airplay_{name.lower()}"
+        protocols.append(
+            airplay.protocol(receiver, name, role="audio", identifiers=_device(number))
+        )
+        protocols.append(
+            sendspin.protocol(
+                f"sendspin_bridge_{name.lower()}",
+                name,
+                role="audio",
+                underlying_protocol_id=receiver,
+                supported_features=set(GROUPING),
+                can_group_with=can_group_with,
+            )
+        )
+    for protocol in protocols:
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id = _player_id(scenario, kitchen)
+    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[den_id, office_id])
+    await scenario.idle()
+    await _play_in_flow_mode(scenario, kitchen_sendspin, kitchen_id)
+    await scenario.report(scenario.protocol("airplay_den"), available=False)
+    await scenario.idle()
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert _sent(scenario) == [
+        ("sendspin_kitchen", "set_members"),
+        ("sendspin_kitchen", "stop"),
+        ("sonos_office", "set_members"),
+        ("sonos_office", "play_media"),
+    ]
+    assert scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+
+
 def _slow_step_out(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Let Kitchen's device take two seconds to step out of its session.
