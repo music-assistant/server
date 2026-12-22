@@ -74,6 +74,10 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_OUTPUT_CHANNELS,
+    CONF_STEREO_UPMIX,
+    CONF_STEREO_UPMIX_CENTRE,
+    CONF_STEREO_UPMIX_LFE_HZ,
+    CONF_STEREO_UPMIX_SUB,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
     CONF_VALUE_DISABLED,
@@ -86,6 +90,7 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION_TRACKS,
     DEFAULT_CROSSOVER_FREQUENCY,
     DEFAULT_HIGH_PASS_MAIN_SPEAKERS,
+    DEFAULT_STEREO_UPMIX_LFE_HZ,
     DEFAULT_SUBWOOFER_LEVEL,
     DEFAULT_SUBWOOFER_OWN_CROSSOVER,
     DSP_IRS_DIRNAME,
@@ -93,6 +98,11 @@ from music_assistant.constants import (
     INTERNAL_PCM_FORMAT,
     MASS_LOGGER_NAME,
     MIN_CROSSFADE_DURATION,
+    STEREO_UPMIX_ALL,
+    STEREO_UPMIX_CENTRE_MIX,
+    STEREO_UPMIX_CENTRE_OFF,
+    STEREO_UPMIX_FRONT,
+    STEREO_UPMIX_SUB_LOWPASS,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
@@ -219,6 +229,7 @@ from music_assistant.helpers.surround import (
     channel_order_filter,
     codec_channel_count,
     protocol_channel_count,
+    stereo_upmix_filters,
     stream_channels,
 )
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
@@ -1327,6 +1338,7 @@ class StreamsAudio:
         chunk_seconds: float = 1.0,
         source_wait_timeout: float | None = STREAM_SLOT_WAIT_TIMEOUT,
         slot_holder: AudioBuffer | None = None,
+        channel_conform: bool = True,
     ) -> AsyncGenerator[bytes]:
         """
         Get audio stream for given media details as raw PCM.
@@ -1348,13 +1360,15 @@ class StreamsAudio:
         :param slot_holder: The audio buffer this stream fills, which the provider lists as
             the holder of its slot. A buffer that is no longer needed once the slot is there
             gets no audio: its source is not opened.
+        :param channel_conform: Widen or fold the channel count before the filters.
+            False when those filters already place the channels.
         :raises ProviderStreamLimitError: If the provider has no free slot within the timeout.
         """
         media_args = (streamdetails, pcm_format, seek_position, filter_params, chunk_seconds)
         media_stream = (
             self._get_restarting_radio_media_stream(*media_args)
             if streamdetails.media_type == MediaType.RADIO
-            else self._get_media_stream(*media_args, slot_holder)
+            else self._get_media_stream(*media_args, slot_holder, channel_conform)
         )
         # resolve the exact owning instance (even when flagged unavailable) so the
         # slot is charged to the account that issued the streamdetails
@@ -2203,12 +2217,24 @@ class StreamsAudio:
                 )
             # read from buffer with filters applied (volume normalization, speed, fade-in, etc.)
             # if no processing needed, this yields directly from the buffer
+            upmix = self._stereo_upmix_filters(
+                streamdetails.queue_id,
+                audio_buffer.pcm_format.channels,
+                pcm_format.channels,
+            )
+            channel_conform = True
+            if upmix:
+                # the upmix places the channels itself. The usual widen would run first
+                # and leave the other speakers silent for the copy to read.
+                filter_params.extend(upmix)
+                channel_conform = False
             media_stream_gen = audio_buffer.get_stream(
                 output_format=pcm_format,
                 seek_position_ms=seek_position_ms,
                 filter_params=filter_params or None,
                 exact_seek=exact_seek,
                 gain_stage=gain_stage,
+                channel_conform=channel_conform,
             )
 
             first_chunk_received = False
@@ -5012,6 +5038,7 @@ class StreamsAudio:
         filter_params: list[str] | None,
         chunk_seconds: float,
         audio_buffer: AudioBuffer | None = None,
+        channel_conform: bool = True,
     ) -> AsyncGenerator[bytes]:
         """
         Stream one provider source as raw PCM.
@@ -5098,6 +5125,7 @@ class StreamsAudio:
             loglevel=ffmpeg_loglevel,
             pass_fds=pass_fds,
             verify_ssl=streamdetails.verify_ssl,
+            channel_conform=channel_conform,
         )
 
         try:
@@ -5771,12 +5799,18 @@ class StreamsAudio:
                     yield chunk
             return
         # format mismatch → fall back to ffmpeg for resampling (still small chunks)
+        upmix = self._stereo_upmix_filters(
+            streamdetails.queue_id,
+            streamdetails.audio_format.channels,
+            pcm_format.channels,
+        )
         async with aclosing(
             self.get_media_stream(
                 streamdetails=streamdetails,
                 pcm_format=pcm_format,
-                filter_params=None,
+                filter_params=upmix or None,
                 chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
+                channel_conform=not upmix,
             )
         ) as media_stream:
             async for chunk in media_stream:
@@ -5848,6 +5882,47 @@ class StreamsAudio:
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
         return dsp
+
+    def _stereo_upmix_filters(
+        self, queue_id: str | None, input_channels: int, output_channels: int
+    ) -> list[str]:
+        """
+        Return the upmix filters for a stereo source on this queue, or none.
+
+        :param queue_id: The queue the audio plays on.
+        :param input_channels: Channel count of the audio being read.
+        :param output_channels: Channel count of the stream being opened.
+        """
+        if not queue_id or input_channels > 2 or output_channels <= 2:
+            return []
+        player = self.mass.players.get_player(self.mass.player_queues.player_id_for(queue_id))
+        protocol = player.own_protocol if player is not None else None
+        if protocol is None:
+            return []
+        level = self.mass.config.get_protocol_value(
+            protocol.protocol_id, CONF_STEREO_UPMIX, STEREO_UPMIX_FRONT
+        )
+        if level != STEREO_UPMIX_ALL:
+            return []
+        centre = (
+            self.mass.config.get_protocol_value(
+                protocol.protocol_id, CONF_STEREO_UPMIX_CENTRE, STEREO_UPMIX_CENTRE_OFF
+            )
+            == STEREO_UPMIX_CENTRE_MIX
+        )
+        sub = self.mass.config.get_protocol_value(
+            protocol.protocol_id, CONF_STEREO_UPMIX_SUB, STEREO_UPMIX_SUB_LOWPASS
+        )
+        lfe_hz = self.mass.config.get_protocol_value(
+            protocol.protocol_id, CONF_STEREO_UPMIX_LFE_HZ, DEFAULT_STEREO_UPMIX_LFE_HZ
+        )
+        return stereo_upmix_filters(
+            input_channels,
+            output_channels,
+            centre=centre,
+            lfe=sub == STEREO_UPMIX_SUB_LOWPASS,
+            lfe_hz=int(lfe_hz) if lfe_hz is not None else DEFAULT_STEREO_UPMIX_LFE_HZ,
+        )
 
     def _is_dsp_active_for_queue(self, queue_id: str | None) -> bool:
         """

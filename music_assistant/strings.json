@@ -205,7 +205,7 @@
     },
     "surround_output": {
       "label": "Surround output",
-      "description": "Off sends the stereo mix. 4.0, 5.1 and 7.1 send that layout. A stereo source stays on the front speakers. Save the layout, then use the play buttons to hear which speaker each channel reaches. Other players stay stereo.",
+      "description": "Off sends the stereo mix. 4.0, 5.1 and 7.1 send that layout. A stereo source stays on the front speakers unless the upmix level is all speakers. Save the layout, then use the play buttons to hear which speaker each channel reaches. Other players stay stereo.",
       "options": {
         "off": "Off",
         "4.0": "4.0",
@@ -220,6 +220,34 @@
         "flac": "FLAC / WAVE",
         "alsa": "ALSA surround"
       }
+    },
+    "stereo_upmix": {
+      "label": "Upmix level",
+      "description": "Front speakers only keeps a stereo or mono source on the front pair. All speakers copies front left to every left speaker and front right to every right speaker. A source that already has more than two channels is left as it is.",
+      "options": {
+        "front": "Front speakers only",
+        "all": "All speakers"
+      }
+    },
+    "stereo_upmix_centre": {
+      "label": "Upmix centre channel",
+      "description": "Off leaves the centre silent. Mix puts the average of left and right on the centre speaker.",
+      "options": {
+        "off": "Off",
+        "mix": "Mix of left and right"
+      }
+    },
+    "stereo_upmix_sub": {
+      "label": "Upmix subwoofer",
+      "description": "Off leaves the subwoofer silent. Low-pass sends the average of left and right through the cutoff below.",
+      "options": {
+        "off": "Off",
+        "lowpass": "Low-pass of left and right"
+      }
+    },
+    "stereo_upmix_lfe_hz": {
+      "label": "Upmix subwoofer low-pass",
+      "description": "Low-pass cutoff, in hertz, of the left and right average sent to the subwoofer."
     },
     "play_channel_tone_FL": {
       "action_label": "Play front left"

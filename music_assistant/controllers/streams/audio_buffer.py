@@ -455,6 +455,7 @@ class AudioBuffer:
         filter_params: list[str] | None = None,
         exact_seek: bool = False,
         gain_stage: GainStage | None = None,
+        channel_conform: bool = True,
     ) -> AsyncGenerator[bytes]:
         """
         Get processed audio from the buffer.
@@ -467,6 +468,8 @@ class AudioBuffer:
         :param filter_params: FFmpeg filter parameters to apply.
         :param exact_seek: Preserve millisecond precision for the input buffer position.
         :param gain_stage: Applies a volume normalization gain ahead of the filters.
+        :param channel_conform: Widen or fold the channel count before the filters.
+            False when those filters already place the channels.
         """
         input_format = gain_stage.output_format if gain_stage else self.pcm_format
         needs_ffmpeg = bool(filter_params) or input_format != output_format
@@ -479,6 +482,7 @@ class AudioBuffer:
                 input_format=input_format,
                 output_format=output_format,
                 filter_params=filter_params,
+                channel_conform=channel_conform,
             )
         # closed together with this stream, so its reader leaves the buffer right away
         async with aclosing(stream):

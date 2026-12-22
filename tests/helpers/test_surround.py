@@ -16,6 +16,7 @@ from music_assistant.helpers.surround import (
     mapped_wire_index,
     output_channel_count,
     protocol_channel_count,
+    stereo_upmix_filters,
     stream_channels,
     tone_pcm,
 )
@@ -135,6 +136,38 @@ def test_conform_filter_folds_with_the_scaled_stereo_mix_and_widens_into_the_lay
     assert conform_filter(8, 6) == "aresample=ochl=5.1:rematrix_maxval=1"
     assert conform_filter(6, 8) == "aresample=ochl=7.1:rematrix_maxval=1"
     assert conform_filter(2, 4) == "aresample=ochl=quad:rematrix_maxval=1"
+
+
+def test_stereo_upmix_copies_each_side_and_leaves_a_wider_source_alone() -> None:
+    """
+    Left speakers copy front left and right speakers copy front right.
+
+    Centre off is the default. Centre on is the next start of that setting.
+    A four-channel source sits past stereo, so it gets no upmix filters.
+    """
+    assert stereo_upmix_filters(6, 6) == []
+    assert stereo_upmix_filters(4, 6) == []
+    assert stereo_upmix_filters(2, 2) == []
+    assert stereo_upmix_filters(2, 4) == ["pan=quad|FL=FL|FR=FR|BL=FL|BR=FR"]
+    assert stereo_upmix_filters(2, 6) == [
+        "pan=5.1|FL=FL|FR=FR|FC=0*FL|LFE=0.5*FL+0.5*FR|BL=FL|BR=FR",
+        "lowpass=f=80:c=LFE",
+    ]
+    assert stereo_upmix_filters(2, 6, lfe=False) == [
+        "pan=5.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR",
+    ]
+    assert stereo_upmix_filters(2, 6, centre=True, lfe_hz=120) == [
+        "pan=5.1|FL=FL|FR=FR|FC=0.5*FL+0.5*FR|LFE=0.5*FL+0.5*FR|BL=FL|BR=FR",
+        "lowpass=f=120:c=LFE",
+    ]
+    assert stereo_upmix_filters(2, 8, centre=True) == [
+        "pan=7.1|FL=FL|FR=FR|FC=0.5*FL+0.5*FR|LFE=0.5*FL+0.5*FR|BL=FL|BR=FR|SL=FL|SR=FR",
+        "lowpass=f=80:c=LFE",
+    ]
+    # a cutoff outside the setting's range is the value the low-pass is given next
+    assert stereo_upmix_filters(2, 6, lfe_hz=10)[-1] == "lowpass=f=40:c=LFE"
+    assert stereo_upmix_filters(2, 6, lfe_hz=500)[-1] == "lowpass=f=200:c=LFE"
+    assert stereo_upmix_filters(1, 6)[0] == "pan=stereo|c0=c0|c1=c0"
 
 
 def test_channel_order_is_identity_until_alsa_is_selected() -> None:

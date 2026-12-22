@@ -52,6 +52,10 @@ from music_assistant.constants import (
     CONF_ENTRY_POWER_CONTROL_CUTS_POWER,
     CONF_ENTRY_POWER_ON_STARTUP_TIME,
     CONF_ENTRY_SAMPLE_RATES,
+    CONF_ENTRY_STEREO_UPMIX,
+    CONF_ENTRY_STEREO_UPMIX_CENTRE,
+    CONF_ENTRY_STEREO_UPMIX_LFE_HZ,
+    CONF_ENTRY_STEREO_UPMIX_SUB,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_EXPOSE_PLAYER_TO_HA,
     CONF_HIDE_IN_UI,
@@ -1347,6 +1351,10 @@ class PlayerConfigMixin:
                     ]
                     default_entries.append(surround_output_config_entry(wide))
                     default_entries.append(CONF_ENTRY_CHANNEL_ORDER)
+                    default_entries.append(CONF_ENTRY_STEREO_UPMIX)
+                    default_entries.append(CONF_ENTRY_STEREO_UPMIX_CENTRE)
+                    default_entries.append(CONF_ENTRY_STEREO_UPMIX_SUB)
+                    default_entries.append(CONF_ENTRY_STEREO_UPMIX_LFE_HZ)
                     # the play buttons sound one channel after the saved order, so a
                     # speaker that answers the wrong name is the order to change
                     if player.provider.domain == "sendspin":

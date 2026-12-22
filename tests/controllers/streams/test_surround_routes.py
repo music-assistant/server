@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from music_assistant_models.enums import MediaType
+import numpy as np
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.queue_item import QueueItem
 
@@ -21,6 +23,9 @@ from tests.controllers.streams.test_surround_playback import (
     _tones,
     _write_tones,
 )
+
+if TYPE_CHECKING:
+    from music_assistant_models.media_items import AudioFormat
 
 _WAIT = 20.0
 
@@ -176,3 +181,142 @@ async def test_surround_tones_survive_the_item_flow_and_pcm_routes(
     heard = _tones(stereo_pcm, stereo_format)
     assert heard[0] != 0
     assert heard[1] != 0
+
+
+def _rms(pcm: bytes, audio_format: AudioFormat) -> list[float]:
+    """Return the RMS of each channel."""
+    channels = audio_format.channels
+    if audio_format.content_type == ContentType.PCM_F32LE:
+        samples = np.frombuffer(pcm, dtype="<f4")
+    elif audio_format.content_type == ContentType.PCM_S16LE:
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+    else:
+        msg = f"unexpected PCM type {audio_format.content_type}"
+        raise AssertionError(msg)
+    frames = samples[: len(samples) // channels * channels].reshape(-1, channels)
+    frames = frames[int(0.05 * audio_format.sample_rate) :]
+    return [float(value) for value in np.sqrt((frames**2).mean(axis=0))]
+
+
+async def test_stereo_upmix_copies_sides_and_filters_the_subwoofer(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """
+    Upmix copies front left and front right onto the matching speakers.
+
+    Centre off leaves the centre silent. Centre on is the next start, and the
+    centre then carries the average. A 100 Hz tone at a 120 Hz cutoff is the
+    width between the default 80 Hz cutoff and a tone the low-pass lets through.
+    A 5.1 file with upmix on keeps its own channels.
+    """
+    await _load_demo_players(mass)
+    mass.config.set_protocol_value("demo_0", CONF_SURROUND_OUTPUT, "5.1")
+    player = _player_for(mass, "demo_0")
+    assert player.own_protocol is not None
+
+    stereo = tmp_path / "stereo.flac"
+    _write_tones(stereo, "stereo", (1000, 1200))
+    item = await _queue_item(mass, "demo_0", stereo, 2)
+    pcm_format = await mass.streams.audio.select_pcm_format(
+        player.own_protocol, item.streamdetails, crossfade_enabled=False
+    )
+    front_only = await _collect(
+        mass.streams.audio.get_queue_item_stream(item, pcm_format, session_id="surround-session")
+    )
+    _near(_tones(front_only, pcm_format), (1000, 1200, 0, 0, 0, 0))
+
+    mass.config.set_protocol_value("demo_0", "stereo_upmix", "all")
+    copied = await _collect(
+        mass.streams.audio.get_queue_item_stream(item, pcm_format, session_id="surround-session")
+    )
+    _near(_tones(copied, pcm_format), (1000, 1200, 0, 0, 1000, 1200))
+
+    mass.config.set_protocol_value("demo_0", "stereo_upmix_centre", "mix")
+    centred = await _collect(
+        mass.streams.audio.get_queue_item_stream(item, pcm_format, session_id="surround-session")
+    )
+    centre_rms = _rms(centred, pcm_format)
+    assert centre_rms[2] > centre_rms[0] * 0.2
+
+    bass = tmp_path / "bass.flac"
+    _write_tones(bass, "stereo", (100, 100))
+    bass_item = await _queue_item(mass, "demo_0", bass, 2)
+    mass.config.set_protocol_value("demo_0", "stereo_upmix_lfe_hz", 80)
+    at_80 = _rms(
+        await _collect(
+            mass.streams.audio.get_queue_item_stream(
+                bass_item, pcm_format, session_id="surround-session"
+            )
+        ),
+        pcm_format,
+    )
+    mass.config.set_protocol_value("demo_0", "stereo_upmix_lfe_hz", 120)
+    at_120 = _rms(
+        await _collect(
+            mass.streams.audio.get_queue_item_stream(
+                bass_item, pcm_format, session_id="surround-session"
+            )
+        ),
+        pcm_format,
+    )
+    assert at_120[3] > at_80[3]
+
+    surround = tmp_path / "surround.flac"
+    _write_tones(surround, "5.1", _SURROUND_TONES)
+    wide = await _queue_item(mass, "demo_0", surround, 6)
+    wide_pcm = await _collect(
+        mass.streams.audio.get_queue_item_stream(wide, pcm_format, session_id="surround-session")
+    )
+    _near(_tones(wide_pcm, pcm_format), _SURROUND_TONES)
+
+    mass.config.set_protocol_value("demo_0", "stereo_upmix_sub", "off")
+    silent_sub = await _collect(
+        mass.streams.audio.get_queue_item_stream(
+            bass_item, pcm_format, session_id="surround-session"
+        )
+    )
+    assert _tones(silent_sub, pcm_format)[3] == 0
+
+
+async def test_a_surround_player_offers_the_upmix_settings(
+    mass: MusicAssistant,
+) -> None:
+    """
+    The player form lists the upmix level, the centre and the subwoofer.
+
+    Front speakers only is the comfortable default. All speakers is the next
+    start, and that is the value the centre and subwoofer settings depend on.
+    """
+    await _load_demo_players(mass)
+    player = _player_for(mass, "demo_0")
+    entries = {
+        entry.key: entry for entry in await mass.config.get_player_config_entries(player.player_id)
+    }
+    level = next(entry for key, entry in entries.items() if key.endswith("stereo_upmix"))
+    centre = next(entry for key, entry in entries.items() if key.endswith("stereo_upmix_centre"))
+    sub = next(entry for key, entry in entries.items() if key.endswith("stereo_upmix_sub"))
+    cutoff = next(entry for key, entry in entries.items() if key.endswith("stereo_upmix_lfe_hz"))
+    assert [option.value for option in level.options] == ["front", "all"]
+    assert level.default_value == "front"
+    assert centre.depends_on == level.key
+    assert centre.depends_on_value == "all"
+    assert [option.value for option in centre.options] == ["off", "mix"]
+    assert sub.depends_on == level.key
+    assert sub.depends_on_value == "all"
+    assert [option.value for option in sub.options] == ["off", "lowpass"]
+    assert cutoff.depends_on == level.key
+    assert cutoff.depends_on_value == "all"
+    assert cutoff.range == (40, 200)
+
+    stereo = _player_for(mass, "demo_1")
+    stereo_keys = {
+        entry.key for entry in await mass.config.get_player_config_entries(stereo.player_id)
+    }
+    assert not any(key.endswith("stereo_upmix") for key in stereo_keys)
+
+    mass.config.set_protocol_value("demo_1", CONF_SURROUND_OUTPUT, "5.1")
+    stored_keys = {
+        entry.key for entry in await mass.config.get_player_config_entries(stereo.player_id)
+    }
+    assert any(key.endswith("stereo_upmix") for key in stored_keys)
+    assert any(key.endswith("stereo_upmix_sub") for key in stored_keys)

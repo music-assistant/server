@@ -22,6 +22,7 @@ from music_assistant_models.enums import ConfigEntryType
 from music_assistant.constants import (
     CHANNEL_ORDER_ALSA,
     CONF_SURROUND_OUTPUT,
+    STEREO_UPMIX_LFE_HZ_RANGE,
     SURROUND_OFF,
 )
 
@@ -199,6 +200,53 @@ def conform_filter(input_channels: int, output_channels: int) -> str | None:
     if input_channels == 1:
         return f"pan=stereo|c0=c0|c1=c0,aresample=ochl={layout}:rematrix_maxval=1"
     return f"aresample=ochl={layout}:rematrix_maxval=1"
+
+
+def stereo_upmix_filters(
+    input_channels: int,
+    output_channels: int,
+    *,
+    centre: bool = False,
+    lfe: bool = True,
+    lfe_hz: int = 80,
+) -> list[str]:
+    """
+    Return the filters that place a mono or stereo source in a surround layout.
+
+    Left speakers copy front left and right speakers copy front right. The
+    centre, when asked for, is the average of left and right. The subwoofer,
+    when asked for, takes that same average through a low-pass. A source of
+    three or more channels, and an output of stereo or mono, get no filters.
+
+    :param input_channels: Channel count of the source being read.
+    :param output_channels: Channel count of the surround layout.
+    :param centre: Mix left and right onto the centre channel.
+    :param lfe: Send the low-passed average of left and right to the subwoofer.
+    :param lfe_hz: Low-pass cutoff of the subwoofer, in hertz.
+    """
+    layout = FFMPEG_LAYOUT.get(output_channels)
+    names = FLAC_CHANNEL_NAMES.get(output_channels)
+    if layout is None or names is None or input_channels < 1 or input_channels > STEREO_CHANNELS:
+        return []
+    filters: list[str] = []
+    if input_channels == 1:
+        # a mono pan names the one channel FC, which the layout pan below does not read
+        filters.append("pan=stereo|c0=c0|c1=c0")
+    parts: list[str] = []
+    for name in names:
+        if name in ("FL", "BL", "SL"):
+            parts.append(f"{name}=FL")
+        elif name in ("FR", "BR", "SR"):
+            parts.append(f"{name}=FR")
+        elif name == "FC":
+            parts.append("FC=0.5*FL+0.5*FR" if centre else "FC=0*FL")
+        elif name == "LFE":
+            parts.append("LFE=0.5*FL+0.5*FR" if lfe else "LFE=0*FL")
+    filters.append(f"pan={layout}|" + "|".join(parts))
+    if lfe and "LFE" in names:
+        cutoff = min(max(int(lfe_hz), STEREO_UPMIX_LFE_HZ_RANGE[0]), STEREO_UPMIX_LFE_HZ_RANGE[1])
+        filters.append(f"lowpass=f={cutoff}:c=LFE")
+    return filters
 
 
 def channel_order_filter(channels: int, order: str) -> str | None:
