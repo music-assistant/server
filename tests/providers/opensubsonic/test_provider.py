@@ -16,6 +16,7 @@ from libopensonic.media import PodcastChannel
 from music_assistant_models.enums import ContentType, ImageType, MediaType, StreamType
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError, MusicAssistantError
 
+from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.providers.opensubsonic.parsers import EP_CHAN_SEP
 from music_assistant.providers.opensubsonic.sonic_provider import CONF_BASE_URL, OpenSonicProvider
 
@@ -255,7 +256,7 @@ async def test_get_library_radios_returns_parsed_radios(provider: OpenSonicProvi
     provider.conn = Mock()
     provider.conn.get_internet_radio_stations = AsyncMock(return_value=[radio_station])
 
-    radios = [radio async for radio in provider.get_library_radios()]
+    radios = await collect_cooperatively(provider.get_library_radios())
 
     assert len(radios) == 1
     assert radios[0].item_id == "radio-1"
@@ -533,15 +534,17 @@ async def test_library_requests_use_music_folder(provider: OpenSonicProvider) ->
     """Library listing requests include the configured music folder."""
     provider._music_folder_id = 1
     provider.conn = Mock()
+    provider.conn.get_artists = AsyncMock(return_value=Mock(index=[]))
     provider.conn.get_indexes = AsyncMock(return_value=Mock(index=[]))
     provider.conn.get_album_list2 = AsyncMock(return_value=[])
     provider.conn.search3 = AsyncMock(return_value=Mock(song=[]))
 
-    [artist async for artist in provider.get_library_artists()]
-    [album async for album in provider.get_library_albums()]
-    [track async for track in provider.get_library_tracks()]
+    await collect_cooperatively(provider.get_library_artists())
+    await collect_cooperatively(provider.get_library_albums())
+    await collect_cooperatively(provider.get_library_tracks())
 
-    provider.conn.get_indexes.assert_awaited_once_with(music_folder_id=1)
+    provider.conn.get_artists.assert_awaited_once_with(music_folder_id="1")
+    provider.conn.get_indexes.assert_not_awaited()
     provider.conn.get_album_list2.assert_awaited_once_with(
         ltype="alphabeticalByArtist",
         size=provider._pagination_size,
@@ -556,6 +559,22 @@ async def test_library_requests_use_music_folder(provider: OpenSonicProvider) ->
         song_count=provider._pagination_size,
         music_folder_id=1,
     )
+
+
+@pytest.mark.asyncio
+async def test_library_artists_without_music_folder_use_indexes(
+    provider: OpenSonicProvider,
+) -> None:
+    """The default artist listing keeps using the folder-browsing API."""
+    provider._music_folder_id = None
+    provider.conn = Mock()
+    provider.conn.get_indexes = AsyncMock(return_value=Mock(index=[]))
+    provider.conn.get_artists = AsyncMock(return_value=Mock(index=[]))
+
+    await collect_cooperatively(provider.get_library_artists())
+
+    provider.conn.get_indexes.assert_awaited_once_with()
+    provider.conn.get_artists.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -613,7 +632,7 @@ async def test_get_library_tracks_avoids_per_track_lyrics_fetch(
         _parse_track_stub,
     )
 
-    result = [track async for track in provider.get_library_tracks()]
+    result = await collect_cooperatively(provider.get_library_tracks())
 
     assert len(result) == 3
     assert provider.conn.search3.await_count == 2
@@ -658,7 +677,7 @@ async def test_podcast_episodes_positioned_by_publish_date(provider: OpenSonicPr
     provider.conn = Mock()
     provider.conn.get_podcasts = AsyncMock(return_value=[channel])
 
-    episodes = [ep async for ep in provider.get_podcast_episodes("chan-1")]
+    episodes = await collect_cooperatively(provider.get_podcast_episodes("chan-1"))
 
     # the fixture lists newest-first, so the positions run the other way
     positions = {ep.item_id.split(EP_CHAN_SEP)[1]: ep.position for ep in episodes}

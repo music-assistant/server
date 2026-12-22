@@ -26,7 +26,7 @@
     },
     "music_folder_id": {
       "label": "Music Folder ID",
-      "description": "Only include music from this Subsonic music folder or library. Leave empty to include all music."
+      "description": "Limit library sync, search, and the starred, newest, and most-played rows to this folder. Playlists, artist albums, top tracks, and similar tracks are not filtered."
     },
     "enable_podcasts": {
       "label": "Enable Podcasts",
