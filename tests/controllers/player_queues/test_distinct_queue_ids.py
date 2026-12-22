@@ -1,7 +1,7 @@
 """
-Tests for the ``--distinct-queue-ids`` test mode itself: its switch and its two detectors.
+Tests for the two detectors that watch where queue and player ids end up.
 
-They run without the option, on stand-ins, so the mode is checked in every run.
+They run on stand-ins, with hits of their own, apart from the detectors of the test session.
 """
 
 from __future__ import annotations
@@ -109,17 +109,8 @@ def test_an_id_that_is_no_player_or_no_queue_comes_back_as_it_is() -> None:
     assert players.queue_id_for_source("p1", "mq_fedcba9876543210") == "mq_fedcba9876543210"
 
 
-def test_a_hand_built_queue_gets_an_id_of_its_own_in_the_mode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """bind_queue_id gives a stand-in's player a new queue id while the switch is on, else none."""
-    monkeypatch.setattr(PlayerQueuesController, "_mint_queue_ids", False)
-    queues = MagicMock()
-    use_queue_id_binding(queues)
-    assert bind_queue_id(queues, "p1") == "p1"
-    assert queues.queue_id_for("p1") == "p1"
-
-    monkeypatch.setattr(PlayerQueuesController, "_mint_queue_ids", True)
+def test_a_hand_built_queue_gets_an_id_of_its_own() -> None:
+    """bind_queue_id gives a stand-in's player a queue id of its own, the same one each time."""
     queues = MagicMock()
     use_queue_id_binding(queues)
     queue_id = bind_queue_id(queues, "p1")
@@ -130,10 +121,10 @@ def test_a_hand_built_queue_gets_an_id_of_its_own_in_the_mode(
     assert bind_queue_id(queues, "p1") == queue_id
 
 
-def test_the_plugin_turns_the_switch_on_until_it_is_unconfigured() -> None:
-    """The mode turns the switch on and puts its detectors on the classes, and takes all off."""
+def test_the_plugin_puts_its_detectors_on_the_classes_until_it_is_unconfigured() -> None:
+    """The plugin puts its detectors on the classes, and takes them off again."""
     patched = {
-        PlayerQueuesController: ("_mint_queue_ids", "__init__"),
+        PlayerQueuesController: ("__init__",),
         PlayerController: ("holds_player_lock", "_players", "_player_command_locks"),
     }
     originals = {
@@ -146,7 +137,10 @@ def test_the_plugin_turns_the_switch_on_until_it_is_unconfigured() -> None:
 
     plugin.pytest_configure(MagicMock())
     try:
-        assert PlayerQueuesController._mint_queue_ids is True
+        assert all(
+            getattr(owner, name, None) is not original
+            for (owner, name), original in originals.items()
+        )
     finally:
         plugin.pytest_unconfigure(MagicMock())
 

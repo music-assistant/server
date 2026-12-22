@@ -192,8 +192,15 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         """
         Handle SELECT SOURCE command on given player.
 
+        A source that names the queue of another player, by the id of that player or of its
+        queue, moves that queue to this player first, as transfer_queue does: its music plays on
+        here when it played there, and the other player is left with an empty queue. The player
+        then has its own queue, which holds that music now, as its source.
+
         :param player_id: player_id of the player to handle the command.
         :param source: The ID of the source that needs to be activated/selected.
+        :raises InsufficientPermissions: When the source belongs to a player the user may not use.
+        :raises QueueEmpty: When the queue of the other player has no items.
         """
         if source is None:
             source = player_id  # default to MA queue source
@@ -206,12 +213,16 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             source_name = self.get_audio_source_name(entry, player.player_id)
             msg = f"No access to the player that {source_name} belongs to"
             raise InsufficientPermissions(msg)
-        is_queue = (
-            self.mass.player_queues.get(
-                self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
-            )
-            is not None
+        named_queue = self.mass.player_queues.get(
+            self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
         )
+        own_queue_id = self.mass.player_queues.queue_id_for(player_id)
+        if named_queue is not None and named_queue.queue_id != own_queue_id:
+            # the move locks both players itself, and powers this one on for music that
+            # plays on: it goes before both below
+            await self.mass.player_queues.transfer_queue(named_queue.queue_id, own_queue_id)
+            source = player_id
+        is_queue = named_queue is not None
         if not is_queue:
             # a source that plays takes the place of a step (next, previous) that has not
             # played yet within the queue the player plays
@@ -720,6 +731,8 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         """
         # default to MA queue source, which can also be named by a legacy id of its player
         source = player_id if source is None else self.resolve_player_id(source)
+        # a queue named by the id of its player is held as active source by its own id
+        queue_source = self.mass.player_queues.queue_id_for(source)
         player = self._get_reachable_player(player_id)
         # check if player is already playing and source is different
         # in that case we need to stop the player first
@@ -732,7 +745,7 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             and own_protocol.role == ProtocolRole.VIRTUAL
             and any(x.id == source for x in own_protocol.source_list)
         )
-        if prev_source and source != prev_source and not handed_over:
+        if prev_source and prev_source not in (source, queue_source) and not handed_over:
             with suppress(PlayerCommandFailed, RuntimeError):
                 # just try to stop (regardless of state) and let it settle, so the
                 # new source does not race the teardown. A player that already
@@ -753,8 +766,8 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         await self._release_audio_source(player_id)
         # check if source is a mass queue
         # this can be used to restore the queue after a source switch
-        if self.mass.player_queues.get(self.mass.player_queues.queue_id_for(source)):
-            player.set_active_mass_source(source)
+        if self.mass.player_queues.get(queue_source):
+            player.set_active_mass_source(queue_source)
             return
         # A plugin's instance_id as the source plays its only AudioSource via
         # player_queues.play_media, for clients, scripts and HA automations that

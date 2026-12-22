@@ -57,6 +57,8 @@ every scenario test once and that every test it names exists.
 - [A pause, a stop and the end of a queue](#a-pause-a-stop-and-the-end-of-a-queue) (PAUSE)
 - [A pause on a player that can not pause](#a-pause-on-a-player-that-can-not-pause) (PAUSE)
 - [A live source that pauses](#a-live-source-that-pauses) (SOURCE)
+- [A player's own queue as its source](#a-players-own-queue-as-its-source) (SOURCE)
+- [Moving music to another player](#moving-music-to-another-player) (MOVE)
 
 ## A device appears
 
@@ -910,7 +912,8 @@ too.
 An AirPlay receiver that reports only the address of its host joined the Kitchen speaker's
 player. The user takes it off: it gets a new player, Studio, available with its AirPlay output,
 and clients are told about it and its queue. Kitchen keeps its id, name and own output, and an
-output choice that named the receiver falls back to its default. Found again, also after a
+output choice that named the receiver falls back to its default. Kitchen also keeps its queue with
+what is in it, and Studio starts with an empty queue of its own. Found again, also after a
 restart, the receiver goes to its new player. When the user merges the two players, the receiver
 is back on Kitchen.
 
@@ -918,6 +921,7 @@ is back on Kitchen.
   shairport-sync next to Squeezelite.
 - Proven by:
   - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_gets_a_player_of_its_own`
+  - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_leaves_the_queue_with_its_player`
   - `tests/controllers/players/test_unlink.py::test_unlinked_protocol_stays_on_its_player`
   - `tests/controllers/players/test_unlink.py::test_unlink_then_merge_back_puts_the_protocol_back`
 
@@ -1024,6 +1028,17 @@ multi-channel player, also while its device is away, and it is stored as one.
 
 - End-to-end: **no**: the lab has no settings of an older version.
 - Proven by: `test_lifecycle.py::test_a_player_stored_as_a_stereo_pair_is_a_multi_channel_player`
+
+### RESTART-10 · After an upgrade each player finds its own queue and queue settings
+
+The Kitchen and Bedroom speakers each had a queue on an older version: its items, the item that
+played, its repeat mode and its queue settings. After the upgrade each player has all of that
+again once it registers, and nothing of one player's queue goes to the other.
+
+- End-to-end: **no**: the lab has no settings of an older version.
+- Proven by:
+  - `tests/controllers/player_queues/test_queue_ids.py::test_the_saved_queue_and_settings_of_a_player_move_to_its_queue_id`
+  - `tests/controllers/player_queues/test_queue_ids.py::test_after_an_upgrade_each_player_finds_its_own_saved_queue_and_settings`
 
 ## Removing and disabling
 
@@ -1282,11 +1297,15 @@ disconnects: the player stays shown and exposed, also after a restart, and is st
 
 The user switches on an AI radio DJ for the queue of a browser player that has not played yet.
 The browser disconnects: the player stays, unavailable, and is not removed. When the browser
-connects again the queue still has its DJ. Switching the DJ off again does not undo that.
+connects again the queue still has its DJ. Switching the DJ off again does not undo that. A
+browser that connects again after an upgrade keeps the DJ it had, also when the AI radio started
+before it connected.
 
 - End-to-end: **possible with** a Sendspin client that connects as a browser player and the AI
   radio plugin.
-- Proven by: `tests/providers/ai_radio/test_queue_dj_player_lifecycle.py::test_a_dj_keeps_a_browser_player_whose_client_disconnects`
+- Proven by:
+  - `tests/providers/ai_radio/test_queue_dj_player_lifecycle.py::test_a_dj_keeps_a_browser_player_whose_client_disconnects`
+  - `tests/providers/ai_radio/test_queue_dj_player_lifecycle.py::test_a_dj_stored_under_the_id_of_a_player_moves_to_its_queue_when_that_registers`
 
 ### WEB-12 · A browser player that played stays listed, unavailable, while its browser is away
 
@@ -1321,7 +1340,7 @@ stay: when the browser connects again, its queue has Smart Shuffle on.
 
 An older version stored a browser player the user never changed, and the queue it played. After
 the upgrade it is no player and the settings do not list it, but its queue is still saved. When
-the browser connects, its player has that queue under the same id, and when the browser
+the browser connects, it is a player under the same id, with that queue, and when the browser
 disconnects again, the player stays, unavailable.
 
 - End-to-end: **no**: the lab has no settings of an older version.
@@ -1529,8 +1548,9 @@ group's queue as its source, also long after the 5 s.
 
 ### KEEP-3 · A source chosen after the stop is kept
 
-A second after the Den speaker stops, the user selects the queue of the Kitchen player as its
-source. It is still the source after the 5 s have passed.
+A second after the Den speaker stops, the user selects the paused queue of the Kitchen player as
+its source, which moves it to Den (MOVE-15). Den names its own queue, which holds the Kitchen's
+music now, as its source at once, and it is still the source after the 5 s have passed.
 
 - End-to-end: **possible with** a source read at margins well inside the 5 s.
 - Proven by: `test_player_memory.py::test_a_source_selected_while_stopped_is_kept`
@@ -1612,26 +1632,69 @@ as that of Den, which is online.
   - `test_grouping.py::test_an_offline_member_is_removed_from_a_group_player`
   - `test_grouping.py::test_an_offline_member_of_a_fixed_group_is_refused_as_an_online_one`
 
-### GROUP-7 · Ungrouping an idle leader dissolves its group
+### GROUP-7 · Ungrouping or powering off an idle leader dissolves its group
 
 Kitchen leads Office and plays nothing. The user ungroups Kitchen: all its members are let go,
-and Kitchen lists no members.
+and Kitchen lists no members. The same goes for a Kitchen whose queue was stopped halfway into a
+track, and for a Kitchen that is powered off or reports itself off: each speaker stands alone with
+its own queue. Only a leader taken out in the member list keeps the others together (GROUP-84).
 
 - End-to-end: **yes**. Ungroup the leader of an idle two-player group.
-- Proven by: `test_grouping.py::test_ungrouping_an_idle_leader_dissolves_its_group`
+- Proven by:
+  - `test_grouping.py::test_ungrouping_an_idle_leader_dissolves_its_group`
+  - `test_grouping.py::test_a_stopped_leader_that_is_ungrouped_or_powered_off_dissolves_its_group`
 
 ### GROUP-8 · A playing leader that leaves hands its group to a member
 
-Kitchen leads Office and Den and plays its queue. The user ungroups Kitchen: Kitchen's queue
-moves to Office, which plays it as its own queue and leads Den. Kitchen's queue is empty, and
-Kitchen is no longer part of the group. Den follows Office the same way when it is an AirPlay
-speaker that plays through a Sendspin bridge.
+Kitchen leads Office and Den and plays its queue. The user ungroups Kitchen, or unchecks it in
+the member list of the group: Kitchen's queue moves to Office, which plays it as its own queue
+and leads Den. Kitchen's queue is empty, and Kitchen is no longer part of the group. Den follows
+Office the same way when it is an AirPlay speaker that plays through a Sendspin bridge.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
 - Proven by:
   - `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
+  - `test_grouping.py::test_a_leader_taken_out_in_the_member_list_hands_its_playing_queue_to_a_member`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_follows_the_new_leader`
+
+### GROUP-84 · A leader taken out in the member list hands its stopped queue to a member
+
+Kitchen leads Office and Den, its queue stopped halfway into a track. Office still holds a track
+in a queue of its own from before it joined. The user unchecks Kitchen in the member list of the
+group: Office takes Kitchen's queue, stopped at the same place, and leads Den. Nothing plays.
+Kitchen stands alone with the queue Office had, emptied. Of a group of two, Office stands alone
+with Kitchen's queue.
+
+- End-to-end: **yes**. Stop the leader of a two-player group, then take it out with
+  `players/cmd/set_members`; a group of three needs a third player of one kind.
+- Proven by:
+  `test_grouping.py::test_a_leader_taken_out_in_the_member_list_hands_its_stopped_queue_to_a_member`
+
+### GROUP-85 · A leader with an empty queue taken out in the member list leaves the rest grouped
+
+Kitchen leads Office and Den, and its queue has no items. Office still holds a track in a queue
+of its own from before it joined. The user unchecks Kitchen in the member list of the group:
+Office leads Den and shows its own queue with that track. Nothing moves and nothing plays.
+Kitchen stands alone with its empty queue. Of a group of two, Office stands alone with its own
+queue, as when the group dissolves.
+
+- End-to-end: **possible with** a third player of one kind. Clear the leader's queue, then take
+  it out with `players/cmd/set_members`.
+- Proven by:
+  `test_grouping.py::test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped`
+
+### GROUP-86 · A member taken out together with its leader leaves it too
+
+Kitchen leads Office and Den. One command takes both Kitchen and Den out of the group: Office
+takes the group over as it does when Kitchen leaves alone (its playing queue plays on at Office,
+its stopped queue moves there stopped, with an empty queue nothing moves), and Den leaves Kitchen.
+All three stand alone.
+
+- End-to-end: **possible with** a third player of one kind. Take the leader and a member out in
+  one `players/cmd/set_members`.
+- Proven by:
+  `test_grouping.py::test_a_member_taken_out_together_with_its_leader_leaves_it_too`
 
 ### GROUP-9 · Speakers of two makes group over an audio protocol they share
 
@@ -1734,7 +1797,8 @@ Den has a Cast and a DLNA receiver and no protocol of its own. The Cast group Do
 speaker group the Cast devices form themselves, plays on Den's Cast receiver. Den shows that it
 plays, and later that it is paused, at the position of Downstairs, as clients and Home Assistant
 read it. A group Music Assistant forms of the same member, which takes its state from its
-members, leaves Den with its own state.
+members, leaves Den with its own state. Either way clients see Downstairs as Den's source, by the
+id of Downstairs.
 
 - End-to-end: **possible with** a Cast group that holds a Cast receiver of another brand.
 - Proven by: `test_grouping.py::test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays`
@@ -1748,9 +1812,18 @@ it plays.
 
 The user creates the sync group Downstairs of Kitchen and Office and plays it. Kitchen leads,
 Office follows Kitchen, Kitchen shows Downstairs as the group it plays for, and Downstairs plays.
+Clients see both members play the queue of Downstairs, by the id of Downstairs.
 
 - End-to-end: **yes**. A sync group of two Squeezelite players.
 - Proven by: `test_grouping.py::test_a_sync_group_groups_its_members_on_a_leader_when_it_plays`
+
+### GROUP-87 · A playing sync group streams with the DSP settings of its leader
+
+Downstairs plays with Kitchen leading. The server takes the DSP settings of Downstairs to be those
+of Kitchen, which its stream plays with, and those of Office to be its own.
+
+- End-to-end: **no**: no client sees which DSP settings the server looks up for a group.
+- Proven by: `test_grouping.py::test_a_playing_sync_group_streams_with_the_dsp_config_of_its_leader`
 
 ### GROUP-14 · A player added to a playing sync group joins its leader
 
@@ -2159,10 +2232,11 @@ is in no group and switched off, refuses a next, a previous and a seek.
 ### GROUP-42 · A source that is selected on a group switches a member on only when it plays
 
 Den's plug is switched off, and Downstairs plays on Kitchen and Office or is idle. The user
-selects the queue of Downstairs, or the queue of Bedroom, as its source: that starts nothing, so
-Den's plug stays off and nothing waits. The user selects a live source of a plugin on Downstairs,
-or plays it on the queue of Downstairs: that starts Downstairs, so Den's plug is switched on, the
-command waits, and the source plays on all three once Den has started up.
+selects the queue of Downstairs, or the paused queue of Bedroom, which moves to Downstairs
+(MOVE-15), as its source: neither starts anything, so Den's plug stays off and nothing waits. The
+user selects a live source of a plugin on Downstairs, or plays it on the queue of Downstairs: that
+starts Downstairs, so Den's plug is switched on, the command waits, and the source plays on all
+three once Den has started up.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse, and a
   plugin with a live source.
@@ -2893,6 +2967,22 @@ and the server no longer holds it for a queue that a command halted.
   queue.
 - Proven by: `test_stopped_queue.py::test_a_queue_whose_content_went_is_not_one_a_command_halted`
 
+### PAUSE-25 · A track added to an emptied queue plays from its start
+
+A speaker with a pause of its own is 5 s into a track of its queue: it plays, is paused or is
+stopped. The queue is cleared, or moved to the Hall speaker without playing it there. A track is
+added to the empty queue and played: it plays from its start, not from 5 s. The same goes when
+the speaker takes a second to stop after the clear and reports its place in the cleared stream
+meanwhile, when another command holds the speaker for a second as the queue is cleared, and for
+an empty queue that a restart brings back with the position of a track it no longer holds.
+
+- End-to-end: **possible with** a check of the lab that clears a queue 5 s into a track, adds a
+  track to it and plays it.
+- Proven by:
+  - `test_stopped_queue.py::test_a_track_added_to_an_emptied_queue_plays_from_its_start`
+  - `test_stopped_queue.py::test_a_track_added_to_a_queue_cleared_while_it_played_plays_from_its_start`
+  - `test_stopped_queue.py::test_a_track_added_to_an_empty_queue_that_kept_a_position_plays_from_its_start`
+
 ### PAUSE-13 · A queue that played out on a speaker that stays busy keeps its place
 
 The Kitchen speaker plays the last track of its queue out while a command holds the speaker,
@@ -3155,3 +3245,224 @@ speakers are idle and free again; a stop also ends the session of Spotify.
   - `test_paused_live_source.py::test_a_paused_sync_group_lets_its_speakers_go_at_the_pause_timeout`
   - `test_paused_live_source.py::test_a_stop_of_a_paused_sync_group_lets_the_source_go`
   - `test_paused_live_source.py::test_a_sync_group_whose_source_ends_while_paused_goes_idle`
+
+## A player's own queue as its source
+
+Every player has a queue of its own, which is its source whenever nothing else is. Clients name
+that queue by the id of its player, as the player's source list does, while the player holds it by
+the id of the queue. A command that names the queue the way a client does reaches it. In the
+examples the Den speaker plays its own queue.
+
+### SOURCE-8 · A player that is handed the queue it plays keeps playing
+
+A client selects the own queue of the Den speaker as its source while the speaker plays it, by the
+id of the player or without naming a source. The speaker is not stopped and plays on from its
+queue. Clients see that queue as Den's source by the id of Den, as Den's source list names it.
+
+- End-to-end: **yes**.
+- Proven by: `test_own_queue_source.py::test_a_player_that_is_handed_its_own_queue_again_plays_on`
+
+### SOURCE-9 · The own queue selected again after an app took over is the one the player follows
+
+An app on the Den speaker takes it over from its queue, and a client selects the own queue again,
+by the id of the player or without naming a source. The player has its own queue as its source
+again, and the queue follows the player.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own.
+- Proven by:
+  `test_own_queue_source.py::test_a_player_that_selects_its_queue_back_holds_it_by_the_queue_id`
+
+### SOURCE-10 · A resume that names the own queue the way a client does plays the queue
+
+The queue of the Den speaker is stopped and a client resumes it by the id of the player. Or an app
+took the speaker over, and a client resumes it with the media it was shown for the player, which
+names the queue by the id of the player and has no playback session of its own to stream from.
+Either way the queue resumes on the speaker and is its source again.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own, for the
+  resume with the media.
+- Proven by:
+  - `test_own_queue_source.py::test_a_resume_of_the_queue_by_the_player_id_plays_the_queue`
+  - `test_own_queue_source.py::test_media_a_client_hands_back_plays_as_the_queue_it_came_from`
+
+### SOURCE-11 · Shuffle and repeat for the own queue reach it while it is the source
+
+A client turns shuffle or repeat on for the source of the Den speaker and names its own queue by
+the id of the player: the queue shuffles or repeats. Once an app on the speaker has taken it over,
+the command is refused because that source no longer plays there, and the queue is left as it was.
+
+- End-to-end: **possible with** a speaker in the lab with a streaming app of its own, for the
+  refusal.
+- Proven by:
+  - `test_own_queue_source.py::test_a_queue_command_aimed_at_the_queue_by_the_player_id_reaches_it`
+  - `test_own_queue_source.py::test_a_queue_command_aimed_at_a_queue_that_lost_the_player_is_refused`
+
+## Moving music to another player
+
+A move of the music of one player to another swaps the queues of the two players: the player the
+music moves to holds the queue that plays it, with its items, position and play settings, and the
+player it came from holds the other player's queue, emptied. Each player keeps its name, its
+queue settings and the repeat, shuffle, Autoplay and crossfade it showed. In the examples the
+music of the Den speaker moves to Kitchen.
+
+### MOVE-1 · A move swaps the queues of the two players
+
+Den plays with repeat on and its own Autoplay setting; a browser player that has no stored
+settings had shuffle on. The music of Den moves to the browser player, which plays it with
+repeat on and shuffle off, while Den is stopped, with an empty queue, and still shows repeat on.
+Den keeps its Autoplay setting and the browser player has none. After a restart and a new
+connection of the browser, each player holds the queue it held before, with its content.
+
+- End-to-end: **possible with** a browser player connected to the lab's server.
+- Proven by: `test_queue_move.py::test_a_move_swaps_the_queues_of_the_two_players`
+
+### MOVE-2 · A second move of the same music finds the queue the first one emptied
+
+Den takes 40 s to stop for a move of its music to Kitchen. A second move of Den's music, to
+Kitchen again or to Office, sent meanwhile, waits for the first one. It then finds Den's emptied
+queue and fails as there is nothing to move. Kitchen plays the music, and Office plays nothing.
+
+- End-to-end: **no**: it needs a device that takes that long over a stop.
+- Proven by: `test_queue_move.py::test_a_second_move_of_the_same_music_finds_the_queue_the_first_one_emptied`
+
+### MOVE-3 · A step on a stopped player plays nowhere once its music moved away
+
+Den is stopped with two tracks. A Next on Den shows the second track and would play it after a
+second, but within that second Den's music moves to Kitchen. Kitchen holds the queue on the second
+track and stays stopped, and what the Kitchen speaker reports afterwards reaches its queue.
+
+- End-to-end: **yes**. Send the move right behind the Next.
+- Proven by: `test_queue_move.py::test_a_step_on_a_stopped_player_does_not_play_on_the_player_its_queue_moved_to`
+
+### MOVE-4 · What Autoplay still looked for on the target does not land on the source
+
+Kitchen plays a track of its own and Autoplay looks for what follows it, which takes a while.
+Meanwhile Den's music moves to Kitchen. The tracks Autoplay finds afterwards are not added to the
+queue Den holds now, which stays empty.
+
+- End-to-end: **no**: it needs an Autoplay lookup that takes long.
+- Proven by: `test_queue_move.py::test_a_refill_of_the_target_that_ends_after_the_move_adds_nothing_to_the_source`
+
+### MOVE-5 · A move ends the playback of a source that stopped by itself
+
+The Den speaker stops by itself, without a stop from the server, and its music moves to Kitchen.
+The audio of that playback is released, and the queue arrives at Kitchen without it.
+
+- End-to-end: **possible with** a speaker in the lab that can be stopped at the device.
+- Proven by: `test_queue_move.py::test_a_move_ends_the_playback_of_a_source_that_went_idle_by_itself`
+
+### MOVE-6 · The stop of the source shows on the source only
+
+Den plays for 30 s and its music moves to Kitchen without playing there. The Den speaker reports
+its stop at once, or only after the move. Either way Kitchen holds the moved queue, stopped at
+30 s, and does not show Den's playback, also while Den still reports that it plays; Den holds an
+empty queue.
+
+- End-to-end: **possible with** a speaker that reports its stop only after it was told to stop,
+  for the late report.
+- Proven by: `test_queue_move.py::test_the_stop_of_the_source_shows_on_the_source_only`
+
+### MOVE-7 · Music added to the emptied queue starts from its beginning
+
+Kitchen played a track of its own for 30 s and was stopped. Den's music moves to Kitchen, so Den
+holds Kitchen's queue, emptied. A track added to it and played starts at 0 s, and Autoplay has
+nothing of Kitchen's track to follow up on.
+
+- End-to-end: **yes**.
+- Proven by: `test_queue_move.py::test_music_added_to_the_emptied_queue_starts_from_its_beginning`
+
+### MOVE-8 · A listener sees both queues complete from the first event of a move
+
+Den plays with repeat on, and Kitchen had shuffle on. A listener inside the server reads both
+players' queues at every queue event. At the first event that shows the swap, both queues already
+hold their final content, current track, repeat, shuffle and name, and the last item a client can
+no longer move.
+
+- End-to-end: **no**: it reads the server from the inside, at each event.
+- Proven by: `test_queue_move.py::test_a_listener_sees_both_queues_complete_at_the_first_event_of_a_move`
+
+### MOVE-9 · Each player names its own queue as its source after a move
+
+Den played its queue, and its music moves to Kitchen. Right after the move, Den names the queue it
+holds now as its source, not the queue that moved, and Kitchen names the moved queue. Clients see
+each source by the id of its player.
+
+- End-to-end: **yes**.
+- Proven by: `test_queue_move.py::test_each_player_names_its_own_queue_as_its_source_after_a_move`
+
+### MOVE-10 · A restart for the DSP of the source does not start the music on the target
+
+Den leads Kitchen in a group and has DSP on, on speakers that can not apply DSP to a group. Den's
+music moves to Kitchen, which leaves Den on its own, so Den applies its DSP anew and would restart
+what it plays. That restart leaves the music that moved to Kitchen alone: Kitchen stays stopped
+when the move asked for no start, and plays the music once when it did.
+
+- End-to-end: **possible with** two speakers in the lab that group and can not apply DSP to a
+  group.
+- Proven by: `test_queue_move.py::test_a_restart_for_the_dsp_of_the_leader_does_not_start_the_music_moved_to_its_follower`
+
+### MOVE-11 · A play on a former member of a moved group does not play on the target
+
+Kitchen and Office play the music of a universal group, which moves to Den. Kitchen and Office
+stop and are on their own. For a few seconds after a stop a player still names the queue it
+played; a play on Kitchen within that time does not start Den again, but finds Kitchen's own queue
+empty.
+
+- End-to-end: **yes**. Send the play within five seconds of the move.
+- Proven by: `test_queue_move.py::test_a_play_on_a_former_member_of_a_moved_group_does_not_play_on_the_target`
+
+### MOVE-12 · A target that plays a live source during a move plays the moved music after it
+
+Kitchen plays a live source of a plugin while Den's paused music moves to it. The move starts
+nothing, so the live source plays on. Right after the live source ended, a play on Kitchen resumes
+the moved music where Den paused it, not the queue Kitchen held before the move.
+
+- End-to-end: **possible with** a plugin source (such as Spotify Connect) in the lab.
+- Proven by: `test_queue_move.py::test_a_target_that_plays_a_live_source_during_a_move_plays_the_moved_music_after_it`
+
+### MOVE-13 · Music found for a queue that played to its end does not start where it moved to
+
+Den played its last track to its end with Autoplay on, and Autoplay still looks for what follows
+it. Within the seconds the server waits before it takes the queue for ended, Den's music moves to
+Kitchen without a start. What Autoplay finds lands on the queue Kitchen holds now, and Kitchen
+stays stopped.
+
+- End-to-end: **no**: it needs an Autoplay lookup that takes long.
+- Proven by: `test_queue_move.py::test_music_found_for_a_queue_that_played_to_its_end_does_not_start_where_it_moved_to`
+
+### MOVE-14 · A paused track that moves without a start is reported on its source only
+
+Den paused its track at 15 s, and its music moves to Kitchen without a start. Den's play of the
+track is reported as played and to the music provider that streamed it. Nothing reports a play of
+it on Kitchen, for a track of 60 s and for one of 22 s, shorter than the interval of the reports.
+
+- End-to-end: **possible with** a scrobbler or a music provider that shows what was reported.
+- Proven by: `test_queue_move.py::test_a_paused_track_that_moves_without_a_start_is_reported_on_its_source_only`
+
+### MOVE-15 · The queue of another player selected as a source moves to the player
+
+Den plays its track for 20 s, and Kitchen selects Den's queue as its source, named by the id of
+Den or by the queue's own id. Den's music moves to Kitchen as with a move: Kitchen plays the track
+on from 20 s, Den is stopped with an empty queue, and each player names its own queue as its
+source.
+
+- End-to-end: **yes**, with the id of Den: a client does not know the queue's own id.
+- Proven by: `test_queue_move.py::test_the_queue_of_another_player_selected_as_its_source_moves_to_the_player`
+
+### MOVE-16 · An empty queue of another player selected as a source moves nothing
+
+Kitchen plays and selects the queue of Den, which is empty, as its source. The selection fails as
+there is nothing to move: each player keeps its queue, Kitchen plays on and names its own queue as
+its source, and neither speaker gets a command.
+
+- End-to-end: **yes**.
+- Proven by: `test_queue_move.py::test_an_empty_queue_of_another_player_selected_as_its_source_moves_nothing`
+
+### MOVE-17 · A user who may not use the other player can not take its queue as a source
+
+Kitchen plays. A user who may only use Bedroom selects the queue of Kitchen as the source of
+Bedroom, named by an id Kitchen had before. The selection is refused: Kitchen plays on with its
+music, and Bedroom keeps its own empty queue as its source.
+
+- End-to-end: **possible with** a user limited to one player of the lab.
+- Proven by: `tests/controllers/webserver/test_legacy_player_ids.py::test_queue_selected_as_source_by_a_legacy_id_needs_access_to_its_player`

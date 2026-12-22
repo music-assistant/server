@@ -2236,8 +2236,10 @@ class SonosPlayer(PlayerProtocol):
         await self.mass.player_queues.transfer_queue(queue_id, target_queue_id, auto_play=False)
         if not playing:
             return
+        # the move swapped the queues of the two players: the moved queue is the coordinator's now
+        target_queue_id = self.mass.player_queues.queue_id_for(target.player_id)
         # core's resume takes a queue that reads as playing at its own clock, and the new
-        # coordinator's does (its speaker plays the moved copy): start it where ours stopped
+        # coordinator's can still (its speaker plays the moved copy): start it where ours stopped
         queue = self.mass.player_queues.get(target_queue_id)
         if queue is None or (item := queue.current_item) is None:
             return

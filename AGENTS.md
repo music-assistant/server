@@ -108,6 +108,16 @@ The server runs on one event loop, which also feeds audio to the players. Code t
 - Read a whole async listing with `collect_cooperatively` from `helpers/util.py`, not with `[x async for x in ...]`.
 - Blocking I/O and heavy CPU work run in a thread (`asyncio.to_thread`), never in a coroutine.
 
+## Library queries
+
+Playback, browsing and sync share one SQLite connection. A slow query can stall all three.
+
+- Use indexed joins and lookups. Avoid issuing a query per item in a loop.
+- For non-trivial queries, check `EXPLAIN QUERY PLAN` and time the query on a realistically
+  sized library.
+- If `IN (SELECT ...)` scans a large list for each row, try `EXISTS (SELECT 1 ...)` on an
+  indexed key that links the two tables. Compare timings before choosing.
+
 ## Data changes need migrations
 
 Config entries and database rows are live user data. A renamed key, a changed type, a value that

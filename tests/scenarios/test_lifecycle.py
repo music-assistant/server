@@ -674,6 +674,8 @@ async def test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_clie
     await scenario.register(browser)
     await scenario.play("sendspin_web_3f2a")
     await scenario.idle()
+    queue_id = scenario.mass.player_queues.queue_id_for("sendspin_web_3f2a")
+    assert await scenario.saved_queue(queue_id) == [TEST_TRACK_URI]
     scenario.mass.player_queues.clear("sendspin_web_3f2a")
     await scenario.idle()
     scenario.clear_events()
@@ -684,7 +686,7 @@ async def test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_clie
     assert scenario.visible_players() == []
     assert await scenario.player_configs() == []
     assert scenario.removals() == [("sendspin_web_3f2a", None)]
-    assert await scenario.saved_queue("sendspin_web_3f2a") is None
+    assert await scenario.saved_queue(queue_id) is None
 
 
 async def test_a_player_the_user_removes_is_announced_as_removed(scenario: Scenario) -> None:
@@ -724,6 +726,8 @@ async def test_a_player_that_is_not_there_is_announced_once_when_it_is_removed(
     player_id = scenario.single_player(protocol).player_id
     await scenario.play(player_id)
     await scenario.idle()
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    assert await scenario.saved_queue(queue_id) == [TEST_TRACK_URI]
     if state == "disabled":
         await scenario.disable(player_id)
     elif state == "provider_not_loaded":
@@ -742,7 +746,7 @@ async def test_a_player_that_is_not_there_is_announced_once_when_it_is_removed(
 
     assert scenario.removals() == [(player_id, None)]
     assert scenario.mass.config.get(f"{CONF_PLAYERS}/{player_id}") is None
-    assert await scenario.saved_queue(player_id) is None
+    assert await scenario.saved_queue(queue_id) is None
 
 
 async def test_the_player_that_goes_in_a_merge_is_announced_as_removed(
@@ -793,6 +797,8 @@ async def test_a_disabled_player_that_goes_in_a_merge_is_announced_as_removed(
     absorb_id = scenario.single_player(tv_cast).player_id
     await scenario.play(absorb_id)
     await scenario.idle()
+    absorbed_queue_id = scenario.mass.player_queues.queue_id_for(absorb_id)
+    assert await scenario.saved_queue(absorbed_queue_id) == [TEST_TRACK_URI]
     await scenario.disable(absorb_id)
     await scenario.idle()
     scenario.clear_events()
@@ -802,7 +808,7 @@ async def test_a_disabled_player_that_goes_in_a_merge_is_announced_as_removed(
 
     assert scenario.removals() == [(absorb_id, None)]
     assert scenario.mass.config.get(f"{CONF_PLAYERS}/{absorb_id}") is None
-    assert await scenario.saved_queue(absorb_id) is None
+    assert await scenario.saved_queue(absorbed_queue_id) is None
 
 
 @pytest.mark.parametrize(
@@ -1123,7 +1129,8 @@ async def test_a_player_whose_own_protocol_was_unlinked_stays_at_the_next_start(
     assert ("wiim_living", "Living Room") in [
         (player.player_id, player.name) for player in scenario.visible_players()
     ]
-    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/wiim_living/values") == queue_values
+    queue_id = scenario.mass.player_queues.queue_id_for("wiim_living")
+    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}/values") == queue_values
 
 
 def _older_version_record(

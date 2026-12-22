@@ -77,7 +77,7 @@ async def test_the_speakers_go_to_their_provider_by_the_ids_of_its_protocols(
 
     sendspin.create_multi_channel_player.assert_awaited_once_with(  # type: ignore[attr-defined]
         "Living",
-        {"ss_kitchen": SpeakerChannel.FRONT_LEFT, "ss_office": SpeakerChannel.FRONT_RIGHT},
+        {"ss_kitchen": (SpeakerChannel.FRONT_LEFT,), "ss_office": (SpeakerChannel.FRONT_RIGHT,)},
     )
 
 
@@ -229,7 +229,7 @@ async def test_a_speaker_goes_in_and_out_of_a_set_by_the_ids_of_its_protocols(
     await scenario.mass.players.remove_multi_channel_speaker(living_id, 3)
 
     sendspin.add_multi_channel_speaker.assert_awaited_once_with(  # type: ignore[attr-defined]
-        "ss_living", "ss_kitchen", SpeakerChannel.LFE
+        "ss_living", "ss_kitchen", (SpeakerChannel.LFE,)
     )
     sendspin.remove_multi_channel_speaker.assert_awaited_once_with(  # type: ignore[attr-defined]
         "ss_living", 3

@@ -77,7 +77,7 @@ async def test_a_flow_request_whose_session_moved_on_during_its_setup_streams_no
     await controller.serve_queue_flow_stream(request)
 
     assert written == []
-    assert controller._queue_stream_requests._flow_bytes_sent == {}
+    assert controller._queue_stream_requests._stream_bytes_sent == {}
     assert controller._queue_stream_requests._open_streams == {}
     assert controller._active_output_streams == 0
     controller._queue_stream_requests.finish_flow_stream.assert_not_awaited()

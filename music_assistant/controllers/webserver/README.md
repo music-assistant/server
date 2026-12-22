@@ -203,9 +203,10 @@ Manages individual WebSocket connections:
    `auth/authorization_url` command) starts a pending sign-in and answers with the Home Assistant
    `authorization_url` (the command also returns its `state` and `expires_at`). A start while 100
    sign-ins are pending is refused (HTTP 429 on the HTTP route)
-2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. The
-   server sends its own PKCE pair to Home Assistant on every sign-in, and uses the origin of the
-   callback URL as `client_id`
+2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. When
+   the sign-in returns to the External URL, Home Assistant opens on its external or Cloud URL when
+   that is public. The server sends its own PKCE pair to Home Assistant on every sign-in, and uses
+   the origin of the callback URL as `client_id`
 3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state, on the
    External URL when the sign-in started there or over Remote Access (judged by the return URL,
    or for a native app by how its websocket connection came in), else on the base URL
@@ -344,23 +345,22 @@ Remote access enables users to connect to their Music Assistant instance from an
 ### Data Channels
 
 A single remote session multiplexes several WebRTC data channels over one peer connection.
-The gateway routes each incoming channel by its label through a label -> handler table, with
-two kinds of handlers:
+The gateway routes each incoming channel by its label:
 
 - **Bridged**: the channel is pumped both ways to a local WebSocket
   - `sendspin`: the built-in Sendspin server (web player)
-  - `live_announcement`: the live announcement route on the local webserver
 - **Served in-process**: handled by the gateway itself, without a local WebSocket
   - `http_proxy`: proxied HTTP requests (album art and other assets)
-- **Registered by a provider**: a `ws:<name>:<unique id>` channel is bridged to the WebSocket
-  route registered with `register_dynamic_route(..., webrtc_channel=<name>)`. The MilkDrop
-  visualizer registers `milkdrop_visualizer` this way. The registration lives on the webserver,
-  so it holds whether remote access is on or not and survives a gateway restart; the gateway
-  looks the name up each time a channel opens, and only for a session whose API channel has
-signed in. Only the name picks the route, the unique id
-  lets one session hold several of these channels at once. A label with an unknown name or no
-  id is refused, also when it is the first channel of the session. The route authenticates
-  the client itself, as it does for a local connection.
+- **Registered routes**: `register_dynamic_route(..., webrtc_channel=<name>)` accepts both
+  `<name>` and `ws:<name>:<unique id>`. Live announcements use `live_announcement`.
+  MilkDrop uses `ws:milkdrop_visualizer:<id>` so a player switch can open a new channel
+  while the old one closes. Only identical labels collide within a session. Each route
+  decides how many concurrent streams it allows.
+
+The gateway looks up registered routes on the webserver each time a channel opens, so
+registrations survive gateway restarts. The API channel must be signed in first. The route
+also authenticates the client as it does locally. Unknown or malformed `ws:` labels are
+refused even when they arrive first.
 
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.

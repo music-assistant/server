@@ -61,9 +61,9 @@ class QueueStreamRequests:
         self._ended_item_streams: dict[str, tuple[str, set[str]]] = {}
         # Per queue, the session and the items whose audio went out to a player in full in it
         self._items_served_to_end: dict[str, tuple[str, set[str]]] = {}
-        # Per player, the path of the flow stream it got last and the bytes sent of it, which a
-        # player that lost the connection asks to continue after
-        self._flow_bytes_sent: dict[str, tuple[str, int]] = {}
+        # Per player, the path of the flow or radio stream it got last and the bytes sent of it,
+        # which a player that lost the connection asks to continue after
+        self._stream_bytes_sent: dict[str, tuple[str, int]] = {}
 
     def register_open_stream(self, queue_id: str, stream_entry: tuple[str, web.Request]) -> None:
         """
@@ -299,23 +299,23 @@ class QueueStreamRequests:
         session_id, queue_id = url_parts[:2]
         return self.mass.player_queues.restart_lost_flow_stream(queue_id, session_id)
 
-    def flow_bytes_sent(self, player_id: str) -> tuple[str, int] | None:
+    def stream_bytes_sent(self, player_id: str) -> tuple[str, int] | None:
         """
-        Return the path of the flow stream a player got last and the bytes sent of it.
+        Return the path of the flow or radio stream a player got last and the bytes sent of it.
 
-        :param player_id: The id the player requested the flow stream under.
+        :param player_id: The id the player requested the stream under.
         """
-        return self._flow_bytes_sent.get(player_id)
+        return self._stream_bytes_sent.get(player_id)
 
-    def record_flow_bytes_sent(self, player_id: str, path: str, bytes_sent: int) -> None:
+    def record_stream_bytes_sent(self, player_id: str, path: str, bytes_sent: int) -> None:
         """
-        Record how many bytes of a flow stream went out to a player so far.
+        Record how many bytes of a flow or radio stream went out to a player so far.
 
-        :param player_id: The id the player requested the flow stream under.
-        :param path: The path of the flow stream.
+        :param player_id: The id the player requested the stream under.
+        :param path: The path of the stream.
         :param bytes_sent: The bytes sent of it so far.
         """
-        self._flow_bytes_sent[player_id] = (path, bytes_sent)
+        self._stream_bytes_sent[player_id] = (path, bytes_sent)
 
     async def finish_flow_stream(
         self,

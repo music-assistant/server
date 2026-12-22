@@ -388,6 +388,21 @@ class AudioSourceMixin(AudioStreamMixin):
         """
         return None
 
+    async def pause_for_announcement(self, source_id: str, player_id: str) -> None:
+        """
+        Pause an upstream session that can continue when its source is selected again.
+
+        The player stops its output separately. By default a live input keeps running.
+        """
+
+    async def resume_after_announcement(self, source_id: str, player_id: str) -> bool:
+        """
+        Handle restoration of an interrupted source, including a transfer away from the player.
+
+        Return False to have the controller reselect the source instead.
+        """
+        return False
+
     async def on_source_control(
         self,
         source_id: str,

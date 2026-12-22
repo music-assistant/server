@@ -121,6 +121,7 @@ from .parsers import (
     parse_album,
     parse_artist,
     parse_audiobook,
+    parse_images,
     parse_playlist,
     parse_podcast,
     parse_podcast_episode,
@@ -484,16 +485,36 @@ class SpotifyProvider(MusicProvider):
         Retrieve playlists from the provider.
 
         Note: We use the global session here because playlists like "Daily Mix"
-        are only returned when using the non-dev (global) token.
+        are only returned when using the non-dev (global) token. When the global session
+        is rate limited and a custom Client ID is set, the playlists are listed with that
+        one instead, without the playlists Spotify generates.
         """
         yield await self._get_liked_songs_playlist()
-        # the page cache only checks the first playlist for changes, so it would miss a
-        # rename or new cover of any playlist further down the list
-        async for item in self._get_all_items(
-            "me/playlists", use_cache=False, use_global_session=True
-        ):
-            if item and item["id"]:
-                yield parse_playlist(item, self)
+        listed_ids: set[str] = set()
+        try:
+            # the page cache only checks the first playlist for changes, so it would miss a
+            # rename or new cover of any playlist further down the list
+            async for item in self._get_all_items(
+                "me/playlists", use_cache=False, use_global_session=True
+            ):
+                if item and item["id"]:
+                    listed_ids.add(item["id"])
+                    yield parse_playlist(item, self)
+        except RetriesExhausted as err:
+            if not self.dev_session_active:
+                raise
+            self.logger.info(
+                "The shared client could not list the library playlists (%s), "
+                "listing them with the custom Client ID",
+                err,
+            )
+            # the custom Client ID leaves out the playlists Spotify generates (Daily Mix and
+            # the like), so this run must not read them as removed from the library
+            self.report_skipped_sync_item(MediaType.PLAYLIST, None, err)
+            # from the start: the offsets of the two listings do not line up
+            async for item in self._get_all_items("me/playlists", use_cache=False):
+                if item and item["id"] and item["id"] not in listed_ids:
+                    yield parse_playlist(item, self)
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
@@ -582,6 +603,22 @@ class SpotifyProvider(MusicProvider):
                 icon="mdi-history",
                 enabled_by_default=False,
             ),
+            RecommendationFolder(
+                item_id="new_releases",
+                provider=self.instance_id,
+                name="New Releases",
+                translation_key="new_releases",
+                icon="mdi-album",
+                enabled_by_default=False,
+            ),
+            RecommendationFolder(
+                item_id="genres_and_moods",
+                provider=self.instance_id,
+                name="Genres & Moods",
+                translation_key="genres_and_moods",
+                icon="mdi-star-four-points",
+                enabled_by_default=False,
+            ),
         ]
 
     async def get_recommendation_items(
@@ -596,6 +633,10 @@ class SpotifyProvider(MusicProvider):
             return UniqueList(await self._get_recently_played())
         if item_id == "recently_played_collections":
             return UniqueList(await self._get_recently_played_collections())
+        if item_id == "new_releases":
+            return UniqueList(await self._get_new_releases())
+        if item_id == "genres_and_moods":
+            return UniqueList(await self._get_categories(self.mass.metadata.locale))
         return UniqueList()
 
     @use_cache(cache_checksum="global_session_v1")
@@ -1731,6 +1772,7 @@ class SpotifyProvider(MusicProvider):
                 provider=self.instance_id,
                 path=f"{self.instance_id}://categories/{cat['id']}",
                 name=cat["name"],
+                image=next(iter(parse_images(cat.get("icons") or [], self.instance_id)), None),
                 is_playable=False,
             )
             for cat in result.get("categories", {}).get("items", [])

@@ -10,6 +10,7 @@ it is mixed into the controller and reads/mutates the controller's `PlayerQueueD
 from __future__ import annotations
 
 import random
+import time
 from contextlib import ExitStack, nullcontext, suppress
 from typing import TYPE_CHECKING, cast
 
@@ -381,8 +382,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         Point the current index at the first item when the queue does not have one yet.
 
         NEXT/ADD/REPLACE_NEXT stage items without starting playback; on an empty queue there is no
-        current index, so set it to the first item to give the queue a current item. A queue that
-        already has content keeps its current index untouched (its items are inserted after it).
+        current index, so set it to the first item to give the queue a current item, which plays
+        from its start. A queue that already has content keeps its current index untouched (its
+        items are inserted after it).
 
         :param queue_id: The queue to update.
         """
@@ -391,6 +393,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             return
         queue.current_index = 0
         queue.current_item = self.get_item(queue_id, 0)
+        # a position the queue still holds belongs to an item that is gone
+        queue.resume_pos = 0
+        queue.elapsed_time = 0
+        queue.elapsed_time_last_updated = time.time()
         self.signal_update(queue_id)
 
     def _continue_ended_queue(self, queue_id: str, first_added_index: int) -> None:

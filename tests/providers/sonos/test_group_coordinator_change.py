@@ -85,13 +85,12 @@ class _Household:
         self.scheduled: list[Coroutine[Any, Any, None]] = []
         self.task_ids: list[str] = []
         self.listeners: list[Callable[..., None]] = []
+        # Office's queue, which goes to the new coordinator with the music
         self.queue = MagicMock()
         self.queue.state = PlaybackState.IDLE
-        # the new coordinator's queue once the queue was transferred to it
-        self.target_queue = MagicMock()
-        self.target_queue.current_item.queue_item_id = "track0"
-        self.target_queue.current_item.media_type = MediaType.TRACK
-        self.target_queue.resume_pos = 25.4
+        self.queue.current_item.queue_item_id = "track0"
+        self.queue.current_item.media_type = MediaType.TRACK
+        self.queue.resume_pos = 25.4
 
         def _create_task(coro: Coroutine[Any, Any, None], **kwargs: Any) -> MagicMock:
             self.scheduled.append(coro)
@@ -102,14 +101,22 @@ class _Household:
             self.listeners.append(callback)
             return MagicMock()
 
+        async def _transfer_queue(source_queue_id: str, target_queue_id: str, **_: object) -> None:
+            # a move swaps the queues of the two players
+            queues = self.mass.player_queues
+            source_player_id = queues.player_id_for(source_queue_id)
+            queues._bind_queue_id(queues.player_id_for(target_queue_id), source_queue_id)
+            queues._bind_queue_id(source_player_id, target_queue_id)
+
         self.mass.create_task.side_effect = _create_task
         self.mass.subscribe.side_effect = _subscribe
         self.mass.player_queues.get.side_effect = {
             OFFICE_QUEUE: self.queue,
             SYNC_GROUP: self.queue,
-            BATHROOM_QUEUE: self.target_queue,
+            # Bathroom's own queue, which the move gives to Office emptied
+            BATHROOM_QUEUE: MagicMock(current_item=None),
         }.get
-        self.mass.player_queues.transfer_queue = AsyncMock()
+        self.mass.player_queues.transfer_queue = AsyncMock(side_effect=_transfer_queue)
         self.mass.player_queues.play_index = AsyncMock()
         use_queue_id_binding(self.mass.player_queues)
         self.office = self._player(OFFICE, OFFICE_QUEUE, _subscribe)
@@ -204,7 +211,7 @@ async def test_a_moved_group_hands_our_queue_to_the_new_coordinator() -> None:
     home.transfer.assert_awaited_once_with(OFFICE_QUEUE, BATHROOM_QUEUE, auto_play=False)
     # started at the transferred position: core's resume would read the clock of the new
     # coordinator's queue, which reads as playing while its speaker plays the moved copy
-    home.play_index.assert_awaited_once_with(BATHROOM_QUEUE, "track0", 25)
+    home.play_index.assert_awaited_once_with(OFFICE_QUEUE, "track0", 25)
     cast("AsyncMock", home.bathroom.stop).assert_not_awaited()
     assert home.office.cloud_queue_id is None
 
@@ -227,19 +234,19 @@ async def test_a_paused_group_hands_over_its_queue_without_playing() -> None:
 async def test_a_moved_radio_stream_starts_from_the_live_edge() -> None:
     """A radio stream cannot be started part way in, as core's resume knows too."""
     home = _Household()
-    home.target_queue.current_item.media_type = MediaType.RADIO
+    home.queue.current_item.media_type = MediaType.RADIO
 
     home.office._on_group_coordinator_changed(_moved())
     await home.scheduled.pop()
 
-    home.play_index.assert_awaited_once_with(BATHROOM_QUEUE, "track0", 0)
+    home.play_index.assert_awaited_once_with(OFFICE_QUEUE, "track0", 0)
 
 
 @pytest.mark.asyncio
 async def test_a_transferred_queue_without_a_current_item_is_not_started() -> None:
     """A queue that moved without a current item has nothing to start."""
     home = _Household()
-    home.target_queue.current_item = None
+    home.queue.current_item = None
 
     home.office._on_group_coordinator_changed(_moved())
     await home.scheduled.pop()

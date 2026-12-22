@@ -2458,10 +2458,11 @@ class AirPlayStream:
         )
 
     def _connection_refused_error(self) -> PlayerCommandFailed:
-        """Return the error for a device that declined the handshake outright."""
+        """Return the error for a device that refused the connection or its pairing."""
         return PlayerCommandFailed(
             f"{self.player.display_name} refused the connection. "
-            "Run the setup for this player to pair it again.",
+            "In the Apple Home app, allow speaker access for anyone on the same network, "
+            "or run the setup for this player to pair it again.",
             translation_key="connection_refused",
             translation_owner=self.player.translation_owner,
         )
@@ -2803,15 +2804,11 @@ class AirPlayStream:
             if self.player.stream is not self or not owner.group_members:
                 # a command that came first restarted the stream or took the leadership away
                 return
-            group = players.get_player(leader.active_group) if leader.active_group else None
-            if (
-                not self._receiver_closed
-                and group
-                and group.own_protocol
-                and await group.own_protocol.on_session_leader_lost(owner)
-            ):
-                return
-            await players._handle_set_members(leader, player_ids_to_remove=[player_id])
+            if self._receiver_closed:
+                # another sender took the receiver: it leaves its group instead of staying a member
+                await players._handle_set_members(leader, player_ids_to_remove=[player_id])
+            else:
+                await players.handle_session_leader_loss(leader, owner)
 
 
 def _artwork_identity(image_url: str) -> str:
