@@ -38,7 +38,7 @@ from aioslimproto.client import SlimClient
 from aioslimproto.models import ButtonCode, PlayerStatus, RemoteCode, SlimEvent
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
-from music_assistant_models.enums import ContentType, IdentifierType
+from music_assistant_models.enums import ContentType, IdentifierType, MediaType
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
@@ -67,6 +67,7 @@ from music_assistant.providers.squeezelite.sendspin_bridge import (
     LEAD_IN_US,
     MAX_BLOCK_US,
     MAX_FLAC_BLOCKS,
+    MAX_OUTPUT_DELAY_US,
     MAX_PENDING_AUDIO_US,
     MAX_PENDING_CHUNKS,
     MAX_PENDING_STATUS,
@@ -1168,6 +1169,80 @@ async def test_an_ordinary_offset_does_not_lengthen_the_startup_lead(rig: _Rig) 
     await rig.bridge.start()
 
     assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
+
+
+async def test_a_live_source_puts_the_hold_in_the_minimum_buffer(rig: _Rig) -> None:
+    """A live queue schedules the minimum buffer. A stored hold has to be inside it."""
+    rig.knows_start_offset(2_170_000, output_hold=True)
+    rig.protocol.player.current_media = replace(_media("Radio"), media_type=MediaType.RADIO)
+
+    await rig.bridge.start()
+
+    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + 2_170) * 1_000
+    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + 2_170) * 1_000
+
+
+async def test_a_live_source_reserves_the_longest_hold_until_it_is_known(rig: _Rig) -> None:
+    """The buffer can show during a live opening. The restart still needs that audio ahead."""
+    rig.protocol.player.current_media = replace(_media("Radio"), media_type=MediaType.RADIO)
+
+    await rig.bridge.start()
+
+    reserve_ms = MAX_OUTPUT_DELAY_US // 1_000
+    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
+    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + reserve_ms) * 1_000
+
+
+async def test_a_queue_radio_item_is_live_before_the_player_media_changes(rig: _Rig) -> None:
+    """The stream starts while the player still shows the previous track. The queue item is radio."""
+    rig.knows_start_offset(2_170_000, output_hold=True)
+    rig.protocol.player.current_media = replace(_media("One"), media_type=MediaType.TRACK)
+    queue = MagicMock()
+    queue.current_item = MagicMock(media_type=MediaType.RADIO)
+    rig.mass.players.get_active_queue.return_value = queue
+
+    await rig.bridge.start()
+
+    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + 2_170) * 1_000
+
+
+async def test_an_ordinary_offset_on_a_live_source_still_reserves_the_longest_hold(
+    rig: _Rig,
+) -> None:
+    """A late start of a fraction of a second is not the hold. The live buffer still reserves it."""
+    rig.knows_start_offset(200_000)
+    rig.protocol.player.current_media = replace(_media("Radio"), media_type=MediaType.RADIO)
+
+    await rig.bridge.start()
+
+    reserve_ms = MAX_OUTPUT_DELAY_US // 1_000
+    assert rig.role.get_required_lead_time_us() == BRIDGE_REQUIRED_LEAD_MS * 1_000
+    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + reserve_ms) * 1_000
+
+
+async def test_a_live_stream_start_raises_the_minimum_buffer_from_the_queue(rig: _Rig) -> None:
+    """The first audio is scheduled after the stream start. The queue item is already radio."""
+    rig.knows_start_offset(2_170_000, output_hold=True)
+    await rig.bridge.start()
+    rig.protocol.player.current_media = replace(_media("One"), media_type=MediaType.TRACK)
+    queue = MagicMock()
+    queue.current_item = MagicMock(media_type=MediaType.RADIO)
+    rig.mass.players.get_active_queue.return_value = queue
+
+    rig.bridge._on_stream_start(MagicMock())
+
+    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + 2_170) * 1_000
+
+
+async def test_a_buffered_source_keeps_the_minimum_buffer(rig: _Rig) -> None:
+    """A track can be sent further ahead. Raising its minimum buffer would delay the group."""
+    rig.knows_start_offset(2_170_000, output_hold=True)
+    rig.protocol.player.current_media = replace(_media("One"), media_type=MediaType.TRACK)
+
+    await rig.bridge.start()
+
+    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + 2_170) * 1_000
+    assert rig.role.get_min_buffer_us() == BRIDGE_MIN_BUFFER_MS * 1_000
 
 
 async def test_the_startup_lead_follows_the_output_hold(rig: _Rig) -> None:
