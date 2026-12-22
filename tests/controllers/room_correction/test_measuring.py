@@ -1162,8 +1162,10 @@ async def test_recording_runs_on_for_the_slowest_start_seen_and_the_spread(
         # AirPlay plays only ALAC, and its provider decodes the signal itself
         ([(44100, 16)], "alac", ["alac"], (44100, "PCM_16", "flac")),
         ([(48000, 24)], "ogg", ["ogg", "mp3"], (48000, "PCM_24", "mp3")),
+        # a Squeezebox plays more in FLAC than in the WAV it is set to
+        ([(44100, 16), (48000, 24)], "wav", ["flac", "wav"], (44100, "PCM_16", "wav")),
     ],
-    ids=["mp3", "flac", "alac", "ogg"],
+    ids=["mp3", "flac", "alac", "ogg", "wav"],
 )
 async def test_test_signal_has_a_format_the_player_takes(
     mass: MusicAssistant,
@@ -1178,7 +1180,9 @@ async def test_test_signal_has_a_format_the_player_takes(
     """A player gets the signal at a rate and depth it supports, in a codec it is set to or plays."""
     session = await start_session(controller)
     player.resolve_output_protocol = lambda: SimpleNamespace(
-        get_supported_sample_rates=lambda: supported,
+        get_supported_sample_rates=lambda asked=None: (
+            [(44100, 16)] if asked == ContentType.WAV else supported
+        ),
         output_codec=ContentType.try_parse(codec),
         playable_formats=[SimpleNamespace(codec=ContentType.try_parse(name)) for name in playable],
     )

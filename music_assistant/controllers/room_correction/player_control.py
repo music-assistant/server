@@ -240,12 +240,13 @@ class PlayerControl(SessionBase):
         protocol = player.resolve_output_protocol() if player else None
         if protocol is None:
             return sample_rate, 24, ContentType.FLAC
-        formats = protocol.get_supported_sample_rates()
+        codec = _signal_codec(protocol)
+        formats = protocol.get_supported_sample_rates(codec)
         rates = {rate for rate, _ in formats}
         if sample_rate not in rates:
             sample_rate = max((rate for rate in rates if rate < sample_rate), default=min(rates))
         bit_depth = max(depth for rate, depth in formats if rate == sample_rate)
-        return sample_rate, 24 if bit_depth >= 24 else 16, _signal_codec(protocol)
+        return sample_rate, 24 if bit_depth >= 24 else 16, codec
 
     async def _stop_player(self) -> None:
         """
