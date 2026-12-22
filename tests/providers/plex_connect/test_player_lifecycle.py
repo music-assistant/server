@@ -255,3 +255,18 @@ async def test_overlapping_setups_start_one_instance_and_unload_stops_it() -> No
 
     assert len(created) == 1
     created[0].stop.assert_awaited_once()
+
+
+async def test_setup_after_unload_starts_nothing() -> None:
+    """A setup that only gets its turn after unload starts no instance."""
+    provider = _make_provider({PLAYER_ID: _make_player(available=True)})
+    del provider._setup_player_instance
+    del provider._teardown_player_instance
+    provider._plex_provider = MagicMock()
+    provider._allocated_port = 32500
+
+    await provider.unload()
+    with patch("music_assistant.providers.plex_connect.PlayerRemoteInstance") as instance:
+        await provider._setup_player_instance()
+
+    instance.assert_not_called()
