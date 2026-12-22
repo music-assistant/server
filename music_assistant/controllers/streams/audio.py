@@ -32,6 +32,7 @@ from music_assistant_models.audio_processing import (
 )
 from music_assistant_models.dsp import (
     AudioChannel,
+    BassManagementFilter,
     ConvolutionFilter,
     DSPConfig,
     DSPFilter,
@@ -193,6 +194,7 @@ from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import (
     ComplexFilter,
     RoomCorrectionPreview,
+    convolution_ir_ids,
     filter_to_ffmpeg_params,
     has_subwoofer,
     room_correction_params,
@@ -1682,15 +1684,23 @@ class StreamsAudio:
                     if loudness_bass is not None:
                         filter_params.extend(loudness_params(loudness_bass))
                     continue
-                if isinstance(dsp_filter, ConvolutionFilter) and dsp_filter.ir_id:
+                if isinstance(dsp_filter, BassManagementFilter) and splits_bass:
+                    # a combined set already splits bass on the speaker path
+                    continue
+                if isinstance(dsp_filter, ConvolutionFilter):
+                    missing = [
+                        ir_id
+                        for ir_id in convolution_ir_ids(dsp_filter, input_format.channels)
+                        if ir_id not in irs
+                    ]
                     # ffmpeg fails to open the graph if the impulse response file is gone,
                     # which costs the player all audio, so drop the filter instead
-                    if dsp_filter.ir_id not in irs:
+                    if missing:
                         self.logger.warning(
                             "Skipping the convolution filter of player %s: "
                             "impulse response %s is not stored",
                             protocol_id,
-                            dsp_filter.ir_id,
+                            missing[0],
                         )
                         continue
                 params = filter_to_ffmpeg_params(dsp_filter, input_format, ir_dir=ir_dir, irs=irs)
