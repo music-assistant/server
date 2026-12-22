@@ -16,7 +16,6 @@ from pyblu.entities import Input, PairedPlayer, Preset
 from pyblu.errors import PlayerUnexpectedResponseError, PlayerUnreachableError
 
 from music_assistant.constants import (
-    CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
     MAIN_ZONE,
     PlaybackMethod,
     PlaybackQuality,
@@ -179,7 +178,6 @@ class BluesoundPlayer(PlayerProtocol):
                 max_bit_depth=24,
                 safe_max_bit_depth=24,
             ),
-            CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
         ]
 
     async def disconnect(self) -> None:

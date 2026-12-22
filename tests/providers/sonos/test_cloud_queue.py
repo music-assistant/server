@@ -27,6 +27,7 @@ from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.delivery import ItemDelivery
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue, _requested_max
 from music_assistant.providers.sonos.const import PLAYBACK_STATE_MAP
@@ -154,7 +155,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player._woken_from_sleep = False
     player._flow_queue_id = None
     player._flow_media = None
-    player._stream_url_offset = None
+    player._stream_position = StreamPositionCounter()
     player._stream_media = None
     player._stream_restart_times = []
     player._stream_restarted_generation = None

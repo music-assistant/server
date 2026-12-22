@@ -119,6 +119,9 @@ _ECHO_OUT_MIN_GAP_PERCENT: float = 20.0
 class SegueFacts:
     """Where the outgoing tail and the incoming head are quiet enough to overlap."""
 
+    # Measured lengths before snapping the cue points inside the quiet material.
+    measured_tail: float
+    measured_head: float
     # seconds below the segue level before the audible end; the whole room when
     # the buffer is quiet throughout
     quiet_tail: float
@@ -148,13 +151,10 @@ class TransitionContext:
     buffer_duration: float
     buffer_offset: float
     audio_end: float
-    # the kick-folded, downbeat-snapped anchor: the tier keyed on it, and it is
-    # where a candidate with no explicit anchor cues the tail
+    # The kick-aware anchor sets the tier and cues candidates without an explicit anchor.
     default_anchor: float
-    # the pure full-band mix-out anchor, kept as a diagnostic fact only: no
-    # generator anchors here (a full-band variant would defeat the kick fold;
-    # trim-closing may still anchor later when >=8s of audible tail would
-    # otherwise be stranded)
+    # The full-band anchor estimates when the outgoing music stops masking a
+    # new vocal. Generators still use the kick-aware default anchor.
     mix_out_anchor: float | None
     kick_anchor: float | None
     fade_onset: float | None
@@ -185,6 +185,17 @@ class TransitionContext:
     incoming_opens_on_beat: bool = True
     # None without RMS energy on both decks
     segue: SegueFacts | None = None
+    # Snapping the mix-out to the preceding downbeat would leave too little music.
+    early_downbeat: bool = False
+    # End of sustained full-band energy before aligning to the beat grid.
+    full_band_end: float | None = None
+    # Seconds available for the incoming cue and overlap together.
+    fade_in_duration: float = float(SMART_CROSSFADE_DURATION)
+
+    @property
+    def incoming_limit(self) -> float:
+        """Allow for float32 downbeat rounding when fitting a cue and its overlap."""
+        return self.fade_in_duration + 1e-6
 
     @property
     def preferred_style(self) -> TransitionStyle:
@@ -207,17 +218,19 @@ def build_transition_context(
     fade_in_analysis: AudioAnalysisData,
     buffer_duration: float,
     logger: logging.Logger,
+    *,
+    fade_in_duration: float | None = None,
 ) -> TransitionContext:
     """
     Build the immutable per-transition context from the two tracks' analysis.
 
-    Raises ``SmartFadeNotApplicable`` when the outgoing tail is too short
-    (mostly silent, or too short once anchored) for any candidate to be built.
+    Raises ``SmartFadeNotApplicable`` when the outgoing tail has too little audible music.
 
     :param fade_out_analysis: Analysis data for the outgoing track.
     :param fade_in_analysis: Analysis data for the incoming track.
     :param buffer_duration: Length in seconds of the available fade-out holdback.
     :param logger: Logger for verbose per-transition diagnostics.
+    :param fade_in_duration: Available incoming seconds, estimated from the tracks for replays.
     """
     # numpy is imported inside the function to keep it off the server startup path
     import numpy as np  # noqa: PLC0415
@@ -232,9 +245,9 @@ def build_transition_context(
 
     # AudioAnalysisData stores the grids as plain float lists (numpy-free model);
     # the planner works in numpy, so convert once here.
-    incoming_beats = np.asarray(fade_in_analysis.beats, dtype=np.float32)
+    incoming_beats = np.asarray(fade_in_analysis.beats, dtype=np.float64)
     incoming_downbeats = (
-        np.asarray(fade_in_analysis.downbeats, dtype=np.float32)
+        np.asarray(fade_in_analysis.downbeats, dtype=np.float64)
         if fade_in_analysis.downbeats is not None
         else incoming_beats
     )
@@ -252,11 +265,11 @@ def build_transition_context(
         bpm=fade_out_analysis.bpm,
         # Raw full-track grids; the shift to buffer-local coordinates happens
         # in _cue_outgoing_tail where the actual buffer length is known
-        beats=np.asarray(fade_out_analysis.beats, dtype=np.float32),
+        beats=np.asarray(fade_out_analysis.beats, dtype=np.float64),
         downbeats=(
-            np.asarray(fade_out_analysis.downbeats, dtype=np.float32)
+            np.asarray(fade_out_analysis.downbeats, dtype=np.float64)
             if fade_out_analysis.downbeats is not None
-            else np.array([], dtype=np.float32)
+            else np.array([], dtype=np.float64)
         ),
         beats_per_bar=fade_out_analysis.beats_per_bar or 4,
     )
@@ -266,12 +279,23 @@ def build_transition_context(
     (
         buffer_offset,
         audio_end,
-        tier_anchor,
-        mix_out_anchor,
+        anchor,
+        full_band_anchor,
         kick_anchor,
         grid_beats,
         grid_downbeats,
     ) = _cue_outgoing_tail(outgoing, outgoing_profile, buffer_duration, logger)
+    tier_anchor = _snap_anchor(anchor, buffer_duration, grid_downbeats, outgoing)
+    early_downbeat = tier_anchor < MIN_EFFECTIVE_FADE_BUFFER
+    if early_downbeat:
+        # Keep the measured cue. Snapping back can turn a usable tail into
+        # a short one, even when the song plays on for several more bars.
+        tier_anchor = anchor
+    mix_out_anchor = (
+        tier_anchor
+        if kick_anchor is None
+        else _snap_anchor(full_band_anchor, buffer_duration, grid_downbeats, outgoing)
+    )
     outgoing = replace(
         outgoing,
         # the outro past the mix-out point is trimmed, so its beats do not set the tempo
@@ -393,6 +417,12 @@ def build_transition_context(
         f"{segue.quiet_head:.2f}" if segue is not None else None,
     )
 
+    if fade_in_duration is None:
+        # Offline callers lack the stream's exact head. Playback reserves
+        # at most the held tail and half of the incoming track.
+        fade_in_duration = buffer_duration
+        if fade_in_analysis.duration:
+            fade_in_duration = min(fade_in_duration, fade_in_analysis.duration / 2)
     return TransitionContext(
         outgoing=outgoing,
         incoming=incoming,
@@ -423,6 +453,9 @@ def build_transition_context(
         in_kickless=in_kickless,
         incoming_opens_on_beat=incoming_opens_on_beat,
         segue=segue,
+        early_downbeat=early_downbeat,
+        full_band_end=full_band_anchor,
+        fade_in_duration=fade_in_duration,
     )
 
 
@@ -432,10 +465,10 @@ def _cue_outgoing_tail(
     buffer_duration: float,
     logger: logging.Logger,
 ) -> tuple[
-    float, float, float, float, float | None, npt.NDArray[np.float32], npt.NDArray[np.float32]
+    float, float, float, float, float | None, npt.NDArray[np.float64], npt.NDArray[np.float64]
 ]:
     """
-    Anchor the outgoing tail at its energy mix-out point, snapped to a downbeat.
+    Find the outgoing energy mix-out points before snapping to a downbeat.
 
     Returns ``(buffer_offset, audio_end, tier_anchor, mix_out_anchor,
     kick_anchor, grid_beats, grid_downbeats)``. ``tier_anchor`` is the
@@ -497,22 +530,11 @@ def _cue_outgoing_tail(
     # may extend the (about to be downbeat-snapped) anchor back up to, never past
     audio_end = min(silence_end, buffer_duration)
 
-    tier_anchor = _snap_anchor(tier_anchor, buffer_duration, grid_downbeats, outgoing)
-    if tier_anchor < MIN_EFFECTIVE_FADE_BUFFER:
-        raise SmartFadeNotApplicable(
-            f"outgoing tail too short after anchoring ({tier_anchor:.1f}s)"
-        )
-    mix_out_anchor = (
-        tier_anchor
-        if kick_anchor is None
-        else _snap_anchor(min(silence_end, raw_mix_out), buffer_duration, grid_downbeats, outgoing)
-    )
-
     return (
         buffer_offset,
         audio_end,
         tier_anchor,
-        mix_out_anchor,
+        min(silence_end, raw_mix_out),
         kick_anchor,
         grid_beats,
         grid_downbeats,
@@ -522,7 +544,7 @@ def _cue_outgoing_tail(
 def _snap_anchor(
     anchor: float,
     buffer_duration: float,
-    grid_downbeats: npt.NDArray[np.float32],
+    grid_downbeats: npt.NDArray[np.float64],
     outgoing: Deck,
 ) -> float:
     """Snap a tail anchor back to the last real downbeat within ~2 bars, or to the buffer end."""
@@ -679,6 +701,8 @@ def _segue_facts(
     )
     quiet_tail = audio_end - point
     return SegueFacts(
+        measured_tail=max(0.0, audio_end - raw_point),
+        measured_head=raw_rise,
         quiet_tail=quiet_tail,
         quiet_head=quiet_head,
         snapped_out=snapped_out,
@@ -687,7 +711,7 @@ def _segue_facts(
 
 
 def _snap_segue_point(
-    point: float, downbeats: npt.NDArray[np.float32], bar_seconds: float, *, later: bool
+    point: float, downbeats: npt.NDArray[np.float64], bar_seconds: float, *, later: bool
 ) -> tuple[float, bool]:
     """
     Snap a segue point to the nearest downbeat on one side within one bar, on a regular grid only.
@@ -864,7 +888,7 @@ def _choose_tier_with_trigger(
     return cross_meter, TransitionTier.TEMPO_BLEND, None
 
 
-def _tail_is_blendable(downbeats: npt.NDArray[np.float32]) -> bool:
+def _tail_is_blendable(downbeats: npt.NDArray[np.float64]) -> bool:
     """Return True when the anchored tail has enough regular downbeats for a blend."""
     import numpy as np  # noqa: PLC0415
 

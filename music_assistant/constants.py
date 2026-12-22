@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 134
+API_SCHEMA_VERSION: Final[int] = 135
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -146,6 +146,8 @@ CONF_PLAYER_SPLIT_SESSION_ONLY: Final[str] = "player_split_session_only"
 CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 # the rate correction the timeline clock runs on, as measured on this host
 CONF_TIMELINE_RATE_PPB: Final[str] = "timeline_rate_ppb"
+CONF_DSP_GAINS_MIGRATED: Final[str] = "dsp_gains_migrated"
+CONF_DSP_LIMITER_MIGRATED: Final[str] = "dsp_limiter_migrated"
 CONF_STORAGE_FOLDERS: Final[str] = "storage_folders"
 # the registered folders that were a mountpoint when they were registered
 CONF_STORAGE_FOLDER_MOUNTS: Final[str] = "storage_folder_mounts"
@@ -156,7 +158,7 @@ CONF_PROVIDERS: Final[str] = "providers"
 CONF_PLAYERS: Final[str] = "players"
 CONF_PLAYER_PROTOCOLS: Final[str] = "player_protocols"
 CONF_PLAYER_QUEUES: Final[str] = "player_queues"
-# the id of the queue of each player whose queue has an id of its own, by player id
+# the stored links of players to their queues: the queue id by player id
 CONF_PLAYER_QUEUE_IDS: Final[str] = "player_queue_ids"
 CONF_AI: Final[str] = "ai"
 CONF_CORE: Final[str] = "core"
@@ -174,6 +176,8 @@ DSP_IRS_DIRNAME: Final[str] = "dsp_irs"
 # impulse response ids are lowercased shortuuids, so plain lowercase alphanumerics;
 # validating against this keeps a caller-supplied id from escaping the storage dir
 DSP_IR_ID_RE: Final = re.compile(r"^[a-z0-9]+$")
+# global cache key telling whether the ffmpeg in use has libsoxr
+CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 # subdirectory under the storage path holding user-uploaded custom media item images
 CUSTOM_IMAGES_DIRNAME: Final[str] = "custom_images"
 CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
@@ -486,6 +490,16 @@ class PlaybackMethod(StrEnum):
     CONTINUOUS = "continuous"
 
 
+class IcyMetadata(StrEnum):
+    """What track info goes out inside an endless stream, the value of the ICY metadata setting."""
+
+    DISABLED = "disabled"
+    # the title and artist
+    BASIC = "basic"
+    # the title and artist, and the url of the cover art
+    FULL = "full"
+
+
 # some reusable player config entries
 
 CONF_ENTRY_AUTO_PLAY = ConfigEntry(
@@ -602,7 +616,7 @@ CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     default_value=8,
     category="crossfade",
     depends_on=CONF_CROSSFADE_MODE,
-    depends_on_value=CrossfadeMode.STANDARD_CROSSFADE.value,
+    depends_on_value=CrossfadeMode.STANDARD_CROSSFADE,
 )
 
 
@@ -725,37 +739,16 @@ CONF_ENTRY_SAMPLE_RATES = ConfigEntry(
 CONF_ENTRY_ENABLE_ICY_METADATA = ConfigEntry(
     key=CONF_ENABLE_ICY_METADATA,
     type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption("disabled"),
-        ConfigValueOption("basic"),
-        ConfigValueOption("full"),
-    ],
-    depends_on=CONF_PLAYBACK_METHOD,
-    depends_on_value=PlaybackMethod.CONTINUOUS.value,
-    default_value="disabled",
+    options=[ConfigValueOption(option.value) for option in IcyMetadata],
+    default_value=IcyMetadata.DISABLED.value,
     category="protocol_generic",
     advanced=True,
     requires_reload=True,
 )
 
+# only used by community providers, a provider in the server sets default_icy_metadata to None
 CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN = ConfigEntry.from_dict(
     {**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "hidden": True}
-)
-
-CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED = ConfigEntry.from_dict(
-    {
-        **CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(),
-        "default_value": "disabled",
-        "value": "disabled",
-        "hidden": True,
-    }
-)
-
-CONF_ENTRY_ICY_METADATA_DEFAULT_FULL = ConfigEntry.from_dict(
-    {
-        **CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(),
-        "default_value": "full",
-    }
 )
 
 CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
@@ -767,7 +760,7 @@ CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
     requires_reload=True,
     depends_on=CONF_PLAYBACK_METHOD,
     # the player queue is the one playback method that mixes item streams into each other
-    depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
+    depends_on_value=PlaybackMethod.PLAYER_QUEUE,
 )
 
 CONF_ENTRY_WARN_PREVIEW = ConfigEntry(
@@ -938,7 +931,6 @@ DEFAULT_STREAM_HEADERS = {
     "transferMode.dlna.org": "Streaming",
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
-    "Accept-Ranges": "none",
     "Connection": "close",
     "icy-name": APPLICATION_NAME,
 }

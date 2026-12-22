@@ -203,7 +203,7 @@ async def test_fanarttv_lookup_is_routed(path: str) -> None:
 
 async def test_fanarttv_lookup_with_personal_key_stays_direct() -> None:
     """An artwork lookup with the user's personal key stays direct."""
-    headers = {"api-key": "app-key", "client_key": "personal-key"}
+    headers = {"api-key": "app-key", "client-key": "personal-key"}
     assert await _route_of(f"{FANART_URL}/{ARTIST_MBID}", headers=headers) is None
 
 

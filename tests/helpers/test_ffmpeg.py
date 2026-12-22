@@ -13,16 +13,22 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from music_assistant_models.dsp import ConvolutionFilter
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
-from music_assistant.helpers.audio import create_streaming_wave_header
-from music_assistant.helpers.dsp import ComplexFilter, ComplexFilterInput
+from music_assistant.helpers.audio import build_concat_filelist, create_streaming_wave_header
+from music_assistant.helpers.dsp import (
+    ComplexFilter,
+    ComplexFilterInput,
+    filter_to_ffmpeg_params,
+)
 from music_assistant.helpers.ffmpeg import (
     _INPUT_READ_ARGS,
+    _URL_INPUT_READ_ARGS,
     CACHE_ATTR_FFMPEG_VERSION,
     FFMpeg,
     FFMpegStreamInfo,
@@ -1308,6 +1314,78 @@ def test_read_args_lead_the_main_input(extra_input_args: list[str]) -> None:
     assert args.count("-i") == 1
 
 
+def _write_tone(path: Path) -> None:
+    """Write a 1 second stereo sine tone wav to the given path."""
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-ac",
+            "2",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_template", "opens"),
+    [
+        ("{tone}", True),
+        ("file://{tone}", False),
+        ("file:{tone}", False),
+        ("concat:{tone}|{tone}", False),
+    ],
+    ids=["local-path", "file-url", "file-url-without-host", "concat-protocol"],
+)
+def test_url_input_does_not_open_local_files(
+    tmp_path: Path, input_template: str, opens: bool
+) -> None:
+    """Only a plain local path opens a local file: a URL input stays on the network."""
+    tone = tmp_path / "tone.wav"
+    _write_tone(tone)
+    wav_format = AudioFormat(content_type=ContentType.WAV)
+    args = get_ffmpeg_args(
+        wav_format,
+        _PCM_FORMAT,
+        [],
+        input_path=input_template.format(tone=tone),
+        output_path=str(tmp_path / "out.wav"),
+    )
+
+    result = subprocess.run([*args, "-y"], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert (result.returncode == 0) is opens, result.stderr
+
+
+def test_concat_demuxer_plays_local_parts(tmp_path: Path) -> None:
+    """A list of parts plays through the concat demuxer without the concat protocol."""
+    parts = [tmp_path / "part1.wav", tmp_path / "part2.wav"]
+    for part in parts:
+        _write_tone(part)
+    filelist = tmp_path / "parts.txt"
+    filelist.write_text(build_concat_filelist([str(part) for part in parts]))
+    out = tmp_path / "out.wav"
+    args = get_ffmpeg_args(
+        AudioFormat(content_type=ContentType.WAV),
+        _PCM_FORMAT,
+        [],
+        input_path=str(filelist),
+        output_path=str(out),
+        extra_input_args=["-safe", "0", "-f", "concat", "-i", str(filelist)],
+    )
+
+    result = subprocess.run([*args, "-y"], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert result.returncode == 0, result.stderr
+    # both parts of one second each made it into the output
+    assert out.stat().st_size > 1.9 * _BYTES_PER_SECOND
+
+
 # -- _log_reader_task (decode-error flood guard) --
 
 
@@ -1707,6 +1785,14 @@ def test_build_filtergraph_complex_between_simple_runs() -> None:
     )
 
 
+def test_build_filtergraph_url_input_stays_on_the_network() -> None:
+    """An extra input read from a URL gets the network-only read args."""
+    input_args, _ = _build_filtergraph_args(
+        [ComplexFilter("amix", [ComplexFilterInput("https://example.com/chime.mp3")])]
+    )
+    assert input_args == [*_URL_INPUT_READ_ARGS, "-i", "https://example.com/chime.mp3"]
+
+
 def test_build_filtergraph_multiple_inputs() -> None:
     """A fragment with several inputs numbers them in order and feeds them to the body."""
     result = _build_filtergraph_args(
@@ -1843,6 +1929,84 @@ def test_filtergraph_complex_runs_in_ffmpeg(tmp_path: Path) -> None:
     assert out.exists()
     # identity IR => output level matches input level
     assert abs(_rms_db(out) - _rms_db(main)) < 0.5
+
+
+@pytest.mark.parametrize("stream_rate", [44100, 96000])
+def test_convolution_keeps_its_level_at_another_stream_rate(
+    tmp_path: Path, stream_rate: int
+) -> None:
+    """A one tap identity IR stored at 48 kHz passes a stream of any rate at its own level."""
+    main = tmp_path / "main.wav"
+    out = tmp_path / "out.wav"
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            # a tone on the left only, so a stream narrowed to mono changes its level
+            f"aevalsrc=0.5*sin(2*PI*1000*t)|0:duration=1:sample_rate={stream_rate}",
+            str(main),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-y",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            "-",
+            "-c:a",
+            "pcm_f32le",
+            str(tmp_path / "abc123.wav"),
+        ],
+        input=array("f", [1.0]).tobytes(),
+        check=True,
+        capture_output=True,
+    )
+    stream_format = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=stream_rate, bit_depth=32, channels=2
+    )
+    input_args, filter_args = _build_filtergraph_args(
+        [
+            *filter_to_ffmpeg_params(
+                ConvolutionFilter(enabled=True, ir_id="abc123"),
+                stream_format,
+                ir_dir=str(tmp_path),
+                irs={"abc123": {"channels": 1, "sample_rate": 48000}},
+            )
+        ]
+    )
+    # afir spins without output when its IR reaches it empty, so the run is bounded
+    result = subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(main),
+            *input_args,
+            *filter_args,
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert abs(_rms_db(out) - _rms_db(main)) < 0.1
 
 
 def test_mono_source_keeps_its_level_when_widened_to_stereo(tmp_path: Path) -> None:
@@ -2021,8 +2185,9 @@ async def test_probe_audio_stream_opens_the_input_like_the_decoder(
         codec=ContentType.FLAC, sample_rate=96000, bit_depth=24, channels=2
     )
     assert proc.args[0] == "ffprobe"
-    read_args_start = proc.args.index(_INPUT_READ_ARGS[0])
-    assert proc.args[read_args_start : read_args_start + len(_INPUT_READ_ARGS)] == _INPUT_READ_ARGS
+    read_args_start = proc.args.index(_URL_INPUT_READ_ARGS[0])
+    read_args_end = read_args_start + len(_URL_INPUT_READ_ARGS)
+    assert proc.args[read_args_start:read_args_end] == _URL_INPUT_READ_ARGS
     assert proc.args.index("-user_agent") < proc.args.index("-i")
     # the source's own user agent replaces ours
     assert _user_agents(proc.args) == ["test"]

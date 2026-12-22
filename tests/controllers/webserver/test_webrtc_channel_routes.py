@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from aiohttp import web
 from music_assistant_models.auth import User, UserRole
+from music_assistant_models.errors import InsufficientPermissions
 
+from music_assistant.controllers.streams.live_announcements import LiveAnnouncementManager
 from music_assistant.controllers.webserver.controller import WebserverController
 
 from .conftest import _create_ws_client
@@ -77,6 +81,9 @@ async def test_a_taken_route_leaves_no_channel_behind(webserver: WebserverContro
         ("/viz", "*", "viz"),
         ("/viz", "GET", "viz:1"),
         ("/viz", "GET", ""),
+        ("/viz", "GET", "ma-api"),
+        ("/viz", "GET", "sendspin"),
+        ("/viz", "GET", "http_proxy"),
     ],
 )
 async def test_an_unroutable_channel_registration_is_refused(
@@ -117,4 +124,22 @@ async def test_a_session_that_has_not_signed_in_gets_no_channel_route(
     _create_ws_client(webserver, user=None, webrtc_session_id=_SESSION)
     webserver.register_dynamic_route("/viz", _handler, "GET", webrtc_channel="viz")
 
-    assert webserver.get_webrtc_channel_route(session_id, "viz") is None
+    with pytest.raises(InsufficientPermissions):
+        webserver.get_webrtc_channel_route(session_id, "viz")
+
+
+@pytest.mark.usefixtures("signed_in")
+async def test_live_announcements_own_their_webrtc_channel(
+    webserver: WebserverController,
+) -> None:
+    """The live announcement route registers the channel deployed clients open, through reloads."""
+    manager = LiveAnnouncementManager(webserver.mass, logging.getLogger("test.live_announcements"))
+
+    for _reload in range(2):
+        manager.setup()
+        assert webserver.get_webrtc_channel_route(_SESSION, "live_announcement") == (
+            "/live_announcement"
+        )
+        await manager.close()
+        assert webserver.get_webrtc_channel_route(_SESSION, "live_announcement") is None
+        assert "GET./live_announcement" not in _route_keys(webserver)

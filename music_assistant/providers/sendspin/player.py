@@ -2838,16 +2838,20 @@ class SendspinPlayer(SendspinBasePlayer):
         )
 
     def _played_session_format(
-        self, player_role: PlayerRoleProtocol, session_sample_rate: int
+        self,
+        player_role: PlayerRoleProtocol,
+        session_sample_rate: int,
+        channels: int | None = None,
     ) -> tuple[SendspinAudioFormat, AudioCodec] | None:
         """
         Return the format and codec a client plays in a session at a sample rate.
 
         :param player_role: The player role of the client.
         :param session_sample_rate: The sample rate of the session.
+        :param channels: The number of channels the client must be streamed in, None for any.
         :return: The format and codec, or None for a client that lists no format.
         """
-        audio_format, codec = self._session_format(player_role, session_sample_rate)
+        audio_format, codec = self._session_format(player_role, session_sample_rate, channels)
         if audio_format is not None and codec is not None:
             return audio_format, codec
         if (default := self._default_format(player_role)) is None:
@@ -2862,19 +2866,22 @@ class SendspinPlayer(SendspinBasePlayer):
         )
 
     def _session_format(
-        self, player_role: PlayerRoleProtocol, session_sample_rate: int | None
+        self,
+        player_role: PlayerRoleProtocol,
+        session_sample_rate: int | None,
+        channels: int | None = None,
     ) -> tuple[SendspinAudioFormat | None, AudioCodec | None]:
         """
         Return the client's format for a session sample rate, or (None, None) for its default.
 
-        Only formats in the codec the client is streamed in are considered (see
-        `_codec_formats`). Without one at the session sample rate, the first format in that
-        codec is used.
+        Only the formats the client is streamed in are considered (see `_stream_formats`).
+        Without one at the session sample rate, the first of them is used.
 
         :param player_role: The player role of this client.
         :param session_sample_rate: The sample rate the session follows, None for none.
+        :param channels: The number of channels the client must be streamed in, None for any.
         """
-        formats = self._codec_formats(player_role)
+        formats = self._stream_formats(player_role, channels)
         if not formats:
             return None, None
         default = formats[0]
@@ -2884,7 +2891,11 @@ class SendspinPlayer(SendspinBasePlayer):
             best = max(
                 candidates, key=lambda fmt: (fmt.channels == default.channels, fmt.bit_depth)
             )
-        elif own is not None and own.codec == default.codec:
+        elif (
+            own is not None
+            and own.codec == default.codec
+            and (channels is None or own.channels == channels)
+        ):
             # the codec the client picks itself: it plays its own format in it while the
             # server sets none
             return None, None
@@ -2941,6 +2952,29 @@ class SendspinPlayer(SendspinBasePlayer):
             return [(44100, 16)]
         formats = self._codec_formats(player_role)
         return sorted({(fmt.sample_rate, fmt.bit_depth) for fmt in formats}) or [(44100, 16)]
+
+    def _stream_formats(
+        self, player_role: PlayerRoleProtocol, channels: int | None = None
+    ) -> list[SupportedAudioFormat]:
+        """
+        Return the formats the client can be streamed in, in client priority order.
+
+        Those are its formats in the codec it is streamed in (see `_codec_formats`). With a
+        number of channels, only the formats with that many channels count; when that codec has
+        none, those in the codec of the first one the client lists.
+
+        :param player_role: The player role of this client.
+        :param channels: The number of channels the client must be streamed in, None for any.
+        """
+        formats = self._codec_formats(player_role)
+        if channels is None:
+            return formats
+        if fitting := [fmt for fmt in formats if fmt.channels == channels]:
+            return fitting
+        fitting = [
+            fmt for fmt in player_role.get_supported_formats() or [] if fmt.channels == channels
+        ]
+        return [fmt for fmt in fitting if fmt.codec == fitting[0].codec]
 
     def _codec_formats(self, player_role: PlayerRoleProtocol) -> list[SupportedAudioFormat]:
         """

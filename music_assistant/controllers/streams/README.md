@@ -25,6 +25,8 @@ This document provides an overview of the Music Assistant Streams Controller arc
 - [Audio Analysis](#audio-analysis)
 - [Smart Fades](#smart-fades)
 - [Audio Overlay](#audio-overlay)
+- [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)
+- [DSP loudness filter](#dsp-loudness-filter)
 - [Stream Types](#stream-types)
 - [Configuration](#configuration)
 
@@ -184,7 +186,7 @@ A queue item becomes audio in three steps. `get_stream_details()` resolves the i
 
 The stream a player gets is one of three. `get_queue_item_stream()` plays one item from its buffer, with volume normalization and the other filters applied as it is read. `get_queue_item_stream_with_smartfade()` plays one item with a crossfade into the next. `get_queue_flow_stream()` plays all items on one stream, which ends before a radio station. `get_overlay_mixed_stream()` mixes the queue's audio overlay into the stream that plays it.
 
-Each stream is built in one PCM format. A single item gets the highest rate the player supports up to the source rate, so the source is never upsampled, and the source bit depth unless crossfade, the audio overlay, volume normalization or DSP is active, which need 32-bit float headroom (`select_pcm_format()`). The one format of a flow stream is described in [Stream Entry Points](#stream-entry-points). What the player receives, and the filters that get it there, come from `get_output_format()`, `item_output_format()` and `get_player_output_plan()`; player providers that build their own streams use these as well.
+Each stream is built in one PCM format. A single item gets the highest rate the player supports up to the source rate, so the source is never upsampled, and the source bit depth unless crossfade, the audio overlay, volume normalization or DSP is active, which need 32-bit float headroom (`select_pcm_format()`). It also gets 32-bit float when it can get the live DSP stage while the player's DSP was saved within the last 5 minutes, even with DSP switched off, as the stage works in float (see [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)). The one format of a flow stream is described in [Stream Entry Points](#stream-entry-points). What the player receives, and the filters that get it there, come from `get_output_format()`, `item_output_format()` and `get_player_output_plan()`; player providers that build their own streams use these as well.
 
 A crossfade between item streams spans two requests of the player. The stream of the outgoing item mixes the fade and hands the rest of the mix to the stream of the next item (`CrossfadeHandover`). A speaker can ask for the next item before the outgoing stream has finished that mix, so the stream routes and a player provider can ask whether a fade into an item is still being built or waits to be played (`fade_into_pending()`, `fade_pending()`); such a fade only plays through `get_queue_item_stream_with_smartfade()`. `crossfade_allowed()` decides whether an item may be mixed into the next at all, and the queue drops a pending fade with `clear_crossfade_handover()` when it starts over or stops.
 
@@ -344,16 +346,20 @@ A player can close a stream that does not end by itself: the flow stream before 
 
 - A player that asks to continue the flow stream or the stream of a radio station after the bytes it holds (a `Range` request) gets a `416`, and the queue restarts: a new stream can not continue the old one. A Cast receiver sends such a request after it lost the connection; an Android player (such as Fully Kiosk) sends one when it reopens a radio station, and gives up on a `200`.
 - A flow stream that already went out to its end gets a `404`, as a player that opens it again (Sonos reconnects to a stream url that ended) would replay the current track. A range request gets a `416` instead, which lets a Cast receiver play out what it holds and finish.
+- So does a GET for a radio item whose audio already went out to a player in full in the session (`served_to_end()`), such as a station whose source ended, other than for a part of an HLS stream. The queue then moves past the item (`move_past_ended_item()`): a player that opens its stream again would replay it over and over.
 - A Cast receiver that reports a playback error has its queue restart the flow stream through `restart_lost_stream()`.
 
 ### Titles in the Stream
 
-A stream can carry the title of what it plays as ICY metadata, framed into its audio (`_IcyFraming`), when the player asks for it (`Icy-MetaData: 1`). The title is the one shown for the item the stream plays now, not for the item that is being buffered.
+A stream without an end plays more than one title, so it can carry the title of what it plays now as ICY metadata, framed into its audio (`_IcyFraming`). It does when the player asks for it (`Icy-MetaData: 1`) and the ICY metadata setting of its protocol (`PlayerProtocol.icy_metadata`) is on: basic for the title, full for the image too. That one setting counts for each of these streams:
 
-- The flow stream carries them as the ICY metadata setting of the protocol says: disabled (the default), basic, or full, with the image of the item.
-- The stream of a radio station carries them for a player that shows them (`PlayerProtocol.shows_stream_titles`), whatever that setting says.
-- So does the stream of a live source, with the title its plugin reports for what it plays now (`AudioSourceSession.stream_metadata`), or the name of the source until it reports one.
-- Any other stream carries none, and neither does a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)).
+- The flow stream, with the title shown for the item the stream plays now, not for the item that is being buffered.
+- The stream of a radio station.
+- The stream of a live source, with the title its plugin reports for what it plays now (`AudioSourceSession.stream_metadata`), or the name of the source until it reports one.
+
+The setting is off by default, as some players that ask for the metadata handle it badly. `PlayerProtocol.default_icy_metadata` turns it on for a player that is known to show the titles, and leaves the setting out for one that never asks for them or gets them in another way.
+
+Any other stream carries none, and neither does a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)).
 
 ### The Length of a Stream
 
@@ -380,10 +386,10 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 | `Delivery.STREAM` | A stream without a length, for what goes out in no other way | Every player, apart from a codec it takes only as HLS |
 | None: the provider calls `get_stream()` | Raw PCM of the same media | AirPlay, Sendspin, Snapcast, the MSX bridge and the universal group |
 | `requires_content_length` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
-| `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers, which beep at a WAV file that ends short, and DLNA renderers other than LinkPlay ones, some of which play the track again |
+| `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
-| `shows_stream_titles` | The titles of a radio station or a live source inside its stream (see [Titles in the Stream](#titles-in-the-stream)) | Sonos S1 and S2 speakers |
+| `default_icy_metadata` | The titles inside its streams without an end unless the user turns that off, or no setting for it when it is None (see [Titles in the Stream](#titles-in-the-stream)) | On: Sonos S1 and S2 speakers and Raumfeld rooms. None: Cast devices, squeezelite players, MusicCast devices, Samsung WAM speakers, Fully Kiosk and ESPHome media players |
 
 #### The Length of a Source
 
@@ -411,7 +417,7 @@ A file asks for a known duration, WAV or MP3 as output codec (the two whose size
 
 The choice is made once. What the first request for the audio of an item is answered with stands for the rest of the playback session of its queue: a duration that only becomes known while the item plays, or a setting that changes, does not turn the stream a player holds into a file, or its file into a stream. One thing is asked again at every request, because it is about the next play of an item within the same session: a track that comes around again with the mixes of its play before (see [A Track with Its Mixes](#a-track-with-its-mixes)) gets a stream, whatever it got before.
 
-Whoever asks before that request settles nothing. A probe (`HEAD`) is answered from what is known then.
+Whoever asks before that request settles nothing. A probe (`HEAD`) is answered from what is known then, and settles neither how the item goes out nor the length of its file: a later probe gets the same answer, but the first request for the audio from the first byte declares the length again, from what is known by then. A first request for another part keeps the size the probe told, as the player counts on it.
 
 A provider that tells its player whether an item can be fetched in parts (`stream_url_serves_as_file`) gets the answer the request is expected to get. That answer checks the size of the file too, in the format the item will be sent in (`StreamsAudio.item_output_format`), and in the largest format the player takes for an item whose stream details are not loaded yet, so it can turn out too careful for an item that is not loaded.
 
@@ -425,7 +431,7 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 
 #### The Declared Length
 
-- The declared length is exact when the track was decoded to its end before the first request. Else, when the source of the track reports its length to a fraction of a second (`AudioBuffer.source_duration`, which the provider of a custom stream reported, an earlier stream measured, or ffmpeg read from a header), that length is declared with `PRECISE_LENGTH_MARGIN` on top, for the little more audio a source decodes to. It is the length of the audio that plays. The duration of the item and the one its provider gives (the stream details) can be those of another version of the song, as with a library item that has several, so they only count when they say there is more: when one of them is longer than rounding the source's length explains (by more than half a second), or when the source reports no length or one in whole seconds and none was measured, was not opened yet when the first request comes, or starts at a position its seek only lands near, the longest of the three plus a second is declared. More audio than declared is cut off, and logged with how much it is.
+- The declared length is exact when the track was decoded to its end before the first request for its audio. Else the length of its source is declared (`AudioBuffer.source_duration`): as it is when that length is exact (`AudioBuffer.source_duration_exact`: the provider of a custom stream reported it, or an earlier stream measured it), and with `PRECISE_LENGTH_MARGIN` on top when ffmpeg read it from a header to a fraction of a second, for the little more audio a source decodes to. It is the length of the audio that plays. The duration of the item and the one its provider gives (the stream details) can be those of another version of the song, as with a library item that has several, so they only count when they say there is more: when one of them is longer than rounding the source's length explains (by more than half a second), or when the source reports no length or one ffmpeg read in whole seconds, was not opened yet when the first request comes, or starts at a position its seek only lands near, the longest of the three plus a second is declared. More audio than declared is cut off, and logged with how much it is.
 - A podcast episode does not go by its listed duration. A feed lists an episode without the ads its host adds to every download, so the audio that plays can be minutes longer.
   - The stream of an episode takes the length ffmpeg reads from its source whenever that is longer than the listed one (`take_source_length` in `source_length.py`), also when ffmpeg estimated it. Such an estimate is the size of the file divided by the bit rate of its first frames: exact for audio at a constant bit rate, and kept in whole seconds.
   - An episode is only a file once its source told a length (`AudioBuffer.source_length_read`, or a length of its own in `AudioBuffer.source_duration`) or was read to its end. Until its source is open only the feed's duration is known, which is why the first request for its audio waits for the source, and a source without a size (a stream its provider pipes in, a server that sends no size) gives ffmpeg nothing to estimate from: such an episode keeps the stream without a length.
@@ -468,7 +474,7 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 
 #### A Player that Resumes by Itself
 
-- A GET for a file the player asked for before, of the item the queue plays now, means the player resumed or seeked by itself: the stream calls `PlayerProtocol.on_file_requested_again`. A player that does not report its new position by itself (see [Players by Trait](#players-by-trait)) reads its state back from the device then.
+- A GET for a file the player fetched before (a probe does not count), of the item the queue plays now, means the player resumed or seeked by itself: the stream calls `PlayerProtocol.on_file_requested_again`. A player that does not report its new position by itself (see [Players by Trait](#players-by-trait)) reads its state back from the device then.
 - A stream without a length has no parts to ask for. A Sonos speaker that is told to play on at the speaker itself after a pause in such an item asks for the item again, and would go on to the next one. Its provider takes that second request (`on_queue_position_served`) as the sign to load the item again at the position the speaker reports, unless the item goes out as a live HLS stream that waits for the speaker (`StreamsController.pauses_in_place`): the speaker plays on in that by itself.
 
 #### A Track with Its Mixes
@@ -529,11 +535,11 @@ One encode runs for the stream, in fragmented MP4 as for VOD, and its fragments 
 
 No stream of provider audio to a player leaves the server much faster than it plays. This is a guard of the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md): Music Assistant streams audio for listening, not for collecting, so pulling a catalogue takes as long as listening to it. The [rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/) say the same to provider authors. The pacing is deliberate and must stay: do not loosen it to fix slow buffering. Each way a stream goes out has a mechanism of its own, with its numbers in `constants.py`:
 
-- **A stream without a length** (an item that goes out as neither a file nor HLS, the flow stream, a live source, a live HLS stream) is paced by ffmpeg's readrate (`output_pacing_args`). It hands over a head start at once and then runs at playback speed. After a stall of the server or of the player's reads it makes up the lag at twice playback speed, never further ahead than its head start. The head start follows the kind of source (`PacingProfile`, `STREAM_HEAD_START`): 1 second for a live source, as what a player holds ahead of it is listening delay; 5 for a radio station, which hands its audio over as it is broadcast; 10 for any other source and for the flow stream.
+- **A stream without a length** (an item that goes out as neither a file nor HLS, the flow stream, a live source, a live HLS stream) is paced by ffmpeg's readrate (`output_pacing_args`). It hands over a head start at once and then runs at playback speed. After a stall of the server or of the player's reads it makes up the lag at twice playback speed, never further ahead of the time since it started than its head start: a player that paused without closing the stream holds the pause on top of the head start. The head start follows the kind of source (`PacingProfile`, `STREAM_HEAD_START`): 1 second for a live source, as what a player holds ahead of it is listening delay; 5 for a radio station, which hands its audio over as it is broadcast; 10 for any other source and for the flow stream. A single buffered track that goes out with the live DSP stage is paced by the server between its two processes instead, with the same head start and pace (see [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)).
 - The head start is the cushion a player holds at a start, at a track boundary and through a stall. Past it a stream goes at playback speed: a player that never stops reading (the flow stream) must not run ever further ahead, which some receivers do not survive. A live HLS stream rounds its head start up to whole segments (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)). The universal group and the MSX bridge pace the streams they serve with the same arguments.
 - **A file** is paced by its allowance (`FileStream.burst`). Audio the file never sent goes out no further ahead than its head start (`FILE_HEAD_START`: 60 seconds, 12 for a source that hands its audio over just-in-time) plus `ALLOWANCE_RATE` (1.1) seconds for every second since its first request. Audio it sent before is free, so a player that seeks back, resumes or takes over a group gets it at once. Each encode hands over its burst and then runs at playback speed by the same readrate. See [A Track as a File](#a-track-as-a-file).
 - **An HLS stream with a length** holds each request for a segment (`HlsStream.hold_seconds`); its encode has no readrate of its own. A segment never sent counts against the same allowance as a file. A segment also waits until it starts within `LEAD_CAP_SECONDS` (30 seconds) of where the player is estimated to play, so a player that asks for every listed segment at once keeps its allowance for a seek. See [A Track as HLS](#a-track-as-hls).
-- **A live source** gets the readrate of its kind when its stream is encoded (above). Raw PCM that the server reads from the source itself (from its provider, or from its named pipe when the stream reads the format it delivers) is first handed on at its own sample rate, after half a second (`LIVE_SOURCE_INPUT_BURST`, `realtime_pcm_pacer`), to ffmpeg or straight to the stream: that is all the pacing a WAV gets that passes the PCM of the source through unchanged. A producer that delivers faster than realtime (librespot's pipe backend) would otherwise fill every buffer behind it with audio, and a skip would lag. Where ffmpeg decodes a live source, it reads it with `-readrate` and the same burst on its input as well, which alone holds to playback speed what the pacer does not pace: a named pipe that ffmpeg reads itself, and a compressed stream.
+- **A live source** gets the readrate of its kind when its stream is encoded (above). A source that can deliver faster than it plays (librespot's pipe backend, a decoder) sets `needs_pacing` in its stream details, as it would otherwise fill every buffer behind it with audio, and a skip would lag. Raw PCM that the server reads from such a source itself (from its provider, or from its named pipe when the stream reads the format it delivers) is first handed on at its own sample rate, after half a second (`LIVE_SOURCE_INPUT_BURST`, `realtime_pcm_pacer`), to ffmpeg or straight to the stream: that is all the pacing a WAV gets that passes the PCM of the source through unchanged. Where ffmpeg decodes such a source, it reads it with `-readrate` and the same burst on its input as well, which alone holds to playback speed what the pacer does not pace: a named pipe that ffmpeg reads itself, and a compressed stream. A source that a sender pushes at playback pace (a receiver) leaves `needs_pacing` off: its sender holds it to playback speed already.
 
 The usage policy also limits how many sources run at once. Every source stream of a music provider holds one of its stream slots while it runs, also the probe of its format (`MusicProvider.acquire_stream_slot`). A streaming provider has five by default (`max_concurrent_streams`), lower where its service enforces less; a local source has no limit. A stream that finds no free slot waits for one, until a timeout when its caller sets one (`ProviderStreamLimitError`). The [player queues README](../player_queues/README.md) says which buffer gives its slot up, and when a slot stays reserved for a queue.
 
@@ -608,17 +614,19 @@ The crossfade mode of a queue comes from `StreamsController.get_crossfade_mode()
 
 An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as `VOICE_OVER` into the item it was planned against, whatever the queue's crossfade setting: on the flow stream, and per item on a player that plays gapless and gets its next item ahead of time, where the incoming item's request takes the smart fade stream to pick the mix up. A plugin about to queue such items asks for the queue's boundaries to be mixed with `set_boundary_mix_required`, so that a flow stream blends its items from its start. That leaves the playback method alone: a player that does not mix item boundaries plays such an item whole, without the overlap.
 
-A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the planner raises `SmartFadeNotApplicable` (the held-back tail falls silent within its first 8 seconds, or no candidate fits), or when the build fails.
+A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the held-back tail falls silent within its first 8 seconds, when no candidate fits, or when the build fails. If the planned cue leaves no complete sample to mix in the buffered head, the renderer also requests this fallback before playback of the transition starts.
+
+Snapping the measured exit back to a downbeat can leave less than 8 seconds even though the measured exit has enough room. In that case the planner keeps the measured exit and accepts only a cut or a short segue. The overlap must be at most 8 seconds, with some quiet material and at least one track carrying the handover. The cue can skip at most one beat of the intro or the audible ending. Vocal and kick data must be reliable and free of detected clashes. Words must stay clear of the trims and the quietest third of each fade. A segue gets at most two outgoing bars, fades both sides and overlaps at most half a second of outgoing vocals. The mixer uses the standard crossfade if any check fails.
 
 ### Planner Pipeline
 
-The planner reads only the two `AudioAnalysisData` rows and the length of the held-back tail, never audio. `SmartCrossFadePlanner.plan()` runs:
+The planner reads the two `AudioAnalysisData` rows and the available audio durations. Offline replays estimate the incoming window from the held tail and half the incoming track. `SmartCrossFadePlanner.plan()` runs the following steps.
 
 1. `build_transition_context()` computes the frozen `TransitionContext`: the outgoing anchor (energy mix-out point, folded with the kick die-out and snapped to a downbeat) and audible end, the tier and what made it a quick fade, vocal masks, kick runs, mastered fade and coda zones, and the segue facts. A quiet but audible outro is anchored at its audible end and planned like any other tail.
 2. The generators in `default_generators()` emit `CandidateSpec`s: bar ladders at several outgoing anchors and incoming entries, segue overlaps, filter outs and echo outs.
 3. `CandidateFactory.build()` times each spec into a `Candidate`, a `TransitionPlan` (anchor, overlap, entry trim, tempo ramp) plus `PlanMetrics` (audible trim, vocal collision, kick clash), or drops it as infeasible.
-4. `CandidateSelector` scores every candidate against every policy in `default_policies()` and picks the lowest total penalty among the survivors, under the style rules below. Every policy runs on every candidate, so the VERBOSE scoreboard is complete.
-5. `PlanAssembler.finalize()` adds the EQ handover to the winner only.
+4. `CandidateSelector` scores every candidate against every policy in `default_policies()`. The cue and the entire overlap must fit the available incoming audio. The lowest total penalty among the survivors sets the style and tier under the rules below. The selector then compares the timing of eligible alternatives within that choice.
+5. `PlanAssembler.finalize()` adds the EQ handover to the winner only. It can adapt the winning blend or segue to the last kick or an exposed vocal line.
 
 `SmartCrossFade.build()` then hands the plan to `TransitionRenderer` for the filter chain and `CrossfadeTimingInfo`.
 
@@ -628,13 +636,20 @@ When every candidate is rejected, or no blend or cut survives, a rescue pass tri
 
 The plan's `TransitionStyle` says how it is timed and rendered. `TransitionContext.preferred_style` is `BLEND` for a beatmatchable tier and `SEGUE` for every other pair, and `OverlapPreferencePolicy` penalizes the other styles.
 
-- `BLEND`: the beatmatched blend, on tier `FULL_BLEND` or `TEMPO_BLEND`. A pair is beatmatchable with the same meter, a BPM gap of at most 6 % and at least 8 regular downbeats before the anchor; above a 3 % gap the incoming track must also open on its beat, with a kick in one of its first two bars. `FULL_BLEND` also needs compatible keys, RMS data and 4/4. 8 bars, 16 on a full blend between two near-instrumental decks, with a bass, mid and high EQ handover. The outgoing track ramps its tempo (rubberband, at most 6 %) before the overlap, over at least 10 seconds and at most about 0.3 % per second; `_drop_unneeded_stretch()` ships the blend unstretched when a deck has no kick in the overlap. A segue never replaces a surviving blend.
-- `SEGUE`: an unsynced overlap where the outgoing track has gone quiet. The quiet tail runs from the last bar-smoothed point at or above -8 dB of the track's sustained level to the audible end, the quiet head from the incoming start to its first rise to that level. The overlap is their sum, capped at 15 seconds and the room, and shrinks in steps down to the cut's length (at least 2 seconds) for the clash checks to choose from; quiet material shorter than that gives no segue. Within the quiet material a side that is already quiet plays as recorded (`nofade`) and a loud side fades equal-power; a longer overlap fades both sides. A segue that fades both sides keeps the EQ handover. A segue replaces a cut only when it lasts at least as long.
+- `BLEND`: the beatmatched blend, on tier `FULL_BLEND` or `TEMPO_BLEND`. A pair is beatmatchable with the same meter, a BPM gap of at most 6 % and at least 8 regular downbeats before the anchor; above a 3 % gap the incoming track must also open on its beat, with a kick in one of its first two bars. `FULL_BLEND` also needs compatible keys, RMS data and 4/4. Up to 8 bars, 16 on a full blend between two near-instrumental decks, with a bass, mid and high EQ handover. The outgoing track ramps its tempo (rubberband, at most 6 %) before the overlap, over at least 10 seconds and at most about 0.3 % per second; `_drop_unneeded_stretch()` ships the blend unstretched when a deck has no kick in the overlap. A segue never replaces a surviving blend.
+- `SEGUE`: an unsynced overlap where the outgoing track has gone quiet. The quiet tail runs from the last bar-smoothed point at or above -8 dB of the track's sustained level to the audible end, the quiet head from the incoming start to its first rise to that level. The overlap is their sum, capped at 15 seconds and the room, and shrinks in steps down to the cut's length (at least 2 seconds) for the selector to choose from; quiet material shorter than that gives no segue. Within the quiet material a side that is already quiet plays as recorded (`nofade`) and a loud side fades equal-power; a longer overlap fades both sides. A segue that fades both sides keeps the EQ handover. A segue replaces a cut only when it lasts at least as long.
 - `FILTER_OUT`: 4 or 2 outgoing bars (2 across meters) under a high-pass that sweeps from 20 to 600 Hz along with the volume fade, so the outgoing kick drops out. It suits a pair in the same meter up to a 20 % BPM gap.
 - `ECHO_OUT`: the outgoing dry signal stops on a downbeat, the beat before it repeats as four decaying taps at the outgoing tempo, and the incoming track starts at full level on its first downbeat. The mix runs through a -0.5 dB limiter. It suits a BPM gap above 20 % or a pair across meters.
 - `CUT`: an unsynced volume fade without EQ: 4 bars up to a 12 % BPM gap, 2 bars up to 20 %, 1 bar beyond, at most 2 bars across meters.
 
 A dressed style (`FILTER_OUT`, `ECHO_OUT`) replaces a winning cut whose kicks overlap for more than one beat, and wins on its own only in the rescue pass. The style that suits the gap (`TransitionContext.dressed_style`) wins when one survives, the other is the fallback.
+
+The assembler can make two changes without moving either cue or changing the duration.
+
+- `BASS_BLEND` releases the incoming bass shelf as the last outgoing kick ends. It needs at least two beats for the release, a gap of at least one beat before the planned swap and at least 6 dB of remaining attenuation. The incoming kick must run continuously from one beat before the exit through the swap. The other EQ schedules stay in place.
+- `VOCAL_SEGUE` keeps a lone opening or closing line audible for more of a segue. Only one side fades, over at least two bars of the singing deck and within the quiet material. When more than half a second of singing sits in the low-gain third, a cube-root curve lifts that side. The other side plays at recorded level and must have no competing line through the lifted part.
+
+Blends and segues can add two loud peaks, even with equal-power curves. The effective ceiling eases from full scale to -0.5 dB around the overlap and returns to full scale before solo playback. Paired gain ramps around a fixed limiter keep quieter audio within 0.01 dB of its original level. For tempo ramps that start at normal speed for at least half a second, the renderer plays the first 100 ms directly while Rubber Band warms up on the same samples.
 
 ### Clash Checks
 
@@ -643,11 +658,31 @@ Both checks only count what plays on both decks at once, so a voice or a kick on
 - Vocals (`VocalCollisionPolicy`): rejects 2 seconds or more of overlapping vocals, or 0.35 seconds or more weighted by the fade's simultaneous gain (`4p(1-p)`), and penalizes less. It abstains when both decks read as singing throughout (`vocal_collision_reliable`), and such a pair gets no segue.
 - Drums (`RhythmClashPolicy`): a bar carries a kick when its stored low band (20 to 120 Hz) reaches half the track's reference. It judges segues and dressed styles only, rejecting more than 2 bars of overlapping kicks, weighted the same way, and penalizing less. A blend beatmatches its kicks, and a clashing cut gives way to a dressed style at selection.
 
-Within its steps, the clash checks decide how long a segue runs. A segue may also run up to 15 seconds over loud material when neither deck sings near the boundary (vocal data required on both) and at least one of them has almost no kick there (`_beatless_long_qualifies()`).
+A segue may also run up to 15 seconds over loud material when neither deck sings near the boundary (vocal data required on both) and at least one of them has almost no kick there (`_beatless_long_qualifies()`).
+
+### Choosing the Overlap
+
+A longer overlap usually wins. With energy data on both tracks, `overlap_penalty()` weighs that preference against the music lost or obscured in the transition.
+
+- Distant keys can shorten a blend with more than four loud bars together, or a segue with more than two. The quiet intro and outro do not count. A missing key carries no penalty.
+- An instrumental passage can keep its length when the cues stay put. An eight-bar blend at a steady tempo needs aligned, active bars with bass on both decks, a strong drum part on at least one deck in every bar and no prominent midrange phrase. A segue with little or no kick on one side can start under the last sustained beat if the shorter fade would miss it. The outgoing bass must outweigh either lead range and the incoming rise must follow the outgoing drop.
+- When the keys disagree, the planner also checks for a drum intro or outro across eight bars. It compares downbeats at playback speed, including the final tempo adjustment. Both tracks need sustained bass and little midrange after the first bar. One side must have no detected singing, strong bass with treble in at least six bars and a bass pulse whose attack repeats with the beat. A bassline alone is insufficient. This only removes the key penalty. Incoming vocals keep the normal key check, and trim and vocal costs still apply.
+- A filter out can use two bars when the longer sweep still leaves both kicks audible together. On a sweep of eight seconds or less, a lone closing line can keep the longer sweep when the singer would still be present in the shorter one. The line needs room if it ends before the handover or the incoming track would still be quiet at half gain. When both tracks have active bass on most bars and active treble on at least half, the usual clash score decides.
+- On blends, cuts and filter outs, the selector counts vocals below half gain while the other track can mask them. It leaves out the quiet intro, the time before the incoming music builds and the time after the outgoing music falls away. A cue past the quiet intro can skip a phrase that carries into the louder music. Those skipped seconds, including the quiet pickup, cost twice as much as seconds at low gain. A mastered fade that plays as recorded gets no extra fade penalty.
+
+The alternative must survive the same checks, keep the tempo treatment and avoid increasing vocal or kick clashes. It must cover the incoming build as far as the original did, up to the earlier of the sustained rise or the groove, and leave room for the quiet intro.
+
+An earlier handover can expose a pause after a loud first note, even at the same fade length. From the last third of the proposed fade through the original handover, a full bar below -12 dB relative to the incoming track's sustained level counts as a pause. The selector keeps music under it. If the incoming music is quiet in the last third, the selector also checks that it has reached its sustained rise and avoids moving the handover from an audible bar into a quiet one.
+
+A blend or cut keeps the groove within a bar of the handover if the original reached that far. A blend also compares the incoming bar around each possible handover. Below the track's sustained level, the earlier bar needs at least 70% of the original bar's average RMS level. A louder peak at the original handover cannot rule out an earlier bar already at the sustained level.
+
+A segue leaves room for the outgoing quiet tail after the incoming build. Without a detected groove it allows up to twice the quiet intro to reach the sustained rise.
+
+A blend or cut can keep another bar of the outgoing song by ending on a nearby later downbeat with the same incoming cue. A cut or filter out can start the incoming song earlier to keep an opening phrase. If the chosen cue would skip more than half a second of singing, the selector can also try the untrimmed opening at the same duration and exit. It scores that candidate against all the same policies. A line that stays audible across the handover can carry the intro before the groove arrives. A tie keeps the initial choice.
 
 ### Logging and Replay
 
-With the streams setting `smart_fades_log_level` at DEBUG, the planner logs one `planned transition:` line per boundary: style, tier, quick fade trigger (meter, tempo, beat grid or intro), strategy, winning generator, bars, overlap, BPM gap, whether a blend stretches, and a reason for a segue (quiet tail and head, curves, which deck sings and kicks) or a dressed style (the kick clash of the cut it replaced). VERBOSE adds the context line and the full per-candidate scoreboard.
+With the streams setting `smart_fades_log_level` at DEBUG, the planner logs one `planned transition:` line per boundary: style, tier, quick fade trigger (meter, tempo, beat grid or intro), strategy, winning generator, bars, overlap, BPM gap, whether a blend stretches, and a reason for a segue (quiet tail and head, curves, which deck sings and kicks) or a dressed style (the kick clash of the cut it replaced). VERBOSE adds the context line, the full per-candidate scoreboard and the adjusted totals when the overlap changes.
 
 `scripts/smart_fades_replay.py` plans random track pairs from copies of a server's `audio_analysis.db` and `library.db` without playing anything, and writes `pairs.csv` and `summary.txt` (tiers, styles, overlap lengths, quick fade triggers, vocal and drum overlap, music style). To measure a planner change, run it on both sides with the same databases, seed and `--buffer`; `--code` loads `music_assistant` from another checkout. It reads analysis data and library metadata only, never audio.
 
@@ -677,6 +712,189 @@ audio stream:
 - Note: audio already sitting in a player's (pre)buffer is unaffected by overlay changes,
   which is why the queue controller restarts playback on an audible change. For the same
   reason a seek can momentarily shift the overlay position — acceptable for ambient content.
+
+## Changing the DSP while a stream plays
+
+A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead
+of the process that encodes the stream. A stream with the stage plays a DSP change without a
+restart. Any other stream runs in one process as before, and a DSP change restarts it.
+
+Which stream gets the stage:
+
+- A stream that starts within 5 minutes of the last time a user saved the player's DSP
+  (`config/players/dsp/save` or `config/players/dsp/apply_preset`). So the first save restarts
+  playback once, the stream that replaces it gets the stage, and later saves are seamless.
+- It keeps the stage until it ends, also when the 5 minutes are over. A stream that starts
+  after them runs in one process again.
+- A DSP change that is no save, as after a group change or a removed impulse response, starts
+  no such 5 minutes.
+- A stream whose output plan plays the player's loudness (see
+  [DSP loudness filter](#dsp-loudness-filter)), also without a save. A group that cannot run
+  DSP plays no loudness, so its stream gets no stage for it.
+- A Sendspin session that starts within those 5 minutes for one of its members. Each member
+  that runs filters gets a filter process of its own, so only the member whose DSP changed
+  switches, and the other members play on untouched. The session buffers about 2 s ahead
+  instead of 30 s while those 5 minutes last for one of its members. Once they are over for
+  all of them it buffers 30 s ahead again until it ends, and restarts once on a change, as a
+  session that started with the long buffer does.
+- A Sendspin member whose output plan plays loudness, also one that joins a running session.
+  Its filter process can switch, but loudness never makes the session buffer less. In a
+  session that buffers 30 s ahead, a DSP save still restarts playback once, and only a volume
+  step of the loudness is handed over.
+- Never: a mono stream, a live source with integer PCM, a track that goes out as a file or as
+  an HLS stream with its length, and a provider that builds its own stream from the DSP filters
+  (AirPlay, Snapcast, universal groups, MSX).
+
+What a change does on a stream with the stage:
+
+- The server starts a second filter process with the new chain, feeds it the last second of
+  input again and every chunk after that, and once it has caught up crossfades to it over
+  20 ms from one exact sample on, then closes the old process. The stream keeps its exact
+  length.
+- A filter that reaches further back than that second, such as a long impulse response, starts
+  without the tail of the audio from before the change.
+- While the new process catches up, the stream holds its output back once, for at most half a
+  second, so that the new process also catches up on audio that arrives as it plays, such as
+  radio.
+- While nothing reads the stream (a paused player), the change waits and takes effect at the
+  next read. When the new process has still not caught up 3 s after the stream is read again,
+  the stream keeps its old filters until the next change or the next stream.
+- A change is heard once the audio the player holds ahead has played, about 10 s on HTTP
+  players and about 2 s on Sendspin.
+
+Playback restarts instead:
+
+- on a stream without the stage, and after a group change
+- when a member of a Sendspin session that plays without a filter process switches its DSP on:
+  a member whose DSP was off and not saved within those 5 minutes when it started to play. The
+  session that replaces it gives the member one, so its next changes play without a restart
+- when the output channels change
+- when a DSP change switches off the DSP that a track's volume normalization left its limiting
+  to
+- when the new chain has put out no audio after 5 s, or has not caught up with a stream that is
+  read 3 s after its first audio. On audio that arrives as it plays, that is a chain that holds
+  the audio back over half a second longer than the one that plays.
+- when no stream of the player is open: the current track was handed over in full and the next
+  one is not fetched yet, or it is the last track
+- when the player fetched the next track while the stream of the track before still runs, and
+  the next one handed out audio: that audio would play the old filters between the new ones of
+  both tracks. The same holds for the next round of a track on repeat
+- when a stream that plays fails to take the change with any error, such as a filter process
+  that cannot start, also when another stream of the player took it. A stream that starts at the
+  moment of the save takes the change as it starts, and keeps the filters it started with when
+  that fails
+- when the player would hear the change more than 5 s (`DSP_LIVE_HEARD_MARGIN_SECONDS`) after
+  the head start of its stream, which counts as at least the 10 s of a buffered track: after
+  15 s, and after 17 s on a live HLS stream, whose head start is rounded up to whole segments.
+  Such a player holds more than the head start, as one that paused without closing its stream
+  or one that reports a position that sticks, and the restart is heard sooner
+
+How restarts for a DSP change behave:
+
+- A DSP change within 3 s of a restart for a DSP change restarts nothing. Once the 3 s are
+  over the newest change is handed over, or restarts playback once unless the stream that
+  restart started already read it.
+- While the restarted player does not report playing yet, for at most 30 s, a change waits the
+  same way. A player whose queue a stop or pause command halted since the restart does not
+  count as one that starts: a change then waits for nothing, and the next play reads it.
+- A restart never starts a player again that was stopped or paused meanwhile.
+
+When a changed DSP config is heard:
+
+- The newest stored DSP config of a player is followed by one `PLAYER_DSP_APPLIED` for that
+  player: after a save, and after a removed preset or impulse response changed the config of
+  the player. Its data is the seconds (float) from the event until the listener hears the
+  stored config. A config that a newer one replaced before its event was sent gets none, and
+  so does the config of a player that was removed.
+- A client shows a change as pending from its own save, or from the
+  `PLAYER_DSP_CONFIG_UPDATED` of someone else's, until the applied event has arrived and its
+  seconds have passed. The event can arrive before the result of the save command, so an
+  event that arrives while the client's own save for that player still waits counts for that
+  save.
+- A stream that takes the change tells when its player plays the frame the new chain plays
+  from, which `FilterHandover.hand_over()` returns, also for a chain that plays already.
+  - A stream served over HTTP places that frame by the position the protocol it is served to
+    reports: the frame lies as far ahead as its seconds from the start of the stream exceed
+    that position. The stream of the item after the playing one adds the length of the
+    playing item's stream, known once that item was handed over in full.
+  - A Sendspin session places it by the time at which the commit with that frame plays, and
+    tells no time when that commit does not come within the time a handover gets to land.
+- The earliest time a stream tells counts. A stream that cannot tell leaves it to the others:
+  a paused player, one that reported no position yet. When none can tell, the change counts
+  as heard now.
+- A restart counts as heard when its play command returned. A change made within
+  `DSP_RESTART_SETTLE_SECONDS` after a restart counts as heard once the restarted stream is
+  found to have read it, and else when the handover or the restart that follows tells.
+- The event comes no later than `DSP_APPLIED_TIMEOUT_SECONDS` after the config was stored,
+  then with 0. A config that changes nothing of what plays sends it with 0 at once. On a
+  paused stream that takes the change, that lasts about a second.
+- After a restart the event comes before the player has started the new stream, so the
+  change is heard later than told by the time the player takes to start.
+- A stream of a queue item tells no time once the session handed another stream of that item
+  over in full, as with repeat one, since the position does not tell which of the two plays.
+
+Pacing: a flow stream, a realtime stream (also every stream its provider gives as a radio
+stream) and a live HLS stream with the stage are paced by the encoding process as any other
+stream. Any other single item with the stage on a plain stream, a track or a radio item its
+provider streams as a track, is paced by the server between the two processes, at the same pace.
+A player that fetches it while it still holds the rest of the track before gets that rest counted
+against the head start: the head start goes out at playback speed while the rest plays, so the
+player holds no more than the head start and the stream does not stand still at the track change.
+
+## DSP loudness filter
+
+The player's DSP config holds loudness as one filter of its list (`type: "loudness"` with
+`reference_volume`), at most one. It plays at its place in the list, and only while the DSP
+switch is on.
+
+- It adds bass as the player's volume drops below the reference volume: a first-order low shelf
+  with its half-gain point at 170 Hz (FFmpeg's `bass` with `p=1`, whose frequency is that point)
+  and a constant cut of every frequency by 8 dB, the largest boost, so the stream never rises
+  above full scale and the volume changes the level as it does without loudness. The boost is 0
+  at and above the reference and grows by 0.4 dB per dB of volume below it, up to +8 dB at
+  20 dB below. There is no treble boost.
+- The volume turns into dB by 33 dB per tenfold volume, which makes half the slider 10 dB
+  quieter.
+- A save after which loudness plays (the DSP and its loudness filter on) and that has no
+  reference volume stores one: the player's volume limited to 20 to 70. Without a stored one
+  it plays at 40. A preset without a reference volume plays the player's own and stays
+  selected whatever it is.
+- Each player's loudness follows its own volume, also as a member of a group that runs DSP per
+  player, and never the group volume. A group that cannot run DSP plays none.
+- The output details of a stream leave loudness out of the DSP's `filters` and report the boost
+  it plays as `loudness_bass_db`, None when it plays none. A client on a models version without
+  the loudness filter fails to read a filter list that holds one. Such an output is never
+  reported bit perfect.
+- The output details of a stream show a changed DSP config or a new boost once that stream
+  plays it, so a save that a stream cannot take shows the old chain until the restart.
+
+How it follows the volume:
+
+- Loudness never makes a player's DSP live. A stream whose plan plays it gets the stage, which
+  costs one more ffmpeg process per stream of the player, and a Sendspin member a filter
+  process that can switch.
+- Once a player's volume has held for 0.4 s and the boost changed by at least 0.5 dB, its
+  playing streams hand over to the new boost as a DSP change does, a Sendspin group only for
+  that member, also while the group buffers 30 s ahead.
+- The new boost is heard once the audio the player holds ahead has played: about 10 s on HTTP
+  players, and on a Sendspin group the audio the group has buffered, up to 30 s, about 2 s
+  shortly after a DSP save.
+- A volume change stores no config, so it sends no `PLAYER_DSP_CONFIG_UPDATED` and no
+  `PLAYER_DSP_APPLIED`.
+- A volume change never restarts playback. When no stream takes the new boost, the next stream
+  plays it. A stream that started before loudness was switched on has no stage, and switching
+  it on is a save, which restarts playback as a first save does.
+- A stream takes the new boost also where it would restart for a DSP save: when the player
+  holds more of it than the head start, and when it is a next track that the player fetched
+  while the track before still streams, whose start already handed out keeps the old boost.
+- A track that goes out as a file has no stage, so each request for it is encoded with the boost
+  of the volume at that moment. A player that goes on with a file in a new request after a
+  volume change (a reconnect, or a seek back to the start, whose first 1 MB the server keeps
+  and sends again as it was) hears the bass step there, without the 20 ms crossfade of a
+  handover.
+- AirPlay, Snapcast, universal groups and MSX build their own stream from the DSP filters and
+  take no handover, so there the boost follows the volume at the next stream, as after a play,
+  a skip or a seek.
 
 ## Stream Types
 

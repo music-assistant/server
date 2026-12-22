@@ -188,7 +188,10 @@ class LiveAnnouncementManager:
         # this route rides on the webserver instead of the stream server because it is
         # the only one of the two that is authenticated (and reachable over https).
         self._unregister = self.mass.webserver.register_dynamic_route(
-            LIVE_ANNOUNCEMENT_ROUTE, self.handle_ws, "GET"
+            LIVE_ANNOUNCEMENT_ROUTE,
+            self.handle_ws,
+            "GET",
+            webrtc_channel="live_announcement",
         )
 
     async def close(self) -> None:

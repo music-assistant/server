@@ -83,6 +83,8 @@ class _PlayerControllerBase(CoreController):
     _register_lock: asyncio.Lock
     _pending_protocol_evaluations: dict[str, asyncio.TimerHandle]
     audio_sources: AudioSourceSessions
+    _dsp_restarted_at: dict[str, float]
+    _dsp_follow_ups: dict[str, asyncio.Future[float]]
     _member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]]
     _power_on_waits: dict[str, _PowerOnWait]
     _power_cuts: dict[str, bool]
@@ -696,6 +698,7 @@ class _PlayerControllerBase(CoreController):
         def get_group_and_player_lock(
             self, player_id: str
         ) -> AbstractAsyncContextManager[None]: ...
+        def get_playback_locks(self, *player_ids: str) -> AbstractAsyncContextManager[None]: ...
         def _playback_owner_locks(
             self, player_id: str, *, hold_player: bool
         ) -> AbstractAsyncContextManager[None]: ...
@@ -881,6 +884,8 @@ class _PlayerControllerBase(CoreController):
             target_player: str,
             player_ids_to_add: list[str] | None = None,
             player_ids_to_remove: list[str] | None = None,
+            *,
+            on_request: bool = False,
         ) -> None: ...
         async def cmd_ungroup(self, player_id: str) -> None: ...
         def _handle_membership_cleanup_on_state_change(
@@ -894,6 +899,7 @@ class _PlayerControllerBase(CoreController):
             player_ids_to_remove: list[str] | None = None,
             *,
             new_content: bool = False,
+            on_request: bool = False,
         ) -> tuple[PlayerProtocol, object] | None: ...
         async def _transfer_ad_hoc_leadership(
             self, leader: Player, remaining_members: list[str]

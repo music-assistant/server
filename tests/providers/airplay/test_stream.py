@@ -5902,7 +5902,7 @@ async def test_auth_failed_surfaces_authentication_failed_error() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["auth_required", "auth_failed"])
 async def test_refused_connection_is_not_reported_as_a_password_problem(code: str) -> None:
-    """A device that turns the handshake away points at pairing, not at a password."""
+    """A device that refuses the connection points at its speaker access and pairing, not at a password."""
     stream = AirPlayStream(_make_player())
     stream._handle_status_line(f'[STATUS] error code={code} http=403 detail="refused"')
     stream._process_ended.set()
@@ -5914,6 +5914,7 @@ async def test_refused_connection_is_not_reported_as_a_password_problem(code: st
         await stream.wait_for_connection()
 
     assert err.value.translation_key == "connection_refused"
+    assert "speaker access" in str(err.value)
 
 
 @pytest.mark.asyncio

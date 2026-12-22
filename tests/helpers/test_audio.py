@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -185,12 +186,12 @@ def test_build_concat_filelist_starts_the_first_part_at_the_inpoint() -> None:
 
 
 def test_no_code_builds_a_loudnorm_filter() -> None:
-    """Loudness is measured with ebur128 only, so no source names the loudnorm filter."""
+    """Reject FFmpeg's loudnorm filter, not the Python package pyloudnorm."""
     package = Path(audio_helper.__file__).parents[1]
     offenders = [
         str(path.relative_to(package))
         for path in sorted(package.rglob("*.py"))
-        if "loudnorm" in path.read_text(encoding="utf-8")
+        if re.search(r"\bloudnorm\b", path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
 
@@ -370,6 +371,68 @@ async def test_an_error_of_the_source_reaches_the_stream_consumer() -> None:
     assert await anext(stream) == _audio(0.05)
     with pytest.raises(RuntimeError, match="source failed"):
         await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_holds_after_the_burst_until_its_start_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a later start time the head start passes at once and the rest waits for it."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=8000,
+        bit_depth=16,
+        channels=1,
+    )
+
+    async def _instant_producer() -> AsyncGenerator[bytes]:
+        for _ in range(4):
+            yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
+
+    received = 0
+    # the chunks received when the pacer waits, and how long it waits
+    waits: list[tuple[int, float]] = []
+
+    async def _sleep(delay: float) -> None:
+        waits.append((received, delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    start_time = asyncio.get_running_loop().time() + 1000
+    async for _ in realtime_pcm_pacer(
+        _instant_producer(), pcm_format, initial_burst_s=0.2, start_time=start_time
+    ):
+        received += 1
+
+    # the chunk that crosses the burst passes before the pacer waits, for its start time
+    assert waits[0][0] == 3
+    assert waits[0][1] > 999
+
+
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_makes_up_a_stall_no_faster_than_its_catchup() -> None:
+    """Output that fell behind after a slow read passes at the catch-up speed, not at once."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=8000,
+        bit_depth=16,
+        channels=1,
+    )
+
+    async def _instant_producer() -> AsyncGenerator[bytes]:
+        for _ in range(20):
+            yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
+
+    loop = asyncio.get_running_loop()
+    paced = realtime_pcm_pacer(_instant_producer(), pcm_format, initial_burst_s=0, catchup=2)
+    await anext(paced)
+    await asyncio.sleep(0.6)
+    resumed = loop.time()
+    for _ in range(6):
+        await anext(paced)
+    await paced.aclose()
+
+    # 0.5s behind, the six chunks take about 0.25s at 2x instead of passing at once
+    assert loop.time() - resumed > 0.15
 
 
 _CD_QUALITY = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import pyloudnorm
 import soxr
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType
@@ -58,7 +60,10 @@ OVERLAP_SAMPLES: int = 2048
 
 # CLAP's HTSAT audio encoder takes a fixed 7-second input at 44.1 kHz.
 CLAP_WINDOW_SECONDS: int = 7
+CLAP_TARGET_LUFS = -26.0
 CLAP_SKIP_SECONDS: int = 45
+CLAP_BALANCED_MARGIN: float = 0.15
+CLAP_THOROUGH_OUTRO_SECONDS: int = 15
 CLAP_MIN_WINDOW_SECONDS: float = 1.0
 
 CLAP_SAMPLING_FAST: str = "fast"
@@ -153,19 +158,24 @@ def compute_clap_target_starts(
         start_seconds = (track_duration_s - CLAP_WINDOW_SECONDS) / 2.0
         return [int(start_seconds * source_sr)]
 
-    usable_start = float(CLAP_SKIP_SECONDS)
-    usable_end = track_duration_s - CLAP_WINDOW_SECONDS
-    if preset_n <= 1:
-        return [int(usable_start * source_sr)]
-
-    usable_seconds = usable_end - usable_start
-    max_non_overlap = int(usable_seconds // CLAP_WINDOW_SECONDS) + 1
+    # Keep the window budget independent of the margins used to avoid fades.
+    max_non_overlap = int((track_duration_s - CLAP_SKIP_SECONDS) // CLAP_WINDOW_SECONDS)
     effective_n = max(1, min(preset_n, max_non_overlap))
+    first = CLAP_SKIP_SECONDS * source_sr
     if effective_n == 1:
-        return [int(usable_start * source_sr)]
+        return [first]
 
-    positions = np.linspace(usable_start, usable_end, effective_n)
-    return [int(p * source_sr) for p in positions]
+    duration = round(track_duration_s * source_sr)
+    window = CLAP_WINDOW_SECONDS * source_sr
+    last = duration - window
+    if preset_n == CLAP_WINDOW_COUNTS[CLAP_SAMPLING_BALANCED]:
+        first = math.ceil(duration * CLAP_BALANCED_MARGIN)
+        last -= first
+    elif preset_n == CLAP_WINDOW_COUNTS[CLAP_SAMPLING_THOROUGH]:
+        earliest_last = first + (effective_n - 1) * window
+        last = max(last - CLAP_THOROUGH_OUTRO_SECONDS * source_sr, earliest_last)
+
+    return [first + i * (last - first) // (effective_n - 1) for i in range(effective_n)]
 
 
 def _dispatch_clap_chunk(
@@ -289,7 +299,7 @@ def _decode_resample_extract(
 class SonicAnalysisProvider(AudioAnalysisProvider):
     """Audio analysis provider running librosa scalars + CLAP zero-shot per track."""
 
-    analysis_version: int = 1
+    analysis_version: int = 2
     # the embeddings only serve music similarity, nothing reads them for audiobooks,
     # podcasts or radio
     media_types = frozenset({MediaType.TRACK})
@@ -737,7 +747,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         source_sr: int,
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """
-        Run CLAP inference on a single 7-second window.
+        Normalize a mono window to -26 LUFS for both CLAP embeddings and attributes.
 
         :param window_audio: Mono float32 audio at source_sr.
         :param source_sr: Sample rate of window_audio.
@@ -749,6 +759,13 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         text_embeddings = self._clap_text_embeddings
         if model is None or text_embeddings is None:
             return None
+        # The DSP path must retain the original levels. Silence and windows shorter
+        # than one R128 gating block have no measurable integrated loudness.
+        meter = pyloudnorm.Meter(source_sr, filter_class="DeMan")
+        if len(window_audio) >= meter.block_size * source_sr:
+            loudness = float(meter.integrated_loudness(window_audio.astype(np.float64)))
+            if np.isfinite(loudness):
+                window_audio = window_audio * 10 ** ((CLAP_TARGET_LUFS - loudness) / 20)
         window_tensor = torch.from_numpy(window_audio)
         audio_embs = model.get_audio_embeddings_from_tensor([window_tensor], source_sr)
         similarities = model.compute_similarity(audio_embs, text_embeddings)

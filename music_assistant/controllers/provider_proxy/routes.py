@@ -78,7 +78,7 @@ ROUTES: Final[tuple[Route, ...]] = (
         hosts=frozenset({"webservice.fanart.tv"}),
         path_prefixes=("/v3/music/",),
         app_key_headers=frozenset({"api-key"}),
-        user_credential_headers=frozenset({"client_key"}),
+        user_credential_headers=frozenset({"client-key"}),
     ),
     Route(
         key="theaudiodb",

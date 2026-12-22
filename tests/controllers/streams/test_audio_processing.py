@@ -6,6 +6,7 @@ import asyncio
 import cmath
 import logging
 import math
+import time
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -28,6 +29,7 @@ from music_assistant_models.dsp import (
     ConvolutionFilter,
     DSPConfig,
     DSPState,
+    GainFilter,
     ToneControlFilter,
 )
 from music_assistant_models.enums import (
@@ -50,6 +52,7 @@ from music_assistant_models.player_queue import PlayLogEntry
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
     CONF_CROSSOVER_FREQUENCY,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_SUBWOOFER_LEVEL,
@@ -63,6 +66,7 @@ from music_assistant.controllers.streams.audio_processing import (
     get_normalization_details,
 )
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
+from music_assistant.helpers import dsp
 from music_assistant.helpers.dsp import ComplexFilter
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import (
@@ -329,6 +333,40 @@ def test_an_output_with_a_hidden_transform_is_not_bit_perfect(alters_audio: bool
 
     chain = cast("AudioProcessingChain", streamdetails.audio_processing)
     assert chain.outputs[0].fidelity.bit_perfect is not alters_audio
+
+
+@pytest.mark.parametrize(("loudness_bass_db", "bit_perfect"), [(None, True), (0.0, False)])
+def test_an_output_that_plays_loudness_is_not_bit_perfect(
+    loudness_bass_db: float | None, bit_perfect: bool
+) -> None:
+    """Loudness alters the samples also at no boost, though it is not one of the DSP filters."""
+    manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    headroom = codec_audio_format(ContentType.PCM_F32LE, 44100, 32)
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=headroom,
+        pcm_format=headroom,
+        normalization=None,
+        playback_speed=1.0,
+    )
+    lossless_plan.input_format = headroom
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    lossless_plan.output_details.dsp = AudioDSPDetails(
+        state=DSPState.ENABLED, loudness_bass_db=loudness_bass_db
+    )
+    manager.update_output(
+        "player-1",
+        lossless_plan,
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
 
 
 def test_shared_output_destinations_are_registered_atomically() -> None:
@@ -937,9 +975,10 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(
         enabled=True,
-        input_gain=-1.0,
-        filters=[ToneControlFilter(enabled=True, bass_level=2.0)],
-        output_gain=-0.5,
+        filters=[
+            GainFilter(enabled=True, gain=-1.0),
+            ToneControlFilter(enabled=True, bass_level=2.0),
+        ],
         preset_id="night",
     )
     mass.config.get_protocol_value.return_value = "left"
@@ -960,9 +999,10 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
     assert plan.filter_params[-1] == "pan=mono|c0=FL"
     assert plan.output_details.dsp == AudioDSPDetails(
         state=DSPState.ENABLED,
-        input_gain=-1.0,
-        filters=[ToneControlFilter(enabled=True, bass_level=2.0)],
-        output_gain=-0.5,
+        filters=[
+            GainFilter(enabled=True, gain=-1.0),
+            ToneControlFilter(enabled=True, bass_level=2.0),
+        ],
         preset_id="night",
     )
     assert plan.dsp_config_id == "player-1"
@@ -976,6 +1016,91 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
         session_id="session-1",
         queue_item_id="item-1",
     )
+
+
+class _PlanReads:
+    """Output plans of player-1, each read a second after the one before."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Initialize a streams audio controller on a clock that only a read moves."""
+        self.mass = MagicMock()
+        self.mass.players.get_output_protocol.return_value = None
+        self.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+        self.mass.config.get_protocol_value.return_value = "stereo"
+        self.audio = StreamsAudio(cast("Any", self.mass))
+        self.now = 1.0
+        monkeypatch.setattr(time, "monotonic", lambda: self.now)
+
+    def read(self, session_id: str, queue_item_id: str | None, current_session_id: str) -> None:
+        """
+        Read an output plan for a queue item.
+
+        :param session_id: The queue or live source session the plan is read for.
+        :param queue_item_id: The queue item the plan is read for, None for a live source.
+        :param current_session_id: The session the queue is in.
+        """
+        self.now += 1.0
+        self.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
+            session_id=current_session_id
+        )
+        pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+        self.audio.get_player_output_plan(
+            "player-1",
+            pcm_format,
+            pcm_format,
+            queue_id="queue-1",
+            session_id=session_id,
+            queue_item_id=queue_item_id,
+        )
+
+
+def test_only_the_first_output_plan_of_a_session_tells_what_its_stream_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plan read later in a session, as for its next item, is no sign of a restarted stream."""
+    plans = _PlanReads(monkeypatch)
+    plans.read("session-1", "item-1", current_session_id="session-1")
+    changed_at = plans.now + 0.5
+
+    plans.read("session-1", "item-2", current_session_id="session-1")
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+    plans.read("session-2", "item-1", current_session_id="session-2")
+    assert plans.audio.dsp_read_since("player-1", changed_at)
+
+
+def test_an_output_plan_of_a_session_the_queue_left_tells_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late request of an earlier session does not pass for the stream the queue plays now."""
+    plans = _PlanReads(monkeypatch)
+    plans.read("session-2", "item-1", current_session_id="session-2")
+    changed_at = plans.now + 0.5
+
+    plans.read("session-1", "item-9", current_session_id="session-2")
+    plans.read("session-2", "item-2", current_session_id="session-2")
+
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+
+
+def test_the_first_output_plan_of_a_live_source_tells_what_its_stream_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live source streams in a session of its own, which no queue is in."""
+    plans = _PlanReads(monkeypatch)
+    sources = plans.mass.players.audio_sources
+    sources.get.return_value = SimpleNamespace(playback_session_id="source-1")
+    plans.read("source-1", None, current_session_id="session-1")
+    changed_at = plans.now + 0.5
+
+    plans.read("source-1", None, current_session_id="session-1")
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+    # the source selected again plays in a new session, a late plan of the one before tells nothing
+    sources.get.return_value = SimpleNamespace(playback_session_id="source-2")
+    plans.read("source-1", None, current_session_id="session-1")
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+    plans.read("source-2", None, current_session_id="session-1")
+    assert plans.audio.dsp_read_since("player-1", changed_at)
+    sources.get.assert_called_with("queue-1")
 
 
 def test_player_output_plan_downmixes_to_mono() -> None:
@@ -1041,7 +1166,9 @@ def test_player_output_plan_plays_the_channel_of_a_speaker(
     """
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
-    mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=True, input_gain=-2.0)
+    mass.config.get_player_dsp_config.return_value = DSPConfig(
+        enabled=True, filters=[GainFilter(enabled=True, gain=-2.0)]
+    )
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
@@ -1059,17 +1186,17 @@ LOW_PASS_80 = "low-pass 80 Hz Q 0.707"
 HIGH_PASS_80 = "high-pass 80 Hz Q 0.707"
 
 
-def _set_mass(values: dict[str, Any], *, input_gain: float = 0.0) -> MagicMock:
+def _set_mass(values: dict[str, Any], *, gain: float = 0.0) -> MagicMock:
     """
     Return a mocked server whose multi-channel player stores these settings.
 
     :param values: The stored values of the protocol of the player, by key.
-    :param input_gain: The input gain of the DSP of the player, which is off without one.
+    :param gain: The gain of the Gain filter in the DSP of the player, which is off without one.
     """
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(
-        enabled=bool(input_gain), input_gain=input_gain
+        enabled=bool(gain), filters=[GainFilter(enabled=True, gain=gain)] if gain else []
     )
     mass.config.get_protocol_value.side_effect = lambda _id, key, default=None: values.get(
         key, default
@@ -1236,7 +1363,7 @@ def test_player_output_plan_splits_the_bass_between_a_subwoofer_and_the_main_spe
     alters the audio of the player: every speaker reports that, also one it leaves as it is.
     The mono sum is reported as one.
     """
-    audio = StreamsAudio(cast("Any", _set_mass(values, input_gain=-2.0)))
+    audio = StreamsAudio(cast("Any", _set_mass(values, gain=-2.0)))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan(
@@ -1244,7 +1371,7 @@ def test_player_output_plan_splits_the_bass_between_a_subwoofer_and_the_main_spe
     )
 
     assert _describe(plan.filter_params, 48000) == ["volume=-2.0dB", *filters]
-    assert plan.output_details.dsp.filters == []
+    assert plan.output_details.dsp.filters == [GainFilter(enabled=True, gain=-2.0)]
     assert plan.output_details.source_channel == (AudioChannel.ALL if MONO_SUM in filters else None)
     splits_bass = (channel == SpeakerChannel.LFE or with_subwoofer) and (
         values.get(CONF_HIGH_PASS_MAIN_SPEAKERS, True)
@@ -1394,7 +1521,9 @@ def test_player_output_plan_excludes_neutral_filters() -> None:
     )
 
 
-def _convolution_plan(known_ir_ids: list[str]) -> AudioOutputPlan:
+def _convolution_plan(
+    known_ir_ids: list[str], ir_rate: int = 0, stream_rate: int = 48000
+) -> AudioOutputPlan:
     """Build an output plan for a player convolving with impulse response "abc123"."""
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
@@ -1403,10 +1532,12 @@ def _convolution_plan(known_ir_ids: list[str]) -> AudioOutputPlan:
         enabled=True,
         filters=[ConvolutionFilter(enabled=True, ir_id="abc123")],
     )
-    mass.config.get_dsp_irs.return_value = [{"ir_id": ir_id} for ir_id in known_ir_ids]
+    mass.config.get_dsp_irs.return_value = [
+        {"ir_id": ir_id, "sample_rate": ir_rate} for ir_id in known_ir_ids
+    ]
     mass.config.get_protocol_value.return_value = "stereo"
     audio = StreamsAudio(cast("Any", mass))
-    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, stream_rate, 32)
     return audio.get_player_output_plan(
         "player-1",
         audio_format,
@@ -1432,6 +1563,24 @@ def test_player_output_plan_keeps_convolution_with_known_ir() -> None:
     assert len(plan.output_details.dsp.filters) == 1
     complex_filters = [param for param in plan.filter_params if isinstance(param, ComplexFilter)]
     assert [f.inputs[0].path for f in complex_filters] == ["/storage/dsp_irs/abc123.wav"]
+
+
+def test_player_output_plan_convolves_at_the_rate_of_the_stored_impulse_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream at another rate than its impulse response is convolved at the IR's rate."""
+    # an ffmpeg with libsoxr, which the server then resamples every stream with
+    monkeypatch.setattr(
+        dsp, "get_global_cache_value", lambda key: key == CACHE_ATTR_LIBSOXR_PRESENT
+    )
+    plan = _convolution_plan(known_ir_ids=["abc123"], ir_rate=44100, stream_rate=96000)
+
+    convolution = next(
+        index for index, param in enumerate(plan.filter_params) if isinstance(param, ComplexFilter)
+    )
+    soxr = "aresample=resampler=soxr:precision=30"
+    assert plan.filter_params[convolution - 1] == f"{soxr}:osr=44100"
+    assert plan.filter_params[convolution + 1] == f"{soxr}:osr=96000"
 
 
 def test_player_output_plan_prefers_rendering_player_channels() -> None:

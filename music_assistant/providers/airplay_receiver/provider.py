@@ -1213,7 +1213,7 @@ class AirPlayReceiverProvider(PluginProvider):
             )
             return
 
-        # Type check: ensure we have a valid player ID; queue_id == player_id by convention
+        # Type check: ensure we have a valid player ID
         player_id = daemon.in_use_by_player
         if not player_id:
             return

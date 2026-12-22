@@ -24,14 +24,17 @@ from music_assistant.controllers.player_queues.constants import (
     QUEUE_CACHE_SAVE_DELAY,
 )
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
+from music_assistant.controllers.player_queues.queue_ids import derived_queue_id
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from tests.common import bare_queue_controller
+from tests.common import bare_queue_controller, bind_queue_id_for_registration
 
 if TYPE_CHECKING:
     from music_assistant.controllers.cache import CacheController
     from music_assistant.mass import MusicAssistant
 
-QUEUE_ID = "p1"
+PLAYER_ID = "p1"
+# the queue id of a player without a stored config
+QUEUE_ID = derived_queue_id(PLAYER_ID)
 DAY = 86400
 
 
@@ -81,8 +84,9 @@ def _controller(
     ctrl._queue_data = {}
     ctrl._resolve_default_toggles = MagicMock()  # type: ignore[method-assign]
     ctrl.on_player_update = MagicMock()  # type: ignore[method-assign]
-    player = SimpleNamespace(player_id=QUEUE_ID, name="Player A", available=True)
+    player = SimpleNamespace(player_id=PLAYER_ID, name="Player A", available=True)
     ctrl.mass.players.get_player = MagicMock(return_value=player)
+    bind_queue_id_for_registration(ctrl, PLAYER_ID)
     scheduled: list[tuple[Any, tuple[Any, ...]]] = []
     ctrl.mass.call_later.side_effect = lambda _delay, target, *args, **_kwargs: scheduled.append(
         (target, args)

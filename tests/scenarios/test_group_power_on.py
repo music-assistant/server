@@ -13,7 +13,6 @@ from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature, QueueOption
 from music_assistant_models.errors import (
     InsufficientPermissions,
-    MusicAssistantError,
     PlayerCommandFailed,
     PlayerUnavailableError,
     ResourceBusyError,
@@ -1295,17 +1294,24 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
     scenario: Scenario, group: str, state: str, source: str
 ) -> None:
     """
-    A queue that is selected as the source of a group starts nothing and switches no member on.
+    A queue that does not play starts nothing as the source of a group: no member is switched on.
 
     Den is switched off at its plug, and the group plays on Kitchen and Office or is idle.
-    Its own queue, or the queue of Bedroom, is selected as its source. That only names what
-    the group plays next: Den's plug stays off and nothing waits.
+    Its own queue, or the paused queue of Bedroom, which moves to the group, is selected as its
+    source. Neither starts anything: Den's plug stays off and nothing waits.
 
     :param state: Whether the group plays or is idle.
     :param source: The queue that is selected.
     """
     group_id, _, player_ids, plug = await _group_with_den_switched_off(scenario, group, state)
     bedroom_id = await _bedroom(scenario)
+    queues = scenario.mass.player_queues
+    selected_queue_id = queues.queue_id_for(group_id)
+    if source == "the queue of another player":
+        await scenario.play(bedroom_id)
+        await queues.pause(bedroom_id)
+        await scenario.advance(1)
+        selected_queue_id = queues.queue_id_for(bedroom_id)
 
     select = await scenario.command(
         scenario.mass.players.select_source(
@@ -1316,6 +1322,7 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
 
     assert select.done()
     await select
+    assert queues.queue_id_for(group_id) == selected_queue_id
     assert plug.commands == []
     assert _state(scenario, player_ids[2]).powered is False
     await _stop(scenario, group_id)
@@ -1971,14 +1978,14 @@ async def test_a_restart_for_changed_dsp_settings_switches_no_member_on(
     control.power_on = power_on
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
 
+    # a group that plays no queue may fail to play again, with or without a member that is
+    # switched off
+    scenario.expect_log("Could not restart playback of Player")
     restart = await scenario.command(players.on_player_dsp_change(group_id))
     await scenario.advance(5)
 
     assert restart.done()
-    with contextlib.suppress(MusicAssistantError):
-        # a group that plays no queue may fail to play again, with or without a member that
-        # is switched off
-        await restart
+    await restart
     assert plug.commands == []
     assert _state(scenario, player_ids[2]).powered is False
     await _stop(scenario, group_id)

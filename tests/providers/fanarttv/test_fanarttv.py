@@ -146,3 +146,15 @@ async def test_rate_limit_text_in_a_200_answer_is_a_temporary_failure(
         await wait_for_cache_writes(provider.mass)
 
     assert get.call_count == 2
+
+
+async def test_personal_key_is_sent_in_the_header_fanart_tv_reads(
+    provider: FanartTvMetadataProvider,
+) -> None:
+    """A personal key set by the user is sent to fanart.tv as its client-key header."""
+    cast("MagicMock", provider.config).get_value.return_value = "personal-key"
+    get = _answer_with(provider, 200, ARTWORK)
+
+    await provider._get_data(f"music/{ARTIST_MBID}")
+
+    assert get.call_args.kwargs["headers"]["client-key"] == "personal-key"

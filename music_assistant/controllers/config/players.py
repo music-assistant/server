@@ -79,6 +79,7 @@ from music_assistant.constants import (
     OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
     SAME_AS_PLAYBACK_QUALITY,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -1325,7 +1326,8 @@ class PlayerConfigMixin:
                     default_entries.append(_create_live_source_quality_config_entry(player))
                 if len(player.playback_quality_codecs) > 1:
                     default_entries.append(_create_radio_quality_config_entry(player))
-                default_entries.append(CONF_ENTRY_ENABLE_ICY_METADATA)
+                if (default_icy_metadata := player.default_icy_metadata) is not None:
+                    default_entries.append(_create_icy_metadata_config_entry(default_icy_metadata))
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
@@ -2021,10 +2023,9 @@ def create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
         key=CONF_PLAYBACK_QUALITY,
         type=ConfigEntryType.STRING,
         options=[
-            ConfigValueOption(level.value, disabled=level not in codecs)
-            for level in PlaybackQuality
+            ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality
         ],
-        default_value=player.default_playback_quality.value,
+        default_value=player.default_playback_quality,
         category="protocol_generic",
         requires_reload=True,
     )
@@ -2046,12 +2047,9 @@ def _create_live_source_quality_config_entry(player: PlayerProtocol) -> ConfigEn
                 SAME_AS_PLAYBACK_QUALITY,
                 disabled=not player.live_sources_can_follow_playback_quality,
             ),
-            *(
-                ConfigValueOption(level.value, disabled=level not in codecs)
-                for level in PlaybackQuality
-            ),
+            *(ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality),
         ],
-        default_value=SAME_AS_PLAYBACK_QUALITY if default is None else default.value,
+        default_value=SAME_AS_PLAYBACK_QUALITY if default is None else default,
         category="protocol_generic",
         advanced=True,
         requires_reload=True,
@@ -2071,15 +2069,19 @@ def _create_radio_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
         options=[
             ConfigValueOption(FOLLOW_THE_STATION),
             ConfigValueOption(SAME_AS_PLAYBACK_QUALITY),
-            *(
-                ConfigValueOption(level.value, disabled=level not in codecs)
-                for level in PlaybackQuality
-            ),
+            *(ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality),
         ],
         default_value=FOLLOW_THE_STATION,
         category="protocol_generic",
         advanced=True,
         requires_reload=True,
+    )
+
+
+def _create_icy_metadata_config_entry(default: IcyMetadata) -> ConfigEntry:
+    """Return the ICY metadata entry of a protocol with the given default."""
+    return ConfigEntry.from_dict(
+        {**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "default_value": default.value}
     )
 
 
@@ -2094,10 +2096,9 @@ def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
         key=CONF_PLAYBACK_METHOD,
         type=ConfigEntryType.STRING,
         options=[
-            ConfigValueOption(method.value, disabled=method not in methods)
-            for method in PlaybackMethod
+            ConfigValueOption(method, disabled=method not in methods) for method in PlaybackMethod
         ],
-        default_value=player.default_playback_method.value,
+        default_value=player.default_playback_method,
         category="protocol_generic",
         requires_reload=True,
     )
