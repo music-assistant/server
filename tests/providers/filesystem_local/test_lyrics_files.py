@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -17,10 +19,11 @@ from music_assistant.helpers.tags import AudioTags
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import CACHE_CATEGORY_LYRICS_FILES
-from music_assistant.providers.filesystem_local.helpers import FileSystemItem
+from music_assistant.providers.filesystem_local.helpers import FileSystemItem, recursive_iter
 
 INSTANCE_ID = "filesystem_local--music"
 PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags"
+WALK_TARGET = "music_assistant.providers.filesystem_local.recursive_iter"
 TRACK_PATH = "The Band/First Album/First Song.mp3"
 LYRICS = "[00:01.00]This is the first line of our song\n[00:05.00]This is the second line"
 OTHER_LYRICS = "[00:02.00]This is the new first line\n[00:06.00]This is the new second line"
@@ -122,6 +125,43 @@ async def _stored_lyrics(mass: MusicAssistant, track_path: str = TRACK_PATH) -> 
     track = await mass.music.tracks.get_library_item_by_prov_id(track_path, INSTANCE_ID)
     assert track is not None
     return track.metadata.lrc_lyrics
+
+
+@contextmanager
+def _failing_lyrics_reads(provider: LocalFileSystemProvider) -> Iterator[None]:
+    """
+    Make every read of a lyrics file of the given source fail, as a dropped connection would.
+
+    :param provider: The source whose lyrics files fail to read.
+    """
+    read_file = provider._read_file
+
+    async def _read_file(path: str) -> bytes:
+        if path.endswith(".lrc"):
+            raise ProviderUnavailableError("WebDAV request timed out")
+        return await read_file(path)
+
+    with patch.object(provider, "_read_file", new=_read_file):
+        yield
+
+
+@contextmanager
+def _walk_failing_on(path: str) -> Iterator[None]:
+    """
+    Make the walk of a sync fail to read one file, which leaves its scan incomplete.
+
+    :param path: The path of the file in its source.
+    """
+
+    def _walk(*args: Any, **kwargs: Any) -> Iterator[FileSystemItem]:
+        for item in recursive_iter(*args, **kwargs):
+            if item.relative_path == path:
+                kwargs["scan_errors"].record_entry_error(OSError(errno.EIO, "i/o error"), path)
+                continue
+            yield item
+
+    with patch(WALK_TARGET, new=_walk):
+        yield
 
 
 @pytest.mark.parametrize("lyrics_file", ["First Song.lrc", "First Song.LRC"])
@@ -292,14 +332,8 @@ async def test_a_lyrics_file_that_fails_to_read_is_read_again_on_the_next_sync(
     provider = await _load_provider(mass, music)
     await _sync(provider)
     _write(music / TRACK_PATH.replace(".mp3", ".lrc"), LYRICS.encode(), 1_950_000_000)
-    read_file = provider._read_file
 
-    async def _read_file(path: str) -> bytes:
-        if path.endswith(".lrc"):
-            raise ProviderUnavailableError("WebDAV request timed out")
-        return await read_file(path)
-
-    with patch.object(provider, "_read_file", new=_read_file):
+    with _failing_lyrics_reads(provider):
         assert await _sync(provider) == 1
     assert await _stored_lyrics(mass) is None
 
@@ -331,6 +365,62 @@ async def test_a_track_that_fails_to_resolve_leaves_its_lyrics_file_to_the_next_
         assert await _sync(provider) == 1
     assert await _stored_lyrics(mass, other_track_path) == OTHER_LYRICS
     assert await _stored_lyrics(mass) is None
+
+    assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) == LYRICS
+    assert await _sync(provider) == 0
+
+
+async def test_a_recorded_lyrics_file_that_fails_to_read_is_read_again_on_the_next_sync(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A changed track whose unchanged .lrc file fails to read gets its lyrics on the next sync."""
+    music = tmp_path / "music"
+    _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
+    _write(music / TRACK_PATH.replace(".mp3", ".lrc"), LYRICS.encode(), 1_900_000_000)
+    provider = await _load_provider(mass, music)
+    await _sync(provider)
+    _write(music / TRACK_PATH, b"new dummy audio", 2_000_000_000)
+
+    with _failing_lyrics_reads(provider):
+        assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) is None
+
+    assert await _sync(provider) == 1
+    assert await _stored_lyrics(mass) == LYRICS
+    assert await _sync(provider) == 0
+
+
+async def test_a_track_read_after_an_incomplete_walk_still_gets_its_lyrics_file(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A changed track gets its .lrc file also when the walk of the sync failed on that file."""
+    music = tmp_path / "music"
+    lyrics_path = TRACK_PATH.replace(".mp3", ".lrc")
+    _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
+    _write(music / lyrics_path, LYRICS.encode(), 1_900_000_000)
+    provider = await _load_provider(mass, music)
+    await _sync(provider)
+    _write(music / TRACK_PATH, b"new dummy audio", 2_000_000_000)
+
+    with _walk_failing_on(lyrics_path):
+        assert await _sync(provider) == 1
+
+    assert await _stored_lyrics(mass) == LYRICS
+
+
+async def test_a_lyrics_file_whose_track_the_walk_missed_waits_for_a_complete_walk(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A new .lrc file seen by a walk that failed on its track is read once a walk sees both."""
+    music = tmp_path / "music"
+    _write(music / TRACK_PATH, b"dummy audio", 1_900_000_000)
+    provider = await _load_provider(mass, music)
+    await _sync(provider)
+    _write(music / TRACK_PATH.replace(".mp3", ".lrc"), LYRICS.encode(), 1_950_000_000)
+
+    with _walk_failing_on(TRACK_PATH):
+        assert await _sync(provider) == 0
 
     assert await _sync(provider) == 1
     assert await _stored_lyrics(mass) == LYRICS

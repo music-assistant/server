@@ -328,7 +328,7 @@ class LocalFileSystemProvider(MusicProvider):
         # the index for the entire (potentially long) walk before it is actually populated
         self._sync_nfo_index_ready: bool = False
         # the lyrics files found by this sync's walk, by their path without the extension; None
-        # outside a sync, where a track checks for its own lyrics file
+        # outside a complete sync, where a track checks for its own lyrics file
         self._sync_lyrics_files: dict[str, FileSystemItem] | None = None
         # this sync's lyrics file changes, by their path without the extension: the new change
         # token (None once removed), recorded once the track read with it is stored
@@ -2324,17 +2324,18 @@ class LocalFileSystemProvider(MusicProvider):
         scan_complete: bool,
     ) -> None:
         """Collect the added, changed and removed lyrics files and queue their tracks."""
-        lyrics_files = self._lyrics_files_by_stem(metadata_files)
-        self._sync_lyrics_files = lyrics_files
+        lyrics_files = await asyncio.to_thread(self._lyrics_files_by_stem, metadata_files)
+        # an incomplete walk can miss a lyrics file that is still there
+        self._sync_lyrics_files = lyrics_files if scan_complete else None
         lyrics_changes = self._sync_lyrics_changes
         registrations = await self.cache.get_all(
             provider=self.instance_id, category=CACHE_CATEGORY_LYRICS_FILES
         )
-        lyrics_changes.update(
-            (stem, item.metadata_change_token)
-            for stem, item in lyrics_files.items()
-            if registrations.get(stem) != item.metadata_change_token
-        )
+        for stem, item in lyrics_files.items():
+            # this goes through every lyrics file of the library
+            await asyncio.sleep(0)
+            if registrations.get(stem) != item.metadata_change_token:
+                lyrics_changes[stem] = item.metadata_change_token
         if scan_complete:
             # only a complete walk proves that a lyrics file is gone
             lyrics_changes.update(dict.fromkeys(registrations.keys() - lyrics_files.keys()))
@@ -2360,9 +2361,11 @@ class LocalFileSystemProvider(MusicProvider):
                 )
                 continue
             items_to_process.append((track_item, file_checksums.get(track_path)))
-        # a lyrics file without a track has no reread to wait for
-        for stem in trackless:
-            await self._record_lyrics_file(stem)
+        # a lyrics file without a track has no reread to wait for, and only a complete walk
+        # proves that it has none
+        if scan_complete:
+            for stem in trackless:
+                await self._record_lyrics_file(stem)
 
     async def _read_lyrics_file(self, file_item: FileSystemItem) -> str | None:
         """Return the content of the lyrics file next to an audio file, if it has one."""
@@ -2383,8 +2386,11 @@ class LocalFileSystemProvider(MusicProvider):
             return raw.decode(await detect_charset(raw), errors="replace")
         except Exception as err:  # noqa: BLE001 - lyrics are optional, sources vary
             self.logger.warning("Failed to read lyrics file %s: %s", lyrics_path, str(err))
-            # left unrecorded, so the next sync reads the file again
+            # neither pending nor recorded, so the next sync reads the file again
             self._sync_lyrics_changes.pop(stem, None)
+            await self.cache.delete(
+                key=stem, category=CACHE_CATEGORY_LYRICS_FILES, provider=self.instance_id
+            )
             return None
 
     async def _record_lyrics_file(self, stem: str) -> None:
