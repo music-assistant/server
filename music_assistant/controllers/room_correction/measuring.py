@@ -788,7 +788,7 @@ class Measuring(PlayerControl):
         end = now + left
         if left:
             end += self._seconds(REFERENCE_SPOT_ANALYSIS_SECONDS)
-        return max(0, math.ceil(max(end, self._analyses_end(now)) - now))
+        return whole_seconds(max(end, self._analyses_end(now)) - now)
 
     def _seconds(self, reference_s: float) -> float:
         """Return how long work that takes this long on the reference server takes here."""
@@ -808,6 +808,12 @@ class Measuring(PlayerControl):
         return end + max(0, waiting) * spot_s
 
 
+def whole_seconds(seconds: float) -> int:
+    """Return a time left as the session sends it, a second that has begun counted in full."""
+    # to the ms first, since adding to a loop time and taking it off again is not exact
+    return max(0, math.ceil(round(seconds, 3)))
+
+
 def stage_progress(
     stage: RoomCorrectionProgressStage,
     fraction: float,
@@ -818,10 +824,8 @@ def stage_progress(
     return RoomCorrectionProgress(
         stage=stage,
         fraction=round(min(1.0, max(0.0, fraction)), 3),
-        seconds_left=None if seconds_left is None else max(0, math.ceil(seconds_left)),
-        step_seconds_left=(
-            None if step_seconds_left is None else max(0, math.ceil(step_seconds_left))
-        ),
+        seconds_left=None if seconds_left is None else whole_seconds(seconds_left),
+        step_seconds_left=None if step_seconds_left is None else whole_seconds(step_seconds_left),
     )
 
 

@@ -49,6 +49,7 @@ from music_assistant.controllers.room_correction.constants import (
     SessionState,
 )
 from music_assistant.controllers.room_correction.engine import RoomCorrectionEngine, StepResult
+from music_assistant.controllers.room_correction.measuring import whole_seconds
 from music_assistant.controllers.room_correction.session_base import StepError
 from music_assistant.helpers.room_correction.checks import MAX_LATENCY_S
 from music_assistant.helpers.room_correction.models import LiveLevel
@@ -277,6 +278,16 @@ async def test_time_left_while_measuring_includes_the_analyses_still_waiting(
     assert (progress.stage, progress.seconds_left) == ("measuring", 20)
 
 
+@pytest.mark.parametrize(
+    ("seconds", "sent"),
+    # what 10 s added twice to a loop time of 504.336299 are once it is taken off again
+    [((504.336299 + 10.0) + 10.0 - 504.336299, 20), (20.2, 21), (0.01, 1), (0.0, 0), (-3.0, 0)],
+)
+def test_time_left_counts_a_begun_second_but_no_rounding_error(seconds: float, sent: int) -> None:
+    """A time left is rounded up to whole seconds, one second more only when it takes longer."""
+    assert whole_seconds(seconds) == sent
+
+
 async def test_time_left_ends_with_the_analysis_of_the_last_spot(
     mass: MusicAssistant, controller: RoomCorrectionController
 ) -> None:
@@ -302,8 +313,11 @@ async def test_measurement_time_left_counts_the_spots_still_to_measure(
     session = await start_session(controller, mode=RoomCorrectionMode.ROOM)
     await measure_step(session)
     await measure_step(session)
+    # the estimate follows how long the last analysis really took, which a busy machine stretches
+    controller.spot_analysis_seconds = 0.0
     before = session.snapshot().measurement_seconds_left
     await measure_step(session)
+    controller.spot_analysis_seconds = 0.0
     after = session.snapshot().measurement_seconds_left
     while session.next_spot < session.spots_recommended:
         await measure_step(session)
@@ -326,6 +340,7 @@ async def test_measurement_time_left_leaves_out_the_kept_spots_after_a_spot_meas
 
     session.measure_again(1)
 
+    controller.spot_analysis_seconds = 0.0
     assert session._schedule is not None
     spot_s = MOVE_SECONDS + session._schedule.duration + session._tail_s
     assert session.snapshot().measurement_seconds_left == pytest.approx(spot_s, abs=1)
