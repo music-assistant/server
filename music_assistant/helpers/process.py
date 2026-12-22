@@ -635,10 +635,13 @@ class AsyncProcess:
         )
 
     async def wait(self) -> int:
-        """Wait for the process and return the returncode."""
+        """Wait for the process and its stderr reader to finish and return the returncode."""
         if self._returncode is None:
             assert self.proc is not None
             self._returncode = await self.proc.wait()
+        if self._stderr_reader_task:
+            # asyncio.wait leaves the reader running when this wait is cancelled
+            await asyncio.wait([self._stderr_reader_task], timeout=STREAM_RELEASE_TIMEOUT)
         return self._returncode
 
     async def wait_with_timeout(self, timeout: int) -> int:
