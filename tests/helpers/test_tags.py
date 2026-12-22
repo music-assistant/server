@@ -1464,7 +1464,7 @@ def test_disc_subtitle(raw_tags: dict[str, str], expected: str | None) -> None:
 
 
 def test_disc_subtitle_tag_formats() -> None:
-    """Read ID3v2.4, Vorbis comments, APEv2 and Picard's MP4 freeform convention."""
+    """Read ID3v2.4, Vorbis comments, APEv2, ASF and Picard's MP4 freeform convention."""
     id3 = ID3()  # type: ignore[no-untyped-call]
     id3.add(TSST(encoding=3, text=["Act I"]))  # type: ignore[no-untyped-call]
     assert _parse_id3_tags(id3)["discsubtitle"] == "Act I"
@@ -1476,6 +1476,9 @@ def test_disc_subtitle_tag_formats() -> None:
     apev2 = APEv2()  # type: ignore[no-untyped-call]
     apev2["DiscSubtitle"] = "Act IV"
     assert _parse_apev2_tags(apev2)["discsubtitle"] == "Act IV"
+    asf = ASFTags()
+    asf["WM/SetSubTitle"] = ["Act V"]
+    assert _parse_asf_tags(asf)["discsubtitle"] == "Act V"
 
 
 @pytest.mark.parametrize(

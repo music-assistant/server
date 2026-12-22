@@ -79,6 +79,7 @@ _ASF_SINGLE_ATTRIBUTES = (
     ("WM/Lyrics", "lyrics"),
     ("WM/TitleSortOrder", "titlesort"),
     ("WM/AlbumSortOrder", "albumsort"),
+    ("WM/SetSubTitle", "discsubtitle"),
 )
 _ASF_LIST_ATTRIBUTES = (
     ("WM/ARTISTS", "artists"),
