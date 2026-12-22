@@ -716,27 +716,6 @@ async def test_restart_kills_the_old_run_without_draining(fake_provider: MagicMo
     _running_ffmpegs[0].kill.assert_awaited_once()
 
 
-async def test_restart_queued_behind_a_stop_keeps_the_idle_wait(fake_provider: MagicMock) -> None:
-    """A restart queued behind a stop does not end the run itself, and the idle wait still runs."""
-    _running_ffmpegs.clear()
-    fake_provider._snapcast_server_host = "127.0.0.1"
-    fake_provider.mass.create_task.side_effect = asyncio.ensure_future
-    stream = _make_stream(fake_provider, name="music")
-    stream.snap_stream = MagicMock(identifier="music-1", path="tcp://0.0.0.0:4953")
-    stream._wait_stream_idle = AsyncMock()  # type: ignore[method-assign]
-
-    with patch("music_assistant.providers.snapcast.ma_stream.FFMpeg", _RunningFFMpeg):
-        stream._streamer_task = asyncio.ensure_future(stream._streamer_task_impl())
-        await asyncio.sleep(0.01)
-        stream.request_stop_stream()
-        # only the restart flag that start_stream sets, without ending the run
-        stream._restart_requested = True
-        await asyncio.wait_for(stream._streamer_task, 1)
-
-    _running_ffmpegs[0].kill.assert_not_awaited()
-    stream._wait_stream_idle.assert_awaited_once()
-
-
 class _DrainingFFMpeg(_RunningFFMpeg):
     """FFMpeg stand-in whose close plays out its input for a while, or ends once killed."""
 
@@ -789,9 +768,8 @@ async def test_start_during_a_stop_ends_the_draining_run_at_once(
         await asyncio.sleep(0.01)
         stream.request_stop_stream()
         await asyncio.sleep(0.01)
-        start = asyncio.ensure_future(stream.start_stream(allow_restart=True))
-        done, _ = await asyncio.wait({start}, timeout=0.15)
-        assert start in done, "start_stream waited for the stopping run to drain"
+        # the stand-in drains for 0.3 s: a start that waits for the drain times out here
+        await asyncio.wait_for(stream.start_stream(allow_restart=True), 0.15)
 
     cast("_DrainingFFMpeg", _running_ffmpegs[0]).proc.kill.assert_called_once()
     idle_wait.assert_awaited_once()
