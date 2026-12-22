@@ -138,6 +138,7 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
         "follow_session_sample_rate",
         "_apply_preferred_format",
         "_session_format",
+        "_stream_formats",
         "_codec_formats",
         "_default_format",
         "_requested_format",
