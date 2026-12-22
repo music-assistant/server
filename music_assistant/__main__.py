@@ -132,7 +132,7 @@ def setup_logger(data_path: str, level: str = "DEBUG") -> logging.Logger:
     log_filename = os.path.join(data_path, "musicassistant.log")
     # Keep several generations: the log is rolled at every start (below), so with one backup a
     # restart overwrites the run an incident happened in before anyone has looked at it.
-    file_handler = RotatingFileHandler(log_filename, maxBytes=MAX_LOG_FILESIZE, backupCount=7)
+    file_handler = RotatingFileHandler(log_filename, maxBytes=MAX_LOG_FILESIZE, backupCount=3)
     # rotate log at each start
     with suppress(OSError):
         file_handler.doRollover()
