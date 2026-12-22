@@ -198,14 +198,14 @@ class RoomCorrectionController(CoreController):
                     self._sessions_dir(kept=True),
                     self.profiles.session_ids(),
                 )
-            except Exception:
+            except OSError:
                 self.logger.exception("Could not delete the kept recordings without a profile")
         try:
             self._kept_sessions = await asyncio.to_thread(
                 _folder_names, self._sessions_dir(kept=True)
             )
             await self._prune_unsaved()
-        except Exception:
+        except OSError:
             self.logger.exception("Could not read the kept room correction recordings")
         self._unregister = [
             self.mass.webserver.register_dynamic_route(CAPTURE_ROUTE, self._handle_capture, "GET"),

@@ -442,6 +442,38 @@ async def test_kept_recordings_stay_at_start_while_the_profiles_cannot_be_listed
     assert orphan.is_dir()
 
 
+@pytest.mark.parametrize(
+    "ended",
+    [
+        b"",
+        b"\xff\xfe",
+        b"[" * 5000,
+        b"[]",
+        b'{"player_id": null, "ended_at": 1.0}',
+        b'{"player_id": "player-1", "ended_at": "today"}',
+        b'{"player_id": "player-1", "ended_at": 1e999}',
+        b'{"player_id": "player-1", "ended_at": 1e300}',
+        b'{"player_id": "player-1", "ended_at": -1e300}',
+        b'{"player_id": "player-1", "ended_at": 123456789012345678901234567890}',
+    ],
+)
+async def test_room_correction_starts_with_a_damaged_mark_of_an_ended_session(
+    controller: RoomCorrectionController, ended: bytes
+) -> None:
+    """Nothing a kept folder can hold keeps the routes from coming."""
+    folder = Path(controller._sessions_dir(kept=True), "damaged")
+    folder.mkdir(parents=True)
+    (folder / ENDED_FILENAME).write_bytes(ended)
+    # a file where a session folder belongs, and a folder where the mark belongs
+    (folder.parent / "stray").write_bytes(b"")
+    (folder.parent / "nested" / ENDED_FILENAME).mkdir(parents=True)
+    await controller.close()
+
+    await controller.setup(MagicMock())
+
+    assert controller._unregister
+
+
 @pytest.mark.parametrize("failing", ["_delete_folders_without_profile", "_folder_names"])
 async def test_room_correction_starts_when_the_kept_recordings_cannot_be_cleaned_up(
     controller: RoomCorrectionController,
