@@ -39,7 +39,7 @@ from .constants import (
 from .session_base import SessionBase, StepError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from music_assistant_models.event import MassEvent
 
@@ -352,16 +352,14 @@ class PlayerControl(SessionBase):
             return
         if not self._playback_taken:
             await self._wait_stopped()
-        try:
-            if self._volume_changed and self._user_volume is not None and not self._playback_taken:
-                await self.mass.players.cmd_volume_set(self.player_id, self._user_volume)
-            # after the volume, which a mute that parks the player at volume 0 hides behind
-            if self._unmuted and not self._playback_taken:
-                await self.mass.players.cmd_volume_mute(self.player_id, True)
-            if self._powered_on and not self._playback_taken:
-                await self.mass.players.cmd_power(self.player_id, False)
-        except MusicAssistantError as err:
-            self.logger.warning("Could not restore player %s: %s", self.player_id, err)
+        players = self.mass.players
+        if self._volume_changed and self._user_volume is not None and not self._playback_taken:
+            await self._give_back(players.cmd_volume_set(self.player_id, self._user_volume))
+        # after the volume, which a mute that parks the player at volume 0 hides behind
+        if self._unmuted and not self._playback_taken:
+            await self._give_back(players.cmd_volume_mute(self.player_id, True))
+        if self._powered_on and not self._playback_taken:
+            await self._give_back(players.cmd_power(self.player_id, False))
         if resume_music and not self._playback_taken and not self.grouped:
             # what the session resumes itself is no playback of someone else
             self._expected = Expected.STOPPING
@@ -375,6 +373,13 @@ class PlayerControl(SessionBase):
                 self.logger.warning("Could not resume the music of %s: %s", self.player_id, err)
         # forgotten last, so a cancel that interrupts this restores the player once more
         self._forget_player()
+
+    async def _give_back(self, command: Awaitable[None]) -> None:
+        """Run a command that restores one thing on the player, whose failure leaves the others."""
+        try:
+            await command
+        except MusicAssistantError as err:
+            self.logger.warning("Could not restore player %s: %s", self.player_id, err)
 
     def _forget_player(self) -> None:
         """Let go of the player and of what the session kept of it."""

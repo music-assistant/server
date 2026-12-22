@@ -1654,6 +1654,30 @@ async def test_muted_player_that_is_off_is_unmuted_once_it_is_on(
     assert commands == [("power", True), ("mute", False), ("mute", True), ("power", False)]
 
 
+async def test_player_that_refuses_its_volume_is_still_muted_and_switched_off(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Everything else the session changed on the player goes back when one command fails."""
+    player.state.powered = False
+    player.state.volume_muted = True
+    power, mute = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(mass.players, "cmd_power", power)
+    monkeypatch.setattr(mass.players, "cmd_volume_mute", mute)
+    session = await start_session(controller, volume=20)
+    await measure_step(session)
+    monkeypatch.setattr(
+        mass.players, "cmd_volume_set", AsyncMock(side_effect=PlayerCommandFailed("refused"))
+    )
+
+    await controller.cancel_session(session.session_id)
+
+    mute.assert_awaited_with(PLAYER_ID, True)
+    power.assert_awaited_with(PLAYER_ID, False)
+
+
 async def test_volume_the_session_never_changed_is_not_written_back(
     mass: MusicAssistant, controller: RoomCorrectionController
 ) -> None:
