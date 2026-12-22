@@ -221,6 +221,8 @@ FINISHED_CLIP_STATES = (
 # playback states in which a session holds its speaker
 RENDERING_STATES = (PlaybackState.PLAYING, PlaybackState.PAUSED)
 SESSION_EVICTED_ERROR = "ERROR_SESSION_EVICTED"
+# the error a speaker reports when it is told to play while it holds nothing to play
+NO_CONTENT_ERROR = "ERROR_PLAYBACK_NO_CONTENT"
 # the id of the one cloud queue item a queue in flow mode plays as: no item of the queue
 FLOW_ITEM_ID = "flow"
 # the id of the one cloud queue item a stream that is no item of our queue plays as
@@ -2086,6 +2088,18 @@ class SonosPlayer(PlayerProtocol):
             )
             return
         self.logger.debug("Speaker %s sent playbackError %s", self.display_name, error)
+        if (
+            error["errorCode"] == NO_CONTENT_ERROR
+            and not error.get("itemId")
+            and (queue := self._resumable_queue()) is not None
+        ):
+            # told to play while it holds nothing, as after a stop: resume the player's queue,
+            # as play in Music Assistant does
+            self.mass.create_task(
+                self._resume_stopped_queue(queue.queue_id),
+                task_id=f"sonos_resume_stopped_queue_{self.protocol_id}",
+            )
+            return
         reason = error.get("reason")
         self.logger.log(
             logging.DEBUG
@@ -2777,6 +2791,26 @@ class SonosPlayer(PlayerProtocol):
                 return
             self.logger.debug("%s plays again after a pause, resuming its queue", self.display_name)
             await self.mass.player_queues.resume(queue_id, fade_in=False)
+
+    def _resumable_queue(self) -> PlayerQueue | None:
+        """Return the active MA queue of the player, when it does not play and has items."""
+        queue = self.mass.players.get_active_queue(self.player) if self.player else None
+        if queue is None or queue.state == PlaybackState.PLAYING or not queue.items:
+            return None
+        return queue
+
+    async def _resume_stopped_queue(self, queue_id: str) -> None:
+        """Resume a queue, unless it plays or is no longer the player's queue to resume by then."""
+        async with self.mass.players.get_group_and_player_lock(queue_id):
+            # a command that held the lock went first
+            if (queue := self._resumable_queue()) is None or queue.queue_id != queue_id:
+                return
+            self.logger.debug(
+                "%s was told to play with nothing loaded, resuming queue %s",
+                self.display_name,
+                queue.display_name,
+            )
+            await self.mass.player_queues.resume(queue_id)
 
     def _resume_item_asked_again(self, queue_item_id: str) -> None:
         """
