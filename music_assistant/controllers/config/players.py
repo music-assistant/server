@@ -51,6 +51,10 @@ from music_assistant.constants import (
     CONF_ENTRY_POWER_CONTROL_CUTS_POWER,
     CONF_ENTRY_POWER_ON_STARTUP_TIME,
     CONF_ENTRY_SAMPLE_RATES,
+    CONF_ENTRY_STEREO_UPMIX,
+    CONF_ENTRY_STEREO_UPMIX_CENTRE,
+    CONF_ENTRY_STEREO_UPMIX_LFE_HZ,
+    CONF_ENTRY_STEREO_UPMIX_SUB,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_EXPOSE_PLAYER_TO_HA,
     CONF_HIDE_IN_UI,
@@ -1332,6 +1336,10 @@ class PlayerConfigMixin:
                         player, self._get_value_of_protocol(player, CONF_OUTPUT_CHANNELS)
                     )
                 )
+                default_entries.append(CONF_ENTRY_STEREO_UPMIX)
+                default_entries.append(CONF_ENTRY_STEREO_UPMIX_CENTRE)
+                default_entries.append(CONF_ENTRY_STEREO_UPMIX_SUB)
+                default_entries.append(CONF_ENTRY_STEREO_UPMIX_LFE_HZ)
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
             default_entries.append(_create_playback_method_config_entry(player))

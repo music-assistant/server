@@ -215,6 +215,34 @@
         "mono": "[%key:common::config_entries::output_channels::options::mono%]"
       }
     },
+    "stereo_upmix": {
+      "label": "Upmix level",
+      "description": "Front speakers only keeps a stereo or mono source on the front pair. All speakers copies front left to every left speaker and front right to every right speaker. A source that already has more than two channels is left as it is.",
+      "options": {
+        "front": "Front speakers only",
+        "all": "All speakers"
+      }
+    },
+    "stereo_upmix_centre": {
+      "label": "Upmix centre channel",
+      "description": "Off leaves the centre silent. Mix puts the average of left and right on the centre speaker.",
+      "options": {
+        "off": "Off",
+        "mix": "Mix of left and right"
+      }
+    },
+    "stereo_upmix_sub": {
+      "label": "Upmix subwoofer",
+      "description": "Off leaves the subwoofer silent. Low-pass sends the average of left and right through the cutoff below.",
+      "options": {
+        "off": "Off",
+        "lowpass": "Low-pass of left and right"
+      }
+    },
+    "stereo_upmix_lfe_hz": {
+      "label": "Upmix subwoofer low-pass",
+      "description": "Low-pass cutoff, in hertz, of the left and right average sent to the subwoofer."
+    },
     "playback_quality": {
       "label": "Playback quality",
       "description": "How Music Assistant sends audio to this player. The default is the level that works best for this kind of player. Pick a lower level if playback stutters or the player is on weak Wi-Fi.",

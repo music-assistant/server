@@ -143,6 +143,7 @@ class FFMpeg(AsyncProcess):
         verify_ssl: bool = True,
         log_line_handler: Callable[[str], bool] | None = None,
         buffer_stdin: bool = True,
+        channel_conform: bool = True,
     ) -> None:
         """Initialize AsyncProcess."""
         ffmpeg_args = get_ffmpeg_args(
@@ -155,6 +156,7 @@ class FFMpeg(AsyncProcess):
             extra_output_args=extra_output_args or [],
             loglevel=loglevel,
             verify_ssl=verify_ssl,
+            channel_conform=channel_conform,
         )
         self.audio_input = audio_input
         self.input_format = input_format
@@ -553,6 +555,7 @@ async def get_ffmpeg_stream(
     extra_output_args: list[str] | None = None,
     pass_fds: tuple[int, ...] = (),
     verify_ssl: bool = True,
+    channel_conform: bool = True,
 ) -> AsyncGenerator[bytes]:
     """
     Get the ffmpeg audio stream as async generator.
@@ -571,6 +574,8 @@ async def get_ffmpeg_stream(
     :param extra_output_args: Extra ffmpeg arguments for the output.
     :param pass_fds: Descriptors ffmpeg needs to open its input(s).
     :param verify_ssl: Whether the certificate of an https source must be verified.
+    :param channel_conform: Widen or fold the channel count before the caller's filters.
+        False when those filters already place the channels, as a stereo upmix does.
     :raises ProviderStreamLimitError: When the source had no free stream slot.
     :raises AudioSourceRefusedError: When the live source refused the consumer.
     :raises AudioError: When ffmpeg exits uncleanly or feeding it the input audio fails.
@@ -596,6 +601,7 @@ async def get_ffmpeg_stream(
         collect_log_history=True,
         pass_fds=pass_fds,
         verify_ssl=verify_ssl,
+        channel_conform=channel_conform,
     ) as ffmpeg_proc:
         # read final chunks from stdout
         iterator: AsyncIterator[bytes]
@@ -721,6 +727,7 @@ def get_ffmpeg_args(  # noqa: PLR0915
     extra_output_args: list[str] | None = None,
     loglevel: str = "error",
     verify_ssl: bool = True,
+    channel_conform: bool = True,
 ) -> list[str]:
     """Collect all args to send to the ffmpeg process."""
     filter_params = list(filter_params)
@@ -881,7 +888,9 @@ def get_ffmpeg_args(  # noqa: PLR0915
 
     # runs ahead of the caller's own filters, so channel-aware ones such as the
     # per-channel preamp see the conformed layout instead of the source layout
-    if channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels):
+    if channel_conform and (
+        channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels)
+    ):
         filter_params = [channel_filter, *filter_params]
 
     if resample_filter := get_ffmpeg_resample_filter(input_format, output_format):
