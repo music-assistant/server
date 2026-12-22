@@ -1798,7 +1798,8 @@ class SendspinSqueezeliteBridge:
         item_type = (
             None if queue is None or queue.current_item is None else queue.current_item.media_type
         )
-        if isinstance(item_type, MediaType):
+        # An item whose type is not known yet is no decision. The player media is.
+        if isinstance(item_type, MediaType) and item_type is not MediaType.UNKNOWN:
             return item_type in _LIVE_MEDIA_TYPES
         media = player.current_media
         if media is None and player.synced_to:

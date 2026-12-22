@@ -871,6 +871,15 @@ async def test_a_stall_while_the_player_settles_is_not_a_hold(rig: _Rig) -> None
     # A late start can still be learned. That offset is not the output hold.
     assert rig.manager.get_start_offset_us(PLAYER_ID) < 1_200_000
 
+    rig.play(rig.session, MAX_OFF_TIMELINE_US / 1_000_000 + 0.5, late_ms=1200)
+    await _settle()
+
+    assert rig.session is not session
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.session is not None
+    # The next start may use the ordinary offset. It is not told the stall earlier.
+    assert rig.session.start_us - rig.session.command_us < 1_200_000
+
 
 async def test_one_move_past_the_stable_band_can_still_be_the_hold(rig: _Rig) -> None:
     """A buffer can settle on the next report. One move of 81 ms is still the hold."""
@@ -900,6 +909,34 @@ async def test_two_moves_past_the_stable_band_are_a_climb(rig: _Rig) -> None:
 
     assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
     assert not rig.manager.has_output_hold(PLAYER_ID)
+
+    rig.play(session, MAX_OFF_TIMELINE_US / 1_000_000 + 0.5, late_ms=1600 + 2 * step_ms)
+    await _settle()
+
+    assert rig.session is not session
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.session is not None
+    assert rig.session.command_us == rig.session.start_us
+
+
+async def test_a_playhead_that_freezes_during_settle_is_not_a_hold(rig: _Rig) -> None:
+    """Reports continue while the playhead stays put. The climb is a stall, not a hold."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us)
+    rig.play(session, 0.25)
+    frozen_ms = (rig.now_us - session.start_us) // 1000
+    assert rig.bridge._last_timeline_error_ms is None
+
+    for _ in range(20):
+        rig.clock.advance_us(250_000)
+        rig.bridge.handle_slim_event(rig.status(elapsed_ms=frozen_ms))
+    await _settle()
+
+    assert rig.session is not session
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+    assert rig.session is not None
+    assert rig.session.command_us == rig.session.start_us
 
 
 async def test_a_slow_climb_that_levels_is_not_the_output_hold(rig: _Rig) -> None:

@@ -1206,6 +1206,19 @@ async def test_a_queue_radio_item_is_live_before_the_player_media_changes(rig: _
     assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + 2_170) * 1_000
 
 
+async def test_an_unknown_queue_item_falls_back_to_the_player_media(rig: _Rig) -> None:
+    """A queue item whose type is not known yet does not hide a live player media."""
+    rig.protocol.player.current_media = replace(_media("Radio"), media_type=MediaType.RADIO)
+    queue = MagicMock()
+    queue.current_item = MagicMock(media_type=MediaType.UNKNOWN)
+    rig.mass.players.get_active_queue.return_value = queue
+
+    await rig.bridge.start()
+
+    reserve_ms = MAX_OUTPUT_DELAY_US // 1_000
+    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + reserve_ms) * 1_000
+
+
 async def test_an_ordinary_offset_on_a_live_source_still_reserves_the_longest_hold(
     rig: _Rig,
 ) -> None:
