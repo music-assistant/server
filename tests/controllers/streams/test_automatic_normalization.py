@@ -1074,6 +1074,31 @@ async def test_a_track_of_an_album_resolved_again_keeps_the_gain_of_the_album(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_play",
+    [pytest.param([0, 1, 2], id="repeat"), pytest.param([1, 2], id="back to a skipped intro")],
+)
+async def test_an_album_that_starts_over_plays_at_its_loudness_once_that_is_known(
+    harness: _Harness, first_play: list[int]
+) -> None:
+    """The estimate holds for one play of the album, not for as long as the queue repeats it."""
+    harness.album_loudness.return_value = None
+    harness.queue = [harness.album_item() for _ in range(3)]
+    for index in first_play:
+        assert await harness.stream_filters(harness.queue[index]) == ["volume=-4.0dB"]
+    harness.album_loudness.return_value = ALBUM_LOUDNESS
+
+    applied = []
+    for queue_item in harness.queue:
+        # the stream details of the first play have expired
+        queue_item.streamdetails = harness.stream_details()
+        queue_item.streamdetails.prefer_album_loudness = True
+        applied.append(await harness.stream_filters(queue_item))
+
+    assert applied == [["volume=-2.0dB"]] * 3
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["another album", "mixed in", "repeated on its own"])
 async def test_an_item_outside_the_album_run_does_not_set_its_gain(
     harness: _Harness, case: str
