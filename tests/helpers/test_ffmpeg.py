@@ -222,19 +222,36 @@ def test_get_ffmpeg_args_names_layout_up_to_stereo(channels: int, expected_layou
         assert part[part.index("-channel_layout") + 1] == expected_layout
 
 
-def test_get_ffmpeg_args_omits_layout_above_stereo() -> None:
-    """Surround PCM is described by its channel count alone, never as a stereo layout."""
+def test_get_ffmpeg_args_names_quad_for_four_channels() -> None:
+    """Four-channel PCM is quad. Unnamed, FFmpeg uses 4.0 and drops a rear on decode."""
     fmt = AudioFormat(
         content_type=ContentType.PCM_S24LE,
         sample_rate=48000,
         bit_depth=24,
-        channels=6,
+        channels=4,
     )
 
     input_args, output_args = _split_at_input(get_ffmpeg_args(fmt, fmt, []))
 
     for part in (input_args, output_args):
-        assert part[part.index("-ac") + 1] == "6"
+        assert part[part.index("-ac") + 1] == "4"
+        assert part[part.index("-channel_layout") + 1] == "quad"
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_get_ffmpeg_args_omits_layout_above_quad(channels: int) -> None:
+    """Five-one and seven-one already default to the FLAC layout, so the count is enough."""
+    fmt = AudioFormat(
+        content_type=ContentType.PCM_S24LE,
+        sample_rate=48000,
+        bit_depth=24,
+        channels=channels,
+    )
+
+    input_args, output_args = _split_at_input(get_ffmpeg_args(fmt, fmt, []))
+
+    for part in (input_args, output_args):
+        assert part[part.index("-ac") + 1] == str(channels)
         assert "-channel_layout" not in part
 
 
@@ -1256,6 +1273,27 @@ def test_overlay_mixer_loops_its_source() -> None:
     (overlay,) = _build_overlay_mixer("/sound.wav", _PCM_FORMAT, 100).inputs
     # a local file has nothing to reconnect to
     assert overlay.input_args == ["-stream_loop", "-1"]
+
+
+def test_overlay_mixer_names_the_surround_layout() -> None:
+    """
+    A stereo overlay on a surround stream is conformed to that layout.
+
+    Six channels are 5.1. Four, between stereo and 5.1, are quad. Eight are 7.1.
+    The overlay then lands on the front pair.
+    """
+    quad = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=4
+    )
+    six = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=6
+    )
+    eight = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=8
+    )
+    assert "channel_layouts=quad" in _build_overlay_mixer("/sound.wav", quad, 100).inputs[0].filters
+    assert "channel_layouts=5.1" in _build_overlay_mixer("/sound.wav", six, 100).inputs[0].filters
+    assert "channel_layouts=7.1" in _build_overlay_mixer("/sound.wav", eight, 100).inputs[0].filters
 
 
 def test_overlay_mixer_reconnects_for_http_sources() -> None:

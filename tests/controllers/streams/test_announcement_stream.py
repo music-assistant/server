@@ -24,6 +24,7 @@ from music_assistant.controllers.streams.announcements import (
     AnnouncementRenderer,
 )
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.models.player_protocol import PlayableFormat
 from tests.controllers.streams.route_rig import Download
 
 PCM_FORMAT = AudioFormat(
@@ -516,3 +517,51 @@ async def test_unknown_player_raises_not_found(render_mock: MagicMock) -> None:
         await controller.serve_announcement_stream(_mocked_request("GET", player_id="ghost"))
 
     render_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_surround_player_is_announced_on_its_layout(render_mock: MagicMock) -> None:
+    """
+    A lossless announcement to a surround player is opened at that layout.
+
+    Six channels are 5.1. Four, between stereo and 5.1, is the layout when the
+    player offers quad and the setting asks for 5.1. MP3 stays stereo.
+    """
+    controller, mass = _announcement_controller(False)
+    protocol = mass.players.get_output_protocol("player1")
+    protocol.group_members = []
+    protocol.protocol_id = "player1"
+    protocol.playable_formats = [
+        PlayableFormat(ContentType.FLAC, (44100,), (16,), channels=(2, 4, 6)),
+        PlayableFormat(ContentType.WAV, (44100,), (16,), channels=(2, 4, 6)),
+        PlayableFormat(ContentType.MP3, (44100,), (16,)),
+    ]
+    mass.config.get_protocol_value.return_value = "5.1"
+
+    request = make_mocked_request(
+        "GET",
+        "/announcement/player1.flac",
+        match_info={"player_id": "player1", "fmt": "flac"},
+    )
+    await controller.serve_announcement_stream(request)
+    output_format = render_mock.call_args.args[1]
+    assert output_format.channels == 6
+
+    protocol.playable_formats = [
+        PlayableFormat(ContentType.FLAC, (44100,), (16,), channels=(2, 4)),
+    ]
+    render_mock.reset_mock()
+    await controller.serve_announcement_stream(request)
+    assert render_mock.call_args.args[1].channels == 4
+
+    protocol.playable_formats = [
+        PlayableFormat(ContentType.MP3, (44100,), (16,), channels=(2, 6)),
+    ]
+    render_mock.reset_mock()
+    mp3 = make_mocked_request(
+        "GET",
+        "/announcement/player1.mp3",
+        match_info={"player_id": "player1", "fmt": "mp3"},
+    )
+    await controller.serve_announcement_stream(mp3)
+    assert render_mock.call_args.args[1].channels == 2

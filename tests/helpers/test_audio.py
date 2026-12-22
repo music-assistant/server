@@ -26,6 +26,7 @@ from music_assistant.helpers.audio import (
     realtime_pcm_pacer,
     resolve_output_player_ids,
     store_measured_duration,
+    wave_header_size,
 )
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 from tests.common import MockProvider, attach_mock, mock_player_mass, virtual_loop_clock
@@ -66,6 +67,33 @@ def test_wav_content_length_counts_its_header() -> None:
     assert calculate_content_length(wav, 10) == 44 + 10 * 48000 * 6
     assert calculate_content_length(pcm, 10) == 10 * 48000 * 6
     assert len(create_streaming_wave_header(wav)) == 44
+    assert wave_header_size(wav) == 44
+
+
+def test_a_surround_wav_header_carries_the_channel_mask() -> None:
+    """
+    More than two channels uses the extensible header and the layout mask.
+
+    Four channels sit between stereo and 5.1. Stereo keeps the plain header,
+    which a Sonos player accepts. The content length of the wide file counts
+    the longer header.
+    """
+    stereo = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=2)
+    quad = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=4)
+    surround = AudioFormat(
+        content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=6
+    )
+    seven = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=8)
+
+    assert int.from_bytes(create_streaming_wave_header(stereo)[20:22], "little") == 1
+    header = create_streaming_wave_header(surround)
+    assert len(header) == 68
+    assert wave_header_size(surround) == 68
+    assert int.from_bytes(header[20:22], "little") == 0xFFFE
+    assert int.from_bytes(header[40:44], "little") == 0x003F
+    assert int.from_bytes(create_streaming_wave_header(quad)[40:44], "little") == 0x0033
+    assert int.from_bytes(create_streaming_wave_header(seven)[40:44], "little") == 0x063F
+    assert calculate_content_length(surround, 10) == 68 + 10 * 48000 * 18
 
 
 @pytest.mark.parametrize(

@@ -577,8 +577,9 @@ async def get_ffmpeg_stream(
     wave_header = b""
     if output_format.content_type == ContentType.WAV:
         # ffmpeg writes a WAVE_FORMAT_EXTENSIBLE header above 16 bit or 48 kHz, which not
-        # every player accepts (a Sonos reports a corrupt file), so the plain header is
-        # written here and ffmpeg only delivers the samples that follow it
+        # every player accepts (a Sonos reports a corrupt file). Stereo keeps the plain
+        # header. More than two channels needs the extensible header and its channel mask.
+        # ffmpeg only delivers the samples that follow the header written here
         from .audio import create_streaming_wave_header  # noqa: PLC0415
 
         wave_header = create_streaming_wave_header(output_format)
@@ -981,7 +982,12 @@ async def check_ffmpeg_version() -> None:
 
 def _get_channel_layout_name(channels: int) -> str | None:
     """
-    Return FFmpeg's layout name for a channel count, or None when it has no unambiguous one.
+    Return FFmpeg's layout name for a channel count, or None when the default is already right.
+
+    Four channels are quad. Left unnamed, FFmpeg calls four channels 4.0 (front
+    left, front right, centre, back centre) and a quad file loses a rear when it
+    is written to raw PCM. Six and eight already default to 5.1 and 7.1. Naming
+    one of the other layouts those counts can mean would override ``-ac``.
 
     :param channels: Number of channels to name.
     """
@@ -989,9 +995,8 @@ def _get_channel_layout_name(channels: int) -> str | None:
         return "mono"
     if channels == 2:
         return "stereo"
-    # a wider count maps to several possible layouts (5.1 vs 5.1(side), 7.1 vs 7.1(wide), ...)
-    # and a named layout wins over -ac, so naming the wrong one would make FFmpeg misread the
-    # stream as that layout. Left unnamed, it derives the default for the count itself.
+    if channels == 4:
+        return "quad"
     return None
 
 
@@ -1052,6 +1057,10 @@ def _build_overlay_mixer(
     # conform the overlay to the main stream's layout so amix sees two matching inputs;
     # an unnameable count is left to FFmpeg's own negotiation
     layout = _get_channel_layout_name(pcm_format.channels)
+    if layout is None and pcm_format.channels == 6:
+        layout = "5.1"
+    elif layout is None and pcm_format.channels == 8:
+        layout = "7.1"
     conform_filter = f",aformat=channel_layouts={layout}" if layout else ""
     return ComplexFilter(
         # the main audio is amix's first input, so duration=first follows its length;

@@ -27,6 +27,7 @@ from music_assistant_models.dsp import (
 from music_assistant_models.helpers import get_global_cache_value
 
 from music_assistant.constants import CACHE_ATTR_LIBSOXR_PRESENT, DSP_IR_ID_RE
+from music_assistant.helpers.surround import wide_preamp_pan
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items.audio_format import AudioFormat
@@ -171,6 +172,7 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         elif has_per_channel_preamp:
             channel_config = []
             all_channels = [AudioChannel.FL, AudioChannel.FR]
+            gains: dict[str, str] = {}
             for channel_id in all_channels:
                 # Get gain for this channel, default to 0 if not specified
                 gain_db = dsp_filter.per_channel_preamp.get(channel_id, 0)
@@ -181,12 +183,19 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 if total_gain_db != 0:
                     # Convert dB to linear gain
                     gain = 10 ** (total_gain_db / 20)
-                    channel_config.append(f"{channel_id}={gain}*{channel_id}")
+                    expression = f"{gain}*{channel_id}"
                 else:
-                    channel_config.append(f"{channel_id}={channel_id}")
+                    expression = str(channel_id)
+                channel_config.append(f"{channel_id}={expression}")
+                gains[str(channel_id)] = expression
 
-            # Could potentially also be expanded for more than 2 channels
-            filter_params.append("pan=stereo|" + "|".join(channel_config))
+            # a pan named stereo would fold a wider stream. The front pair takes the
+            # gains and every other channel is copied through.
+            wide = wide_preamp_pan(input_format.channels, gains)
+            if wide is not None:
+                filter_params.append(wide)
+            elif input_format.channels <= 2:
+                filter_params.append("pan=stereo|" + "|".join(channel_config))
         for b in dsp_filter.bands:
             if not b.enabled:
                 continue
@@ -349,8 +358,14 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 f"crossfeed=strength={dsp_filter.strength}:range={dsp_filter.soundstage}:level_in=1"
             )
 
-    # the id rule also rejects the empty "no impulse response selected" value
-    if isinstance(dsp_filter, ConvolutionFilter) and DSP_IR_ID_RE.match(dsp_filter.ir_id):
+    # the id rule also rejects the empty "no impulse response selected" value.
+    # afir with a stereo impulse response drops every channel past the front pair,
+    # so a wider stream skips it and keeps those channels.
+    if (
+        isinstance(dsp_filter, ConvolutionFilter)
+        and input_format.channels <= 2
+        and DSP_IR_ID_RE.match(dsp_filter.ir_id)
+    ):
         ir_rate = irs.get(dsp_filter.ir_id, {}).get("sample_rate", 0)
         # resampling the IR changes the norm irnorm divides by, so the stream is convolved at
         # the IR's own rate

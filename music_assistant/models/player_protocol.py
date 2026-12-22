@@ -171,16 +171,23 @@ class PlayableFormat:
     sample_rates: tuple[int, ...]
     bit_depths: tuple[int, ...]
     deliveries: tuple[Delivery, ...] = ()
+    # two unless the player says it takes a surround layout in this codec.
+    # six is 5.1 and eight is 7.1. four is quad.
+    channels: tuple[int, ...] = (2,)
 
 
 def playable_formats_for(
-    codecs: Iterable[ContentType], pairs: Iterable[tuple[int, int]]
+    codecs: Iterable[ContentType],
+    pairs: Iterable[tuple[int, int]],
+    channels: tuple[int, ...] = (2,),
 ) -> list[PlayableFormat]:
     """
     Return the playable formats of codecs a player plays in the same sample rates and bit depths.
 
     :param codecs: The codecs, in order of preference.
     :param pairs: The (sample_rate, bit_depth) pairs the player plays each of them in.
+    :param channels: The channel counts the player takes each codec in. Two, unless it
+        says it plays more.
     """
     bit_depths_of_rate: dict[int, set[int]] = {}
     for sample_rate, bit_depth in pairs:
@@ -190,7 +197,7 @@ def playable_formats_for(
     for sample_rate, bit_depths in bit_depths_of_rate.items():
         rates_of_bit_depths.setdefault(tuple(sorted(bit_depths)), []).append(sample_rate)
     return [
-        PlayableFormat(codec, tuple(sample_rates), bit_depths)
+        PlayableFormat(codec, tuple(sample_rates), bit_depths, channels=channels)
         for codec in dict.fromkeys(codecs)
         for bit_depths, sample_rates in rates_of_bit_depths.items()
     ]

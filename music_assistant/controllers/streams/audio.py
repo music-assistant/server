@@ -213,6 +213,11 @@ from music_assistant.helpers.playlists import (
 )
 from music_assistant.helpers.process import descriptor_path
 from music_assistant.helpers.provider_access import exact_provider, playback_sources
+from music_assistant.helpers.surround import (
+    codec_channel_count,
+    protocol_channel_count,
+    stream_channels,
+)
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 from music_assistant.helpers.util import (
     remove_file,
@@ -1615,8 +1620,9 @@ class StreamsAudio:
         source_channel = None
         channel_mix = ""
         # a single channel source is already the downmix and holds no FL/FR to select
-        # from, where a pan would silently resolve every gain to zero
-        if input_format.channels > 1:
+        # from, where a pan would silently resolve every gain to zero. A stream wider
+        # than stereo is the player's layout, and this pan would fold it back to stereo.
+        if 1 < input_format.channels <= 2:
             if channel_value == "left":
                 source_channel = AudioChannel.FL
                 channel_mix = "FL"
@@ -1786,7 +1792,9 @@ class StreamsAudio:
         rate the player supports that is <= the source rate, so the source is never
         upsampled. The bit depth follows the source unless audio processing
         (crossfade, the audio overlay, volume normalization, DSP) is active — those need
-        F32 headroom to avoid clipping/precision loss. Surround sources are folded down to stereo.
+        F32 headroom to avoid clipping/precision loss. A player with surround output
+        on is given that layout for every source, so the stream does not change width
+        between tracks. Any other player is folded to stereo.
         Realtime AudioSource items skip all processing and get a pure passthrough
         format (source rate/bit depth when the player supports them).
 
@@ -1806,18 +1814,17 @@ class StreamsAudio:
             overlay_active,
             dsp_stage,
         )
-        pcm_format = AudioFormat(
+        player_channels = protocol_channel_count(self.mass, player)
+        channels = stream_channels(streamdetails.audio_format.channels, player_channels)
+        if channels <= 2 and (crossfade_enabled or overlay_active):
+            # a mono item is widened so a crossfade or overlay has a stereo pair to mix
+            channels = 2
+        return AudioFormat(
             sample_rate=output_sample_rate,
             content_type=content_type,
             bit_depth=bit_depth,
-            # fold surround sources down to stereo right at the decode step: no
-            # output format carries more than two channels, so a wider PCM format
-            # only makes every bytes-to-seconds sum on the stream come out short
-            channels=min(streamdetails.audio_format.channels, 2),
+            channels=channels,
         )
-        if crossfade_enabled or overlay_active:
-            pcm_format.channels = 2
-        return pcm_format
 
     async def select_flow_pcm_format(
         self,
@@ -1889,11 +1896,14 @@ class StreamsAudio:
         content_type, bit_depth = self._pick_pcm_bit_depth(
             players, start_streamdetails, crossfade_enabled, overlay_active, dsp_stage
         )
+        # the narrowest layout, so a stereo member of the same stream is not sent
+        # a width it did not offer. A surround player on its own keeps its layout.
+        channels = min(protocol_channel_count(self.mass, item) for item in players)
         return AudioFormat(
             content_type=content_type,
             sample_rate=output_sample_rate,
             bit_depth=bit_depth,
-            channels=2,
+            channels=max(channels, 2),
         )
 
     async def get_audio_source_stream(
@@ -5902,11 +5912,18 @@ class StreamsAudio:
             content_type = ContentType.from_bit_depth(output_bit_depth)
 
         output_channels_str = self.get_output_channels(player, player.protocol_id)
+        layout = codec_channel_count(self.mass, player, content_type)
+        # a lossless codec that lists the layout carries it. Anything else keeps
+        # the stereo, left, right or mono choice, which a surround stream ignores.
+        if layout > 2 and content_type.is_lossless():
+            channels = layout
+        else:
+            channels = 1 if output_channels_str != "stereo" else 2
         fmt = AudioFormat(
             content_type=content_type,
             sample_rate=output_sample_rate,
             bit_depth=output_bit_depth,
-            channels=1 if output_channels_str != "stereo" else 2,
+            channels=channels,
         )
         fmt.bit_rate = get_bit_rate(fmt)
         return fmt
@@ -6172,8 +6189,9 @@ class StreamsAudio:
         channel count whenever the player can accept them; if the player does
         not support the source's sample rate, it is snapped down to the
         closest supported rate. No F32 widening — realtime sources skip every
-        processing stage that would otherwise need it. Surround sources are
-        still folded down to stereo, which every output path requires anyway.
+        processing stage that would otherwise need it. A source wider than the
+        player's layout is folded to that layout, and to stereo when the player
+        takes stereo.
 
         :param player: The player requesting the stream.
         :param streamdetails: Stream details for the AudioSource item.
@@ -6200,10 +6218,13 @@ class StreamsAudio:
             content_type=ContentType.from_bit_depth(source_format.bit_depth),
             sample_rate=output_sample_rate,
             bit_depth=source_format.bit_depth,
-            # a realtime source may announce more channels than anything downstream can
-            # carry (a VBAN stream can be configured up to 8), and player handoff formats
-            # copy this count straight through, so fold it here
-            channels=min(source_format.channels, 2),
+            # a realtime source may announce more channels than the player plays
+            # (a VBAN stream can be configured up to 8). A surround player is
+            # given its layout, so the stream does not change width. A stereo
+            # player stays at one or two channels.
+            channels=stream_channels(
+                source_format.channels, protocol_channel_count(self.mass, player)
+            ),
         )
 
     def _flow_stream_needs_restart(self, queue_track: QueueItem) -> bool:

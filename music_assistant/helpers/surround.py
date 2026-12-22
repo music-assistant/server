@@ -3,18 +3,160 @@ Channel layouts for a player that plays more than stereo.
 
 A stream is stereo, 4.0, 5.1 or 7.1. Six channels are 5.1 and eight are 7.1,
 which is the layout FFmpeg uses for raw audio of that width. Four channels are
-quad: front left, front right, back left, back right.
+quad: front left, front right, back left, back right. The order inside the
+server is the FLAC and WAVE order.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from typing import Any
+
 import numpy as np
+
+from music_assistant.constants import (
+    CONF_SURROUND_OUTPUT,
+    SURROUND_OFF,
+)
 
 # Widths the server stores and sends.
 STEREO_CHANNELS = 2
 QUAD_CHANNELS = 4
 SURROUND_51_CHANNELS = 6
 SURROUND_71_CHANNELS = 8
+
+# The setting value, and the number of channels it asks the player to play.
+LAYOUT_CHANNELS: dict[str, int] = {
+    SURROUND_OFF: STEREO_CHANNELS,
+    "4.0": QUAD_CHANNELS,
+    "5.1": SURROUND_51_CHANNELS,
+    "7.1": SURROUND_71_CHANNELS,
+}
+
+# FFmpeg layout name for a width. A named layout is FLAC order.
+FFMPEG_LAYOUT: dict[int, str] = {
+    QUAD_CHANNELS: "quad",
+    SURROUND_51_CHANNELS: "5.1",
+    SURROUND_71_CHANNELS: "7.1",
+}
+
+# FLAC order, one name per channel, used when a filter addresses channels by name.
+FLAC_CHANNEL_NAMES: dict[int, tuple[str, ...]] = {
+    QUAD_CHANNELS: ("FL", "FR", "BL", "BR"),
+    SURROUND_51_CHANNELS: ("FL", "FR", "FC", "LFE", "BL", "BR"),
+    SURROUND_71_CHANNELS: ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"),
+}
+
+
+def output_channel_count(setting: str, offered: Iterable[int]) -> int:
+    """
+    Return the channel count a player plays for a surround setting.
+
+    The count is the widest layout the player offers that does not exceed the
+    setting. A stored 7.1 on a player that offers six channels plays 5.1. Off,
+    an unknown setting, and a player that offers no surround layout return stereo.
+
+    :param setting: The stored surround output value.
+    :param offered: The channel counts the player can take.
+    """
+    wanted = LAYOUT_CHANNELS.get(setting, STEREO_CHANNELS)
+    offered_counts = set(offered)
+    for width in (SURROUND_71_CHANNELS, SURROUND_51_CHANNELS, QUAD_CHANNELS):
+        if wanted >= width and width in offered_counts:
+            return width
+    return STEREO_CHANNELS
+
+
+def offered_channel_counts(formats: Iterable[Any]) -> set[int]:
+    """
+    Return the channel counts the lossless formats of a player list.
+
+    A codec that is not lossless stays stereo: MP3 and AAC do not carry a
+    surround layout. Counts other than 2, 4, 6 and 8 are ignored.
+
+    :param formats: The playable formats of the player.
+    """
+    counts: set[int] = set()
+    for fmt in formats:
+        if not fmt.codec.is_lossless():
+            continue
+        counts.update(channel for channel in fmt.channels if channel in LAYOUT_CHANNELS.values())
+    return counts or {STEREO_CHANNELS}
+
+
+def codec_channel_count(mass: Any, player: Any, codec: Any) -> int:
+    """
+    Return the channel count a protocol plays a codec in.
+
+    A codec whose formats do not list the layout plays stereo, which is how
+    MP3 and AAC stay stereo on a player that takes surround in FLAC.
+
+    :param mass: The running server, which holds the protocol config.
+    :param player: The protocol that renders the audio.
+    :param codec: The codec the stream goes out in.
+    """
+    if len(player.group_members) > 1:
+        return STEREO_CHANNELS
+    setting = mass.config.get_protocol_value(player.protocol_id, CONF_SURROUND_OUTPUT, SURROUND_OFF)
+    offered = {
+        channel for fmt in player.playable_formats if fmt.codec == codec for channel in fmt.channels
+    }
+    return output_channel_count(setting, offered)
+
+
+def protocol_channel_count(mass: Any, player: Any) -> int:
+    """
+    Return the channel count a protocol plays now.
+
+    The count follows the codec the player is streamed in. A lossless codec that
+    lists the layout plays it. Opus and the other compressed codecs stay stereo,
+    even when the same player lists surround in FLAC. A protocol with more than
+    one group member plays stereo.
+
+    :param mass: The running server, which holds the protocol config.
+    :param player: The protocol that renders the audio.
+    """
+    return codec_channel_count(mass, player, player.output_codec)
+
+
+def stream_channels(source_channels: int, player_channels: int) -> int:
+    """
+    Return the width a stream to this player is opened at.
+
+    A player that takes surround is given that width for every source, so the
+    stream does not change between a mono source and a surround one. A stereo
+    player keeps one channel for a mono source and two otherwise.
+
+    :param source_channels: The channel count of the arriving audio.
+    :param player_channels: The channel count the player plays.
+    """
+    if player_channels > STEREO_CHANNELS:
+        return player_channels
+    return min(max(source_channels, 1), STEREO_CHANNELS)
+
+
+def buffer_channels(source_channels: int, output_channels: int) -> int:
+    """
+    Return the width a buffer stores for a source played to a player.
+
+    Mono and stereo stay as they are, and are widened when the stream is read.
+    A wider source is stored at the player's layout, so a quad file in a 5.1
+    stream occupies a 5.1 buffer and a 5.1 file in a 7.1 stream occupies a 7.1
+    buffer. A source wider than the player is stored at the player's width.
+    A player that takes stereo stores at most two channels.
+
+    :param source_channels: The channel count of the arriving audio.
+    :param output_channels: The channel count the player plays.
+    """
+    if source_channels <= STEREO_CHANNELS or output_channels <= STEREO_CHANNELS:
+        return min(max(source_channels, 1), STEREO_CHANNELS)
+    if output_channels >= SURROUND_71_CHANNELS:
+        return SURROUND_71_CHANNELS
+    if output_channels >= SURROUND_51_CHANNELS:
+        return SURROUND_51_CHANNELS
+    if output_channels >= QUAD_CHANNELS:
+        return QUAD_CHANNELS
+    return STEREO_CHANNELS
 
 
 def conform_filter(input_channels: int, output_channels: int) -> str | None:
@@ -24,7 +166,9 @@ def conform_filter(input_channels: int, output_channels: int) -> str | None:
     A fold to stereo or mono goes to stereo first. The mono, left and right
     pans that follow name the front pair, and a direct fold to mono would leave
     them with nothing to read. The fold uses explicit clip-safe coefficients,
-    so a float output is scaled the way an integer output already is.
+    so a float output is scaled the way an integer output already is. A wider
+    output places a mono or stereo source on the front pair and leaves the
+    other speakers silent. Quad lands on the front and back pairs.
 
     :param input_channels: Channel count entering FFmpeg.
     :param output_channels: Channel count the output is encoded at.
@@ -33,11 +177,29 @@ def conform_filter(input_channels: int, output_channels: int) -> str | None:
         return None
     if input_channels > STEREO_CHANNELS and output_channels <= STEREO_CHANNELS:
         return "aresample=ochl=stereo:rematrix_maxval=1"
-    if input_channels == 1 and output_channels > 1:
-        # duplicate rather than leaving the widening to ffmpeg, whose rematrix
-        # spreads the source at 1/sqrt(2) per channel and so costs 3 dB
+    if input_channels == 1 and output_channels == STEREO_CHANNELS:
         return "pan=stereo|c0=c0|c1=c0"
-    return None
+    layout = FFMPEG_LAYOUT.get(output_channels)
+    if layout is None:
+        return None
+    if input_channels == 1:
+        return f"pan=stereo|c0=c0|c1=c0,aresample=ochl={layout}:rematrix_maxval=1"
+    return f"aresample=ochl={layout}:rematrix_maxval=1"
+
+
+def wide_preamp_pan(channels: int, gains: dict[str, str]) -> str | None:
+    """
+    Return a pan that applies front-pair gains and leaves every other channel as it is.
+
+    :param channels: The channel count of the stream.
+    :param gains: FFmpeg gain expression for FL and FR, such as ``0.5*FL``.
+    """
+    names = FLAC_CHANNEL_NAMES.get(channels)
+    layout = FFMPEG_LAYOUT.get(channels)
+    if names is None or layout is None:
+        return None
+    parts = [f"{name}={gains.get(name, name)}" for name in names]
+    return f"pan={layout}|" + "|".join(parts)
 
 
 # FFmpeg's clip-safe stereo fold, measured with rematrix_maxval=1.

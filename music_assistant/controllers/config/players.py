@@ -57,6 +57,7 @@ from music_assistant.constants import (
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
+    CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_PROTOCOLS,
@@ -72,6 +73,7 @@ from music_assistant.constants import (
     CONF_PROVIDERS,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SESSION_ONLY,
+    CONF_SURROUND_OUTPUT,
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
     FOLLOW_THE_STATION,
@@ -80,8 +82,10 @@ from music_assistant.constants import (
     PLAYER_CONTROL_PROTOCOL,
     SAME_AS_PLAYBACK_QUALITY,
     IcyMetadata,
+    SURROUND_OFF,
     PlaybackMethod,
     PlaybackQuality,
+    surround_output_config_entry,
 )
 from music_assistant.controllers.config.constants import (
     BASE_KEYS,
@@ -97,6 +101,7 @@ from music_assistant.controllers.config.helpers import (
 from music_assistant.helpers.action_result import without_insecure_open_url
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS, PLAYBACK_TARGET_TYPES
+from music_assistant.helpers.surround import offered_channel_counts
 from music_assistant.helpers.util import validate_announcement_chime_url
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import OWN_PROTOCOL_ROLES, get_device_name
@@ -1312,6 +1317,30 @@ class PlayerConfigMixin:
                 # output channel is configurable per player(protocol), a protocol that rides
                 # on another one plays the output channels of that protocol
                 default_entries.append(CONF_ENTRY_OUTPUT_CHANNELS)
+                wide = {
+                    count for count in offered_channel_counts(player.playable_formats) if count > 2
+                }
+                stored_surround = self.get_protocol_value(
+                    player.protocol_id, CONF_SURROUND_OUTPUT, SURROUND_OFF
+                )
+                # a Sendspin client that is away lists stereo only. The stored layout
+                # keeps the surround settings on the form until the client returns.
+                if wide or stored_surround != SURROUND_OFF:
+                    if not wide:
+                        wide = {4, 6, 8}
+                    # the stereo, left, right and mono choice folds a surround stream, so it
+                    # is shown only while surround output is off
+                    default_entries = [
+                        replace(
+                            entry,
+                            depends_on=CONF_SURROUND_OUTPUT,
+                            depends_on_value=SURROUND_OFF,
+                        )
+                        if entry.key == CONF_OUTPUT_CHANNELS
+                        else entry
+                        for entry in default_entries
+                    ]
+                    default_entries.append(surround_output_config_entry(wide))
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
             default_entries.append(_create_playback_method_config_entry(player))

@@ -55,6 +55,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stream,
     probe_audio_stream,
 )
+from music_assistant.helpers.surround import protocol_channel_count
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -644,8 +645,16 @@ class AudioBuffer:
 
         # reuse existing valid buffer
         existing_buffer: AudioBuffer | None = streamdetails.buffer
+        wanted_channels = _buffer_pcm_format(
+            streamdetails, _queue_channel_count(mass, streamdetails)
+        ).channels
         if existing_buffer is not None:
-            if existing_buffer.has_error or not existing_buffer.is_valid(seek_position_ms):
+            width_changed = existing_buffer.pcm_format.channels != wanted_channels
+            if (
+                existing_buffer.has_error
+                or width_changed
+                or not existing_buffer.is_valid(seek_position_ms)
+            ):
                 LOGGER.debug(
                     "%s: Existing buffer invalid for %s (seek_ms: %s, discarded: %s)",
                     log_prefix,
@@ -1077,7 +1086,7 @@ def _new_buffer(
     # so it always seeks at the source instead of buffering up to the seek point.
     buffer_seek_seconds = seek_seconds if streamdetails.is_realtime or seek_seconds > 60 else 0
 
-    pcm_format = _buffer_pcm_format(streamdetails)
+    pcm_format = _buffer_pcm_format(streamdetails, _queue_channel_count(mass, streamdetails))
 
     # determine ready threshold: how many seconds of audio must be buffered
     # before signaling ready for playback
@@ -1112,7 +1121,7 @@ def _new_buffer(
 
     # Limit DSD retention without reducing decoded precision or sample rate.
     max_size = RADIO_BUFFER_SIZE if mode == BufferMode.ROLLING else BUFFER_SIZE_MAP[buffer_size]
-    if is_dsd_stream(streamdetails):
+    if is_dsd_stream(streamdetails) or pcm_format.channels > 2:
         max_size = min(
             max_size, max(1, DSD_BUFFER_MAX_BYTES[buffer_size] // pcm_format.pcm_sample_size)
         )
@@ -1169,18 +1178,37 @@ def _new_buffer(
     return audio_buffer, buffer_seek_seconds
 
 
-def _buffer_pcm_format(streamdetails: StreamDetails) -> AudioFormat:
+def _queue_channel_count(mass: MusicAssistant, streamdetails: StreamDetails) -> int:
+    """
+    Return the channel count the player of this queue plays, or stereo.
+
+    :param mass: The running server.
+    :param streamdetails: The stream the buffer is for.
+    """
+    if not streamdetails.queue_id:
+        return 2
+    player = mass.players.get_player(mass.player_queues.player_id_for(streamdetails.queue_id))
+    protocol = player.own_protocol if player is not None else None
+    if protocol is None:
+        return 2
+    return protocol_channel_count(mass, protocol)
+
+
+def _buffer_pcm_format(streamdetails: StreamDetails, max_channels: int = 2) -> AudioFormat:
     """
     Return the PCM format a buffer for these streamdetails holds.
 
     The buffer stores decoded PCM, so it follows the audio that actually
     arrives: ``audio_format`` may describe a source the provider decoded on our
     behalf and can differ in depth or rate, in which case deriving the buffer
-    from it would resample or truncate real audio.
+    from it would resample or truncate real audio. ``max_channels`` is the
+    width the player plays. A stereo source stays stereo and is widened when
+    the stream is read. A wider source is stored at the player's layout.
 
     :param streamdetails: The stream the buffer is for.
+    :param max_channels: The most channels the player of this stream plays.
     """
-    return decoded_pcm_format(streamdetails)
+    return decoded_pcm_format(streamdetails, max_channels)
 
 
 def _has_single_source_slot(mass: MusicAssistant, streamdetails: StreamDetails) -> bool:

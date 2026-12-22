@@ -30,6 +30,28 @@ def _streamdetails(
     )
 
 
+def test_a_quad_source_is_stored_at_the_player_layout() -> None:
+    """
+    Four channels, between stereo and 5.1, is stored as six when the player plays 5.1.
+
+    That is the format the buffer asks FFmpeg to decode. The same source stays two
+    channels while the player takes stereo.
+    """
+    from music_assistant.controllers.streams.audio_buffer import (  # noqa: PLC0415
+        _buffer_pcm_format,
+    )
+
+    advertised = AudioFormat(
+        content_type=ContentType.FLAC,
+        sample_rate=48000,
+        bit_depth=24,
+        channels=4,
+    )
+    details = _streamdetails(advertised, None)
+    assert _buffer_pcm_format(details, 6).channels == 6
+    assert _buffer_pcm_format(details).channels == 2
+
+
 def test_the_buffer_follows_the_decoded_format() -> None:
     """A provider that decoded the source for us must not have its depth taken literally."""
     from music_assistant.controllers.streams.audio_buffer import (  # noqa: PLC0415
@@ -395,8 +417,25 @@ def test_the_audio_source_passthrough_follows_the_arriving_audio() -> None:
     )
 
     pcm_format = StreamsAudio._select_audio_source_pcm_format(
-        cast("StreamsAudio", SimpleNamespace()),
-        player=cast("PlayerProtocol", SimpleNamespace()),
+        cast(
+            "StreamsAudio",
+            SimpleNamespace(
+                mass=SimpleNamespace(
+                    config=SimpleNamespace(
+                        get_protocol_value=lambda *_args, **_kwargs: "off",
+                    )
+                )
+            ),
+        ),
+        player=cast(
+            "PlayerProtocol",
+            SimpleNamespace(
+                group_members=[],
+                playable_formats=[],
+                protocol_id="player",
+                output_codec=ContentType.FLAC,
+            ),
+        ),
         streamdetails=_streamdetails(advertised, arriving, MediaType.AUDIO_SOURCE),
         supported_sample_rates=(44100, 48000),
     )
