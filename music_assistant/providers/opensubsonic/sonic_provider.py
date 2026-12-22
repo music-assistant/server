@@ -461,10 +461,11 @@ class OpenSonicProvider(MusicProvider):
 
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Provide a generator for reading all artists."""
-        if self._music_folder_id is not None:
-            artists = await self.conn.get_artists(music_folder_id=str(self._music_folder_id))
-        else:
-            artists = await self.conn.get_indexes()
+        artists = await self.conn.get_artists(
+            music_folder_id=(
+                str(self._music_folder_id) if self._music_folder_id is not None else None
+            )
+        )
 
         if not artists.index:
             return

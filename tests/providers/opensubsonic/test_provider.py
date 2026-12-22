@@ -562,10 +562,10 @@ async def test_library_requests_use_music_folder(provider: OpenSonicProvider) ->
 
 
 @pytest.mark.asyncio
-async def test_library_artists_without_music_folder_use_indexes(
+async def test_library_artists_without_music_folder_use_get_artists(
     provider: OpenSonicProvider,
 ) -> None:
-    """The default artist listing keeps using the folder-browsing API."""
+    """The default artist listing uses the artist API."""
     provider._music_folder_id = None
     provider.conn = Mock()
     provider.conn.get_indexes = AsyncMock(return_value=Mock(index=[]))
@@ -573,8 +573,8 @@ async def test_library_artists_without_music_folder_use_indexes(
 
     await collect_cooperatively(provider.get_library_artists())
 
-    provider.conn.get_indexes.assert_awaited_once_with()
-    provider.conn.get_artists.assert_not_awaited()
+    provider.conn.get_indexes.assert_not_awaited()
+    provider.conn.get_artists.assert_awaited_once_with(music_folder_id=None)
 
 
 @pytest.mark.asyncio
