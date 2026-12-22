@@ -99,6 +99,8 @@ class PlexConnectProvider(PluginProvider):
 
         self._plex_provider: PlexProvider | None = None
         self._player_instance: PlayerRemoteInstance | None = None
+        # setup awaits before it sets the instance, so overlapping setups and teardowns queue here
+        self._instance_lock = asyncio.Lock()
         # the player the instance was set up for, which a later merge may take in
         self._instance_player_id: str | None = None
         self._allocated_port: int | None = None
@@ -188,6 +190,7 @@ class PlexConnectProvider(PluginProvider):
         :param is_removed: Whether the provider is being removed.
         """
         self._stop_called = True
+        await self._teardown_player_instance()
 
         # Cancel any in-flight plex.tv registration so it cannot publish a stale URI
         # after this instance is reloaded or removed
@@ -205,11 +208,6 @@ class PlexConnectProvider(PluginProvider):
                 self.logger.warning(
                     "Timed out removing this player from plex.tv during provider removal"
                 )
-
-        # Stop player instance
-        if self._player_instance:
-            await self._player_instance.stop()
-            self._player_instance = None
 
         # Unsubscribe from events
         for callback in self._on_unload_callbacks:
@@ -493,6 +491,13 @@ class PlexConnectProvider(PluginProvider):
 
     async def _setup_player_instance(self) -> None:
         """Set up the Plex remote control instance for the player."""
+        async with self._instance_lock:
+            await self._start_player_instance()
+
+    async def _start_player_instance(self) -> None:
+        """Start the Plex remote control instance, if none runs yet."""
+        if self._stop_called:
+            return
         # Don't create duplicate instances
         if self._player_instance:
             self.logger.debug("Player instance already exists, skipping setup")
@@ -542,9 +547,10 @@ class PlexConnectProvider(PluginProvider):
 
     async def _teardown_player_instance(self) -> None:
         """Tear down the Plex remote control instance."""
-        if self._player_instance:
-            await self._player_instance.stop()
-            self._player_instance = None
+        async with self._instance_lock:
+            if self._player_instance:
+                await self._player_instance.stop()
+                self._player_instance = None
 
     async def _restart_player_instance(self) -> None:
         """Start the Plex remote control instance again, on the player it is connected to now."""
