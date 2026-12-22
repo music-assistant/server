@@ -125,7 +125,21 @@ class DemoPlayer(PlayerProtocol):
         #     PlayableFormat(ContentType.FLAC, (44100, 48000, 88200, 96000), (16, 24)),
         #     PlayableFormat(ContentType.MP3, (44100, 48000), (16,)),
         # ]
-        return super().playable_formats
+        formats = super().playable_formats
+        # the first demo player is the surround example: a lossless codec lists
+        # stereo, quad, 5.1 and 7.1. The other demo players stay stereo.
+        if getattr(self, "protocol_id", "") != "demo_0":
+            return formats
+        return [
+            PlayableFormat(
+                playable.codec,
+                playable.sample_rates,
+                playable.bit_depths,
+                playable.deliveries,
+                channels=(2, 4, 6, 8) if playable.codec.is_lossless() else playable.channels,
+            )
+            for playable in formats
+        ]
 
     @property
     def declares_supported_sample_rates(self) -> bool:
