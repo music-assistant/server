@@ -2458,10 +2458,11 @@ class AirPlayStream:
         )
 
     def _connection_refused_error(self) -> PlayerCommandFailed:
-        """Return the error for a device that declined the handshake outright."""
+        """Return the error for a device that refused the connection or its pairing."""
         return PlayerCommandFailed(
             f"{self.player.display_name} refused the connection. "
-            "Run the setup for this player to pair it again.",
+            "In the Apple Home app, allow speaker access for anyone on the same network, "
+            "or run the setup for this player to pair it again.",
             translation_key="connection_refused",
             translation_owner=self.player.translation_owner,
         )
