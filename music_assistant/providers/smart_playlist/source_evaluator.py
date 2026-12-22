@@ -17,7 +17,6 @@ from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
     MusicAssistantError,
-    ProviderUnavailableError,
     UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import (
@@ -35,6 +34,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.helpers.uri import create_uri, parse_uri
+from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.smart_playlist.folder_sources import ordered_folder_groups
 from music_assistant.providers.smart_playlist.helpers import (
@@ -43,10 +43,20 @@ from music_assistant.providers.smart_playlist.helpers import (
 from music_assistant.providers.smart_playlist.source_filters import SourceFilters
 
 CACHE_CATEGORY_SOURCE_TRACK = 2
+SOURCE_FETCH_ERRORS: tuple[type[Exception], ...] = (
+    *PROVIDER_FETCH_ERRORS,
+    ConnectionError,
+    InsufficientPermissions,
+    UnsupportedFeaturedException,
+)
 
 
 class _DynamicSourceError(InvalidDataError):
     """A dynamic playlist cannot be used with ordered source playback."""
+
+
+class SmartPlaylistCycleError(InvalidDataError):
+    """Smart playlist sources contain a cycle."""
 
 
 def _filter_by_explicit(tracks: list[Track], explicit_rule: bool | None) -> list[Track]:
@@ -127,16 +137,13 @@ class SourceEvaluator(PluginProvider):
             random.shuffle(source_uris)
         for uri in source_uris:
             try:
-                source_tracks = await self._tracks_for_source(
-                    uri, preserve_source_order=rules.preserve_source_order
-                )
-            except (
-                InsufficientPermissions,
-                MediaNotFoundError,
-                ProviderUnavailableError,
-                UnsupportedFeaturedException,
-                _DynamicSourceError,
-            ) as err:
+                async with self.mass.cache.handle_refresh(False):
+                    source_tracks = await self._tracks_for_source(
+                        uri, preserve_source_order=rules.preserve_source_order
+                    )
+            except SmartPlaylistCycleError:
+                raise
+            except SOURCE_FETCH_ERRORS as err:
                 self.logger.warning("Cannot use smart playlist source %s: %s", uri, err)
                 continue
             resolved_sources += 1
