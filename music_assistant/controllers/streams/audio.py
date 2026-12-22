@@ -97,6 +97,8 @@ from music_assistant.constants import (
 from music_assistant.controllers.player_queues.helpers import played_as_part_of_album
 from music_assistant.controllers.streams.audio_analysis import (
     LOUDNESS_PROVIDER_PRIORITY,
+    RelatedLoudness,
+    RelatedLoudnessBasis,
 )
 from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
@@ -227,10 +229,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
     from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
-    from music_assistant.controllers.streams.audio_analysis import (
-        AudioAnalysisController,
-        RelatedLoudness,
-    )
+    from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
     from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -2047,6 +2046,7 @@ class StreamsAudio:
             if (
                 streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC
                 and self.item_gains.get(streamdetails) is None
+                and self._get_album_run_gain(queue_item) is None
             ):
                 # looked up while the buffer gets ready, so it never delays the first audio
                 loudness_estimate = (
@@ -3976,11 +3976,15 @@ class StreamsAudio:
         gain_stage: GainStage | None = None
         if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
             if (item_gain := self.item_gains.get(streamdetails)) is None:
-                start_gain = await self._estimate_start_gain(
-                    queue_item, streamdetails, loudness_estimate, deadline
-                )
+                if (start_gain := self._get_album_run_gain(queue_item)) is None:
+                    start_gain = await self._estimate_start_gain(
+                        queue_item, streamdetails, loudness_estimate, deadline
+                    )
                 item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
-            if GainStage.supports(audio_buffer.pcm_format):
+            # an album keeps one gain for all of its tracks, so theirs is never corrected
+            if not streamdetails.prefer_album_loudness and GainStage.supports(
+                audio_buffer.pcm_format
+            ):
                 if audio_buffer.mode == BufferMode.ROLLING:
                     item_gain.follow_rolling_buffer(audio_buffer)
                 await GainStage.load()
@@ -4091,16 +4095,45 @@ class StreamsAudio:
             ):
                 # the rest of an album run plays as the run started, so it keeps its balance
                 return None
-            tracks = self._get_album_run_tracks(queue_id, index, album)
-            return await self.mass.streams.audio_analysis.get_album_loudness(tracks)
+            # an album enqueued twice in a row counts once
+            tracks = {
+                item.media_item
+                for item in self._get_album_run_items(queue_id, index, album)
+                if isinstance(item.media_item, Track)
+            }
+            return await self.mass.streams.audio_analysis.get_album_loudness(list(tracks))
         except Exception as err:  # noqa: BLE001 - it must never fail a stream start
             self.logger.debug("Loudness lookup of album %s failed: %s", album.uri, err)
             return None
 
-    def _get_album_run_tracks(self, queue_id: str, index: int, album: ItemMapping) -> list[Track]:
-        """Return the tracks of the queue items around an index that play as part of the album."""
+    def _get_album_run_gain(self, queue_item: QueueItem) -> float | None:
+        """Return the gain in dB that the album run of an item plays at on an estimate, if any."""
+        if (
+            queue_item.streamdetails is None
+            or not queue_item.streamdetails.prefer_album_loudness
+            or (album := played_as_part_of_album(queue_item)) is None
+        ):
+            return None
+        queue_id = queue_item.queue_id
+        index = self.mass.player_queues.index_by_id(queue_id, queue_item.queue_item_id)
+        if index is None:
+            return None
+        for item in self._get_album_run_items(queue_id, index, album):
+            if (
+                (details := item.streamdetails) is not None
+                and details.prefer_album_loudness
+                and (item_gain := self.item_gains.get(details)) is not None
+                # a target changed since then needs a new gain
+                and item_gain.target_loudness == queue_item.streamdetails.target_loudness
+            ):
+                return item_gain.start_gain
+        return None
+
+    def _get_album_run_items(
+        self, queue_id: str, index: int, album: ItemMapping
+    ) -> Iterator[QueueItem]:
+        """Yield the queue items around an index that play as part of the album."""
         queues = self.mass.player_queues
-        tracks: set[Track] = set()
         for start, step in ((index, -1), (index + 1, 1)):
             position = start
             # get_item counts a negative index from the end of the queue
@@ -4109,11 +4142,8 @@ class StreamsAudio:
                 played_from = played_as_part_of_album(item)
                 if played_from is None or played_from.uri != album.uri:
                     break
-                if isinstance(item.media_item, Track):
-                    # an album enqueued twice in a row counts once
-                    tracks.add(item.media_item)
+                yield item
                 position += step
-        return list(tracks)
 
     async def _apply_album_loudness(
         self,
@@ -4176,7 +4206,7 @@ class StreamsAudio:
         deadline: float,
     ) -> float:
         """
-        Return the gain an item without a loudness value of its own starts at.
+        Return the gain an item starts at when no measurement sets it.
 
         Waits for the estimate until the deadline.
 
@@ -4201,6 +4231,13 @@ class StreamsAudio:
                 related = await lookup
         except TimeoutError:
             self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
+        if (
+            streamdetails.prefer_album_loudness
+            and streamdetails.loudness is not None
+            and (related is None or related.basis != RelatedLoudnessBasis.ALBUM)
+        ):
+            # the item's own value tells more about its album than music outside of it
+            related = RelatedLoudness(streamdetails.loudness, RelatedLoudnessBasis.ALBUM, 1)
         if related is None or streamdetails.target_loudness is None:
             gain = self._fixed_normalization_gain(streamdetails)
             self.logger.debug(
@@ -4210,6 +4247,10 @@ class StreamsAudio:
             )
             return gain
         gain = round(streamdetails.target_loudness - related.loudness, 2)
+        if streamdetails.prefer_album_loudness:
+            # the whole album plays at this gain and nothing corrects it: turned up on a guess,
+            # a loud album with a quiet intro would end up far too loud
+            gain = min(gain, 0.0)
         self.logger.debug(
             "Loudness of %s estimated at %.1f LUFS from its %s (%d items), starting at %s dB",
             streamdetails.uri,

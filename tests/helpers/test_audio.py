@@ -622,8 +622,11 @@ _FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
             VolumeNormalizationMode.FIXED_GAIN,
             id="fixed, album known",
         ),
-        # until the album has a value, Automatic plays each track on its own
-        pytest.param(_AUTOMATIC, -12.0, None, _MEASURED, id="automatic, track known"),
+        # until the album has a value, every method treats all of its tracks alike, also one with
+        # a value of its own
+        pytest.param(
+            _AUTOMATIC, -12.0, None, VolumeNormalizationMode.DYNAMIC, id="automatic, track known"
+        ),
         pytest.param(
             _AUTOMATIC, None, None, VolumeNormalizationMode.DYNAMIC, id="automatic, none known"
         ),
@@ -631,10 +634,9 @@ _FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
             VolumeNormalizationMode.DYNAMIC,
             -12.0,
             None,
-            _MEASURED,
+            VolumeNormalizationMode.DYNAMIC,
             id="stored dynamic, track known",
         ),
-        # the other methods treat the whole album alike, also a track with a value of its own
         pytest.param(
             _MEASURED, -12.0, None, VolumeNormalizationMode.DISABLED, id="measured, track known"
         ),
