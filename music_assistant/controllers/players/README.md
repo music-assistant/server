@@ -851,6 +851,11 @@ reports what its source plays to it. The controller starts and ends a session as
 releases the source, and passes the transport commands for it to the provider that owns it; the
 queue keeps its items and goes inactive meanwhile.
 
+When an announcement replaces a live source, the player stops its output but keeps the selection.
+A provider that can pause upstream and resume on selection can implement `pause_for_announcement`.
+After the clip, if the selection is still current, `resume_after_announcement` can handle the
+resume or leave it to the controller to reselect the source. A native clip skips these steps.
+
 #### A Fake Pause
 
 A source that pauses upstream ends its stream: its provider has the player silenced

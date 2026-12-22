@@ -777,6 +777,9 @@ class PlaybackMixin(_PlayerControllerBase):
         if active_queue := self.mass.player_queues.get(source or player_id):
             await self.mass.player_queues.resume(active_queue.queue_id)
             return
+        if (session := self.audio_sources.get(player_id)) and session.active_source == source:
+            await self.select_source(player_id, source)
+            return
         # try to handle command on player directly
         active_source = next((x for x in player.source_list if x.id == source), None)
         if (

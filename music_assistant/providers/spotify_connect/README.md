@@ -61,6 +61,9 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
 - **Stream teardown → release**: stopping the MA player or clearing the queue releases
   the Spotify session (`deactivate`), so the Spotify app drops the device as its
   playback target instead of staying tethered to it.
+- **Announcements**: before a clip replaces the music, the provider pauses Spotify and drops
+  the old stream's claim. Ending that stream leaves the Connect device selected. A transfer
+  or a new play from the Spotify app takes precedence over automatic resume.
 - **Session inactive → bounded stop**: when the user deselects the device in the Spotify
   app, the active MA player is stopped (bounded, so a slow player cannot wedge it).
 - **Live metadata**: title/artist/album/artwork/position are pushed into the active queue
