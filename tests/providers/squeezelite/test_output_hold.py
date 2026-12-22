@@ -24,6 +24,7 @@ from music_assistant.providers.squeezelite.sendspin_bridge import (
     OUTPUT_DELAY_MEASURE_US,
     OUTPUT_DELAY_MIN_REPORTS,
     OUTPUT_DELAY_MIN_US,
+    OUTPUT_DELAY_REPORT_GAP_US,
     OUTPUT_DELAY_REVEAL_US,
     OUTPUT_DELAY_STABLE_MS,
     OUTPUT_DELAY_STABLE_US,
@@ -789,6 +790,175 @@ async def test_the_stream_is_paced_from_the_commanded_start(rig: _Rig) -> None:
     rig.drain(session)
 
     assert session.loop.frames_sent - sent == SECOND * played_us // 1_000_000
+
+
+async def test_a_lateness_after_the_reports_stopped_is_not_a_hold(rig: _Rig) -> None:
+    """A player that stopped answering, then reads late, stalled. The lateness is not a hold."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000)
+    rig.play(session, 1.0)
+    await _settle()
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+
+    # play() advances 250 ms before the next report. One millisecond past the wait.
+    rig.clock.advance_us(OUTPUT_DELAY_REPORT_GAP_US + 1_000 - 250_000)
+    rig.play(session, MAX_OFF_TIMELINE_US / 1_000_000 + 0.5, late_ms=2160)
+    await _settle()
+
+    # The stall is not stored. The stream restarts, and the next start is not told earlier.
+    assert rig.session is not session
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.session is not None
+    assert rig.session.command_us == rig.session.start_us
+
+
+async def test_a_gap_inside_the_report_wait_still_allows_the_hold(rig: _Rig) -> None:
+    """One missed reply is still the buffer. The lateness after it is stored."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000)
+    rig.play(session, 1.0)
+    await _settle()
+
+    rig.clock.advance_us(OUTPUT_DELAY_REPORT_GAP_US - 250_000)
+    rig.play(session, 2.0, late_ms=2160)
+    await _settle()
+
+    assert rig.session is not session
+    assert rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(2_160_000, abs=1_000)
+
+
+async def test_a_climb_that_levels_is_not_the_output_hold(rig: _Rig) -> None:
+    """A lateness that grows while the reports continue is a stall, even after it levels."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000)
+    rig.play(session, 1.0)
+    await _settle()
+
+    for late_ms in (400, 800, 1200, 1600, 2000):
+        rig.play(session, 0.25, late_ms=late_ms)
+    rig.play(session, 2.0, late_ms=2160)
+    await _settle()
+
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+
+    rig.play(session, MAX_OFF_TIMELINE_US / 1_000_000 + 0.5, late_ms=2160)
+    await _settle()
+
+    assert rig.session is not session
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.session is not None
+    assert rig.session.command_us == rig.session.start_us
+
+
+async def test_a_stall_while_the_player_settles_is_not_a_hold(rig: _Rig) -> None:
+    """The sync loop ignores reports for a second. A stall in that second is still a stall."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 200_000)
+    # These reports arrive, and the loop returns no timeline error for them yet.
+    rig.play(session, 0.5)
+    await _settle()
+    assert rig.bridge._last_timeline_error_ms is None
+
+    rig.clock.advance_us(OUTPUT_DELAY_REPORT_GAP_US + 1)
+    rig.play(session, 2.0, late_ms=1200)
+    await _settle()
+
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    # A late start can still be learned. That offset is not the output hold.
+    assert rig.manager.get_start_offset_us(PLAYER_ID) < 1_200_000
+
+    rig.play(rig.session, MAX_OFF_TIMELINE_US / 1_000_000 + 0.5, late_ms=1200)
+    await _settle()
+
+    assert rig.session is not session
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.session is not None
+    # The next start may use the ordinary offset. It is not told the stall earlier.
+    assert rig.session.start_us - rig.session.command_us < 1_200_000
+
+
+async def test_one_move_past_the_stable_band_can_still_be_the_hold(rig: _Rig) -> None:
+    """A buffer can settle on the next report. One move of 81 ms is still the hold."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000)
+    rig.play(session, 1.0)
+    rig.play(session, 0.25, late_ms=1600)
+    rig.play(session, 2.0, late_ms=1600 + int(OUTPUT_DELAY_STABLE_MS) + 1)
+    await _settle()
+
+    settled_ms = 1600 + int(OUTPUT_DELAY_STABLE_MS) + 1
+    assert rig.session is not session
+    assert rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(settled_ms * 1000, abs=1_000)
+
+
+async def test_two_moves_past_the_stable_band_are_a_climb(rig: _Rig) -> None:
+    """Two moves of 81 ms are a climb. The level that follows is not stored."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000)
+    rig.play(session, 1.0)
+    step_ms = int(OUTPUT_DELAY_STABLE_MS) + 1
+    rig.play(session, 0.25, late_ms=1600)
+    rig.play(session, 0.25, late_ms=1600 + step_ms)
+    rig.play(session, 2.0, late_ms=1600 + 2 * step_ms)
+    await _settle()
+
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+
+    rig.play(session, MAX_OFF_TIMELINE_US / 1_000_000 + 0.5, late_ms=1600 + 2 * step_ms)
+    await _settle()
+
+    assert rig.session is not session
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.session is not None
+    assert rig.session.command_us == rig.session.start_us
+
+
+async def test_a_playhead_that_freezes_during_settle_is_not_a_hold(rig: _Rig) -> None:
+    """Reports continue while the playhead stays put. The climb is a stall, not a hold."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us)
+    rig.play(session, 0.25)
+    frozen_ms = (rig.now_us - session.start_us) // 1000
+    assert rig.bridge._last_timeline_error_ms is None
+
+    for _ in range(20):
+        rig.clock.advance_us(250_000)
+        rig.bridge.handle_slim_event(rig.status(elapsed_ms=frozen_ms))
+    await _settle()
+
+    assert rig.session is not session
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+    assert rig.session is not None
+    assert rig.session.command_us == rig.session.start_us
+
+
+async def test_a_slow_climb_that_levels_is_not_the_output_hold(rig: _Rig) -> None:
+    """Fifty milliseconds a report stays inside the stable band, and still leaves the plateau."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 1_000_000)
+    rig.play(session, 1.0)
+    for late_ms in (1600, 1650, 1700, 1750):
+        rig.play(session, 0.25, late_ms=late_ms)
+    rig.play(session, 2.0, late_ms=1750)
+    await _settle()
+
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == 0
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+
+    rig.play(session, MAX_OFF_TIMELINE_US / 1_000_000 + 0.5, late_ms=1750)
+    await _settle()
+
+    assert rig.session is not session
+    assert not rig.manager.has_output_hold(PLAYER_ID)
+    assert rig.session is not None
+    assert rig.session.command_us == rig.session.start_us
 
 
 async def test_missing_audio_is_not_replaced_from_the_command(rig: _Rig) -> None:
