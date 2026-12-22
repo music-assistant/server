@@ -84,6 +84,34 @@ async def test_edit_opens_what_the_profile_plays_and_saves_it_in_place(
     assert playing.profile_id == saved.profile_id
 
 
+@pytest.mark.parametrize("other_selected", [False, True])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_saved_edit_leaves_what_the_player_is_set_to_as_it_was(
+    mass: MusicAssistant, controller: RoomCorrectionController, enabled: bool, other_selected: bool
+) -> None:
+    """Saving an edit switches no room correction on or off and selects no other profile."""
+    saved = []
+    for name in ("Sofa", "Couch"):
+        session = await start_session(controller)
+        await measure_to_result(session)
+        saved.append(await controller.save_profile(session.session_id, PARAMETRIC, name))
+    edited, other = saved
+    selected = other if other_selected else edited
+    before = await controller.set_room_correction(PLAYER_ID, enabled, selected.profile_id)
+
+    data = await controller.edit_profile(edited.profile_id)
+    await controller.preview(data.session_id, DETAILED)
+    updated = await controller.save_profile(data.session_id, DETAILED)
+
+    assert (updated.profile_id, updated.variant) == (edited.profile_id, DETAILED)
+    assert controller.get_room_correction(PLAYER_ID) == before
+    assert (before.enabled, before.profile_id) == (enabled, selected.profile_id)
+    playing = controller.playing_profile(PLAYER_ID)
+    assert (playing.profile_id if playing else None) == (selected.profile_id if enabled else None)
+    # the player goes back to that from the preview
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+
+
 async def test_unchanged_edit_saves_the_same_correction_at_the_same_level(
     controller: RoomCorrectionController,
 ) -> None:
