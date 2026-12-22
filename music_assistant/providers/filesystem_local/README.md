@@ -165,6 +165,11 @@ and in the other folders of the album, so the whole album takes the album artist
 now. It also reads again the files of that folder whose names now give another title, artist or
 track number, and its files without an album tag when the folder gives another album, or none, now.
 
+The same album may be kept in two folders: a track then has a file in each. A file that is read
+again without having changed keeps the other files of its track. A file that did change becomes
+the only file of its track, as it may be another track now, and the next sync puts the other
+files back on the track their tags name.
+
 A changed file also takes back what it no longer gives: its track leaves the album it no longer
 names or takes from its folder, and loses its track number on the album when the file gives none. Both hold only for an
 album no other source provides and a track with one file, since otherwise another source or file

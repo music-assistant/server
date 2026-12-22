@@ -555,3 +555,28 @@ async def test_an_album_kept_in_two_folders_settles_after_a_change(
 
     assert await _sync(provider, library) == []
     assert await _files_without_track(mass, library) == []
+
+
+async def test_a_copy_that_becomes_another_track_leaves_its_other_copy(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """A copy of a file that is given another title no longer shares a track with the other copy."""
+    for folder in ("Backup", "Music"):
+        for number in (1, 2):
+            library.add(
+                f"{folder}/Hits/{number}.mp3", artist="Queen", album="Hits", track=str(number)
+            )
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+
+    library.change("Music/Hits/1.mp3", artist="Queen", album="Hits", track="1", title="Remix")
+    await _sync(provider, library)
+    await _sync(provider, library)
+
+    names = {}
+    for path in ("Backup/Hits/1.mp3", "Music/Hits/1.mp3"):
+        track = await mass.music.tracks.get_library_item_by_prov_id(path, INSTANCE_ID)
+        assert track is not None
+        names[path] = track.name
+    assert names == {"Backup/Hits/1.mp3": "1", "Music/Hits/1.mp3": "Remix"}
+    assert await _sync(provider, library) == []

@@ -2971,7 +2971,11 @@ class LocalFileSystemProvider(MusicProvider):
                 finally:
                     self._album_tracks.processed(item.relative_path)
                 # TODO: implement favorite status based on rating ?
-                await self._add_track_to_library(track, changed=prev_checksum is not None)
+                await self._add_track_to_library(
+                    track,
+                    changed=prev_checksum is not None,
+                    file_unchanged=prev_checksum == item.checksum,
+                )
                 return True
 
             if item.ext in AUDIOBOOK_EXTENSIONS and self.media_content_type == "audiobooks":
@@ -3048,8 +3052,17 @@ class LocalFileSystemProvider(MusicProvider):
             if (parsed := parse_cue_track_id(item_id)) and parsed[0] == item.relative_path
         )
 
-    async def _add_track_to_library(self, track: Track, changed: bool) -> None:
-        """Add a track parsed from a file to the library, replacing it for a changed file."""
+    async def _add_track_to_library(
+        self, track: Track, changed: bool, file_unchanged: bool = False
+    ) -> None:
+        """
+        Add a track parsed from a file to the library, replacing it for a changed file.
+
+        :param track: The track as parsed from the file.
+        :param changed: Whether the library holds the file already, so the track replaces it.
+        :param file_unchanged: Whether the file is the one the library holds, read again
+            for what its album or folder gives it now.
+        """
         if not changed:
             await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=False)
             return
@@ -3059,6 +3072,17 @@ class LocalFileSystemProvider(MusicProvider):
             prior = await self.mass.music.tracks.get_library_item_by_prov_id(
                 track.item_id, self.instance_id
             )
+            if prior is not None and file_unchanged:
+                # the replace below keeps only the files of this source the track comes with.
+                # A file that did not change is still the same track as the other copies of
+                # it (the same album in a second folder), so those stay; one that is gone
+                # is removed by the deletions at the end of the sync
+                track.provider_mappings.update(
+                    mapping
+                    for mapping in prior.provider_mappings
+                    if mapping.provider_instance == self.instance_id
+                    and mapping.item_id != track.item_id
+                )
             await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=True)
             if prior is not None:
                 await self._drop_stale_album_links(track, prior)
