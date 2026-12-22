@@ -13,6 +13,7 @@ import pytest
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.errors import ActionUnavailable, InvalidCommand, PlayerCommandFailed
 
+from music_assistant.controllers.room_correction import controller as controller_module
 from music_assistant.controllers.room_correction.constants import (
     ERROR_MESSAGES,
     ErrorCode,
@@ -28,6 +29,7 @@ from tests.controllers.room_correction.common import (
     add_second_player,
     correction_taps,
     measure_to_result,
+    next_event,
     sound_setting,
     start_session,
 )
@@ -322,3 +324,45 @@ async def test_preview_sent_while_an_edit_save_switches_the_player_is_refused(
     assert PLAYER_ID not in mass.streams.audio._room_correction_previews
     assert isinstance(late[0], InvalidCommand)
     assert edit.state == SessionState.APPLIED
+
+
+async def test_idle_edit_closes_and_leaves_its_profile_as_it_was(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit nobody sends a command to ends with its preview, and its changes are lost."""
+    # following the save for real would keep the DSP live for minutes after it
+    follow = AsyncMock()
+    monkeypatch.setattr(mass.config, "follow_dsp_change", follow)
+    session = await start_session(controller)
+    await measure_to_result(session)
+    saved = await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
+    folder = Path(controller.profiles.correction_path(saved.profile_id)).parent
+    files = {path.name: path.read_bytes() for path in folder.iterdir()}
+    data = await controller.edit_profile(saved.profile_id)
+    edit = controller.sessions[data.session_id]
+    await controller.design(edit.session_id, sound=sound_setting(bass_db=-3.0))
+    await controller.preview(edit.session_id, DETAILED)
+    previewing = PLAYER_ID in mass.streams.audio._room_correction_previews
+    held = mass.streams.audio.is_dsp_live(PLAYER_ID)
+    follow.reset_mock()
+    # idle only once the preview plays, which can take longer than the idle time
+    monkeypatch.setattr(controller_module, "IDLE_CLOSE_SECONDS", 0.01)
+    closed = next_event(mass, lambda data: data.state == SessionState.CANCELLED)
+    controller._arm_idle_close(edit.session_id)
+
+    assert (await closed).error == ErrorCode.IDLE_CLOSED
+    # the session is told as ended before its folder is deleted
+    async with edit.lock:
+        pass
+
+    assert (previewing, held, Path(edit.session_dir).parent.name) == (True, True, "edits")
+    assert controller.sessions == {}
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+    follow.assert_awaited_once()
+    assert not mass.streams.audio.is_dsp_live(PLAYER_ID)
+    assert not Path(edit.session_dir).exists()
+    assert controller.list_profiles(PLAYER_ID) == [saved]
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == files
+    playing = controller.playing_profile(PLAYER_ID)
+    assert playing is not None
+    assert playing.profile_id == saved.profile_id
