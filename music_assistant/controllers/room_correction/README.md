@@ -66,7 +66,7 @@ A session measures one player with a microphone, usually the one in a phone. A c
 
 ### Starting a session
 
-`room_correction/session/start` returns the session as a `RoomCorrectionSession` model. `session/get` returns it too, `session/list` returns a list of them and `session/cancel` returns nothing. Every `room_correction_session_updated` event carries it, with the session id as its object id. The start sends the first one. A user who is limited to some players gets the events of the sessions of those players only. The start takes:
+`room_correction/session/start` returns the session as a `RoomCorrectionSession` model. Every other `session/` command returns it too, except that `session/list` returns a list of them and `session/cancel` returns nothing. Every `room_correction_session_updated` event carries it, with the session id as its object id. The start sends the first one. A user who is limited to some players gets the events of the sessions of those players only. The start takes:
 
 - `player_id`: a session measures one player that plays alone. A group player, a player that is grouped or synced with others and a player whose streams take the DSP settings of another player fail with `grouped_player`: ungroup the player first. A multi-channel player, such as a stereo pair that is one player, is measured as one player.
 - `mode`: `seat` or `room`.
