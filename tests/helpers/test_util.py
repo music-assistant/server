@@ -616,6 +616,25 @@ def _fake_adapters(*adapters: ifaddr.Adapter) -> Iterator[None]:
         yield
 
 
+@pytest.mark.parametrize(
+    ("local_ip", "target_ip", "expected"),
+    [
+        ("192.168.3.56", "192.168.3.20", True),
+        # a player behind a router, as seen from a container on a bridged network
+        ("172.17.0.2", "192.168.1.20", False),
+        # not an address of this host
+        ("192.168.9.9", "192.168.9.20", False),
+        ("192.168.3.56", "speaker.local", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_is_on_local_subnet(local_ip: str, target_ip: str, expected: bool) -> None:
+    """A target is on the subnet of a local address by the prefix of its interface."""
+    adapters = [_adapter("eth0", "192.168.3.56"), _adapter("eth1", "172.17.0.2")]
+    with patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters):
+        assert await util.is_on_local_subnet(local_ip, target_ip) is expected
+
+
 class TestGetPublishIpCandidates:
     """get_publish_ip_candidates skips the addresses no local network device can reach."""
 

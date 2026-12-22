@@ -66,7 +66,7 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     offers,
     set_target,
 )
-from music_assistant.helpers.util import get_publish_ip_candidates
+from music_assistant.helpers.util import get_publish_ip_candidates, is_on_local_subnet
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -376,8 +376,11 @@ async def _get_publish_ip_change(mass: MusicAssistant, player: Player) -> Config
         or source_ip == publish_ip
         # an address of the other IP family would no longer reach the players of this one
         or (":" in source_ip) != (":" in publish_ip)
-        # such as the address of a container, VM or VPN interface
+        # not the address of a container, VM or VPN interface
         or source_ip not in await get_publish_ip_candidates(include_ipv6=True)
+        # a player on another network reaches this host through a router or NAT, such as a
+        # container on a bridged network, where the published address may be right
+        or not await is_on_local_subnet(source_ip, player_ip)
     ):
         return None
     config = await mass.config.get_core_config(mass.streams.domain)
