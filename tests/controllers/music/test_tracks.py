@@ -1450,6 +1450,52 @@ async def test_find_provider_match_checks_every_artist_credit_query(
     assert {match.track.item_id for _, match in candidates} == {"first", "second"}
 
 
+@pytest.mark.parametrize(
+    ("version", "found_by", "expected_queries"),
+    [
+        ("John's Version", "version", 2),
+        ("John's Version", "plain", 1),
+        ("John's Version", None, 2),
+        ("", None, 1),
+    ],
+)
+async def test_search_provider_track_matches_searches_again_with_the_version(
+    music: MusicController, version: str, found_by: str | None, expected_queries: int
+) -> None:
+    """A song with a version that the plain search misses is searched once more with it."""
+    base_track = _searched_rain_track(version)
+    found = create_track("qobuz_1", "found", name="Have You Ever Seen The Rain")
+    found.version = version
+    provider = MagicMock()
+    provider.instance_id = "qobuz_1"
+    provider.domain = "qobuz"
+
+    def search_results(query: str, *_args: object, **_kwargs: object) -> SearchResults:
+        found_here = (found_by == "version") == query.endswith("John's Version")
+        return SearchResults(tracks=[found] if found_by and found_here else [])
+
+    with (
+        patch.object(
+            music, "search_provider", AsyncMock(side_effect=search_results)
+        ) as search_provider,
+        patch.object(music.tracks, "get_provider_item", AsyncMock(return_value=found)),
+        patch.object(
+            music.tracks,
+            "_get_match_confidence",
+            AsyncMock(return_value=(TrackMatchConfidence.EXACT, None, None)),
+        ),
+    ):
+        candidates = await music.tracks._search_provider_track_matches(
+            base_track, provider, TrackMatchConfidence.LOOSE, None, None, True, None
+        )
+
+    assert [awaited.args[0] for awaited in search_provider.await_args_list] == [
+        "John Fogerty - Have You Ever Seen The Rain",
+        "John Fogerty - Have You Ever Seen The Rain John's Version",
+    ][:expected_queries]
+    assert [match.track.item_id for _, match in candidates] == (["found"] if found_by else [])
+
+
 async def test_find_provider_match_keeps_fallback_after_later_timeout(
     music: MusicController,
 ) -> None:
