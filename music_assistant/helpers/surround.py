@@ -290,10 +290,10 @@ def channel_order_filter(channels: int, order: str) -> str | None:
 
 def wide_preamp_pan(channels: int, gains: dict[str, str]) -> str | None:
     """
-    Return a pan that applies front-pair gains and leaves every other channel as it is.
+    Return a pan that applies a gain per named channel and copies any channel with no gain.
 
     :param channels: The channel count of the stream.
-    :param gains: FFmpeg gain expression for FL and FR, such as ``0.5*FL``.
+    :param gains: FFmpeg gain expression per channel name, such as ``0.5*FL``.
     """
     names = FLAC_CHANNEL_NAMES.get(channels)
     layout = FFMPEG_LAYOUT.get(channels)

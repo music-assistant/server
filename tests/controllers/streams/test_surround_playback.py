@@ -42,10 +42,7 @@ def _write_tones(path: Path, layout: str, frequencies: tuple[int, ...]) -> None:
     mapping = "|".join(f"{index}.0-{name}" for index, name in enumerate(names))
     command += [
         "-filter_complex",
-        (
-            f"{inputs}join=inputs={len(frequencies)}:channel_layout={layout}:"
-            f"map={mapping}"
-        ),
+        (f"{inputs}join=inputs={len(frequencies)}:channel_layout={layout}:map={mapping}"),
         "-c:a",
         "flac",
         str(path),
@@ -143,7 +140,9 @@ async def _decode(
     return pcm
 
 
-async def test_a_booted_server_keeps_each_surround_tone(mass: MusicAssistant, tmp_path: Path) -> None:
+async def test_a_booted_server_keeps_each_surround_tone(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
     """
     A local server plays a quad file, a 5.1 file and a stereo file to the widths the buffer stores.
 
@@ -225,7 +224,5 @@ async def test_a_booted_server_keeps_each_surround_tone(mass: MusicAssistant, tm
     )
     stored_stereo = tmp_path / "stereo.pcm"
     stored_stereo.write_bytes(stereo_pcm)
-    fronts = await _decode(
-        mass, _details(stored_stereo, stereo_buffer, provider), front_session
-    )
+    fronts = await _decode(mass, _details(stored_stereo, stereo_buffer, provider), front_session)
     _near(_tones(fronts, front_session), (200, 400, 0, 0, 0, 0))

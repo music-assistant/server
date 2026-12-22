@@ -9,10 +9,12 @@ from typing import TYPE_CHECKING, Any, Final
 from music_assistant_models.dsp import (
     AudioChannel,
     BalanceFilter,
+    BassManagementFilter,
     CompressorFilter,
     ConvolutionFilter,
     CrossfeedFilter,
     DSPConfig,
+    DelayFilter,
     DSPFilter,
     GainFilter,
     HighLowPassFilter,
@@ -27,7 +29,14 @@ from music_assistant_models.dsp import (
 from music_assistant_models.helpers import get_global_cache_value
 
 from music_assistant.constants import CACHE_ATTR_LIBSOXR_PRESENT, DSP_IR_ID_RE
-from music_assistant.helpers.surround import wide_preamp_pan
+from music_assistant.helpers.surround import (
+    FFMPEG_LAYOUT,
+    FLAC_CHANNEL_NAMES,
+    wide_preamp_pan,
+)
+
+# Speed of sound used to turn a speaker distance into a delay.
+_SPEED_OF_SOUND_M_S = 343.0
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items.audio_format import AudioFormat
@@ -171,9 +180,10 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         # "volume" is handled for the whole audio stream only, so we'll use the pan filter instead
         elif has_per_channel_preamp:
             channel_config = []
-            all_channels = [AudioChannel.FL, AudioChannel.FR]
+            layout_names = _layout_channel_names(input_format.channels)
             gains: dict[str, str] = {}
-            for channel_id in all_channels:
+            for name in layout_names:
+                channel_id = AudioChannel(name)
                 # Get gain for this channel, default to 0 if not specified
                 gain_db = dsp_filter.per_channel_preamp.get(channel_id, 0)
                 # Apply both the overall preamp and the per-channel preamp
@@ -189,8 +199,8 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 channel_config.append(f"{channel_id}={expression}")
                 gains[str(channel_id)] = expression
 
-            # a pan named stereo would fold a wider stream. The front pair takes the
-            # gains and every other channel is copied through.
+            # a pan named stereo would fold a wider stream. Each speaker in the
+            # layout takes its gain and every other channel is copied through.
             wide = wide_preamp_pan(input_format.channels, gains)
             if wide is not None:
                 filter_params.append(wide)
@@ -198,6 +208,8 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 filter_params.append("pan=stereo|" + "|".join(channel_config))
         for b in dsp_filter.bands:
             if not b.enabled:
+                continue
+            if not _channel_applies(b.channel, input_format.channels):
                 continue
             channels = ""
             if b.channel != AudioChannel.ALL:
@@ -333,11 +345,19 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         order = dsp_filter.slope // 6
         w_0 = 2 * math.pi * dsp_filter.frequency / input_format.sample_rate
         sin_w0 = math.sin(w_0)
-        for section in range(order // 2):
-            # Butterworth pole Q for this section
-            q = 1 / (2 * math.cos(math.pi * (2 * section + 1) / (2 * order)))
-            alpha = sin_w0 / (2 * q)
-            filter_params.append(_pass_biquad_params(high_pass=high_pass, w_0=w_0, alpha=alpha))
+        if _channel_applies(dsp_filter.channel, input_format.channels):
+            channel_suffix = (
+                "" if dsp_filter.channel is AudioChannel.ALL else f":c={dsp_filter.channel}"
+            )
+            for section in range(order // 2):
+                # Butterworth pole Q for this section
+                q = 1 / (2 * math.cos(math.pi * (2 * section + 1) / (2 * order)))
+                alpha = sin_w0 / (2 * q)
+                filter_params.append(
+                    _pass_biquad_params(
+                        high_pass=high_pass, w_0=w_0, alpha=alpha, channels=channel_suffix
+                    )
+                )
 
     if isinstance(dsp_filter, StereoWidthFilter) and dsp_filter.width != 1.0:
         # width scales the side (L-R) signal; a non-stereo source has no side
@@ -358,10 +378,25 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 f"crossfeed=strength={dsp_filter.strength}:range={dsp_filter.soundstage}:level_in=1"
             )
 
+    if isinstance(dsp_filter, DelayFilter):
+        if delay := _delay_filter(dsp_filter, input_format):
+            filter_params.append(delay)
+
+    if isinstance(dsp_filter, BassManagementFilter) and (
+        bass := _bass_management_filter(dsp_filter, input_format)
+    ):
+        filter_params.append(bass)
+
     # the id rule also rejects the empty "no impulse response selected" value.
     # afir with a stereo impulse response drops every channel past the front pair,
-    # so a wider stream skips it and keeps those channels.
+    # so a wider stream uses one mono impulse response per speaker instead.
     if (
+        isinstance(dsp_filter, ConvolutionFilter)
+        and input_format.channels > 2
+        and (surround_conv := _surround_convolution(dsp_filter, input_format, ir_dir, irs))
+    ):
+        filter_params.extend(surround_conv)
+    elif (
         isinstance(dsp_filter, ConvolutionFilter)
         and input_format.channels <= 2
         and DSP_IR_ID_RE.match(dsp_filter.ir_id)
@@ -385,6 +420,136 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
             filter_params.append(f"volume={dsp_filter.gain}dB")
 
     return filter_params
+
+
+def _layout_channel_names(channels: int) -> tuple[str, ...]:
+    """Return the FLAC channel names of a stream width."""
+    if channels == 1:
+        return ("FC",)
+    if channels == 2:
+        return ("FL", "FR")
+    return FLAC_CHANNEL_NAMES.get(channels, ())
+
+
+def convolution_ir_ids(dsp_filter: ConvolutionFilter, channels: int) -> tuple[str, ...]:
+    """
+    Return the impulse response ids a stream of this width will open.
+
+    A stereo stream uses ``ir_id``. A wider stream uses the per-speaker ids of
+    the channels that stream actually carries. Ids stored for another width stay
+    in the config and are not opened.
+
+    :param dsp_filter: Convolution filter whose ids are being collected.
+    :param channels: Channel count of the stream the filter will run on.
+    """
+    if channels > 2:
+        return tuple(
+            ir_id
+            for name in _layout_channel_names(channels)
+            if (ir_id := dsp_filter.per_channel_irs.get(AudioChannel(name), ""))
+        )
+    return (dsp_filter.ir_id,) if dsp_filter.ir_id else ()
+
+
+def _channel_applies(channel: AudioChannel, stream_channels: int) -> bool:
+    """Return whether a stored channel target belongs on this stream."""
+    if channel is AudioChannel.UNKNOWN:
+        return False
+    if channel is AudioChannel.ALL:
+        return True
+    return any(str(channel) == name for name in _layout_channel_names(stream_channels))
+
+
+def _delay_filter(dsp_filter: DelayFilter, input_format: AudioFormat) -> str | None:
+    """Return an adelay that aligns speakers by distance, or None when none is needed."""
+    names = _layout_channel_names(input_format.channels)
+    if not names:
+        return None
+    if not any(dsp_filter.distances.get(AudioChannel(name), 0.0) for name in names):
+        return None
+    nearest = min(dsp_filter.distances.get(AudioChannel(name), 0.0) for name in names)
+    delays: list[str] = []
+    any_delay = False
+    for name in names:
+        extra_m = dsp_filter.distances.get(AudioChannel(name), 0.0) - nearest
+        samples = round(extra_m / _SPEED_OF_SOUND_M_S * input_format.sample_rate)
+        if samples:
+            any_delay = True
+        delays.append(f"{samples}S")
+    if not any_delay:
+        return None
+    return "adelay=" + "|".join(delays)
+
+
+def _bass_management_filter(
+    dsp_filter: BassManagementFilter, input_format: AudioFormat
+) -> ComplexFilter | None:
+    """Return the graph that moves bass from the mains onto LFE, if the layout has LFE."""
+    names = _layout_channel_names(input_format.channels)
+    layout = FFMPEG_LAYOUT.get(input_format.channels)
+    if layout is None or "LFE" not in names:
+        return None
+    freq = dsp_filter.frequency
+    mains = [name for name in names if name != "LFE"]
+    highpass = ",".join(f"highpass=f={freq}:c={name}" for name in mains)
+    bass_terms = "+".join(f"0.5*{name}" for name in mains)
+    pan_parts = [f"{name}=0*{name}" for name in names if name != "LFE"]
+    pan_parts.insert(names.index("LFE"), f"LFE={bass_terms}")
+    lfe_gain = 10 ** (dsp_filter.lfe_gain / 20) if dsp_filter.lfe_gain else 1.0
+    lfe_pan = "|".join(
+        f"{name}={lfe_gain}*{name}" if name == "LFE" else f"{name}={name}" for name in names
+    )
+    body = (
+        f"[{{in}}]asplit=2[bmm][bmb];"
+        f"[bmb]lowpass=f={freq},pan={layout}|{'|'.join(pan_parts)}[bml];"
+        f"[bmm]{highpass}[bmh];"
+        f"[bmh][bml]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+        f"lowpass=f={freq}:c=LFE,pan={layout}|{lfe_pan}[{{out}}]"
+    )
+    return ComplexFilter(body=body, inputs=[])
+
+
+def _surround_convolution(
+    dsp_filter: ConvolutionFilter,
+    input_format: AudioFormat,
+    ir_dir: str,
+    irs: Mapping[str, Mapping[str, Any]],
+) -> list[str | ComplexFilter]:
+    """Convolve each named speaker with its own mono impulse response."""
+    names = _layout_channel_names(input_format.channels)
+    layout = FFMPEG_LAYOUT.get(input_format.channels)
+    if layout is None:
+        return []
+    assigned: list[tuple[str, str]] = []
+    for name in names:
+        ir_id = dsp_filter.per_channel_irs.get(AudioChannel(name), "")
+        if ir_id and DSP_IR_ID_RE.match(ir_id) and ir_id in irs:
+            assigned.append((name, ir_id))
+    if not assigned:
+        return []
+    split_labels = "".join(f"[{name}]" for name in names)
+    parts = [f"[{{in}}]channelsplit=channel_layout={layout}{split_labels}"]
+    inputs: list[ComplexFilterInput] = []
+    for index, (name, ir_id) in enumerate(assigned):
+        # each speaker can hold an IR of its own rate, so every IR is brought to
+        # the stream rate rather than moving the whole stream to one IR rate
+        inputs.append(
+            ComplexFilterInput(
+                path=os.path.join(ir_dir, f"{ir_id}.wav"),
+                filters=f"{get_resampler_filter()}:osr={input_format.sample_rate}",
+            )
+        )
+        parts.append(f"[{name}][{{in{index}}}]afir=irnorm=1[{name}f]")
+    # join wants the pads in layout order
+    ordered = []
+    assigned_names = {item[0] for item in assigned}
+    for name in names:
+        ordered.append(f"[{name}f]" if name in assigned_names else f"[{name}]")
+    parts.append(f"{''.join(ordered)}join=inputs={len(names)}:channel_layout={layout}[{{out}}]")
+    result: list[str | ComplexFilter] = [ComplexFilter(body=";".join(parts), inputs=inputs)]
+    if dsp_filter.gain != 0:
+        result.append(f"volume={dsp_filter.gain}dB")
+    return result
 
 
 def get_resampler_filter() -> str:

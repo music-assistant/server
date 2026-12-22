@@ -476,9 +476,22 @@ class PlayerConfigMixin:
         """
         # prefer stored value so we don't have to retrieve all config entries every time
         raw_value = self.get_player_value(player_id, key)
-        if raw_value is None and (protocol_id := self.get_primary_protocol_id(player_id)):
-            # the values of its own protocol are part of the player's own config
-            raw_value = self.get_protocol_value(protocol_id, key)
+        if raw_value is None:
+            # the values of its own protocol are part of the player's own config.
+            # a Sendspin player can be an audio protocol with no own protocol, and
+            # surround_output is stored on that protocol.
+            protocol_ids: list[str] = []
+            if protocol_id := self.get_primary_protocol_id(player_id):
+                protocol_ids.append(protocol_id)
+            protocol_ids.extend(
+                item
+                for item in self.get_protocol_ids_of_player(player_id)
+                if item not in protocol_ids
+            )
+            for protocol_id in protocol_ids:
+                if (protocol_value := self.get_protocol_value(protocol_id, key)) is not None:
+                    raw_value = protocol_value
+                    break
         if raw_value is not None and not unpack_splitted_values:
             return _mask_encrypted(raw_value)
         conf = await self.get_player_config(player_id)

@@ -39,8 +39,10 @@ A grouped player still plays the layout it is set to. A stereo source uses that
 player's upmix settings. A 5.1 source plays as 5.1. The shared stream takes the
 widest member. A stereo member of that group receives the downmix.
 
-On a stream wider than stereo, balance, stereo width, crossfeed and convolution
-are skipped. Equalizer bands named for the front pair still apply to that pair.
-Gain, tone controls, compressor and limiter run on every channel.
+On a stream wider than stereo, balance, stereo width and crossfeed are skipped.
+Convolution on that stream uses one mono impulse response per named speaker.
+Equalizer bands, high/low-pass, delay and bass management can target each
+speaker in the layout. Gain, tone controls, compressor and limiter run on every
+channel.
 
 To change this guide, open a pull request on [the contributors site](https://github.com/music-assistant/contributors.music-assistant.io).

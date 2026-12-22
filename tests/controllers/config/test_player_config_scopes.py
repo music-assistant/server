@@ -188,6 +188,23 @@ async def test_stored_value_of_the_own_protocol_is_read_without_the_entries(
     assert await config.get_player_config_value(PLAYER_ID, PROTOCOL_SETTING) == "on"
 
 
+async def test_audio_protocol_surround_output_is_read_for_the_player(
+    config: ConfigController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Sendspin player with only an audio protocol still reports its surround layout."""
+    player_id = "plaudio0000001"
+    protocol_id = "audio_protocol"
+    _store(config, player_id, protocol_id, role=ProtocolRole.AUDIO)
+    config.set_protocol_value(protocol_id, "surround_output", "5.1")
+    monkeypatch.setattr(config, "get_player_config", AsyncMock(side_effect=AssertionError))
+
+    assert config.get_primary_protocol_id(player_id) is None
+    assert await config.get_player_config_value(player_id, "surround_output") == "5.1"
+    # 4.0 sits between stereo and 5.1 and is stored on the same audio protocol
+    config.set_protocol_value(protocol_id, "surround_output", "4.0")
+    assert await config.get_player_config_value(player_id, "surround_output") == "4.0"
+
+
 class _SettingProtocol(MockProtocol):
     """A protocol with audio output that declares one config entry of its own."""
 
