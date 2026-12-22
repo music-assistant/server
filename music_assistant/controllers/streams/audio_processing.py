@@ -51,6 +51,8 @@ class AudioOutputPlan:
     dsp_config_id: str | None = None
     # an intentionally hidden transform alters the samples
     alters_audio: bool = False
+    # the number of filter params of the player's DSP, which lead the list
+    dsp_param_count: int = 0
 
 
 @dataclass(slots=True)
@@ -863,9 +865,9 @@ def _is_bit_perfect(
     ):
         return False
     details = output.details
-    # an enabled DSP with no effective filters and no gain leaves samples untouched
+    # an enabled DSP with no effective filters and no loudness leaves samples untouched
     dsp_alters_audio = details.dsp.state == DSPState.ENABLED and (
-        bool(details.dsp.filters) or details.dsp.input_gain != 0 or details.dsp.output_gain != 0
+        bool(details.dsp.filters) or details.dsp.loudness_bass_db is not None
     )
     return not (dsp_alters_audio or details.source_channel is not None)
 

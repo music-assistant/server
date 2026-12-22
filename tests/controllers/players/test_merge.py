@@ -248,10 +248,12 @@ async def test_merge_keeps_the_name_and_settings_of_the_kept_player(scenario: Sc
 async def test_merge_carries_over_what_only_the_absorbed_player_has(scenario: Scenario) -> None:
     """A name, a setting, DSP and queue settings only the absorbed player has are kept."""
     tv = await _two_players_for_one_tv(scenario)
+    queues = scenario.mass.player_queues
+    absorbed_queue_id = queues.queue_id_for(tv.younger_id)
     await scenario.configure_player(tv.younger_id, name="Kitchen TV", **{CONF_MIN_VOLUME: 5})
     await scenario.mass.config.save_dsp_config(tv.younger_id, DSPConfig(enabled=True))
     await scenario.mass.config.save_player_queue_config(
-        tv.younger_id, {"volume_normalization": "disabled"}
+        absorbed_queue_id, {"volume_normalization": "disabled"}
     )
     # a setting of the protocol itself stays on its own config
     scenario.mass.config.set_protocol_value("cast_tv", FAKE_SETTING, "on the cast receiver")
@@ -270,15 +272,18 @@ async def test_merge_carries_over_what_only_the_absorbed_player_has(scenario: Sc
     assert config.get_value(CONF_MIN_VOLUME) == 5
     assert scenario.mass.config.get_player_dsp_config(tv.older_id).enabled
     assert (
-        scenario.mass.config.get_raw_player_queue_config_value(tv.older_id, "volume_normalization")
+        scenario.mass.config.get_raw_player_queue_config_value(
+            queues.queue_id_for(tv.older_id), "volume_normalization"
+        )
         == "disabled"
     )
     assert (scenario.protocol_config("cast_tv") or {})[FAKE_SETTING] == "on the cast receiver"
     assert scenario.mass.config.get(
         f"{CONF_PLAYERS}/{tv.older_id}/values/{CONF_DEVICE_IDENTIFIERS}"
     ) == {IdentifierType.MAC_ADDRESS.value: KITCHEN_MAC}
-    for tree in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES):
+    for tree in (CONF_PLAYERS, CONF_PLAYER_DSP):
         assert scenario.mass.config.get(f"{tree}/{tv.younger_id}") is None
+    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/{absorbed_queue_id}") is None
 
 
 async def test_merge_moves_group_memberships_and_user_filters(scenario: Scenario) -> None:
@@ -315,14 +320,15 @@ async def test_merge_moves_group_memberships_and_user_filters(scenario: Scenario
 async def test_merge_of_a_player_that_plays_stops_its_queue(scenario: Scenario) -> None:
     """The queue of the absorbed player is stopped and dropped; the kept player has its own."""
     tv = await _two_players_for_one_tv(scenario)
+    absorbed_queue_id = scenario.mass.player_queues.queue_id_for(tv.younger_id)
     await scenario.play(tv.younger_id)
-    assert await scenario.saved_queue(tv.younger_id)
+    assert await scenario.saved_queue(absorbed_queue_id)
     tv.cast.commands.clear()
 
     await _merge(scenario, tv.older_id, tv.younger_id)
 
     assert ("stop",) in tv.cast.commands
-    assert await scenario.saved_queue(tv.younger_id) is None
+    assert await scenario.saved_queue(absorbed_queue_id) is None
     kept = scenario.player(tv.older_id)
     assert kept is not None
     assert kept.playback_state == PlaybackState.IDLE
@@ -752,7 +758,8 @@ async def _dsp(scenario: Scenario, tv: _TwoPlayers) -> None:
 
 async def _queue_settings(scenario: Scenario, tv: _TwoPlayers) -> None:
     await scenario.mass.config.save_player_queue_config(
-        tv.younger_id, {"volume_normalization": "disabled"}
+        scenario.mass.player_queues.queue_id_for(tv.younger_id),
+        {"volume_normalization": "disabled"},
     )
 
 
@@ -1149,8 +1156,9 @@ async def test_merge_is_stored_before_the_queue_of_the_absorbed_player_is_delete
 ) -> None:
     """When the saved queue of the absorbed player goes, the settings file holds the merge."""
     tv = await _two_players_for_one_tv(scenario)
+    absorbed_queue_id = scenario.mass.player_queues.queue_id_for(tv.younger_id)
     await scenario.play(tv.younger_id)
-    assert await scenario.saved_queue(tv.younger_id)
+    assert await scenario.saved_queue(absorbed_queue_id)
     await scenario.mass.config.async_save()
     cache = scenario.mass.cache
     delete = cache.delete
@@ -1158,7 +1166,7 @@ async def test_merge_is_stored_before_the_queue_of_the_absorbed_player_is_delete
     stored_at_delete: list[bool] = []
 
     async def record_and_delete(key: str, *args: Any, **kwargs: Any) -> None:
-        if key == tv.younger_id:
+        if key == absorbed_queue_id:
             on_disk = json.loads(pathlib.Path(scenario.mass.config.filename).read_text())
             stored_at_delete.append(tv.younger_id in on_disk.get(CONF_PLAYERS, {}))
         await delete(key, *args, **kwargs)
@@ -1168,7 +1176,7 @@ async def test_merge_is_stored_before_the_queue_of_the_absorbed_player_is_delete
 
     assert stored_at_delete
     assert not any(stored_at_delete)
-    assert await scenario.saved_queue(tv.younger_id) is None
+    assert await scenario.saved_queue(absorbed_queue_id) is None
 
 
 async def test_a_user_limited_to_the_absorbed_player_learns_that_it_went(

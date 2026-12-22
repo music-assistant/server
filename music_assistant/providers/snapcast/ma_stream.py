@@ -122,6 +122,11 @@ class SnapcastMAStream:
         return self._source_id
 
     @property
+    def filter_settings_owner(self) -> str | None:
+        """Return the id of the player whose DSP settings this stream plays with."""
+        return self._filter_settings_owner
+
+    @property
     def stream_id(self) -> str | None:
         """Return the Snapcast stream identifier, if registered."""
         if self.snap_stream:
@@ -253,6 +258,8 @@ class SnapcastMAStream:
             stream_format,
             output_format,
             handoff_format=stream_format,
+            queue_id=self.media.source_id,
+            session_id=get_media_session_id(self.media),
         )
         self._register_output_plan()
         new_settings = self._output_plan.filter_params
@@ -358,6 +365,8 @@ class SnapcastMAStream:
                 stream_format,
                 output_format,
                 handoff_format=stream_format,
+                queue_id=self.media.source_id,
+                session_id=get_media_session_id(self.media),
             )
             self._register_output_plan()
             self._filter_settings = self._output_plan.filter_params

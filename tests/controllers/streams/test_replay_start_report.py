@@ -188,7 +188,7 @@ class _Rig:
     async def load_next(self, queue_item: QueueItem) -> QueueItem:
         """Let the queue load the item that plays after the given one, as its player asks."""
         return await self.mass.player_queues.load_next_queue_item(
-            self.player_id, queue_item.queue_item_id
+            queue_item.queue_id, queue_item.queue_item_id
         )
 
     def item(self, index: int) -> QueueItem:

@@ -55,7 +55,7 @@ from music_assistant.providers.bbc_sounds.constants import Constants
 from music_assistant.providers.bbc_sounds.live_rewind import (
     LiveProgrammeId,
 )
-from music_assistant.providers.bbc_sounds.naming import TitleParts, release_date, season_number
+from music_assistant.providers.bbc_sounds.naming import TitleParts, release_order, season_number
 from music_assistant.providers.bbc_sounds.now_playing import NowPlayingManager
 from music_assistant.providers.bbc_sounds.streaming import StreamManager
 
@@ -201,8 +201,16 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
             number = season_number(season.titles.secondary)
             listed.extend((number, episode) for episode in season.sub_items or [])
 
-        # Sorted by oldest first, any same day clashes stick with the API order
-        positions = rank_episodes_by_date([release_date(episode) for _, episode in listed])
+        # The publisher's numbering trumps release dates, as repeats can break the order
+        groups = bool(podcast.sub_items) + len(podcast.seasons or [])
+        numbered = groups == 1 and all(
+            episode.episode_number is not None or episode.is_promo for _, episode in listed
+        )
+        if numbered:
+            positions = rank_episodes_by_date([episode.episode_number for _, episode in listed])
+        else:
+            # Oldest first, same day episodes by when they became available
+            positions = rank_episodes_by_date([release_order(episode) for _, episode in listed])
         for (season_num, episode), position in zip(listed, positions, strict=True):
             try:
                 ma_episode = await self.adaptor.new_object(
@@ -292,9 +300,7 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
 
         if media_types is None or MediaType.PODCAST in media_types:
             podcasts = [await self.adaptor.new_object(show) for show in search_result.shows]
-            results.podcasts = [
-                podcast for podcast in podcasts if isinstance(podcast, (Podcast, RadioShow))
-            ]
+            results.podcasts = [podcast for podcast in podcasts if isinstance(podcast, Podcast)]
 
         return results
 

@@ -47,7 +47,7 @@ def _reconnect(
     :param method: HTTP method of the request.
     """
     controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
-    controller._queue_stream_requests._flow_bytes_sent = {"protocol-1": sent}
+    controller._queue_stream_requests._stream_bytes_sent = {"protocol-1": sent}
     request.method = method
     request.path = path
     if range_start is not None:
@@ -68,7 +68,7 @@ async def test_a_continuation_of_a_lost_flow_stream_is_refused_and_the_queue_res
         await controller.serve_queue_flow_stream(request)
 
     assert exc_info.value.headers["Content-Range"] == f"bytes */{BYTES_SENT}"
-    restart.assert_called_once_with("queue-1", "session-1")
+    restart.assert_called_once_with("queue-1", "session-1", queue_item_id=None)
     controller.audio.select_flow_pcm_format.assert_not_awaited()
 
 
@@ -83,7 +83,7 @@ async def test_past_the_restart_limit_a_continuation_gets_a_new_stream(
     with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_flow_stream(request)
 
-    restart.assert_called_once_with("queue-1", "session-1")
+    restart.assert_called_once_with("queue-1", "session-1", queue_item_id=None)
 
 
 @pytest.mark.parametrize(
@@ -115,7 +115,7 @@ async def test_a_flow_stream_the_player_never_got_is_served(
 ) -> None:
     """A player without a flow stream before gets a new one, whatever it asks for."""
     controller, request = _reconnect(monkeypatch, range_start=1000)
-    controller._queue_stream_requests._flow_bytes_sent = {}
+    controller._queue_stream_requests._stream_bytes_sent = {}
 
     with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_flow_stream(request)
@@ -173,7 +173,9 @@ async def test_a_flow_stream_records_every_byte_it_sends_its_player(
 
     total = sum(len(chunk) for chunk in written)
     assert total > 300_000
-    assert controller._queue_stream_requests._flow_bytes_sent == {"player-1": (request.path, total)}
+    assert controller._queue_stream_requests._stream_bytes_sent == {
+        "player-1": (request.path, total)
+    }
 
 
 @pytest.mark.parametrize(
@@ -241,7 +243,7 @@ async def test_a_lost_flow_stream_is_found_again_after_its_response_ended(
         await controller.serve_queue_flow_stream(request)
 
     controller.mass.player_queues.restart_lost_flow_stream.assert_called_once_with(
-        "queue-1", "session-1"
+        "queue-1", "session-1", queue_item_id=None
     )
     controller.audio.select_flow_pcm_format.assert_not_awaited()
 
@@ -277,6 +279,6 @@ async def test_a_continuation_of_a_flow_stream_whose_encode_failed_restarts_the_
         await controller.serve_queue_flow_stream(request)
 
     controller.mass.player_queues.restart_lost_flow_stream.assert_called_once_with(
-        "queue-1", "session-1"
+        "queue-1", "session-1", queue_item_id=None
     )
     controller.audio.select_flow_pcm_format.assert_not_awaited()

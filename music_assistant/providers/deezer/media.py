@@ -873,7 +873,7 @@ class DeezerMediaManager:
     async def create_playlist(self, name: str, media_types: set[MediaType]) -> Playlist:
         """Create a new playlist on provider with given name."""
         result = await self.provider.gql_client.create_playlist(
-            title=name, is_private=False, is_collaborative=False
+            title=name, is_private=True, is_collaborative=False
         )
         if result.playlist is None:
             msg = f"Failed to create playlist '{name}' on Deezer"

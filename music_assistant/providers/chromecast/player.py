@@ -1015,7 +1015,7 @@ class ChromecastPlayer(PlayerProtocol):
         if group_player:
             # the queue of the group is the queue of its player
             self._attr_active_source = group_player.active_source or (
-                group_player.player.player_id
+                self.mass.player_queues.queue_id_for(group_player.player.player_id)
                 if group_player.player is not None
                 else group_player.protocol_id
             )

@@ -298,8 +298,10 @@ def test_a_member_playing_from_its_cast_group_plays_the_queue_of_the_group() -> 
     # a member reads the status of the group it follows
     group.cc.media_controller.status = _media_status(playing=True)
     member.mass.players.get_protocol.side_effect = {"group-uuid": group}.get
+    # the queue of a player with an id of its own
+    member.mass.player_queues.queue_id_for.side_effect = lambda player_id: f"queue_of_{player_id}"
     member.active_cast_group = "group-uuid"
 
     member._handle_media_status(_media_status(playing=True))
 
-    assert member._attr_active_source == "pl0123456789ab"
+    assert member._attr_active_source == "queue_of_pl0123456789ab"

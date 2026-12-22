@@ -133,9 +133,14 @@ class DLNAPlayer(PlayerProtocol):
     @property
     def requires_complete_files(self) -> bool:
         """Return whether the renderer needs every file to reach the length it declared."""
-        # a LinkPlay renderer takes a file that ends early as the end of the track and plays on
-        # gapless. Others can take it as an error: AirScreen plays the track again, Sonos S1 beeps
-        return not self._runs_linkplay_firmware()
+        if self.device is None:
+            return False
+        # most renderers take a file that ends early as the end of the track and play on
+        # gapless, so silence to fill it up would be a gap. A Sonos S1 speaker beeps at such a
+        # file instead, and AirScreen (which ends the name of its renderer with [DMR]) plays
+        # the track again
+        manufacturer = (self.device.manufacturer or "").lower()
+        return "sonos" in manufacturer or (self.device.name or "").endswith("[DMR]")
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

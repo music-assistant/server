@@ -2,29 +2,36 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.dsp import (
     ConvolutionFilter,
     DSPConfig,
     DSPConfigPreset,
+    GainFilter,
+    LoudnessFilter,
+    SafetyLimiterFilter,
     ToneControlFilter,
 )
 from music_assistant_models.enums import EventType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, PlayerCommandFailed
 
 from music_assistant.controllers.config.dsp import (
+    DSP_APPLIED_TIMEOUT_SECONDS,
     MAX_IR_BYTES,
     MAX_IR_SECONDS,
     DSPConfigMixin,
 )
+from music_assistant.helpers.json import json_dumps, json_loads
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -36,21 +43,63 @@ class _DSPConfigStore(DSPConfigMixin):
     def __init__(self) -> None:
         """Initialize the store and controller dependencies."""
         self._data: dict[str, Any] = {}
+        self._dsp_applied_owed: dict[str, DSPConfig] = {}
         self.update_player_dsp_preset = MagicMock()
         self.signal_event = MagicMock()
-        self.on_player_dsp_change = AsyncMock()
+        self.on_player_dsp_change = AsyncMock(side_effect=lambda _player_id: self.heard_in(0.0))
+        self.mark_dsp_live = MagicMock()
+        # the timers the store was asked for and has not cancelled, by their id
+        self.timers: dict[str, Any] = {}
+        # the event loop time the store tells
+        self.now = 1000.0
+        self.known_players: dict[str, Any] = {}
         self.mass = cast(
             "MusicAssistant",
             SimpleNamespace(
-                players=SimpleNamespace(on_player_dsp_change=self.on_player_dsp_change),
+                players=SimpleNamespace(
+                    on_player_dsp_change=self.on_player_dsp_change,
+                    get_player=self.known_players.get,
+                ),
                 streams=SimpleNamespace(
+                    audio=SimpleNamespace(
+                        resolve_player_dsp_config_id=lambda protocol: protocol.dsp_config_id,
+                        mark_dsp_live=self.mark_dsp_live,
+                    ),
                     audio_processing=SimpleNamespace(
                         update_player_dsp_preset=self.update_player_dsp_preset
-                    )
+                    ),
                 ),
                 signal_event=self.signal_event,
+                call_later=self._call_later,
+                cancel_timer=lambda task_id: self.timers.pop(task_id, None),
+                loop=SimpleNamespace(time=lambda: self.now),
             ),
         )
+
+    def heard_in(self, seconds: float) -> asyncio.Future[float]:
+        """Return what playback answers to a DSP change that is heard after some seconds."""
+        heard: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+        heard.set_result(self.now + seconds)
+        return heard
+
+    def fire_timers(self) -> None:
+        """Run the timers that are due once their time has passed."""
+        for task_id, timer in list(self.timers.items()):
+            del self.timers[task_id]
+            _delay, target, *args = timer.args
+            target(*args)
+
+    def applied_events(self) -> list[tuple[str, float]]:
+        """Return the player and the seconds until it is heard of each applied event so far."""
+        return [
+            (call.kwargs["object_id"], call.kwargs["data"])
+            for call in self.signal_event.call_args_list
+            if call.args == (EventType.PLAYER_DSP_APPLIED,)
+        ]
+
+    def _call_later(self, *args: Any, task_id: str) -> None:
+        """Keep a timer, in place of the one with the same id."""
+        self.timers[task_id] = call(*args)
 
     def get(self, key: str, default: Any = None) -> Any:
         """Return a value from the nested test store."""
@@ -106,6 +155,30 @@ async def test_apply_preset_and_manual_save_reset_identity() -> None:
     assert config.get_player_dsp_config("player-1").preset_id is None
 
 
+async def test_get_player_dsp_configs_of_visible_players() -> None:
+    """All visible players are returned with their saved or default DSP config."""
+    config = _DSPConfigStore()
+    await config.save_dsp_presets(
+        DSPConfigPreset(name="Warm", preset_id="warm", config=DSPConfig())
+    )
+    applied = await config.apply_dsp_preset("player_1", "warm")
+    await config.apply_dsp_preset("hidden_player", "warm")
+    visible_players = [
+        SimpleNamespace(player_id="player_1"),
+        SimpleNamespace(player_id="player_2"),
+    ]
+    with patch.object(
+        config.mass.players, "all_players", return_value=visible_players, create=True
+    ):
+        configs = config.get_player_dsp_configs()
+
+    assert configs == {
+        "player_1": applied,
+        "player_2": config.get_player_dsp_config("player_2"),
+    }
+    assert json_loads(json_dumps(configs))["player_1"]["preset_id"] == "warm"
+
+
 async def test_toggling_enabled_keeps_preset_identity() -> None:
     """Switching DSP off and on again keeps the applied preset selected."""
     config = _DSPConfigStore()
@@ -155,6 +228,311 @@ async def test_apply_preset_enables_dsp() -> None:
 
     assert applied.enabled is True
     assert config.get_player_dsp_config("player-1").enabled is True
+
+
+def _player_at(volume: int) -> SimpleNamespace:
+    """Return a player at a volume that renders with its own DSP config."""
+    return SimpleNamespace(
+        state=SimpleNamespace(volume_level=volume), resolve_output_protocol=lambda: None
+    )
+
+
+async def test_loudness_switched_on_without_a_reference_stores_the_one_it_starts_from() -> None:
+    """The reference loudness starts from is stored, so it stays when the volume moves."""
+    config = _DSPConfigStore()
+    config.known_players["player-1"] = _player_at(33)
+
+    saved = await config.save_dsp_config(
+        "player-1", DSPConfig(enabled=True, filters=[LoudnessFilter(enabled=True)])
+    )
+
+    assert saved.filters == [LoudnessFilter(enabled=True, reference_volume=33)]
+    assert config.get_player_dsp_config("player-1") == saved
+
+
+async def test_loudness_takes_its_reference_at_the_save_after_which_it_plays() -> None:
+    """Loudness saved while the DSP is off starts from the volume at which the DSP goes on."""
+    config = _DSPConfigStore()
+    config.known_players["player-1"] = _player_at(33)
+    saved_off = await config.save_dsp_config(
+        "player-1", DSPConfig(enabled=False, filters=[LoudnessFilter(enabled=True)])
+    )
+    config.known_players["player-1"] = _player_at(60)
+
+    saved_on = await config.save_dsp_config("player-1", replace(saved_off, enabled=True))
+
+    assert saved_off.filters == [LoudnessFilter(enabled=True)]
+    assert saved_on.filters == [LoudnessFilter(enabled=True, reference_volume=60)]
+
+
+async def test_preset_keeps_loudness_with_its_reference_volume() -> None:
+    """A preset plays loudness with the reference volume it was saved with."""
+    config = _DSPConfigStore()
+    await config.save_dsp_config(
+        "player-1",
+        DSPConfig(enabled=True, filters=[LoudnessFilter(enabled=True, reference_volume=40)]),
+    )
+    preset = await config.save_dsp_presets(
+        DSPConfigPreset(
+            name="Late",
+            config=DSPConfig(filters=[LoudnessFilter(enabled=True, reference_volume=55)]),
+        )
+    )
+
+    applied = await config.apply_dsp_preset("player-1", str(preset.preset_id))
+
+    assert applied.filters == [LoudnessFilter(enabled=True, reference_volume=55)]
+
+
+@pytest.mark.parametrize(("stored", "reference"), [(None, 33), (50, 50)], ids=["none", "stored"])
+async def test_a_preset_without_a_reference_volume_plays_the_player_s_own(
+    stored: int | None, reference: int
+) -> None:
+    """The player's reference volume, stored or filled in, plays and keeps the preset selected."""
+    config = _DSPConfigStore()
+    config.known_players["player-1"] = _player_at(33)
+    if stored is not None:
+        await config.save_dsp_config(
+            "player-1",
+            DSPConfig(
+                enabled=True, filters=[LoudnessFilter(enabled=False, reference_volume=stored)]
+            ),
+        )
+    preset = await config.save_dsp_presets(
+        DSPConfigPreset(name="Late", config=DSPConfig(filters=[LoudnessFilter(enabled=True)]))
+    )
+
+    applied = await config.apply_dsp_preset("player-1", str(preset.preset_id))
+    resaved = await config.save_dsp_config("player-1", applied)
+
+    assert applied.filters == [LoudnessFilter(enabled=True, reference_volume=reference)]
+    assert resaved.preset_id == preset.preset_id
+
+
+def test_the_dsp_config_id_of_a_player_is_that_of_the_protocol_that_renders_it() -> None:
+    """A player streams with the DSP config its rendering protocol resolves to, else its own."""
+    config = _DSPConfigStore()
+    rendering = SimpleNamespace(dsp_config_id="member-1")
+    rendering.resolve_output_protocol = lambda: rendering
+    config.known_players["player-1"] = SimpleNamespace(resolve_output_protocol=lambda: rendering)
+    # a group protocol whose leader plays its stream
+    group = SimpleNamespace(dsp_config_id="group-1", resolve_output_protocol=lambda: rendering)
+    config.known_players["group-1"] = SimpleNamespace(resolve_output_protocol=lambda: group)
+    config.known_players["player-2"] = SimpleNamespace(resolve_output_protocol=lambda: None)
+
+    assert config.get_player_dsp_config_id("player-1") == "member-1"
+    assert config.get_player_dsp_config_id("group-1") == "member-1"
+    assert config.get_player_dsp_config_id("player-2") == "player-2"
+    assert config.get_player_dsp_config_id("unknown") == "unknown"
+
+
+@pytest.mark.parametrize("command", ["save", "apply_preset"])
+async def test_a_save_marks_the_dsp_live_before_it_is_applied(command: str) -> None:
+    """A save marks the DSP config the player streams with, so a stream it restarts sees it."""
+    config = _DSPConfigStore()
+    rendering = SimpleNamespace(dsp_config_id="member-1")
+    rendering.resolve_output_protocol = lambda: rendering
+    config.known_players["group-1"] = SimpleNamespace(resolve_output_protocol=lambda: rendering)
+    preset = await config.save_dsp_presets(DSPConfigPreset(name="Night", config=DSPConfig()))
+    assert preset.preset_id is not None
+    marked_when_applied: list[Any] = []
+
+    def _apply(_player_id: str) -> asyncio.Future[float]:
+        marked_when_applied.append(config.mark_dsp_live.call_args_list.copy())
+        return config.heard_in(0.0)
+
+    config.on_player_dsp_change.side_effect = _apply
+
+    if command == "save":
+        await config.save_dsp_config("group-1", DSPConfig(enabled=True))
+    else:
+        await config.apply_dsp_preset("group-1", preset.preset_id)
+
+    assert marked_when_applied == [[call("member-1")]]
+
+
+async def test_overlapping_saves_publish_the_stored_config_last() -> None:
+    """A save that waits for playback to follow does not publish its config after a newer one."""
+    config = _DSPConfigStore()
+    first_applies = asyncio.Event()
+    newer_saved = asyncio.Event()
+
+    async def _apply(_player_id: str) -> asyncio.Future[float]:
+        if not first_applies.is_set():
+            first_applies.set()
+            await newer_saved.wait()
+        return config.heard_in(0.0)
+
+    config.on_player_dsp_change.side_effect = _apply
+    older = asyncio.create_task(
+        config.save_dsp_config(
+            "player-1", DSPConfig(enabled=True, filters=[GainFilter(enabled=True, gain=-4.0)])
+        )
+    )
+    await first_applies.wait()
+    await config.save_dsp_config(
+        "player-1", DSPConfig(enabled=True, filters=[GainFilter(enabled=True, gain=-12.0)])
+    )
+    newer_saved.set()
+    await older
+
+    published = [
+        call.kwargs["data"]
+        for call in config.signal_event.call_args_list
+        if call.args == (EventType.PLAYER_DSP_CONFIG_UPDATED,)
+    ]
+    assert published[-1] == config.get_player_dsp_config("player-1")
+
+
+@pytest.mark.parametrize("command", ["save", "apply_preset"])
+async def test_a_save_tells_when_it_is_heard_once_that_is_known(command: str) -> None:
+    """The applied event follows once playback tells when the change is heard, and says how soon."""
+    config = _DSPConfigStore()
+    preset = await config.save_dsp_presets(DSPConfigPreset(name="Night", config=DSPConfig()))
+    assert preset.preset_id is not None
+    heard: asyncio.Future[float] = asyncio.get_running_loop().create_future()
+    config.on_player_dsp_change.side_effect = None
+    config.on_player_dsp_change.return_value = heard
+
+    if command == "save":
+        await config.save_dsp_config("player-1", DSPConfig(enabled=True))
+    else:
+        await config.apply_dsp_preset("player-1", preset.preset_id)
+
+    assert config.applied_events() == []
+    heard.set_result(config.now + 8.0)
+    await asyncio.sleep(0)
+    assert config.applied_events() == [("player-1", 8.0)]
+
+
+@pytest.mark.parametrize("save", ["of a disabled config", "heard already", "that fails to apply"])
+async def test_a_save_that_nothing_waits_for_is_told_as_heard_at_once(save: str) -> None:
+    """A save sends the applied event with 0 when no change is to come."""
+    config = _DSPConfigStore()
+    if save == "that fails to apply":
+        config.on_player_dsp_change.side_effect = PlayerCommandFailed("no answer")
+
+    saving = config.save_dsp_config("player-1", DSPConfig(enabled=save != "of a disabled config"))
+    if save == "that fails to apply":
+        with pytest.raises(PlayerCommandFailed):
+            await saving
+    else:
+        await saving
+    await asyncio.sleep(0)
+
+    assert config.applied_events() == [("player-1", 0.0)]
+
+
+async def test_a_save_is_told_as_heard_at_the_deadline_whatever_playback_does() -> None:
+    """The applied event is sent with 0 once the time for it is over, also while playback follows."""
+    config = _DSPConfigStore()
+    following = asyncio.Event()
+    followed = asyncio.Event()
+
+    async def _follow_slowly(_player_id: str) -> asyncio.Future[float]:
+        following.set()
+        await followed.wait()
+        return config.heard_in(8.0)
+
+    config.on_player_dsp_change.side_effect = _follow_slowly
+    saving = asyncio.create_task(config.save_dsp_config("player-1", DSPConfig(enabled=True)))
+    await following.wait()
+
+    (deadline,) = config.timers.values()
+    assert deadline.args[0] == DSP_APPLIED_TIMEOUT_SECONDS
+    config.fire_timers()
+    assert config.applied_events() == [("player-1", 0.0)]
+
+    followed.set()
+    await saving
+    await asyncio.sleep(0)
+    assert config.applied_events() == [("player-1", 0.0)]
+
+
+async def test_saves_in_a_row_send_the_applied_event_of_the_newest_only() -> None:
+    """A save overtaken by a newer one sends no applied event, the newest one sends its own."""
+    config = _DSPConfigStore()
+    loop = asyncio.get_running_loop()
+    older_heard: asyncio.Future[float] = loop.create_future()
+    newer_heard: asyncio.Future[float] = loop.create_future()
+    config.on_player_dsp_change.side_effect = [older_heard, newer_heard]
+    await config.save_dsp_config("player-1", DSPConfig(enabled=True))
+    newer = await config.save_dsp_config(
+        "player-1", DSPConfig(enabled=True, filters=[GainFilter(enabled=True, gain=-12.0)])
+    )
+
+    older_heard.set_result(config.now + 4.0)
+    newer_heard.set_result(config.now + 8.0)
+    await asyncio.sleep(0)
+
+    assert config.applied_events() == [("player-1", 8.0)]
+    events = [call.args[0] for call in config.signal_event.call_args_list]
+    # after the config it tells about was published
+    assert events[-2:] == [EventType.PLAYER_DSP_CONFIG_UPDATED, EventType.PLAYER_DSP_APPLIED]
+    published = [
+        call.kwargs["data"]
+        for call in config.signal_event.call_args_list
+        if call.args == (EventType.PLAYER_DSP_CONFIG_UPDATED,)
+    ]
+    assert published[-1] == newer
+
+
+@pytest.mark.parametrize(
+    ("removed", "heard_in"),
+    [("preset", 0.0), ("impulse response", 8.0), ("impulse response of a disabled config", 0.0)],
+)
+async def test_a_config_changed_by_a_removal_is_followed_by_its_applied_event(
+    tmp_path: Path, removed: str, heard_in: float
+) -> None:
+    """A player config that a removal changes is published and then told as heard, as a save is."""
+    config = _DSPConfigStore()
+    config.mass.storage_path = str(tmp_path)
+    record = await config.upload_dsp_ir("My Room", base64.b64encode(_wav_bytes(tmp_path)).decode())
+    convolution = ConvolutionFilter(enabled=True, ir_id=record["ir_id"])
+    preset = await config.save_dsp_presets(
+        DSPConfigPreset(name="Room", config=DSPConfig(filters=[convolution]))
+    )
+    assert preset.preset_id is not None
+    await config.apply_dsp_preset("player-1", preset.preset_id)
+    if removed == "impulse response of a disabled config":
+        disabled = config.get_player_dsp_config("player-1")
+        disabled.enabled = False
+        await config.save_dsp_config("player-1", disabled)
+    await asyncio.sleep(0)
+    config.signal_event.reset_mock()
+    config.on_player_dsp_change.side_effect = lambda _player_id: config.heard_in(8.0)
+
+    if removed == "preset":
+        await config.remove_dsp_preset(preset.preset_id)
+    else:
+        await config.remove_dsp_ir(record["ir_id"])
+    await asyncio.sleep(0)
+
+    events = [
+        call.args[0]
+        for call in config.signal_event.call_args_list
+        if call.kwargs.get("object_id") == "player-1"
+    ]
+    assert events == [EventType.PLAYER_DSP_CONFIG_UPDATED, EventType.PLAYER_DSP_APPLIED]
+    assert config.applied_events() == [("player-1", heard_in)]
+
+
+async def test_a_removed_impulse_response_does_not_mark_the_dsp_live(tmp_path: Path) -> None:
+    """A DSP change that is no save restarts playback without marking the player's DSP live."""
+    config = _DSPConfigStore()
+    config.mass.storage_path = str(tmp_path)
+    record = await config.upload_dsp_ir("My Room", base64.b64encode(_wav_bytes(tmp_path)).decode())
+    await config.save_dsp_config(
+        "player-1",
+        DSPConfig(enabled=True, filters=[ConvolutionFilter(enabled=True, ir_id=record["ir_id"])]),
+    )
+    config.mark_dsp_live.reset_mock()
+    config.on_player_dsp_change.reset_mock()
+
+    await config.remove_dsp_ir(record["ir_id"])
+
+    config.on_player_dsp_change.assert_awaited_once_with("player-1")
+    config.mark_dsp_live.assert_not_called()
 
 
 async def test_apply_missing_preset_fails() -> None:
@@ -449,7 +827,10 @@ async def test_save_dsp_config_rejects_unknown_ir() -> None:
             DSPConfig(enabled=True, filters=[ConvolutionFilter(enabled=True, ir_id="gone")]),
         )
 
-    assert config.get_player_dsp_config("player-1").filters == []
+    assert config.get_player_dsp_config("player-1").filters == [
+        GainFilter(enabled=True),
+        SafetyLimiterFilter(enabled=True),
+    ]
 
 
 async def test_save_dsp_preset_rejects_unknown_ir() -> None:
@@ -555,3 +936,35 @@ async def test_remove_ir_leaves_a_disabled_player_dsp_alone(tmp_path: Path) -> N
     await config.remove_dsp_ir("abc123")
 
     config.on_player_dsp_change.assert_not_awaited()
+
+
+async def test_a_save_made_while_an_impulse_response_is_removed_is_kept(tmp_path: Path) -> None:
+    """Removing an impulse response does not write over a config saved while it goes on."""
+    config = _DSPConfigStore()
+    config.mass.storage_path = str(tmp_path)
+    record = await config.upload_dsp_ir("My Room", base64.b64encode(_wav_bytes(tmp_path)).decode())
+    with_ir = DSPConfig(
+        enabled=True, filters=[ConvolutionFilter(enabled=True, ir_id=record["ir_id"])]
+    )
+    await config.save_dsp_config("player-1", with_ir)
+    await config.save_dsp_config("player-2", with_ir)
+    newer = DSPConfig(enabled=True, filters=[GainFilter(enabled=True, gain=-12.0)])
+
+    async def _apply(player_id: str) -> asyncio.Future[float]:
+        if player_id == "player-1":
+            await config.save_dsp_config("player-2", newer)
+        return config.heard_in(0.0)
+
+    config.on_player_dsp_change.side_effect = _apply
+    config.signal_event.reset_mock()
+
+    await config.remove_dsp_ir(record["ir_id"])
+
+    assert config.get_player_dsp_config("player-2") == newer
+    published = [
+        call.kwargs["data"]
+        for call in config.signal_event.call_args_list
+        if call.args == (EventType.PLAYER_DSP_CONFIG_UPDATED,)
+        and call.kwargs["object_id"] == "player-2"
+    ]
+    assert published == [newer]
