@@ -140,7 +140,7 @@ def test_clap_calibration_hash_matches_prompts() -> None:
     """Tripwire: if CLAP prompts change, calibration coefficients must be re-tuned."""
     assert hash_scalar_prompt_pairs(SCALAR_PROMPT_PAIRS) == CALIBRATION_PROMPTS_HASH, (
         "CLAP prompts changed but CALIBRATION_PROMPTS_HASH was not updated. "
-        "Re-run calibration on the 50-track sample set and update the hash + scalars."
+        "Re-fit the calibration on normalized windows and update the hash + scalars."
     )
 
 
