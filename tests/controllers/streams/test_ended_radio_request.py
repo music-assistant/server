@@ -19,6 +19,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
 from tests.common import pass_live_dsp_through
@@ -70,7 +71,7 @@ def _radio_controller() -> Any:
         session_id=SESSION_ID,
     )
     player = MagicMock(
-        display_name="Player", requires_content_length=False, shows_stream_titles=False
+        display_name="Player", requires_content_length=False, icy_metadata=IcyMetadata.DISABLED
     )
     ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
     ctrl.logger = MagicMock()

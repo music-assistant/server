@@ -43,7 +43,12 @@ from pychromecast.socket_client import (
     ConnectionStatus,
 )
 
-from music_assistant.constants import MASS_LOGO_ONLINE, VERBOSE_LOG_LEVEL, PlaybackQuality
+from music_assistant.constants import (
+    MASS_LOGO_ONLINE,
+    VERBOSE_LOG_LEVEL,
+    IcyMetadata,
+    PlaybackQuality,
+)
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
@@ -210,6 +215,11 @@ class ChromecastPlayer(PlayerProtocol):
             else fmt
             for fmt in super().playable_formats
         ]
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None: a receiver never asks for it, its titles go over the Cast connection."""
+        return None
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

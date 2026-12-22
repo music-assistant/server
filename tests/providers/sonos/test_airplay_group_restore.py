@@ -16,6 +16,7 @@ from aiosonos.group import SonosGroup as AiosonosGroup
 from aiosonos.player import SonosPlayer as AiosonosPlayer
 from music_assistant_models.enums import PlaybackState
 
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.common import virtual_loop_clock
@@ -183,6 +184,7 @@ class _Household:
     def _player(self, player_id: str) -> SonosPlayer:
         """Create a connected SonosPlayer around a real aiosonos client."""
         player = SonosPlayer.__new__(SonosPlayer)
+        player._stream_position = StreamPositionCounter()
         player.mass = self.mass
         player._provider = MagicMock(get_protocol=lambda protocol_id: self.players.get(protocol_id))
         player.logger = logging.getLogger("test.sonos.player")

@@ -29,7 +29,10 @@ from music_assistant_models.media_items import (
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-from music_assistant.constants import MIN_CROSSFADE_DURATION
+from music_assistant.constants import (
+    MIN_CROSSFADE_DURATION,
+    IcyMetadata,
+)
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import (
     CrossfadeHandover,
@@ -2173,7 +2176,8 @@ async def test_flow_with_icy_framing_writes_small_blocks_and_counts_to_the_inter
     a near-realtime player below its restart threshold (server#7147).
     """
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
-    controller.mass.config.get_protocol_value.return_value = "full"
+    protocol = controller.mass.players.get_output_protocol.return_value
+    protocol.icy_metadata = IcyMetadata.FULL
     controller._audio_analysis = MagicMock()
     controller._audio_analysis.shown_stream_metadata.return_value = None
     request.headers = {"Icy-MetaData": "1"}
@@ -2195,12 +2199,7 @@ async def test_flow_with_icy_framing_writes_small_blocks_and_counts_to_the_inter
 
     assert seen["chunk_size"] == ICY_WRITE_SIZE
     stream = b"".join(written)
-    metadata = controller_mod._icy_metadata_block(
-        controller.audio_analysis,
-        controller.mass.player_queues.get.return_value.current_item,
-        full=True,
-    )
-    assert stream == b"a" * 256_000 + metadata + b"a" * 44_000
+    assert stream == b"a" * 256_000 + controller_mod._icy_block("Track") + b"a" * 44_000
 
 
 def test_icy_title_is_the_metadata_shown_for_the_stream() -> None:
@@ -2214,12 +2213,10 @@ def test_icy_title_is_the_metadata_shown_for_the_stream() -> None:
         title="Recognised", artist="Someone"
     )
 
-    metadata = controller_mod._icy_metadata_block(
-        audio_analysis, cast("Any", queue.current_item), full=False
-    )
+    track_info = controller_mod._icy_track_info(audio_analysis, cast("Any", queue.current_item))
 
     audio_analysis.shown_stream_metadata.assert_called_once_with(streamdetails)
-    assert metadata[1:].rstrip(b"\x00") == b"StreamTitle='Someone - Recognised';"
+    assert track_info == ("Someone - Recognised", None)
 
 
 async def test_flow_producer_learns_when_its_player_left(monkeypatch: pytest.MonkeyPatch) -> None:

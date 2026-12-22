@@ -17,6 +17,7 @@ from aiohttp import web
 from music_assistant_models.enums import MediaType
 from music_assistant_models.streamdetails import StreamMetadata
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.streams import controller as controller_mod
 from tests.controllers.streams.route_rig import (
     FakeStreamResponse,
@@ -138,7 +139,8 @@ async def test_a_radio_stream_records_every_byte_it_sends_its_player(
     controller._active_output_streams = 0
     controller._audio_analysis = MagicMock()
     controller._audio_analysis.shown_stream_metadata.return_value = StreamMetadata(title="Song")
-    controller.mass.players.get_output_protocol.return_value.shows_stream_titles = True
+    protocol = controller.mass.players.get_output_protocol.return_value
+    protocol.icy_metadata = IcyMetadata.BASIC
     request.headers = {"Icy-MetaData": "1"}
     request.path = ITEM_PATH
     written: list[bytes] = []

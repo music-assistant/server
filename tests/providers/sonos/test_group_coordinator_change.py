@@ -14,6 +14,7 @@ from aiosonos.const import GroupCoordinatorChangedEvent, SessionErrorEvent
 from aiosonos.exceptions import FailedCommand
 from music_assistant_models.enums import MediaType, PlaybackState
 
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.player import SonosPlayer
@@ -133,6 +134,7 @@ class _Household:
     ) -> SonosPlayer:
         """Create a connected SonosPlayer with a mocked client, attached to a player."""
         player = SonosPlayer.__new__(SonosPlayer)
+        player._stream_position = StreamPositionCounter()
         player.mass = self.mass
         player._provider = MagicMock(get_protocol=player.mass.players.get_protocol)
         player.logger = logging.getLogger("test.sonos.player")

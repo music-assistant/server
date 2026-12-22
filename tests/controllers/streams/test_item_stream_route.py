@@ -19,7 +19,10 @@ from music_assistant_models.audio_processing import AudioQueueProcessing
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AudioError
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import (
+    VERBOSE_LOG_LEVEL,
+    IcyMetadata,
+)
 from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.helpers.audio import get_mime_type
@@ -73,7 +76,7 @@ def rig() -> Iterator[SingleItemRig]:
     rig = SingleItemRig(b"", duration=180)
     rig.player.fetches_files = False
     rig.player.requires_content_length = False
-    rig.player.shows_stream_titles = False
+    rig.player.icy_metadata = IcyMetadata.DISABLED
     rig.player.player.stop_called = False
     rig.queue_data.queue.overlay_enabled = False
     _source(rig)

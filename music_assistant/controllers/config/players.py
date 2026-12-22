@@ -79,6 +79,7 @@ from music_assistant.constants import (
     OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
     SAME_AS_PLAYBACK_QUALITY,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -1325,7 +1326,8 @@ class PlayerConfigMixin:
                     default_entries.append(_create_live_source_quality_config_entry(player))
                 if len(player.playback_quality_codecs) > 1:
                     default_entries.append(_create_radio_quality_config_entry(player))
-                default_entries.append(CONF_ENTRY_ENABLE_ICY_METADATA)
+                if (default_icy_metadata := player.default_icy_metadata) is not None:
+                    default_entries.append(_create_icy_metadata_config_entry(default_icy_metadata))
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
@@ -2073,6 +2075,13 @@ def _create_radio_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
         category="protocol_generic",
         advanced=True,
         requires_reload=True,
+    )
+
+
+def _create_icy_metadata_config_entry(default: IcyMetadata) -> ConfigEntry:
+    """Return the ICY metadata entry of a protocol with the given default."""
+    return ConfigEntry.from_dict(
+        {**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "default_value": default.value}
     )
 
 
