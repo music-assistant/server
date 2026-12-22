@@ -301,7 +301,7 @@ async def test_recommendations(user: User, expected: list[str]) -> None:
 
 
 async def test_recently_played(mass: MusicAssistant) -> None:
-    """Recently played library tracks are judged by their library item."""
+    """Recently played library tracks are judged by their library items, looked up at once."""
     library_ids = await _add_library_tracks(mass)
     for timestamp, (name, library_id) in enumerate(library_ids.items(), start=1):
         await mass.music.database.insert(
@@ -319,10 +319,16 @@ async def test_recently_played(mass: MusicAssistant) -> None:
             },
         )
 
-    with _as(KID):
+    with (
+        _as(KID),
+        patch.object(
+            mass.music.tracks, "get_library_item", wraps=mass.music.tracks.get_library_item
+        ) as get_library_item,
+    ):
         played = await mass.music.recently_played(media_types=[MediaType.TRACK])
 
     assert sorted(item.name for item in played) == ALLOWED
+    get_library_item.assert_not_called()
 
 
 async def test_a_pasted_link_to_an_explicit_track_is_not_found(mass: MusicAssistant) -> None:

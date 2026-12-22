@@ -133,13 +133,13 @@ async def extend_listing[ItemT: MediaItem](
     :param uri: The uri of the container the listing belongs to.
     :param fetch_next: Fetches the source's page at the given page token.
     :param item_type: The type of the items, to rebuild them from the cache.
-    :param loaded: The number of items in the caller's copy of the listing; a listing that
-        grew beyond it meanwhile is returned without fetching more.
+    :param loaded: The number of items in the caller's copy of the listing, as served to the
+        calling user; a listing that grew beyond it meanwhile is returned without fetching more.
     :param narrowed_to: The provider instances the listing is narrowed to, as passed to
         `cached_listing`.
     :param expiration: How many seconds the extended listing is served from the cache.
-    :return: The extended listing, carrying the calling user's favorites; None when the
-        source holds no more or the listing is no longer cached.
+    :return: The extended listing as served to the calling user, carrying their favorites;
+        None when the source holds no more or the listing is no longer cached.
     """
     key = _key(listing, narrowed_to)
     entry = f"{uri}|{key}"
@@ -155,7 +155,8 @@ async def extend_listing[ItemT: MediaItem](
         if cached is None:
             return None
         items = await asyncio.to_thread(_rebuild, cached, item_type)
-        if len(items) <= loaded:
+        # the caller's copy holds what the user may see: the items they may not are not counted
+        if len(await _allowed(mass, items)) <= loaded:
             next_page = await mass.cache.get(
                 _next_page_key(key),
                 provider=uri,
@@ -173,7 +174,7 @@ async def extend_listing[ItemT: MediaItem](
                 )
                 if _generations.get(uri, 0) != generation:
                     await mass.cache.delete(key, category=CACHE_CATEGORY_LISTINGS, provider=uri)
-        return cast("list[ItemT]", await _with_favorites(mass, items))
+        return cast("list[ItemT]", await _allowed(mass, await _with_favorites(mass, items)))
     finally:
         done.set_result(None)
         _extensions.pop(entry, None)
