@@ -1484,7 +1484,7 @@ class LocalFileSystemProvider(MusicProvider):
             return await self._get_stream_details_for_track(item_id)
         except FileNotFoundError as err:
             # the empty folder of a share or drive that is gone; asking also mounts a share again
-            if not await self._is_reachable():
+            if not await self._storage_reachable():
                 msg = f"Storage of {self.base_path} is not available"
                 raise ProviderUnavailableError(msg) from err
             self.logger.warning(

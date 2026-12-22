@@ -35,6 +35,22 @@ async def test_a_track_on_storage_that_is_gone_reports_the_provider_unavailable(
         await provider.get_stream_details(TRACK_ID, MediaType.TRACK)
 
 
+async def test_a_track_on_a_share_below_the_root_that_is_gone_reports_the_provider_unavailable(
+    mass_minimal: MusicAssistant, storage: StorageController, tmp_path: Path
+) -> None:
+    """A file on a share that is gone below an available source folder is not reported as missing."""
+    (tmp_path / "nas").mkdir()
+    set_locations(
+        storage,
+        make_location(tmp_path, kind=StorageKind.MANUAL),
+        make_location(tmp_path / "nas", kind=StorageKind.NETWORK_SHARE, available=False),
+    )
+    provider = make_provider(mass_minimal, tmp_path)
+
+    with pytest.raises(ProviderUnavailableError):
+        await provider.get_stream_details(f"nas/{TRACK_ID}", MediaType.TRACK)
+
+
 async def test_a_missing_file_on_available_storage_is_not_found(
     mass_minimal: MusicAssistant, storage: StorageController, tmp_path: Path
 ) -> None:
