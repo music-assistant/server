@@ -235,6 +235,125 @@ async def test_match_provider_uses_full_track_mapping(music: MusicController) ->
     assert mappings == list(full_track.provider_mappings)
 
 
+def _complete_search_track() -> Track:
+    """Return a search result that holds everything the strict track compare uses."""
+    track = create_track("qobuz_1", "candidate")
+    track.album = create_album("qobuz_1", "album")
+    track.metadata.explicit = False
+    return track
+
+
+@pytest.mark.parametrize(
+    ("thin_field", "expect_fetch"),
+    [
+        (None, False),
+        ("album", True),
+        ("album_name_only", True),
+        ("duration", True),
+        ("explicit", True),
+        ("isrc", True),
+    ],
+)
+async def test_match_provider_fetches_only_a_thin_search_result(
+    music: MusicController, thin_field: str | None, expect_fetch: bool
+) -> None:
+    """A search result that holds all the compare needs is matched without fetching it."""
+    base_track = create_track("spotify_1", "base")
+    search_track = _complete_search_track()
+    if thin_field == "album":
+        search_track.album = None
+    elif thin_field == "album_name_only":
+        search_track.album = ItemMapping(
+            item_id="Test Album", provider="qobuz_1", name="Test Album", media_type=MediaType.ALBUM
+        )
+    elif thin_field == "duration":
+        search_track.duration = 0
+    elif thin_field == "explicit":
+        search_track.metadata.explicit = None
+    elif thin_field == "isrc":
+        search_track.external_ids = set()
+    get_provider_item = AsyncMock(return_value=search_track)
+
+    with (
+        patch.object(music.tracks, "search", AsyncMock(return_value=[search_track])),
+        patch.object(music.tracks, "get_provider_item", get_provider_item),
+        patch(
+            "music_assistant.controllers.music.media.tracks.compare_media_item",
+            return_value=True,
+        ),
+        patch(
+            "music_assistant.controllers.music.media.tracks.compare_track",
+            return_value=True,
+        ),
+    ):
+        mappings = await music.tracks.match_provider(
+            base_track, _streaming_provider("qobuz_1"), ref_albums=[]
+        )
+
+    assert mappings == list(search_track.provider_mappings)
+    assert get_provider_item.await_count == (1 if expect_fetch else 0)
+
+
+async def test_match_provider_skips_a_complete_search_result_that_fails(
+    music: MusicController,
+) -> None:
+    """A complete search result that fails the compare is skipped without fetching it."""
+    base_track = create_track("spotify_1", "base")
+    get_provider_item = AsyncMock()
+
+    with (
+        patch.object(music.tracks, "search", AsyncMock(return_value=[_complete_search_track()])),
+        patch.object(music.tracks, "get_provider_item", get_provider_item),
+        patch(
+            "music_assistant.controllers.music.media.tracks.compare_media_item",
+            return_value=True,
+        ),
+        patch(
+            "music_assistant.controllers.music.media.tracks.compare_track",
+            return_value=False,
+        ),
+    ):
+        mappings = await music.tracks.match_provider(
+            base_track, _streaming_provider("qobuz_1"), ref_albums=[]
+        )
+
+    assert mappings == []
+    get_provider_item.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("first_match_only", "expected_matches"), [(True, 1), (False, 2)])
+async def test_match_provider_first_match_only_stops_at_the_first_match(
+    music: MusicController, first_match_only: bool, expected_matches: int
+) -> None:
+    """With first_match_only the search stops at the first match, else every copy is kept."""
+    base_track = create_track("spotify_1", "base")
+    first = _complete_search_track()
+    second = _complete_search_track()
+    second.item_id = "candidate_2"
+    second.provider_mappings = {
+        ProviderMapping(item_id="candidate_2", provider_domain="qobuz", provider_instance="qobuz_1")
+    }
+    compare = MagicMock(return_value=True)
+
+    with (
+        patch.object(music.tracks, "search", AsyncMock(return_value=[first, second])),
+        patch(
+            "music_assistant.controllers.music.media.tracks.compare_media_item",
+            return_value=True,
+        ),
+        patch("music_assistant.controllers.music.media.tracks.compare_track", compare),
+    ):
+        mappings = await music.tracks.match_provider(
+            base_track,
+            _streaming_provider("qobuz_1"),
+            ref_albums=[],
+            first_match_only=first_match_only,
+        )
+
+    assert len(mappings) == expected_matches
+    assert compare.call_count == expected_matches
+
+
 def _streaming_provider(instance_id: str, *features: ProviderFeature) -> MagicMock:
     """Return a mock streaming provider that supports search plus the given features."""
     provider = MagicMock()
