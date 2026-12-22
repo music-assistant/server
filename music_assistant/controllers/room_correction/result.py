@@ -530,7 +530,8 @@ class Result(Measuring):
             return
         try:
             await self._play(self.selected, {})
-        except MusicAssistantError, OSError, ValueError:
+        # a finished measurement is not lost to its preview, whatever goes wrong in it
+        except Exception:
             self._auto_preview = False
             self.logger.exception("Could not start the preview of session %s", self.session_id)
 

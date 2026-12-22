@@ -2046,6 +2046,31 @@ async def test_failed_switch_of_a_running_preview_to_pair_cancel_leaves_no_overr
     assert session.preview is None
 
 
+async def test_measurement_survives_a_preview_the_disk_has_no_room_for(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result stays, without a preview, when the taps for the resumed music cannot be written."""
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
+    session = await start_session(controller)
+    write = sf.write
+    refused = []
+
+    def _write(path: str, *args: Any, **kwargs: Any) -> None:
+        if Path(path).name.startswith("preview_"):
+            refused.append(path)
+            raise sf.LibsndfileError(2)
+        write(path, *args, **kwargs)
+
+    monkeypatch.setattr(sf, "write", _write)
+
+    await measure_to_result(session)
+
+    assert refused
+    assert (session.state, session.preview) == (SessionState.RESULT, None)
+
+
 async def test_about_room_leaves_the_overall_level_change_of_the_version_out(
     controller: RoomCorrectionController,
 ) -> None:
