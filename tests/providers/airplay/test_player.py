@@ -24,6 +24,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerMedia
 from zeroconf.asyncio import AsyncServiceInfo
 
 from music_assistant.constants import ATTR_VOLUME_TARGET, CONF_PASSWORD, CONF_SYNC_ADJUST
@@ -2833,6 +2834,63 @@ async def test_a_leader_that_lost_its_own_stream_leaves_the_session_to_its_membe
 
     session.remove_client.assert_awaited_once_with(leader, reason="leader removed from group")
     session.stop.assert_not_awaited()
+    assert leader.group_members == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leader_stream_running", [True, False], ids=["playing", "lost_stream"])
+async def test_the_members_that_play_on_report_the_media_of_the_session_their_leader_left(
+    leader_stream_running: bool,
+) -> None:
+    """Members without media, or with old media of their own, report what the session plays."""
+    leader = _make_playing_leader()
+    member_b, member_c = _make_idle_player("b"), _make_idle_player("c")
+    member_c._attr_current_media = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK)
+    _players_mock(leader).get_protocol.side_effect = {"b": member_b, "c": member_c}.get
+    leader._attr_group_members = ["leader", "b", "c"]
+    _attach_running_session(leader, [leader, member_b, member_c])
+    stream = cast("MagicMock", leader.stream)
+    stream.running = leader_stream_running
+    stream.session.remove_client = AsyncMock()
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    stream.session.media = radio
+    # a leader without a stream can have dropped its own media (a power off report)
+    leader._attr_current_media = radio if leader_stream_running else None
+
+    await leader.set_members(player_ids_to_remove=["leader"])
+
+    stream.session.remove_client.assert_awaited_once_with(
+        leader, reason="leader removed from group"
+    )
+    assert [member_b.current_media, member_c.current_media] == [radio, radio]
+    assert leader.group_members == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("player_ids_to_remove", "with_session"),
+    [(["leader", "b"], True), (["leader"], False)],
+    ids=["whole_group", "no_session"],
+)
+async def test_a_member_keeps_its_media_when_no_session_plays_on_for_it(
+    player_ids_to_remove: list[str], with_session: bool
+) -> None:
+    """A leader that removes its whole group, or that has no session, gives its members no media."""
+    leader = _make_playing_leader()
+    member = _make_idle_player("b")
+    own_media = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK)
+    member._attr_current_media = own_media
+    _players_mock(leader).get_protocol.side_effect = {"b": member}.get
+    leader._attr_group_members = ["leader", "b"]
+    leader._attr_current_media = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    session = MagicMock(sync_clients=[leader, member], remove_client=AsyncMock(), stop=AsyncMock())
+    leader.stream = MagicMock(running=True, session=session) if with_session else None
+
+    await leader.set_members(player_ids_to_remove=player_ids_to_remove)
+
+    assert member.current_media is own_media
+    session.remove_client.assert_not_awaited()
+    assert session.stop.await_count == int(with_session)
     assert leader.group_members == []
 
 
