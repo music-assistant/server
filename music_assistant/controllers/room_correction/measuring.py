@@ -365,7 +365,11 @@ class Measuring(PlayerControl):
     async def _fail(self) -> None:
         """End the session after an unexpected error, with the player back as it was."""
         self._stop_analyses()
-        await self._end_measuring()
+        try:
+            await self._end_measuring()
+        # the session still has to end and let the microphone go
+        except Exception:
+            self.logger.exception("Could not give player %s back as it was", self.player_id)
         self.error = ErrorCode.ANALYSIS_FAILED
         self._set_state(SessionState.FAILED)
         await self._end_capture({"type": "error", "code": self.error})

@@ -778,6 +778,25 @@ async def test_failed_step_restores_volume_and_dsp(
     assert overrides[-1] is False
 
 
+async def test_failed_step_ends_the_session_when_the_player_cannot_be_given_back(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second error while the music resumes keeps neither the error nor the microphone back."""
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    controller.engine.level_step_error = RuntimeError("broken")  # type: ignore[union-attr]
+    resume = AsyncMock(side_effect=RuntimeError("no stream"))
+    monkeypatch.setattr(mass.player_queues, "play_index", resume)
+
+    await measure_step(session)
+
+    resume.assert_awaited_once()
+    assert (session.state, session.error) == (SessionState.FAILED, ErrorCode.ANALYSIS_FAILED)
+    assert capture.closed
+
+
 async def test_idle_measurement_is_closed_with_its_code(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
