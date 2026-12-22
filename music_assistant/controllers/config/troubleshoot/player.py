@@ -4,8 +4,9 @@ The part of the troubleshooter for the playback problems of a player.
 It asks what the user notices on a player and offers the change of its settings that helps,
 which the flow engine saves when the flow finishes. When the player reaches Music Assistant on
 another address than the one players fetch the audio from, it offers that address first. A
-problem its protocol declares can also hand over to something else that helps. When there is
-nothing left to change, the flow ends in a report of the problem instead.
+problem its protocol declares can also hand over to something else that helps. For a problem
+that no setting fixes, such as a weak Wi-Fi signal or a firewall, it explains what the user can
+do. When nothing of that helps, the flow ends in a report of the problem instead.
 
 The settings it looks at are those of the protocol the player plays through, as the config of
 the player holds them. Besides its own problems it offers the ones that protocol declares.
@@ -65,6 +66,7 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     get_problem_summary,
     get_provider_title,
     offer_changes,
+    offer_guidance,
     offers,
     set_target,
 )
@@ -85,6 +87,8 @@ PROBLEM_NO_SOUND: Final[str] = "no_sound"
 PROBLEM_DROPOUTS: Final[str] = "dropouts"
 PROBLEM_PAUSE_BETWEEN_TRACKS: Final[str] = "pause_between_tracks"
 PROBLEM_OUTPUT_PROTOCOL: Final[str] = "output_protocol"
+# the volume, the track info or the controls of a player do not follow what it does
+PROBLEM_NOT_UPDATING: Final[str] = "not_updating"
 # the problem of a player that is not found, reported when no provider explains it
 PROBLEM_PLAYER_NOT_FOUND: Final[str] = "player_not_found"
 
@@ -98,6 +102,12 @@ CONF_PUBLISH_IP_HINT: Final[str] = "troubleshoot_publish_ip_hint"
 
 # the step that offers the address the player reaches Music Assistant on as the published one
 PUBLISH_IP_STEP_ID: Final[str] = "publish_ip"
+
+# the steps that explain what the user can do about a problem no setting fixes, by the problem
+GUIDANCE_STEP_IDS: Final = {
+    PROBLEM_DROPOUTS: "wifi_checklist",
+    PROBLEM_NOT_UPDATING: "reach_music_assistant",
+}
 
 # the step that offers the player providers with an error, for a player that is not found
 PLAYER_PROVIDERS_STEP_ID: Final[str] = "player_providers"
@@ -134,8 +144,8 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     Run the part of the troubleshooter for a player.
 
     Finishes with the values to save, by the key of their entry in the config of the player, on
-    the step a declared problem hands over on, or on the report step with the problem and the
-    details of the player to report.
+    the step a declared problem hands over on, on the step for guidance that helps, or on the
+    report step with the problem and the details of the player to report.
 
     :param session: The session of the flow.
     :param player: The player to troubleshoot.
@@ -218,6 +228,10 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     elif problem == PROBLEM_DESCRIBE and engine is not None:
         await _troubleshoot_described(session, player, settings, engine)
     else:
+        if (guidance_step_id := GUIDANCE_STEP_IDS.get(problem)) and await offer_guidance(
+            session, guidance_step_id
+        ):
+            return
         reported_problem = "" if problem == PROBLEM_NOT_LISTED else problem
         await finish_with_report(
             session,
@@ -481,6 +495,7 @@ def _get_problems(
     problems.extend(problem for problem in declared if problem not in problems)
     if _get_output_protocol_changes(settings):
         problems.append(PROBLEM_OUTPUT_PROTOCOL)
+    problems.append(PROBLEM_NOT_UPDATING)
     if describe:
         problems.append(PROBLEM_DESCRIBE)
     problems.append(PROBLEM_NOT_LISTED)
