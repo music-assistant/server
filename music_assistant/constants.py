@@ -936,7 +936,6 @@ DEFAULT_STREAM_HEADERS = {
     "transferMode.dlna.org": "Streaming",
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
-    "Accept-Ranges": "none",
     "Connection": "close",
     "icy-name": APPLICATION_NAME,
 }
