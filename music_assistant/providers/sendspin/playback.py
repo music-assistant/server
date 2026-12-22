@@ -2599,7 +2599,7 @@ class SendspinPlaybackSession:
 
         channels = 2
         if isinstance(self.player, SendspinPlayer):
-            channels = self.player.surround_session_channels()
+            channels = self.player.surround_group_channels()
         return _session_pcm_formats(sample_rate, channels)
 
     async def _later_item_sample_rate(self, streamdetails: StreamDetails) -> int:

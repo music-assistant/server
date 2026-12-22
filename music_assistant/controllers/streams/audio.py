@@ -1662,7 +1662,12 @@ class StreamsAudio:
         order_changes_audio = False
         # the device order is the wiring of one player. A speaker of a combined set
         # already plays its own channel, so it is not reordered again.
-        if channel is None and input_format.channels > 2:
+        if (
+            channel is None
+            and input_format.channels > 2
+            and player is not None
+            and protocol_channel_count(self.mass, player) > 2
+        ):
             order = self.mass.config.get_protocol_value(
                 protocol_id, CONF_CHANNEL_ORDER, CHANNEL_ORDER_FLAC
             )
@@ -1926,9 +1931,9 @@ class StreamsAudio:
         content_type, bit_depth = self._pick_pcm_bit_depth(
             players, start_streamdetails, crossfade_enabled, overlay_active, dsp_stage
         )
-        # the narrowest layout, so a stereo member of the same stream is not sent
-        # a width it did not offer. A surround player on its own keeps its layout.
-        channels = min(protocol_channel_count(self.mass, item) for item in players)
+        # the widest layout any output plays. A stereo member converts from that
+        # stream and receives the downmix.
+        channels = max(protocol_channel_count(self.mass, item) for item in players)
         return AudioFormat(
             content_type=content_type,
             sample_rate=output_sample_rate,
@@ -5883,6 +5888,29 @@ class StreamsAudio:
             dsp.enabled = False
         return dsp
 
+    def _upmix_protocol(self, protocol: PlayerProtocol, output_channels: int) -> PlayerProtocol:
+        """
+        Return the protocol whose upmix settings a shared stream follows.
+
+        The queue player keeps its settings when it plays the stream width. A
+        stereo queue player grouped with a surround player uses that member's
+        settings, so a stereo source still reaches the surround layout.
+
+        :param protocol: The protocol of the player that owns the queue.
+        :param output_channels: Channel count of the stream being opened.
+        """
+        if protocol_channel_count(self.mass, protocol) >= output_channels:
+            return protocol
+        owner = protocol.player
+        member_ids = (
+            list(owner.group_members) if owner is not None else list(protocol.group_members)
+        )
+        for member_id in member_ids:
+            member = self.mass.players.get_output_protocol(member_id)
+            if member is not None and protocol_channel_count(self.mass, member) >= output_channels:
+                return member
+        return protocol
+
     def _stereo_upmix_filters(
         self, queue_id: str | None, input_channels: int, output_channels: int
     ) -> list[str]:
@@ -5899,6 +5927,7 @@ class StreamsAudio:
         protocol = player.own_protocol if player is not None else None
         if protocol is None:
             return []
+        protocol = self._upmix_protocol(protocol, output_channels)
         level = self.mass.config.get_protocol_value(
             protocol.protocol_id, CONF_STEREO_UPMIX, STEREO_UPMIX_FRONT
         )

@@ -1952,11 +1952,9 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Return the channel count a session with this client plays.
 
-        Stereo, unless surround output is on, the client offers that layout in the
-        codec it is streamed in, and it is not grouped with another player.
+        Stereo, unless surround output is on and the client offers that layout in
+        the codec it is streamed in. A grouped player keeps that count.
         """
-        if len(self.group_members) > 1:
-            return 2
         if (player_role := self._player_role) is None:
             return 2
         setting = self.mass.config.get_protocol_value(
@@ -1965,6 +1963,26 @@ class SendspinPlayer(SendspinBasePlayer):
         return output_channel_count(
             setting, (fmt.channels for fmt in self._codec_formats(player_role))
         )
+
+    def surround_group_channels(self) -> int:
+        """
+        Return the widest layout any client in this Sendspin group plays.
+
+        The session is opened at that width. A client that plays fewer channels
+        is asked for its own count and receives the conversion of the session.
+        """
+        widest = self.surround_session_channels()
+        group = getattr(self.api, "group", None)
+        if group is None:
+            return widest
+        provider = cast("SendspinProvider", self.provider)
+        for client in group.clients:
+            if provider.is_silent_client(client.client_id):
+                continue
+            protocol = self.mass.players.get_protocol(client.client_id)
+            if isinstance(protocol, SendspinPlayer) and protocol is not self:
+                widest = max(widest, protocol.surround_session_channels())
+        return widest
 
     async def on_group_content_takeover(self) -> object:
         """Clear the protocol snapshot before a new content owner joins."""
@@ -2633,6 +2651,32 @@ class SendspinPlayer(SendspinBasePlayer):
             else DisconnectBehaviour.UNGROUP
         )
         await self.playback_session.sync_members(set(desired_session_members))
+        if is_leader and desired_session_members:
+            for client in group.clients:
+                if provider.is_silent_client(client.client_id):
+                    continue
+                member = self.mass.players.get_protocol(client.client_id)
+                if isinstance(member, SendspinPlayer):
+                    await member._apply_preferred_format()
+            await self._restart_for_group_width()
+
+    async def _restart_for_group_width(self) -> None:
+        """Restart playback when a membership change alters the session width."""
+        session = self.playback_session
+        if not session.playback_task or session.playback_task.done():
+            return
+        if session._pcm_format.channels == self.surround_group_channels():
+            return
+        media = self.current_media
+        if media is None or not media.source_id:
+            return
+        queue = self.mass.player_queues.get(media.source_id)
+        if queue is None:
+            return
+        position = int(queue.corrected_elapsed_time)
+        if queue.current_item is not None and queue.current_item.duration:
+            position = min(position, int(queue.current_item.duration))
+        self.mass.create_task(self.mass.player_queues.seek(queue.queue_id, position))
 
     async def _stop_playback(self, *, hold: bool) -> None:
         """
@@ -2953,6 +2997,24 @@ class SendspinPlayer(SendspinBasePlayer):
         wanted = self.surround_session_channels()
         candidates = [fmt for fmt in formats if fmt.sample_rate == session_sample_rate]
         own = self._default_format(player_role)
+        if wanted <= 2 and self.surround_group_channels() > 2:
+            # the session is wider than this client. Ask for stereo so the client
+            # is not left on a surround default while the session carries 5.1.
+            stereo = [fmt for fmt in formats if fmt.channels == 2] or [
+                fmt for fmt in formats if fmt.channels <= 2
+            ]
+            at_rate = [fmt for fmt in stereo if fmt.sample_rate == session_sample_rate]
+            chosen = at_rate or stereo
+            if chosen:
+                best = max(chosen, key=lambda fmt: fmt.bit_depth)
+                return (
+                    SendspinAudioFormat(
+                        sample_rate=best.sample_rate,
+                        bit_depth=best.bit_depth,
+                        channels=best.channels,
+                    ),
+                    best.codec,
+                )
         wide = [fmt for fmt in formats if fmt.channels == wanted] if wanted > 2 else []
         at_rate = [fmt for fmt in wide if fmt.sample_rate == session_sample_rate]
         if at_rate:
@@ -3979,8 +4041,6 @@ class SendspinPlayer(SendspinBasePlayer):
         setting = self.mass.config.get_protocol_value(
             self.protocol_id, CONF_SURROUND_OUTPUT, SURROUND_OFF
         )
-        if len(self.group_members) > 1:
-            return _tone_result("tone_unavailable", "This layout has no such channel.", [label])
         if self._channel_tone_busy():
             return _tone_result(
                 "tone_busy",

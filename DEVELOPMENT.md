@@ -35,6 +35,10 @@ subwoofer is either silent or that average through a low-pass. A source with
 more than two channels is not upmixed. The first demo player, `demo_0`, lists
 those counts.
 
+A grouped player still plays the layout it is set to. A stereo source uses that
+player's upmix settings. A 5.1 source plays as 5.1. The shared stream takes the
+widest member. A stereo member of that group receives the downmix.
+
 On a stream wider than stereo, balance, stereo width, crossfeed and convolution
 are skipped. Equalizer bands named for the front pair still apply to that pair.
 Gain, tone controls, compressor and limiter run on every channel.

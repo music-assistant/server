@@ -13,6 +13,7 @@ from music_assistant.helpers.surround import (
     channel_tone_entries,
     conform_filter,
     fold_to_stereo_pcm,
+    group_channel_count,
     mapped_wire_index,
     output_channel_count,
     protocol_channel_count,
@@ -36,6 +37,7 @@ def _asked(formats: list[SupportedAudioFormat], wanted: int, session_rate: int) 
     player = MagicMock()
     player._codec_formats.return_value = formats
     player.surround_session_channels.return_value = wanted
+    player.surround_group_channels.return_value = wanted
     player._default_format.return_value = formats[0]
     audio_format, _codec = SendspinPlayer._session_format(player, MagicMock(), session_rate)
     assert audio_format is not None
@@ -80,8 +82,47 @@ def test_protocol_channel_count_follows_the_codec_the_player_streams() -> None:
     mass.config.get_protocol_value.return_value = "5.1"
     player.output_codec = ContentType.FLAC
     assert protocol_channel_count(mass, player) == 6
+    player.group_members = ["client-1", "client-2"]
+    assert protocol_channel_count(mass, player) == 6
     player.output_codec = ContentType.OPUS
     assert protocol_channel_count(mass, player) == 2
+
+
+def test_a_group_stream_takes_the_widest_member() -> None:
+    """
+    A stereo member does not narrow a group that also has a 5.1 player.
+
+    Four sits between stereo and 5.1. The shared count is six, which is the
+    width the stereo member is downmixed from on the next read.
+    """
+    surround = MagicMock()
+    surround.protocol_id = "surround"
+    surround.player = None
+    surround.group_members = ["surround", "stereo"]
+    surround.output_codec = ContentType.FLAC
+    surround.playable_formats = [
+        PlayableFormat(ContentType.FLAC, (48000,), (16,), channels=(2, 4, 6))
+    ]
+    stereo = MagicMock()
+    stereo.protocol_id = "stereo"
+    stereo.player = None
+    stereo.group_members = []
+    stereo.output_codec = ContentType.FLAC
+    stereo.playable_formats = [PlayableFormat(ContentType.FLAC, (48000,), (16,), channels=(2,))]
+    mass = MagicMock()
+    mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default=None: (
+        "5.1" if protocol_id == "surround" else default
+    )
+    mass.players.get_output_protocol.side_effect = lambda member_id: {
+        "surround": surround,
+        "stereo": stereo,
+    }.get(member_id)
+    assert group_channel_count(mass, surround) == 6
+    surround.playable_formats = [PlayableFormat(ContentType.FLAC, (48000,), (16,), channels=(2, 4))]
+    mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default=None: (
+        "4.0" if protocol_id == "surround" else default
+    )
+    assert group_channel_count(mass, surround) == 4
 
 
 def test_stream_width_is_the_player_layout_for_a_narrower_source() -> None:
@@ -224,6 +265,24 @@ def test_the_client_format_stays_wide_when_the_session_rate_is_stereo() -> None:
         2,
         96000,
     )
+
+
+def test_a_stereo_member_of_a_wide_group_is_asked_for_stereo() -> None:
+    """
+    A stereo client grouped with a 5.1 player is asked for two channels.
+
+    The client also offers six. Leaving the format unset would let it play that
+    default, and the downmix of the session would not be what it receives.
+    """
+    player = MagicMock()
+    formats = [_format(48000, 6), _format(48000, 1, 24), _format(48000, 2, 16)]
+    player._codec_formats.return_value = formats
+    player.surround_session_channels.return_value = 2
+    player.surround_group_channels.return_value = 6
+    player._default_format.return_value = formats[0]
+    audio_format, _codec = SendspinPlayer._session_format(player, MagicMock(), 48000)
+    assert audio_format is not None
+    assert audio_format.channels == 2
 
 
 def _channel(pcm: bytes, channels: int, index: int, sample_bytes: int) -> list[int]:

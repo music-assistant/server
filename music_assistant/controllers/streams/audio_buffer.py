@@ -55,7 +55,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stream,
     probe_audio_stream,
 )
-from music_assistant.helpers.surround import protocol_channel_count
+from music_assistant.helpers.surround import group_channel_count
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -1195,7 +1195,7 @@ def _queue_channel_count(mass: MusicAssistant, streamdetails: StreamDetails) -> 
     protocol = player.own_protocol if player is not None else None
     if protocol is None:
         return 2
-    return protocol_channel_count(mass, protocol)
+    return group_channel_count(mass, protocol)
 
 
 def _buffer_pcm_format(streamdetails: StreamDetails, max_channels: int = 2) -> AudioFormat:

@@ -183,6 +183,64 @@ async def test_surround_tones_survive_the_item_flow_and_pcm_routes(
     assert heard[1] != 0
 
 
+async def test_a_grouped_stereo_player_receives_the_downmix(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """
+    A 5.1 player grouped with a stereo player keeps 5.1, and the stereo player folds.
+
+    Four channels sits between the two widths. The surround stream stays six,
+    which is what the stereo member's own stream is folded from.
+    """
+    await _load_demo_players(mass)
+    mass.config.set_protocol_value("demo_0", CONF_SURROUND_OUTPUT, "5.1")
+    surround = tmp_path / "grouped.flac"
+    _write_tones(surround, "5.1", _SURROUND_TONES)
+    leader = mass.players.get_protocol("demo_0")
+    assert leader is not None
+    await leader.set_members(player_ids_to_add=["demo_1"])
+
+    item = await _queue_item(mass, "demo_0", surround, 6)
+    player = _player_for(mass, "demo_0")
+    assert player.own_protocol is not None
+    wide = await mass.streams.audio.select_pcm_format(
+        player.own_protocol, item.streamdetails, crossfade_enabled=False
+    )
+    assert wide.channels == 6
+    wide_pcm = await _collect(
+        mass.streams.audio.get_queue_item_stream(item, wide, session_id="surround-session")
+    )
+    _near(_tones(wide_pcm, wide), _SURROUND_TONES)
+
+    stereo_player = _player_for(mass, "demo_1")
+    assert stereo_player.own_protocol is not None
+    folded = await mass.streams.audio.select_pcm_format(
+        stereo_player.own_protocol, item.streamdetails, crossfade_enabled=False
+    )
+    assert folded.channels == 2
+    folded_pcm = await _collect(
+        mass.streams.audio.get_queue_item_stream(item, folded, session_id="surround-session")
+    )
+    heard = _tones(folded_pcm, folded)
+    assert heard[0] != 0
+    assert heard[1] != 0
+
+    stereo = tmp_path / "grouped-stereo.flac"
+    _write_tones(stereo, "stereo", (1000, 1200))
+    stereo_item = await _queue_item(mass, "demo_0", stereo, 2)
+    stereo_wide = await mass.streams.audio.select_pcm_format(
+        player.own_protocol, stereo_item.streamdetails, crossfade_enabled=False
+    )
+    assert stereo_wide.channels == 6
+    mass.config.set_protocol_value("demo_0", "stereo_upmix", "all")
+    upmixed = await _collect(
+        mass.streams.audio.get_queue_item_stream(
+            stereo_item, stereo_wide, session_id="surround-session"
+        )
+    )
+    _near(_tones(upmixed, stereo_wide), (1000, 1200, 0, 0, 1000, 1200))
+
+
 def _rms(pcm: bytes, audio_format: AudioFormat) -> list[float]:
     """Return the RMS of each channel."""
     channels = audio_format.channels

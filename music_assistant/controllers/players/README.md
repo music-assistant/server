@@ -1207,6 +1207,8 @@ example.
    The counts are 2, 4, 6 and 8. The server then sends one fixed format in FLAC and WAVE order.
    A stereo source sits on the front pair unless the upmix level is all speakers.
    The centre and the subwoofer are then chosen separately.
+   A grouped player keeps that layout. The shared stream takes the widest member,
+   and a stereo member receives the downmix.
    `demo_0` is the example.
 9. Leave the power of other players to the controller (see [Power](#power)). Whether another
    player takes part in what a protocol does (a member of its group, the target of a handover) is

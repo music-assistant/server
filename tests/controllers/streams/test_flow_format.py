@@ -102,6 +102,55 @@ async def test_select_flow_pcm_format_uses_fallback_rate_without_start_format() 
 
 
 @pytest.mark.asyncio
+async def test_select_flow_pcm_format_takes_the_widest_output() -> None:
+    """
+    A shared flow opens at the widest member, and a stereo member is downmixed.
+
+    Four channels sits between stereo and 5.1. The flow is six wide, which is
+    the stream the stereo member converts on the next read.
+    """
+    audio = _make_streams_audio()
+    surround = _make_player(supported=[(48000, 24)])
+    surround.protocol_id = "surround"
+    surround.output_codec = ContentType.FLAC
+    surround.playable_formats = [
+        PlayableFormat(ContentType.FLAC, (48000,), (24,), channels=(2, 4, 6))
+    ]
+    stereo = _make_player(supported=[(48000, 24)])
+    stereo.protocol_id = "stereo"
+    stereo.output_codec = ContentType.FLAC
+    stereo.playable_formats = [PlayableFormat(ContentType.FLAC, (48000,), (24,), channels=(2,))]
+
+    def _protocol_value(protocol_id: str, key: str, default: str | None = None) -> str | None:
+        if key == CONF_SURROUND_OUTPUT and protocol_id == "surround":
+            return "5.1"
+        return default
+
+    audio.mass.config.get_protocol_value = _protocol_value  # type: ignore[method-assign]
+    streamdetails = _make_streamdetails(sample_rate=48000, bit_depth=24, channels=6)
+    fmt = await audio.select_flow_pcm_format(
+        surround,
+        start_streamdetails=streamdetails,
+        output_players=(surround, stereo),
+    )
+    assert fmt.channels == 6
+
+    surround.playable_formats = [PlayableFormat(ContentType.FLAC, (48000,), (24,), channels=(2, 4))]
+
+    def _quad_value(protocol_id: str, key: str, default: str | None = None) -> str | None:
+        if key == CONF_SURROUND_OUTPUT and protocol_id == "surround":
+            return "4.0"
+        return default
+
+    audio.mass.config.get_protocol_value = _quad_value  # type: ignore[method-assign]
+    quad = await audio.select_flow_pcm_format(
+        surround,
+        start_streamdetails=streamdetails,
+        output_players=(surround, stereo),
+    )
+    assert quad.channels == 4
+
+
 async def test_select_flow_pcm_format_uses_common_output_rates() -> None:
     """A shared flow only selects sample rates supported by every output player."""
     audio = _make_streams_audio()
@@ -255,6 +304,10 @@ async def test_select_pcm_format_uses_the_player_layout() -> None:
     streamdetails.audio_format.channels = 4
     quad = await audio.select_pcm_format(player, streamdetails, crossfade_enabled=False)
     assert quad.channels == 6
+
+    player.group_members = ["sendspin_player", "stereo_player"]
+    grouped = await audio.select_pcm_format(player, streamdetails, crossfade_enabled=False)
+    assert grouped.channels == 6
 
 
 @pytest.mark.asyncio

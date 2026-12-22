@@ -96,6 +96,8 @@ def test_stored_seven_one_plays_five_one_when_the_client_offers_six() -> None:
         {CONF_SURROUND_OUTPUT: "7.1", CONF_PLAYBACK_QUALITY: None},
     )
     assert player.surround_session_channels() == 6
+    player._attr_group_members = ["client-1", "client-2"]
+    assert player.surround_session_channels() == 6
     wide, _stream = _player(
         [FLAC_48_6, FLAC_48_8],
         {CONF_SURROUND_OUTPUT: "7.1", CONF_PLAYBACK_QUALITY: None},
@@ -317,13 +319,20 @@ async def test_a_tone_is_refused_while_the_group_already_has_a_stream() -> None:
     player.api.group.start_stream.assert_not_called()
 
 
-async def test_a_grouped_player_does_not_sound_a_surround_tone() -> None:
-    """A group plays stereo, so a centre button has no speaker to sound."""
-    player, _stream = _player([FLAC_48_6], {CONF_SURROUND_OUTPUT: "5.1"})
+async def test_a_grouped_player_still_sounds_a_surround_tone() -> None:
+    """
+    A grouped 5.1 player still sounds the centre channel.
+
+    Stereo is the width a group used to be forced to. Six is the layout this
+    player is set to, and the centre tone is what the next press plays.
+    """
+    player, stream = _player([FLAC_48_6], {CONF_SURROUND_OUTPUT: "5.1"})
     player._attr_group_members = ["client-1", "client-2"]
 
-    result = await player.handle_config_action("play_channel_tone_FC")
+    with patch("music_assistant.providers.sendspin.player.asyncio.sleep", new=AsyncMock()):
+        result = await player.handle_config_action("play_channel_tone_FC")
 
     assert result is not None
-    assert result.translation_key == "tone_unavailable"
-    player.api.group.start_stream.assert_not_called()
+    assert result.translation_key == "tone_played"
+    assert stream.channels == 6
+    assert player.surround_session_channels() == 6

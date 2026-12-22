@@ -104,14 +104,13 @@ def codec_channel_count(mass: Any, player: Any, codec: Any) -> int:
     Return the channel count a protocol plays a codec in.
 
     A codec whose formats do not list the layout plays stereo, which is how
-    MP3 and AAC stay stereo on a player that takes surround in FLAC.
+    MP3 and AAC stay stereo on a player that takes surround in FLAC. Grouping
+    does not change the count: the player still plays the layout it is set to.
 
     :param mass: The running server, which holds the protocol config.
     :param player: The protocol that renders the audio.
     :param codec: The codec the stream goes out in.
     """
-    if len(player.group_members) > 1:
-        return STEREO_CHANNELS
     setting = mass.config.get_protocol_value(player.protocol_id, CONF_SURROUND_OUTPUT, SURROUND_OFF)
     offered = {
         channel for fmt in player.playable_formats if fmt.codec == codec for channel in fmt.channels
@@ -125,13 +124,34 @@ def protocol_channel_count(mass: Any, player: Any) -> int:
 
     The count follows the codec the player is streamed in. A lossless codec that
     lists the layout plays it. Opus and the other compressed codecs stay stereo,
-    even when the same player lists surround in FLAC. A protocol with more than
-    one group member plays stereo.
+    even when the same player lists surround in FLAC. A grouped player keeps
+    that count.
 
     :param mass: The running server, which holds the protocol config.
     :param player: The protocol that renders the audio.
     """
     return codec_channel_count(mass, player, player.output_codec)
+
+
+def group_channel_count(mass: Any, player: Any) -> int:
+    """
+    Return the widest layout any member of this player's group plays.
+
+    The shared stream is opened at that width. A member that plays fewer
+    channels converts from it, and a stereo member receives the downmix.
+
+    :param mass: The running server, which holds the players and their config.
+    :param player: The protocol that renders the audio.
+    """
+    widest = protocol_channel_count(mass, player)
+    owner = getattr(player, "player", None)
+    member_ids = list(getattr(owner, "group_members", None) or player.group_members or ())
+    for member_id in member_ids:
+        protocol = mass.players.get_output_protocol(member_id)
+        if protocol is None or protocol is player:
+            continue
+        widest = max(widest, protocol_channel_count(mass, protocol))
+    return widest
 
 
 def stream_channels(source_channels: int, player_channels: int) -> int:
