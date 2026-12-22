@@ -483,8 +483,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             overlay_active=overlay_active,
             later_item=later_item,
         )
-        for _, role in self._speaker_roles():
-            role.set_preferred_format(*self._session_format(role, self._session_sample_rate))
+        for client_id, role in self._speaker_roles():
+            self._set_speaker_format(client_id, role)
 
     async def get_speaker_session_format(
         self, client_id: str, start_streamdetails: StreamDetails
@@ -504,7 +504,9 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         pcm_format = await self.mass.streams.audio.select_flow_pcm_format(
             self, start_streamdetails=start_streamdetails
         )
-        return self._played_session_format(role, pcm_format.sample_rate)
+        return self._played_session_format(
+            role, pcm_format.sample_rate, self._streamed_channels(client_id)
+        )
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the config entries of this player: one set per speaker."""
@@ -574,6 +576,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self.store_group()
         for client_id, role in self._speaker_roles():
             self._send_output_delay(client_id, role)
+            if channels_changed:
+                self._set_speaker_format(client_id, role)
         crossover, self._crossover = self._crossover, self._crossover_settings()
         self._on_speakers_changed(channels_changed=channels_changed or crossover != self._crossover)
 
@@ -724,8 +728,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         """
         rates = {
             (fmt.sample_rate, fmt.bit_depth)
-            for _, role in self._speaker_roles()
-            for fmt in self._codec_formats(role)
+            for client_id, role in self._speaker_roles()
+            for fmt in self._stream_formats(role, self._streamed_channels(client_id))
         }
         return sorted(rates) if rates else [(44100, 16)]
 
@@ -903,7 +907,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._reported_levels[client_id] = (role.get_player_volume(), role.get_player_muted())
         self._send_level(client_id, role)
         self._send_output_delay(client_id, role)
-        role.set_preferred_format(*self._session_format(role, self._session_sample_rate))
+        self._set_speaker_format(client_id, role)
 
     def _listen_to(self, client: SendspinClient) -> None:
         """Follow the events of the client of a speaker."""
@@ -1054,6 +1058,22 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         ):
             _remember(sent_delays, delay_ms)
             role.set_output_delay(delay_ms)
+
+    def _streamed_channels(self, client_id: str) -> int | None:
+        """Return the number of channels a speaker of this player must be streamed in, None for any."""
+        speaker = next((s for s in self._speakers if s.client_id == client_id), None)
+        # a speaker on one channel takes its channel from whatever format it is streamed in
+        if speaker is None or len(speaker.channels) == 1:
+            return None
+        return len(speaker.channels)
+
+    def _set_speaker_format(self, client_id: str, role: PlayerRoleProtocol) -> None:
+        """Set the format a speaker of this player is streamed in, for the session sample rate."""
+        role.set_preferred_format(
+            *self._session_format(
+                role, self._session_sample_rate, self._streamed_channels(client_id)
+            )
+        )
 
     def _store_group(self, client_id: str) -> None:
         """Store the group of this player on a speaker of it."""

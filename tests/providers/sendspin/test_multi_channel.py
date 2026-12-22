@@ -28,6 +28,7 @@ from aiosendspin.server import (
     ClientUpdatedEvent,
 )
 from aiosendspin.server import client as sendspin_client_module
+from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.events import GroupMemberAddedEvent
 from aiosendspin.server.roles.player.events import (
     MultichannelGroupChangedEvent,
@@ -80,7 +81,11 @@ from music_assistant.providers.sendspin.constants import (
 )
 from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
-from music_assistant.providers.sendspin.player import _group_leader_id, _member_clients
+from music_assistant.providers.sendspin.player import (
+    SendspinPlayer,
+    _group_leader_id,
+    _member_clients,
+)
 from music_assistant.providers.sendspin.provider import SendspinProvider
 from tests.common import MockProtocol
 
@@ -89,7 +94,6 @@ from .test_pairing_eviction import _record
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
     from music_assistant_models.event import MassEvent
 
     from music_assistant.mass import MusicAssistant
@@ -116,6 +120,14 @@ MONO_FORMAT = SupportedAudioFormat(
 )
 FLAC_44K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=44100, bit_depth=16)
 FLAC_96K = SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=96000, bit_depth=24)
+# the formats of a speaker that plays one channel and two, listing one channel first
+MONO_FIRST = [
+    SupportedAudioFormat(codec=AudioCodec.FLAC, channels=1, sample_rate=48000, bit_depth=16),
+    SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=48000, bit_depth=16),
+    SupportedAudioFormat(codec=AudioCodec.FLAC, channels=1, sample_rate=96000, bit_depth=24),
+    SupportedAudioFormat(codec=AudioCodec.FLAC, channels=2, sample_rate=96000, bit_depth=24),
+]
+STEREO_FIRST = [MONO_FIRST[1], MONO_FIRST[0], MONO_FIRST[3], MONO_FIRST[2]]
 # the channels of a speaker that plays the left and right channel of the stream
 LEFT_AND_RIGHT = (SpeakerChannel.FRONT_LEFT, SpeakerChannel.FRONT_RIGHT)
 PAN_LEFT = "pan=stereo|c0=FL|c1=FL"
@@ -150,6 +162,7 @@ class _SpeakerRole(BridgePlayerRole):
     # groups sent that the speaker did not answer yet
     pending_groups: list[MultichannelGroup | None]
     multichannel_group: MultichannelGroup | None
+    preferred_formats: list[tuple[SendspinAudioFormat | None, AudioCodec | None]]
 
     @property
     def state_supported_commands(self) -> list[PlayerCommand]:
@@ -214,6 +227,7 @@ class _SpeakerRole(BridgePlayerRole):
         self, audio_format: SendspinAudioFormat | None, codec: AudioCodec | None = None
     ) -> bool:
         """Take the format the server prefers."""
+        self.preferred_formats.append((audio_format, codec))
         return True
 
     def set_player_volume(self, volume: int) -> None:
@@ -328,6 +342,7 @@ async def _add_speaker(  # noqa: PLR0913
     role.group_commands = []
     role.pending_groups = []
     role.multichannel_group = group
+    role.preferred_formats = []
     role._volume = volume
     client._connection = _connection()
     client._connected = True
@@ -2420,6 +2435,143 @@ async def test_a_stored_1_1_set_plays_mono_until_its_speaker_is_set_to_left_and_
         ChannelLayout.LAYOUT_1_1,
         (set_id, SpeakerChannel.FRONT_CENTER, True),
     )
+
+
+@pytest.mark.parametrize(
+    ("formats", "requested", "center_format"),
+    [
+        pytest.param(
+            MONO_FIRST,
+            None,
+            SendspinAudioFormat(sample_rate=96000, bit_depth=24, channels=1),
+            id="one channel listed first",
+        ),
+        pytest.param(
+            STEREO_FIRST,
+            MONO_FIRST[0],
+            SendspinAudioFormat(sample_rate=96000, bit_depth=24, channels=2),
+            id="one channel asked for",
+        ),
+    ],
+)
+async def test_a_speaker_on_left_and_right_is_streamed_in_two_channels(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    formats: list[SupportedAudioFormat],
+    requested: SupportedAudioFormat | None,
+    center_format: SendspinAudioFormat,
+) -> None:
+    """
+    A speaker on left and right is streamed in a two-channel format at every sample rate.
+
+    Also a speaker that lists or asks for a one-channel format first; back on center it is
+    streamed as any speaker on one channel.
+    """
+    monkeypatch.setattr(SendspinPlayer, "_requested_format", lambda _player, _role: requested)
+    stereo_48k = (SendspinAudioFormat(sample_rate=48000, bit_depth=16, channels=2), AudioCodec.FLAC)
+    stereo_96k = (SendspinAudioFormat(sample_rate=96000, bit_depth=24, channels=2), AudioCodec.FLAC)
+    sendspin = _sendspin(mass)
+    center = await _add_speaker(sendspin, CENTER, "Kitchen center", formats=formats)
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    player = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, CENTER): SpeakerChannel.FRONT_CENTER,
+            _player_id(sendspin, SUB): SpeakerChannel.LFE,
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    await _wait_for(lambda: {CENTER, SUB} <= _group_client_ids(set_protocol))
+
+    assert player.channel_layout == ChannelLayout.LAYOUT_2_1
+    assert center.preferred_formats[-1] == stereo_48k
+
+    await set_protocol.follow_session_sample_rate(_track(48000))
+    assert center.preferred_formats[-1] == stereo_48k
+    await set_protocol.follow_session_sample_rate(_track(96000))
+    assert center.preferred_formats[-1] == stereo_96k
+    assert await set_protocol.get_speaker_session_format(CENTER, _track(48000)) == stereo_48k
+
+    _go_away(sendspin, CENTER)
+    center.preferred_formats.clear()
+    _come_back(sendspin, CENTER)
+    await _wait_for(lambda: bool(center.preferred_formats))
+    assert center.preferred_formats[-1] == stereo_96k
+
+    await mass.config.save_player_config(
+        player.player_id, {"speaker_1_channel_setting": "front_center"}
+    )
+    assert center.preferred_formats[-1] == (center_format, AudioCodec.FLAC)
+
+    await mass.config.save_player_config(
+        player.player_id, {"speaker_1_channel_setting": "front_left||front_right"}
+    )
+    assert center.preferred_formats[-1] == stereo_96k
+
+
+async def test_a_speaker_on_left_and_right_that_lists_two_channels_first_plays_its_own_format(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker on left and right plays its own format when it has two channels."""
+    sendspin = _sendspin(mass)
+    center = await _add_speaker(sendspin, CENTER, "Kitchen center", formats=STEREO_FIRST)
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    player = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, CENTER): SpeakerChannel.FRONT_CENTER,
+            _player_id(sendspin, SUB): SpeakerChannel.LFE,
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    await _wait_for(lambda: {CENTER, SUB} <= _group_client_ids(set_protocol))
+
+    assert player.channel_layout == ChannelLayout.LAYOUT_2_1
+    assert center.preferred_formats[-1] == (None, None)
+    await set_protocol.follow_session_sample_rate(_track(48000))
+    assert center.preferred_formats[-1] == (None, None)
+
+
+async def test_a_speaker_on_left_and_right_falls_back_to_the_codec_of_its_first_stereo_format(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker on left and right is streamed in the codec of its first two-channel format.
+
+    That is when the codec it is streamed in otherwise has no two-channel format.
+    """
+    sendspin = _sendspin(mass)
+    center = await _add_speaker(
+        sendspin,
+        CENTER,
+        "Kitchen center",
+        formats=[
+            MONO_FIRST[0],
+            MONO_FIRST[2],
+            SupportedAudioFormat(
+                codec=AudioCodec.OPUS, channels=2, sample_rate=48000, bit_depth=16
+            ),
+            SupportedAudioFormat(codec=AudioCodec.PCM, channels=2, sample_rate=96000, bit_depth=24),
+        ],
+    )
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    player = await mass.players.create_multi_channel_player(
+        "sendspin",
+        "Kitchen",
+        {
+            _player_id(sendspin, CENTER): SpeakerChannel.FRONT_CENTER,
+            _player_id(sendspin, SUB): SpeakerChannel.LFE,
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    await _wait_for(lambda: {CENTER, SUB} <= _group_client_ids(set_protocol))
+    opus = (SendspinAudioFormat(sample_rate=48000, bit_depth=16, channels=2), AudioCodec.OPUS)
+
+    assert player.channel_layout == ChannelLayout.LAYOUT_2_1
+    assert center.preferred_formats[-1] == opus
+    assert await set_protocol.get_speaker_session_format(CENTER, _track(96000)) == opus
 
 
 async def test_a_one_channel_speaker_is_not_offered_left_and_right(mass: MusicAssistant) -> None:

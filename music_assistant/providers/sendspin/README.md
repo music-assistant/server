@@ -440,8 +440,10 @@ exists.
 A multi-channel player combines Sendspin speakers into one player, each speaker on channels of
 its own (`players/create_multi_channel_player`, offered through
 `ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER`). A speaker plays one channel, or front left and
-front right when it takes two-channel audio (one of its formats has two channels). The layout of
-a set is every channel of its at least two speakers, each once. The layouts are a stereo pair,
+front right when it takes two-channel audio (one of its formats has two channels); on front left
+and right it is streamed in a two-channel format, in the codec of its first one when the codec
+it is streamed in has none. The layout of a set is every channel of its at least two speakers,
+each once. The layouts are a stereo pair,
 a stereo pair or one speaker on front left and right with a subwoofer (2.1) and one speaker on
 the center channel with a subwoofer (1.1); the speakers other than the subwoofer are its main
 speakers. `players/multi_channel_layouts` lists the layouts with their channels in order. A new
