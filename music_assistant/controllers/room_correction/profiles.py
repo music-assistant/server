@@ -152,13 +152,16 @@ class ProfileStore:
                     _write_json, self._profile_path(profile_id), profile.to_dict()
                 )
 
-    async def delete_files(self, profile_ids: list[str]) -> None:
-        """Remove the folders of profiles."""
+    async def delete_files(self, profile_ids: list[str]) -> dict[str, str]:
+        """Remove the folders of profiles, returning why each one that is still there stayed."""
+        failed: dict[str, str] = {}
         async with self._files_lock:
             for profile_id in profile_ids:
-                await asyncio.to_thread(
-                    shutil.rmtree, self._profile_dir(profile_id), ignore_errors=True
-                )
+                try:
+                    await asyncio.to_thread(_delete_folder, self._profile_dir(profile_id))
+                except OSError as err:
+                    failed[profile_id] = str(err)
+        return failed
 
     def _profile_path(self, profile_id: str) -> str:
         """Return the profile.json of a profile."""
@@ -209,6 +212,20 @@ def equalizer_apo(profile: StoredProfile) -> str | None:
                 f"Fc {band.frequency:.2f} Hz Gain {band.gain:.2f} dB Q {band.q:.3f}"
             )
     return "\n".join(lines) + "\n"
+
+
+def _delete_folder(folder: str) -> None:
+    """
+    Remove a folder with all of its contents that can be removed (blocking).
+
+    :param folder: The folder, which may already be gone.
+    :raises OSError: The first error, when a part of the folder is still there.
+    """
+    errors: list[BaseException] = []
+    shutil.rmtree(folder, onexc=lambda _function, _path, err: errors.append(err))
+    for err in errors:
+        if not isinstance(err, FileNotFoundError):
+            raise err
 
 
 def _read_profiles(profiles_dir: str) -> tuple[dict[str, StoredProfile], dict[str, str]]:

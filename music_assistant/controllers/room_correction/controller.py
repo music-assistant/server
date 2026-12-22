@@ -141,7 +141,7 @@ class RoomCorrectionController(CoreController):
                 await self.mass.config.follow_dsp_change(player_id, plays_changed=setting.enabled)
         finally:
             # also when playback failed to follow, else the profile is back after a restart
-            await self.profiles.delete_files([profile_id])
+            await self._delete_profile_files([profile_id])
             self._signal_profiles(player_id)
 
     @api_command("room_correction/get", required_scope=Scope.CONFIG_PLAYERS_READ)
@@ -200,7 +200,7 @@ class RoomCorrectionController(CoreController):
         )
         if not removed:
             return
-        self._run_file_task(self.profiles.delete_files([profile.profile_id for profile in removed]))
+        self._run_file_task(self._delete_profile_files([profile.profile_id for profile in removed]))
         self._signal_profiles(player_id)
 
     def move_player_profiles(self, player_id: str, new_player_id: str) -> None:
@@ -231,6 +231,16 @@ class RoomCorrectionController(CoreController):
         task = self.mass.create_task(coro)
         self._file_tasks.add(task)
         task.add_done_callback(self._file_tasks.discard)
+
+    async def _delete_profile_files(self, profile_ids: list[str]) -> None:
+        """Delete the folders of profiles, logging each one that stays and so comes back."""
+        for profile_id, reason in (await self.profiles.delete_files(profile_ids)).items():
+            self.logger.error(
+                "Could not delete the files of room correction profile %s, "
+                "it may be back after a restart: %s",
+                profile_id,
+                reason,
+            )
 
     def _signal_profiles(self, player_id: str) -> None:
         """Send the profiles of a player to event subscribers."""

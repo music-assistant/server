@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import re
+import shutil
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -508,6 +509,51 @@ async def test_a_profile_is_deleted_also_when_playback_fails_to_follow(
     reloaded = ProfileStore(controller.profiles.profiles_dir)
     await reloaded.load()
     assert reloaded.player_profiles(PLAYER_ID) == []
+
+
+async def test_profile_files_that_cannot_be_deleted_are_logged(
+    mass: MusicAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A folder that stays is logged and does not stop the others, one already gone is fine."""
+    controller = mass.room_correction
+    stuck, gone, deleted = [await _add(mass, name) for name in ("Sofa", "Couch", "Desk")]
+    folders = {
+        profile.profile_id: Path(controller.profiles.correction_path(profile.profile_id)).parent
+        for profile in (stuck, gone, deleted)
+    }
+    # a link is refused by every user, also by one that may delete anything
+    target = folders[stuck.profile_id].rename(folders[stuck.profile_id].with_name("elsewhere"))
+    folders[stuck.profile_id].symlink_to(target)
+    shutil.rmtree(folders[gone.profile_id])
+
+    controller.remove_player_profiles(PLAYER_ID)
+    await controller.close()
+
+    assert not folders[deleted.profile_id].exists()
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert stuck.profile_id in errors[0]
+
+
+async def test_a_failed_deletion_does_not_hide_that_playback_failed_to_follow(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The command fails with the error of playback, the folder that stays is logged."""
+    controller = mass.room_correction
+    profile = await _add(mass)
+    await controller.set_room_correction(PLAYER_ID, True, profile.profile_id)
+    monkeypatch.setattr(
+        mass.config, "follow_dsp_change", AsyncMock(side_effect=RuntimeError("no playback"))
+    )
+    folder = Path(controller.profiles.correction_path(profile.profile_id)).parent
+    folder.symlink_to(folder.rename(folder.with_name("elsewhere")))
+
+    with pytest.raises(RuntimeError, match="no playback"):
+        await controller.delete_profile(profile.profile_id)
+
+    assert f"Could not delete the files of room correction profile {profile.profile_id}" in (
+        caplog.text
+    )
 
 
 async def test_a_setting_that_names_a_profile_that_is_not_stored_counts_as_off(
