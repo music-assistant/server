@@ -1402,7 +1402,7 @@ async def test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session(
     A leader that its provider takes out of its group steps out of the session as well.
 
     That is how a speaker that fails while it leads a group leaves it: the provider holds the
-    lock of the speaker and asks for the removal itself. Office leads the session on with Den.
+    lock of the speaker and reports the loss itself. Office leads the session on with Den.
     """
     kitchen_id, (office_id, den_id) = await _kitchen_leads_a_session(
         scenario, monkeypatch, "Office", "Den"
@@ -1413,10 +1413,12 @@ async def test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session(
     session_id = queues.queue_data(kitchen_queue_id).session_id
     kitchen = players.get_player(kitchen_id)
     assert kitchen is not None
+    session = kitchen.resolve_output_protocol()
+    assert session is not None
 
     async def _leave() -> None:
         async with players.get_group_and_player_lock(kitchen_id):
-            await players._handle_set_members(kitchen, player_ids_to_remove=[kitchen_id])
+            await players.handle_session_leader_loss(kitchen, session)
 
     command = await scenario.command(_leave())
     await scenario.idle()
