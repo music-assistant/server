@@ -4058,12 +4058,19 @@ async def test_a_start_that_is_corrected_in_a_jump_is_no_reason_to_restart(rig: 
     assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
 
 
+@pytest.mark.parametrize(
+    ("offset_ms", "first_error_ms", "start_error_ms"), [(163, -130.5, 103.5), (0, 32.5, 266.5)]
+)
 async def test_a_player_that_steps_after_its_start_was_measured_is_corrected_without_a_restart(
-    rig: _Rig, caplog: pytest.LogCaptureFixture
+    rig: _Rig,
+    caplog: pytest.LogCaptureFixture,
+    offset_ms: int,
+    first_error_ms: float,
+    start_error_ms: float,
 ) -> None:
     """As logged on a WiiM Amp: it counts 234 ms too much until a second after its start instant."""
     caplog.set_level(logging.DEBUG, logger="test.squeezelite")
-    rig.knows_start_offset(163_000)
+    rig.knows_start_offset(offset_ms * 1000)
     session = await rig.start_playing()
     loop = session.loop
     assert loop is not None
@@ -4072,19 +4079,23 @@ async def test_a_player_that_steps_after_its_start_was_measured_is_corrected_wit
     # from here on it is 103.5 ms late, for six seconds
     reports += [(at_ms - 104, at_ms) for at_ms in range(946, 7000, 250)]
 
+    # it does the same from when it is told, however much earlier that is
     for elapsed_ms, at_ms in reports:
-        rig.clock.advance_us(session.start_us + at_ms * 1000 - rig.now_us)
+        rig.clock.advance_us(session.start_us + (at_ms + 163 - offset_ms) * 1000 - rig.now_us)
         rig.bridge.handle_slim_event(rig.status(elapsed_ms=elapsed_ms))
         rig.drain(session)
     await _settle()
 
     assert rig.session is session
     assert rig.client.play_url.await_count == 1
-    assert loop.start_error_ms == pytest.approx(103.5)
+    assert loop.start_error_ms == pytest.approx(start_error_ms)
     assert loop.error_ms == pytest.approx(0.0, abs=0.5)
     # learned from where it plays, not from the start it showed first
-    assert rig.manager.get_start_offset_us(PLAYER_ID) == 163_000 + 103_500 // 8
-    assert "Kitchen moved its start from -130.5 ms to +103.5 ms off its timeline" in caplog.text
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == (
+        offset_ms * 1000 + round(start_error_ms * 1000) // 8
+    )
+    moved = f"from {first_error_ms:+.1f} ms to {start_error_ms:+.1f} ms off its timeline"
+    assert f"Kitchen moved its start {moved}" in caplog.text
 
 
 async def test_a_player_whose_output_holds_seconds_is_restarted_once(
