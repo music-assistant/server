@@ -31,7 +31,7 @@ from music_assistant.providers.sonos_s1.helpers import SonosUpdateError
 from music_assistant.providers.sonos_s1.player import SonosPlayer
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
 STREAM_URL = "http://192.168.1.2:8097/single/sessionabc/queue1/item1/player1.flac"
 OTHER_SPEAKER = "RINCON_000E58BBBBBB01400"
@@ -57,6 +57,19 @@ def sonos_player() -> SonosPlayer:
     provider = MagicMock()
     provider.mass.streams.resolve_stream_url = AsyncMock(return_value=STREAM_URL)
     return SonosPlayer(provider=provider, soco=_make_soco(), fixed_volume=False)
+
+
+@pytest.fixture
+def advance_time(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Hold the time of day still, and return a function that moves it on by some seconds."""
+    now = time.time()
+
+    def _advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "time", lambda: now)
+    return _advance
 
 
 @pytest.fixture
@@ -400,6 +413,53 @@ def test_a_stream_started_as_radio_reports_the_url_it_was_started_with(
 
     assert sonos_player._attr_current_media is not None
     assert sonos_player._attr_current_media.uri == stream_url
+
+
+def _read_position(sonos_player: SonosPlayer, stream_url: str, position: str) -> float | None:
+    """Read the state while the speaker plays a stream as radio, and return the position."""
+    _set_transport_state(sonos_player, "PLAYING")
+    _set_track_info(sonos_player, stream_url.replace("http", "x-rincon-mp3radio", 1), position)
+    with patch.object(sonos_player, "update_player"):
+        sonos_player.poll_media()
+    return sonos_player._attr_elapsed_time
+
+
+@pytest.mark.parametrize(("media", "path", "query"), ENDLESS_STREAMS)
+async def test_the_position_runs_on_when_the_speaker_counts_anew_at_a_new_title(
+    sonos_player: SonosPlayer,
+    advance_time: Callable[[float], None],
+    media: PlayerMedia,
+    path: str,
+    query: str,
+) -> None:
+    """The speaker starts its count at 0 again at every title in a stream it plays as radio."""
+    stream_url = f"{BASE_URL}{path}.mp3{query}"
+    await _play(sonos_player, media, stream_url)
+
+    assert _read_position(sonos_player, stream_url, "0:00:05") == 5
+    advance_time(30)
+    # nothing changes while the position runs on as expected
+    assert _read_position(sonos_player, stream_url, "0:00:00") == 5
+    advance_time(10)
+    _read_position(sonos_player, stream_url, "0:00:10")
+
+    assert sonos_player.corrected_elapsed_time == pytest.approx(45)
+
+    # a new load starts at 0 again
+    await _play(sonos_player, media, stream_url)
+    assert _read_position(sonos_player, stream_url, "0:00:02") == 2
+
+
+async def test_the_position_of_a_stream_of_another_app_is_taken_as_reported(
+    sonos_player: SonosPlayer, advance_time: Callable[[float], None]
+) -> None:
+    """A radio station started in the Sonos app has a position of its own."""
+    stream_url = f"{BASE_URL}/single/sessionabc/queue1/item1/player1.mp3"
+    await _play(sonos_player, RADIO, stream_url)
+    assert _read_position(sonos_player, stream_url, "0:01:00") == 60
+    advance_time(30)
+
+    assert _read_position(sonos_player, "http://radio.example/stream.mp3", "0:00:04") == 4
 
 
 def test_line_in_is_reported_as_the_active_source(sonos_player: SonosPlayer) -> None:

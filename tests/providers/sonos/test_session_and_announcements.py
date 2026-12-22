@@ -13,6 +13,7 @@ from aiosonos.exceptions import CommandTimeout, FailedCommand
 from music_assistant_models.enums import MediaType
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_stream_item import _playing_group
@@ -36,6 +37,7 @@ def _player(
 ) -> tuple[SonosPlayer, MagicMock]:
     """Create a connected SonosPlayer with a mocked client, optionally serving our queue."""
     player = SonosPlayer.__new__(SonosPlayer)
+    player._stream_position = StreamPositionCounter()
     mass = MagicMock()
     mass.streams.get_announcement_duration = AsyncMock(return_value=3)
     player.mass = mass

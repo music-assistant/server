@@ -34,6 +34,7 @@ from music_assistant.constants import (
     IcyMetadata,
     PlaybackQuality,
 )
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia, PlayerSource
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
@@ -124,6 +125,9 @@ class SonosPlayer(PlayerProtocol):
         self._last_activity: float = NEVER_TIME
         self._resub_cooldown_expires_at: float | None = None
         self._poll_task_id: str = f"sonos_poll_{self.protocol_id}"
+        # the stream without an end the speaker was given to play as radio, and its position
+        self._radio_stream_url: str | None = None
+        self._stream_position = StreamPositionCounter()
         self._unloaded: bool = False
 
     @property
@@ -334,9 +338,13 @@ class SonosPlayer(PlayerProtocol):
         # the radio path plays an endless MP3 stream, but stops on an endless WAV or FLAC one
         force_radio = not is_announcement and endless and urlparse(stream_url).path.endswith(".mp3")
 
+        self._radio_stream_url = None
         await asyncio.to_thread(
             self.soco.play_uri, stream_url, meta=didl_metadata, force_radio=force_radio
         )
+        if force_radio:
+            self._stream_position.start()
+            self._radio_stream_url = stream_url
         self.schedule_poll()
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
@@ -458,6 +466,7 @@ class SonosPlayer(PlayerProtocol):
 
         if new_status == SONOS_STATE_TRANSITIONING:
             self._attr_poll_interval = TRANSITION_POLL_INTERVAL
+            self._stream_position.interrupt()
             return
         self._attr_poll_interval = POLL_INTERVAL
 
@@ -835,6 +844,7 @@ class SonosPlayer(PlayerProtocol):
         # Ignore transitions, we should get the target state soon
         if new_status == SONOS_STATE_TRANSITIONING:
             self._attr_poll_interval = TRANSITION_POLL_INTERVAL
+            self._stream_position.interrupt()
             return
         self._attr_poll_interval = POLL_INTERVAL
 
@@ -951,10 +961,16 @@ class SonosPlayer(PlayerProtocol):
         )
         self._attr_current_media = current_media
         self._attr_active_source = None
+        position = track_info[POSITION_SECONDS]
+        if position is not None and current_media.uri == self._radio_stream_url:
+            # the speaker starts its count at 0 again at every new title in the stream
+            track_info[POSITION_SECONDS] = self._stream_position.count_on(
+                position, is_playing=self._attr_playback_state == PlaybackState.PLAYING
+            )
         self._update_media_position(track_info, force_update=update_position)
 
     def _update_media_position(
-        self, position_info: dict[str, int], force_update: bool = False
+        self, position_info: dict[str, Any], force_update: bool = False
     ) -> None:
         """Update state when playing music tracks."""
         duration = position_info.get(DURATION_SECONDS)
