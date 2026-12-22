@@ -25,10 +25,12 @@ from music_assistant.constants import (
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLUGIN_KEY_SPLITTER,
+    CONF_PREFERRED_OUTPUT_PROTOCOL,
     CONF_PROTOCOL_KEY_SPLITTER,
     CONF_PUBLISH_IP,
     CONF_RADIO_PLAYBACK_QUALITY,
     FOLLOW_THE_STATION,
+    OUTPUT_PROTOCOL_NATIVE,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
     PlaybackQuality,
@@ -82,6 +84,7 @@ if TYPE_CHECKING:
 PROBLEM_NO_SOUND: Final[str] = "no_sound"
 PROBLEM_DROPOUTS: Final[str] = "dropouts"
 PROBLEM_PAUSE_BETWEEN_TRACKS: Final[str] = "pause_between_tracks"
+PROBLEM_OUTPUT_PROTOCOL: Final[str] = "output_protocol"
 # the problem of a player that is not found, reported when no provider explains it
 PROBLEM_PLAYER_NOT_FOUND: Final[str] = "player_not_found"
 
@@ -89,6 +92,7 @@ CONF_VIA: Final[str] = "troubleshoot_via"
 CONF_NO_SOUND_HINT: Final[str] = "troubleshoot_no_sound_hint"
 CONF_DROPOUTS_HINT: Final[str] = "troubleshoot_dropouts_hint"
 CONF_CONTINUOUS_STREAM_HINT: Final[str] = "troubleshoot_continuous_stream_hint"
+CONF_OUTPUT_PROTOCOL_HINT: Final[str] = "troubleshoot_output_protocol_hint"
 CONF_PLAYER_PROVIDER: Final[str] = "troubleshoot_player_provider"
 CONF_PUBLISH_IP_HINT: Final[str] = "troubleshoot_publish_ip_hint"
 
@@ -121,6 +125,8 @@ class _PlaybackSettings:
     protocol: PlayerProtocol | None
     # entries: the entries of those settings in the config of the player, by their bare key
     entries: dict[str, ConfigEntry]
+    # output_protocol: the entry of the preferred output protocol of the player, None without one
+    output_protocol: ConfigEntry | None = None
 
 
 async def run_player_troubleshooter(session: SetupSession, player: Player) -> None:
@@ -186,6 +192,9 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     ):
         hint = ConfigEntry(key=CONF_CONTINUOUS_STREAM_HINT, type=ConfigEntryType.LABEL)
         await _offer_player_changes(session, player, changes, PROBLEM_PAUSE_BETWEEN_TRACKS, hint)
+    elif problem == PROBLEM_OUTPUT_PROTOCOL and (changes := _get_output_protocol_changes(settings)):
+        hint = ConfigEntry(key=CONF_OUTPUT_PROTOCOL_HINT, type=ConfigEntryType.LABEL)
+        await _offer_player_changes(session, player, changes, PROBLEM_OUTPUT_PROTOCOL, hint)
     elif (
         declared_problem is not None
         and protocol is not None
@@ -444,6 +453,7 @@ async def _get_playback_settings(
             for key in (*PLAYBACK_SETTING_KEYS, *extra_keys)
             if f"{prefix}{key}" in config.values
         },
+        output_protocol=config.values.get(CONF_PREFERRED_OUTPUT_PROTOCOL),
     )
 
 
@@ -469,6 +479,8 @@ def _get_problems(
     ):
         problems.append(PROBLEM_PAUSE_BETWEEN_TRACKS)
     problems.extend(problem for problem in declared if problem not in problems)
+    if _get_output_protocol_changes(settings):
+        problems.append(PROBLEM_OUTPUT_PROTOCOL)
     if describe:
         problems.append(PROBLEM_DESCRIBE)
     problems.append(PROBLEM_NOT_LISTED)
@@ -562,6 +574,33 @@ def _get_continuous_stream_changes(settings: _PlaybackSettings) -> list[ConfigEn
     ):
         return []
     return [replace(playback_method, value=continuous)]
+
+
+def _get_output_protocol_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
+    """
+    Return the preferred output protocol entry, set to another protocol the player can play through.
+
+    That is the first one in the order the player prefers its protocols. Empty when the player has
+    no other protocol to play through.
+
+    :param settings: The playback settings of the player.
+    """
+    entry, protocol = settings.output_protocol, settings.protocol
+    if entry is None or protocol is None or protocol.player is None:
+        return []
+    # the protocol the player plays through is offered by its id, or as native for its own
+    in_use = (
+        OUTPUT_PROTOCOL_NATIVE if protocol is protocol.player.own_protocol else protocol.protocol_id
+    )
+    other = next(
+        (
+            option.value
+            for option in entry.options
+            if not option.disabled and option.value not in (in_use, "auto")
+        ),
+        None,
+    )
+    return [] if other is None else [replace(entry, value=other)]
 
 
 def _get_report_details(mass: MusicAssistant, player: Player, settings: _PlaybackSettings) -> str:

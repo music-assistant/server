@@ -54,6 +54,7 @@ from music_assistant.controllers.config.troubleshoot.player import (
     CONF_CONTINUOUS_STREAM_HINT,
     CONF_DROPOUTS_HINT,
     CONF_NO_SOUND_HINT,
+    CONF_OUTPUT_PROTOCOL_HINT,
     CONF_PUBLISH_IP_HINT,
     CONF_VIA,
     PUBLISH_IP_STEP_ID,
@@ -226,6 +227,24 @@ def _attach_player(
     )
     player.refresh_state(signal_event=False)
     return player, protocol
+
+
+def _attach_dlna(mass: MusicAssistant, player: Player) -> MockProtocol:
+    """Attach a DLNA output to a player, with a stored config."""
+    _, protocol = attach_on_config(
+        mass,
+        "dlna",
+        "dlna_1",
+        PLAYER_NAME,
+        role=ProtocolRole.AUDIO,
+        player=player,
+        features=set(FEATURES),
+    )
+    mass.config.create_protocol_record(
+        "dlna_1", provider="dlna", player_id=PLAYER_ID, role=ProtocolRole.AUDIO, default_name=None
+    )
+    player.refresh_state(signal_event=False)
+    return protocol
 
 
 async def _value(mass: MusicAssistant, player_id: str, key: str) -> ConfigValueType:
@@ -750,6 +769,81 @@ async def test_pause_between_tracks_on_a_continuous_stream_reports(mass: MusicAs
     assert step.result["problem"] == "pause_between_tracks"
     assert step.result["summary"] == "A pause or stop between tracks"
     assert "Playback method: Continuous stream" in step.result["details"]
+
+
+async def test_output_protocol_proposes_the_next_protocol_and_saves_it(
+    mass: MusicAssistant,
+) -> None:
+    """A player with another output is offered to play through it, and then through the first."""
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    problems = next(entry for entry in step.entries if entry.key == CONF_PROBLEM)
+    assert [option.value for option in problems.options] == [
+        "no_sound",
+        "dropouts",
+        "pause_between_tracks",
+        "output_protocol",
+        "not_listed",
+    ]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: "output_protocol"})
+
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == "output_protocol"
+    assert step.entries[0].key == CONF_OUTPUT_PROTOCOL_HINT
+    # the user can pick any of the outputs, starting from the next one
+    assert _setting_entries(step) == {CONF_PREFERRED_OUTPUT_PROTOCOL: "dlna_1"}
+    output = next(entry for entry in step.entries if entry.key == CONF_PREFERRED_OUTPUT_PROTOCOL)
+    assert [option.value for option in output.options] == ["native", "dlna_1"]
+    finish = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == PLAYER_SAVED_STEP_ID
+    assert await _value(mass, PLAYER_ID, CONF_PREFERRED_OUTPUT_PROTOCOL) == "dlna_1"
+    # playing through DLNA now, it offers the native protocol
+    step = await _pick(mass, "output_protocol")
+
+    assert _setting_entries(step) == {CONF_PREFERRED_OUTPUT_PROTOCOL: "native"}
+
+
+@pytest.mark.parametrize("other_output", [False, True])
+async def test_output_protocol_without_another_protocol_is_not_offered(
+    mass: MusicAssistant, other_output: bool
+) -> None:
+    """A player without another output it can play through now is not offered the card."""
+    player, _ = _attach_player(mass)
+    if other_output:
+        dlna = _attach_dlna(mass, player)
+        dlna._attr_available = False
+        player.refresh_state(signal_event=False)
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    problems = next(entry for entry in step.entries if entry.key == CONF_PROBLEM)
+    assert "output_protocol" not in [option.value for option in problems.options]
+
+
+async def test_output_protocol_leaves_the_group_leader_alone(mass: MusicAssistant) -> None:
+    """The output is the choice of the player itself, so a group leader keeps its own."""
+    leader, leader_protocol = _attach_player(
+        mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+    leader_protocol._attr_group_members = ["leader_1", "own_1"]
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == LEADER_ID
+
+    step = await _pick(mass, "output_protocol")
+
+    assert CONF_GROUP_LEADER_NOTE not in [entry.key for entry in step.entries]
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert await _value(mass, PLAYER_ID, CONF_PREFERRED_OUTPUT_PROTOCOL) == "dlna_1"
+    assert await _value(mass, LEADER_ID, CONF_PREFERRED_OUTPUT_PROTOCOL) == "native"
 
 
 async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssistant) -> None:
