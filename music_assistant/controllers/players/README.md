@@ -1107,6 +1107,9 @@ Group changes nobody issued as a command:
   free (`get_player_lock_if_free`), then the leader's, then each member's only when it is free. It
   holds them while it adds the members. A busy group is left as it is and a busy member is left
   out; the leader's next report tries again.
+- A provider whose player lost the stream of the session it leads calls
+  `handle_session_leader_loss` under that player's `get_group_and_player_lock`. The group
+  player's `on_session_leader_lost` runs inside it.
 - A change that comes from a device itself (speakers grouped in the vendor's app) holds no lock of
   ours. A command notices the new owner at its next check; a wait for that owner's lock ends in a
   busy error at the timeout, never in running without the lock.
