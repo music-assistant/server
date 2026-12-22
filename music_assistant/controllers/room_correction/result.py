@@ -119,8 +119,10 @@ class Result(Measuring):
         # the version a change of the sound or the options designs first
         self.selected = RECOMMENDED_VARIANT
         self.preview: RoomCorrectionVariant | None = None
-        # music the player starts while the result shows plays with the selected version
+        # music the player starts while the result shows plays with the selected version, or with
+        # none in the edit of a profile saved as off, until a preview command
         self._auto_preview = False
+        self._opened_off = False
         # whether the player played at its last update while the result shows
         self._was_playing = False
         # the profile an edit session changes
@@ -568,6 +570,7 @@ class Result(Measuring):
             and self._refusal(variant) is None
         ):
             self.selected = variant
+        self._opened_off = variant == RoomCorrectionVariant.OFF
         self._target = (self.sound, self.options)
         versions = list(dict.fromkeys((RoomCorrectionVariant.OFF, self.selected)))
         for version in versions:
@@ -585,14 +588,15 @@ class Result(Measuring):
             await self._preview_selected()
 
     async def _preview_selected(self) -> None:
-        """Play the selected version, leaving later music alone when it cannot start."""
+        """Play the selected version, or off as saved, leaving later music alone when it cannot start."""
+        variant = RoomCorrectionVariant.OFF if self._opened_off else self.selected
         try:
             self._require_alone()
-            self._check_choice(self.selected, self.options)
+            self._check_choice(variant, self.options)
         except ActionUnavailable:
             return
         try:
-            await self._play(self.selected, {})
+            await self._play(variant, {})
         # a finished measurement is not lost to its preview, whatever goes wrong in it
         except Exception:
             self._auto_preview = False

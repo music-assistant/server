@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import EventType, PlaybackState
 from music_assistant_models.errors import ActionUnavailable, InvalidCommand, PlayerCommandFailed
 
 from music_assistant.controllers.room_correction import controller as controller_module
@@ -22,6 +22,7 @@ from music_assistant.controllers.room_correction.constants import (
 from tests.controllers.room_correction.common import (
     DETAILED,
     DIP_LIFT,
+    OFF,
     PARAMETRIC,
     PLAYER_ID,
     FakeEngine,
@@ -35,26 +36,42 @@ from tests.controllers.room_correction.common import (
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.room_correction import RoomCorrectionVariant
+
     from music_assistant.controllers.room_correction.controller import RoomCorrectionController
     from music_assistant.mass import MusicAssistant
 
 
-async def test_edit_opened_while_music_plays_previews_the_saved_version(
+@pytest.mark.parametrize("plays_at", ["opening", "later"])
+@pytest.mark.parametrize(("variant", "selected"), [(DETAILED, DETAILED), (OFF, PARAMETRIC)])
+async def test_edit_plays_music_as_its_profile_was_saved(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
     player: PlayerDouble,
     monkeypatch: pytest.MonkeyPatch,
+    variant: RoomCorrectionVariant,
+    selected: RoomCorrectionVariant,
+    plays_at: str,
 ) -> None:
-    """Music that already plays when a profile opens plays the profile's version at once."""
+    """An open profile sounds as saved, also as off, whether music plays already or starts later."""
     monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
     session = await start_session(controller)
     await measure_to_result(session)
-    saved = await controller.save_profile(session.session_id, DETAILED, "Sofa")
-    player.state.playback_state = PlaybackState.PLAYING
+    saved = await controller.save_profile(session.session_id, variant, "Sofa")
+    if plays_at == "opening":
+        player.state.playback_state = PlaybackState.PLAYING
 
     edited = await controller.edit_profile(saved.profile_id)
+    if plays_at == "later":
+        assert edited.preview is None
+        previewed = next_event(mass, lambda data: data.preview is not None)
+        player.state.playback_state = PlaybackState.PLAYING
+        mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+        edited = await previewed
 
-    assert edited.preview == DETAILED
+    assert edited.preview == variant
+    assert edited.result is not None
+    assert edited.result.selected == selected
 
 
 async def test_edit_opens_what_the_profile_plays_and_saves_it_in_place(
