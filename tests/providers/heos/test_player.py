@@ -538,6 +538,7 @@ async def test_inputs_of_the_device_are_marked_as_inputs() -> None:
 
     assert {x.name: x.is_input for x in protocol._attr_source_list} == {
         "Pandora": False,
+        "Spotify": False,
         "Line In 1": True,
         "Optical In 1": True,
         "Tuner": False,
@@ -605,6 +606,7 @@ async def test_the_inputs_of_the_other_devices_are_listed_as_their_inputs() -> N
     await protocol.build_source_list()
 
     assert [(x.id, x.name, x.is_input, x.owner_player_id) for x in protocol._attr_source_list] == [
+        (str(heos_const.MUSIC_SOURCE_SPOTIFY), "Spotify", False, None),
         (KITCHEN_LINE_IN, "Line In 1", True, None),
         (DEN_LINE_IN, "Line In 1", True, "2"),
         (f"{heos_const.INPUT_OPTICAL_IN_1}@2", "Optical In 1", True, "2"),
@@ -697,14 +699,16 @@ def _attached_to_a_player(protocol: HeosPlayer) -> Player:
     return player
 
 
-async def test_lost_stream_recovery_publishes_spotify_takeover() -> None:
+@pytest.mark.parametrize("spotify_listed", [False, True], ids=["unlisted", "listed"])
+async def test_lost_stream_recovery_publishes_spotify_takeover(spotify_listed: bool) -> None:
     """A Spotify takeover replaces the published MA queue and its media."""
     protocol = _kitchen_with_den()
     spotify = str(heos_const.MUSIC_SOURCE_SPOTIFY)
-    cast("Any", protocol.provider).music_source_list = [
-        PlayerSource(id=spotify, name="Spotify", can_play_pause=True)
-    ]
+    cast("Any", protocol.provider).music_source_list = (
+        [PlayerSource(id=spotify, name="Spotify", passive=True)] if spotify_listed else []
+    )
     await protocol.build_source_list()
+    assert sum(source.id == spotify for source in protocol._attr_source_list) == 1
     player = _attached_to_a_player(protocol)
     protocol._attr_active_source = protocol.protocol_id
     protocol._ma_controls_playback = True

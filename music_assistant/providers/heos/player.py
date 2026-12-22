@@ -211,6 +211,12 @@ class HeosPlayer(PlayerProtocol):
         """
         prov = cast("HeosPlayerProvider", self.provider)
         self._attr_source_list = prov.music_source_list[:]  # copy so we can modify
+        # Spotify Connect can play even when HEOS omits it from its music source list.
+        spotify_id = str(const.MUSIC_SOURCE_SPOTIFY)
+        if not any(source.id == spotify_id for source in self._attr_source_list):
+            self._attr_source_list.append(
+                PlayerSource(id=spotify_id, name="Spotify", passive=True, can_play_pause=True)
+            )
 
         for input_source in self._listed_inputs():
             own = str(input_source.source_id) == self.protocol_id
