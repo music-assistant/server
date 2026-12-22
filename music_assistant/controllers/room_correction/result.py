@@ -785,7 +785,9 @@ class Result(Measuring):
                 self._auto_preview = False
                 if running:
                     await self.end_preview()
-                self.preview = None
+                else:
+                    self.preview = None
+                    self._notify()
             raise
         if seq != self._preview_seq:
             return
@@ -793,8 +795,11 @@ class Result(Measuring):
         self.mass.streams.audio.set_room_correction_preview(
             self.player_id, RoomCorrectionPreview(stage, gain, stereo_only=len(self.channels) > 1)
         )
-        await self._follow_switch()
-        self._notify()
+        try:
+            await self._follow_switch()
+        finally:
+            # the preview is set, also when playback failed to follow
+            self._notify()
 
     async def _follow_switch(self) -> None:
         """Let playback follow a changed preview, which shows as switching until it is heard."""

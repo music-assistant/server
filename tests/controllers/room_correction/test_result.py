@@ -1771,6 +1771,47 @@ async def test_preview_that_fails_to_start_is_not_reported(
     assert session.snapshot().preview is None
 
 
+async def test_clients_hear_that_a_preview_they_saw_did_not_start(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An event sent while the filters are prepared is followed by one without the preview."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    previews: list[Any] = []
+    mass.subscribe(
+        lambda event: previews.append(event.data.preview),
+        EventType.ROOM_CORRECTION_SESSION_UPDATED,
+    )
+
+    async def _preview_stage(_key: Any) -> None:
+        session._notify()
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session, "_preview_stage", _preview_stage)
+
+    with pytest.raises(OSError, match="disk full"):
+        await controller.preview(session.session_id, PARAMETRIC)
+    await asyncio.sleep(0)
+
+    assert previews == [PARAMETRIC, None]
+
+
+async def test_clients_hear_of_a_preview_that_playback_failed_to_follow(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The preview is set for what plays next, so clients see it and can end it."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    follow = AsyncMock(side_effect=PlayerCommandFailed("no answer"))
+    monkeypatch.setattr(mass.config, "follow_dsp_change", follow)
+    shown = next_event(mass, lambda data: data.preview == PARAMETRIC)
+
+    with pytest.raises(PlayerCommandFailed):
+        await controller.preview(session.session_id, PARAMETRIC)
+
+    assert (await asyncio.wait_for(shown, 1)).preview == PARAMETRIC
+
+
 async def test_grouping_the_player_ends_the_preview_and_says_so(
     mass: MusicAssistant, controller: RoomCorrectionController, player: PlayerDouble
 ) -> None:
