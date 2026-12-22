@@ -1099,13 +1099,18 @@ async def test_an_album_that_starts_over_plays_at_its_loudness_once_that_is_know
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", [False, True], ids=["at the next track", "resumed first"])
 async def test_a_changed_target_loudness_applies_from_the_next_track_of_an_album(
-    harness: _Harness,
+    harness: _Harness, resumed: bool
 ) -> None:
     """The tracks after a change of the target share a gain that is chosen for the new one."""
     harness.album_loudness.return_value = None
     harness.queue = [harness.album_item() for _ in range(3)]
     applied = [await harness.stream_filters(harness.queue[0])]
+    if resumed:
+        # its stream details are used again, with the target as it is now
+        harness.queue[0].streamdetails.target_loudness = TARGET_LOUDNESS - 6
+        assert await harness.stream_filters(harness.queue[0]) == applied[0]
     for queue_item in harness.queue[1:]:
         queue_item.streamdetails.target_loudness = TARGET_LOUDNESS - 6
         applied.append(await harness.stream_filters(queue_item))

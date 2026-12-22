@@ -55,13 +55,15 @@ class GainCorrection:
 class ItemGain:
     """The volume normalization gain of an item, as a function of the position in it."""
 
-    def __init__(self, start_gain: float) -> None:
+    def __init__(self, start_gain: float, target_loudness: float | None = None) -> None:
         """
         Initialize the gain of an item.
 
         :param start_gain: Gain in dB from the first sample of the item.
+        :param target_loudness: The target loudness in LUFS the gain was chosen for.
         """
         self.start_gain = start_gain
+        self.target_loudness = target_loudness
         self.correction: GainCorrection | None = None
         # the one correction is installed
         self.corrected = False
@@ -230,7 +232,7 @@ class ItemGains:
         """
         key = id(streamdetails)
         if (gain := self._gains.get(key)) is None:
-            gain = self._gains[key] = ItemGain(start_gain)
+            gain = self._gains[key] = ItemGain(start_gain, streamdetails.target_loudness)
             weakref.finalize(streamdetails, self._gains.pop, key, None)
         return gain
 
