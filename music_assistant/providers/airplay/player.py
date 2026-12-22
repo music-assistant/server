@@ -744,16 +744,18 @@ class AirPlayPlayer(PlayerProtocol):
     async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
         """Return the problems the troubleshooter offers for a player playing through AirPlay."""
         problems = [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        silent_settings: dict[str, ConfigValueType] = {}
+        # which other mode works depends on the device, so the user picks it
+        if len(self.streaming_mode_options) > 1:
+            silent_settings[CONF_STREAMING_MODE] = None
         # the buffer depth applies to the AirPlay 2 route only
         if (
             self.protocol == StreamingProtocol.AIRPLAY2
             and (deeper_depth := self._deeper_buffer_depth) is not None
         ):
-            problems.append(
-                TroubleshootProblem(
-                    "silent_while_playing", settings={CONF_BUFFER_DEPTH: deeper_depth}
-                )
-            )
+            silent_settings[CONF_BUFFER_DEPTH] = deeper_depth
+        if silent_settings:
+            problems.append(TroubleshootProblem("silent_while_playing", settings=silent_settings))
         return problems
 
     async def run_setup_flow(self, session: SetupSession) -> None:
