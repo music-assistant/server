@@ -88,9 +88,7 @@ def _source_opens(episode: SingleItemRig, opens: Callable[[], Awaitable[None]]) 
 def _is_stream(resp: web.StreamResponse) -> bool:
     """Return whether a response is a stream without a length, which answers no part."""
     return (
-        resp.status == 200
-        and resp.content_length is None
-        and resp.headers["Accept-Ranges"] == "none"
+        resp.status == 200 and resp.content_length is None and "Accept-Ranges" not in resp.headers
     )
 
 

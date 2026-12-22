@@ -389,7 +389,7 @@ async def test_a_player_that_does_not_fetch_files_keeps_its_stream(rig: SingleIt
 
     assert resp.status == 200
     assert resp.content_length is None
-    assert resp.headers["Accept-Ranges"] == "none"
+    assert "Accept-Ranges" not in resp.headers
     assert resp.headers["contentFeatures.dlna.org"] == DLNA_CONTENT_FEATURES
     assert "Content-Range" not in resp.headers
 
@@ -1743,7 +1743,7 @@ async def test_a_track_that_plays_again_in_its_session_gets_no_file_with_its_old
 
     assert first.headers["Accept-Ranges"] == "bytes"
     assert again.content_length is None
-    assert again.headers["Accept-Ranges"] == "none"
+    assert "Accept-Ranges" not in again.headers
     assert not rig.ctrl.serves_as_file(rig.player, rig.queue_item, ContentType.WAV)
 
 
