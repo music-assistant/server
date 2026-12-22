@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 from aiohttp import ClientSession, web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from music_assistant_models.dsp import AudioChannel
 from music_assistant_models.enums import (
     ChannelLayout,
@@ -989,6 +989,34 @@ async def test_test_signal_looked_at_until_after_the_play_command_returned_is_st
             statuses.append(response.status)
 
     assert statuses == [200, 200, 404]
+
+
+async def test_a_player_that_closes_the_test_signal_early_is_no_error(
+    controller: RoomCorrectionController, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A connection lost while sending ends the response, and the player may ask again."""
+    signal = controller.publish_signal(
+        str(tmp_path / "signal.wav"),
+        AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=1),
+        ContentType.FLAC,
+    )
+    signal.playing = True
+
+    async def _encoded(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield b"signal"
+
+    monkeypatch.setattr(controller_module, "get_ffmpeg_stream", _encoded)
+    # what aiohttp raises when the connection breaks while it waits for the player to read
+    write = AsyncMock(side_effect=ConnectionError("Connection lost"))
+    monkeypatch.setattr(web.StreamResponse, "write", write)
+
+    response = await controller._serve_signal(
+        make_mocked_request("GET", f"{SIGNAL_ROUTE_PREFIX}/{signal.token}.flac")
+    )
+
+    assert response.status == 200
+    write.assert_awaited_once_with(b"signal")
+    assert signal.token in controller._signals
 
 
 async def test_failed_analysis_gives_the_player_back_before_the_session_ends(
