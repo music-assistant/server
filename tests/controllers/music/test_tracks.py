@@ -344,6 +344,64 @@ async def test_match_provider_without_isrc_lookup_searches(music: MusicControlle
     search.assert_awaited_once()
 
 
+def _searched_rain_track(version: str) -> Track:
+    """Return "Have You Ever Seen The Rain" by John Fogerty with the given version."""
+    track = create_track("iheartradio_1", "base", name="Have You Ever Seen The Rain")
+    track.version = version
+    track.artists[0].name = "John Fogerty"
+    return track
+
+
+async def test_match_provider_searches_again_with_the_version(music: MusicController) -> None:
+    """A song with a version that the plain search misses is searched once more with it."""
+    base_track = _searched_rain_track("John's Version")
+    found = create_track("spotify_1", "found", name="Have You Ever Seen The Rain")
+    found.version = "John's Version"
+    provider = _streaming_provider("spotify_1")
+    # the single named after the version only shows up when the version is searched for
+    search = AsyncMock(
+        side_effect=lambda query, *_args, **_kwargs: (
+            [found] if query.endswith("John's Version") else []
+        )
+    )
+
+    with (
+        patch.object(music.tracks, "search", search),
+        patch.object(music.tracks, "get_provider_item", AsyncMock(return_value=found)),
+    ):
+        mappings = await music.tracks.match_provider(base_track, provider, ref_albums=[])
+
+    assert mappings == list(found.provider_mappings)
+    assert [awaited.args[0] for awaited in search.await_args_list] == [
+        "John Fogerty - Have You Ever Seen The Rain",
+        "John Fogerty - Have You Ever Seen The Rain John's Version",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("version", "plain_search_finds_it"), [("", False), ("John's Version", True)]
+)
+async def test_match_provider_searches_with_the_version_only_when_needed(
+    music: MusicController, version: str, plain_search_finds_it: bool
+) -> None:
+    """No second search runs for a song without a version, or once the song was found."""
+    base_track = _searched_rain_track(version)
+    found = create_track("spotify_1", "found", name="Have You Ever Seen The Rain")
+    found.version = version
+    provider = _streaming_provider("spotify_1")
+    search = AsyncMock(return_value=[found] if plain_search_finds_it else [])
+
+    with (
+        patch.object(music.tracks, "search", search),
+        patch.object(music.tracks, "get_provider_item", AsyncMock(return_value=found)),
+    ):
+        await music.tracks.match_provider(base_track, provider, ref_albums=[])
+
+    search.assert_awaited_once_with(
+        "John Fogerty - Have You Ever Seen The Rain", "spotify", limit=MATCH_SEARCH_LIMIT
+    )
+
+
 @pytest.mark.parametrize(
     "error", [ProviderUnavailableError("down"), RetriesExhausted("rate limited"), TimeoutError()]
 )

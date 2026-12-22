@@ -1293,10 +1293,15 @@ class TracksController(MediaControllerBase[Track]):
             matches = await self._match_provider_by_isrc(
                 base_track, provider, strict, ref_albums, match_remasters
             )
-        for artist in base_track.artists:
+        search_strings = [f"{artist.name} - {base_track.name}" for artist in base_track.artists]
+        if base_track.version and base_track.artists:
+            # a release named after its version can be missing from a search without it
+            search_strings.append(
+                f"{base_track.artists[0].name} - {base_track.name} {base_track.version}"
+            )
+        for search_str in search_strings:
             if matches:
                 break
-            search_str = f"{artist.name} - {base_track.name}"
             search_result = await self.search(search_str, provider.domain, limit=MATCH_SEARCH_LIMIT)
             for search_result_item in search_result:
                 if not search_result_item.available:
