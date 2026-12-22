@@ -13,7 +13,7 @@ The Sonos provider plays to speakers on the S2 firmware over their local API (`a
 | `STREAM_ITEM` | a lossless stream that is no queue item: a selected live source, or the stream of a universal group the speaker is a member of | `/sonos_queue/<speaker id>/v2.3/` |
 | `STREAM_URL` | a compressed stream without an end, over the speaker's stream URL | none |
 
-An announcement is a cloud queue of one item under `/sonos_queue/<speaker id>/v2.3/`.
+An announcement plays as an audio clip (`play_announcement`). One that comes in through `play_media` instead is a cloud queue of one item under `/sonos_queue/<speaker id>/v2.3/`.
 
 ## Addressing
 
@@ -24,7 +24,7 @@ A queue is read under `/sonos_queue/<queue id>/<tag>/v2.3/<endpoint>`. The tag (
 * It does not name a speaker: a sync group's hand-over moves that state to another speaker, while the speakers of the group keep reading the path their leader was loaded with.
 * It is not the queue alone: two speakers must never read one state. A speaker that dropped off the network keeps what it loaded, because its stop never reached it. On a path that named only the queue, its reads would reach the speaker that plays the queue now, and it would play that session too.
 
-A speaker mints its tag at its first cloud load and keeps it through whatever it plays or stops next: a reload, another queue, a stream, a stop, an announcement. A speaker reads the window of what it plays until it accepts its next load, and an empty window served in that gap stops what it plays, so the path it reads keeps answering across a load. The tag goes with the cloud queue state to the speaker a hand-over moves it to. It is retired when another speaker loads the same queue (`_retire_other_holders`): the requests of the speaker that missed its stop are refused from then on, and it can no longer hand the queue over.
+A speaker mints its tag at its first cloud load and keeps it through whatever it plays or stops next: a reload, another queue, a stream, a stop, an announcement. A speaker reads the window of what it plays until it accepts its next load, and an empty window served in that gap stops what it plays, so the path it reads keeps answering across a load. The tag goes with the cloud queue state to the speaker a hand-over moves it to. It is retired when another speaker loads the same queue (`_retire_other_holders`): the path of the speaker that missed its stop gets 501 from then on, and that speaker no longer counts as rendering a group's queue, which `can_hand_over_session` and `_sync_group_plays_on` ask before a hand-over. The rest of what it loaded stays as it was.
 
 The queue in the path is the one the speaker was loaded with. Only the tag decides which speaker answers.
 
@@ -32,7 +32,7 @@ A path without a tag, `/sonos_queue/<speaker id>/v2.3/<endpoint>`, names the spe
 
 ### Stream URLs
 
-The renderer slot of a stream URL (`/single/<session>/<queue>/…/<renderer>.<fmt>`, `/flow/…`) names the queue for an item of a queue, and the speaker for anything else: a selected live source, the stream of a universal group, an announcement, a stream item. The stream server resolves a queue id at every request to what renders for the queue's player at that moment (`PlayerController.get_output_protocol`): the leader of a sync group, also after a change of leader, or the group that plays a member's queue.
+The renderer slot of a stream URL (`/single/<session>/<queue>/…/<renderer>.<fmt>`, `/flow/…`) names the queue for an item of the speaker's own queue or of a group player's queue (`_renderer_id_for`). The stream server resolves that queue id at every request as it resolves the id of the queue's player (`PlayerController.get_output_protocol`): for a sync group, its leader at that moment, also after a change of leader. An item of a member's queue that the speaker plays for its group names the speaker, so it stays with the speaker also once that member left the group; so does a selected live source (`/source/…`). The stream of a universal group and an announcement have URLs of their own, without a renderer slot.
 
 ## The state of a cloud queue
 
@@ -47,11 +47,11 @@ The renderer slot of a stream URL (`/single/<session>/<queue>/…/<renderer>.<fm
 | `_served_bindings` | what was served for each item id the speaker fetched | move |
 | `_renders_group_queue` | whether, at its load, the queue was a sync group's whose stream the speaker renders as its leader | moves |
 
-`_forget_queue` lets go of the queue (a stop, an eviction, a selected source, a stream) and keeps the tag.
+`_forget_queue` lets go of the queue (a stop, an eviction, a selected source, a stream URL, a stream item) and keeps the tag.
 
 ## Replies
 
-* A path with a tag is answered by the speaker that holds the tag, from what it holds now. One that let its queue go answers as a speaker that holds nothing: an empty window with both ends flagged, its version, the context `mass:unknown`, and 204 for a report.
+* A path with a tag is answered by the speaker that holds the tag, from what it holds now. A stream item or an announcement it plays is a window of that one item. One that holds nothing (after a stop, an eviction, a selected source or a stream URL) answers with an empty window with both ends flagged, its version, the context `mass:unknown`, and 204 for a report.
 * A path without a tag is answered by the speaker with that id.
 * A path that no speaker answers gets 501: a tag from before a server restart, a retired tag, an id that is no speaker's.
 

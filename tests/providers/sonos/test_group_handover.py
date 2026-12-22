@@ -18,7 +18,7 @@ from aiosonos.const import EventType as SonosEventType
 from aiosonos.exceptions import CommandTimeout, ConnectionClosed
 from aiosonos.group import SonosGroup as AiosonosGroup
 from aiosonos.player import SonosPlayer as AiosonosPlayer
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerType
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.queue_item import QueueItem
 
@@ -196,7 +196,9 @@ class _Household:
         # the sync group whose queue plays, which follows any speaker its session moves to
         self.sync_group = MagicMock()
         self.sync_group.on_session_moved = AsyncMock(return_value=True)
-        group_player = MagicMock(player_id=QUEUE_ID, own_protocol=self.sync_group)
+        group_player = MagicMock(
+            player_id=QUEUE_ID, own_protocol=self.sync_group, type=PlayerType.GROUP
+        )
         self.mass.players.get_player.side_effect = {QUEUE_ID: group_player}.get
         self.mass.players.get_player_lock.side_effect = self._lock
         # the players whose playback lock was taken, in order
@@ -1227,11 +1229,19 @@ async def test_a_group_renders_through_its_own_leader_while_the_member_is_read_b
 ) -> None:
     """Test the stream of the group goes to the leader the group names, until it follows."""
     group = _real_sync_group(home, KITCHEN, BATHROOM, STUDY)
+    # the stream server of the group, which knows the group's queue by the id the speakers use
+    group.mass.player_queues._bind_queue_id(cast("Player", group.player).player_id, QUEUE_ID)
+    get_output_protocol = group.mass.players.get_output_protocol
+    # the stream url the speakers fetch the group's music with names who renders it
+    stream_url = (await home.window(home.queue_path))["items"][0]["track"]["mediaUrl"]
+    renderer_id = stream_url.split("/")[0]
+    assert renderer_id == QUEUE_ID
+    assert get_output_protocol(renderer_id) is home.kitchen
     rendering: list[object] = []
     read_back = SonosPlayer._read_moved_group
 
     async def _read_moved_group(speaker: SonosPlayer, *args: Any, **kwargs: Any) -> None:
-        rendering.append(group.resolve_output_protocol())
+        rendering.append(get_output_protocol(renderer_id))
         await read_back(speaker, *args, **kwargs)
 
     monkeypatch.setattr(SonosPlayer, "_read_moved_group", _read_moved_group)
@@ -1244,7 +1254,7 @@ async def test_a_group_renders_through_its_own_leader_while_the_member_is_read_b
     await home.settle()
 
     assert rendering == [home.speakers[renders]]
-    assert group.resolve_output_protocol() is home.bathroom
+    assert get_output_protocol(renderer_id) is home.bathroom
 
 
 async def test_a_dynamic_group_keeps_up_with_speakers_regrouped_in_the_sonos_app(
@@ -1592,12 +1602,21 @@ async def test_a_new_load_ends_what_is_kept_of_the_take_over(home: _Household) -
 
 async def test_the_old_leader_plays_something_else_next_to_the_group(home: _Household) -> None:
     """Test a new play on the old leader is served under its own path, the group's untouched."""
+    # the speakers a load looks through for another holder of its queue
+    speakers = list(home.speakers.values())
+    for speaker in speakers:
+        cast("MagicMock", speaker.provider).protocols = speakers
     item_id = f"track0@{GENERATION}"
     group_window = await home.window(home.queue_path, item_id)
     await _step_out(home)
     await home.settle()
     group = cast("MagicMock", home.kitchen.group_controller)
     _loads_into_a_session(group)
+    # the queue of Kitchen's own player
+    home.mass.players.get_player.side_effect = {
+        QUEUE_ID: home.mass.players.get_player(QUEUE_ID),
+        KITCHEN_QUEUE: home.kitchen.player,
+    }.get
 
     await home.kitchen.play_media(
         PlayerMedia(

@@ -2586,7 +2586,7 @@ class SonosPlayer(PlayerProtocol):
     def _retire_other_holders(self, queue_id: str) -> None:
         """Retire the cloud queue path of every other speaker that still holds the given queue."""
         # a speaker that dropped off the network could not be stopped, and still holds the queue:
-        # its requests are refused from now on, and it can no longer hand the queue over
+        # its path is refused from now on, and it fails the checks before a group's hand-over
         for speaker in self.provider.protocols:
             if (
                 isinstance(speaker, SonosPlayer)
@@ -2598,10 +2598,17 @@ class SonosPlayer(PlayerProtocol):
 
     def _renderer_id_for(self, media: PlayerMedia) -> str:
         """Return the id the stream urls of media name as their renderer."""
-        # an item of a queue is asked for under the queue, which the stream server resolves to
-        # what renders for the queue's player at the moment of each request
+        # an item of the speaker's own queue or of a group's queue is asked for under the queue,
+        # which resolves as its player does, so a group's stream follows a change of its leader.
+        # A member's queue played through this speaker stays with it, also once the member left
         if media.source_id and media.queue_item_id:
-            return media.source_id
+            queue_player = self.mass.players.get_player(
+                self.mass.player_queues.player_id_for(media.source_id)
+            )
+            if queue_player is not None and (
+                queue_player is self.player or queue_player.type == PlayerType.GROUP
+            ):
+                return media.source_id
         return self.protocol_id
 
     def _forget_queue(self) -> None:

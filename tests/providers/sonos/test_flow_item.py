@@ -214,7 +214,7 @@ async def test_a_new_load_gives_the_stream_a_new_item_and_session(
     body = await _read_window(player, "load")
     assert [x["id"] for x in body["items"]] == [new_id]
     assert body["items"][0]["track"]["mediaUrl"] == (
-        f"{BASE_URL}/flow/session-3/{QUEUE_ID}/item1/{QUEUE_ID}.flac/index.m3u8"
+        f"{BASE_URL}/flow/session-3/{QUEUE_ID}/item1/sonos_player.flac/index.m3u8"
     )
 
 

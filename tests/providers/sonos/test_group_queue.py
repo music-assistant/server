@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiosonos.api.models import PlayBackState as SonosPlayBackState
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, PlayerType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.models.player import Player
@@ -34,9 +34,9 @@ GROUP_PATH = f"{QUEUE_ID}/{LEADER_TAG}"
 ENDPOINTS = ("itemWindow", "version", "context", "timePlayed")
 
 
-def _player_of(protocol: PlayerProtocol) -> MagicMock:
-    """Return a player whose audio the given protocol renders."""
-    player = MagicMock(spec=Player)
+def _player_of(protocol: PlayerProtocol, player_type: PlayerType = PlayerType.PLAYER) -> MagicMock:
+    """Return a player of the given type whose audio the given protocol renders."""
+    player = MagicMock(spec=Player, type=player_type)
     player.resolve_output_protocol.return_value = protocol
     return player
 
@@ -122,7 +122,7 @@ async def _lead_the_group(speaker: SonosPlayer, players: dict[str, MagicMock]) -
 
     :return: The url of the cloud queue it loaded.
     """
-    players[QUEUE_ID] = _player_of(_protocol_rendered_by(speaker))
+    players[QUEUE_ID] = _player_of(_protocol_rendered_by(speaker), PlayerType.GROUP)
 
     cloud_queue_url, stream_urls = await _load(speaker, _queue_media())
 
@@ -147,7 +147,7 @@ async def test_the_streams_of_a_sync_group_are_asked_for_under_its_queue() -> No
     queues = cast("_FakeQueues", speaker.mass.player_queues)
     use_queue_id_binding(queues)
     queue_id = queues.queue_id = bind_queue_id(queues, GROUP_PLAYER_ID)
-    players[GROUP_PLAYER_ID] = _player_of(_protocol_rendered_by(speaker))
+    players[GROUP_PLAYER_ID] = _player_of(_protocol_rendered_by(speaker), PlayerType.GROUP)
 
     cloud_queue_url, stream_urls = await _load(speaker, _queue_media(queue_id))
     flow_media = await speaker._flow_item_media(_queue_media(queue_id))
@@ -159,21 +159,39 @@ async def test_the_streams_of_a_sync_group_are_asked_for_under_its_queue() -> No
 
 
 @pytest.mark.parametrize(
-    "owner",
-    ["own queue", "universal group", "sync group led over airplay", "unknown player"],
+    ("owner", "renderer_id"),
+    [
+        ("own queue", QUEUE_ID),
+        ("universal group", QUEUE_ID),
+        ("sync group led over airplay", QUEUE_ID),
+        ("another player", "sonos_player"),
+        ("unknown player", "sonos_player"),
+    ],
 )
-async def test_any_other_queue_is_no_group_the_speaker_renders(owner: str) -> None:
-    """Test a queue that is no sync group's this speaker renders is loaded under the queue too."""
+async def test_any_other_queue_is_no_group_the_speaker_renders(
+    owner: str, renderer_id: str
+) -> None:
+    """
+    Test a queue that is no sync group's this speaker renders is loaded under the queue too.
+
+    Its streams are asked for under the queue for the speaker's own queue or a group's, and
+    under the speaker for any other.
+    """
     speaker, players = _make_speaker()
     await _lead_the_group(speaker, players)
     tag = speaker.cloud_queue_path_tag
     if owner == "own queue":
         # also what a group made by hand plays: the queue of the speaker that leads it
-        players[QUEUE_ID] = _player_of(speaker)
+        speaker._player = players[QUEUE_ID] = _player_of(speaker)
     elif owner == "universal group":
-        players[QUEUE_ID] = _player_of(_protocol_rendered_by(None))
+        players[QUEUE_ID] = _player_of(_protocol_rendered_by(None), PlayerType.GROUP)
     elif owner == "sync group led over airplay":
-        players[QUEUE_ID] = _player_of(_protocol_rendered_by(MagicMock(spec=PlayerProtocol)))
+        players[QUEUE_ID] = _player_of(
+            _protocol_rendered_by(MagicMock(spec=PlayerProtocol)), PlayerType.GROUP
+        )
+    elif owner == "another player":
+        # a member's queue its group plays through this speaker
+        players[QUEUE_ID] = _player_of(MagicMock(spec=PlayerProtocol))
     else:
         del players[QUEUE_ID]
 
@@ -181,7 +199,7 @@ async def test_any_other_queue_is_no_group_the_speaker_renders(owner: str) -> No
 
     assert cloud_queue_url == _queue_url(speaker)
     assert speaker.cloud_queue_path_tag == tag
-    assert stream_urls == [f"{QUEUE_ID}/{i}" for i in range(3)]
+    assert stream_urls == [f"{renderer_id}/{i}" for i in range(3)]
     assert speaker._renders_group_queue is False
 
 
@@ -313,7 +331,12 @@ async def test_a_position_report_under_the_group_path_reaches_the_queue(
 async def test_a_load_retires_the_path_of_a_speaker_that_missed_its_stop(
     monkeypatch: pytest.MonkeyPatch, queue: str
 ) -> None:
-    """Test only the speaker that loaded a queue last answers for it and can hand its group over."""
+    """
+    Test a load refuses the path of a speaker that missed its stop.
+
+    That speaker's path gets 501 on every endpoint, and it fails both checks before a group's
+    hand-over.
+    """
     lost, lost_players = _make_speaker()
     leader, players = _make_speaker()
     leader._protocol_id = "sonos_leader"
