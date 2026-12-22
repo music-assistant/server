@@ -99,6 +99,62 @@ SEEK_ARRIVAL_MARGIN = 5
 SEEK_ARRIVAL_TIMEOUT = 10
 
 
+def _flow_item_stream_duration(
+    queue_item: QueueItem | None, play_log_entry: PlayLogEntry | None = None
+) -> float | None:
+    """
+    Return the stream-time length of a queue item in the flow stream.
+
+    :param queue_item: The queue item to measure.
+    :param play_log_entry: The flow log entry of that item, for its recorded seek position.
+    """
+    if queue_item is None:
+        return None
+    duration = queue_item.duration or (
+        queue_item.streamdetails.duration if queue_item.streamdetails else None
+    )
+    if not duration:
+        return None
+    if play_log_entry is not None and play_log_entry.seek_position is not None:
+        seek_position = float(play_log_entry.seek_position)
+    elif queue_item.streamdetails is not None:
+        seek_position = float(queue_item.streamdetails.seek_position or 0)
+    else:
+        seek_position = 0.0
+    remaining = max(0.0, float(duration) - seek_position)
+    speed = get_playback_speed(queue_item)
+    return remaining / speed if speed > 0 else remaining
+
+
+def _flow_position_after_entry(
+    queue_items: list[QueueItem], entry_index: int | None, overflow: float
+) -> tuple[int, float] | None:
+    """
+    Return the queue position the elapsed time beyond a flow log entry falls in.
+
+    :param queue_items: The queue's items.
+    :param entry_index: The queue index of the entry.
+    :param overflow: The stream-time elapsed beyond that entry's length.
+    """
+    if entry_index is None:
+        return None
+    index = entry_index + 1
+    while index < len(queue_items):
+        queue_item = queue_items[index]
+        stream_duration = _flow_item_stream_duration(queue_item)
+        if stream_duration is None:
+            return None
+        speed = get_playback_speed(queue_item)
+        if overflow <= stream_duration or index == len(queue_items) - 1:
+            elapsed_time = overflow * speed
+            if queue_item.duration:
+                elapsed_time = min(elapsed_time, float(queue_item.duration))
+            return index, elapsed_time
+        overflow -= stream_duration
+        index += 1
+    return None
+
+
 class PlaybackTrackerMixin(_PlayerQueuesBase):
     """Reconcile a queue's state against its player and drive playback-progress reporting."""
 
@@ -537,6 +593,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         playing_entry: PlayLogEntry | None = None
         flow_log = queue_data.flow_mode_stream_log
         for log_index, play_log_entry in enumerate(flow_log):
+            tail_duration: float | None = None
             # seconds_streamed is bytes-derived stream-time, so the boundary check
             # doesn't need a speed factor. Normally only the still-streaming tail entry
             # has seconds_streamed=None (we'll break inside it before the sentinel
@@ -561,7 +618,16 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 else:
                     entry_stream_duration = 0
             else:
-                entry_stream_duration = 3600 * 24 * 7
+                # The still-streaming tail has no streamed length yet. Its item's duration
+                # gives the expected stream length, so an unfinished tail cannot pin the
+                # queue and let elapsed time run past the item's duration.
+                tail_duration = _flow_item_stream_duration(
+                    self.get_item(queue.queue_id, play_log_entry.queue_item_id),
+                    play_log_entry,
+                )
+                entry_stream_duration = (
+                    tail_duration if tail_duration is not None else 3600 * 24 * 7
+                )
             # a player can run past the end of a fully streamed flow before it reports idle,
             # that position stays at the end of the last entry
             if elapsed_time_queue_total > (entry_stream_duration + played_time) and log_index < (
@@ -576,6 +642,23 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 playing_entry = play_log_entry
                 queue_index = self.index_by_id(queue.queue_id, play_log_entry.queue_item_id)
                 queue_item = self.get_item(queue.queue_id, queue_index)
+                overflow = elapsed_time_queue_total - played_time - entry_stream_duration
+                if (
+                    log_index == len(flow_log) - 1
+                    and tail_duration is not None
+                    and overflow > 0
+                    and (
+                        advanced := _flow_position_after_entry(
+                            queue_data.items, queue_index, overflow
+                        )
+                    )
+                    is not None
+                ):
+                    # The flow log has no entry for what plays after the tail; the player
+                    # reports further on than the tail item lasts. Follow the queue items
+                    # that follow it, so a stale tail does not hold the queue on one track.
+                    queue_index, track_time = advanced
+                    break
                 if queue_item and queue_item.streamdetails:
                     track_sec_skipped = queue_item.streamdetails.seek_position
                 else:

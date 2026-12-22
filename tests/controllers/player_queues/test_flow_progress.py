@@ -13,13 +13,17 @@ from music_assistant.controllers.player_queues.playback_tracker import PlaybackT
 QUEUE_ID = "queue-1"
 
 
-def _queue_item(item_id: str, seconds_streamed: float | None) -> SimpleNamespace:
+def _queue_item(
+    item_id: str, seconds_streamed: float | None, duration: float | None = None
+) -> SimpleNamespace:
     """Create a minimal queue item with stream bookkeeping."""
     return SimpleNamespace(
         queue_item_id=item_id,
+        duration=duration,
         streamdetails=SimpleNamespace(
             seconds_streamed=seconds_streamed,
             seek_position=0,
+            duration=duration,
         ),
         extra_attributes={},
     )
@@ -34,7 +38,7 @@ def _flow_progress(
     queue = SimpleNamespace(queue_id=QUEUE_ID, current_index=0, elapsed_time=0)
     tracker = MagicMock()
     tracker._queue_data = {
-        QUEUE_ID: SimpleNamespace(flow_mode_stream_log=log),
+        QUEUE_ID: SimpleNamespace(flow_mode_stream_log=log, items=items),
     }
     tracker.index_by_id.side_effect = lambda _queue_id, item_id: next(
         (index for index, item in enumerate(items) if item.queue_item_id == item_id),
@@ -90,3 +94,18 @@ def test_flow_progress_keeps_unfinished_tail_as_active_entry() -> None:
 
     assert index == 0
     assert elapsed == 25.0
+
+
+def test_flow_progress_advances_past_exhausted_unfinished_tail() -> None:
+    """An unfinished tail the player has passed cannot hold the queue on its track."""
+    items = [
+        _queue_item("track-1", None, 200.0),
+        _queue_item("track-2", None, 100.0),
+        _queue_item("track-3", None, 90.0),
+    ]
+    log = [PlayLogEntry(queue_item_id="track-1", seconds_streamed=None)]
+
+    index, elapsed = _flow_progress(250.0, log, items)
+
+    assert index == 1
+    assert elapsed == 50.0
