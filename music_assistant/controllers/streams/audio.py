@@ -67,6 +67,8 @@ from music_assistant_models.media_items import Album, AudioFormat, ItemMapping, 
 from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.constants import (
+    CHANNEL_ORDER_FLAC,
+    CONF_CHANNEL_ORDER,
     CONF_CROSSOVER_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
@@ -214,6 +216,7 @@ from music_assistant.helpers.playlists import (
 from music_assistant.helpers.process import descriptor_path
 from music_assistant.helpers.provider_access import exact_provider, playback_sources
 from music_assistant.helpers.surround import (
+    channel_order_filter,
     codec_channel_count,
     protocol_channel_count,
     stream_channels,
@@ -1642,6 +1645,16 @@ class StreamsAudio:
                 filter_params.append(f"pan=mono|c0={channel_mix}")
             else:
                 filter_params.append(f"pan=stereo|c0={channel_mix}|c1={channel_mix}")
+        order_changes_audio = False
+        # the device order is the wiring of one player. A speaker of a combined set
+        # already plays its own channel, so it is not reordered again.
+        if channel is None and input_format.channels > 2:
+            order = self.mass.config.get_protocol_value(
+                protocol_id, CONF_CHANNEL_ORDER, CHANNEL_ORDER_FLAC
+            )
+            if order_filter := channel_order_filter(input_format.channels, order):
+                filter_params.append(order_filter)
+                order_changes_audio = True
         splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
         if splits_bass:
             filter_params.extend(
@@ -1671,10 +1684,13 @@ class StreamsAudio:
             output_details=output_details,
             # the crossover is no filter of the user, so it is not listed with those. It
             # counts for every speaker of the player, also for one it leaves as it is
-            alters_audio=splits_bass
-            and any(
-                self._get_crossover_params(protocol_id, input_format, subwoofer=subwoofer)
-                for subwoofer in (True, False)
+            alters_audio=order_changes_audio
+            or (
+                splits_bass
+                and any(
+                    self._get_crossover_params(protocol_id, input_format, subwoofer=subwoofer)
+                    for subwoofer in (True, False)
+                )
             ),
             input_format=input_format,
             handoff_format=handoff_format,

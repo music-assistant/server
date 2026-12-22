@@ -39,6 +39,7 @@ from music_assistant.constants import (
     CONF_ENTRY_ANNOUNCE_VOLUME_MIN,
     CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
     CONF_ENTRY_AUTO_PLAY,
+    CONF_ENTRY_CHANNEL_ORDER,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_ENABLE_ICY_METADATA,
     CONF_ENTRY_IDLE_POWER_OFF,
@@ -101,7 +102,11 @@ from music_assistant.controllers.config.helpers import (
 from music_assistant.helpers.action_result import without_insecure_open_url
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS, PLAYBACK_TARGET_TYPES
-from music_assistant.helpers.surround import offered_channel_counts
+from music_assistant.helpers.surround import (
+    channel_tone_entries,
+    offered_channel_counts,
+    output_channel_count,
+)
 from music_assistant.helpers.util import validate_announcement_chime_url
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import OWN_PROTOCOL_ROLES, get_device_name
@@ -1341,6 +1346,17 @@ class PlayerConfigMixin:
                         for entry in default_entries
                     ]
                     default_entries.append(surround_output_config_entry(wide))
+                    default_entries.append(CONF_ENTRY_CHANNEL_ORDER)
+                    # the play buttons sound one channel after the saved order, so a
+                    # speaker that answers the wrong name is the order to change
+                    if player.provider.domain == "sendspin":
+                        played = output_channel_count(
+                            self.get_protocol_value(
+                                player.protocol_id, CONF_SURROUND_OUTPUT, SURROUND_OFF
+                            ),
+                            offered_channel_counts(player.playable_formats),
+                        )
+                        default_entries.extend(channel_tone_entries(played))
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
             default_entries.append(_create_playback_method_config_entry(player))

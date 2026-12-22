@@ -1530,7 +1530,9 @@ class SendspinPlaybackSession:
             sample_rate = await self._later_item_sample_rate(streamdetails)
             if sample_rate == self._pcm_format.sample_rate:
                 return
-            pcm_format, sendspin_pcm_format = _session_pcm_formats(sample_rate)
+            pcm_format, sendspin_pcm_format = _session_pcm_formats(
+                sample_rate, self._pcm_format.channels
+            )
             # the member DSP processes run at one rate, so they play out and restart at the new one
             # and a join catch-up promoted while they drain gets its EOF too
             self._producer_eof_sent = True
@@ -2593,7 +2595,12 @@ class SendspinPlaybackSession:
             arriving_audio_format(streamdetails).sample_rate if streamdetails else 0,
             member_rates,
         )
-        return _session_pcm_formats(sample_rate)
+        from .player import SendspinPlayer  # noqa: PLC0415 - player.py imports this module
+
+        channels = 2
+        if isinstance(self.player, SendspinPlayer):
+            channels = self.player.surround_session_channels()
+        return _session_pcm_formats(sample_rate, channels)
 
     async def _later_item_sample_rate(self, streamdetails: StreamDetails) -> int:
         """
@@ -3438,22 +3445,30 @@ def _players_output_delays_us(clients: Iterable[SendspinClient]) -> list[int]:
     ]
 
 
-def _session_pcm_formats(sample_rate: int) -> tuple[AudioFormat, SendspinAudioFormat]:
+def _session_pcm_formats(
+    sample_rate: int, channels: int = 2
+) -> tuple[AudioFormat, SendspinAudioFormat]:
     """
     Return the session PCM format (MA-side + wire) at a sample rate.
 
+    The channel count stays for the whole session. A later item keeps the count
+    the session opened with, so a stereo track that follows a surround track is
+    widened instead of changing the stream.
+
     :param sample_rate: The sample rate of the session.
+    :param channels: The channel count of the session. Stereo unless the player
+        plays a surround layout.
     """
     pcm_format = AudioFormat(
         content_type=ContentType.PCM_F32LE,
         sample_rate=sample_rate,
         bit_depth=32,
-        channels=2,
+        channels=channels,
     )
     sendspin_pcm_format = SendspinAudioFormat(
         sample_rate=sample_rate,
         bit_depth=32,
-        channels=2,
+        channels=channels,
         sample_type="float",
     )
     return pcm_format, sendspin_pcm_format

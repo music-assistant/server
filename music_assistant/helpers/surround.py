@@ -4,17 +4,23 @@ Channel layouts for a player that plays more than stereo.
 A stream is stereo, 4.0, 5.1 or 7.1. Six channels are 5.1 and eight are 7.1,
 which is the layout FFmpeg uses for raw audio of that width. Four channels are
 quad: front left, front right, back left, back right. The order inside the
-server is the FLAC and WAVE order.
+server is the FLAC and WAVE order. A player setting can put that order into
+the order of an ALSA surround device as the last step before the audio leaves.
 """
 
 from __future__ import annotations
 
+import math
+import random
 from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
+from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import (
+    CHANNEL_ORDER_ALSA,
     CONF_SURROUND_OUTPUT,
     SURROUND_OFF,
 )
@@ -45,6 +51,14 @@ FLAC_CHANNEL_NAMES: dict[int, tuple[str, ...]] = {
     QUAD_CHANNELS: ("FL", "FR", "BL", "BR"),
     SURROUND_51_CHANNELS: ("FL", "FR", "FC", "LFE", "BL", "BR"),
     SURROUND_71_CHANNELS: ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"),
+}
+
+# For each ALSA wire position, the FLAC index that belongs there.
+# ALSA surround51 is front left, front right, rear left, rear right, centre, LFE.
+# ALSA surround71 adds side left and side right after those.
+ALSA_SOURCE_INDEX: dict[int, tuple[int, ...]] = {
+    SURROUND_51_CHANNELS: (0, 1, 4, 5, 2, 3),
+    SURROUND_71_CHANNELS: (0, 1, 4, 5, 2, 3, 6, 7),
 }
 
 
@@ -187,6 +201,25 @@ def conform_filter(input_channels: int, output_channels: int) -> str | None:
     return f"aresample=ochl={layout}:rematrix_maxval=1"
 
 
+def channel_order_filter(channels: int, order: str) -> str | None:
+    """
+    Return the pan that puts FLAC order into a device order, or None for FLAC order.
+
+    The pan names output positions, not a layout. A layout name would put the
+    channels back into FLAC order as FFmpeg writes them.
+
+    :param channels: The channel count of the stream.
+    :param order: The stored channel order value.
+    """
+    if order != CHANNEL_ORDER_ALSA:
+        return None
+    sources = ALSA_SOURCE_INDEX.get(channels)
+    if sources is None:
+        return None
+    parts = [f"c{index}=c{source}" for index, source in enumerate(sources)]
+    return f"pan={channels}c|" + "|".join(parts)
+
+
 def wide_preamp_pan(channels: int, gains: dict[str, str]) -> str | None:
     """
     Return a pan that applies front-pair gains and leaves every other channel as it is.
@@ -200,6 +233,160 @@ def wide_preamp_pan(channels: int, gains: dict[str, str]) -> str | None:
         return None
     parts = [f"{name}={gains.get(name, name)}" for name in names]
     return f"pan={layout}|" + "|".join(parts)
+
+
+# A locating burst, not a steady sine: a room null hides a sine, and an onset
+# is what the ear places. The subwoofer can only reproduce the low band.
+TONE_SECONDS = 2.0
+TONE_AMPLITUDE = 0.2
+TONE_BURST_ON = 0.14
+TONE_BURST_OFF = 0.10
+TONE_FADE = 0.004
+TONE_NOISE_LOW = 300.0
+TONE_NOISE_HIGH = 3500.0
+TONE_LFE_HZ = 60.0
+PLAY_CHANNEL_TONE_PREFIX = "play_channel_tone_"
+
+TONE_LABELS: dict[str, str] = {
+    "FL": "front left",
+    "FR": "front right",
+    "FC": "centre",
+    "LFE": "subwoofer",
+    "BL": "back left",
+    "BR": "back right",
+    "SL": "side left",
+    "SR": "side right",
+}
+
+
+def mapped_wire_index(channels: int, flac_index: int, order: str) -> int:
+    """
+    Return the output position a FLAC channel is written to for a channel order.
+
+    FLAC order leaves the index alone. ALSA order is the same permutation the
+    output pan applies, so a tone played here sounds where that channel sounds
+    during playback. Quad has no ALSA permutation.
+
+    :param channels: The channel count of the layout.
+    :param flac_index: The index of the channel in FLAC order.
+    :param order: The stored channel order value.
+    """
+    sources = ALSA_SOURCE_INDEX.get(channels) if order == CHANNEL_ORDER_ALSA else None
+    if sources is None:
+        return flac_index
+    return sources.index(flac_index)
+
+
+def channel_tone_entries(channels: int) -> list[ConfigEntry]:
+    """
+    Return a play button for each channel of a surround layout.
+
+    Two channels, and any width this server does not name, get no buttons.
+    The buttons stay disabled while surround output is off.
+
+    :param channels: The channel count the player is set to play.
+    """
+    names = FLAC_CHANNEL_NAMES.get(channels)
+    if not names:
+        return []
+    return [
+        ConfigEntry(
+            key=f"{PLAY_CHANNEL_TONE_PREFIX}{name}",
+            type=ConfigEntryType.ACTION,
+            action=f"{PLAY_CHANNEL_TONE_PREFIX}{name}",
+            category="protocol_generic",
+            depends_on=CONF_SURROUND_OUTPUT,
+            depends_on_value_not=SURROUND_OFF,
+            required=False,
+        )
+        for name in names
+    ]
+
+
+def tone_pcm(
+    channels: int,
+    position: int,
+    sample_rate: int,
+    sample_bytes: int,
+    *,
+    bass: bool = False,
+    seconds: float = TONE_SECONDS,
+    amplitude: float = TONE_AMPLITUDE,
+) -> bytes:
+    """
+    Return interleaved PCM with a locating sound on one output and silence elsewhere.
+
+    A full-range speaker plays short bursts of noise from 300 Hz to 3.5 kHz.
+    Each burst ends in a gap, so the ear has an onset to place. The subwoofer
+    plays the same bursts as a 60 Hz sine, which is the band that channel can
+    reproduce.
+
+    :param channels: The channel count of the PCM.
+    :param position: The output position that sounds, counting from zero.
+    :param sample_rate: Samples per second.
+    :param sample_bytes: Bytes per sample, 2, 3 or 4.
+    :param bass: Play the subwoofer burst instead of the noise burst.
+    :param seconds: Length of the tone.
+    :param amplitude: Peak level as a fraction of full scale.
+    """
+    if position < 0 or position >= channels:
+        msg = "tone position is outside the layout"
+        raise ValueError(msg)
+    frames = int(sample_rate * seconds)
+    on = max(int(sample_rate * TONE_BURST_ON), 1)
+    off = max(int(sample_rate * TONE_BURST_OFF), 1)
+    fade = int(sample_rate * TONE_FADE)
+    cycle = on + off
+    peak = int((2 ** (sample_bytes * 8 - 1) - 1) * amplitude)
+    burst = _bass_burst(on, sample_rate, fade) if bass else _noise_burst(on, sample_rate, fade)
+    frame_bytes = channels * sample_bytes
+    out = bytearray(frames * frame_bytes)
+    for frame in range(frames):
+        slot = frame % cycle
+        if slot >= on:
+            continue
+        sample = int(peak * burst[slot])
+        raw = sample.to_bytes(sample_bytes, "little", signed=True)
+        start = frame * frame_bytes + position * sample_bytes
+        out[start : start + sample_bytes] = raw
+    return bytes(out)
+
+
+def _burst_envelope(index: int, on: int, fade: int) -> float:
+    """Rise and fall at the ends of a burst. The middle stays at full level."""
+    if fade <= 0 or on <= 2 * fade:
+        return 1.0
+    if index < fade:
+        return 0.5 - 0.5 * math.cos(math.pi * index / fade)
+    tail = on - 1 - index
+    if tail < fade:
+        return 0.5 - 0.5 * math.cos(math.pi * max(tail, 0) / fade)
+    return 1.0
+
+
+def _noise_burst(on: int, sample_rate: int, fade: int) -> list[float]:
+    """Return one burst of speech-band noise, peaking at 1."""
+    rng = random.Random(1)  # noqa: S311 - a fixed seed, so the burst is the same every time
+    low = 0.0
+    high = 0.0
+    low_mix = 1 - math.exp(-2 * math.pi * TONE_NOISE_LOW / sample_rate)
+    high_mix = 1 - math.exp(-2 * math.pi * TONE_NOISE_HIGH / sample_rate)
+    samples: list[float] = []
+    for index in range(on):
+        white = rng.uniform(-1.0, 1.0)
+        high += high_mix * (white - high)
+        low += low_mix * (white - low)
+        samples.append((high - low) * _burst_envelope(index, on, fade))
+    return _normalise(samples)
+
+
+def _bass_burst(on: int, sample_rate: int, fade: int) -> list[float]:
+    """Return one burst of a 60 Hz sine, peaking at 1."""
+    samples = [
+        math.sin(2 * math.pi * TONE_LFE_HZ * index / sample_rate) * _burst_envelope(index, on, fade)
+        for index in range(on)
+    ]
+    return _normalise(samples)
 
 
 # FFmpeg's clip-safe stereo fold, measured with rematrix_maxval=1.
@@ -311,3 +498,10 @@ def _pack_frames(frames: np.ndarray, sample_width: int, *, float_samples: bool) 
     packed[:, 1] = (flat >> 8) & 0xFF
     packed[:, 2] = (flat >> 16) & 0xFF
     return packed.tobytes()
+
+
+def _normalise(samples: list[float]) -> list[float]:
+    peak = max((abs(sample) for sample in samples), default=0.0)
+    if peak == 0:
+        return samples
+    return [sample / peak for sample in samples]

@@ -55,8 +55,11 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import (
     CACHE_ATTR_LIBSOXR_PRESENT,
+    CHANNEL_ORDER_ALSA,
+    CONF_CHANNEL_ORDER,
     CONF_CROSSOVER_FREQUENCY,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
+    CONF_OUTPUT_CHANNELS,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
 )
@@ -1179,6 +1182,52 @@ def test_player_output_plan_feeds_every_output_channel() -> None:
 
     assert plan.filter_params == ["pan=stereo|c0=0.5*FL+0.5*FR|c1=0.5*FL+0.5*FR"]
     assert plan.output_details.source_channel == AudioChannel.ALL
+
+
+def _surround_protocol_value(_protocol_id: str, key: str, default: str | None = None) -> str | None:
+    """Return ALSA order and the left-only mode, so a wide stream can be told apart from a fold."""
+    if key == CONF_CHANNEL_ORDER:
+        return CHANNEL_ORDER_ALSA
+    if key == CONF_OUTPUT_CHANNELS:
+        return "left"
+    return default
+
+
+def test_player_output_plan_reorders_surround_and_does_not_fold_it() -> None:
+    """
+    A 5.1 stream is reordered for the device and is not folded by the left-only mode.
+
+    Four channels is the width between stereo and 5.1. It takes the same guard, so the
+    left-only pan is not added, and ALSA has no order for quad so the plan stays empty.
+    """
+    mass = MagicMock()
+    mass.players.get_output_protocol.return_value = None
+    mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.config.get_protocol_value.side_effect = _surround_protocol_value
+    audio = StreamsAudio(cast("Any", mass))
+    six = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=6)
+    plan = audio.get_player_output_plan(
+        "player-1",
+        six,
+        six,
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+    assert plan.filter_params == ["pan=6c|c0=c0|c1=c1|c2=c4|c3=c5|c4=c2|c5=c3"]
+    assert plan.alters_audio is True
+
+    four = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=4)
+    quad = audio.get_player_output_plan(
+        "player-1",
+        four,
+        four,
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+    assert quad.filter_params == []
+    assert quad.alters_audio is False
 
 
 @pytest.mark.parametrize(

@@ -44,6 +44,7 @@ from aiosendspin.server.events import (
     GroupMemberRemovedEvent,
     GroupStateChangedEvent,
 )
+from aiosendspin.server.push_stream import StreamStoppedError
 from aiosendspin.server.roles import (
     ArtworkGroupRole,
     ColorGroupRole,
@@ -67,6 +68,7 @@ from aiosendspin.server.roles.player.events import OutputDelayChangedEvent
 from aiosendspin.server.roles.player.types import PlayerRoleProtocol
 from aiosendspin.server.roles.player.v1 import PlayerPersistentState, PlayerV1Role
 from music_assistant_models.config_entries import (
+    ConfigActionResult,
     ConfigEntry,
     ConfigValueOption,
     ConfigValueType,
@@ -92,9 +94,13 @@ from PIL import Image
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_HELD_QUEUE,
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
+    CHANNEL_ORDER_FLAC,
     CONF_ALLOW_AUDIO_ANALYSIS,
+    CONF_CHANNEL_ORDER,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_PLAYBACK_QUALITY,
+    CONF_SURROUND_OUTPUT,
+    SURROUND_OFF,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -102,6 +108,15 @@ from music_assistant.controllers.config.players import create_playback_quality_c
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
 from music_assistant.helpers.player import get_active_queue_or_source
+from music_assistant.helpers.surround import (
+    FLAC_CHANNEL_NAMES,
+    PLAY_CHANNEL_TONE_PREFIX,
+    TONE_LABELS,
+    TONE_SECONDS,
+    mapped_wire_index,
+    output_channel_count,
+    tone_pcm,
+)
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
     MEDIA_IDENTITY_KEYS,
@@ -512,10 +527,28 @@ class SendspinBasePlayer(PlayerProtocol):
         codecs: list[ContentType] = []
         if (player_role := self._player_role) is not None:
             codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
-        # without a codec of its own the player still has the sample rates it plays
-        return playable_formats_for(
-            codecs or [ContentType.UNKNOWN], self._played_sample_rates(player_role)
-        )
+        # the pairs are the codec the client is streamed in now. Each codec still
+        # carries the channel counts it offers, so six-channel FLAC can be a 5.1 stream
+        # without changing the rates the other codecs report. Counts the server does
+        # not store, including mono, stay off the list, and a codec that names none
+        # of 2, 4, 6 and 8 keeps the stereo default.
+        rates = self._played_sample_rates(player_role)
+        supported = list(player_role.get_supported_formats() or []) if player_role else []
+        if not supported:
+            return playable_formats_for(codecs or [ContentType.UNKNOWN], rates)
+        formats: list[PlayableFormat] = []
+        for codec in dict.fromkeys(_content_type(fmt.codec) for fmt in supported):
+            channels = tuple(
+                sorted(
+                    {
+                        fmt.channels
+                        for fmt in supported
+                        if _content_type(fmt.codec) == codec and fmt.channels in (2, 4, 6, 8)
+                    }
+                )
+            ) or (2,)
+            formats.extend(playable_formats_for((codec,), rates, channels=channels))
+        return formats
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -636,7 +669,9 @@ class SendspinBasePlayer(PlayerProtocol):
         # an input that is playing holds the source it was selected with
         cast("SendspinProvider", self.provider).sources.on_client_config_updated(self.protocol_id)
 
-    async def handle_config_action(self, action: str) -> list[ConfigEntry]:
+    async def handle_config_action(
+        self, action: str
+    ) -> list[ConfigEntry] | ConfigActionResult | None:
         """Run an unpair/input action, then re-render the entries."""
         if self.api.connection is not None:
             provider = cast("SendspinProvider", self.provider)
@@ -1497,6 +1532,7 @@ class SendspinPlayer(SendspinBasePlayer):
         self._metadata_generation = 0
         self._content_takeover_pending = False
         self._metadata_lock = asyncio.Lock()
+        self._channel_tone_guard = asyncio.Lock()
         if hello_payload.player_support:
             _supported_commands = hello_payload.player_support.supported_commands
             # Only bridge and older clients list the commands in the hello; the others
@@ -1912,6 +1948,24 @@ class SendspinPlayer(SendspinBasePlayer):
         )
         return self._played_session_format(player_role, pcm_format.sample_rate)
 
+    def surround_session_channels(self) -> int:
+        """
+        Return the channel count a session with this client plays.
+
+        Stereo, unless surround output is on, the client offers that layout in the
+        codec it is streamed in, and it is not grouped with another player.
+        """
+        if len(self.group_members) > 1:
+            return 2
+        if (player_role := self._player_role) is None:
+            return 2
+        setting = self.mass.config.get_protocol_value(
+            self.protocol_id, CONF_SURROUND_OUTPUT, SURROUND_OFF
+        )
+        return output_channel_count(
+            setting, (fmt.channels for fmt in self._codec_formats(player_role))
+        )
+
     async def on_group_content_takeover(self) -> object:
         """Clear the protocol snapshot before a new content owner joins."""
         async with self._metadata_lock:
@@ -2323,6 +2377,14 @@ class SendspinPlayer(SendspinBasePlayer):
             )
 
         return entries
+
+    async def handle_config_action(
+        self, action: str
+    ) -> list[ConfigEntry] | ConfigActionResult | None:
+        """Play a channel-order tone, or run one of the connection actions."""
+        if action.startswith(PLAY_CHANNEL_TONE_PREFIX):
+            return await self._play_channel_tone(action.removeprefix(PLAY_CHANNEL_TONE_PREFIX))
+        return await super().handle_config_action(action)
 
     async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
         """Return the problems the troubleshooter offers for a player playing through Sendspin."""
@@ -2875,7 +2937,10 @@ class SendspinPlayer(SendspinBasePlayer):
         Return the client's format for a session sample rate, or (None, None) for its default.
 
         Only the formats the client is streamed in are considered (see `_stream_formats`).
-        Without one at the session sample rate, the first of them is used.
+        A surround layout is taken at the session rate when the client offers it there,
+        and otherwise at the nearest rate the client offers it, because the PCM the
+        server opens is already that width. Without a surround layout, a session whose
+        rate is not the client's first format uses the format of that rate.
 
         :param player_role: The player role of this client.
         :param session_sample_rate: The sample rate the session follows, None for none.
@@ -2885,11 +2950,31 @@ class SendspinPlayer(SendspinBasePlayer):
         if not formats:
             return None, None
         default = formats[0]
+        wanted = self.surround_session_channels()
         candidates = [fmt for fmt in formats if fmt.sample_rate == session_sample_rate]
         own = self._default_format(player_role)
-        if candidates and session_sample_rate != default.sample_rate:
+        wide = [fmt for fmt in formats if fmt.channels == wanted] if wanted > 2 else []
+        at_rate = [fmt for fmt in wide if fmt.sample_rate == session_sample_rate]
+        if at_rate:
+            # the session rate has a format of the surround layout, which wins over a
+            # stereo format at the same rate
+            best = max(at_rate, key=lambda fmt: fmt.bit_depth)
+        elif wide:
+            # the server's PCM is already this width, so a stereo format at the
+            # session rate must not become the format the client is asked to play
+            if session_sample_rate is None:
+                best = max(wide, key=lambda fmt: fmt.bit_depth)
+            else:
+                best = max(
+                    wide,
+                    key=lambda fmt: (
+                        -abs(fmt.sample_rate - session_sample_rate),
+                        fmt.bit_depth,
+                    ),
+                )
+        elif candidates and session_sample_rate != default.sample_rate:
             best = max(
-                candidates, key=lambda fmt: (fmt.channels == default.channels, fmt.bit_depth)
+                candidates, key=lambda fmt: (fmt.channels == wanted, fmt.bit_depth)
             )
         elif (
             own is not None
@@ -3878,6 +3963,100 @@ class SendspinPlayer(SendspinBasePlayer):
             if self._beat_retry_queue_item_id == queue_item_id:
                 self._beat_retry_queue_item_id = None
 
+    async def _play_channel_tone(self, name: str) -> ConfigActionResult:
+        """
+        Sound one channel of the layout the client can play, after the saved channel order.
+
+        The burst is the same one the channel map uses to find a speaker: noise
+        with a gap for a full-range channel, and a 60 Hz pulse for the subwoofer.
+        Playback has to be stopped first. The client's format is put back afterwards.
+        """
+        label = TONE_LABELS.get(name, name)
+        # The saved layout against every format the client offers, not the codec of
+        # the current quality setting. Opus stays stereo, and a tone still has to
+        # reach the speakers the surround setting names. A stored 7.1 on a client
+        # that offers six channels sounds the 5.1 layout the buttons name.
+        setting = self.mass.config.get_protocol_value(
+            self.protocol_id, CONF_SURROUND_OUTPUT, SURROUND_OFF
+        )
+        if len(self.group_members) > 1:
+            return _tone_result("tone_unavailable", "This layout has no such channel.", [label])
+        if self._channel_tone_busy():
+            return _tone_result(
+                "tone_busy",
+                "Stop playback before playing a test tone.",
+            )
+        role = self._player_role
+        if role is None or not self.api.is_connected:
+            return _tone_result(
+                "tone_unavailable",
+                "This player is not connected, or it does not offer that layout.",
+            )
+        offered = [fmt.channels for fmt in role.get_supported_formats() or []]
+        count = output_channel_count(setting, offered)
+        names = FLAC_CHANNEL_NAMES.get(count)
+        if names is None or name not in names:
+            return _tone_result("tone_unavailable", "This layout has no such channel.", [label])
+        wire = _tone_wire_format(role.get_supported_formats() or [], count)
+        if wire is None:
+            return _tone_result(
+                "tone_unavailable",
+                "This player is not connected, or it does not offer that layout.",
+            )
+        order = self.mass.config.get_protocol_value(
+            self.protocol_id, CONF_CHANNEL_ORDER, CHANNEL_ORDER_FLAC
+        )
+        position = mapped_wire_index(count, names.index(name), order)
+        pcm = tone_pcm(
+            count,
+            position,
+            wire.sample_rate,
+            wire.bit_depth // 8,
+            bass=name == "LFE",
+        )
+        audio_format = SendspinAudioFormat(
+            sample_rate=wire.sample_rate,
+            bit_depth=wire.bit_depth,
+            channels=count,
+        )
+        lock = self._channel_tone_guard
+        if lock.locked():
+            return _tone_result("tone_busy", "Stop playback before playing a test tone.")
+        async with lock:
+            if not role.set_preferred_format(audio_format, wire.codec):
+                return _tone_result(
+                    "tone_unavailable",
+                    "This player is not connected, or it does not offer that layout.",
+                )
+            stream = self.api.group.start_stream()
+            failed = False
+            try:
+                stream.prepare_audio(pcm, audio_format)
+                await stream.commit_audio()
+                await stream.sleep_to_limit_buffer(2_000_000)
+                await asyncio.sleep(TONE_SECONDS + 0.25)
+            except (StreamStoppedError, OSError, RuntimeError, ValueError) as err:
+                self.logger.debug("Channel tone failed: %s", err)
+                failed = True
+            finally:
+                with suppress(StreamStoppedError, OSError, RuntimeError):
+                    await self.api.group.stop()
+                with suppress(OSError, RuntimeError):
+                    await self._apply_preferred_format()
+            if failed:
+                return _tone_result("tone_failed", "The test tone did not play.")
+        return _tone_result(
+            "tone_played",
+            f"Played the {label} tone. The channel order decides which speaker sounds.",
+            [label],
+        )
+
+    def _channel_tone_busy(self) -> bool:
+        """Return whether a stream is already using this player."""
+        if self.playback_state != PlaybackState.IDLE:
+            return True
+        return bool(self.api.group.has_active_stream)
+
 
 class SendspinVisualizerPlayer(SendspinBasePlayer):
     """A non-audio Sendspin player for display, visualizer, lighting and controller devices."""
@@ -4002,6 +4181,48 @@ class SendspinVisualizerPlayer(SendspinBasePlayer):
             )
             return
         await self.mass.players.cmd_play(groups[0].player_id)
+
+
+def _tone_result(key: str, message: str, args: list[str] | None = None) -> ConfigActionResult:
+    """Return the message a channel-tone button shows."""
+    return ConfigActionResult(
+        message=message,
+        translation_key=key,
+        translation_args=args or [],
+        translation_owner="provider.sendspin",
+    )
+
+
+def _tone_wire_format(
+    formats: list[SupportedAudioFormat], channels: int
+) -> SupportedAudioFormat | None:
+    """
+    Return the format a tone is sent in.
+
+    A 48 kHz 16-bit format wins. 44.1 kHz is used only when the client does not
+    offer 48 kHz at this channel count. PCM is preferred to FLAC at the same rate.
+
+    :param formats: The formats the client offers.
+    :param channels: The channel count of the layout.
+    """
+    matches = [
+        fmt
+        for fmt in formats
+        if fmt.channels == channels
+        and fmt.codec in (AudioCodec.PCM, AudioCodec.FLAC)
+        and fmt.bit_depth in (16, 24, 32)
+    ]
+    if not matches:
+        return None
+    return max(
+        matches,
+        key=lambda fmt: (
+            fmt.sample_rate == 48000,
+            fmt.bit_depth == 16,
+            fmt.codec == AudioCodec.PCM,
+            -abs(fmt.sample_rate - 48000),
+        ),
+    )
 
 
 class SendspinSourcePlayer(SendspinBasePlayer):

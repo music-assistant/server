@@ -205,13 +205,45 @@
     },
     "surround_output": {
       "label": "Surround output",
-      "description": "Off sends the stereo mix. 4.0, 5.1 and 7.1 send that layout. A stereo source stays on the front speakers. Other players stay stereo.",
+      "description": "Off sends the stereo mix. 4.0, 5.1 and 7.1 send that layout. A stereo source stays on the front speakers. Save the layout, then use the play buttons to hear which speaker each channel reaches. Other players stay stereo.",
       "options": {
         "off": "Off",
         "4.0": "4.0",
         "5.1": "5.1",
         "7.1": "7.1"
       }
+    },
+    "channel_order": {
+      "label": "Channel order",
+      "description": "FLAC and WAVE order matches a file. ALSA order matches a surround device that plays the channels as front left, front right, rear left, rear right, centre and subwoofer. A play button sounds that channel after this order is applied.",
+      "options": {
+        "flac": "FLAC / WAVE",
+        "alsa": "ALSA surround"
+      }
+    },
+    "play_channel_tone_FL": {
+      "action_label": "Play front left"
+    },
+    "play_channel_tone_FR": {
+      "action_label": "Play front right"
+    },
+    "play_channel_tone_FC": {
+      "action_label": "Play centre"
+    },
+    "play_channel_tone_LFE": {
+      "action_label": "Play subwoofer"
+    },
+    "play_channel_tone_BL": {
+      "action_label": "Play back left"
+    },
+    "play_channel_tone_BR": {
+      "action_label": "Play back right"
+    },
+    "play_channel_tone_SL": {
+      "action_label": "Play side left"
+    },
+    "play_channel_tone_SR": {
+      "action_label": "Play side right"
     },
     "playback_quality": {
       "label": "Playback quality",

@@ -10,7 +10,9 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import CHANNEL_ORDER_ALSA
 from music_assistant.helpers.audio import decoded_pcm_format
+from music_assistant.helpers.surround import channel_order_filter
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.media_capabilities import AudioStreamMixin
 
@@ -40,7 +42,10 @@ def _write_tones(path: Path, layout: str, frequencies: tuple[int, ...]) -> None:
     mapping = "|".join(f"{index}.0-{name}" for index, name in enumerate(names))
     command += [
         "-filter_complex",
-        (f"{inputs}join=inputs={len(frequencies)}:channel_layout={layout}:map={mapping}"),
+        (
+            f"{inputs}join=inputs={len(frequencies)}:channel_layout={layout}:"
+            f"map={mapping}"
+        ),
         "-c:a",
         "flac",
         str(path),
@@ -138,9 +143,7 @@ async def _decode(
     return pcm
 
 
-async def test_a_booted_server_keeps_each_surround_tone(
-    mass: MusicAssistant, tmp_path: Path
-) -> None:
+async def test_a_booted_server_keeps_each_surround_tone(mass: MusicAssistant, tmp_path: Path) -> None:
     """
     A local server plays a quad file, a 5.1 file and a stereo file to the widths the buffer stores.
 
@@ -181,6 +184,27 @@ async def test_a_booted_server_keeps_each_surround_tone(
     surround_pcm = await _decode(mass, surround_details, surround_buffer)
     _near(_tones(surround_pcm, surround_buffer), _SURROUND_TONES)
 
+    # the channel-order pan is the last filter of the stream that reads the buffer
+    session = AudioFormat(
+        content_type=ContentType.PCM_F32LE,
+        codec_type=ContentType.PCM_F32LE,
+        sample_rate=_SAMPLE_RATE,
+        bit_depth=32,
+        channels=6,
+    )
+    stored_surround = tmp_path / "surround.pcm"
+    stored_surround.write_bytes(surround_pcm)
+    order = channel_order_filter(6, CHANNEL_ORDER_ALSA)
+    assert order is not None
+    reordered = await _decode(
+        mass,
+        _details(stored_surround, surround_buffer, provider),
+        session,
+        filter_params=[order],
+    )
+    # ALSA surround51 is front left, front right, rear left, rear right, centre, LFE
+    _near(_tones(reordered, session), (200, 400, 1000, 1200, 600, 800))
+
     # a 5.1 source on a 7.1 player is the next width up: the two sides stay silent
     seven = decoded_pcm_format(surround_details, max_channels=8)
     assert seven.channels == 8
@@ -201,5 +225,7 @@ async def test_a_booted_server_keeps_each_surround_tone(
     )
     stored_stereo = tmp_path / "stereo.pcm"
     stored_stereo.write_bytes(stereo_pcm)
-    fronts = await _decode(mass, _details(stored_stereo, stereo_buffer, provider), front_session)
+    fronts = await _decode(
+        mass, _details(stored_stereo, stereo_buffer, provider), front_session
+    )
     _near(_tones(fronts, front_session), (200, 400, 0, 0, 0, 0))

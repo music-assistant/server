@@ -185,6 +185,10 @@ CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
 # Off, or the layout a player that can take it plays. Off is the stereo mix.
 CONF_SURROUND_OUTPUT: Final[str] = "surround_output"
 SURROUND_OFF: Final[str] = "off"
+# FLAC and WAVE order, or the order an ALSA surround device plays.
+CONF_CHANNEL_ORDER: Final[str] = "channel_order"
+CHANNEL_ORDER_FLAC: Final[str] = "flac"
+CHANNEL_ORDER_ALSA: Final[str] = "alsa"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
@@ -590,6 +594,18 @@ CONF_ENTRY_OUTPUT_CHANNELS = ConfigEntry(
     category="protocol_generic",
     advanced=True,
     requires_reload=True,
+)
+
+CONF_ENTRY_CHANNEL_ORDER = ConfigEntry(
+    key=CONF_CHANNEL_ORDER,
+    type=ConfigEntryType.STRING,
+    options=[
+        ConfigValueOption(CHANNEL_ORDER_FLAC),
+        ConfigValueOption(CHANNEL_ORDER_ALSA),
+    ],
+    default_value=CHANNEL_ORDER_FLAC,
+    category="protocol_generic",
+    advanced=True,
 )
 
 

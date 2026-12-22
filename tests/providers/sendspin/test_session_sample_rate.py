@@ -643,6 +643,8 @@ def _player(
     player = SendspinPlayer.__new__(SendspinPlayer)
     player._protocol_id = player_id
     player._player = None
+    # __new__ skips PlayerProtocol.__init__, which is what gives a real player an empty group
+    player._attr_group_members = []
     player.api = client
     player.logger = MagicMock()
     player._config = MagicMock()

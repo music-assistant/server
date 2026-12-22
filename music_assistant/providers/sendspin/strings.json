@@ -332,5 +332,11 @@
     "calibration_offset_not_finite": "The measurement for {0} is not a usable number. Measure it again.",
     "calibration_delay_out_of_range": "The measurements put {0} {1} ms behind the others, more than the {2} ms Sendspin can correct. Check the measurement rather than the speaker.",
     "calibration_player_output_changed": "{0} switched to another connection during the calibration, so its measurement no longer applies. Start the calibration again."
+  },
+  "config_actions": {
+    "tone_unavailable": "This player cannot sound that channel.",
+    "tone_busy": "Stop playback before playing a test tone.",
+    "tone_failed": "The test tone did not play.",
+    "tone_played": "Played the {0} tone. The channel order decides which speaker sounds."
   }
 }
