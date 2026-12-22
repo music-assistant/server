@@ -486,7 +486,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         ]
         if self._has_subwoofer():
             entries.extend(self._crossover_entries())
-        channel_options = [ConfigValueOption(channel.value) for channel in self._layout_channels()]
+        channel_options = [ConfigValueOption(channel) for channel in self._layout_channels()]
         for speaker in self._speakers:
             number = speaker.number
             online = self._is_online(speaker.client_id)
@@ -512,7 +512,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                     ConfigEntry(
                         key=CONF_SPEAKER_CHANNEL_SETTING.format(n=number),
                         type=ConfigEntryType.STRING,
-                        default_value=speaker.channel.value,
+                        default_value=speaker.channel,
                         options=channel_options,
                         translation_key="speaker_channel",
                         translation_params=[speaker.name],

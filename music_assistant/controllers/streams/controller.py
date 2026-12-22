@@ -533,7 +533,7 @@ class StreamsController(CoreController):
                 default_value=CONF_BUFFER_SIZE_DEFAULT,
                 # Only offer presets the host's RAM can sustain (Balanced >= 4GB,
                 # Maximum >= 8GB); see get_available_buffer_sizes.
-                options=[ConfigValueOption(size.value) for size in get_available_buffer_sizes()],
+                options=[ConfigValueOption(size) for size in get_available_buffer_sizes()],
                 required=False,
                 category="playback",
             ),
@@ -581,14 +581,14 @@ class StreamsController(CoreController):
                 key=CONF_STREAM_SOURCE_MODE,
                 type=ConfigEntryType.STRING,
                 default_value=StreamSourceMode.BEST_QUALITY,
-                options=[ConfigValueOption(mode.value) for mode in StreamSourceMode],
+                options=[ConfigValueOption(mode) for mode in StreamSourceMode],
                 category="source_selection",
             ),
             ConfigEntry(
                 key=CONF_UPGRADE_BELOW_QUALITY,
                 type=ConfigEntryType.STRING,
                 default_value=UpgradeQuality.OFF,
-                options=[ConfigValueOption(quality.value) for quality in UpgradeQuality],
+                options=[ConfigValueOption(quality) for quality in UpgradeQuality],
                 category="source_selection",
             ),
             ConfigEntry(
@@ -4029,7 +4029,7 @@ def _icy_field(value: str) -> str:
 def _volume_normalization_preference_options() -> list[ConfigValueOption]:
     """Return the normalization modes that can be picked as a preference."""
     return [
-        ConfigValueOption(mode.value)
+        ConfigValueOption(mode)
         for mode in VolumeNormalizationMode
         if mode not in OUTCOME_ONLY_NORMALIZATION_MODES
     ]

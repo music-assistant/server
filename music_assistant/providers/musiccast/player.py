@@ -968,7 +968,7 @@ class MusicCastPlayer(PlayerProtocol):
             default_value=True,
             # the receiver advances by itself only while it plays from its own queue
             depends_on=CONF_PLAYBACK_METHOD,
-            depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
+            depends_on_value=PlaybackMethod.PLAYER_QUEUE,
         )
 
         return base_entries + zone_entries + [auto_advance_entry] + PLAYER_CONFIG_ENTRIES
