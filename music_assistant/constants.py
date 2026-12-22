@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import re
+from collections.abc import Iterable
 from copy import deepcopy
 from enum import StrEnum
 from importlib.metadata import PackageNotFoundError
@@ -181,6 +182,9 @@ CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 # subdirectory under the storage path holding user-uploaded custom media item images
 CUSTOM_IMAGES_DIRNAME: Final[str] = "custom_images"
 CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
+# Off, or the layout a player that can take it plays. Off is the stereo mix.
+CONF_SURROUND_OUTPUT: Final[str] = "surround_output"
+SURROUND_OFF: Final[str] = "off"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
@@ -587,6 +591,30 @@ CONF_ENTRY_OUTPUT_CHANNELS = ConfigEntry(
     advanced=True,
     requires_reload=True,
 )
+
+
+def surround_output_config_entry(channel_counts: Iterable[int]) -> ConfigEntry:
+    """
+    Return the surround output setting for the layouts a player can take.
+
+    :param channel_counts: The channel counts the player's lossless formats list.
+    """
+    options = [ConfigValueOption(SURROUND_OFF)]
+    if 4 in channel_counts:
+        options.append(ConfigValueOption("4.0"))
+    if 6 in channel_counts:
+        options.append(ConfigValueOption("5.1"))
+    if 8 in channel_counts:
+        options.append(ConfigValueOption("7.1"))
+    return ConfigEntry(
+        key=CONF_SURROUND_OUTPUT,
+        type=ConfigEntryType.STRING,
+        options=options,
+        default_value=SURROUND_OFF,
+        category="protocol_generic",
+        advanced=False,
+    )
+
 
 CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(
     key=CONF_VOLUME_NORMALIZATION_TARGET,

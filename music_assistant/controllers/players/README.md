@@ -1203,7 +1203,10 @@ example.
    that is incomplete. It names only protocol ids of the provider itself, and the provider
    registers no protocol for a speaker while its set names it. A protocol of another provider that
    still finds such a speaker gets a new player, which the user removes.
-8. Leave the power of other players to the controller (see [Power](#power)). Whether another
+8. A player that takes surround lists those channel counts on each lossless `PlayableFormat`.
+   The counts are 2, 4, 6 and 8. The server then sends one fixed format in FLAC and WAVE order.
+   A stereo source sits on the front pair. `demo_0` is the example.
+9. Leave the power of other players to the controller (see [Power](#power)). Whether another
    player takes part in what a protocol does (a member of its group, the target of a handover) is
    the `available` that player published. A player that is off or starting up at a power control
    that cuts its power is available while its device can not play (`offline_by_power_control`): a
@@ -1211,7 +1214,7 @@ example.
    protocol never switches such a player on itself. Playback that a protocol restarts by itself,
    which is no command of a user, runs inside `with mass.players.without_member_power_on():`. The
    members that play along right now come from `mass.players.iter_group_members()`.
-9. A protocol that keeps a connection to its device overrides `on_power_cut` and
+10. A protocol that keeps a connection to its device overrides `on_power_cut` and
    `on_power_restored`; one that connects for every stream needs neither. In `on_power_cut`:
    close the connection, call off a reconnect that waits or runs, read unavailable and publish
    that. `on_power_restored` starts from that same state, as it is also called when `on_power_cut`

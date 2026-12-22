@@ -47,6 +47,7 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.player_protocol import PlayableFormat
 
 # Standard test PCM format: 44100Hz, 16-bit, stereo
 TEST_PCM_FORMAT = AudioFormat(
@@ -2200,3 +2201,79 @@ async def test_get_buffer_probes_the_hls_substream_the_producer_plays(resolves: 
     finally:
         await asyncio.gather(*scheduled_tasks)
         await buffer.clear()
+
+
+def _surround_player_mass(setting: str) -> tuple[MagicMock, AsyncMock, list[asyncio.Task[None]]]:
+    """Return a mass stub whose queue player offers 5.1 and stores the given setting."""
+    mass, start_analysis, scheduled_tasks = _make_mass_for_get_buffer()
+    protocol = SimpleNamespace(
+        protocol_id="player",
+        group_members=[],
+        output_codec=ContentType.FLAC,
+        playable_formats=[
+            PlayableFormat(ContentType.FLAC, (44100,), (16,), channels=(2, 4, 6)),
+        ],
+    )
+    mass.players.get_player.return_value = SimpleNamespace(own_protocol=protocol)
+    mass.player_queues.player_id_for.return_value = "player"
+    mass.config.get_protocol_value.return_value = setting
+    return mass, start_analysis, scheduled_tasks
+
+
+async def test_a_wide_buffer_is_bounded_by_bytes() -> None:
+    """
+    A surround buffer keeps the same payload budget as a DSD buffer.
+
+    Four channels sit between stereo and 5.1. The six-channel buffer is the
+    width the next read uses, and its retained bytes stay inside the preset.
+    """
+    mass, _start_analysis, scheduled_tasks = _surround_player_mass("5.1")
+    details = _make_stream_details(
+        MediaType.TRACK, duration=600, allow_seek=True, queue_id="queue_a"
+    )
+    details.audio_format = AudioFormat(
+        content_type=ContentType.FLAC, sample_rate=48000, bit_depth=16, channels=6
+    )
+    buffer, _seek = _new_buffer(mass, details, 0, "test")
+    try:
+        assert buffer.pcm_format.channels == 6
+        retained = buffer.max_size_seconds * buffer.pcm_format.pcm_sample_size
+        assert retained <= DSD_BUFFER_MAX_BYTES[BufferSize.BALANCED]
+        assert buffer.max_size_seconds < BUFFER_SIZE_MAP[BufferSize.BALANCED]
+    finally:
+        await asyncio.gather(*scheduled_tasks)
+        await buffer.clear()
+
+
+@pytest.mark.asyncio
+async def test_get_buffer_rebuilds_when_the_player_width_changes() -> None:
+    """
+    A buffer stored at one width is not reused after the player width changes.
+
+    Six channels are the comfortable surround width. Four, between stereo and
+    5.1, is the next start after the setting moves to quad: the old buffer is
+    discarded and the replacement holds four channels.
+    """
+    mass, _start_analysis, scheduled_tasks = _surround_player_mass("5.1")
+    details = _make_stream_details(MediaType.TRACK, duration=4, allow_seek=True, queue_id="queue_a")
+    details.audio_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=6
+    )
+    chunk = b"\x00" * (44100 * 6 * 2)
+
+    async def source(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        for _ in range(4):
+            yield chunk
+
+    mass.streams.audio.get_media_stream = source
+    first = await AudioBuffer.get_buffer(mass, details, wait_ready=True, reason="test")
+    assert first.pcm_format.channels == 6
+    mass.config.get_protocol_value.return_value = "4.0"
+    second = await AudioBuffer.get_buffer(mass, details, wait_ready=True, reason="test")
+    try:
+        assert second is not first
+        assert second.pcm_format.channels == 4
+    finally:
+        await asyncio.gather(*scheduled_tasks)
+        await first.clear()
+        await second.clear()

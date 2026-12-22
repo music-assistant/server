@@ -203,6 +203,16 @@
         "mono": "Mono (both channels)"
       }
     },
+    "surround_output": {
+      "label": "Surround output",
+      "description": "Off sends the stereo mix. 4.0, 5.1 and 7.1 send that layout. A stereo source stays on the front speakers. Other players stay stereo.",
+      "options": {
+        "off": "Off",
+        "4.0": "4.0",
+        "5.1": "5.1",
+        "7.1": "7.1"
+      }
+    },
     "playback_quality": {
       "label": "Playback quality",
       "description": "How Music Assistant sends audio to this player. The default is the level that works best for this kind of player. Pick a lower level if playback stutters or the player is on weak Wi-Fi.",

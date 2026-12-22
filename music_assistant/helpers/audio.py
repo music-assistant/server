@@ -30,6 +30,7 @@ from music_assistant.constants import (
 
 from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
 from .process import communicate
+from .surround import buffer_channels
 
 if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
@@ -51,8 +52,18 @@ _EBUR128_TRUE_PEAK_RE: Final = re.compile(
     r"True peak:.*?Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL
 )
 
-# Size of the wave header in front of every WAV stream, see create_streaming_wave_header.
+# Size of the plain wave header. Stereo keeps this form. More than two channels
+# uses the extensible header, which carries the channel mask.
 WAVE_HEADER_SIZE: Final[int] = 44
+WAVE_EXTENSIBLE_HEADER_SIZE: Final[int] = 68
+# Speaker masks of the layouts the server stores, in FLAC order.
+_WAVE_CHANNEL_MASK: Final[dict[int, int]] = {
+    4: 0x0033,  # front left, front right, back left, back right
+    6: 0x003F,  # 5.1
+    8: 0x063F,  # 7.1
+}
+# KSDATAFORMAT_SUBTYPE_PCM
+_WAVE_SUBTYPE_PCM: Final[bytes] = bytes.fromhex("0100000000001000800000aa00389b71")
 
 # Mapping of audio format identifiers to their correct IANA MIME types
 # where the format name differs from the MIME subtype.
@@ -201,9 +212,23 @@ async def strip_silence(
     return stripped_data
 
 
+def wave_header_size(audio_format: AudioFormat) -> int:
+    """
+    Return the byte length of the WAV header for a format.
+
+    :param audio_format: The PCM format the audio behind the header is in.
+    """
+    if audio_format.channels > 2:
+        return WAVE_EXTENSIBLE_HEADER_SIZE
+    return WAVE_HEADER_SIZE
+
+
 def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | None = None) -> bytes:
     """
     Generate the wave header of a stream.
+
+    Stereo keeps the plain 44-byte header. A wider stream gets the extensible
+    header and the channel mask of its layout, because a plain header has no mask.
 
     :param audio_format: The PCM format the audio behind the header is in.
     :param data_size: Size of that audio in bytes, or None when it is not known up front.
@@ -213,21 +238,42 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
     bits_per_sample = audio_format.bit_depth
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
     block_align = channels * (bits_per_sample // 8)
+    header_size = wave_header_size(audio_format)
     # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
     # length fields don't cut the stream off.
     riff_size = data_chunk_size = 0xFFFFFFFF
     if data_size is not None:
         # a size these fields can not hold leaves them as they are
-        riff_size = min(WAVE_HEADER_SIZE - 8 + data_size, riff_size)
+        riff_size = min(header_size - 8 + data_size, riff_size)
         data_chunk_size = min(data_size, data_chunk_size)
+    if channels > 2:
+        mask = _WAVE_CHANNEL_MASK.get(channels, (1 << channels) - 1)
+        fmt = (
+            struct.pack(
+                "<LHHLLHHHHL",
+                40,
+                0xFFFE,
+                channels,
+                sample_rate,
+                byte_rate,
+                block_align,
+                bits_per_sample,
+                22,
+                bits_per_sample,
+                mask,
+            )
+            + _WAVE_SUBTYPE_PCM
+        )
+    else:
+        fmt = struct.pack(
+            "<LHHLLHH", 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample
+        )
     return (
         b"RIFF"
         + struct.pack("<L", riff_size)
         + b"WAVE"
         + b"fmt "
-        + struct.pack(
-            "<LHHLLHH", 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample
-        )
+        + fmt
         + b"data"
         + struct.pack("<L", data_chunk_size)
     )
@@ -613,7 +659,7 @@ def calculate_content_length(
     if fmt.content_type.is_pcm():
         return pcm_size
     if fmt.content_type == ContentType.WAV:
-        return WAVE_HEADER_SIZE + pcm_size
+        return wave_header_size(fmt) + pcm_size
     if fmt.content_type in (ContentType.AIFF, ContentType.DSF):
         return pcm_size
     if fmt.bit_rate and fmt.bit_rate < 10000:
@@ -765,13 +811,19 @@ def is_dsd_stream(streamdetails: StreamDetails) -> bool:
     return True
 
 
-def decoded_pcm_format(streamdetails: StreamDetails) -> AudioFormat:
+def decoded_pcm_format(streamdetails: StreamDetails, max_channels: int = 2) -> AudioFormat:
     """
     Return the PCM output format to request from FFmpeg for the arriving audio.
 
+    ``max_channels`` is the width the player plays. Stereo stays two channels.
+    A wider source is stored at the player's layout, so the decode does not
+    fold it down before the stream is read.
+
     :param streamdetails: The stream whose decoded PCM format is required.
+    :param max_channels: The most channels the player of this stream plays.
     """
     arriving = arriving_audio_format(streamdetails)
+    channels = buffer_channels(arriving.channels, max_channels)
     if is_dsd_stream(streamdetails):
         # DSF's probed 8-bit depth maps to S32 output but still sizes chunks as
         # 8-bit PCM. Request F32 with matching accounting, also preserving the
@@ -781,13 +833,13 @@ def decoded_pcm_format(streamdetails: StreamDetails) -> AudioFormat:
             codec_type=ContentType.PCM_F32LE,
             sample_rate=arriving.sample_rate,
             bit_depth=32,
-            channels=min(arriving.channels, 2),
+            channels=channels,
         )
     return AudioFormat(
         content_type=ContentType.from_bit_depth(arriving.bit_depth),
         sample_rate=arriving.sample_rate,
         bit_depth=pcm_container_bit_depth(arriving.bit_depth),
-        channels=min(arriving.channels, 2),
+        channels=channels,
     )
 
 

@@ -170,6 +170,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stream,
 )
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
+from music_assistant.helpers.surround import codec_channel_count
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -1186,7 +1187,11 @@ class StreamsController(CoreController):
 
         # work out output format/details
         fmt = request.match_info["fmt"]
-        audio_format = AudioFormat(content_type=ContentType.try_parse(fmt))
+        content_type = ContentType.try_parse(fmt)
+        # a surround player is given its layout, with the announcement on the front pair
+        layout = codec_channel_count(self.mass, player, content_type)
+        channels = layout if layout > 2 and content_type.is_lossless() else 2
+        audio_format = AudioFormat(content_type=content_type, channels=channels)
 
         fixed_content_length = self._announcement_requires_content_length(player_id, announce_data)
 
