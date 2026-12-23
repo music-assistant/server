@@ -562,7 +562,8 @@ Sendspin server directly is bound to nothing.
   with the `USERS_MANAGE` scope sets it (`auth/user/create`, `auth/user/update`), so a user
   without that scope can not change their own. With it off, the server leaves explicit tracks,
   albums, podcasts and audiobooks out of that user's listings, searches, recommendations and
-  playback. A change applies to the user's open sessions right away
+  playback. A change applies to the user's open sessions right away. The Home Assistant system
+  account can not have it off: voice and automations play through it unrestricted
 - **Token revocation**: Immediate WebSocket disconnect on token revocation
 
 ### Network Security

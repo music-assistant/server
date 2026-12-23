@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.errors import InsufficientPermissions
+from music_assistant_models.errors import InsufficientPermissions, InvalidDataError
 
 from music_assistant.controllers.webserver.auth import DB_SCHEMA_VERSION, AuthenticationManager
 from music_assistant.controllers.webserver.controller import WebserverController
@@ -108,6 +108,25 @@ async def test_an_admin_restricts_and_allows_a_member(
 
     await auth_manager.update_user_profile(user_id=member.user_id, allow_explicit=True)
     assert (await _stored(auth_manager, member)).allow_explicit is True
+
+
+async def test_the_system_user_is_not_kept_from_explicit_content(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Voice and automations play through the Home Assistant system account, never restricted."""
+    admin, _ = await _admin_and_member(auth_manager)
+    system_user = await auth_manager.get_homeassistant_system_user()
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(user_id=system_user.user_id, allow_explicit=False)
+
+    assert excinfo.value.translation_key == "system_user_explicit"
+    assert (await _stored(auth_manager, system_user)).allow_explicit is True
+    allowed = await auth_manager.update_user_profile(
+        user_id=system_user.user_id, allow_explicit=True
+    )
+    assert allowed.allow_explicit is True
 
 
 async def test_a_member_can_not_change_their_own(auth_manager: AuthenticationManager) -> None:

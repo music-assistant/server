@@ -1767,7 +1767,8 @@ class AuthenticationManager:
         Update user profile information.
 
         Users can update their own profile. Admins can update any user including role and password.
-        The username, role and password of the Home Assistant system user can not be changed.
+        The username, role and password of the Home Assistant system user can not be changed,
+        nor can that user be kept from explicit content.
         A guest can not change its own username or password.
 
         :param user_id: User ID to update (optional, defaults to current user).
@@ -1803,6 +1804,12 @@ class AuthenticationManager:
 
         if username is not None or password or role:
             _refuse_system_user(target_user.username)
+        if allow_explicit is False and target_user.username == HOMEASSISTANT_SYSTEM_USER:
+            # voice and automations play through this account, they are not restricted
+            raise InvalidDataError(
+                "The Home Assistant system account can not be kept from explicit content.",
+                translation_key="system_user_explicit",
+            )
         # Guest access is temporary by design, deny a guest credentials that would outlive it
         if (
             (username is not None or password)
