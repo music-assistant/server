@@ -11,7 +11,7 @@ import secrets
 import shutil
 import zipfile
 from collections import defaultdict
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -693,10 +693,7 @@ class RoomCorrectionController(CoreController):
                 if not session.keep_recordings:
                     await session.delete_folder()
                 else:
-                    # a test signal whose removal failed is no recording
-                    await asyncio.to_thread(
-                        Path(session.session_dir, PLAYING_SIGNAL_FILENAME).unlink, missing_ok=True
-                    )
+                    await _remove_test_signal(session.session_dir)
                 self._signal_profiles(player_id)
             return self._listed(profile)
 
@@ -1100,10 +1097,7 @@ class RoomCorrectionController(CoreController):
                 await asyncio.to_thread(shutil.rmtree, session.session_dir, ignore_errors=True)
                 return
             if kept:
-                # a test signal whose removal failed is no recording
-                await asyncio.to_thread(
-                    Path(session.session_dir, PLAYING_SIGNAL_FILENAME).unlink, missing_ok=True
-                )
+                await _remove_test_signal(session.session_dir)
                 await self._prune_unsaved()
                 return
             self._kept_sessions.discard(session.session_id)
@@ -1333,7 +1327,7 @@ class RoomCorrectionController(CoreController):
         )
 
     async def _serve_recordings(self, request: web.Request) -> web.StreamResponse:
-        """Serve the folder of a kept session as a zip, to a user who may change players."""
+        """Serve the recordings of a kept session as a zip, to a user who may change players."""
         if (refusal := await _refuse_download(request, Scope.CONFIG_PLAYERS_WRITE)) is not None:
             return refusal
         name = request.path.removeprefix(f"{RECORDINGS_ROUTE_PREFIX}/")
@@ -1348,7 +1342,7 @@ class RoomCorrectionController(CoreController):
         user = await get_authenticated_user(request)
         if not await self._may_download_recordings(user, session_id, session_dir):
             return web.Response(status=403, text="Not allowed to use this player")
-        files = await asyncio.to_thread(_files_in, session_dir)
+        files = await asyncio.to_thread(_kept_files, session_dir)
         response = web.StreamResponse(
             headers={
                 "Content-Type": "application/zip",
@@ -1360,11 +1354,18 @@ class RoomCorrectionController(CoreController):
         written = _ZipChunks()
         with zipfile.ZipFile(written, "w", zipfile.ZIP_STORED) as archive:
             for path in files:
-                with archive.open(path.name, "w") as entry:
-                    async with aiofiles.open(path, "rb") as file:
+                try:
+                    file = await aiofiles.open(path, "rb")
+                except FileNotFoundError:
+                    # the session went on and gave the recording another name
+                    continue
+                try:
+                    with archive.open(path.name, "w") as entry:
                         while chunk := await file.read(RECORDINGS_CHUNK_BYTES):
                             entry.write(chunk)
                             await response.write(written.take())
+                finally:
+                    await file.close()
         await response.write(written.take())
         return response
 
@@ -1553,9 +1554,19 @@ def _prune_unsaved_folders(
     return deleted, next_expiry
 
 
-def _files_in(folder: Path) -> list[Path]:
-    """Return the files of a folder by name (blocking)."""
-    return sorted(path for path in folder.iterdir() if path.is_file())
+async def _remove_test_signal(session_dir: str) -> None:
+    """Delete a test signal whose removal failed after its step, as it is no recording."""
+    with suppress(OSError):
+        await asyncio.to_thread(os.remove, os.path.join(session_dir, PLAYING_SIGNAL_FILENAME))
+
+
+def _kept_files(session_dir: Path) -> list[Path]:
+    """Return the recordings of a session and what was found in them, by name (blocking)."""
+    return sorted(
+        path
+        for path in session_dir.iterdir()
+        if path.suffix in (".flac", ".json") and path.name != ENDED_FILENAME
+    )
 
 
 class _ZipChunks(io.RawIOBase):

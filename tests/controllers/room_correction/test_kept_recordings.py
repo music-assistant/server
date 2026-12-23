@@ -501,7 +501,7 @@ async def test_room_correction_starts_when_the_kept_recordings_cannot_be_cleaned
 async def test_kept_recordings_download_as_a_zip_of_the_session_folder(
     controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A user who may change players gets every file of a kept session, nothing of another."""
+    """A user who may change players gets the recordings of a kept session, nothing of another."""
     admin = SimpleNamespace(role=UserRole.ADMIN, username="admin")
     monkeypatch.setattr(controller_module, "get_authenticated_user", AsyncMock(return_value=admin))
     gone = await start_session(controller)
@@ -517,6 +517,31 @@ async def test_kept_recordings_download_as_a_zip_of_the_session_folder(
     with zipfile.ZipFile(io.BytesIO(body)) as archive:
         assert set(archive.namelist()) == {path.name for path in Path(kept.session_dir).iterdir()}
     assert (await download_recordings(controller, gone.session_id))[0] == 404
+
+
+async def test_download_from_an_open_session_holds_only_its_recordings(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Files the session plays or still writes stay out, and so does one that is gone by then."""
+    admin = SimpleNamespace(role=UserRole.ADMIN, username="admin")
+    monkeypatch.setattr(controller_module, "get_authenticated_user", AsyncMock(return_value=admin))
+    session = await start_session(controller, keep_recordings=True)
+    await measure_step(session)
+    folder = Path(session.session_dir)
+    recorded = {path.name for path in folder.iterdir()}
+    for name in (PLAYING_SIGNAL_FILENAME, "preview_1.wav", "pos0.flac.tmp", "pos0.json.tmp"):
+        (folder / name).write_bytes(b"x")
+    kept_files = controller_module._kept_files
+    monkeypatch.setattr(
+        controller_module, "_kept_files", lambda path: [path / "gone.flac", *kept_files(path)]
+    )
+
+    status, body, _ = await download_recordings(controller, session.session_id)
+
+    assert status == 200
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        assert archive.testzip() is None
+        assert set(archive.namelist()) == recorded
 
 
 async def test_recordings_download_ends_its_response_cleanly(
