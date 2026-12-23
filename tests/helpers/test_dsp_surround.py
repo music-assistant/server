@@ -412,6 +412,7 @@ def test_output_plan_applies_dsp_before_alsa_order() -> None:
     }.get(key, default)
     mass.config.get_dsp_irs.return_value = []
     mass.storage_path = "/storage"
+    mass.room_correction.playing_profile.return_value = None
     audio = StreamsAudio(cast("Any", mass))
     audio_format = AudioFormat(
         content_type=ContentType.PCM_F32LE,
@@ -439,6 +440,7 @@ def test_output_plan_skips_centre_band_on_quad() -> None:
     }.get(key, default)
     mass.config.get_dsp_irs.return_value = []
     mass.storage_path = "/storage"
+    mass.room_correction.playing_profile.return_value = None
     audio = StreamsAudio(cast("Any", mass))
     audio_format = AudioFormat(
         content_type=ContentType.PCM_F32LE,
@@ -487,6 +489,7 @@ def test_output_plan_keeps_surround_convolution_when_stereo_ir_is_gone() -> None
     }.get(key, default)
     mass.config.get_dsp_irs.return_value = [{"ir_id": "abc123", "sample_rate": SAMPLE_RATE}]
     mass.storage_path = "/storage"
+    mass.room_correction.playing_profile.return_value = None
     audio = StreamsAudio(cast("Any", mass))
     audio_format = AudioFormat(
         content_type=ContentType.PCM_F32LE,
@@ -518,6 +521,7 @@ def test_output_plan_keeps_stereo_convolution_when_a_surround_ir_is_gone() -> No
     mass.config.get_protocol_value.side_effect = lambda _id, _key, default=None: default
     mass.config.get_dsp_irs.return_value = [{"ir_id": "abc123", "sample_rate": SAMPLE_RATE}]
     mass.storage_path = "/storage"
+    mass.room_correction.playing_profile.return_value = None
     audio = StreamsAudio(cast("Any", mass))
     audio_format = AudioFormat(
         content_type=ContentType.PCM_F32LE,
@@ -542,6 +546,7 @@ def test_output_plan_skips_bass_management_when_the_set_splits_bass() -> None:
     )
     mass.config.get_protocol_value.side_effect = lambda _id, _key, default=None: default
     mass.config.get_dsp_irs.return_value = []
+    mass.room_correction.playing_profile.return_value = None
     audio = StreamsAudio(cast("Any", mass))
     audio_format = AudioFormat(
         content_type=ContentType.PCM_F32LE,

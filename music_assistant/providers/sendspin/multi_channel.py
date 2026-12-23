@@ -1059,6 +1059,10 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             _remember(sent_delays, delay_ms)
             role.set_output_delay(delay_ms)
 
+    def _uses_surround_session_format(self) -> bool:
+        """Return whether this player asks a client for its surround width."""
+        return False
+
     def _streamed_channels(self, client_id: str) -> int | None:
         """Return the number of channels a speaker of this player must be streamed in, None for any."""
         speaker = next((s for s in self._speakers if s.client_id == client_id), None)

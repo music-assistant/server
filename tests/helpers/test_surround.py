@@ -36,8 +36,10 @@ def _asked(formats: list[SupportedAudioFormat], wanted: int, session_rate: int) 
     """Return the channel count and sample rate `_session_format` asks the client to play."""
     player = MagicMock()
     player._codec_formats.return_value = formats
+    player._stream_formats.return_value = formats
     player.surround_session_channels.return_value = wanted
     player.surround_group_channels.return_value = wanted
+    player._uses_surround_session_format.return_value = True
     player._default_format.return_value = formats[0]
     audio_format, _codec = SendspinPlayer._session_format(player, MagicMock(), session_rate)
     assert audio_format is not None
@@ -265,6 +267,29 @@ def test_the_client_format_stays_wide_when_the_session_rate_is_stereo() -> None:
         2,
         96000,
     )
+    # Six channels sit between stereo and a surround request. Surround off still
+    # asks for stereo when the client lists six channels first.
+    wide_first = [_format(48000, 6), stereo_48, _format(96000, 6, 24), stereo_96]
+    assert _asked(wide_first, 2, 96000) == (2, 96000)
+    # The rate of that first listed format is the next start. Leaving the format
+    # unset would let the client play six channels while the session is stereo.
+    assert _asked(wide_first, 2, 48000) == (2, 48000)
+    # Four channels sit between stereo and 5.1. Surround off asks for stereo there too.
+    assert _asked(
+        [_format(48000, 4), stereo_48, _format(96000, 4), stereo_96],
+        2,
+        48000,
+    ) == (2, 48000)
+    player = MagicMock()
+    player._stream_formats.return_value = wide_first
+    player.surround_session_channels.return_value = 2
+    player.surround_group_channels.return_value = 2
+    player._uses_surround_session_format.return_value = True
+    player._default_format.return_value = wide_first[0]
+    player._session_format = SendspinPlayer._session_format.__get__(player, SendspinPlayer)
+    played, _codec = SendspinPlayer._played_session_format(player, MagicMock(), 48000)
+    assert played is not None
+    assert (played.channels, played.sample_rate) == (2, 48000)
 
 
 def test_a_stereo_member_of_a_wide_group_is_asked_for_stereo() -> None:
@@ -277,8 +302,10 @@ def test_a_stereo_member_of_a_wide_group_is_asked_for_stereo() -> None:
     player = MagicMock()
     formats = [_format(48000, 6), _format(48000, 1, 24), _format(48000, 2, 16)]
     player._codec_formats.return_value = formats
+    player._stream_formats.return_value = formats
     player.surround_session_channels.return_value = 2
     player.surround_group_channels.return_value = 6
+    player._uses_surround_session_format.return_value = True
     player._default_format.return_value = formats[0]
     audio_format, _codec = SendspinPlayer._session_format(player, MagicMock(), 48000)
     assert audio_format is not None

@@ -2971,6 +2971,10 @@ class SendspinPlayer(SendspinBasePlayer):
             default.codec,
         )
 
+    def _uses_surround_session_format(self) -> bool:
+        """Return whether this player asks a client for its surround width."""
+        return True
+
     def _session_format(
         self,
         player_role: PlayerRoleProtocol,
@@ -2995,11 +2999,24 @@ class SendspinPlayer(SendspinBasePlayer):
             return None, None
         default = formats[0]
         wanted = self.surround_session_channels()
+        # a combined set stays stereo, and a speaker on one channel takes the format
+        # it lists. Prefer that listed count, not the set width of two.
+        if channels is not None:
+            prefer_channels = channels
+        elif self._uses_surround_session_format():
+            prefer_channels = wanted
+        else:
+            prefer_channels = default.channels
         candidates = [fmt for fmt in formats if fmt.sample_rate == session_sample_rate]
         own = self._default_format(player_role)
-        if wanted <= 2 and self.surround_group_channels() > 2:
-            # the session is wider than this client. Ask for stereo so the client
-            # is not left on a surround default while the session carries 5.1.
+        # Surround off, or a stereo member of a wide group, must not leave the client
+        # on a wider format it lists or asks for first. Returning none lets that
+        # client play the wider default while the session carries stereo.
+        listed_wider = default.channels != wanted or (own is not None and own.channels != wanted)
+        if wanted <= 2 and (
+            self.surround_group_channels() > 2
+            or (self._uses_surround_session_format() and listed_wider)
+        ):
             stereo = [fmt for fmt in formats if fmt.channels == 2] or [
                 fmt for fmt in formats if fmt.channels <= 2
             ]
@@ -3015,7 +3032,11 @@ class SendspinPlayer(SendspinBasePlayer):
                     ),
                     best.codec,
                 )
-        wide = [fmt for fmt in formats if fmt.channels == wanted] if wanted > 2 else []
+        wide = (
+            [fmt for fmt in formats if fmt.channels == wanted]
+            if self._uses_surround_session_format() and wanted > 2
+            else []
+        )
         at_rate = [fmt for fmt in wide if fmt.sample_rate == session_sample_rate]
         if at_rate:
             # the session rate has a format of the surround layout, which wins over a
@@ -3035,13 +3056,12 @@ class SendspinPlayer(SendspinBasePlayer):
                     ),
                 )
         elif candidates and session_sample_rate != default.sample_rate:
-            best = max(
-                candidates, key=lambda fmt: (fmt.channels == wanted, fmt.bit_depth)
-            )
+            best = max(candidates, key=lambda fmt: (fmt.channels == prefer_channels, fmt.bit_depth))
         elif (
             own is not None
             and own.codec == default.codec
             and (channels is None or own.channels == channels)
+            and (not self._uses_surround_session_format() or own.channels == wanted)
         ):
             # the codec the client picks itself: it plays its own format in it while the
             # server sets none

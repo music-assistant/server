@@ -1506,7 +1506,7 @@ class StreamsAudio:
             raise
         return inputs, tuple(fds)
 
-    def get_player_output_plan(  # noqa: PLR0913, PLR0915
+    def get_player_output_plan(  # noqa: PLR0912, PLR0913, PLR0915
         self,
         protocol_id: str,
         input_format: AudioFormat,
