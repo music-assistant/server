@@ -14,8 +14,15 @@ if TYPE_CHECKING:
 
 
 def write_wav(path: str, audio: npt.NDArray[Any], sample_rate: int, subtype: str = "FLOAT") -> None:
-    """Write audio to a WAV file (blocking)."""
-    soundfile.write(path, audio, sample_rate, subtype=subtype, format="WAV")
+    """
+    Write audio to a WAV file (blocking).
+
+    :raises OSError: When the file cannot be written.
+    """
+    try:
+        soundfile.write(path, audio, sample_rate, subtype=subtype, format="WAV")
+    except soundfile.LibsndfileError as err:
+        raise OSError(f"Could not write {path}: {err}") from err
 
 
 def resampled(

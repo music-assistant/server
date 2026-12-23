@@ -130,7 +130,13 @@ class PlayerControl(SessionBase):
             audio = await asyncio.to_thread(
                 audio_utils.resampled, audio, test_signal.sample_rate, sample_rate
             )
-        await asyncio.to_thread(audio_utils.write_wav, path, audio, sample_rate, f"PCM_{bit_depth}")
+        try:
+            await asyncio.to_thread(
+                audio_utils.write_wav, path, audio, sample_rate, f"PCM_{bit_depth}"
+            )
+        except OSError as err:
+            self.logger.warning("Could not store the test signal: %s", err)
+            raise StepError(ErrorCode.PLAYBACK_FAILED) from err
         audio_format = AudioFormat(
             content_type=ContentType.WAV,
             sample_rate=sample_rate,
@@ -178,7 +184,8 @@ class PlayerControl(SessionBase):
         finally:
             self.controller.unpublish_signal(signal)
             await self._restore_player()
-            await asyncio.to_thread(os.remove, path)
+            with suppress(OSError):
+                await asyncio.to_thread(os.remove, path)
 
     @asynccontextmanager
     async def _while_signal_plays(self) -> AsyncIterator[None]:

@@ -1560,6 +1560,24 @@ async def test_music_someone_starts_between_spots_is_left_as_it_is(
     assert (player.state.volume_level, muted) == (35, [False])
 
 
+async def test_test_signal_that_cannot_be_stored_fails_only_the_step(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full disk ends the step, and the spot can be measured once there is room again."""
+    session = await start_session(controller)
+    await measure_step(session)
+    error = sf.LibsndfileError(1, "no space left: ")
+    with monkeypatch.context() as patch:
+        patch.setattr(sf, "write", MagicMock(side_effect=error))
+        await measure_step(session)
+    failed = (session.state, session.error)
+
+    await measure_step(session)
+
+    assert failed == (SessionState.READY, ErrorCode.PLAYBACK_FAILED)
+    assert [item.status for item in session.spots] == [RoomCorrectionSpotStatus.OK]
+
+
 async def test_music_restarted_during_a_test_signal_is_not_taken_for_the_signal(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
