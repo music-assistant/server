@@ -1,0 +1,79 @@
+"""Result models of the genre management API commands."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from mashumaro import DataClassDictMixin
+
+TAG_STATUS_MAPPED = "mapped"
+TAG_STATUS_EXCLUDED = "excluded"
+TAG_STATUS_UNRESOLVED = "unresolved"
+TAG_VIA_NAME = "name"
+TAG_VIA_ALIAS = "alias"
+
+
+@dataclass
+class MediaTypeCounts(DataClassDictMixin):
+    """Item counts per media type."""
+
+    track: int = 0
+    album: int = 0
+    artist: int = 0
+
+
+@dataclass
+class GenreSource(DataClassDictMixin):
+    """Why a media item is mapped to one genre."""
+
+    genre_id: int
+    tags: list[str]
+    is_manual: bool
+    is_derived: bool
+
+
+@dataclass
+class GenreRef(DataClassDictMixin):
+    """Reference to a genre."""
+
+    genre_id: int
+    name: str
+    translation_key: str | None
+
+
+@dataclass
+class TagGenre(DataClassDictMixin):
+    """A genre a tag resolves to, and how."""
+
+    genre_id: int
+    name: str
+    translation_key: str | None
+    via: str
+
+
+@dataclass
+class TagEntry(DataClassDictMixin):
+    """One distinct raw genre tag of the library."""
+
+    tag: str
+    count: int
+    counts: MediaTypeCounts
+    genres: list[TagGenre]
+    status: str
+
+
+@dataclass
+class TagPage(DataClassDictMixin):
+    """A page of raw genre tags."""
+
+    items: list[TagEntry]
+    total: int
+
+
+@dataclass
+class AliasRemovalPreview(DataClassDictMixin):
+    """The effect of removing an alias from a genre."""
+
+    leaving: MediaTypeCounts
+    staying: MediaTypeCounts
+    resolves_to_after: list[GenreRef] = field(default_factory=list)

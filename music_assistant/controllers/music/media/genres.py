@@ -66,6 +66,20 @@ from music_assistant.helpers.datetime import local_clock_time_to_utc
 from music_assistant.helpers.json import json_dumps, json_loads, serialize_to_json
 
 from .base import MediaControllerBase
+from .genre_results import (
+    TAG_STATUS_EXCLUDED,
+    TAG_STATUS_MAPPED,
+    TAG_STATUS_UNRESOLVED,
+    TAG_VIA_ALIAS,
+    TAG_VIA_NAME,
+    AliasRemovalPreview,
+    GenreRef,
+    GenreSource,
+    MediaTypeCounts,
+    TagEntry,
+    TagGenre,
+    TagPage,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -120,6 +134,16 @@ class _SyncGenreLookup:
     excluded_names: set[str]
 
 
+# Tables whose raw genre tags the tag management commands list and count.
+TAG_COUNT_TABLES: tuple[tuple[str, MediaType], ...] = (
+    (DB_TABLE_TRACKS, MediaType.TRACK),
+    (DB_TABLE_ALBUMS, MediaType.ALBUM),
+    (DB_TABLE_ARTISTS, MediaType.ARTIST),
+)
+# the tables whose items belong to the music taxonomy
+MUSIC_BUCKET_TABLES = GENRE_BUCKETS[0][1]
+TAGS_ORDER_BY_COUNT = "count"
+TAGS_ORDER_BY_NAME = "name"
 # rows of a large listing handled between two yields to the event loop
 LOOP_YIELD_EVERY_ROWS = 2000
 
@@ -271,6 +295,36 @@ class GenreController(MediaControllerBase[Genre]):
             "music/genres/remove_global_exclusion",
             self.remove_global_genre_exclusion,
             required_scope=Scope.LIBRARY_MANAGE,
+        )
+        self.mass.register_api_command(
+            "music/genres/genre_sources_for_media_item",
+            self.get_genre_sources_for_media_item,
+            required_scope=Scope.LIBRARY_READ,
+        )
+        self.mass.register_api_command(
+            "music/genres/tags",
+            self.get_tags,
+            required_scope=Scope.LIBRARY_READ,
+        )
+        self.mass.register_api_command(
+            "music/genres/map_tag",
+            self.map_tag,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+        self.mass.register_api_command(
+            "music/genres/ignore_tag",
+            self.ignore_tag,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+        self.mass.register_api_command(
+            "music/genres/unignore_tag",
+            self.unignore_tag,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+        self.mass.register_api_command(
+            "music/genres/preview_remove_alias",
+            self.preview_remove_alias,
+            required_scope=Scope.LIBRARY_READ,
         )
 
         # Run genre mapping scanner after library sync completes
@@ -986,6 +1040,277 @@ class GenreController(MediaControllerBase[Genre]):
         updated = await self.get_library_item(db_id)
         self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
         return updated
+
+    async def preview_remove_alias(self, genre_id: str | int, alias: str) -> AliasRemovalPreview:
+        """
+        Return what removing an alias from a genre would do, without changing anything.
+
+        :param genre_id: Database ID of the genre.
+        :param alias: Alias string that would be removed.
+        :raises ValueError: If trying to remove the genre's own name.
+        """
+        db_id = int(genre_id)
+        genre = await self.get_library_item(db_id)
+        plan = await self._plan_alias_removal(genre, alias)
+        alias_norm = create_safe_string(alias, True, True)
+        alias_to_genre, primary_name_to_genre = await self._build_genre_lookup(genre.content_type)
+        if alias_norm in primary_name_to_genre:
+            resolved_ids = [primary_name_to_genre[alias_norm]]
+        else:
+            resolved_ids = [gid for gid in alias_to_genre.get(alias_norm, []) if gid != db_id]
+        genre_names = await self._get_genre_names(genre.content_type)
+        return AliasRemovalPreview(
+            leaving=self._count_by_media_type(plan.leaving),
+            staying=self._count_by_media_type(plan.staying),
+            resolves_to_after=[
+                GenreRef(gid, genre_names[gid][0], genre_names[gid][1])
+                for gid in resolved_ids
+                if gid in genre_names
+            ],
+        )
+
+    async def get_genre_sources_for_media_item(
+        self, media_type: MediaType, media_id: str | int
+    ) -> list[GenreSource]:
+        """
+        Return why a media item is mapped to each of its genres.
+
+        :param media_type: The type of media item.
+        :param media_id: The database ID of the media item.
+        """
+        try:
+            media_id_int = int(media_id)
+        except ValueError, TypeError:
+            return []
+        table = next((t for t, mt in MUSIC_BUCKET_TABLES if mt == media_type), None)
+        if table is None:
+            return []
+        db = self.mass.music.database
+        mapping_rows = await db.get_rows_from_query(
+            f"SELECT genre_id, is_manual, is_derived FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+            "WHERE media_type = :media_type AND media_id = :media_id ORDER BY genre_id",
+            {"media_type": media_type.value, "media_id": media_id_int},
+            limit=0,
+        )
+        if not mapping_rows:
+            return []
+        tag_rows = await db.get_rows_from_query(
+            f"SELECT TRIM(g.value) AS tag FROM {table}, "
+            f"json_each({table}.metadata, '$.genres') AS g "
+            f"WHERE {table}.item_id = :media_id "
+            f"AND json_type({table}.metadata, '$.genres') = 'array' "
+            "AND g.type = 'text' AND TRIM(g.value) != '' ORDER BY g.key",
+            {"media_id": media_id_int},
+            limit=0,
+        )
+        alias_to_genre, primary_name_to_genre = await self._build_genre_lookup(None)
+        tags_by_genre: dict[int, list[str]] = {}
+        seen_norms: set[str] = set()
+        for row in tag_rows:
+            tag = row["tag"]
+            tag_norm = create_safe_string(tag, True, True)
+            if tag_norm in seen_norms:
+                continue
+            seen_norms.add(tag_norm)
+            for gid in self._resolve_tag(tag_norm, alias_to_genre, primary_name_to_genre):
+                tags_by_genre.setdefault(gid, []).append(tag)
+        return [
+            GenreSource(
+                genre_id=int(row["genre_id"]),
+                tags=tags_by_genre.get(int(row["genre_id"]), []),
+                is_manual=bool(row["is_manual"]),
+                is_derived=bool(row["is_derived"]),
+            )
+            for row in mapping_rows
+        ]
+
+    async def get_tags(
+        self,
+        search: str | None = None,
+        order_by: str = TAGS_ORDER_BY_COUNT,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> TagPage:
+        """
+        Return the distinct raw genre tags of the music library and what they resolve to.
+
+        :param search: Only return tags containing this text (case-insensitive).
+        :param order_by: Sort by "count" (most used first) or "name" (alphabetical).
+        :param limit: Maximum number of tags to return.
+        :param offset: Number of tags to skip.
+        """
+        if order_by not in (TAGS_ORDER_BY_COUNT, TAGS_ORDER_BY_NAME):
+            msg = f"order_by must be '{TAGS_ORDER_BY_COUNT}' or '{TAGS_ORDER_BY_NAME}'"
+            raise InvalidDataError(msg)
+        # group the spellings of a tag case- and punctuation-insensitively, as the scan does
+        spellings: dict[str, dict[str, int]] = {}
+        counts_by_norm: dict[str, MediaTypeCounts] = {}
+        search_lower = search.strip().lower() if search else ""
+        for index, row in enumerate(await self._count_tag_spellings(TAG_COUNT_TABLES)):
+            if index % LOOP_YIELD_EVERY_ROWS == 0:
+                await asyncio.sleep(0)
+            tag_norm = create_safe_string(row["tag"], True, True)
+            if not tag_norm:
+                continue
+            spellings.setdefault(tag_norm, {})
+            spellings[tag_norm][row["tag"]] = spellings[tag_norm].get(row["tag"], 0) + row["cnt"]
+            counts = counts_by_norm.setdefault(tag_norm, MediaTypeCounts())
+            setattr(counts, row["media_type"], getattr(counts, row["media_type"]) + row["cnt"])
+        entries: list[tuple[str, str, MediaTypeCounts]] = []
+        for index, (tag_norm, tag_counts) in enumerate(spellings.items()):
+            if index % LOOP_YIELD_EVERY_ROWS == 0:
+                await asyncio.sleep(0)
+            if search_lower and not any(search_lower in tag.lower() for tag in tag_counts):
+                continue
+            display_tag = max(tag_counts, key=lambda tag: (tag_counts[tag], tag))
+            entries.append((tag_norm, display_tag, counts_by_norm[tag_norm]))
+        if order_by == TAGS_ORDER_BY_NAME:
+            entries.sort(key=lambda entry: (entry[1].lower(), entry[1]))
+        else:
+            entries.sort(key=lambda entry: (-self._total_count(entry[2]), entry[1].lower()))
+        page = entries[max(offset, 0) : max(offset, 0) + max(limit, 0)]
+
+        alias_to_genre, primary_name_to_genre = await self._build_genre_lookup(None)
+        genre_names = await self._get_genre_names(None)
+        excluded_rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT search_name FROM {DB_TABLE_GENRES} "
+            "WHERE is_excluded = 1 AND content_type IS NULL",
+            limit=0,
+        )
+        excluded_names = {row["search_name"] for row in excluded_rows}
+        items: list[TagEntry] = []
+        for tag_norm, display_tag, media_counts in page:
+            resolved_ids = self._resolve_tag(tag_norm, alias_to_genre, primary_name_to_genre)
+            via = TAG_VIA_NAME if tag_norm in primary_name_to_genre else TAG_VIA_ALIAS
+            genres = [
+                TagGenre(gid, genre_names[gid][0], genre_names[gid][1], via)
+                for gid in resolved_ids
+                if gid in genre_names
+            ]
+            if genres:
+                status = TAG_STATUS_MAPPED
+            elif tag_norm in excluded_names:
+                status = TAG_STATUS_EXCLUDED
+            else:
+                status = TAG_STATUS_UNRESOLVED
+            items.append(
+                TagEntry(
+                    tag=display_tag,
+                    count=self._total_count(media_counts),
+                    counts=media_counts,
+                    genres=genres,
+                    status=status,
+                )
+            )
+        return TagPage(items=items, total=len(entries))
+
+    async def map_tag(self, tag: str, genre_ids: list[int]) -> list[Genre]:
+        """
+        Make a raw genre tag resolve to exactly the given music genres.
+
+        :param tag: The raw genre tag.
+        :param genre_ids: Database IDs of the genres the tag should resolve to.
+        :raises InvalidDataError: When the tags are used as they are, the tag is empty, a genre
+            is not a music genre, or the tag is the name of a genre and more genres are given.
+        """
+        self._raise_if_tags_as_is()
+        tag = tag.strip()
+        tag_norm = create_safe_string(tag, True, True)
+        target_ids = list(dict.fromkeys(int(gid) for gid in genre_ids))
+        if not tag_norm or not target_ids:
+            msg = "A tag and at least one genre are required"
+            raise InvalidDataError(msg)
+        for target_id in target_ids:
+            target = await self.get_library_item(target_id)
+            if target.content_type is not None:
+                msg = f"Genre '{target.name}' is not a music genre"
+                raise InvalidDataError(msg)
+
+        alias_to_genre, primary_name_to_genre = await self._build_genre_lookup(None)
+        if (named_genre_id := primary_name_to_genre.get(tag_norm)) is not None:
+            if named_genre_id in target_ids and len(target_ids) > 1:
+                msg = f"'{tag}' is the name of a genre, so it can only map to that genre"
+                raise InvalidDataError(msg)
+            if named_genre_id not in target_ids:
+                await self.merge_genres([named_genre_id], target_ids[0])
+                alias_to_genre, _ = await self._build_genre_lookup(None)
+        for owner_id in alias_to_genre.get(tag_norm, []):
+            if owner_id not in target_ids:
+                await self.remove_alias(owner_id, tag)
+        for target_id in target_ids:
+            await self.add_alias(target_id, tag)
+
+        spellings = [
+            row["tag"]
+            for row in await self._count_tag_spellings(MUSIC_BUCKET_TABLES)
+            if create_safe_string(row["tag"], True, True) == tag_norm
+        ]
+        for target_id in target_ids:
+            await self._map_tag_spellings(target_id, spellings)
+        await self._propagate_genre_mappings_to_parents()
+        return [await self.get_library_item(target_id) for target_id in target_ids]
+
+    async def ignore_tag(self, tag: str) -> None:
+        """
+        Make a raw genre tag resolve to no genre, so items carrying it get none from it.
+
+        :param tag: The raw genre tag.
+        :raises InvalidDataError: When the tag is empty or the name of a genre; that genre has
+            to be excluded instead.
+        """
+        tag = tag.strip()
+        tag_norm = create_safe_string(tag, True, True)
+        if not tag_norm:
+            msg = "A tag is required"
+            raise InvalidDataError(msg)
+        alias_to_genre, primary_name_to_genre = await self._build_genre_lookup(None)
+        if tag_norm in primary_name_to_genre:
+            msg = f"'{tag}' is the name of a genre, exclude that genre instead"
+            raise InvalidDataError(msg)
+        for owner_id in alias_to_genre.get(tag_norm, []):
+            await self.remove_alias(owner_id, tag)
+        excluded_rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_GENRES} "
+            "WHERE search_name = :search_name AND is_excluded = 1 AND content_type IS NULL",
+            {"search_name": tag_norm},
+            limit=1,
+        )
+        if excluded_rows:
+            return
+        async with self._db_add_lock:
+            new_id = await self.mass.music.database.insert(
+                DB_TABLE_GENRES,
+                {
+                    "name": tag,
+                    "sort_name": tag,
+                    "description": None,
+                    "metadata": serialize_to_json({}),
+                    "genre_aliases": serialize_to_json([tag]),
+                    "play_count": 0,
+                    "last_played": 0,
+                    "search_name": tag_norm,
+                    "search_sort_name": tag_norm,
+                    "timestamp_added": UNSET,
+                    "is_default": 0,
+                    "content_type": None,
+                },
+            )
+        await self.remove_item_from_library(new_id)
+
+    async def unignore_tag(self, tag: str) -> None:
+        """
+        Let a raw genre tag that was ignored resolve to a genre again.
+
+        :param tag: The raw genre tag.
+        """
+        excluded_rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_GENRES} "
+            "WHERE search_name = :search_name AND is_excluded = 1 AND content_type IS NULL",
+            {"search_name": create_safe_string(tag.strip(), True, True)},
+            limit=1,
+        )
+        if excluded_rows:
+            await self.remove_global_genre_exclusion(int(excluded_rows[0]["item_id"]))
 
     async def add_media_mapping(
         self,
@@ -2732,3 +3057,101 @@ class GenreController(MediaControllerBase[Genre]):
             "json_extract(value, '$[2]') FROM json_each(:rows)",
             {"genre_id": genre_id, "rows": json_dumps(rows)},
         )
+
+    async def _map_tag_spellings(self, genre_id: int, spellings: list[str]) -> None:
+        """
+        Map every music item tagged with one of the spellings to a genre.
+
+        Items that have an exclusion for the genre, or a mapping that does not come from
+        album or artist propagation, are left alone.
+
+        :param genre_id: Database ID of the genre.
+        :param spellings: Raw spellings of one tag.
+        """
+        if not spellings:
+            return
+        db = self.mass.music.database
+        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
+        for table, media_type in MUSIC_BUCKET_TABLES:
+            await db.execute(
+                f"INSERT OR REPLACE INTO {gm}(genre_id, media_id, media_type, alias) "
+                f"SELECT :genre_id, {table}.item_id, '{media_type.value}', TRIM(g.value) "
+                f"FROM {table}, json_each({table}.metadata, '$.genres') AS g "
+                f"WHERE json_type({table}.metadata, '$.genres') = 'array' AND g.type = 'text' "
+                "AND LOWER(TRIM(g.value)) IN (SELECT LOWER(value) FROM json_each(:spellings)) "
+                f"AND NOT EXISTS (SELECT 1 FROM {gm} ex WHERE ex.genre_id = :genre_id "
+                f"AND ex.media_id = {table}.item_id AND ex.media_type = '{media_type.value}' "
+                "AND ex.is_derived = 0) "
+                f"AND NOT EXISTS (SELECT 1 FROM {DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION} e "
+                f"WHERE e.genre_id = :genre_id AND e.media_id = {table}.item_id "
+                f"AND e.media_type = '{media_type.value}')",
+                {"genre_id": genre_id, "spellings": json_dumps(spellings)},
+            )
+        await db.commit()
+
+    async def _count_tag_spellings(
+        self, tables: Sequence[tuple[str, MediaType]]
+    ) -> Sequence[Mapping[str, Any]]:
+        """
+        Return the items carrying each distinct raw tag spelling, per media type.
+
+        :param tables: The (table, media type) pairs to read the tags of.
+        """
+        parts = [
+            f"SELECT TRIM(g.value) AS tag, '{media_type.value}' AS media_type, "
+            f"COUNT(DISTINCT {table}.item_id) AS cnt FROM {table}, "
+            f"json_each({table}.metadata, '$.genres') AS g "
+            f"WHERE json_type({table}.metadata, '$.genres') = 'array' "
+            "AND g.type = 'text' AND TRIM(g.value) != '' GROUP BY TRIM(g.value)"
+            for table, media_type in tables
+        ]
+        return await self.mass.music.database.get_rows_from_query(
+            " UNION ALL ".join(parts), limit=0
+        )
+
+    async def _get_genre_names(
+        self, content_type: MediaType | None
+    ) -> dict[int, tuple[str, str | None]]:
+        """
+        Return the name and translation key of the genres of a taxonomy, by genre id.
+
+        :param content_type: Genre taxonomy (None = music/general).
+        """
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id, name, translation_key FROM {DB_TABLE_GENRES} "
+            "WHERE is_excluded = 0 AND content_type IS :content_type",
+            {"content_type": content_type.value if content_type else None},
+            limit=0,
+        )
+        return {int(row["item_id"]): (row["name"], row["translation_key"]) for row in rows}
+
+    @staticmethod
+    def _resolve_tag(
+        tag_norm: str,
+        alias_to_genre: Mapping[str, list[int]],
+        primary_name_to_genre: Mapping[str, int],
+    ) -> list[int]:
+        """
+        Return the genre ids a normalised raw tag resolves to, as the genre scan does.
+
+        :param tag_norm: The tag normalised via ``create_safe_string``.
+        :param alias_to_genre: Normalised alias -> genre ids.
+        :param primary_name_to_genre: Normalised primary name -> genre id.
+        """
+        if tag_norm in primary_name_to_genre:
+            return [primary_name_to_genre[tag_norm]]
+        return list(alias_to_genre.get(tag_norm, []))
+
+    @staticmethod
+    def _count_by_media_type(items: Collection[tuple[str, int]]) -> MediaTypeCounts:
+        """Count (media type value, media id) pairs per track, album and artist."""
+        counts = MediaTypeCounts()
+        for media_type, _ in items:
+            if media_type in (MediaType.TRACK, MediaType.ALBUM, MediaType.ARTIST):
+                setattr(counts, media_type, getattr(counts, media_type) + 1)
+        return counts
+
+    @staticmethod
+    def _total_count(counts: MediaTypeCounts) -> int:
+        """Return the number of items over all media types."""
+        return counts.track + counts.album + counts.artist

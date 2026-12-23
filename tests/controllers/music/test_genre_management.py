@@ -1,0 +1,308 @@
+"""Tests for the genre management commands: sources, tags, map, ignore and previews."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock
+
+import pytest
+from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.media_items import Genre
+
+from music_assistant.constants import DB_TABLE_GENRE_MEDIA_ITEM_MAPPING, DB_TABLE_GENRES
+from music_assistant.controllers.music.media.genres import GenreController
+from music_assistant.mass import MusicAssistant
+from tests.controllers.music.test_genres import (
+    _add_test_album,
+    _add_test_track,
+    _insert_scan_mapping,
+    _make_genre,
+    _set_album_genres,
+    _set_track_genres,
+)
+
+
+@pytest.fixture(scope="class", name="mass")
+def mass_fixture(music_mass_class: MusicAssistant) -> MusicAssistant:
+    """Return the class-scoped database-only Music Assistant fixture."""
+    return music_mass_class
+
+
+@pytest.fixture
+async def genre_ctrl(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> GenreController:
+    """Get the genre controller from a running MusicAssistant instance."""
+    monkeypatch.setattr(mass.cache, "delete", AsyncMock())
+    return mass.music.genres
+
+
+async def _mapped_genre_ids(mass: MusicAssistant, media_type: str, media_id: int) -> set[int]:
+    """Return the ids of the genres a media item is mapped to."""
+    rows = await mass.music.database.get_rows_from_query(
+        f"SELECT genre_id FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+        "WHERE media_type = :media_type AND media_id = :media_id",
+        {"media_type": media_type, "media_id": media_id},
+        limit=0,
+    )
+    return {int(row["genre_id"]) for row in rows}
+
+
+class TestGenreSources:
+    """Tests for get_genre_sources_for_media_item."""
+
+    async def test_tags_are_resolved_now_per_genre(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Each mapped genre lists the item's tags that resolve to it, not the stored alias."""
+        genre_a = await genre_ctrl.add_item_to_library(_make_genre("SrcGenreA"))
+        genre_b = await genre_ctrl.add_item_to_library(_make_genre("SrcGenreB"))
+        await genre_ctrl.add_alias(genre_a.item_id, "SrcTagA")
+        track = await _add_test_track(mass, "Src Track")
+        track_id = int(track.item_id)
+        await _set_track_genres(mass, track_id, [" SrcTagA ", "srctaga", "SrcGenreB", "Unknown"])
+        await _insert_scan_mapping(mass, int(genre_a.item_id), track_id, "srctaga")
+        await _insert_scan_mapping(mass, int(genre_b.item_id), track_id, "SrcGenreB")
+        await genre_ctrl.add_media_mapping(genre_b.item_id, MediaType.TRACK, track_id)
+
+        sources = {
+            source.genre_id: source
+            for source in await genre_ctrl.get_genre_sources_for_media_item(
+                MediaType.TRACK, track_id
+            )
+        }
+
+        assert sources[int(genre_a.item_id)].tags == ["SrcTagA"]
+        assert not sources[int(genre_a.item_id)].is_manual
+        assert sources[int(genre_b.item_id)].tags == ["SrcGenreB"]
+        assert sources[int(genre_b.item_id)].is_manual
+        assert sources[int(genre_a.item_id)].to_dict() == {
+            "genre_id": int(genre_a.item_id),
+            "tags": ["SrcTagA"],
+            "is_manual": False,
+            "is_derived": False,
+        }
+
+    async def test_primary_name_wins_over_alias(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A tag that is a genre's name resolves only to that genre."""
+        named = await genre_ctrl.add_item_to_library(_make_genre("SrcNamed"))
+        other = await genre_ctrl.add_item_to_library(_make_genre("SrcOther"))
+        await genre_ctrl.add_alias(other.item_id, "SrcNamed")
+        album = await _add_test_album(mass, "Src Album")
+        await _set_album_genres(mass, int(album.item_id), ["SrcNamed"])
+        for genre in (named, other):
+            await genre_ctrl.add_media_mapping(genre.item_id, MediaType.ALBUM, album.item_id)
+
+        sources = {
+            source.genre_id: source.tags
+            for source in await genre_ctrl.get_genre_sources_for_media_item(
+                MediaType.ALBUM, album.item_id
+            )
+        }
+
+        assert sources[int(named.item_id)] == ["SrcNamed"]
+        assert sources[int(other.item_id)] == []
+
+    async def test_bad_ids_return_empty(self, genre_ctrl: GenreController) -> None:
+        """An unknown or malformed id returns an empty list."""
+        assert await genre_ctrl.get_genre_sources_for_media_item(MediaType.TRACK, 987654) == []
+        assert await genre_ctrl.get_genre_sources_for_media_item(MediaType.TRACK, "nope") == []
+
+
+class TestTags:
+    """Tests for get_tags."""
+
+    async def test_counts_status_and_grouping(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Tags are grouped by normalised form with counts per media type and a status."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("TgxMapped"))
+        await genre_ctrl.add_alias(genre.item_id, "TgxViaAlias")
+        excluded = await genre_ctrl.add_item_to_library(_make_genre("TgxIgnored"))
+        await genre_ctrl.remove_item_from_library(excluded.item_id)
+        track_one = await _add_test_track(mass, "Tgx Track 1")
+        track_two = await _add_test_track(mass, "Tgx Track 2")
+        album = await _add_test_album(mass, "Tgx Album")
+        await _set_track_genres(mass, int(track_one.item_id), ["TgxMapped", "TgxViaAlias"])
+        await _set_track_genres(mass, int(track_two.item_id), ["tgxmapped", "TgxIgnored", "TgxNew"])
+        await _set_album_genres(mass, int(album.item_id), ["TgxMapped"])
+
+        page = await genre_ctrl.get_tags(search="tgx")
+
+        by_tag = {entry.tag.lower(): entry for entry in page.items}
+        assert page.total == 4
+        mapped = by_tag["tgxmapped"]
+        assert mapped.tag == "TgxMapped"
+        assert mapped.count == 3
+        assert mapped.counts.to_dict() == {"track": 2, "album": 1, "artist": 0}
+        assert mapped.status == "mapped"
+        assert [(g.name, g.via) for g in mapped.genres] == [("TgxMapped", "name")]
+        assert by_tag["tgxviaalias"].genres[0].via == "alias"
+        assert by_tag["tgxignored"].status == "excluded"
+        assert by_tag["tgxignored"].genres == []
+        assert by_tag["tgxnew"].status == "unresolved"
+        assert page.items[0].tag == "TgxMapped"
+        assert set(mapped.to_dict()) == {"tag", "count", "counts", "genres", "status"}
+        assert set(mapped.genres[0].to_dict()) == {"genre_id", "name", "translation_key", "via"}
+
+    async def test_paging_and_order(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Name order is alphabetical and limit and offset page the result."""
+        track = await _add_test_track(mass, "Tgp Track")
+        await _set_track_genres(mass, int(track.item_id), ["TgpB", "TgpA", "TgpC"])
+
+        page = await genre_ctrl.get_tags(search="TgP", order_by="name", limit=2, offset=1)
+
+        assert page.total == 3
+        assert [entry.tag for entry in page.items] == ["TgpB", "TgpC"]
+
+    async def test_invalid_order_raises(self, genre_ctrl: GenreController) -> None:
+        """An unknown order raises InvalidDataError."""
+        with pytest.raises(InvalidDataError):
+            await genre_ctrl.get_tags(order_by="size")
+
+
+class TestMapTag:
+    """Tests for map_tag."""
+
+    async def test_moves_tag_to_target_genres(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """The tag leaves its old genre, joins the targets and items follow at once."""
+        old = await genre_ctrl.add_item_to_library(_make_genre("MtOld"))
+        target_a = await genre_ctrl.add_item_to_library(_make_genre("MtTargetA"))
+        target_b = await genre_ctrl.add_item_to_library(_make_genre("MtTargetB"))
+        await genre_ctrl.add_alias(old.item_id, "MtTag")
+        track = await _add_test_track(mass, "Mt Track")
+        track_id = int(track.item_id)
+        await _set_track_genres(mass, track_id, ["MtTag"])
+        await _insert_scan_mapping(mass, int(old.item_id), track_id, "MtTag")
+
+        result = await genre_ctrl.map_tag("MtTag", [int(target_a.item_id), int(target_b.item_id)])
+
+        assert [genre.name for genre in result] == ["MtTargetA", "MtTargetB"]
+        assert await _mapped_genre_ids(mass, "track", track_id) == {
+            int(target_a.item_id),
+            int(target_b.item_id),
+        }
+        old_after = await genre_ctrl.get_library_item(old.item_id)
+        assert "MtTag" not in (old_after.genre_aliases or [])
+        assert "MtTag" in (result[0].genre_aliases or [])
+
+    async def test_merges_genre_named_like_the_tag(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A genre that has the tag as its name is merged into the first target."""
+        named = await genre_ctrl.add_item_to_library(_make_genre("MtNamed"))
+        target = await genre_ctrl.add_item_to_library(_make_genre("MtMergeTarget"))
+        track = await _add_test_track(mass, "MtNamed Track")
+        track_id = int(track.item_id)
+        await _set_track_genres(mass, track_id, ["MtNamed"])
+        await _insert_scan_mapping(mass, int(named.item_id), track_id, "MtNamed")
+
+        await genre_ctrl.map_tag("MtNamed", [int(target.item_id)])
+
+        assert await _mapped_genre_ids(mass, "track", track_id) == {int(target.item_id)}
+        row = await mass.music.database.get_row(DB_TABLE_GENRES, {"item_id": int(named.item_id)})
+        assert row is None
+
+    async def test_rejects_non_music_and_ambiguous_targets(
+        self, genre_ctrl: GenreController
+    ) -> None:
+        """Podcast genres and a genre name fanned out to several genres are refused."""
+        podcast_genre = await genre_ctrl.add_item_to_library(
+            Genre(
+                item_id="0",
+                provider="library",
+                name="MtPodcastGenre",
+                provider_mappings=set(),
+                content_type=MediaType.PODCAST,
+            )
+        )
+        music_genre = await genre_ctrl.add_item_to_library(_make_genre("MtMusicGenre"))
+        other_genre = await genre_ctrl.add_item_to_library(_make_genre("MtOtherGenre"))
+        with pytest.raises(InvalidDataError):
+            await genre_ctrl.map_tag("MtTagPodcast", [int(podcast_genre.item_id)])
+        with pytest.raises(InvalidDataError):
+            await genre_ctrl.map_tag(
+                "MtMusicGenre", [int(music_genre.item_id), int(other_genre.item_id)]
+            )
+        with pytest.raises(InvalidDataError):
+            await genre_ctrl.map_tag("MtEmpty", [])
+
+
+class TestIgnoreTag:
+    """Tests for ignore_tag and unignore_tag."""
+
+    async def test_ignore_and_unignore(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """An ignored tag leaves its genre and resolves to nothing until it is lifted."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("IgGenre"))
+        await genre_ctrl.add_alias(genre.item_id, "IgTag")
+        track = await _add_test_track(mass, "Ig Track")
+        track_id = int(track.item_id)
+        await _set_track_genres(mass, track_id, ["IgTag"])
+        await _insert_scan_mapping(mass, int(genre.item_id), track_id, "IgTag")
+
+        await genre_ctrl.ignore_tag("IgTag")
+        await genre_ctrl.ignore_tag("IgTag")
+
+        assert await _mapped_genre_ids(mass, "track", track_id) == set()
+        refreshed = await genre_ctrl.get_library_item(genre.item_id)
+        assert "IgTag" not in (refreshed.genre_aliases or [])
+        page = await genre_ctrl.get_tags(search="IgTag")
+        assert [(entry.tag, entry.status) for entry in page.items] == [("IgTag", "excluded")]
+
+        await genre_ctrl.unignore_tag("IgTag")
+
+        page = await genre_ctrl.get_tags(search="IgTag")
+        assert [(entry.tag, entry.status) for entry in page.items] == [("IgTag", "mapped")]
+
+    async def test_ignore_genre_name_raises(self, genre_ctrl: GenreController) -> None:
+        """A tag that is the name of a genre has to be handled by excluding that genre."""
+        await genre_ctrl.add_item_to_library(_make_genre("IgNamedGenre"))
+        with pytest.raises(InvalidDataError):
+            await genre_ctrl.ignore_tag("IgNamedGenre")
+
+
+class TestPreviewRemoveAlias:
+    """Tests for preview_remove_alias."""
+
+    async def test_counts_and_resolution(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Leaving and staying items are counted and nothing changes."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("PrGenre"))
+        other = await genre_ctrl.add_item_to_library(_make_genre("PrOther"))
+        await genre_ctrl.add_alias(genre.item_id, "PrAlias")
+        await genre_ctrl.add_alias(other.item_id, "PrAlias")
+        staying = await _add_test_track(mass, "Pr Staying")
+        leaving = await _add_test_track(mass, "Pr Leaving")
+        album = await _add_test_album(mass, "Pr Album")
+        await _set_track_genres(mass, int(staying.item_id), ["PrAlias", "PrGenre"])
+        await _set_track_genres(mass, int(leaving.item_id), ["PrAlias"])
+        await _set_album_genres(mass, int(album.item_id), ["PrAlias"])
+        await _insert_scan_mapping(mass, int(genre.item_id), int(staying.item_id), "PrAlias")
+        await _insert_scan_mapping(mass, int(genre.item_id), int(leaving.item_id), "PrAlias")
+        await genre_ctrl.add_media_mapping(genre.item_id, MediaType.ALBUM, album.item_id, "PrAlias")
+
+        preview = await genre_ctrl.preview_remove_alias(genre.item_id, "PrAlias")
+
+        assert preview.to_dict() == {
+            "leaving": {"track": 1, "album": 1, "artist": 0},
+            "staying": {"track": 1, "album": 0, "artist": 0},
+            "resolves_to_after": [
+                {"genre_id": int(other.item_id), "name": "PrOther", "translation_key": "prother"}
+            ],
+        }
+        assert await _mapped_genre_ids(mass, "track", int(leaving.item_id)) == {int(genre.item_id)}
+        unchanged = await genre_ctrl.get_library_item(genre.item_id)
+        assert "PrAlias" in (unchanged.genre_aliases or [])
+
+    async def test_self_alias_raises(self, genre_ctrl: GenreController) -> None:
+        """Previewing the removal of a genre's own name raises like the command does."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("PrSelf"))
+        with pytest.raises(ValueError, match="Cannot remove self-alias"):
+            await genre_ctrl.preview_remove_alias(genre.item_id, "PrSelf")
