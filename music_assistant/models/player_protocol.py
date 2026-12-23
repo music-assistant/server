@@ -1426,6 +1426,15 @@ class PlayerProtocol(ABC):
             "play_announcement needs to be implemented when PlayerFeature.PLAY_ANNOUNCEMENT is set"
         )
 
+    @asynccontextmanager
+    async def prepare_select_source(self, source: str) -> AsyncIterator[None]:
+        """
+        Scope provider preparation across auto-power and the ensuing source selection.
+
+        :param source: The source(id) that is about to be selected.
+        """
+        yield
+
     async def select_source(self, source: str) -> None:
         """
         Handle SELECT SOURCE command on the player.

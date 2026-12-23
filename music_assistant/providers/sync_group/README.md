@@ -235,6 +235,14 @@ leader) takes those players from the other group. A dynamic group that still has
 removes the taken ones and plays on with a new leader, as when a user removes them. Any other
 group goes idle, and stopping it leaves this group be.
 
+### Selecting an Input
+
+The inputs of the group are those of its sync leader. A group that is not formed lists the ones
+of the member that would lead it (see Sync Leader Selection), and selecting one forms the group
+before that member switches to it. That member leads even when a member before it is powered on
+for the selection and could lead too, so the input that plays is the one that was offered. If the
+leader does not report playing on the input, the group dissolves after the idle grace.
+
 ### Pausing a Live Source
 
 ```
@@ -417,6 +425,7 @@ The SyncGroupPlayer reads most state from the sync leader: what its protocols re
 | `elapsed_time_last_updated` | Sync leader's `elapsed_time_last_updated` |
 | `current_media` | Reported by the protocol that carries the session (set optimistically in `play_media`) |
 | `active_source` | Reported by the protocol of the leader's device (set optimistically in `play_media`) |
+| `source_list` | Listed by the protocol of the leader's device, or of the member that would lead while dormant |
 | `group_members` | Sync leader's `group_members` (preferred) or internal list |
 | `can_group_with` | Aggregated from all current members' `can_group_with` |
 | `supported_features` | Base features + features inherited from the active sync leader |
