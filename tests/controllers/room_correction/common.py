@@ -61,6 +61,22 @@ def patch_session(monkeypatch: pytest.MonkeyPatch, name: str, value: Any) -> Non
             monkeypatch.setattr(module, name, value)
 
 
+def skip_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a session wait for no signal, player or recording."""
+    for name in (
+        "SIGNAL_LEAD_IN_SECONDS",
+        "SIGNAL_TAIL_SECONDS",
+        "SIGNAL_FETCH_WAIT_SECONDS",
+        "SIGNAL_HEAD_MARGIN_SECONDS",
+        "LIVE_LEVEL_LEAD_IN_SECONDS",
+        "QUIET_CHECK_SECONDS",
+        "RESUMED_CHECK_SECONDS",
+        "LIVE_LEVEL_FLOOR_SECONDS",
+        "LIVE_LEVEL_WINDOW_SECONDS",
+    ):
+        patch_session(monkeypatch, name, 0.0)
+
+
 class FakeEngine:
     """Engine double with instant, fixed results."""
 

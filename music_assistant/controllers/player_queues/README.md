@@ -135,7 +135,8 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   (`move_playing_queue`): the queue keeps its session, play state and position, and the source's
   new queue is idle. Within `changing_hands` neither queue follows a report of any player, so the
   stop of the player that steps out never reaches the moved queue; at the end each follows its
-  player again.
+  player again. A room correction session holds the queue of its player the same way while a test
+  signal plays, which the queue would take for its own item.
 - **Active means active-source.** A queue is considered active only when the player's active source
   is this queue's id (or none); when inactive with no prior state it is forced idle.
 - **Transitioning queues are skipped.** While a `queue_id` is marked as transitioning, incoming

@@ -15,7 +15,7 @@ from tests.controllers.room_correction.common import (
     PLAYER_ID,
     FakeEngine,
     PlayerDouble,
-    patch_session,
+    skip_waits,
 )
 
 if TYPE_CHECKING:
@@ -99,17 +99,6 @@ async def controller(
     monkeypatch.setattr(mass.players, "get_active_queue", lambda _player: None)
     monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: None)
     monkeypatch.setattr(mass.player_queues, "play_index", AsyncMock())
-    for name in (
-        "SIGNAL_LEAD_IN_SECONDS",
-        "SIGNAL_TAIL_SECONDS",
-        "SIGNAL_FETCH_WAIT_SECONDS",
-        "SIGNAL_HEAD_MARGIN_SECONDS",
-        "LIVE_LEVEL_LEAD_IN_SECONDS",
-        "QUIET_CHECK_SECONDS",
-        "RESUMED_CHECK_SECONDS",
-        "LIVE_LEVEL_FLOOR_SECONDS",
-        "LIVE_LEVEL_WINDOW_SECONDS",
-    ):
-        patch_session(monkeypatch, name, 0.0)
+    skip_waits(monkeypatch)
     mass.room_correction.engine = FakeEngine()
     return mass.room_correction

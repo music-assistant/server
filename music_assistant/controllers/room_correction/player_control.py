@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
@@ -82,6 +82,9 @@ class PlayerControl(SessionBase):
         self._unwatch: Callable[[], None] | None = None
         # someone else started playback on the player since the session took it
         self._playback_taken = False
+        # keeps the player's queue from following it until this is closed: once the player stopped
+        # the signal, is someone else's or is no longer the session's
+        self._queue_hold = ExitStack()
         # ends the step that plays a test signal once the player no longer plays it
         self._signal_ended: asyncio.Timeout | None = None
         # the tokens of the test signals so far, the last one of which plays or comes next
@@ -189,6 +192,14 @@ class PlayerControl(SessionBase):
             with suppress(OSError):
                 await asyncio.to_thread(os.remove, path)
 
+    def _hold_queue(self) -> None:
+        """Keep the player's queue from taking a test signal for its own item playing."""
+        queues = self.mass.player_queues
+        if (player := self.mass.players.get_player(self.player_id)) is not None:
+            # a queue follows its player with a delay, and has to know that its music stopped
+            queues.on_player_update(player, {})
+        self._queue_hold.enter_context(queues.changing_hands(queues.queue_id_for(self.player_id)))
+
     async def _play_signal(self, url: str, duration: int) -> None:
         """Make the stopped player ready for a test signal of so many seconds and play it."""
         try:
@@ -198,6 +209,8 @@ class PlayerControl(SessionBase):
                 with _lost_command_as_error():
                     await make_ready()
             await self._check_own_player()
+            # right before the signal, as a late report of the stop before it ends the hold
+            self._hold_queue()
             self._expected = Expected.SIGNAL
             media = PlayerMedia(
                 uri=url, media_type=MediaType.FLOW_STREAM, title=SIGNAL_TITLE, duration=duration
@@ -234,6 +247,7 @@ class PlayerControl(SessionBase):
         if self._expected is Expected.STOPPING:
             if not self._player_playing():
                 self._expected = Expected.STOPPED
+                self._queue_hold.close()
             return
         if self._plays_other():
             self._playback_taken = True
@@ -365,6 +379,7 @@ class PlayerControl(SessionBase):
             await self.mass.players.cmd_stop(self.player_id)
         if not self._player_playing():
             self._expected = Expected.STOPPED
+            self._queue_hold.close()
 
     async def _restore_player(self) -> None:
         """Stop the test signal and give the player back its DSP and room correction."""
@@ -372,6 +387,8 @@ class PlayerControl(SessionBase):
         if self._plays_other():
             self._playback_taken = True
         # what plays now was started by someone else, who keeps it, as a group keeps its player
+        if self._playback_taken or self.grouped:
+            self._queue_hold.close()
         if self._playback_taken:
             # it may have started without the DSP while the bypass was set
             dsp_active = self.mass.streams.audio.player_dsp_active(self.player_id)
@@ -473,7 +490,6 @@ class PlayerControl(SessionBase):
             try:
                 with _lost_command_as_error():
                     if self._resume is not None:
-                        # the queue saw the test signals play, so its own resume point is not trusted
                         await self.mass.player_queues.play_index(*self._resume)
                     elif self._resume_source is not None:
                         await self.mass.players.cmd_resume(self.player_id, *self._resume_source)
@@ -512,6 +528,7 @@ class PlayerControl(SessionBase):
         if self._unwatch is not None:
             self._unwatch()
             self._unwatch = None
+        self._queue_hold.close()
         self._taken = self._playback_taken = False
         self._expected = Expected.STOPPED
         self._signals = []
