@@ -1699,7 +1699,7 @@ queue and Den over and plays the queue again where it played. With a paused queu
 |---|---|
 | its queue is paused | there is no stream to keep |
 | its queue was just stopped, and Kitchen does not show it yet | the stream is gone |
-| its queue steps to its next track after a Next | the position is about to change |
+| its queue steps to its next track after a Next, also on a protocol that moves the leader's own queue itself | the position is about to change |
 | the speakers take their next track ahead of time (music or a station), or play track by track, on a protocol that does not move the leader's own queue itself (GROUP-8) | the next track would open through Office |
 | the protocol does not let another speaker lead the session on | Office can not lead it |
 | Den dropped off, while Kitchen still feeds it | the session is not the group that stays |
@@ -1716,6 +1716,7 @@ queue and Den over and plays the queue again where it played. With a paused queu
   - `test_grouping.py::test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_it_first`
   - `test_grouping.py::test_a_member_taken_out_together_with_its_playing_leader_is_not_led_on`
   - `test_grouping.py::test_a_member_taken_out_with_a_leader_that_hands_its_own_queue_over_is_not_led_on`
+  - `test_grouping.py::test_a_leader_that_hands_its_own_queue_over_stops_it_first_while_it_steps_on`
   - `test_grouping.py::test_a_leader_with_a_member_beside_its_session_stops_before_it_hands_it_over`
   - `test_grouping.py::test_a_leader_with_a_member_that_can_not_play_on_the_session_stops_before_it_hands_it_over`
 

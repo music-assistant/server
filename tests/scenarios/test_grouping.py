@@ -1596,6 +1596,28 @@ async def test_a_member_taken_out_with_a_leader_that_hands_its_own_queue_over_is
         assert _state(scenario, player_id).synced_to is None
 
 
+async def test_a_leader_that_hands_its_own_queue_over_stops_it_first_while_it_steps_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose queue still steps to its next track does not leave it to its speakers.
+
+    Next was pressed on Kitchen's queue just before Kitchen leaves: the step would start its
+    track on Kitchen. Kitchen does not step out for its speakers to pick the member that leads
+    on; it lets Office go and stops, and Office takes Den over and plays the queue again.
+    """
+    kitchen_id, (office_id, _) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    await _next(_Session(scenario, monkeypatch, kitchen_id, office_id))
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])) not in scenario.timeline
+    assert _sent(scenario) == RESTARTED_ON_OFFICE
+
+
 async def test_a_leader_whose_speakers_do_not_move_its_own_queue_has_it_played_again_on_a_member(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:

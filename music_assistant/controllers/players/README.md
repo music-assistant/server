@@ -1002,9 +1002,10 @@ group replaces a leader it loses is in
 
 A playing queue reaches the new leader in one of three ways. On a protocol that moves the leader's
 own queue itself (`hands_over_own_queue`, Sonos), with a session that holds exactly the members that
-stay, Music Assistant picks no new leader: the leader steps out of its group (`set_members` with
-only its own id to remove), its devices pick the member that leads on, and the protocol moves the
-queue to that member's player while it plays (`move_playing_queue`) before the call returns. Nothing
+stay and a queue that is not about to start another item, Music Assistant picks no new leader: the
+leader steps out of its group (`set_members` with only its own id to remove), its devices pick the
+member that leads on, and the protocol moves the queue to that member's player while it plays
+(`move_playing_queue`) before the call returns. Nothing
 is regrouped, and a power off that follows finds the leader with the emptied queue. When the call
 returns with the queue still on the leader, the queue starts again on the elected member as below;
 when it fails, the command fails. When the new leader can lead the session on

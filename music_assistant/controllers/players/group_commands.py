@@ -483,8 +483,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Let a leader step out of its group for its devices to pick the member that leads on.
 
         That is a leader whose session protocol hands its own queue over, in a session that
-        holds exactly the members that stay. Skips permission checks and locking (internal use
-        only); the caller holds the playback locks of the leader and of every member that stays.
+        holds exactly the members that stay, while its queue is not about to start another item.
+        Skips permission checks and locking (internal use only); the caller holds the playback
+        locks of the leader and of every member that stays.
 
         :param leader: The leader that leaves its group.
         :param remaining_members: The members that stay.
@@ -500,6 +501,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
             return False
         queues = self.mass.player_queues
         queue_id = queues.queue_id_for(leader.player_id)
+        # a step within the queue that is still on its way would start its item on the leader
+        if queues.queue_data(queue_id).transitioning:
+            return False
         self.logger.info(
             "Transferring leadership of %s to the member its devices pick (%s remaining member(s))",
             leader.name,
