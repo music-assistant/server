@@ -12,7 +12,7 @@ import posixpath
 import secrets
 import stat
 import urllib.parse
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -723,15 +723,19 @@ class LocalFileSystemProvider(MusicProvider):
             if folder_names_reread_due:
                 self._reread_paths |= await self._files_without_album_or_artist()
         file_checksums: dict[str, str] = {}
+        unavailable_mappings: list[Mapping[str, Any]] = []
         # NOTE: we always run a scan of the entire library, as we need to detect changes
         # we ignore any given mediatype(s) and just scan all supported files
         query = (
-            f"SELECT provider_item_id, details FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            f"SELECT media_type, item_id, provider_item_id, details, available "
+            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} "
             f"WHERE provider_instance = '{self.instance_id}' "
             f"AND media_type in ('track', 'playlist', 'audiobook', 'podcast')"
         )
         for db_row in await self.mass.music.database.get_rows_from_query(query, limit=0):
             file_checksums[db_row["provider_item_id"]] = str(db_row["details"])
+            if not db_row["available"]:
+                unavailable_mappings.append(db_row)
         # provider_mappings stores synthetic per-track ids for CUE sheets, not the
         # CUE path, so collect every track checksum per path for the scan classifier
         cue_file_checksums: dict[str, set[str]] = {}
@@ -870,6 +874,7 @@ class LocalFileSystemProvider(MusicProvider):
                     continue
                 for cue_track in cue_sheet.tracks:
                     cur_filenames.add(make_cue_track_id(cue_item.relative_path, cue_track.number))
+            await self._mark_found_mappings_available(unavailable_mappings, cur_filenames)
             total_items = len(items_to_process)
             self.logger.info(
                 "Found %d changed/new items to process for %s",
@@ -3258,6 +3263,28 @@ class LocalFileSystemProvider(MusicProvider):
                 "%s no longer names album %s, unlinking it", track.item_id, linked_album.name
             )
             await self.mass.music.tracks.remove_album_link(prior.item_id, linked_album.item_id)
+
+    async def _mark_found_mappings_available(
+        self, unavailable_mappings: Iterable[Mapping[str, Any]], found: set[str]
+    ) -> None:
+        """
+        Mark the unavailable library items whose unchanged file is found available again.
+
+        :param unavailable_mappings: The stored provider mappings that are unavailable.
+        :param found: The ids/paths present in this scan.
+        """
+        for mapping in unavailable_mappings:
+            if mapping["provider_item_id"] not in found:
+                continue
+            # the item may be removed from the library while the sync runs
+            with contextlib.suppress(MediaNotFoundError):
+                await self.mass.music.update_provider_mapping(
+                    MediaType(mapping["media_type"]),
+                    mapping["item_id"],
+                    self.instance_id,
+                    mapping["provider_item_id"],
+                    available=True,
+                )
 
     async def _process_orphaned_albums_and_artists(self) -> None:
         """Process deletion of orphaned albums and artists."""

@@ -92,7 +92,9 @@ async def _sync(
     """
     unchanged = {path for path, state in files.items() if state == "unchanged"}
     cast("MagicMock", provider.mass).music.database.get_rows_from_query = AsyncMock(
-        return_value=[{"provider_item_id": path, "details": "1"} for path in unchanged]
+        return_value=[
+            {"provider_item_id": path, "details": "1", "available": 1} for path in unchanged
+        ]
     )
 
     async def _enumerate(**kwargs: Any) -> None:
