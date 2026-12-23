@@ -1706,8 +1706,8 @@ queue and Den over and plays the queue again where it played. With a paused queu
 | Den is taken out with Kitchen, also on a protocol that moves the leader's own queue itself | the session is not the group that stays |
 | Den follows beside the session on another protocol | the session is not the group that stays |
 | Den can not play on the session's protocol right now, while Den itself stays available | the session could go on with Den, and the queue with Office |
-| Office has its DSP or its room correction on, or other output channels than Kitchen, on a protocol without multi-device DSP | the stream was made for Kitchen |
-| Kitchen's or Office's queue mixes in an overlay | the overlay goes with each speaker |
+| Office has its DSP or its room correction on, or other output channels than Kitchen, on a protocol without multi-device DSP that does not move the leader's own queue itself (GROUP-8) | the stream was made for Kitchen |
+| Kitchen's or Office's queue mixes in an overlay, on a protocol that does not move the leader's own queue itself (GROUP-8) | the overlay goes with each speaker |
 
 - End-to-end: **possible with** three players of a protocol that hands its session over; the
   case of a speaker that takes its next track ahead of time needs Sendspin players with legacy
