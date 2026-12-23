@@ -250,6 +250,25 @@ async def test_issues_in_view_are_those_of_the_spot_to_measure_next(
     assert (session.next_spot, session.issues) == (1, [CLIPPING])
 
 
+async def test_measuring_a_refused_spot_again_shows_its_old_issues_no_more(
+    mass: MusicAssistant, controller: RoomCorrectionController
+) -> None:
+    """Already the first update of the new measurement leaves out why the last one was refused."""
+    session = await start_session(controller)
+    await measure_step(session)
+    controller.engine.spot_issues = [PHONE_MOVED]  # type: ignore[union-attr]
+    await measure_step(session)
+    assert session.issues == [PHONE_MOVED]
+    shown: list[list[RoomCorrectionIssue]] = []
+    mass.subscribe(
+        lambda event: shown.append(event.data.issues), EventType.ROOM_CORRECTION_SESSION_UPDATED
+    )
+
+    await measure_step(session)
+
+    assert shown[0] == []
+
+
 async def test_retry_of_a_spot_whose_pilots_faded_is_analyzed_as_faded_before(
     controller: RoomCorrectionController,
 ) -> None:

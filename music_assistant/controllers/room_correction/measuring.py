@@ -195,7 +195,6 @@ class Measuring(PlayerControl):
             raise api_error(ActionUnavailable, ErrorCode.NO_CAPTURE)
         self._require_alone()
         self._start(self._run_spot if self._phone_checked else self._run_phone_check)
-        self.issues = []
 
     def set_volume(self, volume: int) -> None:
         """
@@ -380,6 +379,7 @@ class Measuring(PlayerControl):
 
     async def _run_phone_check(self) -> None:
         """Run the quiet check and the level step, then render the sweep schedule."""
+        self.issues = []
         self.live_level = None
         capture = self._connected_capture()
         level_signal = await asyncio.to_thread(self.engine.build_level_step, self.channels)
@@ -492,6 +492,7 @@ class Measuring(PlayerControl):
 
     async def _run_spot(self) -> None:
         """Record the current spot, the seat with the level check, and analyze it."""
+        self.issues = []
         index = self.next_spot
         schedule = self._seat_schedule if index == SEAT_SPOT else self._schedule
         assert schedule is not None
