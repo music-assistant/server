@@ -6,9 +6,11 @@ The proxy's side of the contract is its `docs/INTERFACE.md`.
 
 ## Switch
 
-The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). There is no config entry: the address decides, and a change takes a restart.
+The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). `PROXY_BASE_URL` holds that address, so the proxy is active on every install, and the environment variable names another proxy in its place. There is no config entry: the address decides, and a change takes a restart.
 
-While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started. `PROXY_BASE_URL` is empty, so for now the proxy is active only when a developer names one.
+The address is the proxy's issuer exactly as written, without a trailing slash or a path, because the install signs its token requests for that address.
+
+While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started.
 
 ## Package layout
 
