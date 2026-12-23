@@ -88,7 +88,8 @@ def combine_spots(
     it. Where a spot's quieter sweep found the
     chain to change its tone with level, every spot's confidence drops with it, and such bass
     bins, or the whole bass of a speaker whose limiter ducked the pilots, are marked as the
-    speaker's own bass processing.
+    speaker's own bass processing. This holds for an outlier spot too, as each spot tells it from
+    its own sweeps alone.
 
     :param spots: One result per spot, in measurement order.
     :param seat_index: Index of the main listening spot, None when it was not measured.
@@ -149,7 +150,7 @@ def combine_spots(
         )
         c_spatial = np.clip((SPREAD_ZERO_DB - spread) / (SPREAD_ZERO_DB - SPREAD_FULL_DB), 0, 1)
         confidence = c_snr * c_spatial
-        linearity = [lin for i in used if (lin := spots[i].channels[ch].linearity) is not None]
+        linearity = [lin for i in usable if (lin := spots[i].channels[ch].linearity) is not None]
         if linearity:
             confidence = confidence * np.min(linearity, axis=0)
         seat_order = sorted(used, key=lambda i: i != seat_index)
@@ -170,7 +171,7 @@ def combine_spots(
             spot_delays_s=[
                 spots[i].channels[ch].delay_s for i in seat_order if spots[i].phase_usable
             ],
-            own_bass=_own_bass(linearity, [spots[i] for i in used], ch),
+            own_bass=_own_bass(linearity, [spots[i] for i in usable], ch),
         )
     room = RoomResult(
         freq_hz=FREQ_HZ,

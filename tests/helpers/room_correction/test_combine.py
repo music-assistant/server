@@ -190,6 +190,27 @@ def test_bass_that_varies_with_volume_gets_speaker_bass_advice() -> None:
     assert not own_bass[FREQ_HZ > 160].any()
 
 
+@pytest.mark.parametrize("found_by", ["quieter sweep", "limiter"])
+def test_bass_processing_found_only_at_an_outlier_spot_still_counts(found_by: str) -> None:
+    """A seat left out of the average still tells that the speaker processes its own bass."""
+    bump = np.where((FREQ_HZ > 300) & (FREQ_HZ < 3000), 8.0, 0.0)
+    spots = [_spot(bump), *(_spot(np.zeros(len(FREQ_HZ))) for _ in range(3))]
+    if found_by == "limiter":
+        spots[0].pilot_gate = PilotGate(speaker_limiter=True, duck_db={"A": 4.0})
+    else:
+        spots[0].channels["A"].linearity = np.where(FREQ_HZ < 80, 0.0, 1.0)
+
+    room = combine_spots(spots, mic="ignore_mic_limits")
+
+    assert room.spots_dropped == [0]
+    assert speaker_bass_advice(room) == [{"code": "speaker_bass"}]
+    own_bass = room.channels["A"].own_bass
+    assert own_bass is not None
+    assert own_bass[FREQ_HZ < 80].all()
+    if found_by == "quieter sweep":
+        assert room.channels["A"].confidence[FREQ_HZ < 80].max() == 0.0
+
+
 def test_phone_microphone_is_trusted_only_where_it_measures_well() -> None:
     """A phone's own microphone counts fully in the midrange, little at 20 Hz, not from 8 kHz."""
     spots = [_spot(np.zeros(len(FREQ_HZ))) for _ in range(3)]
