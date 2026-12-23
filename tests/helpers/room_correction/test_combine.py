@@ -8,6 +8,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
+from music_assistant.helpers.room_correction.advice import speaker_bass_advice
 from music_assistant.helpers.room_correction.analysis import (
     analyze_spot,
 )
@@ -25,6 +26,7 @@ from music_assistant.helpers.room_correction.models import (
     SpotResult,
 )
 from music_assistant.helpers.room_correction.stimulus import build_schedule
+from music_assistant.helpers.room_correction.target import TRANSITION_HZ
 
 from .common import FS
 from .test_analysis import _record_spot
@@ -132,6 +134,40 @@ def test_combine_lowers_every_spot_where_the_seat_found_level_dependence() -> No
     assert room.channels["A"].confidence == pytest.approx(
         plain.channels["A"].confidence * linearity
     )
+
+
+def test_active_speaker_limiter_gets_speaker_bass_advice() -> None:
+    """A limiter in one speaker marks the whole bass of that speaker as its own processing."""
+    gate = PilotGate(speaker_limiter=True, duck_db={"A": 4.0, "B": 0.2})
+    spots = [_spot(np.zeros(len(FREQ_HZ))) for _ in range(3)]
+    for spot in spots:
+        spot.channels["B"] = replace(spot.channels["A"])
+    assert speaker_bass_advice(combine_spots(spots)) == []
+
+    room = combine_spots([replace(spots[0], pilot_gate=gate), *spots[1:]])
+
+    assert speaker_bass_advice(room) == [{"code": "speaker_bass"}]
+    own_bass = {ch: rc.own_bass for ch, rc in room.channels.items()}
+    assert own_bass["A"] is not None
+    assert own_bass["B"] is not None
+    assert own_bass["A"].tolist() == (FREQ_HZ < TRANSITION_HZ).tolist()
+    assert not own_bass["B"].any()
+
+
+def test_bass_that_varies_with_volume_gets_speaker_bass_advice() -> None:
+    """Bass that changed shape at the quieter sweep counts as processed by the speaker there."""
+    spots = [_spot(np.zeros(len(FREQ_HZ))) for _ in range(3)]
+    spots[0].channels["A"].linearity = np.ones(len(FREQ_HZ))
+    assert speaker_bass_advice(combine_spots(spots)) == []
+
+    spots[0].channels["A"].linearity = np.where(FREQ_HZ < 80, 0.0, 1.0)
+    room = combine_spots(spots)
+
+    assert speaker_bass_advice(room) == [{"code": "speaker_bass"}]
+    own_bass = room.channels["A"].own_bass
+    assert own_bass is not None
+    assert own_bass[FREQ_HZ < 80].all()
+    assert not own_bass[FREQ_HZ > 160].any()
 
 
 def test_phone_microphone_is_trusted_only_where_it_measures_well() -> None:
