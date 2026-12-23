@@ -728,7 +728,7 @@ the output plan puts a limiter right after the correction while the player's DSP
 as a Safety Limiter filter at its defaults and listed as one in the DSP details. With the DSP
 on it adds none, the chain after the correction is the user's own. The limiter of volume
 normalization sits ahead of the correction and follows its own rule: it stays while the
-player's DSP is off, so such a stream has both.
+player's DSP is off, so such a stream can have both.
 
 Which stream gets the stage:
 
