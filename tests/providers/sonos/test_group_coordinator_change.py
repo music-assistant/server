@@ -146,7 +146,8 @@ class _Household:
         player._config.name = None
         player.connected = True
         player.cloud_queue_id = None
-        player.group_queue_id = None
+        player.cloud_queue_path_tag = None
+        player._renders_group_queue = False
         player._flow_queue_id = None
         player._flow_media = None
         player.cloud_queue_item_generation = 1
@@ -459,7 +460,8 @@ async def test_a_new_coordinator_given_a_play_in_the_meantime_is_left_alone() ->
 async def test_a_moved_group_of_a_group_players_queue_stops_playback() -> None:
     """Only a player's own queue is handed over; a group player's stops, as core dissolves it."""
     home = _Household()
-    home.office.cloud_queue_id = home.office.group_queue_id = SYNC_GROUP
+    home.office.cloud_queue_id = SYNC_GROUP
+    home.office._renders_group_queue = True
     home.serve(f"mass:{SYNC_GROUP}")
     # no track the speaker that took over plays on by itself: it is not served as a file
     home.mass.streams.serves_in_parts.return_value = False
