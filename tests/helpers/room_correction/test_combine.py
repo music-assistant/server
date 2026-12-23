@@ -66,14 +66,15 @@ def test_combine_drops_outlier_spot() -> None:
     assert room.spots_dropped == [3]
 
 
-def test_spots_that_are_all_ruled_out_are_all_kept_with_less_confidence() -> None:
+@pytest.mark.parametrize("speakers", ["AB", "ABC"])
+def test_spots_are_all_kept_with_less_confidence_when_under_two_agree(speakers: str) -> None:
     """Speakers that each rule out another spot leave a result, trusted less for the spread."""
     bump = np.where((FREQ_HZ > 300) & (FREQ_HZ < 3000), 12.0, 0.0)
     flat = np.zeros(len(FREQ_HZ))
     spots = []
     for index in range(3):
         channels = {
-            ch: _spot(bump if index == k else flat).channels["A"] for k, ch in enumerate("ABC")
+            ch: _spot(bump if index == k else flat).channels["A"] for k, ch in enumerate(speakers)
         }
         spots.append(replace(_spot(flat), channels=channels))
 
