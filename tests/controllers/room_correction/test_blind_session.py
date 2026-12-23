@@ -608,6 +608,84 @@ async def test_newer_command_wins_over_a_blind_block_that_is_prepared(
     assert (newer is not None) == (command == "blind")
 
 
+async def test_blind_block_does_not_start_in_a_session_that_ends(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A block that is ready while the preview ends would leave its deleted taps on the player."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    await controller.preview(session.session_id, DETAILED)
+    waiting, released = _pause_first_taps(session, monkeypatch)
+    starting = asyncio.create_task(controller.start_blind(session.session_id, SOUNDS))
+    await waiting.wait()
+    following, followed = asyncio.Event(), asyncio.Event()
+
+    async def _slow_follow(_player_id: str, **_kwargs: Any) -> None:
+        following.set()
+        await followed.wait()
+
+    monkeypatch.setattr(mass.config, "follow_dsp_change", _slow_follow)
+    ending = asyncio.create_task(controller.discard_session(session.session_id))
+    await following.wait()
+    released.set()
+    done, _ = await asyncio.wait([starting], timeout=1.0)
+    followed.set()
+    await ending
+
+    assert done
+    assert isinstance(starting.exception(), InvalidCommand)
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+
+
+async def test_music_that_starts_while_a_blind_block_is_prepared_does_not_refuse_it(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The preview that new music gets by itself is no newer choice of the user."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    player.state.playback_state = PlaybackState.IDLE
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    await asyncio.sleep(0)
+    session._auto_preview = True
+    waiting, released = _pause_first_taps(session, monkeypatch)
+    starting = asyncio.create_task(controller.start_blind(session.session_id, SOUNDS))
+    await waiting.wait()
+
+    player.state.playback_state = PlaybackState.PLAYING
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    while session.preview is None:
+        await asyncio.sleep(0)
+    released.set()
+    await starting
+
+    assert controller.get_blind(session.session_id) is not None
+    assert controller.get_session(session.session_id).preview == RoomCorrectionVariant.UNKNOWN
+
+
+async def test_blind_block_starts_over_a_label_switch_that_was_still_waiting(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A switch asked for in the block before is older than the start, however late it plays."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    await controller.start_blind(session.session_id, SOUNDS)
+    before = session.blind_state()
+    waiting, released = _pause_first_taps(session, monkeypatch)
+    async with session._label_lock:
+        switching = asyncio.create_task(controller.play_blind(session.session_id, "2"))
+        await asyncio.sleep(0)
+        starting = asyncio.create_task(controller.start_blind(session.session_id, SOUNDS[::-1]))
+        await waiting.wait()
+    await switching
+    released.set()
+    await starting
+
+    after = session.blind_state()
+    assert before is not None
+    assert after is not None
+    assert after["block_id"] != before["block_id"]
+
+
 async def test_blind_block_is_refused_while_a_design_change_is_prepared(
     mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -57,6 +57,8 @@ class BlindCompare(Result):
         self._blind_retired: list[str] = []
         # counts the starts, so one that is prepared late leaves a newer one alone
         self._blind_starts = 0
+        # counts the previews and stops the user asked for, not what plays by itself
+        self._preview_choices = 0
         # the label of the blind block whose switch the player has not told as heard yet
         self._pending_label: str | None = None
         # one label switch at a time, each done once the player told when it is heard
@@ -111,7 +113,7 @@ class BlindCompare(Result):
         if keys[0] == keys[1]:
             raise InvalidDataError(f"Invalid blind sounds: {sounds}")
         self._blind_starts += 1
-        asked = (self._blind_starts, self._preview_seq, (self.sound, self.options))
+        asked = (self._blind_starts, self._preview_choices, (self.sound, self.options))
         stages: dict[DesignKey, list[RoomCorrectionStage]] = {}
         try:
             # a sound that is being designed would replace the block once it is ready
@@ -197,6 +199,7 @@ class BlindCompare(Result):
         """Stop the blind block, show its result and preview the selected version again."""
         if self._blind is None or self._blind.result is not None:
             raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
+        self._preview_choices += 1
         await self._end_block(self._blind)
 
     async def set_preview(
@@ -216,6 +219,7 @@ class BlindCompare(Result):
             self._require_alone()
             self._check_choice(variant, replace(self.options, **self._overrides(options)))
             self._drop_block()
+        self._preview_choices += 1
         await super().set_preview(variant, options)
 
     async def end_preview(self, follow: bool = True) -> None:
@@ -322,6 +326,16 @@ class BlindCompare(Result):
             raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
         return self._blind
 
+    async def _stop(self, resume_music: bool) -> None:
+        """
+        Stop whatever runs, also a blind block that is still prepared.
+
+        :param resume_music: Also resume the music that measuring stopped.
+        """
+        # refuses the start that waits, which would play once the preview has ended
+        self._blind_starts += 1
+        await super()._stop(resume_music)
+
     def _drop_block(self) -> None:
         """End the blind block, the sound that plays shown as it is."""
         if self._blind is None:
@@ -344,11 +358,11 @@ class BlindCompare(Result):
         """
         Raise when the user chose something newer than a blind block that starts.
 
-        :param asked: The number of the start, the last preview command and the design by then.
+        :param asked: The number of the start, of the previews the user chose and the design by then.
         """
         design = (self.sound, self.options)
         if (
-            asked != (self._blind_starts, self._preview_seq, design)
+            asked != (self._blind_starts, self._preview_choices, design)
             or design != self._target
             or self.state not in RESULT_STATES
         ):
