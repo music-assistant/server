@@ -704,6 +704,54 @@ async def test_a_leader_hands_its_session_over_only_while_it_plays_an_item_in_pa
     assert kitchen.can_hand_over_session is hands_over
 
 
+@pytest.mark.parametrize(
+    ("state", "hands_over"),
+    [
+        ("plays its own queue", True),
+        ("paused in it", False),
+        ("has a member that plays in flow mode", False),
+        ("gets its track as a stream", False),
+        ("plays the group's queue", False),
+        ("follows another speaker", False),
+        ("disconnected", False),
+    ],
+)
+async def test_a_leader_hands_its_own_queue_over_only_while_any_member_can_play_it_on(
+    make_home: Callable[..., _Household],
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    hands_over: bool,
+) -> None:
+    """Test the own queue survives a leader whose group plays it in parts, with no member in flow mode."""
+    home = make_home(
+        "lossless_compressed" if state == "gets its track as a stream" else "lossless_uncompressed"
+    )
+    kitchen, group = home.kitchen, home.kitchen.group_controller
+    if state != "plays the group's queue":
+        _play(home, "own queue")
+    if state == "paused in it":
+        group._playback_status_data = cast(
+            "Any", {**PLAYING, "playbackState": "PLAYBACK_STATE_PAUSED"}
+        )
+    elif state == "has a member that plays in flow mode":
+        # not the member Sonos picks: any member can end up leading the group
+        monkeypatch.setattr(SonosPlayer, "flow_mode", property(lambda s: s is home.study))
+    elif state == "gets its track as a stream":
+        _play_at_another_speed(home, KITCHEN_QUEUE)
+    elif state == "follows another speaker":
+        kitchen.client._handle_groups_event(
+            cast("Any", _groups((BATHROOM_GROUP, BATHROOM, [BATHROOM, KITCHEN, STUDY])))
+        )
+        # the group it follows plays the same track
+        kitchen.group_controller._playback_metadata_data = group.playback_metadata
+        kitchen.group_controller._playback_status_data = group._playback_status_data
+    elif state == "disconnected":
+        kitchen.connected = False
+
+    assert kitchen.hands_over_own_queue is hands_over
+    assert kitchen.can_hand_over_session is (state == "plays the group's queue")
+
+
 async def test_a_leader_that_steps_out_hands_its_cloud_queue_to_the_new_coordinator(
     home: _Household,
 ) -> None:
@@ -2160,9 +2208,16 @@ async def test_the_old_leader_plays_something_else_next_to_its_moved_own_queue(
     assert home.commands(BATHROOM) == []
 
 
-@pytest.mark.parametrize("state", ["gets its track as a stream", "leads a group made by hand"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "gets its track as a stream",
+        "leads a paused group made by hand",
+        "leads a group made by hand whose member plays in flow mode",
+    ],
+)
 async def test_a_leader_that_can_not_hand_over_leaves_its_group_as_before(
-    make_home: Callable[..., _Household], state: str
+    make_home: Callable[..., _Household], monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
     """Test such a leader only leaves, and the move is handled as one the speakers made."""
     home = make_home(
@@ -2170,8 +2225,14 @@ async def test_a_leader_that_can_not_hand_over_leaves_its_group_as_before(
     )
     if state == "gets its track as a stream":
         _play_at_another_speed(home)
-    elif state == "leads a group made by hand":
+    else:
         home.play(KITCHEN_QUEUE, "own0", group_queue=False)
+    if state == "leads a paused group made by hand":
+        home.kitchen.group_controller._playback_status_data = cast(
+            "Any", {**PLAYING, "playbackState": "PLAYBACK_STATE_PAUSED"}
+        )
+    elif state == "leads a group made by hand whose member plays in flow mode":
+        monkeypatch.setattr(SonosPlayer, "flow_mode", property(lambda s: s is home.bathroom))
 
     await _step_out(home)
 
@@ -2190,10 +2251,81 @@ async def test_a_leader_that_can_not_hand_over_leaves_its_group_as_before(
         assert home.commands(BATHROOM) == STOP
         home.queues.transfer_queue.assert_not_awaited()
     else:
-        # the queue of the leader goes to the player that leads the group now
+        # the queue of the leader goes to the player that leads the group now, loaded anew
+        home.queues.transfer_queue.assert_awaited_once_with(
+            KITCHEN_QUEUE, f"pl_{BATHROOM}", auto_play=False
+        )
+        home.queues.move_playing_queue.assert_not_called()
+
+
+async def test_a_leader_of_a_group_made_by_hand_steps_out_and_its_own_queue_moves_with_it(
+    home: _Household,
+) -> None:
+    """Test the own queue has moved to the player of the member that leads when the leave returns."""
+    item_id = f"{_play(home, 'own queue')}@{GENERATION}"
+    window = await home.window(home.queue_path, item_id)
+    kept = _kept(home.kitchen)
+
+    await _step_out(home)
+
+    home.queues.move_playing_queue.assert_called_once_with(KITCHEN_QUEUE, f"pl_{BATHROOM}")
+    home.queues.transfer_queue.assert_not_awaited()
+    assert home.queues.changing == set()
+    assert home.kitchen._stepping_out is False
+    assert home.kitchen.playback_state == PlaybackState.IDLE
+    assert home.bathroom.playback_state == PlaybackState.PLAYING
+    assert home.bathroom.group_members == [BATHROOM, STUDY]
+    # no hand-over of a move the speakers made, and no report left to run
+    assert home.tasks == []
+    assert _kept(home.bathroom) == kept
+    assert _kept(home.kitchen) == CLEAN
+    assert _item_ids_of(await home.window(home.queue_path, item_id)) == _item_ids_of(window)
+    assert home.commands(KITCHEN) == ["groups.modify_group_members"]
+    assert home.commands(BATHROOM) == []
+    assert home.commands(STUDY) == []
+
+
+async def test_a_leader_that_moved_its_own_queue_leaves_its_answer_to_come(
+    home: _Household, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the leave of a leader whose queue moved is not called off, and a failed answer logged."""
+    _play(home, "own queue")
+    home.leave_answer = asyncio.Event()
+    leave = cast("AsyncMock", home.apis[KITCHEN].groups.modify_group_members)
+    moves = leave.side_effect
+
+    async def _late_failure(*args: object, **kwargs: object) -> None:
+        await moves(*args, **kwargs)
+        raise CommandTimeout("groups.modifyGroupMembers", 10)
+
+    leave.side_effect = _late_failure
+
+    with caplog.at_level(logging.DEBUG):
+        async with asyncio.timeout(2):
+            await _step_out(home)
         home.queues.move_playing_queue.assert_called_once_with(KITCHEN_QUEUE, f"pl_{BATHROOM}")
-        home.queues.transfer_queue.assert_not_awaited()
-        assert home.commands(BATHROOM) == []
+        assert "did not answer for leaving its group" not in caplog.text
+        home.leave_answer.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    assert f"{KITCHEN} did not answer for leaving its group" in caplog.text
+    assert home.kitchen._stepping_out is False
+
+
+async def test_a_leader_that_moved_its_own_queue_returns_on_its_answer_while_it_names_its_group(
+    home: _Household, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test the answer of the leader ends the wait, while its connection still names the group."""
+    monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
+    _play(home, "own queue")
+    home.asked_too_early[KITCHEN] = 1000
+
+    async with asyncio.timeout(2):
+        await _step_out(home)
+
+    home.queues.move_playing_queue.assert_called_once_with(KITCHEN_QUEUE, f"pl_{BATHROOM}")
+    assert home.kitchen._stepping_out is False
 
 
 @pytest.mark.parametrize("failure", ["no speaker reports the move", "a speaker that is not ours"])
@@ -2422,6 +2554,34 @@ async def test_an_own_queue_moves_to_the_player_of_the_new_leader_and_plays_on(
 
     _assert_plays_on(real, holder=KITCHEN, left=BATHROOM)
     assert queues.queue_id_for(f"pl_{BATHROOM}") == BATHROOM_OWN
+
+
+async def test_an_own_queue_has_moved_when_its_leader_taken_out_in_music_assistant_returns(
+    home: _Household,
+) -> None:
+    """Test the own queue plays on at the player of the new leader once the leave returns."""
+    real = _RealQueues(home)
+    queues = real.queues
+    home.play(KITCHEN_OWN, "own0", group_queue=False)
+    await asyncio.sleep(1)
+    real.log.clear()
+
+    await _step_out(home)
+
+    assert queues.queue_id_for(f"pl_{BATHROOM}") == KITCHEN_OWN
+    assert queues.queue_id_for(f"pl_{KITCHEN}") == BATHROOM_OWN
+    assert not queues._queues_changing_hands
+    moved = queues.queue_data(KITCHEN_OWN)
+    assert (moved.queue.state, moved.session_id) == (PlaybackState.PLAYING, "session")
+    assert moved.queue.current_item is not None
+    assert moved.queue.current_item.queue_item_id == "own0"
+    emptied = queues.queue_data(BATHROOM_OWN)
+    assert (emptied.queue.state, emptied.queue.items, emptied.items) == (PlaybackState.IDLE, 0, [])
+    playing = real.players[BATHROOM]
+    assert (playing.playback_state, playing.active_source) == (PlaybackState.PLAYING, KITCHEN_OWN)
+    assert real.players[KITCHEN].playback_state == PlaybackState.IDLE
+    await asyncio.sleep(1)
+    _assert_plays_on(real, holder=BATHROOM, left=KITCHEN)
 
 
 async def _leave_and_report_the_role_late(home: _Household, leader: str, member: str) -> None:

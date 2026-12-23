@@ -989,8 +989,9 @@ A sync leader that leaves its own group while it plays its own queue hands the g
 when that queue plays or is paused, and also when it is idle if the leader is taken out on request
 (unchecked in the member list of the group, which reaches the server as `players/cmd/set_members`).
 Members taken out in the same change leave the leader as well, after the hand-over.
-Of the members left that can be played to, the new leader is the first that renders audio and can
-play on the protocol the group plays on, else the first that renders audio. It takes a queue with
+Unless the protocol's devices pick it (below), the new leader is, of the members left that can be
+played to, the first that renders audio and can play on the protocol the group plays on, else the
+first that renders audio. It takes a queue with
 items over (a stopped one stays stopped at its position), the other members join it, and it plays
 on when the music was playing. With an empty queue nothing moves: the new leader is released from
 the old leader's group, keeps its own queue, and the other members join it. Without such a member,
@@ -999,10 +1000,17 @@ itself off, taken by an external source), the group dissolves and the leader sto
 group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
-A playing queue reaches the new leader in one of two ways. When the new leader can lead the
-session on (`_session_to_hand_over`), the leader steps out of the session and nothing stops: the
-queue moves to the new leader while it plays (`move_playing_queue`), in the same playback session,
-and the new leader takes the other members over. That needs a protocol that hands its session over
+A playing queue reaches the new leader in one of three ways. On a protocol that moves the leader's
+own queue itself (`hands_over_own_queue`, Sonos), with a session that holds exactly the members that
+stay, Music Assistant picks no new leader: the leader steps out of its group (`set_members` with
+only its own id to remove), its devices pick the member that leads on, and the protocol moves the
+queue to that member's player while it plays (`move_playing_queue`) before the call returns. Nothing
+is regrouped, and a power off that follows finds the leader with the emptied queue. When the call
+returns with the queue still on the leader, the queue starts again on the elected member as below;
+when it fails, the command fails. When the new leader can lead the session on
+(`_session_to_hand_over`), the leader steps out of the session and nothing stops: the queue moves to
+the new leader while it plays (`move_playing_queue`), in the same playback session, and the new
+leader takes the other members over. That needs a protocol that hands its session over
 (`can_hand_over_session`), a queue that plays the session as one stream (in flow mode, or a radio
 station or live source on a protocol that is handed no next item), a session that holds exactly the
 members that stay, each on the session's protocol and able to play on it, a new leader that can play

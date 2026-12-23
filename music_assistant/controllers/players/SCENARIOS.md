@@ -1664,14 +1664,24 @@ whose output channels are set to 5.1 or 7.1 plays the stream as it is too, as th
 group is stereo. Otherwise (GROUP-88) Kitchen stops first, and Office plays the queue again from
 the place it stopped.
 
+When their protocol moves the leader's own queue itself (Sonos), the music never stops either:
+Kitchen steps out of the group, its speakers pick the member that leads on, Office or Den, and
+the queue moves to the player of that member while it plays, at the place it reached. That
+member leads the other; Music Assistant picks no leader and regroups no one, and the stop of a
+power off finds Kitchen with the emptied queue. When the queue stays with Kitchen all the same,
+Office takes it over and plays it again from the place it was.
+
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
-  The music that plays on needs three players of a protocol that hands its session over.
+  The music that plays on needs three players of a protocol that hands its session over, or
+  Sonos speakers for the queue that moves.
 - Proven by:
   - `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
   - `test_grouping.py::test_a_leader_taken_out_in_the_member_list_hands_its_playing_queue_to_a_member`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_follows_the_new_leader`
   - `test_grouping.py::test_a_playing_leader_that_leaves_steps_out_of_its_session_which_plays_on`
+  - `test_grouping.py::test_a_leader_that_hands_its_own_queue_over_leaves_it_to_the_member_its_speakers_pick`
+  - `test_grouping.py::test_a_leader_whose_speakers_do_not_move_its_own_queue_has_it_played_again_on_a_member`
   - `test_grouping.py::test_a_client_sees_the_music_play_on_while_its_leader_steps_out`
   - `test_grouping.py::test_a_new_leader_with_dsp_leads_on_where_each_speaker_applies_its_own_dsp`
   - `test_grouping.py::test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader`
@@ -1690,10 +1700,10 @@ queue and Den over and plays the queue again where it played. With a paused queu
 | its queue is paused | there is no stream to keep |
 | its queue was just stopped, and Kitchen does not show it yet | the stream is gone |
 | its queue steps to its next track after a Next | the position is about to change |
-| the speakers take their next track ahead of time (music or a station), or play track by track | the next track would open through Office |
+| the speakers take their next track ahead of time (music or a station), or play track by track, on a protocol that does not move the leader's own queue itself (GROUP-8) | the next track would open through Office |
 | the protocol does not let another speaker lead the session on | Office can not lead it |
 | Den dropped off, while Kitchen still feeds it | the session is not the group that stays |
-| Den is taken out with Kitchen | the session is not the group that stays |
+| Den is taken out with Kitchen, also on a protocol that moves the leader's own queue itself | the session is not the group that stays |
 | Den follows beside the session on another protocol | the session is not the group that stays |
 | Den can not play on the session's protocol right now, while Den itself stays available | the session could go on with Den, and the queue with Office |
 | Office has its DSP or its room correction on, or other output channels than Kitchen, on a protocol without multi-device DSP | the stream was made for Kitchen |
@@ -1705,6 +1715,7 @@ queue and Den over and plays the queue again where it played. With a paused queu
 - Proven by:
   - `test_grouping.py::test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_it_first`
   - `test_grouping.py::test_a_member_taken_out_together_with_its_playing_leader_is_not_led_on`
+  - `test_grouping.py::test_a_member_taken_out_with_a_leader_that_hands_its_own_queue_over_is_not_led_on`
   - `test_grouping.py::test_a_leader_with_a_member_beside_its_session_stops_before_it_hands_it_over`
   - `test_grouping.py::test_a_leader_with_a_member_that_can_not_play_on_the_session_stops_before_it_hands_it_over`
 
