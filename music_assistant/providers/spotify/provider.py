@@ -73,7 +73,7 @@ from music_assistant.helpers.throttle_retry import (
     ThrottlerManager,
     current_priority,
 )
-from music_assistant.helpers.util import lock
+from music_assistant.helpers.util import collect_cooperatively, lock
 from music_assistant.models.music_provider import (
     ARTIST_ALBUMS_LIMIT,
     MusicProvider,
@@ -2104,12 +2104,12 @@ class SpotifyProvider(MusicProvider):
                     endpoint, total, episodes[:-dropped]
                 ):
                     return {**stored, "total": total, "episodes": episodes[:-dropped]}
-        episodes = page_episodes
-        async for item in self._get_all_items(
-            endpoint, limit=EPISODE_PAGE_SIZE, use_cache=False, start=EPISODE_PAGE_SIZE
-        ):
-            if item.get("id"):
-                episodes.append(item)
+        other_episodes = await collect_cooperatively(
+            self._get_all_items(
+                endpoint, limit=EPISODE_PAGE_SIZE, use_cache=False, start=EPISODE_PAGE_SIZE
+            )
+        )
+        episodes = page_episodes + [item for item in other_episodes if item.get("id")]
         return {"total": total, "episodes": episodes, "loaded_at": now}
 
     async def _last_page_matches(
