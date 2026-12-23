@@ -282,6 +282,23 @@ class SyncGroupPlayer(PlayerProtocol):
         return None
 
     @property
+    def trusts_reported_source(self) -> bool:
+        """Return whether an input the sync leader plays counts as a takeover of the group."""
+        if not (leader := self.sync_leader) or not (device := leader.device_protocol):
+            return False
+        # next to another output the report of the device can be stale, and an input that is
+        # passive or can play is not selected again by a resume, such as after an announcement
+        return (
+            device.trusts_reported_source
+            and self._active_session_protocol() is device
+            and any(
+                x.is_input and not x.passive and not x.can_play_pause
+                for x in device.source_list
+                if x.id == device.active_source
+            )
+        )
+
+    @property
     def source_list(self) -> list[PlayerSource]:
         """
         Return list of available (native) sources for this player.
