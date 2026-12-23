@@ -243,6 +243,32 @@ def test_tilt_on_top_raises_the_treble_by_its_slope() -> None:
     assert slope == pytest.approx(1.0, abs=0.25)
 
 
+@pytest.mark.parametrize("gain_db", [4.0, -4.0])
+def test_followed_treble_trend_leaves_broad_changes_and_corrects_narrow_ones(
+    gain_db: float,
+) -> None:
+    """A treble shelf stays as measured, a narrow peak or dip on top of it is still corrected."""
+    octaves = np.log2(FREQ_HZ / 2500)
+    shelf = gain_db / (1 + np.exp(-4 * octaves))
+    narrow = gain_db * np.exp(-0.5 * (np.log2(FREQ_HZ / 5000) / 0.1) ** 2)
+
+    def desired_db(mag_db: np.ndarray, follow: bool) -> np.ndarray:
+        room = RoomResult(
+            FREQ_HZ, {"A": RoomChannel(mag_db, np.ones(len(FREQ_HZ)), 0.0, 0.0)}, [0, 1, 2], []
+        )
+        target = TargetCurve(
+            tilt_db_per_octave=0.0, follow_offset_db_per_octave=None, follow_treble_trend=follow
+        )
+        return desired_corrections(room, target, 16000.0)["A"].desired_db
+
+    treble = (FREQ_HZ >= 1500) & (FREQ_HZ <= 10000)
+    at_5k = int(np.argmin(np.abs(FREQ_HZ - 5000)))
+
+    assert np.abs(desired_db(shelf, follow=False)[treble]).max() > 1.5
+    assert np.abs(desired_db(shelf, follow=True)[treble]).max() < 0.3
+    assert desired_db(shelf + narrow, follow=True)[at_5k] * np.sign(gain_db) < -0.8
+
+
 def _sloped_room(slopes: dict[str, float], spots: int = 3) -> RoomResult:
     """Return a room whose channels fall by a straight line in dB per octave, fully trusted."""
     channels = {
