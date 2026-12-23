@@ -20,6 +20,9 @@
     "invalid_calibration": "The microphone calibration file cannot be read.",
     "no_pair_cancel": "The speaker pair has no bass mode it can cancel.",
     "not_adjustable": "This room correction profile cannot be changed.",
-    "unsaved_result": "Save or discard the unsaved measurement of this player first."
+    "unsaved_result": "Save or discard the unsaved measurement of this player first.",
+    "listen_longer": "Listen to both sounds a little longer first.",
+    "between_tracks": "The player plays the end of a track and takes no other sound for it. Try again once the next track plays.",
+    "restarting_player": "This player pauses the music to change its sound, so it cannot compare sounds blind."
   }
 }
