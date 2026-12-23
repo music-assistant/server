@@ -64,6 +64,25 @@ async def test_a_sync_brings_back_tracks_whose_file_is_found(
     assert await _availability(mass) == {"Song 1": True, "Song 2": True}
 
 
+async def test_tracks_of_a_cue_sheet_without_its_audio_file_stay_unavailable(
+    mass: MusicAssistant, library: Library
+) -> None:
+    """Tracks of a CUE sheet are only available again once its audio file is back."""
+    library.add("Artist/Album/album.flac", artist="Artist", album="Album")
+    (library.root / "Artist/Album/album.cue").write_text(CUE_SHEET, encoding="utf-8")
+    provider = await _load_provider(mass, library)
+    await _sync(provider, library)
+    await _mark_all_unavailable(mass)
+
+    library.remove("Artist/Album/album.flac")
+    await _sync(provider, library)
+    assert await _availability(mass) == {"Song 1": False, "Song 2": False}
+
+    library.add("Artist/Album/album.flac", artist="Artist", album="Album")
+    await _sync(provider, library)
+    assert await _availability(mass) == {"Song 1": True, "Song 2": True}
+
+
 async def test_a_track_on_a_share_that_is_down_stays_unavailable(
     mass: MusicAssistant, library: Library
 ) -> None:
