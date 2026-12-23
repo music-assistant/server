@@ -425,6 +425,7 @@ class Measuring(PlayerControl):
         self._level_result = level
         self._note_start_delay(level)
         if quiet.needs_repeat or level.needs_repeat:
+            self._phone_checked = False
             self._set_state(self._idle_state())
             return
         await self._accept_phone_check()

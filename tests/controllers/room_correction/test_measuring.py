@@ -385,6 +385,26 @@ async def test_phone_check_continued_anyway_lets_spots_be_measured(
     assert session.spots[0].status == "ok"
 
 
+async def test_refused_phone_check_ends_the_pass_of_the_one_before(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A check repeated from the live level step that is refused has to be repeated or passed over."""
+    patch_session(monkeypatch, "LIVE_LEVEL_UPDATE_SECONDS", 0.01)
+    session = await start_session(controller)
+    await measure_step(session)
+    controller.engine.level_issues = [SPEAKER_NOT_HEARD]  # type: ignore[union-attr]
+    heard = next_event(mass, lambda data: data.live_level is not None)
+    controller.start_level(session.session_id)
+    await heard
+    await measure_step(session)
+
+    assert session.snapshot().can_continue_anyway
+    await measure_step(session)
+
+    assert not session.spots
+    assert session.issues == [SPEAKER_NOT_HEARD]
+
+
 async def test_volume_change_after_a_refused_phone_check_needs_a_new_check(
     controller: RoomCorrectionController,
 ) -> None:
