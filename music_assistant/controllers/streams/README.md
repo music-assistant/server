@@ -723,7 +723,7 @@ player's room correction runs in that process too, ahead of the filters, and a c
 it plays counts as a DSP change. A room correction session can replace it in memory by a
 version it previews (`set_room_correction_preview`), and switch it and the DSP off for a test
 signal (`set_dsp_bypass`). The DSP details name the profile that plays, and none for a preview.
-An output that plays either is never reported bit perfect.
+An output whose audio either one changes is never reported bit perfect.
 
 A correction can push audio at full scale over full scale, measured up to +1.5 dBFS for a level
 only version, +2.8 dBFS with the bass timing and +4.4 dBFS with the full timing corrected. So
