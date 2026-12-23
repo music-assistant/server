@@ -3093,7 +3093,7 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "ready_in_ms=0 ready_at_unix_ms=0"
     )
     assert stream._clock_stall_warned is True
-    assert player.ptp_clock_stalled is True
+    assert player.ptp_clock_stalled_mode == player.streaming_mode
     player.provider.mass.config.set_protocol_value.assert_not_called()
     player.provider.mass.create_task.assert_not_called()
 
@@ -3102,7 +3102,7 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "[STATUS] clock_ready mode=ptp state=ready streak_ms=2000 exchanges=8 "
         "ready_in_ms=0 ready_at_unix_ms=1750000002300"
     )
-    assert cast("bool", player.ptp_clock_stalled) is False
+    assert player.ptp_clock_stalled_mode is None
 
     # A superseded stream's stalled clock is the newer session resetting it on
     # the receiver, not a verdict about the device: it does not report a
@@ -3115,7 +3115,7 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "ready_in_ms=0 ready_at_unix_ms=0"
     )
     assert superseded._clock_stall_warned is False
-    assert superseded_player.ptp_clock_stalled is not True
+    assert superseded_player.ptp_clock_stalled_mode != superseded_player.streaming_mode
 
 
 def test_native_control_failure_warns_once_and_never_touches_config(
