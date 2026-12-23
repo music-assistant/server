@@ -28,7 +28,7 @@ The commands:
 
 - `room_correction/profiles/list` returns a player's profiles as `RoomCorrectionProfile` models, newest first. They leave out `player_id`, `test_volume`, `level_match_db`, `peq`, `correction` and `format_version`.
 - `room_correction/profiles/rename` renames a profile, also in the playback details of the streams that play it.
-- `room_correction/profiles/delete` deletes a profile. When its player played it, the player's room correction is switched off. Files that cannot be deleted are logged as an error, and the profile may then be back after a restart.
+- `room_correction/profiles/delete` deletes a profile. When its player played it, the player's room correction is switched off. An edit that has the profile open ends with `unknown_profile`, and its preview with it. Files that cannot be deleted are logged as an error, and the profile may then be back after a restart.
 - `room_correction/get(player_id)` returns the player's setting as a `RoomCorrectionSetting` model (`player_id`, `enabled`, `profile_id`). A setting whose profile is not stored counts as off.
 - `room_correction/set(player_id, enabled, profile_id)` switches room correction on or off and chooses which profile plays. Switching off keeps the chosen profile.
 

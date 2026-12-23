@@ -400,7 +400,7 @@ class Result(Measuring):
 
     async def open_profile(self, profile: StoredProfile, room: StoredRoom) -> None:
         """
-        Open the room of a saved profile with what the profile plays, to change it.
+        Open the room of a saved profile with what the profile plays, not shown to anyone yet.
 
         :param profile: The profile to change.
         :param room: What its room.json holds.

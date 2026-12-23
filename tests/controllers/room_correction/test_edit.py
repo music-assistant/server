@@ -6,7 +6,7 @@ import asyncio
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import numpy as np
 import pytest
@@ -174,6 +174,39 @@ async def test_edit_saved_while_its_profile_is_deleted_stays_deleted(
 
     assert controller.list_profiles(PLAYER_ID) == []
     assert not Path(controller.profiles.correction_path(saved.profile_id)).exists()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_deleting_a_profile_ends_its_edit_and_the_preview_that_plays(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    """The deleted correction is not heard any more, and playback switches once for that."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    saved = await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
+    await controller.set_room_correction(PLAYER_ID, enabled)
+    follow = AsyncMock()
+    monkeypatch.setattr(mass.config, "follow_dsp_change", follow)
+    player.state.playback_state = PlaybackState.PLAYING
+    data = await controller.edit_profile(saved.profile_id)
+    edit = controller.sessions[data.session_id]
+    assert data.preview == PARAMETRIC
+    follow.reset_mock()
+
+    await controller.delete_profile(saved.profile_id)
+
+    assert (edit.state, edit.error) == (SessionState.CANCELLED, ErrorCode.UNKNOWN_PROFILE)
+    assert controller.sessions == {}
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+    assert controller.get_room_correction(PLAYER_ID).profile_id is None
+    assert [made for made in follow.await_args_list if made.kwargs.get("plays_changed", True)] == [
+        call(PLAYER_ID)
+    ]
+    assert not Path(edit.session_dir).exists()
 
 
 @pytest.mark.parametrize("gone", ["deleted", "removed", "merged"])

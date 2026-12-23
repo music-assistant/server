@@ -566,6 +566,8 @@ class RoomCorrectionController(CoreController):
             self._get_profile(session.profile_id)
         saved = await session.profile(variant, options)
         async with session.lock:
+            if session.profile_id is not None:
+                self._get_profile(session.profile_id)
             # the session may have ended while the version was designed
             if self.sessions.get(session_id) is not session:
                 raise api_error(InvalidCommand, ErrorCode.UNKNOWN_SESSION)
@@ -617,15 +619,29 @@ class RoomCorrectionController(CoreController):
 
     @api_command("room_correction/profiles/delete", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def delete_profile(self, profile_id: str) -> None:
-        """Delete a profile, switching its player's room correction off when it plays it."""
+        """
+        Delete a profile, switching its player's room correction off when it plays it.
+
+        An edit that has the profile open ends with `unknown_profile`.
+
+        :param profile_id: The profile to delete.
+        """
         player_id = self._get_profile(profile_id).player_id
         setting = self.get_room_correction(player_id)
         # forgotten before anything is awaited, so no command chooses it again meanwhile
         self.profiles.forget([profile_id])
+        edits = [session for session in self.sessions.values() if session.profile_id == profile_id]
+        # playback follows the end of a preview, and restarts no second time for the setting
+        previewed = any(session.preview is not None for session in edits)
         try:
             if setting.profile_id == profile_id:
                 self._store_setting(player_id, False, None)
-                await self.mass.config.follow_dsp_change(player_id, plays_changed=setting.enabled)
+            for session in edits:
+                await self._end_session(session, ErrorCode.UNKNOWN_PROFILE)
+            if setting.profile_id == profile_id:
+                await self.mass.config.follow_dsp_change(
+                    player_id, plays_changed=setting.enabled and not previewed
+                )
         finally:
             # also when playback failed to follow, else the profile is back after a restart
             await self._delete_profile_files([profile_id])
