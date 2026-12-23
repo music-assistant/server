@@ -5051,6 +5051,10 @@ class LocalFileSystemProvider(MusicProvider):
                         with os.fdopen(temp_fd, "w", encoding="utf-8") as _file:
                             if old_fd >= 0:
                                 _copy_file_security(old_fd, _file.fileno())
+                                # an SMB server refuses to rename over a file that is still open,
+                                # and the Linux CIFS client then deletes the old playlist
+                                probe_fd, old_fd = old_fd, -1
+                                os.close(probe_fd)
                             _file.write(data)
                         os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                     except BaseException:
