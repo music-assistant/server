@@ -398,8 +398,6 @@ class Result(Measuring):
     def quieter_db(self, key: DesignKey) -> float:
         """Return how many dB quieter a design plays once saved than the player without it."""
         assert self._data is not None
-        if key[0] == RoomCorrectionVariant.OFF:
-            return 0.0
         off_db = audio_utils.variant_level_db(
             self._data.freq_hz,
             {channel: data.before_db for channel, data in self._data.channels.items()},

@@ -1168,17 +1168,17 @@ async def test_saved_variants_play_at_the_preview_level(
         assert stage.gain_db == pytest.approx(gain_db, abs=0.01)
 
 
-async def test_quieter_figure_is_what_a_version_loses_against_off_once_saved(
+async def test_quieter_figure_is_what_a_version_loses_against_no_correction_once_saved(
     controller: RoomCorrectionController,
 ) -> None:
-    """Every version plays at the quietest default once saved, 3 dB under Off, and says so."""
+    """Every version plays at the quietest default once saved, 3 dB under no correction."""
     session = await start_session(controller)
 
     await measure_to_result(session)
 
     assert session.result is not None
     quieter_db = session.result.quieter_db
-    assert (quieter_db[OFF], quieter_db[PARAMETRIC]) == (0.0, 3.0)
+    assert (quieter_db[OFF], quieter_db[PARAMETRIC]) == (3.0, 3.0)
 
 
 @pytest.mark.parametrize("band_hz", [(20.0, 90.0), (9000.0, 20000.0)])
