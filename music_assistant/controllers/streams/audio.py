@@ -1713,11 +1713,15 @@ class StreamsAudio:
             output_details=output_details,
             # the crossover is no filter of the user, so it is not listed with those. It
             # counts for every speaker of the player, also for one it leaves as it is
-            alters_audio=splits_bass
-            and any(
-                self._get_crossover_params(protocol_id, input_format, subwoofer=subwoofer)
-                for subwoofer in (True, False)
-            ),
+            alters_audio=(
+                splits_bass
+                and any(
+                    self._get_crossover_params(protocol_id, input_format, subwoofer=subwoofer)
+                    for subwoofer in (True, False)
+                )
+            )
+            # a preview has no profile name to tell it by
+            or bool(correction and correction[0]),
             input_format=input_format,
             handoff_format=handoff_format,
             dsp_config_id=dsp_config_id,
