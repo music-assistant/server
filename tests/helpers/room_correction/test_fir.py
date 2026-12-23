@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import scipy.signal as sig
 
-from music_assistant.helpers.room_correction.fir import design_fir
+from music_assistant.helpers.room_correction.fir import design_fir, design_firs
 from music_assistant.helpers.room_correction.models import (
     FREQ_HZ,
     FIRVariant,
@@ -148,6 +148,45 @@ def _stereo_room(delay_b_s: float = 0.0) -> RoomResult:
         mag = np.zeros(len(FREQ_HZ))
         channels[name] = RoomChannel(mag, np.ones(len(FREQ_HZ)), delay, 0.0, irs, ONSET_N)
     return RoomResult(FREQ_HZ, channels, [0, 1, 2], [])
+
+
+@pytest.mark.parametrize("variant", ["detailed", "bass_timing"])
+def test_channel_gain_changes_the_level_of_that_channel_only(variant: FIRVariant) -> None:
+    """A gain given for one channel lowers it against the other channel, alike at every frequency."""
+    room = _stereo_room()
+
+    plain = design_firs(room, [variant], TargetCurve())[variant]
+    lowered = design_firs(room, [variant], TargetCurve(), channel_gain_db={"B": -3.0})[variant]
+
+    def b_over_a_db(taps: np.ndarray) -> np.ndarray:
+        a, b = (
+            np.abs(sig.freqz(taps[:, col].astype(np.float64), worN=FREQ_HZ, fs=FS)[1])
+            for col in (0, 1)
+        )
+        ratio: np.ndarray = 20 * np.log10(b / a)
+        return ratio
+
+    # the headroom is one gain for both channels, so it leaves their ratio alone
+    assert b_over_a_db(lowered.taps) - b_over_a_db(plain.taps) == pytest.approx(-3.0, abs=0.05)
+    assert lowered.predicted_db["A"] == pytest.approx(plain.predicted_db["A"])
+    assert lowered.predicted_db["B"] == pytest.approx(plain.predicted_db["B"] - 3.0)
+
+
+def test_supplied_allpass_is_used_for_the_timing() -> None:
+    """A timing version plays the all-pass it is given instead of one designed from the room."""
+    room = _stereo_room()
+    allpass = np.zeros(2400)
+    allpass[2000] = 1.0
+
+    designs = design_firs(
+        room, ["detailed", "bass_timing"], TargetCurve(), allpasses={"bass_timing": allpass}
+    )
+
+    level, timed = designs["detailed"].taps, designs["bass_timing"].taps
+    assert np.abs(timed[:2000]).max() < 1e-6
+    assert timed[2000 : 2000 + len(level)] == pytest.approx(level, abs=1e-6)
+    assert designs["bass_timing"].allpass is allpass
+    assert designs["bass_timing"].bass_delay_s == {}
 
 
 def test_phase_variants_keep_the_channels_in_phase() -> None:
