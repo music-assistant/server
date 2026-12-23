@@ -28,6 +28,9 @@ matched to a folder of the same name where there is one. `album.nfo`, `artist.nf
 in those folders add metadata, and a change to one of them reads its album again. The album of a
 changed file is written to the library once per album, after the sync has read all its files.
 
+A track whose file is not found when it plays is marked unavailable. The next sync that finds the
+file marks it available again, also when the file itself did not change.
+
 ## When tags are missing
 
 What the tags say always wins. A gap is filled from the album as a whole, never from one file

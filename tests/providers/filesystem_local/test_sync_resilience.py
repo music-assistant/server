@@ -70,8 +70,8 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
     provider.cache = MagicMock(get=AsyncMock(return_value=None))
     provider.mass.music.database.get_rows_from_query = AsyncMock(
         return_value=[
-            {"provider_item_id": FOUND_FILE, "details": "1"},
-            {"provider_item_id": MISSING_FILE, "details": "1"},
+            {"provider_item_id": FOUND_FILE, "details": "1", "available": 1},
+            {"provider_item_id": MISSING_FILE, "details": "1", "available": 1},
         ]
     )
     provider._process_deletions = AsyncMock()  # type: ignore[method-assign]
