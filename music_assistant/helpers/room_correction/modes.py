@@ -86,8 +86,9 @@ def find_modes(
 
     A mode qualifies when its frequency agrees at every spot (within 0.3 Hz or a quarter of its
     bandwidth, or within 2 Hz of a known mode), its decay from the peak bandwidth and from the
-    measured slope agree within 25 %, it rings longer than 0.3 s, and the cut shortens its decay
-    at the spots. Below 70 Hz it must also stand 6 dB over the bass median at every spot.
+    measured slope agree within 25 %, it rings longer than 0.3 s, and the cut shortens its decay.
+    The decay is the median over the spots, as all of them share one cut. Below 70 Hz the mode
+    must also stand 6 dB over the bass median at every spot.
 
     :param irs: Onset-aligned IRs of one channel, one per spot.
     :param fs: Sample rate of the IRs.

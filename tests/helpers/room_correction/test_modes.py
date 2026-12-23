@@ -79,6 +79,15 @@ def test_mode_whose_peak_moves_across_a_room_is_cut_only_in_a_room_session() -> 
     assert 129.0 <= band.freq_hz <= 131.0
 
 
+def test_mode_that_rings_at_most_spots_is_cut_for_all_of_them() -> None:
+    """One spot where the mode fades fast does not keep the ringing at the other spots."""
+    irs = [_spot_ir(seed, [(129.0, t60, 1.0)]) for seed, t60 in enumerate((0.7, 0.7, 0.2))]
+
+    [band] = find_modes(irs, FS)
+
+    assert abs(band.freq_hz - 129.0) < 0.5
+
+
 def test_mode_from_fewer_than_three_spots_gets_no_cut() -> None:
     """A ringing mode measured at only two spots gets no cut."""
     irs = [_spot_ir(seed, [(129.0, 0.7, 1.0 + 0.2 * seed)]) for seed in range(2)]
