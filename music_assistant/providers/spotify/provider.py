@@ -159,6 +159,7 @@ class SpotifyProvider(MusicProvider):
     _sp_user: dict[str, Any] | None = None
     _audiobooks_supported = False
     _playlist_pagination_states: OrderedDict[str, _PlaylistPaginationState]
+    _episode_list_locks: dict[str, asyncio.Lock]
     # True if user has configured a custom client ID with valid authentication
     dev_session_active: bool = False
     _global_session: SpotifySession
@@ -228,6 +229,7 @@ class SpotifyProvider(MusicProvider):
         """Handle async initialization of the provider."""
         self.cache_dir = os.path.join(self.mass.cache_path, self.instance_id)
         self._playlist_pagination_states = OrderedDict()
+        self._episode_list_locks = {}
         # global session (heavy rate limited) and developer session (custom client id)
         self._global_session = self._create_session(
             "global",
@@ -2034,36 +2036,40 @@ class SpotifyProvider(MusicProvider):
 
         :param prov_podcast_id: Spotify podcast ID.
         """
-        cache_key = f"podcast_episodes.{prov_podcast_id}"
-        stored = await self.mass.cache.get(cache_key, provider=self.instance_id, allow_bypass=False)
-        # a refresh, or a sync that saw the episode count change, skips the recent check
-        if stored and await self.mass.cache.get(
-            f"{cache_key}.checked", provider=self.instance_id, allow_bypass=True
-        ):
-            return cast("list[dict[str, Any]]", stored["episodes"])
-        try:
-            updated = await self._update_podcast_episodes(prov_podcast_id, stored)
-        except MediaNotFoundError:
-            self.logger.warning("Podcast %s not found", prov_podcast_id)
-            return []
-        except ResourceTemporarilyUnavailable as err:
-            self.logger.warning(
-                "Temporary error fetching episodes for %s: %s", prov_podcast_id, err
+        # simultaneous callers, such as browsing and playback, share one update
+        async with self._episode_list_locks.setdefault(prov_podcast_id, asyncio.Lock()):
+            cache_key = f"podcast_episodes.{prov_podcast_id}"
+            stored = await self.mass.cache.get(
+                cache_key, provider=self.instance_id, allow_bypass=False
             )
-            raise
-        await self.mass.cache.set(
-            cache_key,
-            updated,
-            expiration=EPISODE_LIST_EXPIRATION,
-            provider=self.instance_id,
-        )
-        await self.mass.cache.set(
-            f"{cache_key}.checked",
-            True,
-            expiration=EPISODE_LIST_CHECK_INTERVAL,
-            provider=self.instance_id,
-        )
-        return cast("list[dict[str, Any]]", updated["episodes"])
+            # a refresh, or a sync that saw the episode count change, skips the recent check
+            if stored and await self.mass.cache.get(
+                f"{cache_key}.checked", provider=self.instance_id, allow_bypass=True
+            ):
+                return cast("list[dict[str, Any]]", stored["episodes"])
+            try:
+                updated = await self._update_podcast_episodes(prov_podcast_id, stored)
+            except MediaNotFoundError:
+                self.logger.warning("Podcast %s not found", prov_podcast_id)
+                return []
+            except ResourceTemporarilyUnavailable as err:
+                self.logger.warning(
+                    "Temporary error fetching episodes for %s: %s", prov_podcast_id, err
+                )
+                raise
+            await self.mass.cache.set(
+                cache_key,
+                updated,
+                expiration=EPISODE_LIST_EXPIRATION,
+                provider=self.instance_id,
+            )
+            await self.mass.cache.set(
+                f"{cache_key}.checked",
+                True,
+                expiration=EPISODE_LIST_CHECK_INTERVAL,
+                provider=self.instance_id,
+            )
+            return cast("list[dict[str, Any]]", updated["episodes"])
 
     async def _update_podcast_episodes(
         self, prov_podcast_id: str, stored: dict[str, Any] | None

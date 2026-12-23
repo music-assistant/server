@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -31,6 +32,7 @@ class _Show:
     async def get_page(self, endpoint: str, limit: int, offset: int) -> dict[str, Any]:
         """Return one page of the listing, as Spotify does."""
         assert endpoint == ENDPOINT
+        await asyncio.sleep(0)
         return {
             "total": len(self.episode_ids),
             "items": [{"id": item_id} for item_id in self.episode_ids[offset : offset + limit]],
@@ -48,6 +50,7 @@ def _make_provider(
     provider = object.__new__(SpotifyProvider)
     provider.config = MagicMock(instance_id="spotify--test")
     provider.logger = MagicMock()
+    provider._episode_list_locks = {}
     provider.mass = MagicMock()
     store: dict[str, Any] = {}
     bypass = {"active": False}
@@ -97,6 +100,17 @@ async def test_a_long_show_is_listed_whole_the_first_time() -> None:
     provider, get_data, _, _ = _make_provider(show)
 
     assert await _episode_ids(provider) == show.episode_ids
+    assert _offsets(get_data) == [0, 50, 100]
+
+
+async def test_simultaneous_callers_load_a_show_once() -> None:
+    """Playing a podcast while it is still loading for browsing does not load it twice."""
+    show = _Show(120)
+    provider, get_data, _, _ = _make_provider(show)
+
+    browsed, played = await asyncio.gather(_episode_ids(provider), _episode_ids(provider))
+
+    assert browsed == played == show.episode_ids
     assert _offsets(get_data) == [0, 50, 100]
 
 
