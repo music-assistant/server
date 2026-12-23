@@ -1459,6 +1459,49 @@ async def test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_i
     await _stop(scenario, group_id)
 
 
+@pytest.mark.parametrize("access", [True, False], ids=["access", "no access"])
+async def test_an_input_that_a_power_on_brings_needs_access_to_its_member(
+    scenario: Scenario, access: bool
+) -> None:
+    """
+    An input that a member offers once it started up is refused to a user without access to it.
+
+    Kitchen, the first member of an idle sync group, has a line-in and is switched off at its
+    plug. The menu of the group does not offer that input yet, but a client can name it. Kitchen
+    is switched on and leads the group again. Its line-in plays for a user who may use Kitchen.
+
+    :param access: Whether the user may use Kitchen.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, "dynamic sync group", "Kitchen", "Office"
+    )
+    for speaker, source_id in ((kitchen, "line_in"), (office, "tv")):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id=source_id, name=source_id, is_input=True)]
+        )
+    await _switch_off(scenario, kitchen)
+    for speaker in (kitchen, office):
+        speaker.commands.clear()
+
+    with as_user([group_id, office_id, *([kitchen_id] if access else [])]):
+        select = await scenario.command(scenario.mass.players.select_source(group_id, "line_in"))
+    await scenario.advance(5)
+    await _come_back(scenario, kitchen)
+
+    if access:
+        await select
+        await scenario.report(kitchen, playback_state=PlaybackState.PLAYING)
+        await scenario.idle()
+        assert ("select_source", "line_in") in kitchen.commands
+        await _stop(scenario, group_id)
+        return
+    with pytest.raises(InsufficientPermissions, match="line_in"):
+        await select
+    await scenario.idle()
+    assert kitchen.commands == []
+    assert office.commands == []
+
+
 async def _halted_with_three_tracks(
     scenario: Scenario, group: str, halted: str
 ) -> tuple[str, list[FakeProtocol], list[str], FakePowerControl]:
