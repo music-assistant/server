@@ -11,7 +11,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import soundfile
 from music_assistant_models.errors import ActionUnavailable, InvalidCommand, MusicAssistantError
 from music_assistant_models.room_correction import (
     RoomCorrectionChecks,
@@ -33,6 +32,7 @@ from music_assistant_models.room_correction import (
 from music_assistant.helpers.room_correction.analysis import NOISY_SNR_DB
 from music_assistant.helpers.room_correction.combine import SEAT_SPOT
 
+from . import audio_utils
 from .constants import (
     ANALYSIS_SAMPLE_RATE,
     IDLE_STATES,
@@ -753,6 +753,8 @@ class Measuring(PlayerControl):
         """
         Keep what a step recorded or found with a session that keeps its recordings.
 
+        The measurement goes on without a file that cannot be written.
+
         :param name: The file name of the step, without extension.
         :param recording: Its audio at the analysis rate, earlier attempts keep theirs.
         :param data: What the engine found in it.
@@ -760,13 +762,18 @@ class Measuring(PlayerControl):
         if not self.keep_recordings:
             return
         base = os.path.join(self.session_dir, name)
+        writes: list[Callable[[], None]] = []
         if recording is not None:
-            await asyncio.to_thread(_keep_earlier_attempt, base)
-            await asyncio.to_thread(
-                soundfile.write, f"{base}.flac", recording, ANALYSIS_SAMPLE_RATE, "PCM_24"
-            )
+            writes.append(partial(_write_recording, base, recording))
         if data is not None:
-            await asyncio.to_thread(write_json, f"{base}.json", data)
+            writes.append(partial(write_json, f"{base}.json", data))
+        for write in writes:
+            try:
+                await asyncio.to_thread(write)
+            except OSError as err:
+                self.logger.warning(
+                    "Could not keep %s of session %s: %s", name, self.session_id, err
+                )
 
     def _spot_hint(self) -> RoomCorrectionSpotHint:
         """Return the hint that tells the user where to hold the phone next."""
@@ -946,6 +953,18 @@ def stage_progress(
         seconds_left=None if seconds_left is None else whole_seconds(seconds_left),
         step_seconds_left=None if step_seconds_left is None else whole_seconds(step_seconds_left),
     )
+
+
+def _write_recording(base: str, recording: npt.NDArray[Any]) -> None:
+    """
+    Write the recording of a step, next to those of its earlier attempts (blocking).
+
+    :param base: The path of the file, without extension.
+    :param recording: The audio at the analysis rate.
+    :raises OSError: When the file cannot be written.
+    """
+    _keep_earlier_attempt(base)
+    audio_utils.write_flac(f"{base}.flac", recording, ANALYSIS_SAMPLE_RATE)
 
 
 def _keep_earlier_attempt(base: str) -> None:

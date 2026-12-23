@@ -12,7 +12,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
+import soundfile as sf
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from music_assistant_models.auth import UserRole
@@ -23,13 +25,16 @@ from music_assistant_models.room_correction import (
 )
 
 from music_assistant.controllers.room_correction import controller as controller_module
+from music_assistant.controllers.room_correction import measuring as measuring_module
 from music_assistant.controllers.room_correction import profiles as profiles_module
 from music_assistant.controllers.room_correction.constants import (
+    ANALYSIS_SAMPLE_RATE,
     ENDED_FILENAME,
     PLAYING_SIGNAL_FILENAME,
     ErrorCode,
     SessionState,
 )
+from music_assistant.controllers.room_correction.engine import RoomCorrectionEngine
 from music_assistant.controllers.room_correction.session_base import StepError
 from music_assistant.helpers.datetime import utc_timestamp
 from tests.controllers.room_correction.common import (
@@ -44,6 +49,7 @@ from tests.controllers.room_correction.common import (
     patch_session,
     start_session,
 )
+from tests.helpers.room_correction.test_checks import _record_level_step
 
 if TYPE_CHECKING:
     from music_assistant.controllers.room_correction.controller import RoomCorrectionController
@@ -132,6 +138,53 @@ async def test_phone_check_that_fails_keeps_what_was_there_by_then(
 
     assert session.error is not None
     assert sorted(path.name for path in Path(session.session_dir).iterdir()) == kept
+
+
+async def test_what_the_engine_finds_in_a_phone_check_is_kept(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bass that varies with the volume is only information, which the session saves."""
+    engine = RoomCorrectionEngine()
+    signal = engine.build_level_step(["FL"])
+    recording = _record_level_step(signal.handle, noise_db=-50.0, quiet_bass=1.0)
+    level = engine.level_step_check(recording.astype(np.float32), ANALYSIS_SAMPLE_RATE, signal)
+    monkeypatch.setattr(controller.engine, "level_step_check", lambda *_args: level)
+    session = await start_session(controller, keep_recordings=True)
+
+    await measure_step(session)
+
+    assert session.state == SessionState.READY
+    assert "level_dependent" in [issue.code for issue in session.issues]
+    stored = json.loads(Path(session.session_dir, "check_level.json").read_text())
+    assert "level_dependent" in [issue["code"] for issue in stored["issues"]]
+
+
+async def test_measurement_goes_on_without_recordings_the_disk_has_no_room_for(
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A result that is computed is not lost to a file about it that cannot be written."""
+    session = await start_session(controller, keep_recordings=True)
+    write = sf.write
+
+    def _write(path: str | Path, *args: Any, **kwargs: Any) -> None:
+        if ".flac" in str(path):
+            Path(path).touch()
+            raise sf.LibsndfileError(2)
+        write(path, *args, **kwargs)
+
+    monkeypatch.setattr(sf, "write", _write)
+    monkeypatch.setattr(
+        measuring_module, "write_json", MagicMock(side_effect=OSError("no space left"))
+    )
+
+    await measure_to_result(session)
+
+    assert session.state == SessionState.RESULT
+    assert list(Path(session.session_dir).iterdir()) == []
+    assert "Could not keep pos0" in caplog.text
+    assert "Could not keep result" in caplog.text
 
 
 @pytest.mark.parametrize("keep", [False, True])
