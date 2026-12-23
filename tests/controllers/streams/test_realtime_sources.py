@@ -208,7 +208,10 @@ def _queue_item_with_mapping(media_item_cls: type) -> QueueItem:
         "expected_threshold",
     ),
     [
-        pytest.param(True, False, None, MediaType.RADIO, 1, id="realtime_base"),
+        pytest.param(True, False, None, MediaType.TRACK, 1, id="realtime_base"),
+        # a station that sends no burst fills one chunk per second: a player that starts
+        # on the first would run dry before the next
+        pytest.param(True, False, None, MediaType.RADIO, 2, id="realtime_radio"),
         pytest.param(True, False, None, MediaType.AUDIO_SOURCE, 1, id="realtime_audio_source"),
         # the queue's crossfade setting buys nothing for a realtime source: its fade
         # streams in as it arrives, so a second of audio here would only be a second
