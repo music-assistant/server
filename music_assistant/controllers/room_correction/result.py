@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import os
 from collections import Counter
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -66,7 +66,7 @@ from .measuring import Measuring, stage_progress
 from .models import ProfileCorrection, ProfileDetails, ProfilePeq, StoredRoom
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     import numpy.typing as npt
     from music_assistant_models.event import MassEvent
@@ -135,7 +135,7 @@ class Result(Measuring):
         # the loudness of the quietest version as first designed, a saved version plays at it
         self._loudness_db: float | None = None
         self._design_tasks: dict[DesignKey, asyncio.Task[VersionDesign]] = {}
-        # how many callers wait for each design, a design nobody waits for may go stale
+        # how many callers wait for or work with each design, one without any may go stale
         self._asked: Counter[DesignKey] = Counter()
         # the sound and options the result is being designed for, ahead of a change in progress
         self._target: tuple[Sound, DesignOptions] = (self.sound, self.options)
@@ -357,12 +357,15 @@ class Result(Measuring):
         key = self._key(variant, overrides)
         self._check_choice(variant, key[2])
         assert self._data is not None
-        design = await self._design(key)
-        taps, sample_rate, delay = await self._correction(key) or (
-            np.ones((1, 1)),
-            ANALYSIS_SAMPLE_RATE,
-            0,
-        )
+        # a design change that ends meanwhile would drop the level of the version
+        with self._holding(key):
+            design = await self._design(key)
+            level_match_db = self.level_match_gain(key)
+            taps, sample_rate, delay = await self._correction(key) or (
+                np.ones((1, 1)),
+                ANALYSIS_SAMPLE_RATE,
+                0,
+            )
         wav = await asyncio.to_thread(audio_utils.wav_bytes, taps.astype(np.float32), sample_rate)
         details = ProfileDetails(
             session_id=self.session_id,
@@ -370,7 +373,7 @@ class Result(Measuring):
             variant=variant,
             sound=key[1].to_model(),
             options=key[2].by_option(),
-            level_match_db=round(self.level_match_gain(key), 2),
+            level_match_db=round(level_match_db, 2),
             peq=(
                 ProfilePeq(
                     bands=[_eq_band(band) for band in design.peq_bands],
@@ -409,8 +412,7 @@ class Result(Measuring):
             self._background.cancel()
         paths = [stage.ir_path for stage in self._preview_stages.values() if stage]
         self._preview_stages = {}
-        for path in paths:
-            await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+        await self._delete_files(paths)
 
     async def delete_folder(self) -> None:
         """Delete the session folder, a later preview writes its taps into a new one."""
@@ -624,10 +626,8 @@ class Result(Measuring):
         """
         if (design := self._designs.get(key)) is not None:
             return design
-        # counted before the task starts
-        if not ahead:
-            self._asked[key] += 1
-        try:
+        # held before the task starts
+        with nullcontext() if ahead else self._holding(key):
             if (task := self._design_tasks.get(key)) is None:
                 task = self.mass.create_task(
                     self._run_design(key), eager_start=False, log_exceptions=False
@@ -635,8 +635,15 @@ class Result(Measuring):
                 self._design_tasks[key] = task
             # a caller that gives up leaves the design to whoever else waits for it
             return await asyncio.shield(task)
+
+    @contextmanager
+    def _holding(self, *keys: DesignKey) -> Iterator[None]:
+        """Keep designs and their levels while a caller works with them."""
+        self._asked.update(keys)
+        try:
+            yield
         finally:
-            if not ahead:
+            for key in keys:
                 self._asked[key] -= 1
                 if not self._asked[key]:
                     del self._asked[key]
@@ -730,8 +737,7 @@ class Result(Measuring):
             del self._levels[key]
         stale = [key for key in self._preview_stages if key != self._preview_key]
         paths = [stage.ir_path for key in stale if (stage := self._preview_stages.pop(key))]
-        for path in paths:
-            await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+        await self._delete_files(paths)
         async with self.controller.engine_lock:
             self.engine.forget(self._room_state, self.options)
 
@@ -776,11 +782,12 @@ class Result(Measuring):
         self.preview = key[0]
         try:
             selected = [self._key(self.selected)] if key[0] == RoomCorrectionVariant.OFF else []
-            for item in dict.fromkeys([key, *selected]):
-                await self._design(item)
-            # read before writing the taps, during which a design change can drop the key's level
-            gain = self._preview_gain(key)
-            stage = await self._preview_stage(key)
+            items = list(dict.fromkeys([key, *selected]))
+            with self._holding(*items):
+                for item in items:
+                    await self._design(item)
+                gain = self._preview_gain(key)
+                stage = await self._preview_stage(key)
         except BaseException:
             if seq == self._preview_seq:
                 self._auto_preview = False
@@ -820,12 +827,22 @@ class Result(Measuring):
                 self._preview_files += 1
                 path = os.path.join(self.session_dir, f"preview_{self._preview_files}.wav")
                 await asyncio.to_thread(os.makedirs, self.session_dir, exist_ok=True)
-                await asyncio.to_thread(
-                    audio_utils.write_wav, path, taps.astype(np.float32), sample_rate
-                )
+                try:
+                    await asyncio.to_thread(
+                        audio_utils.write_wav, path, taps.astype(np.float32), sample_rate
+                    )
+                except OSError:
+                    await self._delete_files([path])
+                    raise
                 stage = RoomCorrectionStage(path, sample_rate, taps.shape[1], delay)
             self._preview_stages[key] = stage
         return self._preview_stages[key]
+
+    async def _delete_files(self, paths: list[str]) -> None:
+        """Delete files of the session, which end with its folder when that fails."""
+        for path in paths:
+            with suppress(OSError):
+                await asyncio.to_thread(os.remove, path)
 
     async def _correction(self, key: DesignKey) -> tuple[npt.NDArray[np.float64], int, int] | None:
         """Return the taps of a design, their sample rate and their delay in samples."""
@@ -897,7 +914,8 @@ class Result(Measuring):
             if count == self._design_count:
                 self._target = (self.sound, self.options)
             raise
-        if count != self._design_count:
+        # the session may have ended meanwhile, or been saved
+        if count != self._design_count or self.state not in RESULT_STATES:
             return
         self.sound, self.options, self.selected = new_sound, new_options, selected
         # Off stays off, the selected correction is heard once the user goes back to it

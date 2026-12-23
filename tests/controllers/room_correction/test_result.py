@@ -1732,6 +1732,53 @@ async def test_preview_started_before_a_sound_change_still_plays(
     assert data.preview == OFF
 
 
+async def test_version_saved_while_the_design_changes_keeps_its_level(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A design change that ends while the filters of a save are prepared leaves the save alone."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    await session.set_design(sound=sound_setting(treble_db=1.5))
+    gain_db = session.level_match_gain(session._key(PARAMETRIC))
+    correction = session._correction
+
+    async def _correction_during_a_change(*args: Any) -> Any:
+        taps = await correction(*args)
+        await session.set_design(sound=sound_setting(treble_db=3.0))
+        return taps
+
+    monkeypatch.setattr(session, "_correction", _correction_during_a_change)
+
+    details, _wav, _room = await session.profile(PARAMETRIC)
+
+    assert session.sound.treble_db == 3.0
+    assert details.sound.treble_db == 1.5
+    assert details.level_match_db == pytest.approx(gain_db)
+    assert not session._asked
+
+
+async def test_design_change_that_outlives_its_session_plays_nothing(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session that ends while a change is designed neither shows nor designs it further."""
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
+    session = await start_session(controller)
+    await measure_to_result(session)
+    ahead = MagicMock()
+    async with session.controller.engine_lock:
+        change = asyncio.create_task(session.set_design(sound=sound_setting(treble_db=1.5)))
+        while not session._design_tasks:
+            await asyncio.sleep(0)
+        ending = asyncio.create_task(controller.discard_session(session.session_id))
+        while session.state == SessionState.RESULT:
+            await asyncio.sleep(0)
+        monkeypatch.setattr(session, "_design_ahead", ahead)
+    await asyncio.gather(change, ending)
+
+    assert session.sound.treble_db == 0.0
+    ahead.assert_not_called()
+
+
 async def test_design_that_finishes_late_keeps_the_version_a_newer_preview_selected(
     mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2134,6 +2181,7 @@ async def test_measurement_survives_a_preview_the_disk_has_no_room_for(
     def _write(path: str, *args: Any, **kwargs: Any) -> None:
         if Path(path).name.startswith("preview_"):
             refused.append(path)
+            Path(path).touch()
             raise sf.LibsndfileError(2)
         write(path, *args, **kwargs)
 
@@ -2142,6 +2190,7 @@ async def test_measurement_survives_a_preview_the_disk_has_no_room_for(
     await measure_to_result(session)
 
     assert refused
+    assert not Path(refused[0]).exists()
     assert (session.state, session.preview) == (SessionState.RESULT, None)
 
 
