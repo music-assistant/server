@@ -90,7 +90,7 @@ from music_assistant.controllers.tasks.context import (
     update_current_task_progress_text,
 )
 from music_assistant.helpers import lyrics
-from music_assistant.helpers.compare import compare_strings
+from music_assistant.helpers.compare import compare_strings, compare_track
 from music_assistant.helpers.cue_sheet import CueSheet
 from music_assistant.helpers.json import SerializableType, json_loads
 from music_assistant.helpers.nfo import parse_artist_nfo, parse_nfo_root
@@ -2971,6 +2971,17 @@ class LocalFileSystemProvider(MusicProvider):
             prior = await self.mass.music.tracks.get_library_item_by_prov_id(
                 track.item_id, self.instance_id
             )
+            if prior is not None:
+                # the overwrite replaces all mappings of this source, so carry along the other
+                # files of the track (a copy of its album in another folder) while this file
+                # still names that track
+                others = {
+                    x
+                    for x in prior.provider_mappings
+                    if x.provider_instance == self.instance_id and x.item_id != track.item_id
+                }
+                if others and compare_track(replace(prior, provider_mappings=others), track):
+                    track.provider_mappings.update(others)
             await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=True)
             if prior is not None:
                 await self._drop_stale_album_links(track, prior)
