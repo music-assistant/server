@@ -2726,6 +2726,7 @@ class AirPlayStream:
             # Deliberately no automatic streaming-mode change: the streaming
             # mode setting stays under the user's control.
             self._clock_stall_warned = True
+            self.player.ptp_clock_stalled_mode = self.player.streaming_mode
             self.player.logger.warning(
                 "%s has not answered the server's PTP clock (%s clock exchange(s), "
                 "probe streak %s ms), so it will not play any audio. Check that UDP "
@@ -2754,6 +2755,8 @@ class AirPlayStream:
             self._clock_readiness = ClockReadiness.STALLED
         else:
             self._clock_readiness = ClockReadiness.PROJECTED
+            if self._describes_the_device():
+                self.player.ptp_clock_stalled_mode = None
         self._clock_ready_at_unix_ms = (
             ready_at_unix_ms if self._clock_readiness is ClockReadiness.PROJECTED else 0
         )

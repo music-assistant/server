@@ -3259,6 +3259,88 @@ async def test_troubleshoot_problems_leave_out_the_buffer_on_raop(
     assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC]
 
 
+@pytest.mark.parametrize("streaming_mode", [STREAMING_MODE_AUTO, STREAMING_MODE_RAOP])
+async def test_troubleshoot_problems_offer_the_streaming_mode_after_a_clock_stall(
+    airplay_player: AirPlayPlayer, streaming_mode: str
+) -> None:
+    """A speaker that did not follow the clock is offered the streaming mode, not the buffer."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(airplay_player, {CONF_STREAMING_MODE: streaming_mode})
+    airplay_player.ptp_clock_stalled_mode = streaming_mode
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
+    assert problems == [
+        TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None}),
+        TroubleshootProblem("ptp_clock_stalled", settings={CONF_STREAMING_MODE: None}),
+    ]
+
+
+async def test_troubleshoot_problems_forget_a_clock_stall_in_another_streaming_mode(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A clock stall in a streaming mode the speaker no longer has offers the buffer again."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(
+        airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AP2_NTP, CONF_BUFFER_DEPTH: 0}
+    )
+    airplay_player.ptp_clock_stalled_mode = STREAMING_MODE_AUTO
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC, "silent_while_playing"]
+
+
+async def test_troubleshoot_problems_offer_the_streaming_mode_after_a_clock_stall_of_a_speaker(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A set is offered the streaming mode when one of its speakers did not follow the clock."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AUTO})
+    speaker = MagicMock(
+        ptp_clock_stalled_mode=STREAMING_MODE_AUTO, streaming_mode=STREAMING_MODE_AUTO
+    )
+
+    with patch.object(
+        AirPlayPlayer, "endpoints", new_callable=PropertyMock, return_value=[speaker]
+    ):
+        problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC, "ptp_clock_stalled"]
+
+
+async def test_troubleshoot_problems_leave_out_a_clock_stall_of_an_apple_tv_that_is_not_heard(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """The Apple TV of a home theater set is not heard, so its own clock stall offers nothing."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(
+        airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AUTO, CONF_BUFFER_DEPTH: 0}
+    )
+    airplay_player.ptp_clock_stalled_mode = STREAMING_MODE_AUTO
+    speaker = MagicMock(ptp_clock_stalled_mode=None, streaming_mode=STREAMING_MODE_AUTO)
+
+    with patch.object(
+        AirPlayPlayer, "endpoints", new_callable=PropertyMock, return_value=[speaker]
+    ):
+        problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC, "silent_while_playing"]
+
+
+async def test_troubleshoot_problems_leave_out_the_streaming_mode_without_another_mode(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A speaker that only speaks RAOP has no other streaming mode to offer after a clock stall."""
+    _set_discovery_info(airplay_player, raop=True, airplay=False)
+    _configure_player(airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AUTO})
+    airplay_player.ptp_clock_stalled_mode = STREAMING_MODE_AUTO
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC]
+
+
 async def test_live_source_resync_goes_to_the_stream_session(
     airplay_player: AirPlayPlayer,
 ) -> None:
