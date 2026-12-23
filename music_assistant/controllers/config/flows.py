@@ -395,6 +395,8 @@ class SetupFlowMixin:
           for the provider, with nothing saved; the result holds its ``instance_id``.
         - ``ai_answered``: the answer of the AI engine helped, with nothing saved and an empty
           result.
+        - ``helped``: what the troubleshooter told the user to check helped, with nothing saved
+          and an empty result.
         - ``report_issue``: nothing helped, with nothing saved; the result holds the
           ``player_id``, the ``domain`` and ``instance_id`` of the provider the report is about
           (each empty when it does not apply), the ``problem``, its English ``summary``, the
