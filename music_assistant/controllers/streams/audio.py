@@ -1225,7 +1225,7 @@ class StreamsAudio:
         if (
             not answers
             or not all(answer.taken for answer in answers)
-            or self._plays_without_stage(dsp_config_id)
+            or self.plays_without_stage(dsp_config_id)
         ):
             return None
         return min(
@@ -1256,7 +1256,22 @@ class StreamsAudio:
         """Return whether the streams that play a player's DSP take a change of it as they play."""
         return any(
             plays(dsp_config_id) for plays in self._live_dsp_stages.values()
-        ) and not self._plays_without_stage(dsp_config_id)
+        ) and not self.plays_without_stage(dsp_config_id)
+
+    def plays_without_stage(self, dsp_config_id: str) -> bool:
+        """Return whether a player plays a queue stream that started without the live DSP stage."""
+        if (streams := self._streams_without_stage.get(dsp_config_id)) is None:
+            return False
+        queue_id, session_id, queue_item_ids = streams
+        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        if queue_data is None or queue_data.session_id != session_id:
+            return False
+        # the next item may already stream, ahead of its turn
+        queue = queue_data.queue
+        return None in queue_item_ids or any(
+            item is not None and item.queue_item_id in queue_item_ids
+            for item in (queue.current_item, queue.next_item)
+        )
 
     def player_dsp_active(self, dsp_config_id: str) -> bool:
         """Return whether a player's DSP is switched on or its room correction plays."""
@@ -6069,21 +6084,6 @@ class StreamsAudio:
             streams[2].discard(queue_item_id)
         else:
             streams[2].add(queue_item_id)
-
-    def _plays_without_stage(self, dsp_config_id: str) -> bool:
-        """Return whether a player plays a queue stream that started without the live DSP stage."""
-        if (streams := self._streams_without_stage.get(dsp_config_id)) is None:
-            return False
-        queue_id, session_id, queue_item_ids = streams
-        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
-        if queue_data is None or queue_data.session_id != session_id:
-            return False
-        # the next item may already stream, ahead of its turn
-        queue = queue_data.queue
-        return None in queue_item_ids or any(
-            item is not None and item.queue_item_id in queue_item_ids
-            for item in (queue.current_item, queue.next_item)
-        )
 
     def _dsp_lost_normalization_limiting(self, dsp_config_id: str) -> bool:
         """Return whether a player's item left its normalization limiting to a DSP that stopped."""

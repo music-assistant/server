@@ -6,6 +6,7 @@ import asyncio
 import itertools
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
@@ -40,6 +41,9 @@ if TYPE_CHECKING:
     from music_assistant.controllers.room_correction.controller import RoomCorrectionController
     from music_assistant.controllers.room_correction.session import RoomCorrectionSession
     from music_assistant.mass import MusicAssistant
+
+
+SOUNDS = [{"variant": "parametric"}, {"variant": "detailed"}]
 
 
 async def _blind_result(
@@ -492,15 +496,39 @@ async def test_grouping_during_a_blind_label_switch_drops_the_block_and_its_soun
     assert PLAYER_ID not in mass.streams.audio._room_correction_previews
 
 
+def _play_queue(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, session_id: str = "queue-session"
+) -> None:
+    """Let the player play a session of its queue."""
+    queue = SimpleNamespace(queue_id="queue-1")
+    data = SimpleNamespace(queue=queue, session_id=session_id)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    monkeypatch.setattr(mass.player_queues, "queue_data_or_none", lambda _queue_id: data)
+
+
+@pytest.mark.parametrize("turns_to", [None, "track", "source", "session"])
 async def test_blind_block_ends_on_a_player_that_restarts_to_switch(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    turns_to: str | None,
 ) -> None:
     """A stream that takes no change while it plays would pause at every label, so the block ends."""
     session, _ = await _blind_result(mass, controller, monkeypatch)
+    _play_queue(mass, monkeypatch)
+    audio = mass.streams.audio
+    live = [turns_to is not None]
+    monkeypatch.setattr(audio, "has_live_dsp_stage", lambda _dsp_config_id: live[0])
     await controller.start_blind(
         session.session_id, [{"variant": "parametric"}, {"variant": "detailed"}]
     )
-    monkeypatch.setattr(mass.streams.audio, "has_live_dsp_stage", lambda _dsp_config_id: False)
+    live[0] = False
+    if turns_to == "track":
+        monkeypatch.setattr(audio, "plays_without_stage", lambda _dsp_config_id: True)
+    elif turns_to == "source":
+        monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: None)
+    elif turns_to == "session":
+        _play_queue(mass, monkeypatch, "newer-session")
 
     with pytest.raises(InvalidCommand) as refused:
         await controller.play_blind(session.session_id, "2")
@@ -508,6 +536,69 @@ async def test_blind_block_ends_on_a_player_that_restarts_to_switch(
     assert refused.value.data == {"code": "restarting_player"}
     assert controller.get_blind(session.session_id) is None
     assert controller.get_session(session.session_id).preview is None
+
+
+async def test_blind_block_goes_on_after_the_end_of_a_track_refused_a_switch(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A player that has all of its track takes no switch, which costs none of the answers."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    _play_queue(mass, monkeypatch)
+    stream_open = [True]
+    monkeypatch.setattr(
+        mass.streams.audio, "has_live_dsp_stage", lambda _dsp_config_id: stream_open[0]
+    )
+    await controller.start_blind(session.session_id, SOUNDS)
+    await _told()
+    await controller.play_blind(session.session_id, "2")
+    await _told()
+    before = await controller.answer_blind(session.session_id, "1")
+    await _told()
+    await controller.play_blind(session.session_id, "2")
+    await _told()
+
+    stream_open[0] = False
+    refused = []
+    for command, choice in ((controller.play_blind, "1"), (controller.answer_blind, "2")):
+        with pytest.raises(InvalidCommand) as error:
+            await command(session.session_id, choice)
+        refused.append(error.value.data)
+    between = controller.get_blind(session.session_id)
+    stream_open[0] = True
+    after = await controller.answer_blind(session.session_id, "2")
+
+    assert refused == [{"code": "between_tracks"}] * 2
+    assert before is not None
+    assert between is not None
+    assert after is not None
+    assert [block["trial_index"] for block in (before, between, after)] == [1, 1, 2]
+    assert (between["block_id"], between["playing_label"]) == (before["block_id"], "2")
+    assert between["can_answer"]
+    assert session._blind is not None
+    assert session._blind.answers == ["1", "2"]
+
+
+async def test_blind_answer_sent_while_an_earlier_one_switches_does_not_count(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An answer sent twice answers one trial, not also the one nobody listened to."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    await controller.start_blind(session.session_id, SOUNDS)
+    await _told()
+    await controller.play_blind(session.session_id, "2")
+    await _told()
+
+    answers = await asyncio.gather(
+        *(controller.answer_blind(session.session_id, "1") for _ in range(2)),
+        return_exceptions=True,
+    )
+
+    assert [getattr(answer, "data", None) for answer in answers] == [
+        None,
+        {"code": "listen_longer"},
+    ]
+    assert session._blind is not None
+    assert session._blind.answers == ["1"]
 
 
 async def test_blind_block_does_not_start_on_a_grouped_player(
@@ -528,9 +619,6 @@ async def test_blind_block_does_not_start_on_a_grouped_player(
     assert refused.value.data == {"code": "grouped_player"}
     assert controller.get_blind(session.session_id) is None
     assert PLAYER_ID not in mass.streams.audio._room_correction_previews
-
-
-SOUNDS = [{"variant": "parametric"}, {"variant": "detailed"}]
 
 
 def _pause_first_taps(

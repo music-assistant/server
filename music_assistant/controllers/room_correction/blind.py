@@ -17,6 +17,10 @@ BLIND_HEARD_WAIT_SECONDS: Final = 5.0
 # the errors of the blind commands, translated under "errors" in strings.json
 BLIND_ERRORS: Final = {
     "listen_longer": "Listen to both sounds a little longer first.",
+    "between_tracks": (
+        "The player plays the end of a track and takes no other sound for it. "
+        "Try again once the next track plays."
+    ),
     "restarting_player": (
         "This player pauses the music to change its sound, so it cannot compare sounds blind."
     ),

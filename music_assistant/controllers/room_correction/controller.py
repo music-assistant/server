@@ -664,6 +664,8 @@ class RoomCorrectionController(CoreController):
         """
         Switch the running blind trial to a label and return the block.
 
+        Refused with `between_tracks` while the player plays the end of a track.
+
         :param session_id: The session that runs the block.
         :param label: "1" or "2".
         """
@@ -676,7 +678,8 @@ class RoomCorrectionController(CoreController):
         """
         Answer the running blind trial and return the block, with its result after the last.
 
-        Refused with `listen_longer` until each label played long enough after its switch.
+        Refused with `listen_longer` until each label played long enough after its switch, and
+        with `between_tracks` while the player plays the end of a track. Neither counts it.
 
         :param session_id: The session that runs the block.
         :param answer: "1", "2" or "same".

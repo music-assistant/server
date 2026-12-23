@@ -52,6 +52,8 @@ class BlindCompare(Result):
         # switch plays the other one, so the stream hands over also when the sound stays
         self._blind_stages: dict[DesignKey, list[RoomCorrectionStage]] = {}
         self._blind_playing: str | None = None
+        # the queue session whose stream last took label switches while it played
+        self._blind_live_session: str | None = None
         self._blind_files: list[str] = []
         # the files of dropped blocks, deleted once nothing of a block plays on the player
         self._blind_retired: list[str] = []
@@ -146,6 +148,7 @@ class BlindCompare(Result):
             min_listen_s=BLIND_MIN_LISTEN_SECONDS,
         )
         self._blind_keys, self._blind_gains, self._blind_stages = keys, gains, stages
+        self._blind_live_session = None
         try:
             await self._play_label(LABELS[0])
         except BaseException:
@@ -182,18 +185,19 @@ class BlindCompare(Result):
         Answer the running blind trial and play label 1 of the next, or end the block.
 
         :param answer: "1", "2" or "same".
-        :raises InvalidCommand: Before each label played long enough after its switch.
+        :raises InvalidCommand: Before each label played long enough after its switch, or while the
+            player cannot switch to the next trial. The trial then still waits for its answer.
         """
         block = self._running_block()
         if answer not in ANSWERS:
             raise InvalidDataError(f"Invalid blind answer: {answer}")
         if not self._can_answer():
             raise _blind_error("listen_longer")
-        block.answer(answer)
-        if block.done:
+        if block.index + 1 == len(block.trials):
+            block.answer(answer)
             await self._end_block(block)
             return
-        await self._play_label(LABELS[0])
+        await self._play_label(LABELS[0], answer)
 
     async def stop_blind(self) -> None:
         """Stop the blind block, show its result and preview the selected version again."""
@@ -241,28 +245,32 @@ class BlindCompare(Result):
         await super().remove_previews()
         await self._delete_files(paths)
 
-    async def _play_label(self, label: str) -> None:
+    async def _play_label(self, label: str, answer: str | None = None) -> None:
         """
         Play a label of the running blind trial, whose listening time counts once it is heard.
 
         Every label switch hands the stream over to another taps file, also when the sound
         stays, so the player's events and its delay never tell whether the sound changed.
+
+        :param label: "1" or "2".
+        :param answer: The answer to the running trial, to play the label of the next one. It
+            counts only once the player can switch.
         """
         async with self._label_lock:
             self._require_not_saving()
             block = self._running_block()
-            dsp_config_id = self.mass.config.get_player_dsp_config_id(self.player_id)
-            # the first label may restart a stream that began before the session, no later one
-            if (
-                self._player_playing()
-                and self._blind_playing is not None
-                and not self.mass.streams.audio.has_live_dsp_stage(dsp_config_id)
-            ):
-                self._drop_block()
-                await self.end_preview()
-                raise _blind_error("restarting_player")
+            if (refusal := self._switch_refusal()) is not None:
+                if refusal == "restarting_player":
+                    self._drop_block()
+                    await self.end_preview()
+                raise _blind_error(refusal)
             if self._blind is not block:
                 raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
+            if answer is not None:
+                # a switch that was asked for first ran since this answer was sent
+                if not self._can_answer():
+                    raise _blind_error("listen_longer")
+                block.answer(answer)
             key = self._blind_keys[block.sound(label)]
             stage = next(s for s in self._blind_stages[key] if s.ir_path != self._blind_playing)
             self._preview_seq += 1
@@ -288,6 +296,37 @@ class BlindCompare(Result):
                     self._pending_label = None
                 raise
         self._notify()
+
+    def _switch_refusal(self) -> str | None:
+        """Return the code of the error that keeps a label from playing now, None without one."""
+        # the first label may restart a stream that began before the session, no later one
+        if not self._player_playing() or self._blind_playing is None or self._has_live_stage():
+            return None
+        dsp_config_id = self.mass.config.get_player_dsp_config_id(self.player_id)
+        session = self._queue_session()
+        if (
+            session is None
+            or session != self._blind_live_session
+            or self.mass.streams.audio.plays_without_stage(dsp_config_id)
+        ):
+            return "restarting_player"
+        # the player has all of its track and did not ask for the next one yet
+        return "between_tracks"
+
+    def _has_live_stage(self) -> bool:
+        """Return whether a stream takes a label switch now, noting the queue session it plays."""
+        dsp_config_id = self.mass.config.get_player_dsp_config_id(self.player_id)
+        if not self.mass.streams.audio.has_live_dsp_stage(dsp_config_id):
+            return False
+        self._blind_live_session = self._queue_session()
+        return True
+
+    def _queue_session(self) -> str | None:
+        """Return the session of the queue that plays on the player, None when it is no queue."""
+        queues = self.mass.player_queues
+        queue = queues.get_active_queue(self.player_id)
+        queue_data = queues.queue_data_or_none(queue.queue_id) if queue else None
+        return queue_data.session_id if queue_data else None
 
     async def _blind_stage(self, key: DesignKey) -> RoomCorrectionStage:
         """Write the taps of a design to a new file and return the stage that plays it."""
@@ -426,6 +465,8 @@ class BlindCompare(Result):
             # a label is listened to only while the player plays
             self._blind.set_audible(self._was_playing, asyncio.get_running_loop().time())
             self._notify_blind()
+        if self._blind is not None and self._blind.running:
+            self._has_live_stage()
 
     async def _redesign(
         self, new_sound: Sound, new_options: DesignOptions, pick: RoomCorrectionVariant | None
