@@ -751,7 +751,7 @@ class AirPlayPlayer(PlayerProtocol):
         if len(self.streaming_mode_options) > 1 and any(
             # the speakers of a set play with the streaming mode of their set
             endpoint.ptp_clock_stalled_mode == endpoint.streaming_mode
-            for endpoint in self.session_endpoints
+            for endpoint in self.endpoints
         ):
             # no buffer helps a speaker that does not follow the clock; which other streaming
             # mode works depends on the device, so the user picks it

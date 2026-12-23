@@ -3309,6 +3309,25 @@ async def test_troubleshoot_problems_offer_the_streaming_mode_after_a_clock_stal
     assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC, "ptp_clock_stalled"]
 
 
+async def test_troubleshoot_problems_leave_out_a_clock_stall_of_an_apple_tv_that_is_not_heard(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """The Apple TV of a home theater set is not heard, so its own clock stall offers nothing."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(
+        airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AUTO, CONF_BUFFER_DEPTH: 0}
+    )
+    airplay_player.ptp_clock_stalled_mode = STREAMING_MODE_AUTO
+    speaker = MagicMock(ptp_clock_stalled_mode=None, streaming_mode=STREAMING_MODE_AUTO)
+
+    with patch.object(
+        AirPlayPlayer, "endpoints", new_callable=PropertyMock, return_value=[speaker]
+    ):
+        problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC, "silent_while_playing"]
+
+
 async def test_troubleshoot_problems_leave_out_the_streaming_mode_without_another_mode(
     airplay_player: AirPlayPlayer,
 ) -> None:
