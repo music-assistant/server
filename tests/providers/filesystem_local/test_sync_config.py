@@ -137,16 +137,15 @@ class TestProcessItemRespectsConfig:
 
         mock_track = MagicMock()
         provider._parse_track = AsyncMock(return_value=mock_track)  # type: ignore[method-assign]
-        provider.mass.music.tracks.add_item_to_library = AsyncMock()  # type: ignore[method-assign,misc]
+        provider._add_track_to_library = AsyncMock()  # type: ignore[method-assign]
+        provider._album_tracks.read_tags = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
+        provider._album_tracks.processed = MagicMock()  # type: ignore[method-assign]
+        provider.mass.music.tracks.get_library_item_by_prov_id = AsyncMock(return_value=None)  # type: ignore[method-assign,misc]
 
-        with patch(
-            "music_assistant.providers.filesystem_local.async_parse_tags",
-            new_callable=AsyncMock,
-        ):
-            result = await provider._process_item_async(item, None)
+        result = await provider._process_item_async(item, None)
 
         assert result is True
-        provider.mass.music.tracks.add_item_to_library.assert_called_once()
+        provider._add_track_to_library.assert_called_once()  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     async def test_playlists_skipped_when_sync_disabled(self) -> None:

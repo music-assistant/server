@@ -406,3 +406,136 @@ async def test_currently_playing_track_carries_the_favorite_of_the_user_who_asks
             favorites[user_id] = playing.favorite
 
     assert favorites == {USER_A: True, USER_B: None}
+
+
+async def test_rating_import_replaces_own_previous_state(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A newer file rating replaces the state the same source imported before."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Rating Reimport")
+    set_music_source_access(
+        mass,
+        {
+            PROV_OWNED: ProviderAccess(owner=USER_A, sharing=ProviderSharing.PRIVATE),
+            PROV_HOUSEHOLD: None,
+        },
+    )
+    _known_users(mass, monkeypatch, USER_A, USER_B)
+
+    await mass.music.favorites.record_rating_import(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), True, 1000
+    )
+    await mass.music.favorites.record_rating_import(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), False, 2000
+    )
+
+    rows = await _favorite_rows(mass, track.item_id)
+    assert [(r["user_id"], r["favorite"], r["source"]) for r in rows] == [(USER_A, 0, PROV_OWNED)]
+
+
+async def test_rating_import_never_replaces_another_sources_state(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A state another source wrote survives this source re-importing over it."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Rating Other Source")
+    set_music_source_access(
+        mass,
+        {
+            PROV_OWNED: ProviderAccess(owner=USER_A, sharing=ProviderSharing.PRIVATE),
+            PROV_HOUSEHOLD: None,
+        },
+    )
+    _known_users(mass, monkeypatch, USER_A, USER_B)
+
+    await mass.music.favorites.record_from_provider(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), True
+    )
+    await mass.music.favorites.record_rating_import(
+        PROV_HOUSEHOLD, MediaType.TRACK, int(track.item_id), False, 9999999999, force=True
+    )
+
+    rows = {
+        r["user_id"]: (r["favorite"], r["source"])
+        for r in await _favorite_rows(mass, track.item_id)
+    }
+    assert rows[USER_A] == (1, PROV_OWNED)
+
+
+async def test_rating_import_newest_wins_over_user_choice(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file change newer than the user change wins; an older one does not."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Rating Newest Wins")
+    set_music_source_access(
+        mass,
+        {
+            PROV_OWNED: ProviderAccess(owner=USER_A, sharing=ProviderSharing.PRIVATE),
+            PROV_HOUSEHOLD: None,
+        },
+    )
+    _known_users(mass, monkeypatch, USER_A, USER_B)
+
+    await mass.music.favorites.record_rating_import(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), True, 1000
+    )
+    # user clears the like after the import: row becomes user-owned
+    await mass.music.tracks.set_favorite(track.item_id, None, [USER_A])
+    # re-import of the same (older) file must not resurrect the like
+    await mass.music.favorites.record_rating_import(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), True, 1000
+    )
+    rows = {
+        r["user_id"]: (r["favorite"], r["source"])
+        for r in await _favorite_rows(mass, track.item_id)
+    }
+    assert rows[USER_A] == (None, None)
+
+    # a retag newer than the user change does come through
+    await mass.music.favorites.record_rating_import(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), False, 9999999999
+    )
+    rows = {
+        r["user_id"]: (r["favorite"], r["source"])
+        for r in await _favorite_rows(mass, track.item_id)
+    }
+    assert rows[USER_A] == (0, PROV_OWNED)
+
+
+async def test_rating_import_force_reapplies_own_state_only(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A settings-change re-read re-applies this source rows, never user rows."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Rating Force")
+    set_music_source_access(
+        mass,
+        {
+            PROV_OWNED: ProviderAccess(owner=USER_A, sharing=ProviderSharing.PRIVATE),
+            PROV_HOUSEHOLD: None,
+        },
+    )
+    _known_users(mass, monkeypatch, USER_A, USER_B)
+
+    await mass.music.favorites.record_rating_import(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), True, 1000
+    )
+    # settings change: same file (old mtime) now maps to a dislike, forced re-read
+    await mass.music.favorites.record_rating_import(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), False, 1000, force=True
+    )
+    rows = await _favorite_rows(mass, track.item_id)
+    assert [(r["favorite"], r["source"]) for r in rows] == [(0, PROV_OWNED)]
+
+    # user takes over; a forced re-read must leave the user row alone
+    await mass.music.tracks.set_favorite(track.item_id, True, [USER_A])
+    await mass.music.favorites.record_rating_import(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), False, 1000, force=True
+    )
+    rows = {
+        r["user_id"]: (r["favorite"], r["source"])
+        for r in await _favorite_rows(mass, track.item_id)
+    }
+    assert rows[USER_A] == (1, None)

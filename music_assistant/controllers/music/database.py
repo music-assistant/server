@@ -360,6 +360,9 @@ class MusicDatabaseSetupMixin:
                 [item_id] INTEGER NOT NULL,
                 [favorite] BOOLEAN,
                 [timestamp] INTEGER NOT NULL DEFAULT 0,
+                [source] TEXT,
+                [source_favorite] BOOLEAN,
+                [source_mtime] INTEGER,
                 UNIQUE(user_id, media_type, item_id));"""
         )
         await self.database.execute(
