@@ -65,6 +65,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     set_current_user,
     system_auth_context,
+    user_auth_context,
 )
 from music_assistant.helpers.plugin_engines import (
     EngineKind,
@@ -1019,7 +1020,18 @@ class SmartPlaylistProvider(PluginProvider):
         ]
 
     async def _get_album_ids_for_types(self, album_types: list[str]) -> set[int]:
-        """Return library album IDs matching the given album type values."""
+        """
+        Return library album IDs matching the given album type values.
+
+        Explicit albums count too: the tracks are kept from a restricted user on their own, and
+        a clean track on an explicit album still has that album's type.
+
+        :param album_types: The album type values to match.
+        """
+        user = get_current_user()
+        if user is not None and restricts_explicit(user):
+            with user_auth_context(dc_replace(user, allow_explicit=True)):
+                return await self._get_album_ids_for_types(album_types)
         album_type_enums = [AlbumType(t) for t in album_types]
         album_ids: set[int] = set()
         offset = 0

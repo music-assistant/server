@@ -42,6 +42,7 @@ from music_assistant.controllers.music.listing_cache import Listing, cached_list
 from music_assistant.controllers.music.recommendations.controller import (
     RecommendationsController,
 )
+from music_assistant.helpers.provider_access import without_disallowed_explicit
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.builtin import BuiltinProvider
@@ -453,6 +454,58 @@ async def test_an_artists_counts_match_what_the_member_is_listed(
     assert counts == listed == expected
 
 
+async def test_episodes_of_library_podcasts_are_judged_at_once(mass: MusicAssistant) -> None:
+    """The podcasts of episodes in the library are read in one go, without asking a source."""
+    library_ids: dict[str, str] = {}
+    for name, explicit in (("clean_show", False), ("explicit_show", True)):
+        podcast = await mass.music.podcasts.add_item_to_library(
+            Podcast(
+                item_id=name,
+                provider=PROVIDER,
+                name=name,
+                metadata=MediaItemMetadata(explicit=explicit),
+                provider_mappings={_mapping(name)},
+            )
+        )
+        library_ids[name] = podcast.item_id
+
+    def episode(name: str, provider: str, podcast_id: str) -> PodcastEpisode:
+        return PodcastEpisode(
+            item_id=name,
+            provider=PROVIDER,
+            name=name,
+            podcast=ItemMapping(
+                media_type=MediaType.PODCAST, item_id=podcast_id, provider=provider, name="show"
+            ),
+            position=1,
+            duration=600,
+            provider_mappings={_mapping(name)},
+        )
+
+    episodes = [
+        episode("by_source_clean", PROVIDER, "clean_show"),
+        episode("by_source_explicit", PROVIDER, "explicit_show"),
+        episode("by_library_clean", "library", library_ids["clean_show"]),
+        episode("by_library_explicit", "library", library_ids["explicit_show"]),
+    ]
+    with (
+        patch.object(mass.music.podcasts, "get_provider_item", AsyncMock()) as get_provider_item,
+        patch.object(mass.metadata, "schedule_update_metadata") as schedule_update_metadata,
+        patch.object(
+            mass.music.database,
+            "get_rows_from_query",
+            wraps=mass.music.database.get_rows_from_query,
+        ) as get_rows_from_query,
+    ):
+        allowed = await without_disallowed_explicit(mass, episodes, KID)
+
+    assert [item.name for item in allowed] == ["by_source_clean", "by_library_clean"]
+    get_provider_item.assert_not_called()
+    schedule_update_metadata.assert_not_called()
+    # one read of the library references, one of the podcasts of each kind of reference
+    assert get_rows_from_query.await_count == 2
+
+
 async def test_a_composed_playlist_leaves_out_the_episodes_of_an_explicit_podcast(
     mass: MusicAssistant,
 ) -> None:
@@ -482,7 +535,7 @@ async def test_a_composed_playlist_leaves_out_the_episodes_of_an_explicit_podcas
         ),
         patch.object(
             mass.music.podcasts,
-            "get",
+            "get_provider_item",
             AsyncMock(
                 return_value=Podcast(
                     item_id="show",

@@ -28,7 +28,12 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import ItemMapping, MediaItem, Podcast, PodcastEpisode
 
-from music_assistant.constants import CONF_PROVIDERS, EXTERNAL_ID_PROVIDER, MASS_LOGGER_NAME
+from music_assistant.constants import (
+    CONF_PROVIDERS,
+    DB_TABLE_PROVIDER_MAPPINGS,
+    EXTERNAL_ID_PROVIDER,
+    MASS_LOGGER_NAME,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.access import AccessRecord
@@ -49,6 +54,8 @@ _UNREADABLE_ACCESS = ProviderAccess(sharing=ProviderSharing.PRIVATE)
 
 # the most library ids looked up for their explicit flag in one query
 _EXPLICIT_LOOKUP_BATCH_SIZE: Final = 500
+# the podcasts asked of their music source at once, for episodes of shows not in the library
+_PODCAST_LOOKUP_CONCURRENCY: Final = 4
 
 # the media types a member who may not get explicit content is kept from by their own flag;
 # a podcast episode goes by its own flag and by its podcast's
@@ -553,7 +560,7 @@ async def without_disallowed_explicit[T](
     if not restricts_explicit(user):
         return items
     explicit_references = await _explicit_library_references(mass, items)
-    podcasts: dict[tuple[str, str], bool] = {}
+    podcasts = await _explicit_podcasts(mass, items)
     allowed: list[T] = []
     for item in items:
         if _is_library_reference(item):
@@ -728,17 +735,12 @@ async def _explicit_library_references(
         if _is_library_reference(item):
             reference = cast("ItemMapping", item)
             item_ids.setdefault(reference.media_type, []).append(reference.item_id)
+        await asyncio.sleep(0)
     explicit: set[tuple[MediaType, str]] = set()
     for media_type, ids in item_ids.items():
         db_table = mass.music.get_controller(media_type).db_table
-        unique_ids = list(dict.fromkeys(ids))
-        for start in range(0, len(unique_ids), _EXPLICIT_LOOKUP_BATCH_SIZE):
-            params = {
-                f"item_id_{index}": item_id
-                for index, item_id in enumerate(
-                    unique_ids[start : start + _EXPLICIT_LOOKUP_BATCH_SIZE]
-                )
-            }
+        for batch in _batches(list(dict.fromkeys(ids))):
+            params = {f"item_id_{index}": item_id for index, item_id in enumerate(batch)}
             placeholders = ", ".join(f":{name}" for name in params)
             rows = await mass.music.database.get_rows_from_query(
                 f"SELECT item_id FROM {db_table} WHERE item_id IN ({placeholders}) "
@@ -760,14 +762,109 @@ async def _podcast_explicit(
     mass: MusicAssistant, episode: PodcastEpisode, podcasts: dict[tuple[str, str], bool]
 ) -> bool:
     """Return whether the podcast an episode maps to is marked explicit, looking it up."""
-    podcast = episode.podcast
-    key = (podcast.provider, podcast.item_id)
+    key = (episode.podcast.provider, episode.podcast.item_id)
     if key not in podcasts:
-        try:
-            full_podcast = await mass.music.podcasts.get(podcast.item_id, podcast.provider)
-        except MusicAssistantError:
-            # a podcast that can not be looked up does not keep its episodes from the user
-            podcasts[key] = False
-        else:
-            podcasts[key] = _flagged_explicit(full_podcast)
-    return podcasts[key]
+        podcasts.update(await _explicit_podcasts(mass, [episode]))
+    return podcasts.get(key, False)
+
+
+def _podcast_key(item: object) -> tuple[str, str] | None:
+    """Return the provider and item id of the podcast an unflagged episode only maps to."""
+    if (
+        isinstance(item, PodcastEpisode)
+        and isinstance(item.podcast, ItemMapping)
+        and not _flagged_explicit(item)
+    ):
+        return (item.podcast.provider, item.podcast.item_id)
+    return None
+
+
+async def _explicit_podcasts(
+    mass: MusicAssistant, items: Iterable[object]
+) -> dict[tuple[str, str], bool]:
+    """
+    Return whether each podcast the episodes among the items only map to is marked explicit.
+
+    The podcasts in the library are looked up at once, without a metadata refresh. Any other is
+    asked of its music source, a few at a time; a podcast that can not be looked up does not
+    keep its episodes from a user.
+
+    :param mass: The MusicAssistant instance.
+    :param items: The items, of which only the podcast episodes count.
+    """
+    keys: dict[tuple[str, str], None] = {}
+    for item in items:
+        if (key := _podcast_key(item)) is not None:
+            keys[key] = None
+        await asyncio.sleep(0)
+    if not keys:
+        return {}
+    podcasts = await _library_podcasts_explicit(mass, list(keys))
+    semaphore = asyncio.Semaphore(_PODCAST_LOOKUP_CONCURRENCY)
+
+    async def look_up(key: tuple[str, str]) -> None:
+        provider, item_id = key
+        async with semaphore:
+            try:
+                podcast = await mass.music.podcasts.get_provider_item(
+                    item_id, provider, allow_fallback=False
+                )
+            except MusicAssistantError:
+                podcasts[key] = False
+            else:
+                podcasts[key] = _flagged_explicit(podcast)
+
+    await asyncio.gather(*(look_up(key) for key in keys if key not in podcasts))
+    return podcasts
+
+
+async def _library_podcasts_explicit(
+    mass: MusicAssistant, keys: list[tuple[str, str]]
+) -> dict[tuple[str, str], bool]:
+    """
+    Return whether each of the given podcasts found in the library is marked explicit.
+
+    A library reference that is not in the library counts as not explicit; a podcast of a music
+    source that is not in the library is left out.
+
+    :param mass: The MusicAssistant instance.
+    :param keys: The provider (instance id, domain or "library") and item id of each podcast.
+    """
+    db_table = mass.music.podcasts.db_table
+    explicit_column = f"json_extract({db_table}.metadata, '$.explicit') = 1"
+    found: dict[tuple[str, str], bool] = {}
+    library_ids = [item_id for provider, item_id in keys if provider == "library"]
+    for batch in _batches(library_ids):
+        found.update((("library", item_id), False) for item_id in batch)
+        params = {f"item_id_{index}": item_id for index, item_id in enumerate(batch)}
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT item_id, {explicit_column} AS explicit FROM {db_table} "
+            f"WHERE item_id IN ({', '.join(f':{name}' for name in params)})",
+            params,
+            limit=0,
+        )
+        found.update((("library", str(row["item_id"])), bool(row["explicit"])) for row in rows)
+    wanted = {key for key in keys if key[0] != "library"}
+    for batch in _batches(list(dict.fromkeys(item_id for _, item_id in wanted))):
+        params = {f"item_id_{index}": item_id for index, item_id in enumerate(batch)}
+        rows = await mass.music.database.get_rows_from_query(
+            "SELECT pm.provider_domain, pm.provider_instance, pm.provider_item_id, "
+            f"{explicit_column} AS explicit FROM {DB_TABLE_PROVIDER_MAPPINGS} AS pm "
+            f"JOIN {db_table} ON {db_table}.item_id = pm.item_id "
+            "WHERE pm.media_type = 'podcast' "
+            f"AND pm.provider_item_id IN ({', '.join(f':{name}' for name in params)})",
+            params,
+            limit=0,
+        )
+        for row in rows:
+            for provider in (row["provider_instance"], row["provider_domain"]):
+                key = (str(provider), str(row["provider_item_id"]))
+                if key in wanted:
+                    found[key] = found.get(key, False) or bool(row["explicit"])
+    return found
+
+
+def _batches(values: list[str]) -> Iterable[list[str]]:
+    """Return the values in batches small enough for one query each."""
+    for start in range(0, len(values), _EXPLICIT_LOOKUP_BATCH_SIZE):
+        yield values[start : start + _EXPLICIT_LOOKUP_BATCH_SIZE]

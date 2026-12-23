@@ -2051,6 +2051,35 @@ async def test_evaluate_rules_album_types_filter() -> None:
 
 
 @pytest.mark.asyncio
+async def test_album_types_count_explicit_albums_for_a_restricted_member() -> None:
+    """A clean track on an explicit album keeps that album's type for a restricted member."""
+    mass = MagicMock()
+    manifest = MagicMock()
+    manifest.domain = "smart_playlist"
+    config = MagicMock()
+    config.get_value.return_value = "GLOBAL"
+    plugin = SmartPlaylistProvider(mass, manifest, config, set())
+    clean_album = MagicMock(item_id="1000")
+    explicit_album = MagicMock(item_id="2000")
+
+    async def library_items(**_: Any) -> list[MagicMock]:
+        # the library leaves explicit albums out for a restricted caller
+        user = get_current_user()
+        if user is not None and not user.allow_explicit:
+            return [clean_album]
+        return [clean_album, explicit_album]
+
+    mass.music.albums.library_items = library_items
+    kid = User(user_id="kid", username="kid", role=UserRole.USER, allow_explicit=False)
+
+    with user_auth_context(kid):
+        album_ids = await plugin._get_album_ids_for_types(["album"])
+        assert get_current_user() is kid
+
+    assert album_ids == {1000, 2000}
+
+
+@pytest.mark.asyncio
 async def test_evaluate_rules_excluded_album_types_filter() -> None:
     """excluded_album_types removes tracks whose album.album_type is in the exclusion list."""
     mass = MagicMock()
