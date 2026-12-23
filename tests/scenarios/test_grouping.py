@@ -1602,26 +1602,36 @@ async def test_a_leader_whose_speakers_do_not_move_its_own_queue_has_it_played_a
     """
     A leader that steps out while its queue stays with it has the queue played again on a member.
 
-    Kitchen steps out and Office leads Den on, but the queue does not move to Office's player.
-    Office then takes the queue over as when the protocol hands nothing over, and plays it again
+    Kitchen steps out and its speakers pick Den to lead Office on, but the queue does not move
+    to Den's player. Office, the member Music Assistant picks, then takes the queue over as when
+    the protocol hands nothing over: it leaves Den, takes Den over and plays the queue again
     once, where it was.
     """
     kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
         scenario, monkeypatch, "Office", "Den"
     )
+    scenario.protocol("sonos_kitchen").picked_leader = "sonos_den"
     queues = scenario.mass.player_queues
     kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+    started_at = scenario.wall_time()
     monkeypatch.setattr(queues, "move_playing_queue", MagicMock())
 
     await _take_out_in_the_member_list(scenario, kitchen_id)
 
     assert scenario.timeline[0] == ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"]))
-    assert [entry for entry in _sent(scenario) if entry[1] == "play_media"] == [
-        ("sonos_office", "play_media")
+    # Den lets Office go, Office takes Den over and plays
+    assert _sent(scenario)[1:] == [
+        ("sonos_den", "set_members"),
+        ("sonos_office", "set_members"),
+        ("sonos_office", "play_media"),
     ]
     assert queues.queue_id_for(office_id) == kitchen_queue_id
-    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    office_music = _music(scenario, office_id)
+    assert office_music[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert office_music[3] == pytest.approx(elapsed + scenario.wall_time() - started_at, abs=1)
     assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
     assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
     assert _state(scenario, kitchen_id).group_members == []
 

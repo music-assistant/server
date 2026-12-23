@@ -2251,11 +2251,12 @@ async def test_a_leader_that_can_not_hand_over_leaves_its_group_as_before(
         assert home.commands(BATHROOM) == STOP
         home.queues.transfer_queue.assert_not_awaited()
     else:
-        # the queue of the leader goes to the player that leads the group now, loaded anew
+        # the queue of the leader is transferred to the player that leads the group now
         home.queues.transfer_queue.assert_awaited_once_with(
             KITCHEN_QUEUE, f"pl_{BATHROOM}", auto_play=False
         )
         home.queues.move_playing_queue.assert_not_called()
+        assert home.commands(BATHROOM) == []
 
 
 async def test_a_leader_of_a_group_made_by_hand_steps_out_and_its_own_queue_moves_with_it(

@@ -3372,8 +3372,8 @@ class SonosPlayer(PlayerProtocol):
         """
         Leave the native group this speaker leads, which plays on led by one of its members.
 
-        What is kept for the cloud queue it played goes to that member. The own queue of this
-        speaker's player has moved to the player of that member when this returns.
+        What is kept for the cloud queue it played goes to that member. An own queue of this
+        speaker's player that moves to the player of that member has moved when this returns.
         """
         item_id = self._playing_wire_id(self.group_controller)
         members = self._other_group_members()
@@ -3618,10 +3618,9 @@ class SonosPlayer(PlayerProtocol):
                     target.set_active_output_protocol(OUTPUT_PROTOCOL_NATIVE)
                     self.mass.players.schedule_active_output_protocol_clear(player)
                     self.logger.info(
-                        "The speakers moved the group of %s to %s%s, its queue plays on there",
+                        "The speakers moved the group of %s to %s, its queue plays on there",
                         self.display_name,
                         new_coordinator.display_name,
-                        " outside Music Assistant" if leave is None else "",
                     )
                     new_coordinator.on_player_event(None)
                 await asyncio.gather(*(member._refresh_groups() for member in members))
