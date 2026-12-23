@@ -7,7 +7,6 @@ import os
 import secrets
 from contextlib import suppress
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -56,6 +55,8 @@ class BlindCompare(Result):
         self._blind_files: list[str] = []
         # the files of dropped blocks, deleted once nothing of a block plays on the player
         self._blind_retired: list[str] = []
+        # counts the starts, so one that is prepared late leaves a newer one alone
+        self._blind_starts = 0
         # the label of the blind block whose switch the player has not told as heard yet
         self._pending_label: str | None = None
         # one label switch at a time, each done once the player told when it is heard
@@ -109,18 +110,31 @@ class BlindCompare(Result):
             options.append(overrides)
         if keys[0] == keys[1]:
             raise InvalidDataError(f"Invalid blind sounds: {sounds}")
-        base = (self.sound, self.options)
-        for key in keys:
-            await self._design(key)
-        stages = {key: [await self._blind_stage(key) for _ in LABELS] for key in keys}
-        if (self.sound, self.options) != base or self.state not in RESULT_STATES:
-            raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
-        # both play as loud as the quieter of the two would once saved
-        loudness = min(self._levels[key] + self.level_match_gain(key) for key in keys)
-        gains = {key: loudness - self._levels[key] for key in keys}
+        self._blind_starts += 1
+        asked = (self._blind_starts, self._preview_seq, (self.sound, self.options))
+        stages: dict[DesignKey, list[RoomCorrectionStage]] = {}
+        try:
+            # a sound that is being designed would replace the block once it is ready
+            self._require_unchanged(asked)
+            # a design change that ends meanwhile would drop the levels of the sounds
+            with self._holding(*keys):
+                for key in keys:
+                    await self._design(key)
+                for key in keys:
+                    stages[key] = []
+                    for _ in LABELS:
+                        stages[key].append(await self._blind_stage(key))
+                self._require_alone()
+                self._require_unchanged(asked)
+                # both play as loud as the quieter of the two would once saved
+                loudness = min(self._levels[key] + self.level_match_gain(key) for key in keys)
+                gains = {key: loudness - self._levels[key] for key in keys}
+        except BaseException:
+            self._retire(stages)
+            raise
         preference, identical = BLIND_TRIALS
         self._drop_block()
-        self._blind = BlindBlock(
+        self._blind = block = BlindBlock(
             block_id=secrets.token_hex(8),
             sounds=[
                 {"variant": key[0], "options": overrides}
@@ -133,6 +147,9 @@ class BlindCompare(Result):
         try:
             await self._play_label(LABELS[0])
         except BaseException:
+            # what took the place of the block meanwhile chose what plays now
+            if self._blind is not block:
+                raise
             self._drop_block()
             # a block that never played leaves no sound of it on the player, whose error counts
             try:
@@ -218,8 +235,7 @@ class BlindCompare(Result):
         paths, self._blind_files = self._blind_files, []
         self._blind_retired = []
         await super().remove_previews()
-        for path in paths:
-            await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+        await self._delete_files(paths)
 
     async def _play_label(self, label: str) -> None:
         """
@@ -315,9 +331,7 @@ class BlindCompare(Result):
             index = self._blind_keys.index(playing) if playing in self._blind_keys else 0
             self.preview = self._blind.sounds[index]["variant"]
         self._blind = None
-        self._blind_retired += [
-            stage.ir_path for stages in self._blind_stages.values() for stage in stages
-        ]
+        self._retire(self._blind_stages)
         self._blind_keys, self._blind_gains, self._blind_stages = [], {}, {}
         self._blind_playing = None
         self._pending_label = None
@@ -326,13 +340,33 @@ class BlindCompare(Result):
         self._label_heard.set()
         self._notify_blind()
 
+    def _require_unchanged(self, asked: tuple[int, int, tuple[Sound, DesignOptions]]) -> None:
+        """
+        Raise when the user chose something newer than a blind block that starts.
+
+        :param asked: The number of the start, the last preview command and the design by then.
+        """
+        design = (self.sound, self.options)
+        if (
+            asked != (self._blind_starts, self._preview_seq, design)
+            or design != self._target
+            or self.state not in RESULT_STATES
+        ):
+            raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
+
+    def _retire(self, blind_stages: dict[DesignKey, list[RoomCorrectionStage]]) -> None:
+        """Have the taps of a blind block deleted once nothing of a block plays on the player."""
+        self._blind_retired += [
+            stage.ir_path for stages in blind_stages.values() for stage in stages
+        ]
+
     async def _delete_retired(self) -> None:
         """Delete the taps of dropped blocks, of which nothing plays on the player any more."""
         paths, self._blind_retired = self._blind_retired, []
         for path in paths:
             if path in self._blind_files:
                 self._blind_files.remove(path)
-                await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+                await self._delete_files([path])
 
     def _notify_blind(self) -> None:
         """Send the blind block to event subscribers, and again once it can be answered."""

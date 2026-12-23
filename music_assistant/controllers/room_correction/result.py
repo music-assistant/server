@@ -329,9 +329,10 @@ class Result(Measuring):
         :param follow: Let playback follow at once (off when a save follows, which does).
         """
         self._auto_preview = False
+        # also when nothing plays, as a blind comparison may be about to
+        self._preview_seq += 1
         if self.preview is None:
             return
-        self._preview_seq += 1
         self.preview = None
         self._preview_key = None
         self._forget_switch()

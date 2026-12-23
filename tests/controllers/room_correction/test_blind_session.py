@@ -530,6 +530,124 @@ async def test_blind_block_does_not_start_on_a_grouped_player(
     assert PLAYER_ID not in mass.streams.audio._room_correction_previews
 
 
+SOUNDS = [{"variant": "parametric"}, {"variant": "detailed"}]
+
+
+def _pause_first_taps(
+    session: RoomCorrectionSession, monkeypatch: pytest.MonkeyPatch
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold the first blind taps back, returning the events of it waiting and of its release."""
+    waiting, released = asyncio.Event(), asyncio.Event()
+    blind_stage = session._blind_stage
+
+    async def _slow(*args: Any) -> Any:
+        first = not waiting.is_set()
+        waiting.set()
+        if first:
+            await released.wait()
+        return await blind_stage(*args)
+
+    monkeypatch.setattr(session, "_blind_stage", _slow)
+    return waiting, released
+
+
+async def test_blind_block_does_not_start_on_a_player_grouped_while_it_is_prepared(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that joins a group before the first label gets none, and the taps go."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    waiting, released = _pause_first_taps(session, monkeypatch)
+    starting = asyncio.create_task(controller.start_blind(session.session_id, SOUNDS))
+    await waiting.wait()
+    player.state.group_members = [PLAYER_ID, "player-2"]
+    released.set()
+
+    with pytest.raises(ActionUnavailable) as refused:
+        await starting
+
+    assert refused.value.data == {"code": "grouped_player"}
+    assert controller.get_blind(session.session_id) is None
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
+    await controller.preview(session.session_id, None)
+    assert list(Path(session.session_dir).glob("preview_*.wav")) == []
+
+
+@pytest.mark.parametrize("command", ["preview", "stop", "design", "blind"])
+async def test_newer_command_wins_over_a_blind_block_that_is_prepared(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+) -> None:
+    """The block that is ready later refuses to start over what the user chose meanwhile."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    waiting, released = _pause_first_taps(session, monkeypatch)
+    starting = asyncio.create_task(controller.start_blind(session.session_id, SOUNDS))
+    await waiting.wait()
+    if command == "preview":
+        await controller.preview(session.session_id, DETAILED)
+    elif command == "stop":
+        await controller.preview(session.session_id, None)
+    elif command == "design":
+        await controller.design(session.session_id, sound=sound_setting(treble_db=1.5))
+    else:
+        await controller.start_blind(session.session_id, SOUNDS[::-1])
+    newer = (controller.get_blind(session.session_id) or {}).get("block_id")
+    preview = controller.get_session(session.session_id).preview
+    released.set()
+
+    with pytest.raises(InvalidCommand) as refused:
+        await starting
+
+    assert refused.value.data == {"code": ErrorCode.INVALID_STATE}
+    assert (controller.get_blind(session.session_id) or {}).get("block_id") == newer
+    assert controller.get_session(session.session_id).preview == preview
+    assert (newer is not None) == (command == "blind")
+
+
+async def test_blind_block_is_refused_while_a_design_change_is_prepared(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The change would replay the preview once it is ready, which a block shows as unknown."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    await controller.preview(session.session_id, DETAILED)
+    async with controller.engine_lock:
+        changing = asyncio.create_task(
+            controller.design(session.session_id, sound=sound_setting(treble_db=1.5))
+        )
+        while session._target == (session.sound, session.options):
+            await asyncio.sleep(0)
+        with pytest.raises(InvalidCommand) as refused:
+            await controller.start_blind(session.session_id, SOUNDS)
+    data = await changing
+
+    assert refused.value.data == {"code": ErrorCode.INVALID_STATE}
+    assert data.preview == DETAILED
+    assert data.result is not None
+    assert data.result.design.sound.treble_db == 1.5
+
+
+async def test_blind_block_that_waits_for_an_earlier_label_leaves_a_newer_preview_alone(
+    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A block whose first label waits behind a switch, and is dropped by then, ends no preview."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    async with session._label_lock:
+        starting = asyncio.create_task(controller.start_blind(session.session_id, SOUNDS))
+        while session._blind is None:
+            await asyncio.sleep(0)
+        await controller.preview(session.session_id, DETAILED)
+
+    with pytest.raises(InvalidCommand):
+        await starting
+
+    assert controller.get_session(session.session_id).preview == DETAILED
+    assert PLAYER_ID in mass.streams.audio._room_correction_previews
+
+
 async def test_blind_block_whose_first_label_fails_leaves_no_sound_of_it(
     mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
