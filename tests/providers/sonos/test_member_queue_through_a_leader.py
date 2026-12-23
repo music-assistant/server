@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock
+from urllib.parse import urlparse
 
 import pytest
 from music_assistant_models.enums import PlaybackState, PlayerFeature, QueueOption
@@ -74,6 +75,36 @@ def _loaded_media(speaker: FakeProtocol) -> PlayerMedia:
     return cast("PlayerMedia", [x for x in speaker.commands if x[0] == "play_media"][-1][1])
 
 
+async def _window_url(
+    scenario: Scenario,  # noqa: F811
+    speaker: FakeProtocol,
+    loaded: PlayerMedia,
+    queue_index: int,
+) -> str:
+    """
+    Return the url a Sonos speaker in the place of the given one reads for a queue position.
+
+    :param loaded: The media of the queue the speaker was loaded with.
+    :param queue_index: The position in that queue.
+    """
+    assert loaded.source_id is not None
+    queues = scenario.mass.player_queues
+    queue_item = queues.get_item(loaded.source_id, queue_index)
+    assert queue_item is not None
+    media = await queues.player_media_from_queue_item(queue_item)
+    # a window names the session of the load the speaker read it for
+    media.queue_session_id = loaded.queue_session_id
+    return await scenario.mass.streams.resolve_stream_url(
+        _renderer_id(speaker, media), media, queue_index=queue_index
+    )
+
+
+def _renderer_in(stream_url: str) -> str:
+    """Return the renderer a stream url of one queue position names."""
+    # /single/<session>/<queue>/pos/<index>/<renderer>.<format>[/index.m3u8]
+    return urlparse(stream_url).path.split("/pos/", 1)[1].split("/")[1].split(".")[0]
+
+
 @pytest.mark.parametrize("group", ["a native pair", "a dynamic sync group"])
 async def test_a_members_queue_stays_with_the_speaker_that_plays_it_once_the_member_left(
     scenario: Scenario,  # noqa: F811
@@ -83,9 +114,10 @@ async def test_a_members_queue_stays_with_the_speaker_that_plays_it_once_the_mem
     A member's queue that its group plays through Kitchen goes on as Kitchen's stream.
 
     Office sends what is played on it to its group. An item of its queue is played: Kitchen,
-    which leads, gets it. Office then leaves the group while Kitchen plays on. Kitchen asks
-    for the next position under its own id, so its own settings decide how it gets it (item by
-    item) and it is told which item is served, not Office.
+    which leads, gets it. Office then leaves the group while Kitchen plays on. The url Kitchen
+    read for the next position before that is still served to Kitchen with its own settings
+    (item by item), Kitchen is told which item is served, not Office, and its next window
+    holds the same url.
     """
     kitchen, office, den = await _speakers_that_take_a_queue(scenario)
     assert (kitchen.flow_mode, office.flow_mode) == (False, True)
@@ -111,17 +143,21 @@ async def test_a_members_queue_stays_with_the_speaker_that_plays_it_once_the_mem
 
     await scenario.command(queues.play_index(office_id, 0))
     await scenario.advance(5)
-    media = _loaded_media(kitchen)
-    assert media.source_id == office_queue_id
+    loaded = _loaded_media(kitchen)
+    assert loaded.source_id == office_queue_id
     session_id = queues.queue_data(office_queue_id).session_id
+    assert session_id is not None
+    assert loaded.queue_session_id == session_id
+    next_url = await _window_url(scenario, kitchen, loaded, 1)
+    assert f"/single/{session_id}/{office_queue_id}/pos/1/" in next_url
+    renderer_id = _renderer_in(next_url)
+
     await scenario.command(players.cmd_ungroup(office_id))
     await scenario.advance(5)
 
     assert _state(scenario, kitchen_id).playback_state == PlaybackState.PLAYING
     assert _state(scenario, office_id).synced_to is None
     assert queues.queue_data(office_queue_id).session_id == session_id
-    assert session_id is not None
-    renderer_id = _renderer_id(kitchen, media)
     _, _, renderer = _resolve_queue_request(scenario.mass, office_queue_id, session_id, renderer_id)
     assert renderer is kitchen
     served = {speaker: MagicMock() for speaker in (kitchen, office)}
@@ -131,6 +167,5 @@ async def test_a_members_queue_stays_with_the_speaker_that_plays_it_once_the_mem
     item = _resolve_queue_item(scenario.mass, request, office_queue_id, renderer)
     served[kitchen].assert_called_once_with(1, item.queue_item_id)
     served[office].assert_not_called()
-    window_url = await scenario.mass.streams.resolve_stream_url(renderer_id, media, queue_index=1)
-    assert f"/single/{session_id}/{office_queue_id}/pos/1/{kitchen.protocol_id}." in window_url
+    assert await _window_url(scenario, kitchen, loaded, 1) == next_url
     await players.cmd_stop(kitchen_id)

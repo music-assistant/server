@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
-from music_assistant_models.enums import QueueOption
+from music_assistant_models.enums import IdentifierType, QueueOption
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.controllers.streams.controller import (
@@ -14,10 +14,17 @@ from music_assistant.controllers.streams.controller import (
 )
 
 # the real server with fake providers
-from tests.controllers.players.test_merge import _two_players_for_one_tv
+from tests.providers.sonos.test_member_queue_through_a_leader import _renderer_in, _window_url
 from tests.scenarios.conftest import scenario  # noqa: F401
 from tests.scenarios.harness import TEST_TRACK_URI
-from tests.scenarios.test_grouping import _group, _load_music, _player_id, _speakers
+from tests.scenarios.test_grouping import (
+    _device,
+    _group,
+    _load_music,
+    _player_id,
+    _speakers,
+    _state,
+)
 
 if TYPE_CHECKING:
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -92,7 +99,7 @@ async def test_a_members_queue_resolves_as_the_member_also_while_its_group_plays
     The queue of a member that its group plays resolves as the member does, not as the group.
 
     With play_media_overrides_group off, an item of Office's queue is played through the group
-    and Kitchen, which leads, gets it. A position Kitchen fetches under its own id is served
+    and Kitchen, which leads, gets it. The url Kitchen reads for the next position is served
     with Kitchen's settings (item by item, where Office plays one continuous stream) and told
     to Kitchen. With the setting on, Office leaves the group and plays its queue itself.
     """
@@ -116,14 +123,15 @@ async def test_a_members_queue_resolves_as_the_member_also_while_its_group_plays
     await queues.play_index(office_id, 0)
     await scenario.advance(5)
 
-    media = [x for x in kitchen.commands if x[0] == "play_media"][-1][1]
-    assert media.source_id == office_queue_id
+    loaded = [x for x in kitchen.commands if x[0] == "play_media"][-1][1]
+    assert loaded.source_id == office_queue_id
     assert _output(scenario, office_queue_id) is office
     session_id = queues.queue_data(office_queue_id).session_id
     assert session_id is not None
-    _, _, renderer = _resolve_queue_request(
-        scenario.mass, office_queue_id, session_id, kitchen.protocol_id
-    )
+    next_url = await _window_url(scenario, kitchen, loaded, 1)
+    assert f"/single/{session_id}/{office_queue_id}/pos/1/" in next_url
+    renderer_id = _renderer_in(next_url)
+    _, _, renderer = _resolve_queue_request(scenario.mass, office_queue_id, session_id, renderer_id)
     assert renderer is kitchen
     served = {speaker: MagicMock() for speaker in (kitchen, office)}
     for speaker, on_position_served in served.items():
@@ -132,14 +140,21 @@ async def test_a_members_queue_resolves_as_the_member_also_while_its_group_plays
     item = _resolve_queue_item(scenario.mass, request, office_queue_id, renderer)
     served[kitchen].assert_called_once_with(1, item.queue_item_id)
     served[office].assert_not_called()
-    url = await scenario.mass.streams.resolve_stream_url(kitchen.protocol_id, media, queue_index=1)
-    assert f"/single/{session_id}/{office_queue_id}/pos/1/{kitchen.protocol_id}." in url
 
     await scenario.configure_player(office_id, play_media_overrides_group=True)
+    kitchen_commands = len(kitchen.commands)
     await queues.play_index(office_id, 0)
     await scenario.advance(5)
 
+    assert [(x[0], x[1].source_id) for x in office.commands if x[0] == "play_media"] == [
+        ("play_media", office_queue_id)
+    ]
+    assert "play_media" not in [x[0] for x in kitchen.commands[kitchen_commands:]]
+    assert ("set_members", None, [office.protocol_id]) in kitchen.commands[kitchen_commands:]
+    assert _state(scenario, office_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
     assert _output(scenario, office_queue_id) is office
+    assert _output(scenario, renderer_id) is kitchen
     await scenario.mass.players.cmd_stop(office_id)
     await scenario.mass.players.cmd_stop(group_id)
 
@@ -173,20 +188,73 @@ async def test_the_queue_of_a_merged_player_is_rendered_by_nobody(
     """
     The id of a player merged into another one names the kept player, its old queue nothing.
 
-    The absorbed id is a legacy id of the kept player now, which still has a queue of its own.
+    A speaker and its AirPlay receiver ended up as two players, which are merged into the
+    speaker's. The absorbed id is a legacy id of the kept player now, whose own queue stands
+    for the speaker.
     """
-    tv = await _two_players_for_one_tv(scenario)
-    queues = scenario.mass.player_queues
-    absorbed_queue_id = queues.queue_id_for(tv.younger_id)
-
-    await scenario.mass.players.merge_players(tv.older_id, tv.younger_id)
+    sonos = await scenario.add_provider("sonos")
+    airplay = await scenario.add_provider("airplay")
+    speaker = sonos.protocol("sonos_hall", "Hall", identifiers=_device(40))
+    receiver = airplay.protocol(
+        "airplay_hall", "Hall", role="audio", identifiers={IdentifierType.AIRPLAY_ID: "AA:40"}
+    )
+    await scenario.register(speaker)
+    await scenario.advance(15)
+    await scenario.register(receiver)
+    await scenario.advance(15)
     await scenario.idle()
-    await scenario.play(tv.older_id)
+    kept_id, absorbed_id = _player_id(scenario, speaker), _player_id(scenario, receiver)
+    assert kept_id != absorbed_id
+    queues = scenario.mass.player_queues
+    absorbed_queue_id = queues.queue_id_for(absorbed_id)
 
-    renderer = _output(scenario, tv.older_id)
-    assert renderer in (tv.airplay, tv.cast)
-    assert queues.player_id_for(absorbed_queue_id) == tv.younger_id
-    assert _output(scenario, tv.younger_id) is renderer
-    assert _output(scenario, queues.queue_id_for(tv.older_id)) is renderer
+    await scenario.mass.players.merge_players(kept_id, absorbed_id)
+    await scenario.idle()
+    await scenario.play(kept_id)
+
+    renderer = _output(scenario, kept_id)
+    assert renderer in (speaker, receiver)
+    assert queues.player_id_for(absorbed_queue_id) == absorbed_id
+    assert _output(scenario, absorbed_id) is renderer
+    assert _output(scenario, queues.queue_id_for(kept_id)) is speaker
     assert _output(scenario, absorbed_queue_id) is None
-    await scenario.mass.players.cmd_stop(tv.older_id)
+    await scenario.mass.players.cmd_stop(kept_id)
+
+
+async def test_the_old_queue_of_a_player_back_under_its_id_with_another_is_rendered_by_nobody(
+    scenario: Scenario,  # noqa: F811
+) -> None:
+    """
+    A player that returns under its id with another queue leaves the queue it had before.
+
+    A browser that only exists while it is connected is kept, gets the queue of Kitchen by a
+    transfer and stops. It disconnects, its kept player is removed, and it connects and is kept
+    again, while the server runs. It gets its id back, with another queue, as Kitchen holds the
+    one that id would give. Its old queue still names the browser, which no longer has it.
+    """
+    _, kitchen_id, _, _ = await _kitchen_and_office(scenario)
+    sendspin = await scenario.add_provider("sendspin")
+    browser = sendspin.protocol("sendspin_web_1", "Browser", session_only=True)
+    await scenario.register(browser)
+    browser_id = _player_id(scenario, browser)
+    await scenario.configure_player(browser_id, name="Browser")
+    queues = scenario.mass.player_queues
+    await scenario.play(kitchen_id)
+    old_queue_id = queues.queue_id_for(kitchen_id)
+    await scenario.command(queues.transfer_queue(kitchen_id, browser_id))
+    await scenario.advance(5)
+    assert queues.queue_id_for(browser_id) == old_queue_id
+    assert _output(scenario, old_queue_id) is browser
+    await scenario.mass.players.cmd_stop(browser_id)
+
+    await scenario.unregister(browser)
+    await scenario.remove(browser_id)
+    await scenario.register(browser)
+    await scenario.configure_player(browser_id, name="Browser")
+
+    assert _player_id(scenario, browser) == browser_id
+    new_queue_id = queues.queue_id_for(browser_id)
+    assert new_queue_id not in (old_queue_id, queues.queue_id_for(kitchen_id))
+    assert queues.player_id_for(old_queue_id) == browser_id
+    assert _output(scenario, old_queue_id) is None
+    assert _output(scenario, new_queue_id) is browser

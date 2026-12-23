@@ -2598,15 +2598,16 @@ class SonosPlayer(PlayerProtocol):
 
     def _renderer_id_for(self, media: PlayerMedia) -> str:
         """Return the id the stream urls of media name as their renderer."""
-        # an item of the speaker's own queue or of a group's queue is asked for under the queue,
-        # which resolves as its player does, so a group's stream follows a change of its leader.
-        # A member's queue played through this speaker stays with it, also once the member left
+        # an item of the queue of a player whose own protocol is this speaker, or of a group's
+        # queue, is asked for under the queue, which stands for that own protocol: a group's
+        # stream follows a change of its leader. A member's queue played through this speaker
+        # stays with it, also once the member left
         if media.source_id and media.queue_item_id:
             queue_player = self.mass.players.get_player(
                 self.mass.player_queues.player_id_for(media.source_id)
             )
             if queue_player is not None and (
-                queue_player is self.player or queue_player.type == PlayerType.GROUP
+                queue_player.own_protocol is self or queue_player.type == PlayerType.GROUP
             ):
                 return media.source_id
         return self.protocol_id

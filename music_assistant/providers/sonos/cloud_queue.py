@@ -292,10 +292,8 @@ class SonosCloudQueue:
         """
         Return the speaker a cloud queue path is served for.
 
-        :param path_id: The id the path names: the queue a speaker was loaded with, or for a
-            path without a tag the speaker itself.
-        :param tag: The tag of a path that names a queue: the speaker that holds it now
-            serves the path, whichever queue it holds.
+        For a path with a tag that is the speaker that holds the tag now, whichever queue the
+        path names; for a path without one, the speaker whose id it names.
         """
         return next(
             (

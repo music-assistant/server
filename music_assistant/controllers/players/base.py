@@ -247,10 +247,11 @@ class _PlayerControllerBase(CoreController):
         Return the protocol that renders the audio a stream is asked for under a protocol id.
 
         A protocol fetches its stream under its own id. An id that names no attached
-        protocol is taken as that of a queue or a player: the protocol that renders now for
-        the queue's player, or for the player itself. The queue of a removed player, or one
-        its player no longer has, gets None. Code that holds a player id asks the player instead
-        (``get_player(player_id).resolve_output_protocol()``): a player id that is not
+        protocol is taken as that of a queue or a player. A queue's id stands for the own
+        protocol of the queue's player, whichever output the player has selected; a player's id
+        gives the protocol that renders now for the player. The queue of a removed player, or
+        one its player no longer has, gets None. Code that holds a player id asks the player
+        instead (``get_player(player_id).resolve_output_protocol()``): a player id that is not
         minted can be the id of one of its protocols, which this returns also while another
         of its protocols renders.
 
@@ -267,10 +268,10 @@ class _PlayerControllerBase(CoreController):
             queues = self.mass.player_queues
             player_id = queues.player_id_for(protocol_or_player_id)
             if player_id != protocol_or_player_id:
-                # a queue, which resolves as the id of its player does
+                # a queue, which stands for the own protocol of its player
                 player = self.get_player(player_id)
                 if player and queues.queue_id_for(player.player_id) == protocol_or_player_id:
-                    protocol = player.resolve_output_protocol()
+                    protocol = player.own_protocol
             # an id shaped like a queue's that no queue has is no player's either
             elif not QUEUE_ID_PATTERN.fullmatch(protocol_or_player_id) and (
                 player := self.get_player(protocol_or_player_id)

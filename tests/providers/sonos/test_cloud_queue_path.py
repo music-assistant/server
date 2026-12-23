@@ -40,6 +40,8 @@ OTHER_QUEUE_ID = "other_queue"
 RELEASES = ["a stop", "an eviction", "a selected source", "a stream"]
 # a report on the first track of the first load, which a later load makes stale
 STALE_REPORT = {"items": [{"type": "update", "id": "track0@1", "positionMillis": 5000}]}
+# a report on the first track of the second load
+RELOADED_REPORT = {"items": [{"type": "update", "id": "track0@2", "positionMillis": 5000}]}
 
 
 def _serve(monkeypatch: pytest.MonkeyPatch, *speakers: SonosPlayer) -> SonosCloudQueue:
@@ -82,7 +84,8 @@ def _with_another_queue(speaker: SonosPlayer) -> None:
     """
     Give a speaker's server another queue with tracks of its own, which is no player's.
 
-    Its stream urls show the session, the queue, the position and the renderer they name.
+    Its stream urls show the session, the queue, the position and the renderer they name, and
+    ask for FLAC.
     """
     other = _FakeQueues(
         [
@@ -98,7 +101,7 @@ def _with_another_queue(speaker: SonosPlayer) -> None:
         {QUEUE_ID: cast("_FakeQueues", mass.player_queues), OTHER_QUEUE_ID: other}
     )
     mass.streams.resolve_stream_url.side_effect = lambda renderer_id, media, queue_index=None: (
-        f"{media.queue_session_id}/{media.source_id}/{queue_index}/{renderer_id}"
+        f"{media.queue_session_id}/{media.source_id}/{queue_index}/{renderer_id}.flac"
     )
 
 
@@ -199,9 +202,9 @@ async def test_the_path_of_the_load_before_is_answered_from_what_the_speaker_hol
     else:
         _loads_into_a_session(_group(speaker), on_setup=_read_both_paths)
     if load == "a stream item":
-        await speaker._play_stream_item(_live_source())
-        item_ids = ["stream@1"]
-        stream_urls = ["source-session/line_in/None/sonos_player"]
+        await _load(speaker, _live_source())
+        item_ids = ["stream@2"]
+        stream_urls = ["source-session/line_in/None/sonos_player.flac"]
         context_id = "mass:unknown"
     else:
         # the queue's own player, or one the speaker does not play for
@@ -216,7 +219,7 @@ async def test_the_path_of_the_load_before_is_answered_from_what_the_speaker_hol
         await _load(speaker, media)
         item_ids = [f"{item}@2" for item in items]
         session_id = "session2" if accepted else "session"
-        stream_urls = [f"{session_id}/{queue_id}/{i}/{renderer_id}" for i in range(len(items))]
+        stream_urls = [f"{session_id}/{queue_id}/{i}/{renderer_id}.flac" for i in range(len(items))]
         context_id = f"mass:{queue_id}"
 
     [(old_path, own_path)] = read
@@ -233,6 +236,32 @@ async def test_the_path_of_the_load_before_is_answered_from_what_the_speaker_hol
     )
     assert time_played == (204, None)
     speaker.update_elapsed_time.assert_not_called()
+
+
+@pytest.mark.parametrize("queue", ["a speaker's own", "a sync group's"])
+async def test_a_report_on_a_reloaded_track_moves_the_time_only_under_the_reload(
+    monkeypatch: pytest.MonkeyPatch, queue: str
+) -> None:
+    """
+    Test a report on the track a speaker plays again after a reload of it, on both paths.
+
+    The report under the id of the reload moves the time, the one under the id of the load
+    before does not.
+    """
+    speaker, players = _make_speaker()
+    cloud_queue = _serve(monkeypatch, speaker)
+    cloud_queue_url = await _load_queue(speaker, players, queue)
+    await _load(speaker, _queue_media())
+    # the speaker reports the reloaded track as the one it plays
+    speaker._attr_current_media = PlayerMedia(uri="track0", queue_item_id="track0")
+    speaker.update_elapsed_time = MagicMock()  # type: ignore[method-assign]
+
+    for path in (_path_of(cloud_queue_url), speaker.protocol_id):
+        await _replies(cloud_queue, path, STALE_REPORT)
+        speaker.update_elapsed_time.assert_not_called()
+        await _replies(cloud_queue, path, RELOADED_REPORT)
+        speaker.update_elapsed_time.assert_called_once_with(5.0)
+        speaker.update_elapsed_time.reset_mock()
 
 
 @pytest.mark.parametrize("queue", ["a speaker's own", "a sync group's"])

@@ -35,8 +35,8 @@ ENDPOINTS = ("itemWindow", "version", "context", "timePlayed")
 
 
 def _player_of(protocol: PlayerProtocol, player_type: PlayerType = PlayerType.PLAYER) -> MagicMock:
-    """Return a player of the given type whose audio the given protocol renders."""
-    player = MagicMock(spec=Player, type=player_type)
+    """Return a player of the given type that the given protocol stands for and renders."""
+    player = MagicMock(spec=Player, type=player_type, own_protocol=protocol)
     player.resolve_output_protocol.return_value = protocol
     return player
 

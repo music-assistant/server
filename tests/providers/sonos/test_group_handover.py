@@ -419,7 +419,11 @@ class _Household:
         speaker._protocol_id = player_id
         speaker._attr_name = player_id
         speaker._player = MagicMock(
-            spec=Player, player_id=f"pl_{player_id}", stop_called=False, active_output_protocol=None
+            spec=Player,
+            player_id=f"pl_{player_id}",
+            stop_called=False,
+            active_output_protocol=None,
+            own_protocol=speaker,
         )
         speaker._provider = MagicMock(
             instance_id="sonos", get_protocol=lambda protocol_id: self.speakers.get(protocol_id)

@@ -699,6 +699,7 @@ async def test_a_stream_is_asked_for_under_the_queue_of_its_item_and_else_under_
         )
         if queue_player == "its own":
             player._player = bound
+            bound.own_protocol = player
         cast("MagicMock", player.mass).players.get_player.side_effect = {QUEUE_ID: bound}.get
     media = _media_of_load(player, load)
     streams = cast("MagicMock", player.mass).streams
