@@ -530,6 +530,7 @@ class RoomCorrectionController(CoreController):
 
     def publish_signal(
         self,
+        protocol_id: str,
         path: str,
         audio_format: AudioFormat,
         codec: ContentType,
@@ -538,6 +539,8 @@ class RoomCorrectionController(CoreController):
         """
         Serve a WAV file to players on the stream server, until one was sent all of it to play.
 
+        :param protocol_id: The protocol that plays the signal, by whose id in the URL some
+            players tell a stream of the server.
         :param path: The WAV file.
         :param audio_format: The format of the file.
         :param codec: The codec the player streams in, which names the extension of the URL.
@@ -546,7 +549,10 @@ class RoomCorrectionController(CoreController):
         token = secrets.token_urlsafe(16)
         signal = self._signals[token] = PublishedSignal(
             token=token,
-            url=f"{self.mass.streams.base_url}{SIGNAL_ROUTE_PREFIX}/{token}.{codec.value}",
+            url=(
+                f"{self.mass.streams.base_url}{SIGNAL_ROUTE_PREFIX}"
+                f"/{protocol_id}/{token}.{codec.value}"
+            ),
             path=path,
             audio_format=audio_format,
             codec=codec,
@@ -617,7 +623,7 @@ class RoomCorrectionController(CoreController):
     async def _serve_signal(self, request: web.Request) -> web.StreamResponse:
         """Serve a published test signal in the codec its extension names."""
         # some players ask for the url under another extension, Sonos for example under .aac
-        token, _, extension = request.path.removeprefix(f"{SIGNAL_ROUTE_PREFIX}/").partition(".")
+        token, _, extension = request.path.rpartition("/")[2].partition(".")
         if (signal := self._signals.get(token)) is None:
             raise web.HTTPNotFound
         sent = partial(self._signal_sent, token, signal.playing)

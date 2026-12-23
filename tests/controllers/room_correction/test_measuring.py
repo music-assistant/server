@@ -105,7 +105,10 @@ async def test_test_signal_is_sent_in_the_codec_its_extension_names(
     wav_format = AudioFormat(
         content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=1
     )
-    signals = [controller.publish_signal(str(path), wav_format, ContentType.MP3) for _ in range(4)]
+    signals = [
+        controller.publish_signal(PLAYER_ID, str(path), wav_format, ContentType.MP3)
+        for _ in range(4)
+    ]
     encoded: list[AudioFormat] = []
 
     async def _encode(
@@ -158,14 +161,16 @@ async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whol
 
     monkeypatch.setattr(controller_module, "get_ffmpeg_stream", _encode)
     app = web.Application()
-    app.router.add_get(f"{SIGNAL_ROUTE_PREFIX}/{{name}}", controller._serve_signal)
+    app.router.add_get(f"{SIGNAL_ROUTE_PREFIX}/protocol-1/{{name}}", controller._serve_signal)
     sent: list[tuple[str | None, bytes]] = []
     fetched_at: list[float] = []
 
     async def _play(_player_id: str, media: PlayerMedia) -> None:
-        name = media.uri.rpartition("/")[2]
+        # some players, such as MusicCast, tell a stream of the server by the id of their protocol
+        path = media.uri.removeprefix(mass.streams.base_url)
+        name = path.removeprefix(f"{SIGNAL_ROUTE_PREFIX}/protocol-1/")
         async with TestClient(TestServer(app)) as client:
-            response = await client.get(f"{SIGNAL_ROUTE_PREFIX}/{name}")
+            response = await client.get(path)
             sent.append((response.headers.get("Content-Length"), await response.read()))
         fetched_at.append(controller._signals[name.partition(".")[0]].fetched.result())
 
@@ -173,6 +178,7 @@ async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whol
     session = await start_session(controller)
     for requires_content_length in (True, False):
         player.resolve_output_protocol = lambda needed=requires_content_length: SimpleNamespace(
+            protocol_id="protocol-1",
             get_supported_sample_rates=lambda _codec: [(48000, 24)],
             output_codec=ContentType.FLAC,
             reads_wav_header=True,
@@ -1151,6 +1157,7 @@ async def test_test_signal_is_withdrawn_once_it_was_sent_whole_to_be_played(
     path = tmp_path / "signal.wav"
     sf.write(path, np.zeros((480, 1), dtype=np.float32), 48000, subtype="PCM_24")
     signal = controller.publish_signal(
+        PLAYER_ID,
         str(path),
         AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=1),
         ContentType.WAV,
@@ -1199,6 +1206,7 @@ async def test_test_signal_looked_at_until_after_the_play_command_returned_is_st
     path = tmp_path / "signal.wav"
     sf.write(path, np.zeros((480, 1), dtype=np.float32), 48000, subtype="PCM_24")
     signal = controller.publish_signal(
+        PLAYER_ID,
         str(path),
         AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=1),
         ContentType.FLAC,
@@ -1230,6 +1238,7 @@ async def test_a_player_that_closes_the_test_signal_early_is_no_error(
 ) -> None:
     """A connection lost while sending ends the response, and the player may ask again."""
     signal = controller.publish_signal(
+        PLAYER_ID,
         str(tmp_path / "signal.wav"),
         AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24, channels=1),
         ContentType.FLAC,
@@ -1368,6 +1377,7 @@ async def test_test_signal_has_a_format_the_player_takes(
     """A player gets the signal at a rate and depth it supports, in a codec it is set to or plays."""
     session = await start_session(controller)
     player.resolve_output_protocol = lambda: SimpleNamespace(
+        protocol_id="protocol-1",
         get_supported_sample_rates=lambda asked=None: (
             [(44100, 16)] if asked == ContentType.WAV else supported
         ),

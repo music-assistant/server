@@ -159,6 +159,7 @@ class PlayerControl(SessionBase):
             channels=audio.shape[1],
         )
         signal = self.controller.publish_signal(
+            protocol.protocol_id if protocol else self.player_id,
             path,
             audio_format,
             codec,
