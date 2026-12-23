@@ -3513,8 +3513,10 @@ class SonosPlayer(PlayerProtocol):
                 elif (
                     self.cloud_queue_item_generation != generation
                     or new_coordinator.cloud_queue_item_generation != new_coordinator_generation
+                    or queues.queue_data(queue_id).transitioning
                 ):
-                    # one of them was given something (else) to play in the meantime
+                    # one of them was given something (else) to play in the meantime, or the
+                    # queue is: what it starts goes to the player that holds it by then
                     self.logger.debug(
                         "%s or %s plays something else by now, leaving the queue of %s here",
                         self.display_name,
