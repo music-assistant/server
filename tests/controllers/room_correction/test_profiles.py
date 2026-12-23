@@ -28,7 +28,7 @@ from music_assistant_models.dsp import (
     SafetyLimiterFilter,
 )
 from music_assistant_models.enums import EventType
-from music_assistant_models.errors import InsufficientPermissions, InvalidCommand
+from music_assistant_models.errors import InsufficientPermissions, InvalidCommand, InvalidDataError
 from music_assistant_models.room_correction import (
     RoomCorrectionProfile,
     RoomCorrectionSetting,
@@ -38,6 +38,7 @@ from music_assistant_models.room_correction import (
 from music_assistant.constants import CONF_PLAYERS
 from music_assistant.controllers.room_correction import controller as controller_module
 from music_assistant.controllers.room_correction import profiles as profiles_module
+from music_assistant.controllers.room_correction.constants import TRANSLATION_OWNER
 from music_assistant.controllers.room_correction.models import (
     ProfileCorrection,
     ProfileDetails,
@@ -595,6 +596,22 @@ async def test_a_kept_player_that_chose_no_profile_plays_the_correction_of_the_m
     assert mass.room_correction.get_room_correction("player-new") == moved
     assert settings == [moved]
     follow.assert_awaited_once_with("player-new")
+
+
+async def test_rename_to_a_blank_name_is_refused_with_a_translated_message(
+    mass: MusicAssistant,
+) -> None:
+    """The refusal names a text of the strings file and leaves the profile its name."""
+    controller = mass.room_correction
+    profile = await _add(mass)
+    strings = json.loads(Path(controller_module.__file__).with_name("strings.json").read_text())
+
+    with pytest.raises(InvalidDataError) as refused:
+        await controller.rename_profile(profile.profile_id, "  ")
+
+    assert refused.value.translation_owner == TRANSLATION_OWNER
+    assert strings["errors"][refused.value.translation_key] == str(refused.value)
+    assert [item.name for item in controller.list_profiles(PLAYER_ID)] == [profile.name]
 
 
 async def test_a_rename_during_a_merge_keeps_the_player_the_profile_moved_to(

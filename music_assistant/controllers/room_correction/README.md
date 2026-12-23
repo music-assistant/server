@@ -32,7 +32,7 @@ The commands:
 - `room_correction/get(player_id)` returns the player's setting as a `RoomCorrectionSetting` model (`player_id`, `enabled`, `profile_id`). A setting whose profile is not stored counts as off.
 - `room_correction/set(player_id, enabled, profile_id)` switches room correction on or off and chooses which profile plays. Switching off keeps the chosen profile.
 
-Every change of the setting sends `room_correction_setting_updated` with the setting. Every change to a player's profiles sends `room_correction_profiles_updated` with the player's profiles. Errors carry their `RoomCorrectionErrorCode` in the error data as `code`.
+Every change of the setting sends `room_correction_setting_updated` with the setting. Every change to a player's profiles sends `room_correction_profiles_updated` with the player's profiles. Errors carry their `RoomCorrectionErrorCode` in the error data as `code`. A command with an invalid value, such as a rename to a blank name, fails without one.
 
 Each command also needs the user's access to the player it is about, as the player commands do: the player named in the command and the player that holds its profiles, or the player of the profile. A user limited to other players gets `InsufficientPermissions`, and the two events only reach users with access to the player.
 

@@ -30,6 +30,7 @@ from .constants import (
     PROFILES_ROUTE_PREFIX,
     ROOM_CORRECTION_DIRNAME,
     SHUTDOWN_FILES_TIMEOUT,
+    TRANSLATION_OWNER,
     ErrorCode,
     api_error,
 )
@@ -114,7 +115,11 @@ class RoomCorrectionController(CoreController):
         """
         self._get_profile(profile_id)
         if not (name := name.strip()):
-            raise InvalidDataError("A room correction profile needs a name")
+            raise InvalidDataError(
+                "A room correction profile needs a name.",
+                translation_key="profile_name_missing",
+                translation_owner=TRANSLATION_OWNER,
+            )
         try:
             renamed = await self.profiles.rename(profile_id, name)
         except KeyError as err:
