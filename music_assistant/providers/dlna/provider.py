@@ -18,7 +18,7 @@ from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
 from music_assistant.helpers.json import SerializableType
 from music_assistant.models.player_provider import PlayerProvider
 
-from .helpers import DLNANotifyServer
+from .helpers import DLNANotifyServer, standardize_state_variables
 from .player import DLNAPlayer
 
 if TYPE_CHECKING:
@@ -55,7 +55,11 @@ class DLNAPlayerProvider(PlayerProvider):
         self._manual_udns = {}
         self._manual_rescan_task_id = f"dlna_manual_rescan_{self.instance_id}"
         self.requester = AiohttpSessionRequester(self.mass.http_session, with_sleep=True)
-        self.upnp_factory = UpnpFactory(self.requester, non_strict=True)
+        self.upnp_factory = UpnpFactory(
+            self.requester,
+            non_strict=True,
+            on_post_receive_service_spec=standardize_state_variables,
+        )
         self.notify_server = DLNANotifyServer(self.requester, self.mass)
 
     async def unload(self, is_removed: bool = False) -> None:
