@@ -66,6 +66,9 @@
     "troubleshoot_continuous_stream_hint": {
       "label": "A continuous stream sends the whole queue to the player as one stream, so there is no end of a track for the player to stop at. Some players then no longer show the name of the track that plays. Saving reloads the player, so playback stops for a moment."
     },
+    "troubleshoot_output_protocol_hint": {
+      "label": "This speaker can be played through more than one protocol. When one of them misbehaves, another one often plays fine. Music Assistant plays through the protocol you pick from the next time playback starts."
+    },
     "troubleshoot_group_leader_note": {
       "label": "Also applied to {0}, which fetches the audio for the group."
     },
@@ -170,6 +173,9 @@
     },
     "pause_between_tracks": {
       "title": "Play the queue as one stream"
+    },
+    "output_protocol": {
+      "title": "Play through another protocol"
     },
     "choose_fix": {
       "title": "Choose how to fix it"
