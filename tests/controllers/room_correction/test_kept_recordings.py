@@ -269,6 +269,7 @@ async def test_the_api_model_carries_every_key_of_a_profile(
     # the API lists a profile without what only playing and editing it need
     assert dropped_keys(stored.to_dict(), controller._listed(stored).to_dict()) == {
         "correction",
+        "virtual_bass_cutoff_hz",
         "format_version",
         "level_match_db",
         "peq",

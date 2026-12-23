@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from mashumaro import DataClassDictMixin
+from mashumaro import DataClassDictMixin, field_options
 from music_assistant_models.dsp import (  # noqa: TC002 - mashumaro resolves field types at runtime
     ParametricEQBand,
 )
@@ -21,7 +21,20 @@ from music_assistant_models.room_correction import (
     RoomCorrectionVariant,
 )
 
-from .constants import PROFILE_FORMAT_VERSION, ROOM_FORMAT_VERSION
+from .constants import (
+    PROFILE_FORMAT_VERSION,
+    ROOM_FORMAT_VERSION,
+    VIRTUAL_BASS_CUTOFF_HZ,
+    VIRTUAL_BASS_OPTION,
+)
+
+
+def _cutoff(value: Any) -> float | None:
+    """Return a stored virtual bass cutoff, None for one no profile is saved with."""
+    low, high = VIRTUAL_BASS_CUTOFF_HZ
+    if isinstance(value, int | float) and low <= value <= high:
+        return float(value)
+    return None
 
 
 @dataclass(kw_only=True)
@@ -59,6 +72,15 @@ class ProfileDetails(DataClassDictMixin):
     level_match_db: float
     peq: ProfilePeq | None = None
     correction: ProfileCorrection
+    # the cutoff in Hz the profile plays virtual bass with, None when it plays none
+    virtual_bass_cutoff_hz: float | None = field(
+        default=None, metadata=field_options(deserialize=_cutoff)
+    )
+
+    @property
+    def playing_options(self) -> dict[str, bool]:
+        """Return the design options, with virtual bass on only when the profile plays it."""
+        return {**self.options, VIRTUAL_BASS_OPTION: self.virtual_bass_cutoff_hz is not None}
 
 
 @dataclass(kw_only=True)

@@ -89,6 +89,7 @@ FULL_RANGE, DIP_LIFT, PAIR_CANCEL, RINGING_CORRECTION, IGNORE_MIC_LIMITS = (
     RoomCorrectionOption.RINGING_CORRECTION.value,
     RoomCorrectionOption.IGNORE_MIC_LIMITS.value,
 )
+VIRTUAL_BASS = "virtual_bass"
 
 
 ORIGINAL_VOLUME = 30
@@ -147,6 +148,7 @@ class FakeEngine:
         self.ringing: list[RoomCorrectionRingingMode] = []
         self.reflections: list[RoomCorrectionReflection] = []
         self.speaker_bass = False
+        self.bass_limit = 50.0
         self.peq_channel_gain_db: dict[str, float] = {}
         self.centering: RoomCorrectionCentering | None = None
         self.designed: list[tuple[list[RoomCorrectionVariant], TargetCurve, DesignOptions]] = []
@@ -277,6 +279,10 @@ class FakeEngine:
 
     def forget(self, state: Any, options: DesignOptions) -> None:
         """Keep everything, the double holds nothing per design option."""
+
+    def bass_limit_hz(self, state: Any) -> float:
+        """Return the configured limit."""
+        return self.bass_limit
 
     def follows_speaker(self, state: Any, options: DesignOptions) -> bool:
         """Return whether the targets follow the speaker, here only when the mic limits are off."""

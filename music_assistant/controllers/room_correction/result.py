@@ -35,7 +35,12 @@ from music_assistant_models.room_correction import (
     RoomCorrectionVariantInfo,
 )
 
-from music_assistant.helpers.dsp import RoomCorrectionPreview, RoomCorrectionStage
+from music_assistant.helpers.dsp import (
+    RoomCorrectionPreview,
+    RoomCorrectionStage,
+    VirtualBass,
+    has_subwoofer,
+)
 from music_assistant.helpers.room_correction.target import (
     SPREAD_MIN_SPOTS,
     TARGET_PRESETS,
@@ -56,6 +61,8 @@ from .constants import (
     SOUND_MAX_DB,
     SOUND_STEP_DB,
     VARIANTS,
+    VIRTUAL_BASS_CUTOFF_HZ,
+    VIRTUAL_BASS_OPTION,
     ErrorCode,
     SessionState,
     api_error,
@@ -102,6 +109,12 @@ class Sound:
 type DesignKey = tuple[RoomCorrectionVariant, Sound, DesignOptions]
 
 
+def _without_virtual_bass(key: DesignKey) -> DesignKey:
+    """Return the key a version is designed under, which virtual bass makes no difference to."""
+    variant, sound, options = key
+    return variant, sound, replace(options, virtual_bass=False)
+
+
 class StaleDesign(Exception):
     """A design that nobody wanted any more when its turn came."""
 
@@ -116,6 +129,8 @@ class Result(Measuring):
         self.profile_id: str | None = None
         self.sound = Sound()
         self.options = DesignOptions()
+        # the cutoff of the virtual bass for the measured speakers, None when they play deep enough
+        self._virtual_bass_cutoff_hz: float | None = None
         # the version a change of the sound or the options designs first
         self.selected = RECOMMENDED_VARIANT
         self.preview: RoomCorrectionVariant | None = None
@@ -136,6 +151,7 @@ class Result(Measuring):
         self._data: ResultData | None = None
         # opaque to the session, only the engine reads it
         self._room_state: Any = None
+        # the designs, their levels, their tasks and who asked for them are kept without virtual bass
         self._designs: dict[DesignKey, VersionDesign] = {}
         self._levels: dict[DesignKey, float] = {}
         # the loudness of the quietest version as first designed, a saved version plays at it
@@ -196,12 +212,12 @@ class Result(Measuring):
                 )
                 for variant in VARIANTS
             },
-            summary=self._summary(self._key(self.selected)),
-            about_room=self._about_room(self._key(self.selected)),
+            summary=self._summary(self._design_key(self.selected)),
+            about_room=self._about_room(self._design_key(self.selected)),
             quieter_db={
                 variant.value: self.quieter_db(key)
                 for variant in VARIANTS
-                if (key := self._key(variant)) in self._designs
+                if (key := self._design_key(variant)) in self._designs
             },
             recommended=RECOMMENDED_VARIANT,
             selected=self.selected,
@@ -209,7 +225,7 @@ class Result(Measuring):
                 sound=self.sound.to_model(), options=self.options.by_option()
             ),
             available_options=self._available_options(),
-            default_options=DesignOptions().by_option(),
+            default_options=self._default_options().by_option(),
             quick=is_quick(data.spots, self.options),
             follows_speaker=self.engine.follows_speaker(self._room_state, self.options),
             timing=None if timing_refused else data.timing,
@@ -315,7 +331,9 @@ class Result(Measuring):
         # a preview with options, also with none changed, leaves the choice alone
         if options is None and variant not in (RoomCorrectionVariant.OFF, self.selected):
             # design the version for options that changed while the preview started
-            while self.preview == variant and (key := self._key(variant)) not in self._designs:
+            while (
+                self.preview == variant and (key := self._design_key(variant)) not in self._designs
+            ):
                 await self._design(key)
             # a preview command that came in meanwhile chose what plays, and the selection with it
             if self.preview == variant:
@@ -374,6 +392,7 @@ class Result(Measuring):
                 0,
             )
         wav = await asyncio.to_thread(audio_utils.wav_bytes, taps.astype(np.float32), sample_rate)
+        virtual_bass = self._virtual_bass(key)
         # an edit keeps the measurement of the profile it changes
         edited = self._edited
         details = ProfileDetails(
@@ -395,6 +414,7 @@ class Result(Measuring):
             correction=ProfileCorrection(
                 sample_rate=sample_rate, channels=taps.shape[1], delay_samples=delay
             ),
+            virtual_bass_cutoff_hz=virtual_bass.cutoff if virtual_bass else None,
         )
         return details, wav, await self._room(key[2])
 
@@ -408,7 +428,10 @@ class Result(Measuring):
         """
         self.profile_id = profile.profile_id
         self._edited = profile
-        await self._open_room(room, profile.sound, profile.options, profile.variant)
+        await self._open_room(room, profile.sound, profile.playing_options, profile.variant)
+        # another version can read the limit of the speakers differently
+        if profile.virtual_bass_cutoff_hz is not None:
+            self._virtual_bass_cutoff_hz = profile.virtual_bass_cutoff_hz
 
     async def show_profile(self) -> None:
         """Show the opened profile as a result to change, playing on music that plays already."""
@@ -422,7 +445,7 @@ class Result(Measuring):
         """Return the gain that plays a designed version as loud as the result's reference."""
         assert self._loudness_db is not None
         # a design quieter than the reference is not boosted, so it cannot clip
-        return min(0.0, self._loudness_db - self._levels[key])
+        return min(0.0, self._loudness_db - self._level_db(key))
 
     def quieter_db(self, key: DesignKey) -> float:
         """Return how many dB quieter a design plays once saved than the player without it."""
@@ -431,7 +454,7 @@ class Result(Measuring):
             self._data.freq_hz,
             {channel: data.before_db for channel, data in self._data.channels.items()},
         )
-        return round(off_db - self._levels[key] - self.level_match_gain(key), 1)
+        return round(off_db - self._level_db(key) - self.level_match_gain(key), 1)
 
     async def remove_previews(self) -> None:
         """Delete the taps written for previews and stop designing."""
@@ -528,7 +551,7 @@ class Result(Measuring):
         for dropped in room.spots_dropped:
             entry = next(item for item in self.spots if item.index == indexes[dropped])
             self._record_spot(entry.index, RoomCorrectionSpotStatus.DROPPED, entry.issues)
-        self._set_result(room)
+        await self._set_result(room)
         # as the model sends it, whose keys are plain strings
         await self._store("result", data=self.snapshot().to_dict()["result"])
         self._auto_preview = True
@@ -537,9 +560,11 @@ class Result(Measuring):
         self._design_ahead()
         await self._end_capture({"type": "done"})
 
-    def _set_result(self, room: RoomResult) -> None:
+    async def _set_result(self, room: RoomResult) -> None:
         """Make a room the session's result, with its versions designed for the defaults."""
-        self._open_result(room.data, room.state)
+        await self._open_result(room.data, room.state)
+        self.options = self._default_options()
+        self._target = (self.sound, self.options)
         for variant, design in room.designs.items():
             self._add_design((variant, Sound(), DesignOptions()), design)
         self._loudness_db = min(
@@ -564,7 +589,7 @@ class Result(Measuring):
         """
         state = await asyncio.to_thread(self.engine.load_room, room.engine)
         self._loudness_db = room.loudness_reference_db
-        self._open_result(room.result, state)
+        await self._open_result(room.result, state)
         with suppress(InvalidDataError):
             self.sound = _checked_sound(sound)
         with suppress(InvalidDataError):
@@ -608,8 +633,11 @@ class Result(Measuring):
             self._auto_preview = False
             self.logger.exception("Could not start the preview of session %s", self.session_id)
 
-    def _open_result(self, data: ResultData, state: Any) -> None:
+    async def _open_result(self, data: ResultData, state: Any) -> None:
         """Make a result the session's."""
+        low_limit = await self.controller.run_engine(partial(self.engine.bass_limit_hz, state))
+        low, high = VIRTUAL_BASS_CUTOFF_HZ
+        self._virtual_bass_cutoff_hz = round(min(low_limit, high), 1) if low_limit >= low else None
         self._data = data
         self._room_state = state
 
@@ -687,6 +715,14 @@ class Result(Measuring):
         """Return a version as designed for the current sound and options, with overrides."""
         return variant, self.sound, replace(self.options, **overrides or {})
 
+    def _design_key(self, variant: RoomCorrectionVariant) -> DesignKey:
+        """Return the key a version is designed under for the current sound and options."""
+        return _without_virtual_bass(self._key(variant))
+
+    def _level_db(self, key: DesignKey) -> float:
+        """Return the loudness of a designed version, the same with and without virtual bass."""
+        return self._levels[_without_virtual_bass(key)]
+
     async def _design(self, key: DesignKey, ahead: bool = False) -> VersionDesign:
         """
         Return a design, designing it when it is not there yet.
@@ -694,6 +730,7 @@ class Result(Measuring):
         :param key: The design.
         :param ahead: Designed ahead in the background, skipped when it goes stale meanwhile.
         """
+        key = _without_virtual_bass(key)
         if (design := self._designs.get(key)) is not None:
             return design
         # held before the task starts
@@ -709,11 +746,12 @@ class Result(Measuring):
     @contextmanager
     def _holding(self, *keys: DesignKey) -> Iterator[None]:
         """Keep designs and their levels while a caller works with them."""
-        self._asked.update(keys)
+        asked = [_without_virtual_bass(key) for key in keys]
+        self._asked.update(asked)
         try:
             yield
         finally:
-            for key in keys:
+            for key in asked:
                 self._asked[key] -= 1
                 if not self._asked[key]:
                     del self._asked[key]
@@ -745,15 +783,15 @@ class Result(Measuring):
         finally:
             self._design_tasks.pop(key, None)
         # an edit session tells about its result once the selected version is designed
-        if (sound, options) == (self.sound, self.options) and self.state in RESULT_STATES:
+        if key == self._design_key(variant) and self.state in RESULT_STATES:
             self._notify()
         return designs[variant]
 
     def _add_design(self, key: DesignKey, design: VersionDesign) -> None:
         """Keep a design and its loudness."""
         assert self._data is not None
-        self._designs[key] = design
         level = audio_utils.variant_level_db(self._data.freq_hz, design.after_db)
+        self._designs[key] = design
         self._levels[key] = level
         if self._loudness_db is not None and level < self._loudness_db:
             self.logger.warning(
@@ -772,17 +810,12 @@ class Result(Measuring):
         running preview holds.
         """
         variant, sound, options = key
-        target_sound, target_options = self._target
+        target = _without_virtual_bass((variant, *self._target))
         return (
             key in self._asked
-            or (sound, options) == (self.sound, self.options)
-            or (sound, options) == (target_sound, target_options)
-            or (
-                options == target_options
-                and variant == self.selected
-                and sound == Sound(sound.preset)
-            )
-            or key == self._preview_key
+            or key in (self._design_key(variant), target)
+            or (options == target[2] and variant == self.selected and sound == Sound(sound.preset))
+            or (self._preview_key is not None and key == _without_virtual_bass(self._preview_key))
         )
 
     async def _room(self, options: DesignOptions) -> StoredRoom:
@@ -909,7 +942,9 @@ class Result(Measuring):
                 except OSError:
                     await self._delete_files([path])
                     raise
-                stage = RoomCorrectionStage(path, sample_rate, taps.shape[1], delay)
+                stage = RoomCorrectionStage(
+                    path, sample_rate, taps.shape[1], delay, virtual_bass=self._virtual_bass(key)
+                )
             self._preview_stages[key] = stage
         return self._preview_stages[key]
 
@@ -918,6 +953,16 @@ class Result(Measuring):
         for path in paths:
             with suppress(OSError):
                 await asyncio.to_thread(os.remove, path)
+
+    def _virtual_bass(self, key: DesignKey) -> VirtualBass | None:
+        """Return the virtual bass a version plays with, None when it plays none."""
+        if (
+            key[0] == RoomCorrectionVariant.OFF
+            or not key[2].virtual_bass
+            or self._virtual_bass_cutoff_hz is None
+        ):
+            return None
+        return VirtualBass(self._virtual_bass_cutoff_hz)
 
     async def _correction(self, key: DesignKey) -> tuple[npt.NDArray[np.float64], int, int] | None:
         """Return the taps of a design, their sample rate and their delay in samples."""
@@ -954,8 +999,8 @@ class Result(Measuring):
         if key[0] != RoomCorrectionVariant.OFF:
             return self.level_match_gain(key)
         selected = self._key(self.selected)
-        loudness = self._levels[selected] + self.level_match_gain(selected)
-        return min(0.0, loudness - self._levels[key])
+        loudness = self._level_db(selected) + self.level_match_gain(selected)
+        return min(0.0, loudness - self._level_db(key))
 
     async def _redesign(
         self, new_sound: Sound, new_options: DesignOptions, pick: RoomCorrectionVariant | None
@@ -1043,11 +1088,23 @@ class Result(Measuring):
             return ErrorCode.PHASE_UNUSABLE
         return None
 
+    @property
+    def _offers_virtual_bass(self) -> bool:
+        """Return whether the speakers play virtual bass, which a set with a subwoofer never does."""
+        player = self.mass.players.get_player(self.player_id)
+        return self._virtual_bass_cutoff_hz is not None and not (
+            player and has_subwoofer(player.state.channel_layout)
+        )
+
+    def _default_options(self) -> DesignOptions:
+        """Return the design options a new result of these speakers starts with."""
+        return DesignOptions(virtual_bass=self._offers_virtual_bass)
+
     def _available_options(self) -> list[str]:
         """Return the design options that can change the design of the result now."""
         assert self._data is not None
         spread = self._data.spots >= SPREAD_MIN_SPOTS
-        available = {
+        available: dict[str, bool] = {
             RoomCorrectionOption.FULL_RANGE: not spread,
             RoomCorrectionOption.STRONG_CORRECTION: True,
             RoomCorrectionOption.IGNORE_MIC_LIMITS: True,
@@ -1055,8 +1112,9 @@ class Result(Measuring):
             RoomCorrectionOption.DIP_LIFT: spread,
             RoomCorrectionOption.PAIR_CANCEL: self._pair_cancel_refusal() is None,
             RoomCorrectionOption.RESPECT_SPEAKER_BASS: self._data.speaker_bass,
+            VIRTUAL_BASS_OPTION: self._offers_virtual_bass,
         }
-        return [option.value for option, shown in available.items() if shown]
+        return [str(option) for option, shown in available.items() if shown]
 
     def _pair_cancel_refusal(self) -> ErrorCode | None:
         """Return why the stereo pair cannot cancel modes, None when it can."""

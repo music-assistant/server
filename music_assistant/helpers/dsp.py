@@ -29,6 +29,7 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant.constants import CACHE_ATTR_LIBSOXR_PRESENT, DSP_IR_ID_RE
 
 if TYPE_CHECKING:
+    from music_assistant_models.enums import ChannelLayout
     from music_assistant_models.media_items.audio_format import AudioFormat
 
 # a true stereo impulse response holds the paths L to L, R to R, R to L and L to R
@@ -39,6 +40,26 @@ COOKBOOK_BAND_TYPES: Final = (
     ParametricEQBandType.LOW_SHELF,
     ParametricEQBandType.HIGH_SHELF,
     ParametricEQBandType.NOTCH,
+)
+
+# Virtual bass. The overtones reach up to this many times the cutoff.
+VIRTUAL_BASS_TOP_RATIO: Final = 3.7
+# time the filters hold the overtones back, in periods of the cutoff
+VIRTUAL_BASS_LAG_PERIODS: Final = 1.482
+# gain of the overtones, louder ones sounded worse in a listening test
+VIRTUAL_BASS_GAIN: Final = 1.716
+# peak of the bass at which the overtones play at their plain level
+VIRTUAL_BASS_REFERENCE_PEAK: Final = 0.38
+VIRTUAL_BASS_RELEASE_SECONDS: Final = 0.1
+# The bass is split at half the cutoff, and each half gets overtones of its own: a sum of Chebyshev
+# polynomials turns a sine with a peak of 1 into chosen multiples of its frequency. With each goes
+# how much faster than the bass its overtones get louder, as an exponent, since the ear hears a
+# change of level more strongly in low notes.
+VIRTUAL_BASS_BANDS: Final = (
+    # multiples 3 to 6
+    ("ld(1)*ld(1)*(0.636+ld(1)*(-1.692+ld(1)*(-3.816+ld(1)*(2.032+ld(1)*3.392))))", 0.4),
+    # multiples 2 to 5
+    ("ld(1)*ld(1)*(-0.424+ld(1)*(-1.136+ld(1)*(0.848+ld(1)*1.36)))", 0.2),
 )
 
 # ruff: noqa: PLR0915
@@ -65,14 +86,15 @@ class ComplexFilterInput:
 @dataclass(slots=True)
 class ComplexFilter:
     """
-    A DSP filter fragment that pulls in one or more extra audio inputs.
+    A DSP filter fragment that pulls in extra audio inputs or splits the audio into branches.
 
     Represents a chain entry that cannot be expressed as a plain single-input
     filter string, such as an FFmpeg ``afir`` convolution that needs an
     impulse-response input.
 
     :param body: The filter consuming the main input followed by each extra
-        input in order (e.g. "afir=irnorm=1").
+        input in order (e.g. "afir=irnorm=1"). The labels of a body with branches
+        must differ from those of every other body in the chain.
     :param inputs: Extra audio sources for ``body``, in the order it consumes them.
     """
 
@@ -86,6 +108,17 @@ def get_dsp_filter[T: DSPFilter](dsp: DSPConfig, filter_type: type[T]) -> T | No
 
 
 @dataclass(slots=True)
+class VirtualBass:
+    """
+    Overtones of the notes a small speaker cannot play, which play on top of the music.
+
+    :param cutoff: Frequency in Hz, the notes below it get overtones.
+    """
+
+    cutoff: float
+
+
+@dataclass(slots=True)
 class RoomCorrectionStage:
     """
     A room correction that plays ahead of a player's own DSP filters.
@@ -95,6 +128,7 @@ class RoomCorrectionStage:
     :param channels: 1 for every channel, 2 for one per channel, or 4 true stereo paths.
     :param delay: Samples the taps hold the sound back, at their own rate.
     :param gain_db: Gain after the convolution.
+    :param virtual_bass: Virtual bass that plays ahead of the convolution, None for none.
     """
 
     ir_path: str
@@ -102,6 +136,7 @@ class RoomCorrectionStage:
     channels: int
     delay: int = 0
     gain_db: float = 0.0
+    virtual_bass: VirtualBass | None = None
 
 
 @dataclass(slots=True)
@@ -118,6 +153,15 @@ class RoomCorrectionPreview:
     stage: RoomCorrectionStage | None = None
     gain_db: float = 0.0
     stereo_only: bool = False
+
+
+def has_subwoofer(layout: ChannelLayout | None) -> bool:
+    """
+    Return whether a speaker set has a subwoofer.
+
+    :param layout: Channel layout of the set, None for a single speaker or an unknown set.
+    """
+    return layout is not None and layout.value.endswith(".1")
 
 
 def room_correction_params(
@@ -139,6 +183,8 @@ def room_correction_params(
     params: list[str | ComplexFilter] = []
     if rate != input_format.sample_rate:
         params.append(f"{get_resampler_filter()}:osr={rate}")
+    if stage.virtual_bass is not None:
+        params += virtual_bass_params(stage.virtual_bass, rate, input_format.channels)
     if stage.delay:
         params.append(f"apad=pad_len={stage.delay}")
     if true_stereo:
@@ -164,6 +210,56 @@ def room_correction_params(
     if rate != input_format.sample_rate:
         params.append(f"{get_resampler_filter()}:osr={input_format.sample_rate}")
     return params
+
+
+def virtual_bass_params(
+    virtual_bass: VirtualBass, sample_rate: int, channels: int
+) -> list[str | ComplexFilter]:
+    """
+    Convert virtual bass to FFmpeg filter parameters.
+
+    The stream keeps its timing and its length. A stream with more than two channels gets no
+    virtual bass.
+
+    :param virtual_bass: The virtual bass, at most one per filter chain.
+    :param sample_rate: Sample rate it plays at.
+    :param channels: Channels of the stream.
+    """
+    if channels > 2:
+        return []
+    cutoff = virtual_bass.cutoff
+    top = cutoff * VIRTUAL_BASS_TOP_RATIO
+    lag = round(VIRTUAL_BASS_LAG_PERIODS / cutoff * sample_rate)
+    decay = math.exp(-1 / (VIRTUAL_BASS_RELEASE_SECONDS * sample_rate))
+    to_mono, from_mono = "", ""
+    if channels == 2:
+        to_mono, from_mono = "pan=mono|c0=0.5*c0+0.5*c1,", ",pan=stereo|c0=c0|c1=c0"
+    # the music waits for the overtones, and as much silence plays out the last of them
+    graph = [
+        "asplit[vb_in][vb_side]",
+        f"[vb_in]adelay=delays={lag}S:all=1[vb_music]",
+        f"[vb_side]{to_mono}apad=pad_len={lag},"
+        f"acrossover=split={cutoff / 2} {cutoff}:order=4th[vb_low0][vb_low1][vb_rest]",
+        "[vb_rest]anullsink",
+    ]
+    for band, (overtones, growth) in enumerate(VIRTUAL_BASS_BANDS):
+        # ld(0) follows the peak of the bass and never reaches 0, ld(1) is the bass at a peak of 1
+        expression = (
+            f"st(0,max(0.0001,max(abs(val(0)),ld(0)*{decay})));st(1,val(0)/ld(0));"
+            f"{overtones}*ld(0)*pow(ld(0)/{VIRTUAL_BASS_REFERENCE_PEAK},{growth})"
+        )
+        graph.append(f"[vb_low{band}]aeval='{expression}':c=same[vb_tones{band}]")
+    graph += [
+        "[vb_tones0][vb_tones1]amix=inputs=2:normalize=0,"
+        f"highpass=f={cutoff},highpass=f={cutoff},lowpass=f={top},lowpass=f={top},"
+        f"volume={VIRTUAL_BASS_GAIN}{from_mono}[vb_tones]",
+        "[vb_music][vb_tones]amix=inputs=2:normalize=0",
+    ]
+    return [
+        ComplexFilter(body=";".join(graph)),
+        f"atrim=start_sample={lag}",
+        "asetpts=PTS-STARTPTS",
+    ]
 
 
 def biquad_coefficients(

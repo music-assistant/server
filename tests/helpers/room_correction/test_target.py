@@ -22,6 +22,7 @@ from music_assistant.helpers.room_correction.target import (
     BiquadKind,
     Correction,
     TargetCurve,
+    bass_limit_hz,
     biquad_db,
     desired_corrections,
     sound_target,
@@ -112,6 +113,53 @@ def test_a_response_without_a_roll_off_says_that_no_low_limit_was_found() -> Non
 
     assert not correction.low_limit_found
     assert correction.corrected_range_hz[0] == 25.0
+
+
+def _speakers(*roll_offs_hz: float | None) -> RoomResult:
+    """Return a room of speakers that roll off below these frequencies, None for no roll-off."""
+    return RoomResult(
+        FREQ_HZ,
+        {
+            f"speaker {index}": RoomChannel(
+                np.zeros(len(FREQ_HZ))
+                if roll_off is None
+                else np.clip(np.log2(FREQ_HZ / roll_off) * 24, -30, 0),
+                np.ones(len(FREQ_HZ)),
+                0.0,
+                0.0,
+            )
+            for index, roll_off in enumerate(roll_offs_hz)
+        },
+        [0],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    ("roll_offs_hz", "limit_hz"),
+    [((60.0,), 50.0), ((150.0,), 126.0), ((600.0, 600.0), 505.0), ((150.0, 60.0), 50.0)],
+)
+def test_bass_limit_is_that_of_the_deepest_speaker(
+    roll_offs_hz: tuple[float, ...], limit_hz: float
+) -> None:
+    """The bass ends where the speaker that plays deepest is 6 dB down."""
+    assert bass_limit_hz(_speakers(*roll_offs_hz)) == pytest.approx(limit_hz, rel=0.08)
+
+
+def test_a_speaker_without_a_roll_off_plays_down_to_the_lowest_frequency() -> None:
+    """One speaker of a pair whose bass has no end keeps the limit of the pair at the bottom."""
+    assert bass_limit_hz(_speakers(150.0, None)) == 25.0
+
+
+def test_bass_limit_ignores_the_treble_a_phone_reads_too_loud() -> None:
+    """A phone that lifts 8 kHz by 18 dB does not make a bookshelf speaker look like a tiny one."""
+    room = _speakers(60.0)
+    lift_db = [0, 2.3, 2.3, 4.5, 9, 18.5]
+    lift = np.interp(np.log2(FREQ_HZ), np.log2([1600, 2000, 4000, 5000, 6300, 8000]), lift_db)
+    for channel in room.channels.values():
+        channel.mag_db = channel.mag_db + lift
+
+    assert bass_limit_hz(room) == pytest.approx(50.0, rel=0.08)
 
 
 @pytest.mark.parametrize(

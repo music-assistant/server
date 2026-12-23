@@ -317,7 +317,7 @@ async def test_a_player_switches_between_its_own_profiles(mass: MusicAssistant) 
         enabled=False, filters=[GainFilter(enabled=True), SafetyLimiterFilter(enabled=True)]
     )
     assert controller.list_profiles(PLAYER_ID) == [
-        RoomCorrectionProfile.from_dict(second.to_dict()),
+        RoomCorrectionProfile.from_dict({**second.to_dict(), "options": {"virtual_bass": False}}),
         renamed,
     ]
     assert renamed.name == "Sofa left"

@@ -281,7 +281,7 @@ def desired_corrections(
     for ch, rc in room.channels.items():
         if not (np.isfinite(rc.mag_db).all() and np.isfinite(rc.confidence).all()):
             raise ValueError(f"The response or the confidence of channel {ch} holds no number")
-    widths = np.interp(np.log2(room.freq_hz), np.log2(FIT_SMOOTH_HZ), FIT_SMOOTH_OCT)
+    widths = _fit_widths(room.freq_hz)
     measured = {
         ch: _smoothed_db(rc.mag_db, widths, room.freq_hz, favor_peaks)
         for ch, rc in room.channels.items()
@@ -319,6 +319,24 @@ def desired_corrections(
     }
 
 
+def bass_limit_hz(room: RoomResult) -> float:
+    """
+    Return the frequency the channel of `room` with the deepest bass plays down to.
+
+    A channel without a roll-off counts as playing down to `RANGE_FLOOR_HZ`.
+
+    :param room: Combined room result.
+    """
+    return min(
+        _low_limit(
+            _smoothed_db(rc.mag_db, _fit_widths(room.freq_hz), room.freq_hz, favor_peaks=False),
+            room.freq_hz,
+            RANGE_SEARCH_TOP_HZ,
+        )[0]
+        for rc in room.channels.values()
+    )
+
+
 def stereo_centering(
     room: RoomResult, target: TargetCurve, range_hi_hz: float, favor_peaks: bool = True
 ) -> Centering | None:
@@ -354,6 +372,13 @@ def gain_limits(freq: float, strong_correction: bool = False) -> tuple[float, fl
             else (HIGH_CUT_DB, HIGH_BOOST_DB)
         )
     return cut, boost
+
+
+def _fit_widths(freq_hz: FloatArray) -> FloatArray:
+    """Return the smoothing of a fit at each frequency, in octaves."""
+    return np.asarray(
+        np.interp(np.log2(freq_hz), np.log2(FIT_SMOOTH_HZ), FIT_SMOOTH_OCT), dtype=np.float64
+    )
 
 
 def _smoothed_db(

@@ -51,7 +51,7 @@ from music_assistant.controllers.webserver.helpers.ws_handshake import Websocket
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.datetime import LOCAL_TIMEZONE, from_utc_timestamp, utc_timestamp
-from music_assistant.helpers.dsp import RoomCorrectionStage
+from music_assistant.helpers.dsp import RoomCorrectionStage, VirtualBass
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.room_correction.calibration import CalibrationError, parse_calibration
@@ -881,6 +881,11 @@ class RoomCorrectionController(CoreController):
             channels=correction.channels,
             delay=correction.delay_samples,
             gain_db=profile.level_match_db,
+            virtual_bass=(
+                VirtualBass(profile.virtual_bass_cutoff_hz)
+                if profile.virtual_bass_cutoff_hz
+                else None
+            ),
         )
 
     def remove_player_profiles(self, player_id: str) -> None:
@@ -1402,7 +1407,7 @@ class RoomCorrectionController(CoreController):
             session_id=profile.session_id,
             variant=profile.variant,
             sound=profile.sound,
-            options=profile.options,
+            options=profile.playing_options,
             equalizer_apo=equalizer_apo(profile) is not None,
             recordings_kept=profile.session_id in self._kept_sessions,
         )
