@@ -421,6 +421,14 @@ The SyncGroupPlayer reads most state from the sync leader: what its protocols re
 | `can_group_with` | Aggregated from all current members' `can_group_with` |
 | `supported_features` | Base features + features inherited from the active sync leader |
 
+An input that the leader plays itself, such as the Optical In of a WiiM, takes precedence over the queue the group remembers (`trusts_reported_source`), so the group returns to it after an announcement. That needs a leader whose device trusts its own reported source, and it leaves out:
+
+- An input the speaker can only report (`passive`), as nothing can select it again
+- An input with play/pause (`can_play_pause`), as a resume sends it a play instead of selecting it, which plays the announcement again
+- Any input while the leader plays over another output protocol, as the report of the device can be stale then
+
+The names in the shared `EXTERNAL_SOURCES` list, such as `line_in`, take precedence in all of these cases.
+
 ## Related Documentation
 
 - [Player Controller README](../../controllers/players/README.md) - For understanding player management, protocol linking, and sync coordination
