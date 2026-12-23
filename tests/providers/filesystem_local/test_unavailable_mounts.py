@@ -78,8 +78,11 @@ def _source(mass: MusicAssistant, media: Path) -> LocalFileSystemProvider:
     mass.music = MagicMock()
     mass.music.database.get_rows_from_query = AsyncMock(
         return_value=[
-            {"provider_item_id": LOCAL_FILE, "details": checksum},
-            *({"provider_item_id": file, "details": "1"} for file in SHARE_FILES | GONE_FILES),
+            {"provider_item_id": LOCAL_FILE, "details": checksum, "available": 1},
+            *(
+                {"provider_item_id": file, "details": "1", "available": 1}
+                for file in SHARE_FILES | GONE_FILES
+            ),
         ]
     )
     # MusicBrainz is not loaded, so no folder is asked for its album
