@@ -5702,6 +5702,32 @@ async def test_the_return_waits_for_the_sendspin_protocol_of_the_bridge(rig: _Ri
     assert rig.bridge._rejoined
 
 
+async def test_a_group_player_knows_of_the_pending_return_to_it(rig: _Rig) -> None:
+    """Until it is back, the bridge is about to return to the group player of its group only."""
+    rig.manager._bridges[PLAYER_ID] = rig.bridge
+    rig.bridge._sendspin_client = client = _grouped_client()
+    rig.bridge._bridge_client_id = CLIENT_ID
+    group = client.group
+    group.clients = [MagicMock(client_id="gone"), MagicMock(client_id="leader")]
+    protocols = {
+        "leader": MagicMock(player=MagicMock(active_group="group_player")),
+        CLIENT_ID: MagicMock(player=MagicMock(active_group=None)),
+    }
+    rig.mass.players.get_protocol.side_effect = protocols.get
+    await client.quiesce_to_solo_stopped()
+    assert not rig.manager.returns_to_group(PLAYER_ID, "group_player")
+
+    with patch(f"{MODULE}.RECONNECT_REJOIN_DELAYS", (0,)):
+        rig.bridge.return_to_group(group)
+        assert rig.manager.returns_to_group(PLAYER_ID, "group_player")
+        assert not rig.manager.returns_to_group(PLAYER_ID, "other_group_player")
+        assert not rig.manager.returns_to_group("other_player", "group_player")
+        await _settle()
+
+    group.add_client.assert_awaited_once_with(client)
+    assert not rig.manager.returns_to_group(PLAYER_ID, "group_player")
+
+
 async def test_a_stream_start_cancels_a_pending_return(rig: _Rig) -> None:
     """Joining a session by any means supersedes a return that was lined up."""
     rig.bridge._sendspin_client = _grouped_client()
