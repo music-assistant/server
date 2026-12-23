@@ -304,11 +304,13 @@ class SyncGroupPlayer(PlayerProtocol):
         Return list of available (native) sources for this player.
 
         These are the sources of the sync leader's device, whose inputs belong to the leader.
+        While the group is not formed, that is the member that would lead it.
         """
         # NOTE: Not using 'state' here as we need the 'raw' value provided by the sync leader player
-        if (sync_leader := self.sync_leader) and (device := sync_leader.device_protocol):
+        leader = self.sync_leader or self._find_sync_leader()[0]
+        if leader and (device := leader.device_protocol):
             return [
-                replace(source, owner_player_id=sync_leader.player_id)
+                replace(source, owner_player_id=leader.player_id)
                 if source.is_input and source.owner_player_id is None
                 else source
                 for source in device.source_list
@@ -662,16 +664,22 @@ class SyncGroupPlayer(PlayerProtocol):
         Handle SELECT SOURCE command on the group.
 
         The sources of the group are those of its sync leader, which switches to the source.
+        A group that is not formed yet is formed first.
 
         :param source: The source(id) to select, as defined in the source_list.
         """
+        if self.sync_leader is None:
+            await self._form_syncgroup()
         sync_leader = self._require_sync_leader()
-        # Use internal handler to target the sync leader directly,
-        # bypassing group/sync redirect that would loop back to this player.
-        async with self.mass.players.get_player_lock(
-            sync_leader.player_id, PlayerLockPurpose.PLAYBACK
-        ):
-            await self.mass.players._handle_select_source(sync_leader.player_id, source)
+        try:
+            # Use internal handler to target the sync leader directly,
+            # bypassing group/sync redirect that would loop back to this player.
+            async with self.mass.players.get_player_lock(
+                sync_leader.player_id, PlayerLockPurpose.PLAYBACK
+            ):
+                await self.mass.players._handle_select_source(sync_leader.player_id, source)
+        finally:
+            self._schedule_idle_grace_unless_playing()
 
     async def set_members(  # noqa: C901, PLR0912, PLR0915
         self,
@@ -1259,16 +1267,7 @@ class SyncGroupPlayer(PlayerProtocol):
             ):
                 yield
         finally:
-            # a start that never reaches PLAYING has no PLAYING -> IDLE transition to
-            # arm the idle-grace dissolve, leaving the group formed forever; arm it
-            # here instead (a start that settles late cancels it again on PLAYING)
-            if (
-                self._attr_powered is not True
-                and self.sync_leader is not None
-                and self.sync_leader.playback_state
-                not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-            ):
-                self._schedule_idle_grace_timer()
+            self._schedule_idle_grace_unless_playing()
 
     async def _dissolve_syncgroup(self, leader_to_stop: Player | None = None) -> None:
         """
@@ -1422,6 +1421,25 @@ class SyncGroupPlayer(PlayerProtocol):
         if self.group_members and self.sync_leader and _is_online(self.sync_leader):
             # current leader is still available, no need to select a new one
             return self.sync_leader
+        leader, reason = self._find_sync_leader(
+            new_members, preferred_protocol_domain, preferred_member_ids
+        )
+        if leader:
+            self.logger.debug(
+                "Auto-selected %s as sync leader for group %s (%s)",
+                leader.name,
+                self.display_name,
+                reason,
+            )
+        return leader
+
+    def _find_sync_leader(
+        self,
+        new_members: list[str] | None = None,
+        preferred_protocol_domain: str | None = None,
+        preferred_member_ids: Collection[str] | None = None,
+    ) -> tuple[Player | None, str]:
+        """Return the member that would lead a new session, and why (see _select_sync_leader)."""
         # with selecting a new leader, we prioritize the static group members
         group_members = self.static_group_members or self.group_members or new_members or []
         # display, visualizer and lighting members can follow the group but never host it
@@ -1482,14 +1500,8 @@ class SyncGroupPlayer(PlayerProtocol):
                     ),
                     leader,
                 )
-            self.logger.debug(
-                "Auto-selected %s as sync leader for group %s (%s)",
-                leader.name,
-                self.display_name,
-                reason,
-            )
-            return leader
-        return None
+            return leader, reason
+        return None, "no available member"
 
     # -----------------------------------------------------------------------
     # Protocol awareness
@@ -2424,6 +2436,18 @@ class SyncGroupPlayer(PlayerProtocol):
             IDLE_GRACE_SECONDS,
         )
         self._idle_grace_task = self.mass.create_task(self._idle_grace_runner())
+
+    def _schedule_idle_grace_unless_playing(self) -> None:
+        """Schedule the debounced dissolve after a start the leader does not report as playing."""
+        # a start that never reaches PLAYING has no PLAYING -> IDLE transition to
+        # arm the idle-grace dissolve, leaving the group formed forever; arm it
+        # here instead (a start that settles late cancels it again on PLAYING)
+        if (
+            self._attr_powered is not True
+            and self.sync_leader is not None
+            and self.sync_leader.playback_state not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+        ):
+            self._schedule_idle_grace_timer()
 
     def _cancel_idle_grace_timer(self) -> None:
         """Cancel any pending idle-grace dissolve task."""

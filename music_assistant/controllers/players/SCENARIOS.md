@@ -2050,6 +2050,16 @@ as a WiiM does, still plays Downstairs, so Office is taken back.
   - `test_grouping.py::test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input_of_its_own`
   - `test_grouping.py::test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_passive_source`
 
+### GROUP-90 · A sync group that plays nothing plays the input the user selects
+
+Downstairs, a sync group of the soundbars Kitchen and Office, has not played yet or was stopped.
+Its source menu offers the inputs of Kitchen, which would lead it. The user selects the TV input:
+Office joins Kitchen, and Kitchen switches to its TV. Downstairs stays together while the TV plays,
+and lets its members go when the input stays silent.
+
+- End-to-end: **possible with** two speakers of one kind that have an input to select.
+- Proven by: `test_grouping.py::test_an_input_selected_on_an_idle_sync_group_plays_on_its_members`
+
 ### GROUP-48 · A sync group is not led by a member that can group with none of the others
 
 Downstairs is a sync group of Garden, Kitchen and Office, in that order, and Garden shares no
