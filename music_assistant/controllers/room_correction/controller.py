@@ -927,7 +927,8 @@ class RoomCorrectionController(CoreController):
             playing_profile = self.playing_profile(player_id)
             playing = playing_profile is not None and playing_profile.profile_id == profile_id
             if previewed or playing:
-                await self.mass.config.follow_dsp_change(player_id)
+                with lost_command_as_error():
+                    await self.mass.config.follow_dsp_change(player_id)
         finally:
             # the profile is changed, so its session ends also when playback failed to follow
             await self._close_saved(session)

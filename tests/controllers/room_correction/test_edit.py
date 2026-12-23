@@ -278,17 +278,21 @@ async def test_edit_takes_commands_as_soon_as_clients_hear_of_it(
     assert PLAYER_ID not in mass.streams.audio._room_correction_previews
 
 
+@pytest.mark.parametrize(
+    "error", [PlayerCommandFailed("no stream"), asyncio.CancelledError()], ids=["raised", "lost"]
+)
 async def test_edit_saved_while_playback_fails_to_follow_ends_its_session(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
 ) -> None:
     """A profile that is changed keeps its change, also when the player would not play it."""
     session = await start_session(controller)
     await measure_to_result(session)
     saved = await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
     edited = await controller.edit_profile(saved.profile_id)
-    monkeypatch.setattr(
-        mass.config, "follow_dsp_change", AsyncMock(side_effect=PlayerCommandFailed("no stream"))
-    )
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock(side_effect=error))
 
     with pytest.raises(PlayerCommandFailed):
         await controller.save_profile(edited.session_id, DETAILED)
