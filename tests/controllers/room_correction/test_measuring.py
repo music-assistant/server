@@ -1580,11 +1580,146 @@ async def test_track_resumed_between_spots_is_left_as_it_is(
 
     player.state.playback_state = PlaybackState.PLAYING
     mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
-    await asyncio.sleep(0)
+    await asyncio.sleep(0.01)
     await controller.cancel_session(session.session_id)
 
     cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
     assert player.state.volume_level == 35
+
+
+async def test_player_that_reports_its_stopped_music_once_more_gets_everything_back(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A poll the player answered before the stop is no music someone started."""
+    patch_session(monkeypatch, "RESUMED_CHECK_SECONDS", 3600.0)
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    player.state.current_media = PlayerMedia(uri="http://server/single/music.flac")
+    session = await start_session(controller, volume=35)
+    await measure_step(session)
+    await measure_step(session)
+
+    for state in (PlaybackState.PLAYING, PlaybackState.IDLE):
+        player.state.playback_state = state
+        mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+        await asyncio.sleep(0.01)
+    await controller.cancel_session(session.session_id)
+
+    cast("AsyncMock", mass.player_queues.play_index).assert_awaited_once()
+    assert player.state.volume_level == ORIGINAL_VOLUME
+    assert session._resumed_check is None
+
+
+async def test_late_report_of_a_source_that_is_no_queue_gives_everything_back(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The player names the source once more after it named something else on the stop."""
+    patch_session(monkeypatch, "RESUMED_CHECK_SECONDS", 3600.0)
+    source = PlayerMedia(uri="spotify:track:1")
+    player.state.current_media = source
+    player.state.playback_state = PlaybackState.PLAYING
+    player.state.powered = False
+
+    async def _stop(_player_id: str) -> None:
+        player.state.current_media = None
+        player.state.playback_state = PlaybackState.IDLE
+
+    async def _power(_player_id: str, powered: bool, **_kwargs: Any) -> None:
+        player.state.powered = powered
+        for media, state in ((source, PlaybackState.PLAYING), (None, PlaybackState.IDLE)):
+            player.state.current_media = media
+            player.state.playback_state = state
+            mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock(side_effect=_stop))
+    monkeypatch.setattr(mass.players, "_handle_cmd_power", AsyncMock(side_effect=_power))
+    session = await start_session(controller, volume=35)
+
+    await measure_step(session)
+
+    assert session.error is None
+    assert player.state.volume_level == 35
+
+
+async def test_music_resumed_at_the_end_of_the_quiet_check_is_not_stopped(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The step waits to see whether the same music goes on before it stops the player again."""
+    patch_session(monkeypatch, "RESUMED_CHECK_SECONDS", 0.05)
+    player.state.current_media = PlayerMedia(uri="http://server/single/music.flac")
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    capture.block.clear()
+    session.measure()
+    await capture.recording.wait()
+
+    player.state.playback_state = PlaybackState.PLAYING
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    await asyncio.sleep(0)
+    capture.block.set()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    assert session.error == ErrorCode.PLAYBACK_FAILED
+    cast("AsyncMock", mass.players.cmd_stop).assert_awaited_once()
+
+
+async def test_late_report_of_the_signal_before_does_not_end_the_next_step(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session's own earlier test signal is nothing that someone else plays."""
+    session = await start_session(controller)
+    await measure_step(session)
+    played = cast("AsyncMock", mass.players.play_media).await_args_list[-1].args[1]
+    player.state.powered = False
+
+    async def _power(_player_id: str, powered: bool, **_kwargs: Any) -> None:
+        player.state.powered = powered
+        player.state.current_media = played
+        for state in (PlaybackState.PLAYING, PlaybackState.IDLE):
+            player.state.playback_state = state
+            mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(mass.players, "_handle_cmd_power", AsyncMock(side_effect=_power))
+
+    await measure_step(session)
+
+    assert session.error is None
+    assert cast("AsyncMock", mass.players.play_media).await_args_list[-1].args[1] != played
+
+
+async def test_player_that_cannot_be_switched_on_fails_only_the_step(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An error of a power control, of whatever kind, leaves the kept spots to go on with."""
+    session = await start_session(controller)
+    await measure_step(session)
+    state = session.state
+    player.state.powered = False
+    monkeypatch.setattr(
+        mass.players, "_handle_cmd_power", AsyncMock(side_effect=RuntimeError("no connection"))
+    )
+
+    await measure_step(session)
+
+    assert (session.state, session.error) == (state, ErrorCode.PLAYBACK_FAILED)
 
 
 async def test_music_started_in_the_quiet_check_ends_the_step_and_plays_on(
@@ -1723,6 +1858,37 @@ async def test_volume_chosen_while_the_player_takes_the_one_before_it_is_set_as_
     await controller.cancel_session(session.session_id)
 
     assert played_at == [40]
+
+
+async def test_volume_the_player_takes_slowly_is_not_set_again_after_a_cancel(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The volume the player had is the last one it gets, however late it took an earlier one."""
+    session = await start_session(controller, volume=20)
+    playing = next_event(mass, lambda data: data.live_level is not None)
+    controller.start_level(session.session_id)
+    await playing
+    taken, commands = asyncio.Event(), []
+
+    async def _set_volume(_player_id: str, volume_level: int) -> None:
+        commands.append(volume_level)
+        if volume_level == 25:
+            await taken.wait()
+        player.state.volume_level = volume_level
+
+    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    # the last choice is what the player still reports while it takes the first
+    for volume in (25, 20):
+        controller.set_volume(session.session_id, volume)
+        await asyncio.sleep(0)
+    await controller.cancel_session(session.session_id)
+    taken.set()
+    await asyncio.sleep(0.01)
+
+    assert commands == [25, 20, ORIGINAL_VOLUME]
 
 
 async def test_test_signal_that_cannot_be_stored_fails_only_the_step(

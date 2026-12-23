@@ -212,7 +212,8 @@ class Measuring(PlayerControl):
         self.issues = []
         # before the noise plays, what the player plays may still be the user's music
         if self.state == SessionState.LEVEL and self._signal_plays:
-            self.mass.create_task(self._set_test_volume())
+            # sent also when the player reports it, as an earlier choice may still be on its way
+            self.mass.create_task(self._change_volume(volume))
         self._notify()
 
     def start_level(self) -> None:

@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +29,7 @@ from music_assistant_models.player import PlayerMedia
 from . import audio_utils
 from .constants import (
     PLAYER_STOP_TIMEOUT_SECONDS,
+    RESUMED_CHECK_SECONDS,
     SIGNAL_CODECS,
     SIGNAL_FETCH_WAIT_SECONDS,
     SIGNAL_LEAD_IN_SECONDS,
@@ -79,9 +80,15 @@ class PlayerControl(SessionBase):
         self._playback_taken = False
         # ends the step that plays a test signal once the player no longer plays it
         self._signal_ended: asyncio.Timeout | None = None
-        # the token of the last test signal, and what the player named as playing before it,
-        # which it may go on naming until it names the signal
-        self._signal: tuple[str, str | None] | None = None
+        # the tokens of the test signals so far, the last one of which plays or comes next
+        self._signals: list[str] = []
+        # what the player named as playing before the last signal, which it may go on naming
+        # until it names the signal
+        self._uri_before: str | None = None
+        # what the player named when the session took it, which a late report may name again
+        self._stopped_uri: str | None = None
+        # checks whether what the player reports after a stop goes on playing
+        self._resumed_check: asyncio.Task[None] | None = None
         # what the session changed on the player, each kept when it changes it
         self._volume_changed = False
         self._user_volume: int | None = None
@@ -149,13 +156,14 @@ class PlayerControl(SessionBase):
             await self._stop_player()
             player = self.mass.players.get_player(self.player_id)
             before = player.state.current_media if player else None
-            self._signal = (signal.token, before.uri if before else None)
+            self._signals.append(signal.token)
+            self._uri_before = before.uri if before else None
             try:
                 # each may take a while, in which someone else can group the player or play on it
-                for make_ready in (self._power_on, self._unmute, self._set_test_volume):
-                    self._require_own_player()
+                for make_ready in (self._power_on, self._unmute, self._reach_test_volume):
+                    await self._check_own_player()
                     await make_ready()
-                self._require_own_player()
+                await self._check_own_player()
                 self._expected = Expected.SIGNAL
                 await self.mass.players.play_media(
                     self.player_id,
@@ -211,6 +219,7 @@ class PlayerControl(SessionBase):
             return
         if self._plays_other():
             self._playback_taken = True
+        self._follow_resumed()
         if self._expected is not Expected.SIGNAL:
             return
         ended = self._signal_ended
@@ -237,27 +246,63 @@ class PlayerControl(SessionBase):
         if self._playback_taken:
             raise StepError(ErrorCode.PLAYBACK_FAILED)
 
+    async def _check_own_player(self) -> None:
+        """Raise as `_require_own_player`, once it shows whether music that plays was resumed."""
+        if self._resumed_check is not None:
+            await asyncio.wait([self._resumed_check])
+        self._require_own_player()
+
     def _plays_other(self) -> bool:
-        """Return True while the player plays what the session did not start, as far as it tells."""
-        player = self.mass.players.get_player(self.player_id)
-        if player is None or not self._player_playing():
+        """Return True while the player names as playing what the session did not start."""
+        uri = self._playing_uri()
+        if uri is None or (not self._signals and self._expected is not Expected.STOPPED):
             return False
-        if self._signal is None:
-            # nothing of the session played yet, so whatever plays is not its own
-            return self._expected is Expected.STOPPED
-        token, uri_before = self._signal
-        media = player.state.current_media
-        if media is None:
+        if self._is_signal(uri):
+            if self._signals[-1] in uri:
+                self._uri_before = None
             return False
-        # between two signals nothing of the session plays, so what played before was resumed
-        if self._expected is Expected.STOPPED:
-            return token not in media.uri
-        # a player may name the signal under another url
-        if token in media.uri:
-            self._signal = (token, None)
+        if self._expected is Expected.STOPPED and uri == self._stopped_uri:
             return False
         # a player that never named the signal goes on naming what it named before it
-        return media.uri != uri_before
+        return uri != self._uri_before
+
+    def _follow_resumed(self) -> None:
+        """Take playback after a stop as someone else's once it lasts, not for a late report."""
+        if not self._plays_after_stop():
+            self._forget_resumed()
+        elif self._resumed_check is None:
+            self._resumed_check = self.mass.create_task(self._check_resumed())
+
+    async def _check_resumed(self) -> None:
+        """Let someone else have the player when it still plays a while after the stop."""
+        await asyncio.sleep(RESUMED_CHECK_SECONDS)
+        self._resumed_check = None
+        if self._plays_after_stop():
+            self._playback_taken = True
+
+    def _forget_resumed(self) -> None:
+        """Drop the check of what plays after a stop."""
+        if self._resumed_check is not None:
+            self._resumed_check.cancel()
+            self._resumed_check = None
+
+    def _plays_after_stop(self) -> bool:
+        """Return True while the player plays, but no test signal, after it reported stopped."""
+        if self._expected is not Expected.STOPPED or not self._player_playing():
+            return False
+        uri = self._playing_uri()
+        return uri is None or not self._is_signal(uri)
+
+    def _playing_uri(self) -> str | None:
+        """Return what the player names as playing, None when it plays or names nothing."""
+        player = self.mass.players.get_player(self.player_id)
+        if player is None or not self._player_playing() or player.state.current_media is None:
+            return None
+        return player.state.current_media.uri
+
+    def _is_signal(self, uri: str) -> bool:
+        """Return True for a test signal of the session, which a player may name by another url."""
+        return any(token in uri for token in self._signals)
 
     def _signal_format(self, sample_rate: int) -> tuple[int, int, ContentType]:
         """
@@ -283,10 +328,12 @@ class PlayerControl(SessionBase):
 
         The first stop takes the player over and keeps what it played.
         """
-        self._require_own_player()
+        await self._check_own_player()
         try:
             if not self._taken:
                 player = self.mass.players.get_player(self.player_id)
+                media = player.state.current_media if player else None
+                self._stopped_uri = media.uri if media else None
                 self._resume = self._queue_to_resume()
                 if self._resume is None and self._player_playing():
                     assert player is not None
@@ -312,6 +359,7 @@ class PlayerControl(SessionBase):
     async def _send_stop(self) -> None:
         """Stop the player, which may go on reporting what it played for a moment."""
         self._expected = Expected.STOPPING
+        self._forget_resumed()
         await self.mass.players.cmd_stop(self.player_id)
         if not self._player_playing():
             self._expected = Expected.STOPPED
@@ -341,11 +389,24 @@ class PlayerControl(SessionBase):
 
     async def _power_on(self) -> None:
         """Switch on a player that is off, which takes no volume and plays at the one it had."""
-        player = self.mass.players.get_player(self.player_id)
-        if player is not None and player.state.powered is False:
-            # the auto play on power on would resume the queue at the volume of the user
-            await self.mass.players._handle_cmd_power(self.player_id, True, skip_auto_play=True)
-            self._powered_on = True
+        players = self.mass.players
+        player = players.get_player(self.player_id)
+        if player is None or player.state.powered is not False:
+            return
+        # as for the power command, whose auto play would resume the queue at the user's volume:
+        # a player that has to start up first takes longer than others wait for the lock
+        lock = (
+            nullcontext()
+            if player.offline_by_power_control
+            else players.get_player_lock(self.player_id)
+        )
+        try:
+            async with lock:
+                await players._handle_cmd_power(self.player_id, True, skip_auto_play=True)
+        except Exception as err:
+            self.logger.warning("Could not switch on player %s: %s", self.player_id, err)
+            raise StepError(ErrorCode.PLAYBACK_FAILED) from err
+        self._powered_on = True
 
     async def _unmute(self) -> None:
         """Unmute a muted player, which takes that once it is stopped and switched on."""
@@ -354,17 +415,20 @@ class PlayerControl(SessionBase):
             await self.mass.players.cmd_volume_mute(self.player_id, False)
             self._unmuted = True
 
-    async def _set_test_volume(self) -> None:
-        """Set the player to the test volume unless it is there already."""
+    async def _reach_test_volume(self) -> None:
+        """Set the test volume, again when the user chose another while the player took it."""
         volume = None
-        # the user may choose another volume while the player takes this one
         while volume != self.volume:
             volume = self.volume
-            player = self.mass.players.get_player(self.player_id)
-            # a player may take the lowered volume of a level check without reporting it
-            if self._volume_lowered or player is None or player.state.volume_level != volume:
-                await self._change_volume(volume)
-                self._volume_lowered = False
+            await self._set_test_volume()
+
+    async def _set_test_volume(self) -> None:
+        """Set the player to the test volume unless it is there already."""
+        player = self.mass.players.get_player(self.player_id)
+        # a player may take the lowered volume of a level check without reporting it
+        if self._volume_lowered or player is None or player.state.volume_level != self.volume:
+            await self._change_volume(self.volume)
+            self._volume_lowered = False
 
     async def _change_volume(self, volume: int) -> None:
         """Set the volume of the player, keeping the one it had before the session changed it."""
@@ -423,7 +487,9 @@ class PlayerControl(SessionBase):
             self._unwatch = None
         self._taken = self._playback_taken = False
         self._expected = Expected.STOPPED
-        self._signal = None
+        self._signals = []
+        self._uri_before = self._stopped_uri = None
+        self._forget_resumed()
         self._volume_changed = self._unmuted = self._powered_on = False
         self._user_volume = None
         self._resume = self._resume_source = None

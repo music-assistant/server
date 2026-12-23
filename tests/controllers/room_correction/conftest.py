@@ -32,6 +32,7 @@ def player() -> PlayerDouble:
         type=PlayerType.PLAYER,
         resolve_output_protocol=lambda: None,
         attached_protocols={},
+        offline_by_power_control=False,
         state=SimpleNamespace(
             available=True,
             volume_level=ORIGINAL_VOLUME,
@@ -98,6 +99,7 @@ async def controller(
         "SIGNAL_HEAD_MARGIN_SECONDS",
         "LIVE_LEVEL_LEAD_IN_SECONDS",
         "QUIET_CHECK_SECONDS",
+        "RESUMED_CHECK_SECONDS",
         "LIVE_LEVEL_FLOOR_SECONDS",
         "LIVE_LEVEL_WINDOW_SECONDS",
     ):

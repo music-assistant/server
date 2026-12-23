@@ -77,6 +77,9 @@ LEVEL_METER_INTERVAL_SECONDS: Final = 1.0
 SIGNAL_LEAD_IN_SECONDS: Final = 1.0
 # how long the player may take to report it stopped before it gets its volume back
 PLAYER_STOP_TIMEOUT_SECONDS: Final = 3.0
+# how long a player that plays again after a stop does so before it counts as someone else's
+# playback, as a late report may name it playing once more
+RESUMED_CHECK_SECONDS: Final = 2.0
 # the seat's quieter sweep plays this many volume steps under the test volume, set this long
 # into the silence before it, and the player may take this long to report the new volume
 LEVEL_CHECK_VOLUME_STEPS: Final = 10
