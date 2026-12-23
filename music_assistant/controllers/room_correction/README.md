@@ -58,7 +58,7 @@ Profiles live under `room_correction/` in the Music Assistant storage folder:
 | `profiles/<profile id>/correction.wav` | The profile's taps at their own rate, as 32 bit float, until their first change (see [Changing a profile](#changing-a-profile)). |
 | `profiles/<profile id>/room.json` | What the profile can be designed again from. |
 
-The test signal a measurement session plays lies in the folder of that session, `room_correction/sessions/<session id>/` in the cache folder, while it plays, next to the taps of the versions the session previews. The folder is removed when the session ends, and the server clears all of these folders when it starts.
+The test signal a measurement session plays lies in the folder of that session, `room_correction/sessions/<session id>/` in the cache folder, while it plays, next to the taps of the versions the session previews. The folder is removed when the session ends, and the server clears all of these folders when it starts. A session that keeps its recordings has its folder in the storage folder instead, see [Kept recordings](#kept-recordings).
 
 The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its taps file (`correction.wav`, or `correction_<N>.wav` after a change) is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers. Any other error while reading an entry skips it the same way, and a profiles folder the server cannot list leaves it without profiles.
 
