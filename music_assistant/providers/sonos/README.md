@@ -21,7 +21,7 @@ An announcement plays as an audio clip (`play_announcement`). One that comes in 
 
 A queue is read under `/sonos_queue/<queue id>/<tag>/v2.3/<endpoint>`. The tag (`cloud_queue_path_tag`) is the address of the cloud queue state a speaker keeps:
 
-* It does not name a speaker: a sync group's hand-over moves that state to another speaker, while the speakers of the group keep reading the path their leader was loaded with.
+* It does not name a speaker: a hand-over moves that state to another speaker, while the speakers of the group keep reading the path their leader was loaded with.
 * It is not the queue alone: two speakers must never read one state. A speaker that dropped off the network keeps what it loaded, because its stop never reached it. On a path that named only the queue, its reads would reach the speaker that plays the queue now, and it would play that session too.
 
 A speaker mints its tag at its first `CLOUD_QUEUE` or `FLOW_ITEM` load and keeps it through whatever it plays or stops next: a reload, another queue, a stream, a stop, an announcement. A speaker reads the window of what it plays until it accepts its next load, and an empty window served in that gap stops what it plays, so the path it reads keeps answering across a load. The tag goes with the cloud queue state to the speaker a hand-over moves it to. It is retired when another speaker loads a queue this speaker still holds (`_retire_other_holders`): the path of the speaker that missed its stop gets 501 from then on, and that speaker no longer counts as rendering a group's queue, which `can_hand_over_session` and `_sync_group_plays_on` ask before a hand-over. The rest of what it loaded stays as it was.
@@ -59,11 +59,12 @@ The renderer slot of a stream URL (`/single/<session>/<queue>/…/<renderer>.<fm
 
 Every load raises `cloud_queue_item_generation`, and the ids of its items go out as `<item id>@<generation>`. A report or read that names an item of an earlier load is told apart from one of the current load, also when the same track is loaded again. The generation is not part of the path, so the path a speaker reads answers until the speaker accepts the next load.
 
-## A sync group's hand-over
+## A hand-over when the leader leaves
 
-A sync group renders through the Sonos speaker that leads it. When that leader leaves the native group, Sonos picks a member that plays on with a copy of what played, and that member asks for the rest of its track at once. The leader hands its cloud queue state over without an await, so that first request is answered.
+When the Sonos speaker that leads a native group leaves it, Sonos picks a member that plays on with a copy of what played, and that member asks for the rest of its track at once. The leader hands its cloud queue state over without an await, so that first request is answered.
 
-* **A change of leader in Music Assistant:** the sync group names the new leader, then the old one steps out of the native group (`_step_out_of_group`) and hands its state to the member Sonos picked.
-* **A leader taken out in the Sonos app:** the speaker reports the move (`GroupCoordinatorChanged`), hands its state over, reads the new leader back and tells the sync group, which follows it (`on_session_moved`).
+* **A change of a sync group's leader in Music Assistant:** the sync group names the new leader, then the old one steps out of the native group (`_step_out_of_group`) and hands its state to the member Sonos picked.
+* **A sync group's leader taken out in the Sonos app:** the speaker reports the move (`GroupCoordinatorChanged`), hands its state over, reads the new leader back and tells the sync group, which follows it (`on_session_moved`).
+* **A leader that plays its player's own queue, taken out in the Sonos app:** the speaker reports the move and hands its state over. Once the new leader reports its role, the queue moves to the player of that speaker (`move_playing_queue`) and plays on there without a reload; the player of the old leader gets the other queue, emptied. Until the hand-over is done, neither queue follows a player report (`changing_hands`) and the old leader reports nothing.
 
-Only a speaker that renders a sync group's queue (`_renders_group_queue`) hands over, and only while the item it holds is served in parts; a move in the Sonos app also needs it to be playing. On any other move the speakers make, a speaker's own queue moves to the player of the new coordinator, and any other queue stops.
+A speaker hands over only the queue of a sync group it renders (`_renders_group_queue`) or the own queue of its player, and only while the item it holds is served in parts. A move in the Sonos app also needs the group to be playing, and for an own queue a new leader that does not play in flow mode: that speaker would end the window it builds next at that track, and the music with it. On any other move the speakers make, a speaker's own queue moves to the player of the new leader and is loaded there again, and any other queue stops.
