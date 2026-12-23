@@ -58,7 +58,7 @@ Profiles live under `room_correction/` in the Music Assistant storage folder:
 | `profiles/<profile id>/correction.wav` | The profile's taps at their own rate, as 32 bit float. |
 | `profiles/<profile id>/room.json` | What the profile can be designed again from. |
 
-The test signal a measurement session plays lies in the folder of that session, `room_correction/sessions/<session id>/` in the cache folder, while it plays. The folder is removed when the session ends, and the server clears all of these folders when it starts.
+The test signal a measurement session plays lies in the folder of that session, `room_correction/sessions/<session id>/` in the cache folder, while it plays, next to the taps of the versions the session previews. The folder is removed when the session ends, and the server clears all of these folders when it starts.
 
 The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its `correction.wav` is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers. Any other error while reading an entry skips it the same way, and a profiles folder the server cannot list leaves it without profiles.
 
@@ -331,7 +331,7 @@ A channel needs at least 3 spots, since a peak found at one or two spots is ofte
 - its frequency agrees at every spot within 0.3 Hz or a quarter of its bandwidth, whichever is wider, unless another channel's mode lies within 2 Hz. In a `room` session, whose spots lie far apart, a whole bandwidth is enough, and the bandwidth is the median of each spot's own peak, since averaging spots whose peaks differ widens it,
 - below 70 Hz it also stands 6 dB over the bass median at every spot, so a dip next to it at one seat does not read as a mode,
 - its decay time from the peak's bandwidth and from the measured decay slope agree within 25 %,
-- it rings longer than 0.3 seconds (T60, the time to fall 60 dB),
+- it rings longer than 0.3 seconds (T60, the time to fall 60 dB) at the median spot, since all spots share one cut,
 - and the cut actually shortens its decay at the spots.
 
 The cut is a peaking band that replaces the mode's decay with a 0.2 second one: its gain is 20 log10(0.2 / T60), at most -12 dB, with a Q set by the decay. `parametric` adds it as a band with exactly that Q, and the FIR versions take it into their level exactly. The rest of the correction is fitted to what the cut leaves. The modes come from every combined spot's IR, also when phase is unusable. The result's `ringing` list has one entry per mode, the same mode of both speakers (within 2 Hz) merged: the frequency (`freq_hz`), the speakers (`channels`) and the longest median time to fall 20 dB before and after the cut (`before_s`, `after_s`). The list stays the same when `ringing_correction` is off.
@@ -353,7 +353,7 @@ Pair cancel is the `pair_cancel` design option, listed in `available_options` wh
 Some problems are the room's, and a filter cannot fix them. `advice.py` finds them, and the result carries what its model has a place for:
 
 - **`reflections`:** a reflection between 0.7 and 20 ms after the direct sound (500 Hz to 8 kHz), at most 10 dB below the direct sound and 6 dB over its surroundings, at half of the spots or more, from at least 3 spots. Its delay may shift by up to 1.2 ms between spots, since it moves with the microphone. Spots whose early sound is not at least 15 dB below the direct sound in the median are skipped. Each entry gives the extra path length in cm (`extra_cm`, 34.3 cm per ms), the speakers it follows (`channels`: one of `FL` and `FR` when it is 6 dB stronger there, else every measured speaker) and how many of the spots showed it (`spots` of `spots_total`), at most 4 surfaces, the strongest first. Reflections come only from the desktop app and the phone apps, hand-held spots included.
-- **`speaker_bass`:** true when the speaker was seen to process its own bass: the seat's quieter sweep changed the response shape in the bass, or a limiter in the speaker ducked the pilots. The `respect_speaker_bass` option then decides whether the bass is lifted there.
+- **`speaker_bass`:** true when the speaker was seen to process its own bass: the seat's quieter sweep changed the response shape in the bass, or a limiter in the speaker ducked the pilots. That also counts when the seat is left out of the average as an outlier. The `respect_speaker_bass` option then decides whether the bass is lifted there.
 
 The result also carries `early_sound`: per speaker the 500 Hz to 8 kHz energy at the first kept spot, usually the seat, from 0 to 25 ms after the direct sound in 0.1 ms steps (`ms`, `db`), in dB relative to the direct sound.
 
