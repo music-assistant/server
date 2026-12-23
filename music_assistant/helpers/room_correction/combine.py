@@ -80,11 +80,12 @@ def combine_spots(
     Combine the spots of one session into one room result.
 
     Spots with a blocking issue are skipped, and only spots with usable phase keep their
-    IRs. A spot whose response shape is far from the others is dropped as an outlier. The
-    rest are aligned to the same 500 Hz-2 kHz level and power averaged at 1/6 octave, the seat
-    weighted double in seat mode, trimmed (lowest and highest dropped per frequency, never the seat
-    in seat mode) from 5 spots on. Each frequency skips the spots whose SNR there
-    is under the floor, unless no spot reaches it. Where a spot's quieter sweep found the
+    IRs. A spot whose response shape is far from the others is dropped as an outlier, unless
+    that leaves none, as then they all count. The rest are aligned to the same 500 Hz-2 kHz
+    level and power averaged at 1/6 octave, the seat weighted double in seat mode,
+    trimmed (lowest and highest dropped per frequency, never the seat in seat mode) from 5 spots
+    on. Each frequency skips the spots whose SNR there is under the floor, unless no spot reaches
+    it. Where a spot's quieter sweep found the
     chain to change its tone with level, every spot's confidence drops with it, and such bass
     bins, or the whole bass of a speaker whose limiter ducked the pilots, are marked as the
     speaker's own bass processing.
@@ -118,7 +119,8 @@ def combine_spots(
     for ch in channels:
         for k in _outliers(power[ch]):
             outliers.add(usable[k])
-    used = [i for i in usable if i not in outliers]
+    # each speaker can rule out other spots, so that none is left
+    used = [i for i in usable if i not in outliers] or usable
     keep = [usable.index(i) for i in used]
     weights = np.array([SEAT_WEIGHTS[mode] if i == seat_index else 1.0 for i in used])
     ref = (SHAPE_REF_HZ[0] <= FREQ_HZ) & (SHAPE_REF_HZ[1] >= FREQ_HZ)

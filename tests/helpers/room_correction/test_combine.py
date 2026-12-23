@@ -66,6 +66,25 @@ def test_combine_drops_outlier_spot() -> None:
     assert room.spots_dropped == [3]
 
 
+def test_spots_that_are_all_ruled_out_are_all_kept_with_less_confidence() -> None:
+    """Speakers that each rule out another spot leave a result, trusted less for the spread."""
+    bump = np.where((FREQ_HZ > 300) & (FREQ_HZ < 3000), 12.0, 0.0)
+    flat = np.zeros(len(FREQ_HZ))
+    spots = []
+    for index in range(3):
+        channels = {
+            ch: _spot(bump if index == k else flat).channels["A"] for k, ch in enumerate("ABC")
+        }
+        spots.append(replace(_spot(flat), channels=channels))
+
+    room = combine_spots(spots)
+
+    alike = combine_spots([_spot(flat)] * 3)
+    assert room.spots_used == [0, 1, 2]
+    assert room.spots_dropped == []
+    assert room.channels["A"].confidence.mean() < 0.9 * alike.channels["A"].confidence.mean()
+
+
 @pytest.mark.parametrize(("mode", "power"), [("seat", (2 * 2 + 3) / 5), ("room", (2 + 3) / 4)])
 def test_seat_mode_counts_the_first_spot_double(mode: Mode, power: float) -> None:
     """The seat outweighs the other spots of a seat session, a room session averages them alike."""
