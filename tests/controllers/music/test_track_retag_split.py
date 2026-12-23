@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ExternalID, MediaType, ProviderFeature, ProviderType
+from music_assistant_models.errors import MediaNotFoundError, ResourceTemporarilyUnavailable
 from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import (
     Album,
@@ -18,6 +19,7 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.provider import ProviderManifest
 
+from music_assistant.constants import DB_TABLE_EXTERNAL_ID_LOOKUP
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
@@ -50,6 +52,7 @@ class _FilesStub(MusicProvider):
         )
         self._streaming = streaming
         self.files: dict[str, Track] = {}
+        self.get_track_error: Exception | None = None
         super().__init__(mass, manifest, config)
         self.available = True
 
@@ -70,6 +73,8 @@ class _FilesStub(MusicProvider):
 
     async def get_track(self, prov_track_id: str) -> Track:
         """Return the track the provider holds for the file."""
+        if self.get_track_error:
+            raise self.get_track_error
         return self.files[prov_track_id]
 
 
@@ -80,17 +85,17 @@ def _prov_mapping(item_id: str) -> ProviderMapping:
     )
 
 
-def _file_track(number: int, recording_id: str | None) -> Track:
-    """Return the track of a provider file of one album and disc, with the given recording id."""
+def _file_track(number: int, recording_id: str | None, album_id: str = "album") -> Track:
+    """Return the track of a provider file of the given album, with the given recording id."""
     artist = ItemMapping(
         media_type=MediaType.ARTIST, item_id="artist", provider=INSTANCE, name="Some Band"
     )
     album = Album(
-        item_id="album",
+        item_id=album_id,
         provider=INSTANCE,
-        name="Some Album",
+        name=f"Some {album_id}",
         artists=UniqueList([artist]),
-        provider_mappings={_prov_mapping("album")},
+        provider_mappings={_prov_mapping(album_id)},
     )
     return Track(
         item_id=f"file-{number}",
@@ -106,11 +111,16 @@ def _file_track(number: int, recording_id: str | None) -> Track:
     )
 
 
-async def _sync(mass: MusicAssistant, files: dict[int, str | None]) -> None:
+async def _sync(
+    mass: MusicAssistant, files: dict[int, str | None], albums: dict[int, str] | None = None
+) -> None:
     """Run a track sync of the stub provider, with its library holding the given files."""
     stub = mass.get_provider(INSTANCE, return_unavailable=True)
     assert isinstance(stub, _FilesStub)
-    stub.files = {f"file-{number}": _file_track(number, rec) for number, rec in files.items()}
+    stub.files = {
+        f"file-{number}": _file_track(number, rec, (albums or {}).get(number, "album"))
+        for number, rec in files.items()
+    }
     await set_global_cache_values({"available_providers": {INSTANCE}})
     await stub.sync_library(MediaType.TRACK)
 
@@ -131,6 +141,12 @@ async def _library_tracks(mass: MusicAssistant) -> list[Track]:
         await mass.music.tracks.get_library_item(summary.item_id)
         for summary in await mass.music.tracks.library_items()
     ]
+
+
+async def _album_names(mass: MusicAssistant, track: Track) -> set[str]:
+    """Return the names of the albums a library track is stored on."""
+    albums = await mass.music.tracks.get_library_track_albums(track.item_id, in_library_only=False)
+    return {album.name for album in albums}
 
 
 async def _sync_two_files_sharing_a_recording(
@@ -229,3 +245,98 @@ async def test_sync_keeps_a_lone_file_that_shares_its_track_with_a_streaming_mat
     (after,) = await _library_tracks(mass)
     assert after.item_id == before.item_id
     assert _file_ids(after) == {"file-1", "spotify-1"}
+
+
+async def test_sync_keeps_copies_together_that_all_got_the_same_new_recording(
+    mass: MusicAssistant,
+) -> None:
+    """Copies that all carry the same new recording id stay one track."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    await _sync(mass, dict.fromkeys((1, 2, 3), RECORDING_A))
+    (shared,) = await _library_tracks(mass)
+
+    await _sync(mass, dict.fromkeys((1, 2, 3), RECORDING_B))
+
+    (track,) = await _library_tracks(mass)
+    assert track.item_id == shared.item_id
+    assert _file_ids(track) == {"file-1", "file-2", "file-3"}
+
+
+async def test_sync_splits_later_when_the_other_file_can_not_be_read(
+    mass: MusicAssistant,
+) -> None:
+    """The retagged file stays in the library until the provider can return the other file."""
+    shared = await _sync_two_files_sharing_a_recording(mass)
+    stub = mass.get_provider(INSTANCE, return_unavailable=True)
+    assert isinstance(stub, _FilesStub)
+
+    stub.get_track_error = ResourceTemporarilyUnavailable("timeout")
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_B})
+    (track,) = await _library_tracks(mass)
+    assert track.item_id == shared.item_id
+    assert _file_ids(track) == {"file-1", "file-2"}
+
+    stub.get_track_error = None
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_B})
+    assert [_file_ids(track) for track in await _library_tracks(mass)] == [{"file-1"}, {"file-2"}]
+
+
+async def test_sync_does_not_split_off_a_file_whose_other_file_is_gone(
+    mass: MusicAssistant,
+) -> None:
+    """A retagged file keeps the track when the provider no longer has the other file."""
+    shared = await _sync_two_files_sharing_a_recording(mass)
+    stub = mass.get_provider(INSTANCE, return_unavailable=True)
+    assert isinstance(stub, _FilesStub)
+
+    stub.get_track_error = MediaNotFoundError("gone")
+    await _sync(mass, {2: RECORDING_B})
+
+    (track,) = await _library_tracks(mass)
+    assert track.item_id == shared.item_id
+    assert "file-2" in _file_ids(track)
+
+
+@pytest.mark.parametrize("new_album", ["compilation", "other compilation"])
+async def test_sync_splits_the_albums_of_a_retagged_file(
+    mass: MusicAssistant, new_album: str
+) -> None:
+    """After the split each track is only on the album of its own file."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_A}, {2: "compilation"})
+    (shared,) = await _library_tracks(mass)
+    assert await _album_names(mass, shared) == {"Some album", "Some compilation"}
+
+    # the file may move to another album in the same retag
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_B}, {2: new_album})
+
+    albums_by_file = {
+        file_id: await _album_names(mass, track)
+        for track in await _library_tracks(mass)
+        for file_id in _file_ids(track)
+    }
+    assert albums_by_file == {"file-1": {"Some album"}, "file-2": {f"Some {new_album}"}}
+
+
+async def test_sync_keeps_the_shared_track_when_only_the_id_format_differs(
+    mass: MusicAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A recording id stored in an older format is still the same recording."""
+    shared = await _sync_two_files_sharing_a_recording(mass)
+    await mass.music.database.update(
+        DB_TABLE_EXTERNAL_ID_LOOKUP,
+        {
+            "media_type": MediaType.TRACK.value,
+            "item_id": int(shared.item_id),
+            "external_id_type": ExternalID.MB_RECORDING.value,
+        },
+        {"external_id": f"{{{RECORDING_A.upper()}}}"},
+    )
+
+    caplog.set_level(logging.DEBUG)
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_A})
+
+    assert "Detaching" not in caplog.text
+    (track,) = await _library_tracks(mass)
+    assert track.item_id == shared.item_id
+    assert _file_ids(track) == {"file-1", "file-2"}

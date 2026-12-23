@@ -1001,7 +1001,8 @@ class TracksController(MediaControllerBase[Track]):
         Detach a file of the user's own from the library track it shares with other files.
 
         A file is only detached when its recording id no longer matches the one of its library
-        track, so that the library sync adds it again as a track of its own.
+        track and that of another file still does, so that the library sync adds it again as a
+        track of its own.
 
         :param sync_details: The sync snapshot of the library track the file is mapped to.
         :param prov_track: The track as the provider now reports the file.
@@ -1011,13 +1012,13 @@ class TracksController(MediaControllerBase[Track]):
         shared_keys = {
             (x.provider_instance, x.item_id) for x in sync_details.provider_mappings
         } & own_keys
-        # a streaming match is no file of its own: a lone file stays with it
-        kept_files = [
+        kept_mappings = [
             x
             for x in sync_details.provider_mappings
             if (x.provider_instance, x.item_id) not in shared_keys
-            and self._serves_own_files(x.provider_instance)
         ]
+        # a streaming match is no file of its own: a lone file stays with it
+        kept_files = [x for x in kept_mappings if self._serves_own_files(x.provider_instance)]
         if not shared_keys or not kept_files:
             return False
         prov_recordings = self._recording_ids(prov_track)
@@ -1027,6 +1028,23 @@ class TracksController(MediaControllerBase[Track]):
             return False
         if not all(self._serves_own_files(instance) for instance, _ in shared_keys):
             return False
+        # read the kept files before anything is removed: if that fails, the file stays on its
+        # track and the next sync tries again
+        kept_tracks: list[Track] = []
+        for mapping in kept_files:
+            with suppress(MediaNotFoundError):
+                kept_tracks.append(
+                    await self.get_provider_item(
+                        mapping.item_id,
+                        mapping.provider_instance,
+                        force_refresh=True,
+                        allow_fallback=False,
+                        strict_provider_instance=True,
+                    )
+                )
+        # copies that all got a new recording id stay together
+        if not any(self._recording_ids(x) & sync_details.recording_ids for x in kept_tracks):
+            return False
         for instance, file_id in shared_keys:
             self.logger.debug(
                 "Detaching %s/%s from track %s: its recording id changed",
@@ -1035,11 +1053,14 @@ class TracksController(MediaControllerBase[Track]):
                 sync_details.item_id,
             )
             await self.remove_provider_mapping(sync_details.item_id, instance, file_id)
-        # the merge stored the detached file's position on the track, put the kept file's back
-        if len(kept_files) == 1:
-            kept = await self.get_provider_item(
-                kept_files[0].item_id, kept_files[0].provider_instance
-            )
+        # the track is still on the detached file's album, or at its position on a shared one:
+        # with only files left, link it again to just their albums
+        if len(kept_files) == len(kept_mappings):
+            for album in await self.get_library_track_albums(
+                sync_details.item_id, in_library_only=False
+            ):
+                await self.remove_album_link(sync_details.item_id, album.item_id)
+        for kept in kept_tracks:
             if kept.album:
                 await self._set_track_album(
                     db_id=int(sync_details.item_id),
@@ -2331,7 +2352,11 @@ class TracksController(MediaControllerBase[Track]):
             images=self._parse_sync_details_images(db_row),
             has_album=bool(db_row["has_album"]),
             has_artists=bool(db_row["has_artists"]),
-            recording_ids=frozenset(json_loads(db_row["recording_ids"])),
+            # an older library can hold ids that are not normalized
+            recording_ids=frozenset(
+                normalize_external_id(ExternalID.MB_RECORDING, x)
+                for x in json_loads(db_row["recording_ids"])
+            ),
         )
 
     def _parse_summary_row(
