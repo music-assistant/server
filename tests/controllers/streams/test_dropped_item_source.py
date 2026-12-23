@@ -350,6 +350,37 @@ async def test_asking_for_the_playing_track_after_the_next_one_frees_a_slot_only
     await harness.settle()
 
 
+@pytest.mark.parametrize(
+    ("first_second_held", "frees_slot"),
+    [(29, False), (30, True)],
+    ids=["holds-its-start", "start-dropped"],
+)
+async def test_asking_again_for_a_track_started_partway_frees_a_slot_only_when_needed(
+    first_second_held: int, frees_slot: bool
+) -> None:
+    """The stream of a track started partway begins there, so its buffer needs nothing before it."""
+    playing, upcoming = _item("playing", LIMITED), _item("upcoming", LIMITED)
+    harness = _Harness(playing, upcoming)
+    assert playing.streamdetails is not None
+    playing.streamdetails.seek_position = 29
+    pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE)
+    audio_buffer = AudioBuffer(pcm_format, is_realtime=True)
+    audio_buffer._discarded_chunks = first_second_held
+    await audio_buffer._put(bytes(pcm_format.pcm_sample_size))
+    await audio_buffer._set_eof()
+    playing.streamdetails.buffer = audio_buffer
+    # the old leader of the group fetched the next track before the new one asks
+    harness.queue_data.last_served_item_id = "upcoming"
+
+    stream, player = harness.start("playing")
+    await player.next_write()
+
+    assert _buffer(upcoming).clear.await_count == frees_slot
+    player.drop()
+    await stream
+    await harness.settle()
+
+
 @pytest.mark.parametrize("has_own_audio", [True, False], ids=["own-audio", "no-audio"])
 async def test_a_next_track_request_ending_after_the_playing_one_frees_a_slot_only_when_needed(
     has_own_audio: bool,
