@@ -228,8 +228,9 @@ MAX_QUICK_FAILURES: int = 3
 # since it was put back stays out, until its player is taken out of a group or put into one.
 REJOIN_ATTEMPT_DELAYS: tuple[int, ...] = (5, 30)
 # The same for the bridge of a player that connected again, once its Sendspin protocol is
-# attached. A WiiM throws away a stream it is sent in the first seconds after it connected.
-RECONNECT_REJOIN_DELAYS: tuple[int, ...] = (5, 30)
+# attached. A WiiM throws away a stream it is sent in the first seconds after it connected,
+# and may send a pause of its own 5 seconds after it, which would pause the whole group.
+RECONNECT_REJOIN_DELAYS: tuple[int, ...] = (8, 30)
 # How long (seconds) the group of a bridge is remembered after its player disconnected.
 RECONNECT_REJOIN_WINDOW: float = 60.0
 
