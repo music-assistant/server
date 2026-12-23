@@ -1092,7 +1092,10 @@ def _new_buffer(
         # nothing for such a source, because its fade streams in as it arrives and
         # is sized by the tail the outgoing track banked, not by what is resident
         # here.
-        ready_threshold = 1
+        # A radio station gets one second more: one that sends no burst at its start
+        # fills one chunk per second, and a player that starts on a single chunk (a
+        # Sonos does on 24-bit FLAC) runs dry each time before the next one is in.
+        ready_threshold = 2 if streamdetails.media_type == MediaType.RADIO else 1
         remaining = (streamdetails.duration or 0) - seek_seconds
         if (
             session_start
