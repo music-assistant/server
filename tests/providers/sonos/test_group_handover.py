@@ -193,8 +193,9 @@ class _Queues(UnlinkedQueueIds):
         return self._queues[queue_id].get_next_item(queue_id, index_or_id)
 
     def queue_data(self, queue_id: str) -> MagicMock:
-        """Return the record of the queue with the given id."""
-        queue_data = self._queues[queue_id].queue_data(queue_id)
+        """Return the record of the queue with the given id, also of one without items here."""
+        queues = self._queues.get(queue_id)
+        queue_data = queues.queue_data(queue_id) if queues is not None else MagicMock()
         queue_data.transitioning = queue_id in self.starting
         return queue_data
 
@@ -1232,10 +1233,18 @@ async def test_an_own_queue_stays_when_a_speaker_plays_something_else_before_the
     assert home.kitchen._stepping_out is False
 
 
-async def test_an_own_queue_stays_while_it_is_about_to_start_something_else(
-    home: _Household, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "starting", [KITCHEN_QUEUE, f"pl_{BATHROOM}"], ids=["old leader", "new leader"]
+)
+async def test_an_own_queue_stays_while_a_queue_is_about_to_start_something_else(
+    home: _Household, monkeypatch: pytest.MonkeyPatch, starting: str
 ) -> None:
-    """Test a start of the queue that has not reached the old leader yet ends the move."""
+    """
+    Test a start that has not reached its speaker yet ends the move.
+
+    :param starting: The queue that prepares the start: that of the old leader's player or that
+        of the new leader's.
+    """
     monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
     _play(home, "own queue")
     # Bathroom does not report the role yet
@@ -1243,8 +1252,8 @@ async def test_an_own_queue_stays_while_it_is_about_to_start_something_else(
     await home.leave()
     # the hand-over waits for the role by now
     await _until(lambda: home.asked_too_early[BATHROOM] < 1000)
-    # the queue was told to play something else, which is still being prepared for Kitchen
-    home.queues.starting.add(KITCHEN_QUEUE)
+    # a queue was told to play something else, which is still being prepared for its speaker
+    home.queues.starting.add(starting)
 
     home.asked_too_early[BATHROOM] = 0
     await asyncio.gather(*home.tasks)
