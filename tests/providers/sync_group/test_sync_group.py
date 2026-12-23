@@ -4464,8 +4464,8 @@ class TestLeaderTransportForwarding:
         )
         mass.players._handle_select_source.assert_awaited_once_with(leader.player_id, "line_in")
 
-    async def test_a_group_that_is_not_formed_selects_no_source(self) -> None:
-        """Without a sync leader the group has no sources to select."""
+    async def test_a_group_without_members_selects_no_source(self) -> None:
+        """Without a member to lead it the group has no sources to select."""
         mass = _make_mock_mass()
         mass.players._handle_select_source = AsyncMock()
         sgp = _make_sync_group(mass)

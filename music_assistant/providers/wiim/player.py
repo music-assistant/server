@@ -508,8 +508,14 @@ class WiimPlayer(PlayerProtocol):
         if not sdk_mode:
             self.logger.warning("Unknown source '%s' for %s", source, self.display_name)
             return
+        input_already_active = (
+            INPUT_MODE_SOURCES[sdk_mode].is_input and self.device.play_mode == sdk_mode
+        )
         try:
             await self.device.async_set_play_mode(sdk_mode)
+            if input_already_active:
+                # a stopped device stays on its input: switching to it again does not start it
+                await self.device.async_play()
         except WiimException as err:
             self._handle_command_error("select_source", err)
             return
