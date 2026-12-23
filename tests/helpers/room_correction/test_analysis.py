@@ -143,6 +143,20 @@ def test_analysis_recovers_clock_delay_and_level(schedule: Schedule) -> None:
     assert _flatness_db(result, "A") < 1.0
 
 
+def test_analysis_reads_a_recording_at_another_rate_than_the_signal(schedule: Schedule) -> None:
+    """A phone that records at 44.1 kHz finds the same clock, delay, level and response."""
+    rec = sig.resample_poly(_record(schedule), 147, 160)
+
+    result = analyze_spot(rec, 44100, schedule)
+
+    assert not result.issues
+    assert result.drift_ppm == pytest.approx(DRIFT_PPM, abs=0.05)
+    assert result.marker_offset_s == pytest.approx(LEAD_S, abs=0.01)
+    assert result.channels["B"].delay_s == pytest.approx(B_DELAY_N / FS, abs=10e-6)
+    assert result.channels["B"].level_db == pytest.approx(B_GAIN_DB, abs=0.1)
+    assert _flatness_db(result, "A") < 1.0
+
+
 def test_analysis_times_the_direct_sound_before_a_stronger_reflection(schedule: Schedule) -> None:
     """A reflection just after the direct sound and a little louder does not move its timing."""
     result = analyze_spot(_record(schedule, b_reflection=(20, 0.5)), FS, schedule)

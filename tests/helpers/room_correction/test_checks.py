@@ -175,6 +175,23 @@ def test_level_step_passes_linear_capture_near_noise(level_step: Schedule) -> No
     assert not check.gain_control_detected
 
 
+def test_level_step_reads_a_recording_at_another_rate_than_the_signal(level_step: Schedule) -> None:
+    """A phone that records at 44.1 kHz gives every step the level it has at 48 kHz."""
+    rec = 0.5 * _record_level_step(level_step, noise_db=-40.0)
+
+    check = level_step_check(sig.resample_poly(rec, 147, 160), 44100, level_step)
+
+    same = level_step_check(rec, FS, level_step)
+    played = [e.level_db for e in level_step.events if e.kind == "noise_step"]
+    assert not check.issues
+    assert check.step_db == pytest.approx(played, abs=0.3)
+    assert check.step_db == pytest.approx(same.step_db, abs=0.02)
+    assert check.step_snr_db == pytest.approx(same.step_snr_db, abs=0.2)
+    assert check.marker_offset_s == pytest.approx(LEAD_S + 100 / FS, abs=0.002)
+    assert check.gain_control_checked
+    assert not check.gain_control_detected
+
+
 def test_level_step_reports_how_late_the_signal_arrived(level_step: Schedule) -> None:
     """The marker offset is the silence before the signal plus the room's direct sound delay."""
     rec = _record_level_step(level_step, noise_db=-40.0)
