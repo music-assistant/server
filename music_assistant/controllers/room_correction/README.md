@@ -147,7 +147,7 @@ The test volume can change until the first spot is recorded and not refused. Cha
 
 ### What happens on the player during a step
 
-Every step that plays a signal stops the player and waits until it reports stopped, for `PLAYER_STOP_TIMEOUT_SECONDS` at most, switches its DSP and its room correction off in memory (`set_dsp_bypass`, nothing is stored), and plays a WAV file with `SIGNAL_LEAD_IN_SECONDS` of silence in front of the signal (`LIVE_LEVEL_LEAD_IN_SECONDS` for the live level step, which samples the room in it). So the loudness filter, every other DSP filter and a profile that plays never color a test signal. After each step, also when it fails or is cancelled, the player gets its DSP and room correction back and is stopped.
+Every step that plays a signal stops the player and waits until it reports stopped, for `PLAYER_STOP_TIMEOUT_SECONDS` at most, switches its DSP and its room correction off in memory (`set_dsp_bypass`, nothing is stored), and plays a file with `SIGNAL_LEAD_IN_SECONDS` of silence in front of the signal (`LIVE_LEVEL_LEAD_IN_SECONDS` for the live level step, which samples the room in it). So the loudness filter, every other DSP filter and a profile that plays never color a test signal. After each step, also when it fails or is cancelled, the player gets its DSP and room correction back and is stopped.
 
 The first step takes the player over: the session keeps what the player played and stops it. Before a signal plays, in this order, a player that is switched off is switched on, a muted one is unmuted and the test volume is set, each only where needed. The session keeps what it changed at the moment it changes it, and the test volume stays for every later step.
 

@@ -1244,8 +1244,10 @@ async def test_recording_runs_on_for_the_slowest_start_seen_and_the_spread(
         ([(48000, 24)], "ogg", ["ogg", "mp3"], (48000, "PCM_24", "mp3")),
         # a Squeezebox plays more in FLAC than in the WAV it is set to
         ([(44100, 16), (48000, 24)], "wav", ["flac", "wav"], (44100, "PCM_16", "wav")),
+        # a Squeezebox set to WAV would play its header as audio
+        ([(44100, 16), (48000, 24)], "wav raw", ["wav", "flac"], (48000, "PCM_24", "flac")),
     ],
-    ids=["mp3", "flac", "alac", "ogg", "wav"],
+    ids=["mp3", "flac", "alac", "ogg", "wav", "raw_wav"],
 )
 async def test_test_signal_has_a_format_the_player_takes(
     mass: MusicAssistant,
@@ -1263,7 +1265,8 @@ async def test_test_signal_has_a_format_the_player_takes(
         get_supported_sample_rates=lambda asked=None: (
             [(44100, 16)] if asked == ContentType.WAV else supported
         ),
-        output_codec=ContentType.try_parse(codec),
+        output_codec=ContentType.try_parse(codec.partition(" ")[0]),
+        reads_wav_header=not codec.endswith("raw"),
         playable_formats=[SimpleNamespace(codec=ContentType.try_parse(name)) for name in playable],
     )
     formats: list[tuple[int, str, str]] = []

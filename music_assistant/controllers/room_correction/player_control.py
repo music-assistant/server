@@ -428,8 +428,10 @@ class PlayerControl(SessionBase):
 
 def _signal_codec(protocol: PlayerProtocol) -> ContentType:
     """Return the codec of the protocol's playback quality, or one it plays that a signal can be."""
-    if (codec := protocol.output_codec) in SIGNAL_CODECS:
+    # a player that is told the PCM format over its own protocol plays a WAV header as noise
+    codecs = [c for c in SIGNAL_CODECS if c != ContentType.WAV or protocol.reads_wav_header]
+    if (codec := protocol.output_codec) in codecs:
         return codec
     # a provider that takes PCM from the server, such as AirPlay, decodes the signal itself
     playable = (playable_format.codec for playable_format in protocol.playable_formats)
-    return next((codec for codec in playable if codec in SIGNAL_CODECS), ContentType.FLAC)
+    return next((codec for codec in playable if codec in codecs), ContentType.FLAC)
