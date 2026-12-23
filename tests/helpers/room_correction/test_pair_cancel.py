@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import scipy.signal as sig
+from music_assistant_models.room_correction import RoomCorrectionVariant
 
+from music_assistant.controllers.room_correction.engine import DesignOptions, RoomCorrectionEngine
 from music_assistant.helpers.room_correction.fir import design_fir, design_firs
 from music_assistant.helpers.room_correction.models import (
     FREQ_HZ,
+    UI_DECIMATION,
     RoomChannel,
     RoomResult,
 )
@@ -22,6 +26,10 @@ from music_assistant.helpers.room_correction.pair_cancel import (
 from music_assistant.helpers.room_correction.peq import fit_peq
 from music_assistant.helpers.room_correction.target import TargetCurve, biquad_db
 
+PARAMETRIC = RoomCorrectionVariant.PARAMETRIC
+DETAILED = RoomCorrectionVariant.DETAILED
+BASS_TIMING = RoomCorrectionVariant.BASS_TIMING
+FULL_TIMING = RoomCorrectionVariant.FULL_TIMING
 FS = 48000
 SPOTS = 4
 ONSET = 480
@@ -223,3 +231,96 @@ def test_cross_feed_change_is_a_cut_at_the_mode_only() -> None:
     for ch in PAIR:
         assert np.interp(MODE_HZ, FREQ_HZ, change[ch]) < -10
         assert abs(np.interp(1000.0, FREQ_HZ, change[ch])) < 0.1
+
+
+def test_fully_cancelled_mode_is_not_cut_by_the_rest_of_the_correction() -> None:
+    """With the mode cancelled and no cut left, the corrected sum shows no dip at the mode."""
+    room, played = _pair_room(0.2)
+    assert [d.cut[ch][2] for d in cancellable_modes(room, room_modes(room)) for ch in d.cut] == [
+        0.0,
+        0.0,
+    ]
+    engine = RoomCorrectionEngine()
+    state = engine._result(room, "native", []).state
+    options = DesignOptions(full_range=True, pair_cancel=True)
+    design = engine.design_versions(state, [DETAILED], TargetCurve(), options)[DETAILED]
+    assert design.fir is not None
+    assert design.cross_feed is not None
+    correction = design.fir.taps[:, 0]
+    fed = sig.fftconvolve(correction, design.cross_feed.taps[:, 3])
+    freqs = np.linspace(MODE_HZ - 40, MODE_HZ + 40, 161)
+    power = np.zeros(len(freqs))
+    for spot in range(SPOTS):
+        direct = sig.fftconvolve(correction, played["FL"][spot])
+        both = direct + sig.fftconvolve(fed, played["FR"][spot])[: len(direct)]
+        power += _power(both, freqs)
+    level_db = 10 * np.log10(np.convolve(power, np.ones(9) / 9, mode="same"))
+    around = (np.abs(freqs - MODE_HZ) > 15) & (np.abs(freqs - MODE_HZ) < 36)
+    assert level_db[np.argmin(np.abs(freqs - MODE_HZ))] > np.median(level_db[around]) - 2
+
+
+def test_predicted_response_shows_what_the_cross_feed_does_at_the_mode() -> None:
+    """The response pair cancel predicts at the mode is the one the spots hear, against detailed."""
+    room, played = _pair_room(1.0)
+    engine = RoomCorrectionEngine()
+    state = engine._result(room, "native", []).state
+    pair = engine.design_versions(
+        state, [DETAILED], TargetCurve(), DesignOptions(pair_cancel=True)
+    )[DETAILED]
+    plain = engine.design_versions(state, [DETAILED], TargetCurve(), DesignOptions())[DETAILED]
+    assert pair.fir is not None
+    assert pair.cross_feed is not None
+    assert plain.fir is not None
+    freqs = np.linspace(MODE_HZ * 2 ** (-1 / 12), MODE_HZ * 2 ** (1 / 12), 41)
+    at_mode = int(np.argmin(np.abs(FREQ_HZ[::UI_DECIMATION] - MODE_HZ)))
+    for col, (src, oth, cross_col) in enumerate((("FL", "FR", 3), ("FR", "FL", 2))):
+        correction = pair.fir.taps[:, col].astype(np.float64)
+        fed = sig.fftconvolve(correction, pair.cross_feed.taps[:, cross_col])
+        heard = plain_heard = 0.0
+        for spot in range(SPOTS):
+            direct = sig.fftconvolve(correction, played[src][spot])
+            both = direct + sig.fftconvolve(fed, played[oth][spot])[: len(direct)]
+            heard += float(np.mean(_power(both, freqs)))
+            alone = sig.fftconvolve(plain.fir.taps[:, col].astype(np.float64), played[src][spot])
+            plain_heard += float(np.mean(_power(alone, freqs)))
+
+        predicted = pair.after_db[src][at_mode] - plain.after_db[src][at_mode]
+        assert predicted == pytest.approx(10 * np.log10(heard / plain_heard), abs=2.5)
+
+
+@pytest.mark.parametrize("pair_cancel", [False, True])
+def test_one_variant_redesigned_for_the_default_target_matches_the_result(
+    pair_cancel: bool,
+) -> None:
+    """Designing one variant again from the kept room state gives what the full design gave."""
+    room, _ = _pair_room(1.0)
+    engine = RoomCorrectionEngine()
+    result = engine._result(room, "native", [])
+    options = DesignOptions(pair_cancel=pair_cancel)
+    full = (
+        engine.design_versions(
+            result.state, [PARAMETRIC, DETAILED, BASS_TIMING, FULL_TIMING], TargetCurve(), options
+        )
+        if pair_cancel
+        else result.designs
+    )
+
+    for variant in (PARAMETRIC, DETAILED, BASS_TIMING, FULL_TIMING):
+        alone = engine.design_versions(result.state, [variant], TargetCurve(), options)[variant]
+        if variant == PARAMETRIC:
+            assert alone.peq_bands == full[PARAMETRIC].peq_bands
+            continue
+        fir, full_fir = alone.fir, full[variant].fir
+        assert fir is not None
+        assert full_fir is not None
+        np.testing.assert_array_equal(fir.taps, full_fir.taps)
+
+
+def test_ringing_list_shows_a_mode_both_speakers_share_once() -> None:
+    """The mode both speakers ring at is one entry that names both speakers."""
+    room, _ = _pair_room(1.0)
+
+    ringing = RoomCorrectionEngine()._result(room, "native", []).data.ringing
+
+    (at_mode,) = [entry for entry in ringing if abs(entry.freq_hz - MODE_HZ) <= 2]
+    assert sorted(at_mode.channels) == ["FL", "FR"]

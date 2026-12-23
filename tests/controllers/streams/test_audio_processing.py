@@ -71,6 +71,7 @@ from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimi
 from music_assistant.helpers import dsp
 from music_assistant.helpers.dsp import (
     ComplexFilter,
+    RoomCorrectionPreview,
     RoomCorrectionStage,
     filter_to_ffmpeg_params,
     room_correction_params,
@@ -2313,6 +2314,102 @@ def test_a_bypassed_player_streams_without_its_dsp_and_room_correction() -> None
     assert bypassed.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
     assert restored.output_details.dsp.room_correction_name == "Sofa"
     assert restored.output_details.dsp.filters == ROOM_CORRECTION_FILTERS
+
+
+def test_a_preview_plays_in_place_of_the_stored_room_correction() -> None:
+    """A preview replaces the stored profile ahead of the DSP filters, and names no profile."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    preview_stage = RoomCorrectionStage("/rc/preview.wav", 48000, 2)
+
+    audio.set_room_correction_preview("player-1", RoomCorrectionPreview(preview_stage, -1.5))
+    previewing = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    audio.set_room_correction_preview("player-1", None)
+    restored = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert previewing.filter_params == [
+        *room_correction_params(preview_stage, pcm_format),
+        "volume=-1.5dB",
+        *_dsp_params(ROOM_CORRECTION_FILTERS, pcm_format),
+    ]
+    assert previewing.output_details.dsp.room_correction_name is None
+    assert restored.output_details.dsp.room_correction_name == "Sofa"
+
+
+def test_a_preview_without_correction_plays_at_its_gain_through_the_limiter() -> None:
+    """The version without correction is level matched and limited as every other version is."""
+    mass = _room_correction_mass(playing=False, dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    audio.set_room_correction_preview("player-1", RoomCorrectionPreview(None, -3.0))
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert plan.filter_params == [
+        "volume=-3.0dB",
+        *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
+    ]
+    assert plan.output_details.dsp == AudioDSPDetails(
+        state=DSPState.ENABLED, filters=[ROOM_CORRECTION_LIMITER]
+    )
+
+
+@pytest.mark.parametrize(
+    ("playing", "preview", "bit_perfect"),
+    [
+        (False, None, True),
+        (True, None, False),
+        (False, RoomCorrectionPreview(ROOM_CORRECTION_STAGE), False),
+        (False, RoomCorrectionPreview(None, -3.0), False),
+        (False, RoomCorrectionPreview(None, 0.0), True),
+    ],
+    ids=["none", "profile", "preview", "preview_gain_only", "preview_changes_nothing"],
+)
+def test_an_output_that_plays_room_correction_is_not_bit_perfect(
+    playing: bool, preview: RoomCorrectionPreview | None, bit_perfect: bool
+) -> None:
+    """With a DSP that is on but changes nothing, only what a correction or preview alters counts."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass(playing=playing, filters=[])))
+    source_format = codec_audio_format(ContentType.FLAC, 48000, 24)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    audio.set_room_correction_preview("player-1", preview)
+    manager, _mass, _queue_data, streamdetails, _lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = source_format
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=pcm_format,
+        pcm_format=pcm_format,
+        normalization=None,
+        playback_speed=1.0,
+    )
+
+    manager.update_output(
+        "player-1",
+        audio.get_player_output_plan("player-1", pcm_format, source_format),
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
+
+
+def test_a_preview_without_correction_stays_out_where_the_corrections_cannot_play() -> None:
+    """A mono stream plays the stereo versions unchanged, so the one without correction too."""
+    mass = _room_correction_mass(playing=False, dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    mono_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=1)
+
+    audio.set_room_correction_preview(
+        "player-1", RoomCorrectionPreview(None, -3.0, stereo_only=True)
+    )
+    plan = audio.get_player_output_plan("player-1", mono_format, mono_format)
+
+    assert plan.filter_params == []
+    assert plan.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
 
 
 @pytest.mark.asyncio

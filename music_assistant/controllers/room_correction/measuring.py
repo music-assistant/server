@@ -261,7 +261,7 @@ class Measuring(PlayerControl):
             self._record_spot(self.next_spot, RoomCorrectionSpotStatus.DROPPED, [])
         self.issues = []
         self._advance()
-        self._set_state(SessionState.SPOT_DONE)
+        self._spot_done()
 
     def continue_anyway(self) -> None:
         """
@@ -279,7 +279,7 @@ class Measuring(PlayerControl):
         entry = next(item for item in self.spots if item.index == self.next_spot)
         self._record_spot(entry.index, RoomCorrectionSpotStatus.FAILED, entry.issues)
         self._advance()
-        self._set_state(SessionState.SPOT_DONE)
+        self._spot_done()
 
     async def cancel(self, resume_music: bool = True) -> None:
         """
@@ -287,13 +287,12 @@ class Measuring(PlayerControl):
 
         :param resume_music: Also resume the music that measuring stopped.
         """
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-            await asyncio.wait([self._task])
-        self._stop_analyses()
-        if self._ticker is not None:
-            self._ticker.cancel()
-        await self._end_measuring(resume_music)
+        try:
+            await self._stop(resume_music)
+        except Exception:
+            # no command reaches the session any more, so it ends and lets the microphone go
+            await super().cancel()
+            raise
         await super().cancel()
 
     @property
@@ -346,6 +345,10 @@ class Measuring(PlayerControl):
         """
         if self._task is not None and not self._task.done():
             raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
+        # cleared before the step runs, which may set one of its own and still end normally
+        if self.error is not None:
+            self.error = None
+            self._notify()
         self._task = self.mass.create_task(self._run_step(step))
 
     async def _run_step(self, step: Callable[[], Coroutine[Any, Any, None]]) -> None:
@@ -353,9 +356,6 @@ class Measuring(PlayerControl):
         self._take_over_anew()
         try:
             await step()
-            if self.error is not None:
-                self.error = None
-                self._notify()
         except StepError as err:
             self.error = err.code
             self._advance()
@@ -376,6 +376,20 @@ class Measuring(PlayerControl):
         self.error = ErrorCode.ANALYSIS_FAILED
         self._set_state(SessionState.FAILED)
         await self._end_capture({"type": "error", "code": self.error})
+
+    async def _stop(self, resume_music: bool) -> None:
+        """
+        Stop whatever runs and put the player back as it was.
+
+        :param resume_music: Also resume the music that measuring stopped.
+        """
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            await asyncio.wait([self._task])
+        self._stop_analyses()
+        if self._ticker is not None:
+            self._ticker.cancel()
+        await self._end_measuring(resume_music)
 
     async def _run_phone_check(self) -> None:
         """Run the quiet check and the level step, then render the sweep schedule."""
@@ -512,6 +526,10 @@ class Measuring(PlayerControl):
             self.mass.create_task(self._analyze_spot(index, recording, schedule, earlier))
         )
         self._advance()
+        self._spot_done()
+
+    def _spot_done(self) -> None:
+        """Wait for the next spot to be measured."""
         self._set_state(SessionState.SPOT_DONE)
 
     async def _analyze_spot(
