@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from aiohttp.web import Request, Response
+from async_upnp_client.client import default_on_post_receive_service_spec
 from async_upnp_client.const import HttpRequest
 from async_upnp_client.event_handler import UpnpEventHandler, UpnpNotifyServer
 
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 
 def standardize_state_variables(response: HttpResponse) -> HttpResponse:
     """Return a service description with the state variables of ohNet under their UPnP names."""
+    # a custom hook replaces the library's own, which strips the trailing NUL some devices send
+    response = default_on_post_receive_service_spec(response)
     body = re.sub(
         r"\bA_ARG_TYPE_\w+",
         lambda match: OHNET_STATE_VARIABLES.get(match[0], match[0]),

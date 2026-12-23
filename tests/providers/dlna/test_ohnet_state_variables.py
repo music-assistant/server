@@ -11,6 +11,7 @@ from async_upnp_client.const import HttpRequest, HttpResponse
 from music_assistant_models.enums import PlaybackState
 
 from music_assistant.providers.dlna import provider as provider_module
+from music_assistant.providers.dlna.helpers import standardize_state_variables
 from music_assistant.providers.dlna.player import DLNAPlayer
 from music_assistant.providers.dlna.provider import DLNAPlayerProvider
 from tests.common import MockProvider
@@ -139,3 +140,12 @@ async def test_evented_state(linn: DLNAPlayer) -> None:
     await linn.set_dynamic_attributes()
 
     assert linn.playback_state == PlaybackState.PAUSED
+
+
+def test_trailing_nul_is_stripped() -> None:
+    """A service description that ends in a NUL, as some renderers send it, stays parsable."""
+    description = _service_description("RenderingControl")
+
+    response = standardize_state_variables(HttpResponse(200, {}, description + "\0"))
+
+    assert response.body == description
