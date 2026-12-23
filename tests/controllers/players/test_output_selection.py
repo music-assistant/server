@@ -9,7 +9,8 @@ from music_assistant_models.enums import IdentifierType, PlayerFeature, Protocol
 
 from music_assistant.constants import CONF_PREFERRED_OUTPUT_PROTOCOL
 from music_assistant.controllers.players import PlayerController
-from tests.common import MockProvider, attach_mock, mock_player_mass
+from music_assistant.models.player import Player
+from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
 
 DEVICE = {IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"}
 
@@ -160,6 +161,55 @@ class TestSelectBestOutputProtocol:
             if output.output_protocol_id == "airplay_AABBCCDDEEFF"
         )
         assert airplay_output.available is False
+
+
+class TestGetFreshStartProtocol:
+    """Tests for the protocol a player would start to play through."""
+
+    @staticmethod
+    def _player_with_two_outputs(
+        controller: PlayerController, mass: MagicMock
+    ) -> tuple[Player, MockProtocol, MockProtocol]:
+        """Return an idle player that has only audio protocols, and its AirPlay and DLNA ones."""
+        player, airplay = attach_mock(
+            MockProvider("airplay", mass=mass), "airplay_1", role=ProtocolRole.AUDIO
+        )
+        _, dlna = attach_mock(
+            MockProvider("dlna", mass=mass), "dlna_1", role=ProtocolRole.AUDIO, player=player
+        )
+        assert controller.get_player(player.player_id) is player
+        return player, airplay, dlna
+
+    def test_idle_player_with_only_audio_protocols_has_one(self) -> None:
+        """An idle player without a protocol of its own names the output it would pick."""
+        controller, mass, preferred = _controller()
+        player, _, dlna = self._player_with_two_outputs(controller, mass)
+        preferred[player.player_id] = "dlna_1"
+
+        assert player.resolve_output_protocol() is None
+        assert controller.get_fresh_start_protocol(player) is dlna
+
+    def test_changed_preference_counts_over_the_output_played_on_last(self) -> None:
+        """The output the user chose since is the one a fresh start plays through."""
+        controller, mass, preferred = _controller()
+        player, airplay, dlna = self._player_with_two_outputs(controller, mass)
+        player.set_active_output_protocol("airplay_1")
+        player.set_active_output_protocol(None)
+        preferred[player.player_id] = "dlna_1"
+
+        assert controller.get_playback_protocol(player) is airplay
+        assert controller.get_fresh_start_protocol(player) is dlna
+
+    def test_device_that_is_away_keeps_the_output_known_last(self) -> None:
+        """A player nothing can be played to right now names the output it played on last."""
+        controller, mass, _ = _controller()
+        player, airplay, dlna = self._player_with_two_outputs(controller, mass)
+        airplay._attr_available = dlna._attr_available = False
+
+        assert controller.get_fresh_start_protocol(player) is None
+        player.set_active_output_protocol("dlna_1")
+        player.set_active_output_protocol(None)
+        assert controller.get_fresh_start_protocol(player) is dlna
 
 
 class TestGetControlTarget:

@@ -228,7 +228,7 @@ class RoomCorrectionController(CoreController):
             raise PlayerUnavailableError(f"Player {player_id} is not available")
         if mode not in SPOTS_MAX:
             raise InvalidDataError(f"Invalid mode: {mode}")
-        protocol = player.resolve_output_protocol()
+        protocol = self.mass.players.get_fresh_start_protocol(player)
         stereo = (
             protocol is None
             or self.mass.streams.audio.get_output_channels(protocol, protocol.protocol_id)

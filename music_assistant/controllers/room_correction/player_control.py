@@ -139,7 +139,7 @@ class PlayerControl(SessionBase):
         path = os.path.join(self.session_dir, PLAYING_SIGNAL_FILENAME)
         audio = np.concatenate([lead_in, test_signal.audio])
         player = self.mass.players.get_player(self.player_id)
-        protocol = player.resolve_output_protocol() if player else None
+        protocol = self.mass.players.get_fresh_start_protocol(player) if player else None
         sample_rate, bit_depth, codec = _signal_format(protocol, test_signal.sample_rate)
         if sample_rate != test_signal.sample_rate:
             audio = await asyncio.to_thread(

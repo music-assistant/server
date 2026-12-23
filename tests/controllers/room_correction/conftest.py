@@ -32,6 +32,7 @@ def player() -> PlayerDouble:
         display_name="Living room",
         type=PlayerType.PLAYER,
         resolve_output_protocol=lambda: None,
+        fresh_start_protocol=None,
         attached_protocols={},
         offline_by_power_control=False,
         power_control=PLAYER_CONTROL_NATIVE,
@@ -86,6 +87,10 @@ async def controller(
         lambda player_id, *args, **kwargs: (
             player if player_id == PLAYER_ID else real_get_player(player_id, *args, **kwargs)
         ),
+    )
+    # the player is idle, so only this lookup knows the output it will play through
+    monkeypatch.setattr(
+        mass.players, "get_fresh_start_protocol", lambda player: player.fresh_start_protocol
     )
     monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
     monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock())

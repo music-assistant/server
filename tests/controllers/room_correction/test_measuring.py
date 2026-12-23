@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -177,13 +177,13 @@ async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whol
     monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))
     session = await start_session(controller)
     for requires_content_length in (True, False):
-        player.resolve_output_protocol = lambda needed=requires_content_length: SimpleNamespace(
+        player.fresh_start_protocol = SimpleNamespace(
             protocol_id="protocol-1",
             get_supported_sample_rates=lambda _codec: [(48000, 24)],
             output_codec=ContentType.FLAC,
             reads_wav_header=True,
             playable_formats=[],
-            requires_content_length=needed,
+            requires_content_length=requires_content_length,
         )
         await measure_step(session)
 
@@ -492,6 +492,24 @@ async def test_mono_measures_a_stereo_player_as_one_speaker(
     data = await controller.start_session(PLAYER_ID, mono=mono)
 
     assert data.channels == channels
+
+
+async def test_speaker_set_to_one_channel_is_measured_as_one_speaker(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The output channels set for the output an idle player will play through count."""
+    output = SimpleNamespace(protocol_id="protocol-1")
+    player.fresh_start_protocol = output
+    channels = Mock(return_value="left")
+    monkeypatch.setattr(mass.streams.audio, "get_output_channels", channels)
+
+    data = await controller.start_session(PLAYER_ID)
+
+    assert data.channels == ["ALL"]
+    channels.assert_called_with(output, "protocol-1")
 
 
 async def test_room_session_guides_through_room_spots(
@@ -1376,7 +1394,7 @@ async def test_test_signal_has_a_format_the_player_takes(
 ) -> None:
     """A player gets the signal at a rate and depth it supports, in a codec it is set to or plays."""
     session = await start_session(controller)
-    player.resolve_output_protocol = lambda: SimpleNamespace(
+    player.fresh_start_protocol = SimpleNamespace(
         protocol_id="protocol-1",
         get_supported_sample_rates=lambda asked=None: (
             [(44100, 16)] if asked == ContentType.WAV else supported
