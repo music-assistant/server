@@ -311,7 +311,7 @@ Each speaker's correction aims for the target at that speaker's own level, so a 
 
 In a `seat` session that measures `FL` and `FR`, every version except `off` cuts the louder speaker by the level difference the correction leaves: the difference between the two speakers' target levels (the confidence-weighted level from 300 Hz to 3 kHz, or to 1 kHz for a phone, that the target is moved to). The quieter speaker is never boosted. `parametric` carries the cut as the preamp of that speaker (`per_channel_preamp`), the FIR versions in their taps, and pair cancel keeps it. A `room` session has no one seat to center on, so each speaker keeps its own level there.
 
-In a `seat` session every version except `off` also holds the speaker that arrives first back by the arrival difference, rounded to whole samples, when that difference is from 0.1 ms to 3 ms. A larger difference is taken as a measuring error. The delay is added to the taps before any pair cancel feed and is not part of the exports.
+In a `seat` session every version except `off` also holds the speaker that arrives first back by the arrival difference, rounded to whole samples, when that difference is from 0.1 ms to 3 ms. A larger difference is taken as a measuring error. The delay is added to the taps before any pair cancel feed, so `correction.wav` includes it. The Equalizer APO export leaves it out.
 
 The result's `centering` field reports what was found, `null` unless the session measured just `FL` and `FR`:
 
