@@ -36,6 +36,9 @@ RANGE_FLOOR_HZ = 25.0
 RANGE_DROP_DB = 6.0
 # A roll-off stays down, a notch from a reflection recovers within an octave.
 RANGE_DROP_SPAN_OCT = 1.0
+# Phones read the treble up to 18 dB too loud, next to which everything below looks like a
+# roll-off. So the search leaves the treble out, unless the speaker is down already at its start.
+RANGE_SEARCH_TOP_HZ = 2000.0
 # Smoothing for the fit: 1/6 octave up to 300 Hz, widening to 1/2 octave from 1 kHz.
 FIT_SMOOTH_HZ = (300.0, 1000.0)
 FIT_SMOOTH_OCT = (1 / 6, 1 / 2)
@@ -259,9 +262,8 @@ def desired_corrections(
     The target is offset to the confidence-weighted mean of 300 Hz-3 kHz (300 Hz-1 kHz when it
     follows the treble trend). A following target takes the slope all channels share from 400 Hz
     to 4 kHz, limited to -1.5 to 0 dB per octave, once the room has 3 or more spots. The low
-    limit walks down from an octave under the top of the range until the response stays more
-    than 6 dB under the decade above it for an octave, floor 25 Hz. A response without such a
-    roll-off is corrected from 25 Hz, which `low_limit_found` tells. The bass and treble of
+    limit is where the speaker rolls off, at least 25 Hz. A response without a roll-off is
+    corrected from 25 Hz, which `low_limit_found` tells. The bass and treble of
     `target` come on top as shelves, outside the limits and the trusted range. A bass boost stops at the low limit, and there is none where the speaker
     processes its own bass or its low limit lies above the bass shelf.
 
@@ -454,19 +456,34 @@ def _low_limit(measured: FloatArray, freq_hz: FloatArray, range_hi_hz: float) ->
 
     :param measured: The smoothed response in dB.
     :param freq_hz: The frequencies of `measured`.
-    :param range_hi_hz: Top of the corrected range, the search starts an octave below it.
+    :param range_hi_hz: Top of the corrected range.
     """
     top = min(range_hi_hz, float(freq_hz[-1]))
-    # a small speaker stops playing far above the bass, so the search starts at the top
-    i_lo = int(np.searchsorted(freq_hz, top / 2))
-    while i_lo > 0:
+    search_top = min(top, RANGE_SEARCH_TOP_HZ)
+    i_lo = _roll_off_index(measured, freq_hz, search_top)
+    if i_lo is not None and freq_hz[i_lo] >= search_top / 2:
+        # the speaker stops playing at the start of the search or above it
+        i_lo = _roll_off_index(measured, freq_hz, top) or i_lo
+    if i_lo is None:
+        return RANGE_FLOOR_HZ, False
+    return max(float(freq_hz[i_lo]), RANGE_FLOOR_HZ), True
+
+
+def _roll_off_index(measured: FloatArray, freq_hz: FloatArray, top_hz: float) -> int | None:
+    """
+    Return the index where the response rolls off, None when it does not.
+
+    :param measured: The smoothed response in dB.
+    :param freq_hz: The frequencies of `measured`.
+    :param top_hz: The highest frequency looked at, the search starts an octave below it.
+    """
+    for i_lo in range(int(np.searchsorted(freq_hz, top_hz / 2)), 0, -1):
         here = freq_hz[i_lo]
-        played = measured[(freq_hz >= here) & (freq_hz <= min(here * RANGE_REF_SPAN, top))]
+        played = measured[(freq_hz >= here) & (freq_hz <= min(here * RANGE_REF_SPAN, top_hz))]
         span = (freq_hz >= freq_hz[i_lo - 1] * 2**-RANGE_DROP_SPAN_OCT) & (freq_hz < here)
         if (measured[span] < np.mean(played) - RANGE_DROP_DB).all():
-            return max(float(here), RANGE_FLOOR_HZ), True
-        i_lo -= 1
-    return RANGE_FLOOR_HZ, False
+            return i_lo
+    return None
 
 
 def _octave_mean_db(db: FloatArray, width_oct: float, freq_hz: FloatArray) -> FloatArray:
