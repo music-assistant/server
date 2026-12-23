@@ -30,10 +30,12 @@ from tests.controllers.room_correction.common import (
     OFF,
     PARAMETRIC,
     PLAYER_ID,
+    FakeCapture,
     FakeEngine,
     PlayerDouble,
     add_second_player,
     correction_taps,
+    measure_step,
     measure_to_result,
     next_event,
     sound_setting,
@@ -381,6 +383,56 @@ async def test_unsaved_result_refuses_an_edit_until_saved_or_discarded(
 
     with pytest.raises(InvalidCommand, match=ERROR_MESSAGES[ErrorCode.UNSAVED_RESULT]):
         await controller.edit_profile(saved.profile_id)
+
+
+async def test_edit_is_refused_while_the_player_measures(
+    controller: RoomCorrectionController,
+) -> None:
+    """Opening a profile of the player leaves the measurement that runs alone."""
+    past = await start_session(controller)
+    await measure_to_result(past)
+    saved = await controller.save_profile(past.session_id, PARAMETRIC, "Sofa")
+    capture = FakeCapture()
+    measuring = await start_session(controller, capture)
+    await measure_step(measuring)
+    capture.block.clear()
+    capture.recording.clear()
+    measuring.measure()
+    await capture.recording.wait()
+
+    with pytest.raises(InvalidCommand, match=ERROR_MESSAGES[ErrorCode.INVALID_STATE]):
+        await controller.edit_profile(saved.profile_id)
+    capture.block.set()
+    assert measuring._task is not None
+    await asyncio.wait([measuring._task])
+    await asyncio.wait(list(measuring._analyses))
+
+    assert list(controller.sessions) == [measuring.session_id]
+    assert measuring.spots[0].status == "ok"
+
+
+@pytest.mark.parametrize("same_profile", [False, True])
+async def test_opening_another_edit_ends_the_one_the_player_has(
+    controller: RoomCorrectionController, same_profile: bool
+) -> None:
+    """A player has one edit at a time, and the changes of the first one are not kept."""
+    saved = []
+    for name in ("Sofa", "Couch"):
+        session = await start_session(controller)
+        await measure_to_result(session)
+        saved.append(await controller.save_profile(session.session_id, PARAMETRIC, name))
+    first = controller.sessions[(await controller.edit_profile(saved[0].profile_id)).session_id]
+    await controller.design(first.session_id, sound=sound_setting(bass_db=-3.0))
+
+    second = await controller.edit_profile(saved[0 if same_profile else 1].profile_id)
+
+    assert (first.state, first.error) == (SessionState.CANCELLED, ErrorCode.REPLACED)
+    assert list(controller.sessions) == [second.session_id]
+    assert second.result is not None
+    assert second.result.design.sound.bass_db == 0.0
+    assert {profile.profile_id for profile in controller.list_profiles(PLAYER_ID)} == {
+        profile.profile_id for profile in saved
+    }
 
 
 async def test_profile_stored_with_an_unknown_option_opens_with_the_others(
