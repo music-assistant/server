@@ -772,7 +772,8 @@ class StreamsController(CoreController):
         """
         Resolve the stream URL for the given PlayerMedia.
 
-        :param player_id: The (protocol) player ID requesting the stream.
+        :param player_id: The (protocol) player ID requesting the stream, or the ID of a queue,
+            which stands for the own protocol of its player.
         :param media: The PlayerMedia object for which to resolve the stream URL.
         :param queue_index: Address the queue item by this queue position instead of its id,
             for a player that plays out of a cached copy of the queue: the URL then plays

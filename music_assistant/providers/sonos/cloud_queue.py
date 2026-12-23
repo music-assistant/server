@@ -289,12 +289,7 @@ class SonosCloudQueue:
         return item
 
     def _speaker_for(self, path_id: str, tag: str | None) -> SonosPlayer | None:
-        """
-        Return the speaker a cloud queue path is served for.
-
-        For a path with a tag that is the speaker that holds the tag now, whichever queue the
-        path names; for a path without one, the speaker whose id it names.
-        """
+        """Return the speaker that holds the tag of a path, or that a path without a tag names."""
         return next(
             (
                 speaker
