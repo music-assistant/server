@@ -1002,36 +1002,34 @@ class TracksController(MediaControllerBase[Track]):
 
         A file is only detached when its recording id no longer matches the one of its library
         track and that of another file still does, so that the library sync adds it again as a
-        track of its own.
+        track of its own. When no file has the recording id of the track anymore, the track
+        takes on the one of this file instead.
 
         :param sync_details: The sync snapshot of the library track the file is mapped to.
         :param prov_track: The track as the provider now reports the file.
         :return: True if the file was detached.
         """
-        own_keys = {(x.provider_instance, x.item_id) for x in prov_track.provider_mappings}
-        shared_keys = {
-            (x.provider_instance, x.item_id) for x in sync_details.provider_mappings
-        } & own_keys
-        kept_mappings = [
-            x
-            for x in sync_details.provider_mappings
-            if (x.provider_instance, x.item_id) not in shared_keys
+        # accounts on the same server see the same file, so the instance does not tell files apart
+        own_files = {(x.provider_domain, x.item_id) for x in prov_track.provider_mappings}
+        shared_mappings = [
+            x for x in sync_details.provider_mappings if (x.provider_domain, x.item_id) in own_files
         ]
+        kept_mappings = [x for x in sync_details.provider_mappings if x not in shared_mappings]
         # a streaming match is no file of its own: a lone file stays with it
         kept_files = [x for x in kept_mappings if self._serves_own_files(x.provider_instance)]
-        if not shared_keys or not kept_files:
+        if not shared_mappings or not kept_files:
             return False
         prov_recordings = self._recording_ids(prov_track)
         if not prov_recordings or not sync_details.recording_ids:
             return False
         if prov_recordings & sync_details.recording_ids:
             return False
-        if not all(self._serves_own_files(instance) for instance, _ in shared_keys):
+        if not all(self._serves_own_files(x.provider_instance) for x in shared_mappings):
             return False
         # read the kept files before anything is removed: if that fails, the file stays on its
         # track and the next sync tries again
         kept_tracks: list[Track] = []
-        for mapping in kept_files:
+        for mapping in {(x.provider_domain, x.item_id): x for x in kept_files}.values():
             with suppress(MediaNotFoundError):
                 kept_tracks.append(
                     await self.get_provider_item(
@@ -1042,17 +1040,26 @@ class TracksController(MediaControllerBase[Track]):
                         strict_provider_instance=True,
                     )
                 )
-        # copies that all got a new recording id stay together
         if not any(self._recording_ids(x) & sync_details.recording_ids for x in kept_tracks):
+            # no file has the track's recording id anymore: the track takes on the one of this
+            # file, so that copies with the same new id stay together and others are split off
+            library_track = await self.get_library_item(sync_details.item_id)
+            await self.set_external_ids(
+                sync_details.item_id,
+                {x for x in library_track.external_ids if x[0] != ExternalID.MB_RECORDING}
+                | {(ExternalID.MB_RECORDING, x) for x in prov_recordings},
+            )
             return False
-        for instance, file_id in shared_keys:
+        for mapping in shared_mappings:
             self.logger.debug(
                 "Detaching %s/%s from track %s: its recording id changed",
-                instance,
-                file_id,
+                mapping.provider_instance,
+                mapping.item_id,
                 sync_details.item_id,
             )
-            await self.remove_provider_mapping(sync_details.item_id, instance, file_id)
+            await self.remove_provider_mapping(
+                sync_details.item_id, mapping.provider_instance, mapping.item_id
+            )
         # the track is still on the detached file's album, or at its position on a shared one:
         # with only files left, link it again to just their albums
         if len(kept_files) == len(kept_mappings):

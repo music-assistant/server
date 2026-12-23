@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 INSTANCE = "opensubsonic--test"
 RECORDING_A = "0c1d2e3f-4a5b-4c6d-9e8f-7a6b5c4d3e22"
 RECORDING_B = "9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c33"
+RECORDING_C = "5b6c7d8e-1f2a-4b3c-9d4e-6f7a8b9c0d44"
 
 
 class _FilesStub(MusicProvider):
@@ -53,6 +54,7 @@ class _FilesStub(MusicProvider):
         self._streaming = streaming
         self.files: dict[str, Track] = {}
         self.get_track_error: Exception | None = None
+        self.get_track_calls = 0
         super().__init__(mass, manifest, config)
         self.available = True
 
@@ -73,33 +75,44 @@ class _FilesStub(MusicProvider):
 
     async def get_track(self, prov_track_id: str) -> Track:
         """Return the track the provider holds for the file."""
+        self.get_track_calls += 1
         if self.get_track_error:
             raise self.get_track_error
         return self.files[prov_track_id]
 
+    async def get_album(self, prov_album_id: str) -> Album:
+        """Return the album the provider holds for its files."""
+        return next(
+            x.album
+            for x in self.files.values()
+            if isinstance(x.album, Album) and x.album.item_id == prov_album_id
+        )
 
-def _prov_mapping(item_id: str) -> ProviderMapping:
+
+def _prov_mapping(item_id: str, instance: str = INSTANCE) -> ProviderMapping:
     """Return a mapping on the stub provider."""
     return ProviderMapping(
-        item_id=item_id, provider_domain="opensubsonic", provider_instance=INSTANCE
+        item_id=item_id, provider_domain="opensubsonic", provider_instance=instance
     )
 
 
-def _file_track(number: int, recording_id: str | None, album_id: str = "album") -> Track:
+def _file_track(
+    number: int, recording_id: str | None, album_id: str = "album", instance: str = INSTANCE
+) -> Track:
     """Return the track of a provider file of the given album, with the given recording id."""
     artist = ItemMapping(
-        media_type=MediaType.ARTIST, item_id="artist", provider=INSTANCE, name="Some Band"
+        media_type=MediaType.ARTIST, item_id="artist", provider=instance, name="Some Band"
     )
     album = Album(
         item_id=album_id,
-        provider=INSTANCE,
+        provider=instance,
         name=f"Some {album_id}",
         artists=UniqueList([artist]),
-        provider_mappings={_prov_mapping(album_id)},
+        provider_mappings={_prov_mapping(album_id, instance)},
     )
     return Track(
         item_id=f"file-{number}",
-        provider=INSTANCE,
+        provider=instance,
         name=f"Song {number}",
         duration=200 + number,
         disc_number=1,
@@ -107,21 +120,24 @@ def _file_track(number: int, recording_id: str | None, album_id: str = "album") 
         artists=UniqueList([artist]),
         album=album,
         external_ids={(ExternalID.MB_RECORDING, recording_id)} if recording_id else set(),
-        provider_mappings={_prov_mapping(f"file-{number}")},
+        provider_mappings={_prov_mapping(f"file-{number}", instance)},
     )
 
 
 async def _sync(
-    mass: MusicAssistant, files: dict[int, str | None], albums: dict[int, str] | None = None
+    mass: MusicAssistant,
+    files: dict[int, str | None],
+    albums: dict[int, str] | None = None,
+    instance: str = INSTANCE,
 ) -> None:
     """Run a track sync of the stub provider, with its library holding the given files."""
-    stub = mass.get_provider(INSTANCE, return_unavailable=True)
+    stub = mass.get_provider(instance, return_unavailable=True)
     assert isinstance(stub, _FilesStub)
     stub.files = {
-        f"file-{number}": _file_track(number, rec, (albums or {}).get(number, "album"))
+        f"file-{number}": _file_track(number, rec, (albums or {}).get(number, "album"), instance)
         for number, rec in files.items()
     }
-    await set_global_cache_values({"available_providers": {INSTANCE}})
+    await set_global_cache_values({"available_providers": set(mass._providers)})
     await stub.sync_library(MediaType.TRACK)
 
 
@@ -260,6 +276,46 @@ async def test_sync_keeps_copies_together_that_all_got_the_same_new_recording(
     (track,) = await _library_tracks(mass)
     assert track.item_id == shared.item_id
     assert _file_ids(track) == {"file-1", "file-2", "file-3"}
+    assert _recording_ids(track) == {RECORDING_B}
+
+    # the track took on the new id, so the next sync has nothing to look up
+    stub = mass.get_provider(INSTANCE, return_unavailable=True)
+    assert isinstance(stub, _FilesStub)
+    stub.get_track_calls = 0
+    await _sync(mass, dict.fromkeys((1, 2, 3), RECORDING_B))
+    assert stub.get_track_calls == 0
+
+
+async def test_sync_splits_files_that_all_got_another_recording(mass: MusicAssistant) -> None:
+    """Files retagged to different new recording ids each get their own track."""
+    shared = await _sync_two_files_sharing_a_recording(mass)
+
+    await _sync(mass, {1: RECORDING_B, 2: RECORDING_C})
+
+    by_file = {
+        file_id: track for track in await _library_tracks(mass) for file_id in _file_ids(track)
+    }
+    assert _file_ids(by_file["file-1"]) == {"file-1"}
+    assert _recording_ids(by_file["file-1"]) == {RECORDING_B}
+    assert by_file["file-1"].item_id == shared.item_id
+    assert _file_ids(by_file["file-2"]) == {"file-2"}
+    assert _recording_ids(by_file["file-2"]) == {RECORDING_C}
+
+
+async def test_sync_splits_a_retagged_file_that_two_accounts_see(mass: MusicAssistant) -> None:
+    """A retagged file leaves the shared track for every account on the same server."""
+    accounts = (INSTANCE, "opensubsonic--second")
+    for instance in accounts:
+        mass._providers[instance] = _FilesStub(mass, streaming=False, instance=instance)
+    for recording in (RECORDING_A, RECORDING_B):
+        for instance in accounts:
+            await _sync(mass, {1: RECORDING_A, 2: recording}, instance=instance)
+
+    tracks = await _library_tracks(mass)
+    assert [_recording_ids(track) for track in tracks] == [{RECORDING_A}, {RECORDING_B}]
+    assert [
+        {(x.provider_instance, x.item_id) for x in track.provider_mappings} for track in tracks
+    ] == [{(x, "file-1") for x in accounts}, {(x, "file-2") for x in accounts}]
 
 
 async def test_sync_splits_later_when_the_other_file_can_not_be_read(
