@@ -114,6 +114,8 @@ class SyncGroupPlayer(PlayerProtocol):
         # Takeover acquired while fake power forms the group before play_media.
         self._pending_content_takeover: tuple[PlayerProtocol, object] | None = None
         self._preparing_play_media = False
+        # the member an input is being selected of, for as long as the selection runs
+        self._selected_input_leader: Player | None = None
         # protocol hint for the debounced re-form, snapshotted before the old
         # leader was cleared so the new leader keeps protocol continuity
         self._reform_protocol_domain: str | None = None
@@ -307,8 +309,7 @@ class SyncGroupPlayer(PlayerProtocol):
         While the group is not formed, that is the member that would lead it.
         """
         # NOTE: Not using 'state' here as we need the 'raw' value provided by the sync leader player
-        leader = self.sync_leader or self._find_sync_leader()[0]
-        if leader and (device := leader.device_protocol):
+        if (leader := self._input_leader()) and (device := leader.device_protocol):
             return [
                 replace(source, owner_player_id=leader.player_id)
                 if source.is_input and source.owner_player_id is None
@@ -658,6 +659,20 @@ class SyncGroupPlayer(PlayerProtocol):
         :param repeat_mode: The repeat mode the source should apply.
         """
         await self._require_leader_protocol().set_repeat(repeat_mode)
+
+    @asynccontextmanager
+    async def prepare_select_source(self, source: str) -> AsyncIterator[None]:
+        """
+        Keep offering the inputs of the same member while other members power on.
+
+        :param source: The source(id) that is about to be selected.
+        """
+        if any(x.id == source for x in self.source_list):
+            self._selected_input_leader = self._input_leader()
+        try:
+            yield
+        finally:
+            self._selected_input_leader = None
 
     async def select_source(self, source: str) -> None:
         """
@@ -1093,7 +1108,7 @@ class SyncGroupPlayer(PlayerProtocol):
         """
         # select new sync leader if needed; pin the leader ref: a concurrent command (e.g. a
         # dissolve) may clear or replace self.sync_leader while we await below
-        leader = self.sync_leader or self._select_sync_leader()
+        leader = self.sync_leader or self._selected_input_leader or self._select_sync_leader()
         if not leader:
             # we have no members in the group, so we can't form a syncgroup
             return None
@@ -1432,6 +1447,10 @@ class SyncGroupPlayer(PlayerProtocol):
                 reason,
             )
         return leader
+
+    def _input_leader(self) -> Player | None:
+        """Return the member whose inputs the group offers: its leader, or the one to be."""
+        return self.sync_leader or self._selected_input_leader or self._find_sync_leader()[0]
 
     def _find_sync_leader(
         self,

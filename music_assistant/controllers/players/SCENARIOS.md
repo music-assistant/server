@@ -2057,8 +2057,12 @@ Its source menu offers the inputs of Kitchen, which would lead it. The user sele
 Office joins Kitchen, and Kitchen switches to its TV. Downstairs stays together while the TV plays,
 and lets its members go when the input stays silent.
 
+While Kitchen is switched off at a plug, the menu offers the inputs of Office instead.
+
 - End-to-end: **possible with** two speakers of one kind that have an input to select.
-- Proven by: `test_grouping.py::test_an_input_selected_on_an_idle_sync_group_plays_on_its_members`
+- Proven by:
+  - `test_grouping.py::test_an_input_selected_on_an_idle_sync_group_plays_on_its_members`
+  - `test_group_power_on.py::test_an_idle_group_offers_the_inputs_of_the_first_member_that_is_on`
 
 ### GROUP-48 · A sync group is not led by a member that can group with none of the others
 
@@ -2318,6 +2322,17 @@ three once Den has started up.
 - Proven by:
   - `test_group_power_on.py::test_a_selection_of_a_queue_switches_no_member_on`
   - `test_group_power_on.py::test_a_selection_of_a_source_that_plays_waits_for_the_members_of_a_group`
+
+### GROUP-91 · An input that is selected on a group stays that of the member that offered it
+
+Kitchen comes before Office in the idle sync group Downstairs, and is switched off at its plug. So
+the source menu of Downstairs offers the TV input of Office. A user who may use Office and not
+Kitchen selects it: Kitchen's plug is switched on and the command waits. Once Kitchen has started
+up it joins Office, and Office switches to its TV, whether or not Kitchen has a TV input too.
+
+- End-to-end: **possible with** a power control the lab can switch, and two speakers of one kind
+  that have an input to select.
+- Proven by: `test_group_power_on.py::test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_it`
 
 ### GROUP-57 · A start tells the protocols of a member that its power is back
 

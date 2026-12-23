@@ -13,7 +13,7 @@ are kept by AudioSourceSessions, reached as ``mass.players.audio_sources``.
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
 from music_assistant_models.auth import Scope
@@ -232,29 +232,31 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         # no lock while a player starts up: a switched-off player is powered on first,
         # and so are the switched-off members of a group player for a source that plays.
         # A queue that is selected only becomes the source: that starts nothing
-        if player.offline_by_power_control:
-            player = await self._power_on_switched_off_player(player_id)
-        elif player.type == PlayerType.GROUP and not is_queue:
-            await self._power_on_members(player)
-        # taking the player out of its group acts on the group, so the group's lock is
-        # taken before the player's own and both are held until the source is selected
-        async with self.get_group_and_player_lock(player_id):
-            # If player is currently grouped, handle it so the source switch can proceed.
-            # This allows external sources (e.g. Spotify Connect, AirPlay) to take over a
-            # grouped player.
-            if player.active_group and (group_player := self.get_player(player.active_group)):
-                if player_id in group_player.static_group_members:
-                    # player is a static member of a permanent group - stop the group
-                    # and power it off if supported, rather than removing the member
-                    await self._handle_cmd_stop(group_player.player_id)
-                    if group_player.power_control != PLAYER_CONTROL_NONE:
-                        await self._handle_cmd_power(group_player.player_id, False)
-                else:
+        own = player.own_protocol
+        async with own.prepare_select_source(source) if own else nullcontext():
+            if player.offline_by_power_control:
+                player = await self._power_on_switched_off_player(player_id)
+            elif player.type == PlayerType.GROUP and not is_queue:
+                await self._power_on_members(player)
+            # taking the player out of its group acts on the group, so the group's lock is
+            # taken before the player's own and both are held until the source is selected
+            async with self.get_group_and_player_lock(player_id):
+                # If player is currently grouped, handle it so the source switch can proceed.
+                # This allows external sources (e.g. Spotify Connect, AirPlay) to take over a
+                # grouped player.
+                if player.active_group and (group_player := self.get_player(player.active_group)):
+                    if player_id in group_player.static_group_members:
+                        # player is a static member of a permanent group - stop the group
+                        # and power it off if supported, rather than removing the member
+                        await self._handle_cmd_stop(group_player.player_id)
+                        if group_player.power_control != PLAYER_CONTROL_NONE:
+                            await self._handle_cmd_power(group_player.player_id, False)
+                    else:
+                        await self.cmd_ungroup(player_id)
+                elif player.synced_to:
                     await self.cmd_ungroup(player_id)
-            elif player.synced_to:
-                await self.cmd_ungroup(player_id)
-            # Delegate to internal handler for actual implementation
-            await self._handle_select_source(player_id, source)
+                # Delegate to internal handler for actual implementation
+                await self._handle_select_source(player_id, source)
 
     async def deselect_source(
         self,

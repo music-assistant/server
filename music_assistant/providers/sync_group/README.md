@@ -239,8 +239,9 @@ group goes idle, and stopping it leaves this group be.
 
 The inputs of the group are those of its sync leader. A group that is not formed lists the ones
 of the member that would lead it (see Sync Leader Selection), and selecting one forms the group
-before that member switches to it. If the leader does not report playing on the input, the group
-dissolves after the idle grace.
+before that member switches to it. That member leads even when a member before it is powered on
+for the selection and could lead too, so the input that plays is the one that was offered. If the
+leader does not report playing on the input, the group dissolves after the idle grace.
 
 ### Pausing a Live Source
 
