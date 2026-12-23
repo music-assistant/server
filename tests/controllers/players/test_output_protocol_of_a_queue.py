@@ -3,18 +3,12 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 
 from music_assistant_models.enums import IdentifierType, QueueOption
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
-from music_assistant.controllers.streams.controller import (
-    _resolve_queue_item,
-    _resolve_queue_request,
-)
 
 # the real server with fake providers
-from tests.providers.sonos.test_member_queue_through_a_leader import _renderer_in, _window_url
 from tests.scenarios.conftest import scenario  # noqa: F401
 from tests.scenarios.harness import TEST_TRACK_URI
 from tests.scenarios.test_grouping import (
@@ -99,9 +93,8 @@ async def test_a_members_queue_resolves_as_the_member_also_while_its_group_plays
     The queue of a member that its group plays resolves as the member does, not as the group.
 
     With play_media_overrides_group off, an item of Office's queue is played through the group
-    and Kitchen, which leads, gets it. The url Kitchen reads for the next position is served
-    with Kitchen's settings (item by item, where Office plays one continuous stream) and told
-    to Kitchen. With the setting on, Office leaves the group and plays its queue itself.
+    and Kitchen, which leads, gets it. With the setting on, Office leaves the group and plays
+    its queue itself.
     """
     kitchen, kitchen_id, office, office_id = await _kitchen_and_office(scenario)
     await scenario.mass.config.save_protocol_config(
@@ -126,20 +119,6 @@ async def test_a_members_queue_resolves_as_the_member_also_while_its_group_plays
     loaded = [x for x in kitchen.commands if x[0] == "play_media"][-1][1]
     assert loaded.source_id == office_queue_id
     assert _output(scenario, office_queue_id) is office
-    session_id = queues.queue_data(office_queue_id).session_id
-    assert session_id is not None
-    next_url = await _window_url(scenario, kitchen, loaded, 1)
-    assert f"/single/{session_id}/{office_queue_id}/pos/1/" in next_url
-    renderer_id = _renderer_in(next_url)
-    _, _, renderer = _resolve_queue_request(scenario.mass, office_queue_id, session_id, renderer_id)
-    assert renderer is kitchen
-    served = {speaker: MagicMock() for speaker in (kitchen, office)}
-    for speaker, on_position_served in served.items():
-        speaker.on_queue_position_served = on_position_served  # type: ignore[method-assign]
-    request = MagicMock(method="GET", match_info={"queue_index": "1"})
-    item = _resolve_queue_item(scenario.mass, request, office_queue_id, renderer)
-    served[kitchen].assert_called_once_with(1, item.queue_item_id)
-    served[office].assert_not_called()
 
     await scenario.configure_player(office_id, play_media_overrides_group=True)
     kitchen_commands = len(kitchen.commands)
@@ -154,7 +133,6 @@ async def test_a_members_queue_resolves_as_the_member_also_while_its_group_plays
     assert _state(scenario, office_id).synced_to is None
     assert _state(scenario, kitchen_id).group_members == []
     assert _output(scenario, office_queue_id) is office
-    assert _output(scenario, renderer_id) is kitchen
     await scenario.mass.players.cmd_stop(office_id)
     await scenario.mass.players.cmd_stop(group_id)
 

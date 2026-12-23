@@ -2597,7 +2597,7 @@ class SonosPlayer(PlayerProtocol):
                 speaker._renders_group_queue = False
 
     def _renderer_id_for(self, media: PlayerMedia) -> str:
-        """Return the id the stream urls of media name as their renderer."""
+        """Return the renderer id of the stream urls a cloud load serves for media."""
         # an item of the queue of a player whose own protocol is this speaker, or of a group's
         # queue, is asked for under the queue, which stands for that own protocol: a group's
         # stream follows a change of its leader. A member's queue played through this speaker
@@ -3022,7 +3022,7 @@ class SonosPlayer(PlayerProtocol):
             and media.media_type not in (MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM)
         ):
             return SonosRoute.STREAM_URL
-        stream_url = await self.mass.streams.resolve_stream_url(self._renderer_id_for(media), media)
+        stream_url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
         is_flow = self._is_flow_url(stream_url)
         if (
             media.queue_item_id
@@ -3117,9 +3117,7 @@ class SonosPlayer(PlayerProtocol):
         self._forget_queue()
         flow_queue_id = media.source_id if media.source_id and media.queue_item_id else None
         self._flow_queue_id = flow_queue_id
-        stream_url = await self.provider.mass.streams.resolve_stream_url(
-            self._renderer_id_for(media), media
-        )
+        stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         # the speaker plays no lossless stream without an end from its stream url, and no
         # stream that plays here has an end: a lossless one is asked for as MP3
         stream_url = self._compressed_stream_url(stream_url)

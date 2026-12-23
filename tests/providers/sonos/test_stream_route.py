@@ -670,7 +670,7 @@ async def test_an_episode_that_is_up_next_is_told_as_an_mp3_file_before_its_sour
         ("an announcement", None, None),
     ],
 )
-async def test_a_stream_is_asked_for_under_the_queue_of_its_item_and_else_under_the_speaker(
+async def test_the_items_of_a_cloud_load_are_asked_for_under_the_queue_and_else_the_speaker(
     monkeypatch: pytest.MonkeyPatch,
     quality: str,
     load: str,
@@ -678,11 +678,12 @@ async def test_a_stream_is_asked_for_under_the_queue_of_its_item_and_else_under_
     renderer: str | None,
 ) -> None:
     """
-    Test the stream urls of a load name the queue only for the speaker's own queue or a group's.
+    Test what a cloud load serves names the queue only for the speaker's own queue or a group's.
 
     An item of any other player's queue, as a member's queue its group plays through this
-    speaker, names the speaker, and so does what is no queue item. A queue is read under the
-    path with the speaker's tag, whoever it belongs to.
+    speaker, names the speaker, and so does what is no queue item. The route probe and a stream
+    over the stream url name the speaker in every case. A queue is read under the path with the
+    speaker's tag, whoever it belongs to.
     """
     player, group = _make_speaker(
         monkeypatch,
@@ -722,4 +723,11 @@ async def test_a_stream_is_asked_for_under_the_queue_of_its_item_and_else_under_
             else f"{BASE_URL}/sonos_queue/sonos_player/v2.3/"
         )
 
-    assert set(renderers) == ({renderer} if renderer else set())
+    if renderer is None:
+        assert renderers == []
+    else:
+        probe, *served = renderers
+        assert probe == player.protocol_id
+        assert set(served) == {
+            renderer if group.play_cloud_queue.await_count else player.protocol_id
+        }
