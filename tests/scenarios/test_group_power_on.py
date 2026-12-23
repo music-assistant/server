@@ -17,10 +17,11 @@ from music_assistant_models.errors import (
     PlayerCommandFailed,
     PlayerUnavailableError,
     ResourceBusyError,
+    UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import AudioSource
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
-from music_assistant_models.player import PlayerMedia
+from music_assistant_models.player import PlayerMedia, PlayerSource
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues.constants import DEFAULT_PAUSE_TIMEOUT
@@ -1368,6 +1369,165 @@ async def test_a_selection_of_a_source_that_plays_waits_for_the_members_of_a_gro
     await scenario.advance(AUDIO_SOURCE_CLAIM_TIMEOUT)
     await stop
     await scenario.idle()
+
+
+async def test_an_idle_group_offers_the_inputs_of_the_first_member_that_is_on(
+    scenario: Scenario,
+) -> None:
+    """
+    The source menu of an idle sync group follows the member that would lead it.
+
+    Kitchen, the first member, is switched off at its plug, so the menu offers the TV input of
+    Office. Once Kitchen is switched on again and has started up, it offers that of Kitchen.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, "dynamic sync group", "Kitchen", "Office"
+    )
+    for speaker in (kitchen, office):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id="tv", name="TV", is_input=True)]
+        )
+
+    def _offered_by() -> list[str | None]:
+        return [x.owner_player_id for x in _state(scenario, group_id).source_list if x.is_input]
+
+    plug = await _switch_off(scenario, kitchen)
+    assert _offered_by() == [office_id]
+    await scenario.switch(plug, True)
+    await _come_back(scenario, kitchen)
+    assert _offered_by() == [kitchen_id]
+
+
+@pytest.mark.parametrize("group", ["dynamic sync group", "fixed sync group"])
+@pytest.mark.parametrize("kitchen_input", ["tv", "line_in"])
+@pytest.mark.parametrize("meanwhile", ["nothing", "its own queue", "the input again"])
+async def test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_it(
+    scenario: Scenario, group: str, kitchen_input: str, meanwhile: str
+) -> None:
+    """
+    An input of an idle sync group plays on the member that offered it, whoever is switched on.
+
+    Kitchen, the first member, is switched off at its plug, so the group offers the TV input of
+    Office. A user without access to Kitchen selects it. Kitchen is switched on for it and could
+    lead the group again, but joins Office, which plays its TV.
+
+    :param kitchen_input: The input that Kitchen has.
+    :param meanwhile: What the user selects on the group while Kitchen starts up.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, group, "Kitchen", "Office"
+    )
+    for speaker, source_id in ((kitchen, kitchen_input), (office, "tv")):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id=source_id, name=source_id, is_input=True)]
+        )
+    plug = await _switch_off(scenario, kitchen)
+    menu = _state(scenario, group_id).source_list
+    assert [(x.id, x.owner_player_id) for x in menu if x.is_input] == [("tv", office_id)]
+    for speaker in (kitchen, office):
+        speaker.commands.clear()
+
+    async def _select(source: str | None) -> asyncio.Task[None]:
+        with as_user([group_id, office_id]):
+            return await scenario.command(scenario.mass.players.select_source(group_id, source))
+
+    selects = [await _select("tv")]
+    await scenario.advance(5)
+    if meanwhile != "nothing":
+        selects.append(await _select("tv" if meanwhile == "the input again" else None))
+        await scenario.advance(1)
+    assert not selects[0].done()
+    assert plug.commands == [True]
+    await _come_back(scenario, kitchen)
+    await asyncio.gather(*selects)
+    await scenario.report(office, playback_state=PlaybackState.PLAYING)
+    await scenario.idle()
+
+    assert office.commands[:2] == [
+        ("set_members", ["sonos_kitchen"], None),
+        ("select_source", "tv"),
+    ]
+    assert kitchen.commands == []
+    assert _state(scenario, kitchen_id).synced_to == office_id
+    assert _state(scenario, group_id).active_source == "tv"
+    await _stop(scenario, group_id)
+
+
+async def test_an_input_is_refused_when_its_member_is_taken_out_meanwhile(
+    scenario: Scenario,
+) -> None:
+    """
+    An input of an idle sync group is refused when the member that offered it is taken out.
+
+    Kitchen, the first member, is switched off at its plug, so the group offers the TV input of
+    Office. The user selects it, and takes Office out while Kitchen starts up. The TV input of
+    Kitchen is not what was selected, so it does not play either.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, "dynamic sync group", "Kitchen", "Office"
+    )
+    for speaker in (kitchen, office):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id="tv", name="TV", is_input=True)]
+        )
+    await _switch_off(scenario, kitchen)
+    for speaker in (kitchen, office):
+        speaker.commands.clear()
+
+    select = await scenario.command(scenario.mass.players.select_source(group_id, "tv"))
+    await scenario.advance(5)
+    await scenario.mass.players.cmd_set_members(group_id, player_ids_to_remove=[office_id])
+    await _come_back(scenario, kitchen)
+
+    with pytest.raises(UnsupportedFeaturedException):
+        await select
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [kitchen_id]
+    assert kitchen.commands == []
+    assert office.commands == []
+
+
+@pytest.mark.parametrize("access", [True, False], ids=["access", "no access"])
+async def test_an_input_that_a_power_on_brings_needs_access_to_its_member(
+    scenario: Scenario, access: bool
+) -> None:
+    """
+    An input that a member offers once it started up is refused to a user without access to it.
+
+    Kitchen, the first member of an idle sync group, has a line-in and is switched off at its
+    plug. The menu of the group does not offer that input yet, but a client can name it. Kitchen
+    is switched on and leads the group again. Its line-in plays for a user who may use Kitchen.
+
+    :param access: Whether the user may use Kitchen.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, "dynamic sync group", "Kitchen", "Office"
+    )
+    for speaker, source_id in ((kitchen, "line_in"), (office, "tv")):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id=source_id, name=source_id, is_input=True)]
+        )
+    await _switch_off(scenario, kitchen)
+    for speaker in (kitchen, office):
+        speaker.commands.clear()
+
+    with as_user([group_id, office_id, *([kitchen_id] if access else [])]):
+        select = await scenario.command(scenario.mass.players.select_source(group_id, "line_in"))
+    await scenario.advance(5)
+    await _come_back(scenario, kitchen)
+
+    if access:
+        await select
+        await scenario.report(kitchen, playback_state=PlaybackState.PLAYING)
+        await scenario.idle()
+        assert ("select_source", "line_in") in kitchen.commands
+        await _stop(scenario, group_id)
+        return
+    with pytest.raises(InsufficientPermissions, match="line_in"):
+        await select
+    await scenario.idle()
+    assert kitchen.commands == []
+    assert office.commands == []
 
 
 async def _halted_with_three_tracks(

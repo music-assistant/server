@@ -704,6 +704,9 @@ class PowerMixin(_PlayerControllerBase):
                     await asyncio.sleep(0.1)
         self._end_startup(player, called_off=False)
         player.refresh_state()
+        # a group can count on this member again, which need not show in the state of the member
+        for group_player in self._get_player_groups(player):
+            self.trigger_player_update(group_player.player_id)
 
     async def _tell_protocols(self, player: Player, *, power_is_back: bool) -> None:
         """

@@ -1362,6 +1362,48 @@ async def test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_pass
     await _stop(scenario, group_id)
 
 
+@pytest.mark.parametrize("before", ["never played", "stopped"])
+@pytest.mark.parametrize("audible", [True, False])
+async def test_an_input_selected_on_an_idle_sync_group_plays_on_its_members(
+    scenario: Scenario, before: str, audible: bool
+) -> None:
+    """
+    A sync group that plays nothing offers the inputs of its leader, and plays the selected one.
+
+    Kitchen would lead, so the TV input in the source menu of the group is Kitchen's. Selecting
+    it groups Office with Kitchen and switches Kitchen to its TV. The group stays together while
+    the TV plays, and lets go of its members when the input stays silent.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    for speaker in (kitchen, office):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id="tv", name="TV", is_input=True)]
+        )
+    group_id = await _sync_group(scenario, kitchen_id, office_id)
+    if before == "stopped":
+        await scenario.play(group_id)
+        await _stop(scenario, group_id)
+    kitchen.commands.clear()
+
+    menu = _state(scenario, group_id).source_list
+    assert [(x.id, x.owner_player_id) for x in menu if x.is_input] == [("tv", kitchen_id)]
+    await scenario.mass.players.select_source(group_id, "tv")
+    if audible:
+        await scenario.report(kitchen, playback_state=PlaybackState.PLAYING)
+    await scenario.advance(1)
+
+    assert kitchen.commands == [
+        ("set_members", ["sonos_office"], None),
+        ("select_source", "tv"),
+    ]
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    await scenario.advance(30)
+    assert _state(scenario, office_id).synced_to == (kitchen_id if audible else None)
+    assert (_state(scenario, group_id).active_source == "tv") is audible
+    await _stop(scenario, group_id)
+
+
 async def test_an_offline_member_its_leader_still_lists_is_removed(scenario: Scenario) -> None:
     """
     A member that dropped off and that its leader's device still lists is removed on request.
