@@ -3496,13 +3496,14 @@ class SonosPlayer(PlayerProtocol):
         generation = self.cloud_queue_item_generation
         new_coordinator_generation = new_coordinator.cloud_queue_item_generation
         session_id = queues.queue_data(queue_id).session_id
+
+        def _plays_the_copy() -> bool:
+            return new_coordinator.cloud_queue_item_generation == new_coordinator_generation
+
         with queues.changing_hands(queue_id, target_queue_id):
             try:
                 # the queue moves once that speaker leads: never to the player of a member
                 await self._poll_groups((new_coordinator,), lambda: leads.is_coordinator, deadline)
-                plays_the_copy = (
-                    new_coordinator.cloud_queue_item_generation == new_coordinator_generation
-                )
                 queue_data = queues.queue_data(queue_id)
                 same_session = queue_data.session_id == session_id and bool(queue_data.items)
                 if not leads.is_coordinator:
@@ -3513,7 +3514,7 @@ class SonosPlayer(PlayerProtocol):
                     )
                 elif (
                     self.cloud_queue_item_generation != generation
-                    or not plays_the_copy
+                    or not _plays_the_copy()
                     or not same_session
                     or self._play_action_under_way(queue_id)
                     or self._play_action_under_way(target_queue_id)
@@ -3528,9 +3529,16 @@ class SonosPlayer(PlayerProtocol):
                         new_coordinator.display_name,
                         self.display_name,
                     )
-                    if plays_the_copy and not same_session:
-                        # no queue drives what the group still plays
-                        await self._stop_moved_copy(new_coordinator, queue_id)
+                    if _plays_the_copy() and not same_session:
+                        # no queue drives what the group still plays, which that speaker
+                        # reads a moment after it reports to lead the group
+                        await self._poll_groups(
+                            (new_coordinator,),
+                            lambda: self._leads_moved_group(new_coordinator),
+                            deadline,
+                        )
+                        if self._leads_moved_group(new_coordinator) and _plays_the_copy():
+                            await self._stop_moved_copy(new_coordinator, queue_id)
                 else:
                     queues.move_playing_queue(queue_id, target_queue_id)
                     self.logger.info(

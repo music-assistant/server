@@ -1314,6 +1314,53 @@ async def test_a_group_whose_own_queue_was_stopped_before_it_moved_is_stopped_to
     assert home.kitchen._stepping_out is False
 
 
+@pytest.mark.parametrize("given_something_else", [False, True])
+async def test_a_stopped_own_queue_stops_the_group_once_the_new_leader_read_what_it_plays(
+    home: _Household, monkeypatch: pytest.MonkeyPatch, given_something_else: bool
+) -> None:
+    """
+    Test the stop waits for the new leader to read what its group plays.
+
+    :param given_something_else: Whether the new leader is told to play something else while
+        it reads that, which is left alone.
+    """
+    monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
+    home.queues.sessions[KITCHEN_QUEUE] = "session"
+    _play(home, "own queue")
+    # Bathroom does not report the role yet
+    home.asked_too_early[BATHROOM] = 1000
+    await home.leave()
+    # the hand-over waits for the role by now
+    await _until(lambda: home.asked_too_early[BATHROOM] < 1000)
+    del home.queues.sessions[KITCHEN_QUEUE]
+    # Bathroom reads what its group plays a moment after it reports to lead it
+    read = asyncio.Event()
+    read_metadata = home.apis[BATHROOM].playback_metadata.get_metadata_status
+    metadata = read_metadata.return_value
+
+    async def _read_late(*_args: object) -> dict[str, Any]:
+        await read.wait()
+        return dict(metadata)
+
+    read_metadata.side_effect = _read_late
+
+    home.asked_too_early[BATHROOM] = 0
+    await _until(lambda: read_metadata.await_count > 0)
+    await asyncio.sleep(0.05)
+    assert home.bathroom.client.player.is_coordinator is True
+    assert home.commands(BATHROOM) == []
+    if given_something_else:
+        # what play_media does first
+        home.bathroom.cloud_queue_item_generation += 1
+    read.set()
+    await asyncio.gather(*home.tasks)
+
+    home.queues.move_playing_queue.assert_not_called()
+    assert home.commands(BATHROOM) == ([] if given_something_else else STOP)
+    assert home.queues.changing == set()
+    assert home.kitchen._stepping_out is False
+
+
 @pytest.mark.parametrize("ends", ["with an error", "cancelled"])
 async def test_the_hold_on_the_old_leader_ends_with_the_move_of_its_own_queue(
     home: _Household, ends: str
