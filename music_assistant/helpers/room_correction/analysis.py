@@ -308,12 +308,6 @@ def _analyze_recording(
 
     env = matched_envelope(rec, make_marker(spec))
     rec, drops, unplaced = _repair_drops(rec, schedule, env)
-    skipped = {
-        (e.channel, e.repeat)
-        for e in schedule.events
-        for before, after in unplaced
-        if e.kind == "sweep" and before.sched_n <= round(e.start_s * spec.fs) < after.sched_n
-    }
     if drops:
         issues.append(
             Issue(
@@ -326,6 +320,7 @@ def _analyze_recording(
             )
         )
     hits = _detect_markers(rec, schedule, env=None if drops else env)
+    skipped = _sweeps_to_skip(schedule, hits, drops, unplaced)
     # judged first, as a recording that ends early misses markers of speakers that did play
     if _ends_early(rec, schedule, hits):
         issues.append(Issue("recording_hiccup", "repeat", detail={"samples": "too_few"}))
@@ -602,8 +597,9 @@ def _analyze_channel(  # noqa: PLR0915
         snr_db = np.full(len(FREQ_HZ), np.nan)
     linearity = None
     quiet_gain_db = None
-    # a quieter sweep tells whether the speaker sounds the same at a lower volume
-    if len(events) > n_full:
+    # a quieter sweep tells whether the speaker sounds the same at a lower volume, unless the
+    # phone moved before it, which changes the response as well
+    if len(events) > n_full and abs(lags[n_full]) / fs <= max(spread, PHASE_SPREAD_MAX_S):
         full = np.mean(segs, axis=0)
         quiet_clean = ~_swept_during(_quiet_impulses(rows[n_full], full, noise, fs), spec)
         h_quiet = windowed[n_full + 1]
@@ -1187,6 +1183,29 @@ def _detect_impulses(
             (t0 - IMPULSE_GUARD_S, t1 + IMPULSE_GUARD_S, band) for t0, t1 in merged
         )
     return spans
+
+
+def _sweeps_to_skip(
+    schedule: Schedule,
+    hits: list[_MarkerHit],
+    drops: list[tuple[int, int]],
+    unplaced: list[tuple[_MarkerHit, _MarkerHit]],
+) -> set[tuple[str, int]]:
+    """Return the channel and repeat of each sweep that repaired drops leave unfit to measure by."""
+    fs = schedule.spec.fs
+    sweeps = [e for e in schedule.events if e.kind == "sweep"]
+    skipped = {
+        (e.channel, e.repeat)
+        for e in sweeps
+        for before, after in unplaced
+        if before.sched_n <= round(e.start_s * fs) < after.sched_n
+    }
+    last_full_n = max(round(e.start_s * fs) for e in sweeps if e.repeat >= 0)
+    last_full = max((h.arrival for h in hits if h.sched_n <= last_full_n), default=0.0)
+    if any(at > last_full for at, _ in drops):
+        # a phone taken away ahead of the quieter sweeps looks like a drop there
+        skipped |= {(e.channel, e.repeat) for e in sweeps if e.repeat < 0}
+    return skipped
 
 
 def _repair_drops(
