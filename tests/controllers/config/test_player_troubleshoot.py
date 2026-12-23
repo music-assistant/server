@@ -850,6 +850,7 @@ async def test_output_protocol_proposes_the_next_protocol_and_saves_it(
         "dropouts",
         "pause_between_tracks",
         "output_protocol",
+        "not_updating",
         "not_listed",
     ]
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: "output_protocol"})
