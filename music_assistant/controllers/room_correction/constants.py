@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.enums import ContentType
+from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.room_correction import (
     RoomCorrectionCapturePlatform,
     RoomCorrectionErrorCode,
@@ -15,6 +18,8 @@ from music_assistant_models.room_correction import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from music_assistant_models.errors import MusicAssistantError
 
 ROOM_CORRECTION_DIRNAME: Final = "room_correction"
@@ -208,3 +213,18 @@ def api_error(
         translation_owner=TRANSLATION_OWNER,
         data={"code": code.value, **data},
     )
+
+
+@contextmanager
+def lost_command_as_error() -> Iterator[None]:
+    """
+    Turn the cancellation of a player command into an error, unless this task is cancelled.
+
+    The connection to Home Assistant cancels the commands that wait for an answer as it closes.
+    """
+    try:
+        yield
+    except asyncio.CancelledError as err:
+        if (task := asyncio.current_task()) is not None and task.cancelling():
+            raise
+        raise PlayerCommandFailed("The connection closed before the player answered") from err

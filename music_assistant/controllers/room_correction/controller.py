@@ -73,6 +73,7 @@ from .constants import (
     ErrorCode,
     SessionState,
     api_error,
+    lost_command_as_error,
 )
 from .profiles import ProfileStore, equalizer_apo
 
@@ -500,7 +501,8 @@ class RoomCorrectionController(CoreController):
             profile = await self.profiles.add(player_id, name, *saved)
             try:
                 await session.end_preview_for_save()
-                await self._apply_setting(player_id, True, profile.profile_id)
+                with lost_command_as_error():
+                    await self._apply_setting(player_id, True, profile.profile_id)
             finally:
                 # the profile is stored, so its session ends also when playback failed to follow
                 await self._close_saved(session)

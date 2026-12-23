@@ -19,13 +19,13 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from music_assistant_models.enums import ContentType, EventType, MediaType, PlaybackState
-from music_assistant_models.errors import ActionUnavailable, PlayerCommandFailed
+from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
@@ -40,11 +40,12 @@ from .constants import (
     SIGNAL_TITLE,
     ErrorCode,
     api_error,
+    lost_command_as_error,
 )
 from .session_base import SessionBase, StepError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from music_assistant_models.event import MassEvent
 
@@ -208,7 +209,7 @@ class PlayerControl(SessionBase):
             # each may take a while, in which someone else can group the player or play on it
             for make_ready in (self._power_on, self._unmute, self._reach_test_volume):
                 await self._check_own_player()
-                with _lost_command_as_error():
+                with lost_command_as_error():
                     await make_ready()
             await self._check_own_player()
             # right before the signal, as a late report of the stop before it ends the hold
@@ -217,7 +218,7 @@ class PlayerControl(SessionBase):
             media = PlayerMedia(
                 uri=url, media_type=MediaType.FLOW_STREAM, title=SIGNAL_TITLE, duration=duration
             )
-            with _lost_command_as_error():
+            with lost_command_as_error():
                 await self.mass.players.play_media(self.player_id, media)
         except StepError:
             raise
@@ -377,7 +378,7 @@ class PlayerControl(SessionBase):
         """Stop the player, which may go on reporting what it played for a moment."""
         self._expected = Expected.STOPPING
         self._forget_resumed()
-        with _lost_command_as_error():
+        with lost_command_as_error():
             await self.mass.players.cmd_stop(self.player_id)
         if not self._player_playing():
             self._expected = Expected.STOPPED
@@ -395,7 +396,7 @@ class PlayerControl(SessionBase):
             # it may have started without the DSP while the bypass was set
             dsp_active = self.mass.streams.audio.player_dsp_active(self.player_id)
             try:
-                with _lost_command_as_error():
+                with lost_command_as_error():
                     await self.mass.config.follow_dsp_change(
                         self.player_id, plays_changed=dsp_active
                     )
@@ -490,7 +491,7 @@ class PlayerControl(SessionBase):
             # what the session resumes itself is no playback of someone else
             self._expected = Expected.STOPPING
             try:
-                with _lost_command_as_error():
+                with lost_command_as_error():
                     if self._resume is not None:
                         await self.mass.player_queues.play_index(*self._resume)
                         self._resumed = True
@@ -522,7 +523,7 @@ class PlayerControl(SessionBase):
     async def _give_back(self, command: Awaitable[None]) -> None:
         """Run a command that restores one thing on the player, whose failure leaves the others."""
         try:
-            with _lost_command_as_error():
+            with lost_command_as_error():
                 await command
         except Exception as err:  # noqa: BLE001
             self.logger.warning("Could not restore player %s: %s", self.player_id, err)
@@ -573,21 +574,6 @@ class PlayerControl(SessionBase):
         """Return True while the player plays."""
         player = self.mass.players.get_player(self.player_id)
         return player is not None and player.state.playback_state == PlaybackState.PLAYING
-
-
-@contextmanager
-def _lost_command_as_error() -> Iterator[None]:
-    """
-    Turn the cancellation of a player command into an error, unless this task is cancelled.
-
-    The connection to Home Assistant cancels the commands that wait for an answer as it closes.
-    """
-    try:
-        yield
-    except asyncio.CancelledError as err:
-        if (task := asyncio.current_task()) is not None and task.cancelling():
-            raise
-        raise PlayerCommandFailed("The connection closed before the player answered") from err
 
 
 def _signal_format(

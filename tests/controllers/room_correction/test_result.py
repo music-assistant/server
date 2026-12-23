@@ -919,15 +919,19 @@ async def test_saved_profile_plays_at_once_and_leaves_the_dsp_alone(
     assert session.state == SessionState.APPLIED
 
 
+@pytest.mark.parametrize(
+    "error", [PlayerCommandFailed("no stream"), asyncio.CancelledError()], ids=["raised", "lost"]
+)
 async def test_profile_saved_while_playback_fails_to_follow_ends_its_session(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
 ) -> None:
     """A profile that is stored owns its measurement, also when the player would not play it."""
     session = await start_session(controller)
     await measure_to_result(session)
-    monkeypatch.setattr(
-        mass.config, "follow_dsp_change", AsyncMock(side_effect=PlayerCommandFailed("no stream"))
-    )
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock(side_effect=error))
 
     with pytest.raises(PlayerCommandFailed):
         await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
@@ -1009,16 +1013,22 @@ async def test_unsaved_result_survives_cancel_and_ends_on_discard_for_every_clie
     assert states[-1] == SessionState.CANCELLED
 
 
+@pytest.mark.parametrize(
+    "error",
+    [PlayerCommandFailed("no stream"), RuntimeError("no stream"), asyncio.CancelledError()],
+    ids=["raised", "any", "lost"],
+)
 async def test_result_discarded_while_playback_fails_to_follow_ends_all_the_same(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
 ) -> None:
     """A preview that playback does not leave keeps no session, file or hold on the DSP."""
     session = await start_session(controller)
     await measure_to_result(session)
     await controller.preview(session.session_id, DETAILED)
-    monkeypatch.setattr(
-        mass.config, "follow_dsp_change", AsyncMock(side_effect=PlayerCommandFailed("no stream"))
-    )
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock(side_effect=error))
     cancelled = next_event(mass, lambda data: data.state == SessionState.CANCELLED)
 
     await controller.discard_session(session.session_id)
@@ -1029,16 +1039,20 @@ async def test_result_discarded_while_playback_fails_to_follow_ends_all_the_same
     assert session._release_dsp_live is None
 
 
+@pytest.mark.parametrize(
+    "error", [PlayerCommandFailed("no stream"), asyncio.CancelledError()], ids=["raised", "lost"]
+)
 async def test_preview_ended_while_playback_fails_to_follow_is_over_for_every_client(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
 ) -> None:
     """The command tells of the failure, and everyone else that the preview ended."""
     session = await start_session(controller)
     await measure_to_result(session)
     await controller.preview(session.session_id, DETAILED)
-    monkeypatch.setattr(
-        mass.config, "follow_dsp_change", AsyncMock(side_effect=PlayerCommandFailed("no stream"))
-    )
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock(side_effect=error))
     ended = next_event(mass, lambda data: data.preview is None)
 
     with pytest.raises(PlayerCommandFailed):

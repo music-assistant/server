@@ -17,7 +17,6 @@ from music_assistant_models.errors import (
     ActionUnavailable,
     InvalidCommand,
     InvalidDataError,
-    MusicAssistantError,
 )
 from music_assistant_models.room_correction import (
     RoomCorrectionAboutRoom,
@@ -60,6 +59,7 @@ from .constants import (
     ErrorCode,
     SessionState,
     api_error,
+    lost_command_as_error,
 )
 from .engine import DesignOptions, arrival_delays_s, is_quick
 from .measuring import Measuring, stage_progress
@@ -444,7 +444,8 @@ class Result(Measuring):
         await super()._stop(resume_music)
         try:
             await self.end_preview()
-        except MusicAssistantError as err:
+        # the session still has to end and tell its clients
+        except Exception as err:  # noqa: BLE001
             self.logger.warning(
                 "Could not return player %s from its preview while it plays: %s",
                 self.player_id,
@@ -814,7 +815,8 @@ class Result(Measuring):
         """Let playback follow a changed preview, which shows as switching until it is heard."""
         self._switch_pending = True
         try:
-            await self.mass.config.follow_dsp_change(self.player_id)
+            with lost_command_as_error():
+                await self.mass.config.follow_dsp_change(self.player_id)
         except BaseException:
             self._switch_pending = False
             raise
