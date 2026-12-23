@@ -99,10 +99,17 @@ class PublishedSignal:
     audio_format: AudioFormat
     # what the player is sent when it asks under an extension that names no codec
     codec: ContentType
-    # resolves with the loop time the file was first asked for
+    # the player is told the length of what it is sent, which takes encoding all of it first
+    fixed_length: bool
+    # resolves with the loop time a player was first sent the file
     fetched: asyncio.Future[float]
     # the play command returned, a request before that is the player looking at the file
     playing: bool = False
+
+    def note_fetched(self) -> None:
+        """Keep the time a player is first sent the signal."""
+        if not self.fetched.done():
+            self.fetched.set_result(asyncio.get_running_loop().time())
 
 
 class RoomCorrectionController(CoreController):
@@ -522,7 +529,11 @@ class RoomCorrectionController(CoreController):
             self.mass.create_task(self.mass.config.follow_dsp_change(new_player_id))
 
     def publish_signal(
-        self, path: str, audio_format: AudioFormat, codec: ContentType
+        self,
+        path: str,
+        audio_format: AudioFormat,
+        codec: ContentType,
+        fixed_length: bool = False,
     ) -> PublishedSignal:
         """
         Serve a WAV file to players on the stream server, until one was sent all of it to play.
@@ -530,6 +541,7 @@ class RoomCorrectionController(CoreController):
         :param path: The WAV file.
         :param audio_format: The format of the file.
         :param codec: The codec the player streams in, which names the extension of the URL.
+        :param fixed_length: Whether the player needs to know the length of what it is sent.
         """
         token = secrets.token_urlsafe(16)
         signal = self._signals[token] = PublishedSignal(
@@ -538,6 +550,7 @@ class RoomCorrectionController(CoreController):
             path=path,
             audio_format=audio_format,
             codec=codec,
+            fixed_length=fixed_length,
             fetched=asyncio.get_running_loop().create_future(),
         )
         return signal
@@ -607,18 +620,18 @@ class RoomCorrectionController(CoreController):
         token, _, extension = request.path.removeprefix(f"{SIGNAL_ROUTE_PREFIX}/").partition(".")
         if (signal := self._signals.get(token)) is None:
             raise web.HTTPNotFound
-        if request.method == "GET" and not signal.fetched.done():
-            signal.fetched.set_result(asyncio.get_running_loop().time())
         sent = partial(self._signal_sent, token, signal.playing)
         if (codec := ContentType.try_parse(extension)) not in SIGNAL_CODECS:
             codec = signal.codec
         if codec == ContentType.WAV:
+            if request.method == "GET":
+                signal.note_fetched()
             return _SignalFile(signal.path, sent)
         response = web.StreamResponse(
             headers={**DEFAULT_STREAM_HEADERS, "Content-Type": get_mime_type(codec.value)}
         )
-        await response.prepare(request)
         if request.method != "GET":
+            await response.prepare(request)
             return response
         stream = get_ffmpeg_stream(
             audio_input=signal.path,
@@ -631,11 +644,20 @@ class RoomCorrectionController(CoreController):
             ),
         )
         async with aclosing(stream):
-            async for chunk in stream:
-                try:
+            encoded = bytearray()
+            if signal.fixed_length:
+                async for chunk in stream:
+                    encoded += chunk
+                response.content_length = len(encoded)
+            signal.note_fetched()
+            try:
+                await response.prepare(request)
+                if encoded:
+                    await response.write(encoded)
+                async for chunk in stream:
                     await response.write(chunk)
-                except ConnectionError:
-                    return response
+            except ConnectionError:
+                return response
         sent()
         return response
 

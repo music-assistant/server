@@ -139,6 +139,50 @@ async def test_test_signal_is_sent_in_the_codec_its_extension_names(
     ]
 
 
+async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whole(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Such a player repeats a signal of unknown length or cuts its end, so it is told the length."""
+    encoded_at: list[float] = []
+
+    async def _encode(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        yield b"whole "
+        encoded_at.append(asyncio.get_running_loop().time())
+        yield b"signal"
+
+    monkeypatch.setattr(controller_module, "get_ffmpeg_stream", _encode)
+    app = web.Application()
+    app.router.add_get(f"{SIGNAL_ROUTE_PREFIX}/{{name}}", controller._serve_signal)
+    sent: list[tuple[str | None, bytes]] = []
+    fetched_at: list[float] = []
+
+    async def _play(_player_id: str, media: PlayerMedia) -> None:
+        name = media.uri.rpartition("/")[2]
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(f"{SIGNAL_ROUTE_PREFIX}/{name}")
+            sent.append((response.headers.get("Content-Length"), await response.read()))
+        fetched_at.append(controller._signals[name.partition(".")[0]].fetched.result())
+
+    monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))
+    session = await start_session(controller)
+    for requires_content_length in (True, False):
+        player.resolve_output_protocol = lambda needed=requires_content_length: SimpleNamespace(
+            get_supported_sample_rates=lambda _codec: [(48000, 24)],
+            output_codec=ContentType.FLAC,
+            reads_wav_header=True,
+            playable_formats=[],
+            requires_content_length=needed,
+        )
+        await measure_step(session)
+
+    assert sent == [("12", b"whole signal"), (None, b"whole signal")]
+    # the player cannot start before it is sent anything
+    assert fetched_at[0] >= encoded_at[0]
+
+
 async def test_spot_with_repeat_issue_is_measured_again(
     controller: RoomCorrectionController,
 ) -> None:
@@ -1312,6 +1356,7 @@ async def test_test_signal_has_a_format_the_player_takes(
         output_codec=ContentType.try_parse(codec.partition(" ")[0]),
         reads_wav_header=not codec.endswith("raw"),
         playable_formats=[SimpleNamespace(codec=ContentType.try_parse(name)) for name in playable],
+        requires_content_length=False,
     )
     formats: list[tuple[int, str, str]] = []
 

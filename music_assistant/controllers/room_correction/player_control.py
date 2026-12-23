@@ -132,7 +132,9 @@ class PlayerControl(SessionBase):
         )
         path = os.path.join(self.session_dir, PLAYING_SIGNAL_FILENAME)
         audio = np.concatenate([lead_in, test_signal.audio])
-        sample_rate, bit_depth, codec = self._signal_format(test_signal.sample_rate)
+        player = self.mass.players.get_player(self.player_id)
+        protocol = player.resolve_output_protocol() if player else None
+        sample_rate, bit_depth, codec = _signal_format(protocol, test_signal.sample_rate)
         if sample_rate != test_signal.sample_rate:
             audio = await asyncio.to_thread(
                 audio_utils.resampled, audio, test_signal.sample_rate, sample_rate
@@ -150,7 +152,12 @@ class PlayerControl(SessionBase):
             bit_depth=bit_depth,
             channels=audio.shape[1],
         )
-        signal = self.controller.publish_signal(path, audio_format, codec)
+        signal = self.controller.publish_signal(
+            path,
+            audio_format,
+            codec,
+            fixed_length=protocol is not None and protocol.requires_content_length,
+        )
         try:
             self.mass.streams.audio.set_dsp_bypass(self.player_id, True)
             await self._stop_player()
@@ -303,24 +310,6 @@ class PlayerControl(SessionBase):
     def _is_signal(self, uri: str) -> bool:
         """Return True for a test signal of the session, which a player may name by another url."""
         return any(token in uri for token in self._signals)
-
-    def _signal_format(self, sample_rate: int) -> tuple[int, int, ContentType]:
-        """
-        Return the sample rate and bit depth to write a test signal at, and the codec to send it in.
-
-        :param sample_rate: The rate the signal was rendered at, kept when the player takes it.
-        """
-        player = self.mass.players.get_player(self.player_id)
-        protocol = player.resolve_output_protocol() if player else None
-        if protocol is None:
-            return sample_rate, 24, ContentType.FLAC
-        codec = _signal_codec(protocol)
-        formats = protocol.get_supported_sample_rates(codec)
-        rates = {rate for rate, _ in formats}
-        if sample_rate not in rates:
-            sample_rate = max((rate for rate in rates if rate < sample_rate), default=min(rates))
-        bit_depth = max(depth for rate, depth in formats if rate == sample_rate)
-        return sample_rate, 24 if bit_depth >= 24 else 16, codec
 
     async def _stop_player(self) -> None:
         """
@@ -527,6 +516,26 @@ class PlayerControl(SessionBase):
         """Return True while the player plays."""
         player = self.mass.players.get_player(self.player_id)
         return player is not None and player.state.playback_state == PlaybackState.PLAYING
+
+
+def _signal_format(
+    protocol: PlayerProtocol | None, sample_rate: int
+) -> tuple[int, int, ContentType]:
+    """
+    Return the sample rate and bit depth to write a test signal at, and the codec to send it in.
+
+    :param protocol: The protocol that plays the signal.
+    :param sample_rate: The rate the signal was rendered at, kept when the player takes it.
+    """
+    if protocol is None:
+        return sample_rate, 24, ContentType.FLAC
+    codec = _signal_codec(protocol)
+    formats = protocol.get_supported_sample_rates(codec)
+    rates = {rate for rate, _ in formats}
+    if sample_rate not in rates:
+        sample_rate = max((rate for rate in rates if rate < sample_rate), default=min(rates))
+    bit_depth = max(depth for rate, depth in formats if rate == sample_rate)
+    return sample_rate, 24 if bit_depth >= 24 else 16, codec
 
 
 def _signal_codec(protocol: PlayerProtocol) -> ContentType:
