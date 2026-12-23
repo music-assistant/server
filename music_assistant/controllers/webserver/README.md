@@ -167,6 +167,13 @@ Manages individual WebSocket connections:
 - How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
 - PKCE S256 verification of client code verifiers
 
+**Audio websocket handshake ([helpers/ws_handshake.py](helpers/ws_handshake.py)):**
+- Login of the websocket routes a client streams audio to, live announcements and the
+  microphone of a room correction session, which are not part of the websocket API
+- Ingress connections are signed in from the HA headers, others send an `auth` message with
+  their token first, and the user needs the scope the route asks for
+- Reads the first messages with a timeout, and closes a rejected connection with the reason
+
 ## Authentication System
 
 ### First-Time Setup Flow
@@ -721,7 +728,8 @@ webserver/
 │   ├── auth_middleware.py              # HTTP/WebSocket auth helpers
 │   ├── auth_providers.py               # Authentication providers
 │   ├── login_flow.py                   # Pending sign-ins, transport and PKCE verification
-│   └── ssl.py                          # SSL certificate helpers
+│   ├── ssl.py                          # SSL certificate helpers
+│   └── ws_handshake.py                 # Login of the websocket routes that take audio
 └── remote_access/
     ├── __init__.py                     # Remote access manager
     └── gateway.py                      # WebRTC gateway implementation
