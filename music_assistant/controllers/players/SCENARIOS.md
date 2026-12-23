@@ -2330,7 +2330,7 @@ the source menu of Downstairs offers the TV input of Office. A user who may use 
 Kitchen selects it: Kitchen's plug is switched on and the command waits. Once Kitchen has started
 up it joins Office, and Office switches to its TV, whether or not Kitchen has a TV input too. That
 also holds when the user selects the queue of Downstairs, or the input again, while Kitchen starts
-up.
+up. When the user takes Office out of Downstairs meanwhile, the command is refused.
 
 A client can also name an input of Kitchen, which the menu does not offer while Kitchen is off. Once
 Kitchen has started up it leads Downstairs and plays that input, but not for a user who may not use
@@ -2340,6 +2340,7 @@ Kitchen: the command is refused.
   that have an input to select.
 - Proven by:
   - `test_group_power_on.py::test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_it`
+  - `test_group_power_on.py::test_an_input_is_refused_when_its_member_is_taken_out_meanwhile`
   - `test_group_power_on.py::test_an_input_that_a_power_on_brings_needs_access_to_its_member`
 
 ### GROUP-57 · A start tells the protocols of a member that its power is back

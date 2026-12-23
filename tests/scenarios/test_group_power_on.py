@@ -16,6 +16,7 @@ from music_assistant_models.errors import (
     PlayerCommandFailed,
     PlayerUnavailableError,
     ResourceBusyError,
+    UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import AudioSource
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
@@ -1457,6 +1458,40 @@ async def test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_i
     assert _state(scenario, kitchen_id).synced_to == office_id
     assert _state(scenario, group_id).active_source == "tv"
     await _stop(scenario, group_id)
+
+
+async def test_an_input_is_refused_when_its_member_is_taken_out_meanwhile(
+    scenario: Scenario,
+) -> None:
+    """
+    An input of an idle sync group is refused when the member that offered it is taken out.
+
+    Kitchen, the first member, is switched off at its plug, so the group offers the TV input of
+    Office. The user selects it, and takes Office out while Kitchen starts up. The TV input of
+    Kitchen is not what was selected, so it does not play either.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, "dynamic sync group", "Kitchen", "Office"
+    )
+    for speaker in (kitchen, office):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id="tv", name="TV", is_input=True)]
+        )
+    await _switch_off(scenario, kitchen)
+    for speaker in (kitchen, office):
+        speaker.commands.clear()
+
+    select = await scenario.command(scenario.mass.players.select_source(group_id, "tv"))
+    await scenario.advance(5)
+    await scenario.mass.players.cmd_set_members(group_id, player_ids_to_remove=[office_id])
+    await _come_back(scenario, kitchen)
+
+    with pytest.raises(UnsupportedFeaturedException):
+        await select
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [kitchen_id]
+    assert kitchen.commands == []
+    assert office.commands == []
 
 
 @pytest.mark.parametrize("access", [True, False], ids=["access", "no access"])

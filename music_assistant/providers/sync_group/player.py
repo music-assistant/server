@@ -1452,7 +1452,10 @@ class SyncGroupPlayer(PlayerProtocol):
 
     def _input_leader(self) -> Player | None:
         """Return the member whose inputs the group offers: its leader, or the one to be."""
-        return self.sync_leader or self._selected_input_leader or self._find_sync_leader()[0]
+        if self.sync_leader or (selected := self._selected_input_leader) is None:
+            return self.sync_leader or self._find_sync_leader()[0]
+        # a member that is taken out of the group meanwhile takes its inputs with it
+        return selected if selected.player_id in self._attr_group_members else None
 
     def _find_sync_leader(
         self,
