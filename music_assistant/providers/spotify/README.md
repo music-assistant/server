@@ -24,6 +24,32 @@ parsing, StreamDetails and the audiobook chapter logic, and hands canonical
 `spotify:<type>:<id>` URIs to the backend behind the `SpotifyPlaybackBackend` contract
 (`backends/base.py`).
 
+## Podcast episode lists
+
+Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a
+long-running show takes dozens of requests. The provider keeps each podcast's episode list,
+with the episode count Spotify reported, and brings it up to date from the first page of the
+listing:
+
+- New episodes are the ones on the first page above the first episode already held. When the
+  count Spotify reports equals the held count plus the new episodes, the updated list is taken
+  as complete, and the update took one request.
+- When it is lower, the provider takes the difference off the oldest end and checks that the
+  last page of the listing ends the same way. That covers a feed that keeps a fixed number of
+  episodes and drops its oldest for each new one, in two requests.
+- Anything else (no held list, more than a page of new episodes, an episode removed from the
+  middle) loads the whole listing again.
+- A list that was last loaded whole a week ago is loaded whole again.
+
+The list is served without a check for a few hours, shorter than the library sync interval,
+so each sync checks it once. A refresh, and a sync that sees the episode count change, check it
+right away. Played state and resume points in the list only come from the pages read, so those
+of an older episode can be up to a week behind. Playing a podcast skips the episodes the list
+marks as played and, with podcast progress sync on, requests the live resume point of each one
+it does not, until it finds the one to play. The weekly load, one request per 50 episodes, keeps
+that walk short for episodes finished in the Spotify app. It also corrects a removal hidden by
+an episode added further down the listing, which leaves the count unchanged.
+
 ## Soloist specifics
 
 The heavy lifting (managed binary install with 90-day build expiry, WebSocket client,

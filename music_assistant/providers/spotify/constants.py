@@ -83,6 +83,17 @@ GLOBAL_SEARCH_TIMEOUT = 4
 # budget all installs without their own Client ID share (1 per 2 seconds), and it keeps the
 # playlist search within GLOBAL_SEARCH_TIMEOUT
 GLOBAL_SEARCH_LIMIT = 20
+# a podcast's episode list is kept until the podcast goes unused this long, and kept current
+# from the first page of its listing
+EPISODE_LIST_EXPIRATION = 30 * 24 * 3600
+# seconds an episode list is served without checking Spotify; shorter than the library sync
+# interval, so every sync checks it
+EPISODE_LIST_CHECK_INTERVAL = 6 * 3600
+# seconds after which an episode list is loaded whole again, which updates the played state
+# and details of the episodes past the first page
+EPISODE_LIST_RELOAD_INTERVAL = 7 * 24 * 3600
+# episodes per page of a show's episode listing, the most Spotify returns
+EPISODE_PAGE_SIZE = 50
 
 # OAuth Settings
 SCOPE = [
