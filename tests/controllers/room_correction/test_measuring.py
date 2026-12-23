@@ -218,6 +218,38 @@ async def test_spot_with_repeat_issue_is_measured_again(
     ]
 
 
+async def test_issues_in_view_are_those_of_the_spot_to_measure_next(
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With two refused spots the reason shown is that of the first, then that of the second."""
+    session = await start_session(controller)
+    await measure_step(session)
+    await controller.engine_lock.acquire()
+    engine = cast("FakeEngine", controller.engine)
+    refused = iter([[PHONE_MOVED], [CLIPPING], []])
+    analyze_spot = engine.analyze_spot
+
+    def _analyze(*args: Any) -> StepResult:
+        engine.spot_issues = next(refused)
+        return analyze_spot(*args)
+
+    monkeypatch.setattr(engine, "analyze_spot", _analyze)
+    await record_spot(session)
+    await record_spot(session)
+    controller.engine_lock.release()
+    await asyncio.wait(session._analyses)
+    first = (session.next_spot, session.issues)
+
+    await record_spot(session)
+    recorded_again = (session.next_spot, session.issues)
+    await asyncio.wait(session._analyses)
+
+    assert first == (0, [PHONE_MOVED])
+    assert recorded_again == (1, [CLIPPING])
+    assert (session.next_spot, session.issues) == (1, [CLIPPING])
+
+
 async def test_retry_of_a_spot_whose_pilots_faded_is_analyzed_as_faded_before(
     controller: RoomCorrectionController,
 ) -> None:

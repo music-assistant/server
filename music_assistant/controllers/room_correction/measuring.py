@@ -561,9 +561,8 @@ class Measuring(PlayerControl):
             self._record_spot(index, RoomCorrectionSpotStatus.OK, issues)
             self._spots_ok[index] = result
         # the issues of a refused spot stay in view until it is measured again
-        if result.needs_repeat or (
-            self.state != SessionState.MEASURING and self._spot_to_repeat is None
-        ):
+        to_repeat = self._spot_to_repeat
+        if to_repeat == index or (to_repeat is None and self.state != SessionState.MEASURING):
             self.issues = issues
         if self.state != SessionState.MEASURING:
             self._advance()
@@ -671,8 +670,14 @@ class Measuring(PlayerControl):
         return hints[index] if index < len(hints) else RoomCorrectionSpotHint.ROOM_OTHER
 
     def _advance(self) -> None:
-        """Point at the spot to measure next: the lowest one to repeat, else the next new one."""
-        if (index := self._spot_to_repeat) is None:
+        """
+        Point at the spot to measure next: the lowest one to repeat, else the next new one.
+
+        The issues in view become those of the spot to repeat.
+        """
+        if (index := self._spot_to_repeat) is not None:
+            self.issues = next(item.issues for item in self.spots if item.index == index)
+        else:
             index = self._again
         if index is None:
             index = max((item.index for item in self.spots), default=-1) + 1
