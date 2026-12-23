@@ -13,6 +13,8 @@ A profile holds:
 | `session_id` | The measurement the profile was saved from. |
 | `test_volume` | The player volume the test signals played at. |
 | `variant` | The version of the correction: `parametric`, `detailed`, `bass_timing` or `full_timing`. |
+| `sound` | The sound setting it was designed with: `preset`, `bass_db` and `treble_db`. |
+| `options` | The design options it was designed with, each name with whether it is on. |
 | `level_match_db` | The gain the profile plays with. |
 | `peq` | For a parametric profile, its `bands` (channel, type, frequency, q, gain), `preamp_db` and `channel_gain_db` per speaker, null for other versions. |
 | `correction` | The sample rate, channel count and delay in samples of the taps in `correction.wav`. |
