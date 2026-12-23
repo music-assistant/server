@@ -166,6 +166,17 @@ async def _set_podcast_genres(mass: MusicAssistant, podcast_id: int, genres: lis
     await mass.music.database.commit()
 
 
+async def _insert_scan_mapping(
+    mass: MusicAssistant, genre_id: int, track_id: int, alias: str
+) -> None:
+    """Insert a non-manual track mapping the way the genre scan does, storing one tag."""
+    await mass.music.database.insert(
+        DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+        {"genre_id": genre_id, "media_id": track_id, "media_type": "track", "alias": alias},
+        allow_replace=True,
+    )
+
+
 async def _add_test_album(mass: MusicAssistant, name: str) -> Album:
     """Add a minimal album to the library."""
     album = Album(
@@ -574,6 +585,78 @@ class TestAliasOperations:
             limit=0,
         )
         assert len(rows) == 0
+
+    async def test_remove_alias_keeps_items_tagged_with_another_matching_tag(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """An item whose other tag still matches the genre stays, whatever order the tags are in."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("RaKeepGenre"))
+        genre_id = int(genre.item_id)
+        await genre_ctrl.add_alias(genre.item_id, "RaKeepAlias")
+        tag_orders = [["RaKeepGenre", "RaKeepAlias"], ["RaKeepAlias", "RaKeepGenre"]]
+        keep_ids = []
+        for index, tags in enumerate(tag_orders):
+            track = await _add_test_track(mass, f"RaKeep Track {index}")
+            await _set_track_genres(mass, int(track.item_id), tags)
+            # the table keeps one tag per row: the removed alias is what both rows store
+            await _insert_scan_mapping(mass, genre_id, int(track.item_id), "RaKeepAlias")
+            keep_ids.append(int(track.item_id))
+        only_alias = await _add_test_track(mass, "RaKeep Only Alias Track")
+        await _set_track_genres(mass, int(only_alias.item_id), ["RaKeepAlias"])
+        await _insert_scan_mapping(mass, genre_id, int(only_alias.item_id), "RaKeepAlias")
+
+        await genre_ctrl.remove_alias(genre.item_id, "RaKeepAlias")
+
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT media_id, alias, is_manual, is_derived "
+            f"FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} WHERE genre_id = :gid",
+            {"gid": genre_id},
+            limit=0,
+        )
+        assert {int(row["media_id"]) for row in rows} == set(keep_ids)
+        for row in rows:
+            assert row["alias"] == "RaKeepGenre"
+            assert not row["is_manual"]
+            assert not row["is_derived"]
+
+    async def test_remove_alias_removes_every_spelling(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Mappings stored under another punctuation of the removed alias go as well."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("RaSpellGenre"))
+        await genre_ctrl.add_alias(genre.item_id, "Ra Spell Alias")
+        for index, spelling in enumerate(("Ra-Spell-Alias", "raspellalias")):
+            track = await _add_test_track(mass, f"RaSpell Track {index}")
+            await _set_track_genres(mass, int(track.item_id), [spelling])
+            await _insert_scan_mapping(mass, int(genre.item_id), int(track.item_id), spelling)
+
+        await genre_ctrl.remove_alias(genre.item_id, "Ra Spell Alias")
+
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT media_id FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} WHERE genre_id = :gid",
+            {"gid": int(genre.item_id)},
+            limit=0,
+        )
+        assert not rows
+
+    async def test_remove_alias_does_not_restore_excluded_item(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """An item with an exclusion for the genre is not mapped again by a remaining tag."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("RaExclGenre"))
+        genre_id = int(genre.item_id)
+        await genre_ctrl.add_alias(genre.item_id, "RaExclAlias")
+        track = await _add_test_track(mass, "RaExcl Track")
+        await _set_track_genres(mass, int(track.item_id), ["RaExclGenre", "RaExclAlias"])
+        await _insert_scan_mapping(mass, genre_id, int(track.item_id), "RaExclAlias")
+        await mass.music.database.insert(
+            DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
+            {"genre_id": genre_id, "media_id": int(track.item_id), "media_type": "track"},
+        )
+
+        await genre_ctrl.remove_alias(genre.item_id, "RaExclAlias")
+
+        assert not await genre_ctrl.has_genre_mappings(MediaType.TRACK, track.item_id)
 
     async def test_add_alias_not_found(self, genre_ctrl: GenreController) -> None:
         """add_alias for nonexistent genre raises MediaNotFoundError."""

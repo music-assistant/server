@@ -63,7 +63,7 @@ from music_assistant.controllers.music.listing import resolve_listing_sort
 from music_assistant.controllers.tasks.context import update_current_task_progress_text
 from music_assistant.helpers.database import UNSET
 from music_assistant.helpers.datetime import local_clock_time_to_utc
-from music_assistant.helpers.json import json_loads, serialize_to_json
+from music_assistant.helpers.json import json_dumps, json_loads, serialize_to_json
 
 from .base import MediaControllerBase
 
@@ -118,6 +118,22 @@ class _SyncGenreLookup:
     primary_name_to_genre: dict[str, int]
     alias_to_genre: dict[str, list[int]]
     excluded_names: set[str]
+
+
+# rows of a large listing handled between two yields to the event loop
+LOOP_YIELD_EVERY_ROWS = 2000
+
+
+@dataclass(slots=True)
+class _AliasRemovalPlan:
+    """The items that lose a genre, and the ones another tag keeps in it, when an alias goes."""
+
+    # (media_type value, media_id) of the items that lose the genre
+    leaving: list[tuple[str, int]]
+    # (media_type value, media_id) -> the tag that keeps the item in the genre
+    staying: dict[tuple[str, int], str]
+    # the raw spellings of the removed alias that the genre's mappings store
+    spellings: list[str]
 
 
 # Curated default genres per taxonomy: (content_type, mapping). Music keeps content_type None;
@@ -940,32 +956,31 @@ class GenreController(MediaControllerBase[Genre]):
         """
         Remove an alias string from a genre.
 
+        Items that are still tagged with the genre's name or one of its remaining aliases
+        keep their mapping to the genre.
+
         :param genre_id: Database ID of the genre.
         :param alias: Alias string to remove.
         :raises ValueError: If trying to remove the genre's own name.
         """
         db_id = int(genre_id)
         genre = await self.get_library_item(db_id)
-        if create_safe_string(alias, True, True) == create_safe_string(genre.name, True, True):
-            msg = (
-                f"Cannot remove self-alias '{alias}' from genre '{genre.name}'. "
-                f"Delete the genre instead."
-            )
-            raise ValueError(msg)
-        aliases = list(genre.genre_aliases) if genre.genre_aliases else []
+        plan = await self._plan_alias_removal(genre, alias)
         alias_norm = create_safe_string(alias, True, True)
+        aliases = list(genre.genre_aliases) if genre.genre_aliases else []
         aliases = [a for a in aliases if create_safe_string(a, True, True) != alias_norm]
         await self.mass.music.database.update(
             self.db_table,
             {"item_id": db_id},
             {"genre_aliases": serialize_to_json(aliases)},
         )
-        # Remove media mappings that were created via this alias (case-insensitive)
-        await self.mass.music.database.execute(
-            f"DELETE FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
-            "WHERE genre_id = :genre_id AND LOWER(alias) = LOWER(:alias)",
-            {"genre_id": db_id, "alias": alias},
+        # Remove media mappings that were created via any spelling of this alias
+        await self.mass.music.database.execute_write(
+            f"DELETE FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} WHERE genre_id = :genre_id "
+            "AND alias IN (SELECT value FROM json_each(:spellings))",
+            {"genre_id": db_id, "spellings": json_dumps(plan.spellings)},
         )
+        await self._map_items_by_tag(db_id, plan.staying)
         # Derived album/artist rows can be left orphaned by the deleted track rows.
         await self._propagate_genre_mappings_to_parents()
         updated = await self.get_library_item(db_id)
@@ -2605,3 +2620,115 @@ class GenreController(MediaControllerBase[Genre]):
             if track_key := source_keys.get((row["provider_instance"], row["provider_item_id"])):
                 candidates.setdefault(int(row["item_id"]), set()).add(track_key)
         return candidates
+
+    async def _plan_alias_removal(self, genre: Genre, alias: str) -> _AliasRemovalPlan:
+        """
+        Work out which items lose a genre when an alias is removed from it.
+
+        An item stays when one of its other raw tags still resolves to the genre.
+
+        :param genre: The genre the alias is removed from.
+        :param alias: The alias to remove.
+        :raises ValueError: If the alias is the genre's own name.
+        """
+        genre_id = int(genre.item_id)
+        alias_norm = create_safe_string(alias, True, True)
+        genre_norm = create_safe_string(genre.name, True, True)
+        if alias_norm == genre_norm:
+            msg = (
+                f"Cannot remove self-alias '{alias}' from genre '{genre.name}'. "
+                f"Delete the genre instead."
+            )
+            raise ValueError(msg)
+        remaining_norms = {genre_norm}
+        if not self.mass.music.use_genre_tags_as_is:
+            for remaining_alias in genre.genre_aliases or []:
+                remaining_norm = create_safe_string(remaining_alias, True, True)
+                if remaining_norm and remaining_norm != alias_norm:
+                    remaining_norms.add(remaining_norm)
+        # a tag that is the name of another genre only resolves to that genre
+        _, primary_name_to_genre = await self._build_genre_lookup(genre.content_type)
+        remaining_norms = {
+            norm
+            for norm in remaining_norms
+            if primary_name_to_genre.get(norm, genre_id) == genre_id
+        }
+
+        db = self.mass.music.database
+        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
+        # mappings store the raw tag, which may differ in punctuation from the alias
+        alias_rows = await db.get_rows_from_query(
+            f"SELECT DISTINCT alias FROM {gm} WHERE genre_id = :genre_id",
+            {"genre_id": genre_id},
+            limit=0,
+        )
+        spellings = [
+            row["alias"]
+            for row in alias_rows
+            if row["alias"] and create_safe_string(row["alias"], True, True) == alias_norm
+        ]
+        params = {"genre_id": genre_id, "spellings": json_dumps(spellings)}
+        affected_rows = await db.get_rows_from_query(
+            f"SELECT media_type, media_id FROM {gm} WHERE genre_id = :genre_id "
+            "AND alias IN (SELECT value FROM json_each(:spellings))",
+            params,
+            limit=0,
+        )
+        excluded_rows = await db.get_rows_from_query(
+            f"SELECT media_type, media_id FROM {DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION} "
+            "WHERE genre_id = :genre_id",
+            {"genre_id": genre_id},
+            limit=0,
+        )
+        excluded = {(row["media_type"], int(row["media_id"])) for row in excluded_rows}
+        keeping_tags: dict[tuple[str, int], str] = {}
+        for table, media_type in dict(GENRE_BUCKETS)[genre.content_type]:
+            tag_rows = await db.get_rows_from_query(
+                f"SELECT m.media_id, TRIM(g.value) AS tag FROM {gm} m "
+                f"JOIN {table} t ON t.item_id = m.media_id, "
+                "json_each(t.metadata, '$.genres') AS g "
+                "WHERE m.genre_id = :genre_id AND m.media_type = :media_type "
+                "AND m.alias IN (SELECT value FROM json_each(:spellings)) "
+                "AND json_type(t.metadata, '$.genres') = 'array' "
+                "AND g.type = 'text' AND TRIM(g.value) != '' ORDER BY m.media_id, g.key",
+                {**params, "media_type": media_type.value},
+                limit=0,
+            )
+            for index, row in enumerate(tag_rows):
+                if index % LOOP_YIELD_EVERY_ROWS == 0:
+                    await asyncio.sleep(0)
+                key = (media_type.value, int(row["media_id"]))
+                if key not in keeping_tags and (
+                    create_safe_string(row["tag"], True, True) in remaining_norms
+                ):
+                    keeping_tags[key] = row["tag"]
+        plan = _AliasRemovalPlan(leaving=[], staying={}, spellings=spellings)
+        for index, row in enumerate(affected_rows):
+            if index % LOOP_YIELD_EVERY_ROWS == 0:
+                await asyncio.sleep(0)
+            key = (row["media_type"], int(row["media_id"]))
+            if key in keeping_tags and key not in excluded:
+                plan.staying[key] = keeping_tags[key]
+            else:
+                plan.leaving.append(key)
+        return plan
+
+    async def _map_items_by_tag(
+        self, genre_id: int, tags_by_item: Mapping[tuple[str, int], str]
+    ) -> None:
+        """
+        Map items to a genre through the raw tag that resolves to it.
+
+        :param genre_id: Database ID of the genre.
+        :param tags_by_item: The tag to store as alias, by (media type value, media id).
+        """
+        if not tags_by_item:
+            return
+        rows = [[media_type, media_id, tag] for (media_type, media_id), tag in tags_by_item.items()]
+        await self.mass.music.database.execute_write(
+            f"INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
+            "(genre_id, media_id, media_type, alias) "
+            "SELECT :genre_id, json_extract(value, '$[1]'), json_extract(value, '$[0]'), "
+            "json_extract(value, '$[2]') FROM json_each(:rows)",
+            {"genre_id": genre_id, "rows": json_dumps(rows)},
+        )
