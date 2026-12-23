@@ -2,9 +2,10 @@
 The part of the troubleshooter for the playback problems of a player.
 
 It asks what the user notices on a player and offers the change of its settings that helps,
-which the flow engine saves when the flow finishes. A problem its protocol declares can also
-hand over to something else that helps. When there is nothing left to change, the flow ends in
-a report of the problem instead.
+which the flow engine saves when the flow finishes. When the player reaches Music Assistant on
+another address than the one players fetch the audio from, it offers that address first. A
+problem its protocol declares can also hand over to something else that helps. When there is
+nothing left to change, the flow ends in a report of the problem instead.
 
 The settings it looks at are those of the protocol the player plays through, as the config of
 the player holds them. Besides its own problems it offers the ones that protocol declares.
@@ -15,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
+from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ProviderType
 
@@ -24,6 +26,7 @@ from music_assistant.constants import (
     CONF_PLAYBACK_QUALITY,
     CONF_PLUGIN_KEY_SPLITTER,
     CONF_PROTOCOL_KEY_SPLITTER,
+    CONF_PUBLISH_IP,
     CONF_RADIO_PLAYBACK_QUALITY,
     FOLLOW_THE_STATION,
     SAME_AS_PLAYBACK_QUALITY,
@@ -47,6 +50,8 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     PROBLEM_DESCRIBE,
     PROBLEM_NOT_LISTED,
     PROVIDER_ERROR_STATUSES,
+    STREAMS_SAVED_STEP_ID,
+    caller_has_scope,
     create_declared_fix_entry,
     create_declared_hint,
     create_problem_entry,
@@ -61,6 +66,7 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     offers,
     set_target,
 )
+from music_assistant.helpers.util import get_publish_ip_candidates, is_on_local_subnet
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -84,6 +90,10 @@ CONF_NO_SOUND_HINT: Final[str] = "troubleshoot_no_sound_hint"
 CONF_DROPOUTS_HINT: Final[str] = "troubleshoot_dropouts_hint"
 CONF_CONTINUOUS_STREAM_HINT: Final[str] = "troubleshoot_continuous_stream_hint"
 CONF_PLAYER_PROVIDER: Final[str] = "troubleshoot_player_provider"
+CONF_PUBLISH_IP_HINT: Final[str] = "troubleshoot_publish_ip_hint"
+
+# the step that offers the address the player reaches Music Assistant on as the published one
+PUBLISH_IP_STEP_ID: Final[str] = "publish_ip"
 
 # the step that offers the player providers with an error, for a player that is not found
 PLAYER_PROVIDERS_STEP_ID: Final[str] = "player_providers"
@@ -135,6 +145,7 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     declared = await protocol.get_troubleshoot_problems() if protocol is not None else []
     declared_keys = [key for problem in declared for key in problem.settings]
     settings = await _get_playback_settings(mass, player, protocol, declared_keys)
+    publish_ip_change = await _get_publish_ip_change(mass, player)
     engine = await get_ai_engine(mass)
     # the protocol labels the problems it declares; its strings fall back to the common ones
     problem_owner = protocol.translation_owner if protocol is not None else None
@@ -149,14 +160,22 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
         )
     entries.append(
         create_problem_entry(
-            _get_problems(settings, [p.id for p in declared], describe=engine is not None),
+            _get_problems(
+                settings,
+                [p.id for p in declared],
+                describe=engine is not None,
+                publish_ip_change=publish_ip_change is not None,
+            ),
             problem_owner,
         )
     )
     values = await session.form(entries, step_id="problem")
     problem = str(values[CONF_PROBLEM])
     declared_problem = next((p for p in declared if p.id == problem), None)
-    if problem == PROBLEM_NO_SOUND and (changes := _get_no_sound_changes(settings)):
+    if problem in (PROBLEM_NO_SOUND, PROBLEM_DROPOUTS) and publish_ip_change is not None:
+        # no other setting helps while the player can not reach the address it gets
+        await _offer_publish_ip_change(session, publish_ip_change)
+    elif problem == PROBLEM_NO_SOUND and (changes := _get_no_sound_changes(settings)):
         hint = ConfigEntry(key=CONF_NO_SOUND_HINT, type=ConfigEntryType.LABEL)
         await _offer_player_changes(session, player, changes, PROBLEM_NO_SOUND, hint)
     elif problem == PROBLEM_DROPOUTS and (changes := _get_dropout_changes(settings)):
@@ -344,6 +363,57 @@ async def _offer_player_changes(
     )
 
 
+async def _get_publish_ip_change(mass: MusicAssistant, player: Player) -> ConfigEntry | None:
+    """Return the Published IP address entry set to the address the player reaches us on, or None."""
+    if not (player_ip := player.device_info.ip_address) or not caller_has_scope(
+        Scope.CONFIG_CORE_WRITE
+    ):
+        return None
+    publish_ip = mass.streams.publish_ip
+    source_ip = await mass.streams.get_source_ip(player_ip)
+    if (
+        not source_ip
+        or source_ip == publish_ip
+        # an address of the other IP family would no longer reach the players of this one
+        or (":" in source_ip) != (":" in publish_ip)
+        # not the address of a container, VM or VPN interface
+        or source_ip not in await get_publish_ip_candidates(include_ipv6=True)
+        # a player on another network reaches this host through a router or NAT, such as a
+        # container on a bridged network, where the published address may be right
+        or not await is_on_local_subnet(source_ip, player_ip)
+        # the player reaches the published address on its own network already
+        or await is_on_local_subnet(publish_ip, player_ip)
+    ):
+        return None
+    for other in mass.players.iter_players():
+        other_ip = other.device_info.ip_address
+        if other is player or not other_ip:
+            continue
+        # a player on the network of the published address would no longer reach it
+        if await is_on_local_subnet(publish_ip, other_ip) and not await is_on_local_subnet(
+            source_ip, other_ip
+        ):
+            return None
+    config = await mass.config.get_core_config(mass.streams.domain)
+    return replace(config.values[CONF_PUBLISH_IP], value=source_ip)
+
+
+async def _offer_publish_ip_change(session: SetupSession, change: ConfigEntry) -> None:
+    """Offer the address the player reaches this host on as the Published IP address."""
+    hint = ConfigEntry(
+        key=CONF_PUBLISH_IP_HINT,
+        type=ConfigEntryType.LABEL,
+        translation_params=[session.mass.streams.publish_ip, str(change.value)],
+    )
+    await offer_changes(
+        session,
+        [change],
+        step_id=PUBLISH_IP_STEP_ID,
+        hint=hint,
+        finish_step_id=STREAMS_SAVED_STEP_ID,
+    )
+
+
 async def _get_playback_settings(
     mass: MusicAssistant,
     player: Player,
@@ -377,15 +447,18 @@ async def _get_playback_settings(
     )
 
 
-def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bool) -> list[str]:
+def _get_problems(
+    settings: _PlaybackSettings, declared: list[str], describe: bool, publish_ip_change: bool
+) -> list[str]:
     """
     Return the problems that apply to a player, in the order to offer them.
 
     :param settings: The playback settings of the player.
     :param declared: The ids of the problems the protocol it plays through declares.
     :param describe: Whether to offer to describe the problem to an AI engine.
+    :param publish_ip_change: Whether the Published IP address is offered for the player.
     """
-    problems = [PROBLEM_NO_SOUND] if _get_no_sound_changes(settings) else []
+    problems = [PROBLEM_NO_SOUND] if publish_ip_change or _get_no_sound_changes(settings) else []
     problems.append(PROBLEM_DROPOUTS)
     # a protocol that offers no other method than the continuous stream plays the queue as one
     # stream already

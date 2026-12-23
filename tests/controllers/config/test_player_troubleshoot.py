@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
@@ -27,11 +29,14 @@ from music_assistant.constants import (
     CONF_PLAYBACK_QUALITY,
     CONF_PREFERRED_OUTPUT_PROTOCOL,
     CONF_PROTOCOL_KEY_SPLITTER,
+    CONF_PUBLISH_IP,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SYNC_ADJUST,
+    CONF_VALUE_AUTO,
     PlaybackMethod,
     PlaybackQuality,
 )
+from music_assistant.controllers.config.troubleshoot import player as player_troubleshoot
 from music_assistant.controllers.config.troubleshoot.ai import (
     CONF_AI_ACTION,
     CONF_DESCRIPTION,
@@ -43,14 +48,18 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     DECLARED_PROBLEM_STEP_ID,
     PLAYER_SAVED_STEP_ID,
     REPORT_STEP_ID,
+    STREAMS_SAVED_STEP_ID,
 )
 from music_assistant.controllers.config.troubleshoot.player import (
     CONF_CONTINUOUS_STREAM_HINT,
     CONF_DROPOUTS_HINT,
     CONF_NO_SOUND_HINT,
+    CONF_PUBLISH_IP_HINT,
     CONF_VIA,
+    PUBLISH_IP_STEP_ID,
 )
 from music_assistant.controllers.players.controller import PlayerController
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from scripts.build_translations import build_translations_source
@@ -59,7 +68,7 @@ from tests.common import MockProtocol, use_player_registry
 from .helpers import attach_on_config, use_ai_engine
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
+    from music_assistant_models.config_entries import ConfigValueType
     from music_assistant_models.setup_flow import SetupFlowStep
 
     from music_assistant.mass import MusicAssistant
@@ -75,6 +84,12 @@ QUALITY_REPLY = (
 )
 HANDOVER_STEP_ID = "measure_delay"
 FIX_KEY = f"troubleshoot_{PROBLEM_OUT_OF_SYNC}_fix"
+# a host on two networks that publishes the one the player is not on
+PLAYER_IP = "192.168.3.20"
+PUBLISHED_IP = "192.168.2.56"
+ROUTED_IP = "192.168.3.56"
+# the networks of the addresses of this host, by the prefix of the addresses on them
+NETWORKS = {PUBLISHED_IP: "192.168.2.", ROUTED_IP: "192.168.3."}
 # the protocols play media and take a queue, so they get every playback setting
 FEATURES = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE}
 
@@ -229,6 +244,56 @@ async def _pick(mass: MusicAssistant, problem: str) -> SetupFlowStep:
 def _setting_entries(step: SetupFlowStep) -> dict[str, ConfigValueType]:
     """Return the settings a form step offers, by key, with the values they are set to."""
     return {entry.key: entry.value for entry in step.entries if entry.type != ConfigEntryType.LABEL}
+
+
+def _attach_player_on_network(
+    mass: MusicAssistant,
+    protocol_class: type[MockProtocol] = MockProtocol,
+    player_ip: str | None = PLAYER_IP,
+) -> Player:
+    """Attach a player with a native protocol that knows the address of the device."""
+    player, protocol = _attach_player(mass, protocol_class)
+    protocol._attr_device_info.ip_address = player_ip
+    player.refresh_state(signal_event=False)
+    return player
+
+
+def _use_streams(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    routed_ip: str = ROUTED_IP,
+    candidates: tuple[str, ...] = (PUBLISHED_IP, ROUTED_IP),
+    networks: dict[str, str] | None = None,
+) -> MagicMock:
+    """Give the server a stream server that publishes an address the player is not routed to."""
+    streams = MagicMock()
+    streams.domain = "streams"
+    streams.publish_ip = PUBLISHED_IP
+    streams.get_source_ip = AsyncMock(return_value=routed_ip)
+    streams.get_config_entries = AsyncMock(
+        return_value=(
+            ConfigEntry(
+                key=CONF_PUBLISH_IP,
+                type=ConfigEntryType.STRING,
+                default_value=CONF_VALUE_AUTO,
+                required=False,
+                requires_reload=True,
+            ),
+        )
+    )
+    streams.update_config = AsyncMock()
+    mass.streams = streams
+    monkeypatch.setattr(
+        player_troubleshoot, "get_publish_ip_candidates", AsyncMock(return_value=candidates)
+    )
+    networks = NETWORKS if networks is None else networks
+    monkeypatch.setattr(
+        player_troubleshoot,
+        "is_on_local_subnet",
+        AsyncMock(side_effect=lambda local, target: target.startswith(networks.get(local, "-"))),
+    )
+    return streams
 
 
 @pytest.mark.parametrize(
@@ -558,6 +623,102 @@ async def test_grouped_player_also_updates_its_leader(
 
     assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == level
     assert await _value(mass, LEADER_ID, CONF_PLAYBACK_QUALITY) == level
+
+
+@pytest.mark.parametrize(
+    ("problem", "protocol_class"),
+    [("no_sound", MockProtocol), ("dropouts", MockProtocol), ("no_sound", _AirPlayLikeProtocol)],
+)
+async def test_unreachable_published_address_is_offered_first_and_saved(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+    protocol_class: type[MockProtocol],
+) -> None:
+    """A player on another network than the published address is offered its own address."""
+    _attach_player_on_network(mass, protocol_class)
+    streams = _use_streams(mass, monkeypatch)
+
+    step = await _pick(mass, problem)
+
+    # offered before any playback quality, which can not help while the address is wrong
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == PUBLISH_IP_STEP_ID
+    hint = step.entries[0]
+    assert hint.key == CONF_PUBLISH_IP_HINT
+    assert hint.translation_params == [PUBLISHED_IP, ROUTED_IP]
+    assert _setting_entries(step) == {CONF_PUBLISH_IP: ROUTED_IP}
+    finish = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == STREAMS_SAVED_STEP_ID
+    assert finish.result == {"player_id": PLAYER_ID}
+    assert mass.config.get_raw_core_config_value("streams", CONF_PUBLISH_IP) == ROUTED_IP
+    streams.update_config.assert_awaited_once()
+    cast("AsyncMock", mass.players.on_player_config_change).assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("player_ip", "routed_ip", "candidates", "networks", "role"),
+    [
+        # the address of the player is not known
+        (None, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.ADMIN),
+        # the player reaches the published address already
+        (PLAYER_IP, PUBLISHED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.ADMIN),
+        # the player reaches this host on an address no device on the network may use
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP,), NETWORKS, UserRole.ADMIN),
+        # an address of the other IP family
+        ("fd00::20", "fd00::56", (PUBLISHED_IP, "fd00::56"), NETWORKS, UserRole.ADMIN),
+        # the player is on another network, like a container on a bridged network
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), {}, UserRole.ADMIN),
+        # both addresses of this host are on the network of the player
+        (
+            PLAYER_IP,
+            ROUTED_IP,
+            (PUBLISHED_IP, ROUTED_IP),
+            {PUBLISHED_IP: "192.168.3.", ROUTED_IP: "192.168.3."},
+            UserRole.ADMIN,
+        ),
+        # the caller may not change the settings of Music Assistant itself
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.SERVICE),
+    ],
+)
+async def test_published_address_is_not_offered_without_a_better_one(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    player_ip: str | None,
+    routed_ip: str,
+    candidates: tuple[str, ...],
+    networks: dict[str, str],
+    role: UserRole,
+) -> None:
+    """The playback quality is offered as usual when no other address can be proposed."""
+    _attach_player_on_network(mass, player_ip=player_ip)
+    _use_streams(mass, monkeypatch, routed_ip=routed_ip, candidates=candidates, networks=networks)
+    set_current_user(User(user_id="caller", username="caller", role=role))
+
+    step = await _pick(mass, "dropouts")
+
+    assert step.step_id == "dropouts"
+    assert _setting_entries(step) == {CONF_PLAYBACK_QUALITY: "compressed"}
+
+
+async def test_published_address_is_not_offered_when_other_players_rely_on_it(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another player on the network of the published address keeps that address."""
+    _attach_player_on_network(mass)
+    other, protocol = _attach_player(
+        mass, player_id="pl_other", protocol_id="own_2", name="Other player"
+    )
+    protocol._attr_device_info.ip_address = "192.168.2.30"
+    other.refresh_state(signal_event=False)
+    _use_streams(mass, monkeypatch)
+
+    step = await _pick(mass, "dropouts")
+
+    assert step.step_id == "dropouts"
+    assert _setting_entries(step) == {CONF_PLAYBACK_QUALITY: "compressed"}
 
 
 async def test_pause_between_tracks_proposes_the_continuous_stream(mass: MusicAssistant) -> None:
