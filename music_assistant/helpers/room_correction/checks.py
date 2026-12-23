@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from functools import partial
 
 import numpy as np
@@ -900,7 +901,8 @@ def _step_shapes(
         default=None,
     )
     if worst is not None and worst[0] > STEP_SHAPE_MAX_DB:
-        octave = [round(worst[2] / np.sqrt(2), 1), round(worst[2] * np.sqrt(2), 1)]
+        # NumPy's square root would leave NumPy numbers, which `json_dumps` refuses
+        octave = [round(worst[2] / math.sqrt(2), 1), round(worst[2] * math.sqrt(2), 1)]
         detail = {"shape_db": worst[1], "ranges_hz": [octave], "step_db": worst[3]}
         issues.append(Issue("level_dependent", "info", detail=detail))
     return shapes

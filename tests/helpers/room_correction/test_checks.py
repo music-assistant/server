@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import scipy.signal as sig
 
+from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.room_correction.checks import (
     STEP_BAND_HZ,
     level_step_check,
@@ -220,6 +221,7 @@ def test_level_step_reports_a_bass_that_grows_at_quiet_levels(level_step: Schedu
     issue = next(i for i in shaped.issues if i.code == "level_dependent")
     assert issue.detail["ranges_hz"] == [[88.4, 176.8]]
     assert issue.detail["shape_db"] > 2.0
+    assert json_loads(json_dumps(issue.detail)) == issue.detail
 
 
 def test_level_step_flags_compressed_steps(level_step: Schedule) -> None:
