@@ -43,9 +43,11 @@ from music_assistant.controllers.config.troubleshoot.ai import (
 )
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
+    CONF_GUIDANCE_ACTION,
     CONF_PROBLEM,
     DECLARED_FIX_STEP_ID,
     DECLARED_PROBLEM_STEP_ID,
+    GUIDANCE_HELPED_STEP_ID,
     PLAYER_SAVED_STEP_ID,
     REPORT_STEP_ID,
     STREAMS_SAVED_STEP_ID,
@@ -321,19 +323,19 @@ def _use_streams(
         (
             MockProtocol,
             FEATURES,
-            ["no_sound", "dropouts", "pause_between_tracks", "not_listed"],
+            ["no_sound", "dropouts", "pause_between_tracks", "not_updating", "not_listed"],
         ),
         # a player that takes no queue plays track by track or a continuous stream
         (
             MockProtocol,
             {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA},
-            ["no_sound", "dropouts", "pause_between_tracks", "not_listed"],
+            ["no_sound", "dropouts", "pause_between_tracks", "not_updating", "not_listed"],
         ),
         # a player that gets one stream offers the continuous stream only
         (
             _OneStreamProtocol,
             {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA},
-            ["no_sound", "dropouts", "not_listed"],
+            ["no_sound", "dropouts", "not_updating", "not_listed"],
         ),
     ],
 )
@@ -594,7 +596,7 @@ async def test_dropouts_sets_the_protocol_the_player_plays_through(mass: MusicAs
 async def test_dropouts_without_a_lighter_level_reports(
     mass: MusicAssistant, already_compressed: bool
 ) -> None:
-    """A player that plays compressed already, or has no such level, goes to the report."""
+    """A player that plays compressed already, or has no such level, can go on to the report."""
     if already_compressed:
         _attach_player(mass)
         await mass.config.save_player_config(PLAYER_ID, {CONF_PLAYBACK_QUALITY: "compressed"})
@@ -606,6 +608,9 @@ async def test_dropouts_without_a_lighter_level_reports(
 
     step = await _pick(mass, "dropouts")
 
+    assert step.step_id == "wifi_checklist"
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_GUIDANCE_ACTION: "report"})
+
     assert step.type == FlowStepType.FINISH
     assert step.step_id == REPORT_STEP_ID
     assert step.result is not None
@@ -615,6 +620,65 @@ async def test_dropouts_without_a_lighter_level_reports(
     quality = "High quality, compressed" if already_compressed else "Lossless, compressed"
     assert f"Playback quality: {quality}" in step.result["details"]
     on_player_config_change.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("problem", "step_id", "title"),
+    [
+        ("dropouts", "wifi_checklist", "Check the Wi-Fi of the player"),
+        ("not_updating", "reach_music_assistant", "Let the player reach Music Assistant"),
+    ],
+)
+async def test_guidance_that_helps_finishes_without_a_change(
+    mass: MusicAssistant, problem: str, step_id: str, title: str
+) -> None:
+    """A problem no setting fixes shows what the user can do, and closes when that helps."""
+    _attach_player(mass)
+    await mass.config.save_player_config(PLAYER_ID, {CONF_PLAYBACK_QUALITY: "compressed"})
+    on_player_config_change = cast("AsyncMock", mass.players.on_player_config_change)
+    on_player_config_change.reset_mock()
+
+    step = await _pick(mass, problem)
+
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == step_id
+    (action,) = step.entries
+    assert action.key == CONF_GUIDANCE_ACTION
+    # the only field, with its options shown: picking one submits the step
+    assert action.required
+    assert action.expanded_options
+    assert [option.value for option in action.options] == ["done", "report"]
+    finish = await mass.config.submit_setup_flow(step.flow_id, {CONF_GUIDANCE_ACTION: "done"})
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == GUIDANCE_HELPED_STEP_ID
+    assert finish.result == {}
+    on_player_config_change.assert_not_awaited()
+    # the texts of the steps resolve under the config controller
+    token = TRANSLATION_RESOLVER.set(partial(mass.translations.get_translation, locale="en"))
+    try:
+        assert step.to_dict()["title"] == title
+        assert step.to_dict()["description"]
+        assert finish.to_dict()["title"] == "Glad it helps"
+    finally:
+        TRANSLATION_RESOLVER.reset(token)
+
+
+async def test_not_updating_reports_the_player(mass: MusicAssistant) -> None:
+    """Volume or track info that does not follow the player can go on to the report."""
+    _attach_player(mass)
+
+    step = await _pick(mass, "not_updating")
+
+    assert step.step_id == "reach_music_assistant"
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_GUIDANCE_ACTION: "report"})
+
+    assert step.type == FlowStepType.FINISH
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert step.result["player_id"] == PLAYER_ID
+    assert step.result["problem"] == "not_updating"
+    assert step.result["summary"] == "Volume, track info or controls do not follow the player"
 
 
 @pytest.mark.parametrize(
@@ -786,6 +850,7 @@ async def test_output_protocol_proposes_the_next_protocol_and_saves_it(
         "dropouts",
         "pause_between_tracks",
         "output_protocol",
+        "not_updating",
         "not_listed",
     ]
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: "output_protocol"})
@@ -901,6 +966,7 @@ async def test_protocol_problem_lets_the_user_set_its_delay(mass: MusicAssistant
         "dropouts",
         "pause_between_tracks",
         PROBLEM_OUT_OF_SYNC,
+        "not_updating",
         "not_listed",
     ]
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: PROBLEM_OUT_OF_SYNC})

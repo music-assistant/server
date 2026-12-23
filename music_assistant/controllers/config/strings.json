@@ -72,6 +72,17 @@
     "troubleshoot_group_leader_note": {
       "label": "Also applied to {0}, which fetches the audio for the group."
     },
+    "troubleshoot_guidance_action": {
+      "label": "Does this help?",
+      "options": {
+        "done": "That helps",
+        "report": "Report the problem"
+      },
+      "option_descriptions": {
+        "done": "Close the troubleshooter.",
+        "report": "Report the problem to the Music Assistant team."
+      }
+    },
     "troubleshoot_media_type": {
       "label": "What is missing?",
       "options": {
@@ -177,6 +188,14 @@
     "output_protocol": {
       "title": "Play through another protocol"
     },
+    "wifi_checklist": {
+      "title": "Check the Wi-Fi of the player",
+      "description": "Playback that stutters or drops out usually comes from the Wi-Fi of the player:\n\n- **Weak signal**: place the player closer to the access point, or connect it with a cable.\n- **Busy 2.4 GHz channel**: pick another Wi-Fi channel in your router, or connect the player to 5 GHz if it can.\n- **Router or access point**: restart it. If it uses band steering or fast roaming, try with those turned off."
+    },
+    "reach_music_assistant": {
+      "title": "Let the player reach Music Assistant",
+      "description": "Most players report their volume, the track they play and button presses back to Music Assistant. When the player can not reach Music Assistant, the music still plays, but the volume jumps back and the track info stops updating.\n\n- Put the player and Music Assistant on the same network.\n- On separate networks (VLANs), or with a firewall on the server or your router (such as the UniFi zone firewall or UFW), allow the player to connect to Music Assistant."
+    },
     "choose_fix": {
       "title": "Choose how to fix it"
     },
@@ -207,6 +226,10 @@
     "streams_saved": {
       "title": "Saved",
       "description": "Play a track or two to check. Still not right? Open the troubleshooter again: it suggests what else can help, or helps you report the problem."
+    },
+    "helped": {
+      "title": "Glad it helps",
+      "description": "Does the problem come back? Open the troubleshooter again."
     },
     "provider_saved": {
       "title": "Saved",
