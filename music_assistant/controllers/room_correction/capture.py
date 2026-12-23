@@ -386,6 +386,10 @@ class CaptureHandler:
         session = self.controller.sessions[str(hello["session_id"])]
         try:
             await connection.send({"type": "ready"})
+            if (reason := _capture_refusal(session)) is not None:
+                # the session ended meanwhile, and nothing would close this microphone again
+                await self._reject(request, ws, reason)
+                return
             # attaching sends the session to the client, which must follow the ready message
             await session.attach_capture(connection)
             loop = asyncio.get_running_loop()
@@ -420,14 +424,14 @@ class CaptureHandler:
     ) -> CaptureConnection | None:
         """Validate the hello message of a user and return the connection it describes."""
         session = self.controller.sessions.get(str(hello.get("session_id")))
-        if session is None or session.state in ENDED_STATES:
+        if session is None:
             await self._reject(request, ws, ErrorCode.UNKNOWN_SESSION)
             return None
         if not self.controller.may_use_session(user, session):
             await self._reject(request, ws, "Not allowed to use this player")
             return None
-        if session.state in RESULT_STATES:
-            await self._reject(request, ws, ErrorCode.INVALID_STATE)
+        if (reason := _capture_refusal(session)) is not None:
+            await self._reject(request, ws, reason)
             return None
         sample_rate = hello.get("sample_rate")
         if (
@@ -462,6 +466,13 @@ class CaptureHandler:
             model,
             hello.get("timestamps") is True,
         )
+
+
+def _capture_refusal(session: RoomCorrectionSession) -> ErrorCode | None:
+    """Return why a session takes no microphone, None when it takes one."""
+    if session.state in ENDED_STATES:
+        return ErrorCode.UNKNOWN_SESSION
+    return ErrorCode.INVALID_STATE if session.state in RESULT_STATES else None
 
 
 def _to_dbfs(value: float) -> float:

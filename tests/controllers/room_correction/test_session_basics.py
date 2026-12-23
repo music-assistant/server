@@ -330,6 +330,31 @@ async def test_player_that_goes_ends_its_session_and_the_microphone(
     assert controller.sessions == {}
 
 
+async def test_session_that_ends_while_a_microphone_connects_closes_it(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client told to start is not attached to a session that ended in between."""
+    data = await controller.start_session(PLAYER_ID)
+    session = controller.sessions[data.session_id]
+    send = capture_module.CaptureConnection.send
+
+    async def _send(self: capture_module.CaptureConnection, message: dict[str, Any]) -> None:
+        await send(self, message)
+        if message["type"] == "ready":
+            await controller.cancel_session(data.session_id)
+
+    monkeypatch.setattr(capture_module.CaptureConnection, "send", _send)
+
+    async with capture_server(controller, monkeypatch) as client, asyncio.timeout(5):
+        ws = await connect_capture(client, capture_hello(data.session_id))
+        ready = await ws.receive_json()
+        closing = await ws.receive()
+
+    assert ready == {"type": "ready"}
+    assert (closing.type, closing.extra) == (WSMsgType.CLOSE, "unknown_session")
+    assert session.capture is None
+
+
 async def test_capture_clients_are_capped_across_the_sessions_of_the_server(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
