@@ -1,4 +1,4 @@
-"""Core controller that plays a stored room correction profile on each player."""
+"""Core controller that measures a room with a phone and plays a correction on each player."""
 
 from __future__ import annotations
 
@@ -7,18 +7,24 @@ import logging
 import os
 import re
 import secrets
+import shutil
+from contextlib import aclosing
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 from music_assistant_models.auth import Scope
-from music_assistant_models.enums import EventType, PlayerType
+from music_assistant_models.constants import PLAYER_CONTROL_NONE
+from music_assistant_models.enums import ChannelLayout, ContentType, EventType, PlayerType
 from music_assistant_models.errors import (
     ActionUnavailable,
     InvalidCommand,
     InvalidDataError,
     PlayerUnavailableError,
 )
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.room_correction import (
     RoomCorrectionMode,
     RoomCorrectionProfile,
@@ -26,6 +32,7 @@ from music_assistant_models.room_correction import (
 )
 from music_assistant_models.room_correction import RoomCorrectionSession as SessionModel
 
+from music_assistant.constants import DEFAULT_STREAM_HEADERS
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_authenticated_user,
     get_current_user,
@@ -34,7 +41,9 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.controllers.webserver.helpers.ws_handshake import WebsocketHandshake
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.dsp import RoomCorrectionStage
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.core_controller import CoreController
 
@@ -47,27 +56,60 @@ from .constants import (
     IDLE_CLOSE_SECONDS,
     PROFILES_DIRNAME,
     PROFILES_ROUTE_PREFIX,
+    QUIET_START_VOLUME,
     ROOM_CORRECTION_DIRNAME,
+    SESSIONS_DIRNAME,
     SHUTDOWN_FILES_TIMEOUT,
+    SHUTDOWN_RESTORE_TIMEOUT,
+    SIGNAL_CODECS,
+    SIGNAL_ROUTE_PREFIX,
+    SPOTS_MAX,
+    TEST_VOLUME_CAP,
     TRANSLATION_OWNER,
     ErrorCode,
     api_error,
 )
 from .profiles import ProfileStore, equalizer_apo
-from .session import RoomCorrectionSession
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
+    from aiohttp.abc import AbstractStreamWriter
     from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
 
     from music_assistant.mass import MusicAssistant
 
     from .capture import CaptureHandler
+    from .engine import Engine
     from .models import StoredProfile
+    from .session import RoomCorrectionSession
 
 UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
+SENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+
+
+@dataclass
+class PublishedSignal:
+    """A test signal on the stream server."""
+
+    token: str
+    url: str
+    path: str
+    audio_format: AudioFormat
+    # what the player is sent when it asks under an extension that names no codec
+    codec: ContentType
+    # the player is told the length of what it is sent, which takes encoding all of it first
+    fixed_length: bool
+    # resolves with the loop time a player was first sent the file
+    fetched: asyncio.Future[float]
+    # the play command returned, a request before that is the player looking at the file
+    playing: bool = False
+
+    def note_fetched(self) -> None:
+        """Keep the time a player is first sent the signal."""
+        if not self.fetched.done():
+            self.fetched.set_result(asyncio.get_running_loop().time())
 
 
 class RoomCorrectionController(CoreController):
@@ -82,6 +124,11 @@ class RoomCorrectionController(CoreController):
         self.manifest.description = "Corrects how a player sounds in its room."
         self.manifest.icon = "tune-vertical"
         self.sessions: dict[str, RoomCorrectionSession] = {}
+        # the engine is created on the first session, a test can put another in its place
+        self.engine: Engine | None = None
+        self._signals: dict[str, PublishedSignal] = {}
+        # how long the last spot analysis took on this server, for the session progress
+        self.spot_analysis_seconds: float | None = None
         self._capture_handshake = WebsocketHandshake(
             mass, self.logger.getChild("capture"), "capture client", logging.DEBUG
         )
@@ -93,9 +140,11 @@ class RoomCorrectionController(CoreController):
         )
         # keeps two commands from both finding no session of a player and both opening one
         self._sessions_lock = asyncio.Lock()
+        # one analysis at a time on the server, whatever the session
+        self.engine_lock = asyncio.Lock()
 
     async def setup(self, config: CoreConfig) -> None:
-        """Load the stored profiles and register the capture and profile download routes."""
+        """Load the stored profiles and register the capture, download and test signal routes."""
         try:
             skipped = await self.profiles.load()
         except OSError as err:
@@ -105,20 +154,42 @@ class RoomCorrectionController(CoreController):
                 self.logger.warning(
                     "Skipping %s in the room correction profiles: %s", entry, reason
                 )
+        await asyncio.to_thread(shutil.rmtree, self._sessions_dir(), ignore_errors=True)
         self._unregister = [
             self.mass.webserver.register_dynamic_route(CAPTURE_ROUTE, self._handle_capture, "GET"),
             self.mass.webserver.register_dynamic_route(
                 f"{PROFILES_ROUTE_PREFIX}/*", self._serve_profile_file, "GET"
             ),
+            self.mass.streams.register_dynamic_route(
+                f"{SIGNAL_ROUTE_PREFIX}/*", self._serve_signal, "*"
+            ),
         ]
 
     async def close(self) -> None:
-        """End every session and give pending profile file changes time to end."""
+        """
+        End every session, putting each player back as it was.
+
+        Pending profile file changes get a while to finish before it returns.
+        """
         for unregister in self._unregister:
             unregister()
         self._unregister = []
         for session in list(self.sessions.values()):
-            await self._end_session(session)
+            try:
+                async with asyncio.timeout(SHUTDOWN_RESTORE_TIMEOUT):
+                    await self._end_session(session, resume_music=False)
+            except TimeoutError:
+                self.logger.warning(
+                    "Could not restore player %s of session %s in time",
+                    session.player_id,
+                    session.session_id,
+                )
+            except Exception:
+                self.logger.exception(
+                    "Could not restore player %s of session %s",
+                    session.player_id,
+                    session.session_id,
+                )
         if self._file_tasks:
             _, pending = await asyncio.wait(self._file_tasks, timeout=SHUTDOWN_FILES_TIMEOUT)
             if pending:
@@ -132,19 +203,42 @@ class RoomCorrectionController(CoreController):
         self,
         player_id: str,
         mode: RoomCorrectionMode = RoomCorrectionMode.SEAT,
+        volume: int | None = None,
         replace: bool = False,
+        mono: bool = False,
     ) -> SessionModel:
         """
         Start measuring a player.
 
         :param player_id: The player to measure.
         :param mode: Correct for one seat or for the whole room.
+        :param volume: The volume the test signals play at, at most 50, by default the lowest.
+            The volume step can raise it further.
         :param replace: End the session the player has, which is refused with `session_exists`
             otherwise.
+        :param mono: Measure the player as one speaker even when its output is stereo.
         """
         self._check_player_access(player_id)
+        # scipy and the engine stay off the startup import graph and load off the event loop
+        session_class: type[RoomCorrectionSession] = (
+            await import_module_in_thread(".session", __package__)
+        ).RoomCorrectionSession
+
         if (player := self.mass.players.get_player(player_id)) is None:
             raise PlayerUnavailableError(f"Player {player_id} is not available")
+        if mode not in SPOTS_MAX:
+            raise InvalidDataError(f"Invalid mode: {mode}")
+        protocol = self.mass.players.get_fresh_start_protocol(player)
+        stereo = (
+            protocol is None
+            or self.mass.streams.audio.get_output_channels(protocol, protocol.protocol_id)
+            == "stereo"
+        )
+        # the center and the subwoofer of a 1.1 player play both channels, so they are one speaker
+        one_speaker = player.state.channel_layout == ChannelLayout.LAYOUT_1_1
+        channels = ["FL", "FR"] if stereo and not mono and not one_speaker else ["ALL"]
+        if player.state.volume_control == PLAYER_CONTROL_NONE:
+            raise api_error(ActionUnavailable, ErrorCode.NO_VOLUME_CONTROL)
         state = player.state
         # a session measures one player that plays alone
         if (
@@ -155,6 +249,8 @@ class RoomCorrectionController(CoreController):
             or self._owner_id(player_id) != player_id
         ):
             raise api_error(ActionUnavailable, ErrorCode.GROUPED_PLAYER)
+        _validate_volume(volume)
+        volume = QUIET_START_VOLUME if volume is None else min(volume, TEST_VOLUME_CAP)
         async with self._sessions_lock:
             existing = [s for s in self.sessions.values() if s.player_id == player_id]
             if not replace and (listed := [s for s in existing if _listed_session(s)]):
@@ -164,11 +260,17 @@ class RoomCorrectionController(CoreController):
             for session in existing:
                 await self._end_session(session, ErrorCode.REPLACED)
             session_id = secrets.token_hex(8)
-            session = RoomCorrectionSession(
+            session_dir = os.path.join(self._sessions_dir(), session_id)
+            await asyncio.to_thread(os.makedirs, session_dir, exist_ok=True)
+            session = session_class(
                 self,
+                engine=await self._get_engine(),
                 session_id=session_id,
                 player_id=player_id,
                 mode=mode,
+                channels=channels,
+                volume=volume,
+                session_dir=session_dir,
             )
             self._add_session(session)
         self.logger.info("Started room correction session %s for %s", session_id, player_id)
@@ -199,9 +301,85 @@ class RoomCorrectionController(CoreController):
             and self._may_use_player(user, session.player_id)
         ]
 
+    @api_command("room_correction/session/measure", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    def measure(self, session_id: str) -> SessionModel:
+        """Start the next step of a session: the phone check first, then each spot."""
+        session = self._get_session(session_id)
+        session.measure()
+        return session.snapshot()
+
+    @api_command("room_correction/session/set_volume", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    def set_volume(self, session_id: str, volume: int) -> SessionModel:
+        """
+        Change the volume the test signals play at, before the first spot is measured.
+
+        The phone check runs again at the new volume.
+
+        :param session_id: The session to change.
+        :param volume: The new test volume, 1 to 100.
+        """
+        _validate_volume(volume)
+        session = self._get_session(session_id)
+        session.set_volume(volume)
+        return session.snapshot()
+
+    @api_command("room_correction/session/level/start", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    def start_level(self, session_id: str) -> SessionModel:
+        """
+        Play pink noise while the user sets the test volume, before the first spot.
+
+        The noise stops after a minute, on level/stop, or when measure runs the phone check.
+
+        :param session_id: The session to set the level for.
+        """
+        session = self._get_session(session_id)
+        session.start_level()
+        return session.snapshot()
+
+    @api_command("room_correction/session/level/stop", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    def stop_level(self, session_id: str) -> SessionModel:
+        """Stop the pink noise of the live level step."""
+        session = self._get_session(session_id)
+        session.stop_level()
+        return session.snapshot()
+
+    @api_command("room_correction/session/measure_again", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    def measure_again(self, session_id: str, index: int) -> SessionModel:
+        """
+        Measure a kept spot of a session again, its next measurement replaces the recording.
+
+        :param session_id: The session.
+        :param index: The kept spot.
+        """
+        session = self._get_session(session_id)
+        session.measure_again(index)
+        return session.snapshot()
+
+    @api_command("room_correction/session/skip_spot", required_scope=Scope.CONFIG_PLAYERS_WRITE)
+    def skip_spot(self, session_id: str) -> SessionModel:
+        """Leave out the current spot of a session."""
+        session = self._get_session(session_id)
+        session.skip_spot()
+        return session.snapshot()
+
+    @api_command(
+        "room_correction/session/continue_anyway", required_scope=Scope.CONFIG_PLAYERS_WRITE
+    )
+    def continue_anyway(self, session_id: str) -> SessionModel:
+        """
+        Go past a refused phone check or spot, keeping its recording.
+
+        A refused spot is marked failed and left out of the result.
+
+        :param session_id: The session to continue.
+        """
+        session = self._get_session(session_id)
+        session.continue_anyway()
+        return session.snapshot()
+
     @api_command("room_correction/session/cancel", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def cancel_session(self, session_id: str) -> None:
-        """End a session."""
+        """End a session and put the player's volume, DSP and room correction back."""
         await self._end_session(self._get_session(session_id, ending=True))
 
     @api_command("room_correction/profiles/list", required_scope=Scope.CONFIG_PLAYERS_READ)
@@ -350,6 +528,76 @@ class RoomCorrectionController(CoreController):
         if setting.enabled:
             self.mass.create_task(self.mass.config.follow_dsp_change(new_player_id))
 
+    def publish_signal(
+        self,
+        protocol_id: str,
+        path: str,
+        audio_format: AudioFormat,
+        codec: ContentType,
+        fixed_length: bool = False,
+    ) -> PublishedSignal:
+        """
+        Serve a WAV file to players on the stream server, until one was sent all of it to play.
+
+        :param protocol_id: The protocol that plays the signal, by whose id in the URL some
+            players tell a stream of the server.
+        :param path: The WAV file.
+        :param audio_format: The format of the file.
+        :param codec: The codec the player streams in, which names the extension of the URL.
+        :param fixed_length: Whether the player needs to know the length of what it is sent.
+        """
+        token = secrets.token_urlsafe(16)
+        signal = self._signals[token] = PublishedSignal(
+            token=token,
+            url=(
+                f"{self.mass.streams.base_url}{SIGNAL_ROUTE_PREFIX}"
+                f"/{protocol_id}/{token}.{codec.value}"
+            ),
+            path=path,
+            audio_format=audio_format,
+            codec=codec,
+            fixed_length=fixed_length,
+            fetched=asyncio.get_running_loop().create_future(),
+        )
+        return signal
+
+    def unpublish_signal(self, signal: PublishedSignal) -> None:
+        """Stop serving a test signal published earlier."""
+        self._signals.pop(signal.token, None)
+
+    async def run_engine[T](
+        self, call: Callable[[], T], started: Callable[[], None] | None = None
+    ) -> T:
+        """
+        Run a call of the engine in a worker thread, one at a time on the server.
+
+        A caller that is cancelled while its call runs leaves the turn taken until the thread
+        is done, as nothing stops a thread.
+
+        :param call: The blocking call.
+        :param started: Called on the event loop once the call has its turn. What it raises
+            gives the turn up.
+        """
+        running = False
+
+        async def _in_turn() -> T:
+            nonlocal running
+            async with self.engine_lock:
+                if started is not None:
+                    started()
+                running = True
+                return await asyncio.to_thread(call)
+
+        turn = self.mass.create_task(_in_turn(), log_exceptions=False)
+        try:
+            return await asyncio.shield(turn)
+        except asyncio.CancelledError:
+            if not running:
+                turn.cancel()
+            # nobody waits for what the call returns or raises any more
+            turn.add_done_callback(lambda done: done.cancelled() or done.exception())
+            raise
+
     async def _handle_capture(self, request: web.Request) -> web.WebSocketResponse:
         """Serve a capture client."""
         ws = web.WebSocketResponse(heartbeat=CAPTURE_HEARTBEAT_SECONDS)
@@ -372,26 +620,97 @@ class RoomCorrectionController(CoreController):
                 await ws.close()
         return ws
 
+    async def _serve_signal(self, request: web.Request) -> web.StreamResponse:
+        """Serve a published test signal in the codec its extension names."""
+        # some players ask for the url under another extension, Sonos for example under .aac
+        token, _, extension = request.path.rpartition("/")[2].partition(".")
+        if (signal := self._signals.get(token)) is None:
+            raise web.HTTPNotFound
+        sent = partial(self._signal_sent, token, signal.playing)
+        if (codec := ContentType.try_parse(extension)) not in SIGNAL_CODECS:
+            codec = signal.codec
+        if codec == ContentType.WAV:
+            if request.method == "GET":
+                signal.note_fetched()
+            return _SignalFile(signal.path, sent)
+        response = web.StreamResponse(
+            headers={**DEFAULT_STREAM_HEADERS, "Content-Type": get_mime_type(codec.value)}
+        )
+        if request.method != "GET":
+            await response.prepare(request)
+            return response
+        stream = get_ffmpeg_stream(
+            audio_input=signal.path,
+            input_format=signal.audio_format,
+            output_format=AudioFormat(
+                content_type=codec,
+                sample_rate=signal.audio_format.sample_rate,
+                bit_depth=signal.audio_format.bit_depth,
+                channels=signal.audio_format.channels,
+            ),
+        )
+        async with aclosing(stream):
+            encoded = bytearray()
+            if signal.fixed_length:
+                async for chunk in stream:
+                    encoded += chunk
+                response.content_length = len(encoded)
+            signal.note_fetched()
+            try:
+                await response.prepare(request)
+                if encoded:
+                    await response.write(encoded)
+                async for chunk in stream:
+                    await response.write(chunk)
+            except ConnectionError:
+                return response
+        sent()
+        return response
+
+    def _signal_sent(self, token: str, asked_to_play: bool) -> None:
+        """
+        Stop serving a test signal that a player was sent in full to play it.
+
+        A player that asks again after that would play the start of the signal once more.
+
+        :param token: The token of the signal.
+        :param asked_to_play: Whether the request came after the play command returned. One
+            that came before is the player looking at the file, also when it ends later.
+        """
+        if asked_to_play:
+            self._signals.pop(token, None)
+
     async def _end_session(
         self,
         session: RoomCorrectionSession,
         reason: ErrorCode | None = None,
+        resume_music: bool = True,
     ) -> None:
         """
-        Cancel a session.
+        Cancel a session and delete its folder.
 
         :param reason: Error code the cancelled session reports to its clients.
+        :param resume_music: Resume the music that measuring stopped.
         """
         if self.sessions.pop(session.session_id, None) is None:
             return
         self.mass.cancel_timer(_idle_task_id(session.session_id))
-        session.error = reason
-        await session.cancel()
+        if session.state not in ENDED_STATES:
+            session.error = reason
+            await session.cancel(resume_music)
+        await session.delete_folder()
 
     async def _forget_player_sessions(self, player_id: str) -> None:
         """End the sessions of a player that is gone."""
         for session in [s for s in self.sessions.values() if s.player_id == player_id]:
-            await self._end_session(session)
+            await self._end_session(session, resume_music=False)
+
+    async def _get_engine(self) -> Engine:
+        """Return the measurement engine, loaded when the first session needs it."""
+        if self.engine is None:
+            module = await import_module_in_thread(".engine", __package__)
+            self.engine = module.RoomCorrectionEngine()
+        return self.engine
 
     def _run_file_task(self, coro: Coroutine[Any, Any, None]) -> None:
         """Change profile files in the background, finished before the server stops."""
@@ -510,7 +829,12 @@ class RoomCorrectionController(CoreController):
         if (session := self.sessions.get(session_id)) is None:
             return
         self.logger.info("Closing idle room correction session %s", session_id)
-        await self._end_session(session, ErrorCode.IDLE_CLOSED)
+        # nobody may be in the room any more to hear the music come back
+        await self._end_session(session, ErrorCode.IDLE_CLOSED, resume_music=False)
+
+    def _sessions_dir(self) -> str:
+        """Return the folder of the session folders, in the cache."""
+        return os.path.join(self.mass.cache_path, ROOM_CORRECTION_DIRNAME, SESSIONS_DIRNAME)
 
     def _listed(self, profile: StoredProfile) -> RoomCorrectionProfile:
         """Return a profile as the API lists it, with whether its bands can be downloaded."""
@@ -583,3 +907,34 @@ def _listed_session(session: RoomCorrectionSession) -> bool:
 def _idle_task_id(session_id: str) -> str:
     """Return the id of the timer that closes an idle session."""
     return f"room_correction_idle_{session_id}"
+
+
+class _SignalFile(web.FileResponse):
+    """A served file that tells once a request was sent all of it."""
+
+    def __init__(self, path: str, on_sent: Callable[[], object]) -> None:
+        """
+        Initialize the response.
+
+        :param path: The WAV file.
+        :param on_sent: Called once a request was sent the whole file.
+        """
+        super().__init__(path, headers={"Content-Type": "audio/wav"})
+        self._on_sent = on_sent
+
+    async def prepare(self, request: web.BaseRequest) -> AbstractStreamWriter | None:
+        """Send the file, or the range of it the request asks for."""
+        writer = await super().prepare(request)
+        sent = SENT_RANGE.fullmatch(self.headers.get("Content-Range", ""))
+        whole = self.status == 200 or (
+            sent is not None and int(sent[1]) == 0 and int(sent[2]) + 1 == int(sent[3])
+        )
+        if request.method == "GET" and whole:
+            self._on_sent()
+        return writer
+
+
+def _validate_volume(volume: int | None) -> None:
+    """Raise when a test volume is given but is not a volume from 1 to 100."""
+    if volume is not None and (not isinstance(volume, int) or not 1 <= volume <= 100):
+        raise InvalidDataError(f"Invalid volume: {volume}")

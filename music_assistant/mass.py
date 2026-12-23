@@ -494,6 +494,7 @@ class MusicAssistant:
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
         self._loop_watchdog.stop()
+        # room correction puts each player's volume back, which needs the player providers
         if (room_correction := getattr(self, "room_correction", None)) is not None:
             try:
                 await room_correction.close()
