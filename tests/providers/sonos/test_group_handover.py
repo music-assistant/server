@@ -163,6 +163,10 @@ class _Queues(UnlinkedQueueIds):
         self.changing: set[str] = set()
         # the queues that are about to start an item on their player
         self.starting: set[str] = set()
+        # the queues a play action runs on
+        self.in_play_action: set[str] = set()
+        # the playback session of each queue that plays in one
+        self.sessions: dict[str, str] = {}
         # the links a move swaps; no queue has an id of its own before that
         self._queue_id_by_player: dict[str, str] = {}
         self._player_by_queue_id: dict[str, str] = {}
@@ -179,6 +183,10 @@ class _Queues(UnlinkedQueueIds):
     def get(self, queue_id: str) -> MagicMock | None:
         """Return the queue with the given id."""
         return self._queues[queue_id].queue if queue_id in self._queues else None
+
+    def get_items(self, queue_id: str) -> list[QueueItem]:
+        """Return the items the queue with the given id holds, for a test to change."""
+        return self._queues[queue_id].items
 
     def index_by_id(self, queue_id: str, item_id: str) -> int | None:
         """Return the index of the item with the given id."""
@@ -197,6 +205,9 @@ class _Queues(UnlinkedQueueIds):
         queues = self._queues.get(queue_id)
         queue_data = queues.queue_data(queue_id) if queues is not None else MagicMock()
         queue_data.transitioning = queue_id in self.starting
+        queue_data.play_action_refcount = int(queue_id in self.in_play_action)
+        queue_data.session_id = self.sessions.get(queue_id)
+        queue_data.items = queues.items if queues is not None else []
         return queue_data
 
     async def player_media_from_queue_item(self, queue_item: QueueItem) -> PlayerMedia:
@@ -1233,17 +1244,20 @@ async def test_an_own_queue_stays_when_a_speaker_plays_something_else_before_the
     assert home.kitchen._stepping_out is False
 
 
+@pytest.mark.parametrize("busy", ["starting", "in_play_action"])
 @pytest.mark.parametrize(
-    "starting", [KITCHEN_QUEUE, f"pl_{BATHROOM}"], ids=["old leader", "new leader"]
+    "queue_id", [KITCHEN_QUEUE, f"pl_{BATHROOM}"], ids=["old leader", "new leader"]
 )
 async def test_an_own_queue_stays_while_a_queue_is_about_to_start_something_else(
-    home: _Household, monkeypatch: pytest.MonkeyPatch, starting: str
+    home: _Household, monkeypatch: pytest.MonkeyPatch, queue_id: str, busy: str
 ) -> None:
     """
     Test a start that has not reached its speaker yet ends the move.
 
-    :param starting: The queue that prepares the start: that of the old leader's player or that
+    :param queue_id: The queue that prepares the start: that of the old leader's player or that
         of the new leader's.
+    :param busy: What shows it: a step within the queue that has yet to start its item, or a
+        play action that runs on the queue.
     """
     monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
     _play(home, "own queue")
@@ -1253,7 +1267,7 @@ async def test_an_own_queue_stays_while_a_queue_is_about_to_start_something_else
     # the hand-over waits for the role by now
     await _until(lambda: home.asked_too_early[BATHROOM] < 1000)
     # a queue was told to play something else, which is still being prepared for its speaker
-    home.queues.starting.add(starting)
+    getattr(home.queues, busy).add(queue_id)
 
     home.asked_too_early[BATHROOM] = 0
     await asyncio.gather(*home.tasks)
@@ -1261,6 +1275,41 @@ async def test_an_own_queue_stays_while_a_queue_is_about_to_start_something_else
     assert home.bathroom.client.player.is_coordinator is True
     home.queues.move_playing_queue.assert_not_called()
     assert home.mass.player_queues.queue_id_for(f"pl_{KITCHEN}") == KITCHEN_QUEUE
+    assert home.commands(BATHROOM) == []
+    assert home.queues.changing == set()
+    assert home.kitchen._stepping_out is False
+
+
+@pytest.mark.parametrize("change", ["stopped", "cleared", "started anew"])
+async def test_a_group_whose_own_queue_was_stopped_before_it_moved_is_stopped_too(
+    home: _Household, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """
+    Test the new leader stops the copy it plays when the queue ended that play before it moved.
+
+    :param change: What happened to the queue while the new leader took its role.
+    """
+    monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
+    home.queues.sessions[KITCHEN_QUEUE] = "session"
+    _play(home, "own queue")
+    # Bathroom does not report the role yet
+    home.asked_too_early[BATHROOM] = 1000
+    await home.leave()
+    # the hand-over waits for the role by now
+    await _until(lambda: home.asked_too_early[BATHROOM] < 1000)
+    if change == "stopped":
+        del home.queues.sessions[KITCHEN_QUEUE]
+    elif change == "cleared":
+        home.queues.get_items(KITCHEN_QUEUE).clear()
+    else:
+        home.queues.sessions[KITCHEN_QUEUE] = "another session"
+
+    home.asked_too_early[BATHROOM] = 0
+    await asyncio.gather(*home.tasks)
+
+    home.queues.move_playing_queue.assert_not_called()
+    assert home.mass.player_queues.queue_id_for(f"pl_{KITCHEN}") == KITCHEN_QUEUE
+    assert home.commands(BATHROOM) == STOP
     assert home.queues.changing == set()
     assert home.kitchen._stepping_out is False
 
