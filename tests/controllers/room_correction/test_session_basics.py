@@ -307,6 +307,29 @@ async def test_lost_capture_client_leaves_the_session_waiting_for_a_microphone(
     assert [message.rsplit(": ", 1)[1] for message in reported] == ["c" * 64]
 
 
+@pytest.mark.parametrize("merged", [False, True])
+async def test_player_that_goes_ends_its_session_and_the_microphone(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch, merged: bool
+) -> None:
+    """Removing a player or merging it into another tells the client before it is closed."""
+    data = await controller.start_session(PLAYER_ID)
+
+    async with capture_server(controller, monkeypatch) as client:
+        ws = await connect_capture(client, capture_hello(data.session_id))
+        assert await ws.receive_json() == {"type": "ready"}
+        assert (await ws.receive_json())["session"]["state"] == SessionState.READY
+        if merged:
+            controller.move_player_profiles(PLAYER_ID, "player-2")
+        else:
+            controller.remove_player_profiles(PLAYER_ID)
+        async with asyncio.timeout(5):
+            messages = [message.json() async for message in ws]
+
+    assert messages[-1] == {"type": "done"}
+    assert ws.closed
+    assert controller.sessions == {}
+
+
 async def test_capture_clients_are_capped_across_the_sessions_of_the_server(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
