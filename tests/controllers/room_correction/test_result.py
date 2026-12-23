@@ -1757,8 +1757,12 @@ async def test_version_saved_while_the_design_changes_keeps_its_level(
     assert not session._asked
 
 
+@pytest.mark.parametrize("saved", [False, True])
 async def test_design_change_that_outlives_its_session_plays_nothing(
-    mass: MusicAssistant, controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    saved: bool,
 ) -> None:
     """A session that ends while a change is designed neither shows nor designs it further."""
     monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
@@ -1769,7 +1773,9 @@ async def test_design_change_that_outlives_its_session_plays_nothing(
         change = asyncio.create_task(session.set_design(sound=sound_setting(treble_db=1.5)))
         while not session._design_tasks:
             await asyncio.sleep(0)
-        ending = asyncio.create_task(controller.discard_session(session.session_id))
+        ending = asyncio.create_task(
+            session.close_saved() if saved else controller.discard_session(session.session_id)
+        )
         while session.state == SessionState.RESULT:
             await asyncio.sleep(0)
         monkeypatch.setattr(session, "_design_ahead", ahead)

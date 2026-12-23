@@ -741,6 +741,9 @@ class Result(Measuring):
 
     def _design_ahead(self) -> None:
         """Design in the background what the user is likely to pick next."""
+        # the session may have been saved while the version that plays was designed
+        if self.state != SessionState.RESULT:
+            return
         if self._background is not None:
             self._background.cancel()
         keys = [self._key(variant) for variant in VARIANTS if self._refusal(variant) is None]
@@ -913,7 +916,7 @@ class Result(Measuring):
                 self._target = (self.sound, self.options)
             raise
         # the session may have ended meanwhile, or been saved
-        if count != self._design_count or self.state not in RESULT_STATES:
+        if count != self._design_count or self.state != SessionState.RESULT:
             return
         self.sound, self.options, self.selected = new_sound, new_options, selected
         # Off stays off, the selected correction is heard once the user goes back to it
