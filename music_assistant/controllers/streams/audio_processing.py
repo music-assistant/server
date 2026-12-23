@@ -19,7 +19,6 @@ from music_assistant_models.audio_processing import (
     AudioQuality,
     AudioQueueProcessing,
 )
-from music_assistant_models.dsp import DSPState
 from music_assistant_models.enums import ContentType, CrossfadeMode, VolumeNormalizationMode
 
 from music_assistant.helpers.audio import get_bit_rate
@@ -900,9 +899,9 @@ def _is_bit_perfect(
     ):
         return False
     details = output.details
-    # an enabled DSP with no effective filters, no loudness and no room correction leaves
-    # samples untouched
-    dsp_alters_audio = details.dsp.state == DSPState.ENABLED and (
+    # the state does not count: a room correction and its limiter also play while the DSP is
+    # off, and an enabled DSP that plays none of these leaves samples untouched
+    dsp_alters_audio = (
         bool(details.dsp.filters)
         or details.dsp.loudness_bass_db is not None
         or details.dsp.room_correction_name is not None

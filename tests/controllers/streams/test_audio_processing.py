@@ -2245,7 +2245,7 @@ def test_room_correction_plays_with_its_limiter_while_the_dsp_is_off() -> None:
         *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
     ]
     assert plan.output_details.dsp == AudioDSPDetails(
-        state=DSPState.ENABLED, filters=[ROOM_CORRECTION_LIMITER], room_correction_name="Sofa"
+        state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER], room_correction_name="Sofa"
     )
 
 
@@ -2350,26 +2350,39 @@ def test_a_preview_without_correction_plays_at_its_gain_through_the_limiter() ->
         *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
     ]
     assert plan.output_details.dsp == AudioDSPDetails(
-        state=DSPState.ENABLED, filters=[ROOM_CORRECTION_LIMITER]
+        state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER]
     )
 
 
 @pytest.mark.parametrize(
-    ("playing", "preview", "bit_perfect"),
+    ("dsp_enabled", "playing", "preview", "bit_perfect"),
     [
-        (False, None, True),
-        (True, None, False),
-        (False, RoomCorrectionPreview(ROOM_CORRECTION_STAGE), False),
-        (False, RoomCorrectionPreview(None, -3.0), False),
-        (False, RoomCorrectionPreview(None, 0.0), True),
+        (True, False, None, True),
+        (True, True, None, False),
+        (True, False, RoomCorrectionPreview(ROOM_CORRECTION_STAGE), False),
+        (True, False, RoomCorrectionPreview(None, -3.0), False),
+        (True, False, RoomCorrectionPreview(None, 0.0), True),
+        (False, False, None, True),
+        (False, True, None, False),
+        (False, False, RoomCorrectionPreview(None, 0.0), False),
     ],
-    ids=["none", "profile", "preview", "preview_gain_only", "preview_changes_nothing"],
+    ids=[
+        "none",
+        "profile",
+        "preview",
+        "preview_gain_only",
+        "preview_changes_nothing",
+        "dsp_off_none",
+        "dsp_off_profile",
+        "dsp_off_preview_limiter_only",
+    ],
 )
 def test_an_output_that_plays_room_correction_is_not_bit_perfect(
-    playing: bool, preview: RoomCorrectionPreview | None, bit_perfect: bool
+    dsp_enabled: bool, playing: bool, preview: RoomCorrectionPreview | None, bit_perfect: bool
 ) -> None:
-    """With a DSP that is on but changes nothing, only what a correction or preview alters counts."""
-    audio = StreamsAudio(cast("Any", _room_correction_mass(playing=playing, filters=[])))
+    """With a DSP that changes nothing, only what a correction, preview or its limiter alters counts."""
+    mass = _room_correction_mass(playing=playing, dsp_enabled=dsp_enabled, filters=[])
+    audio = StreamsAudio(cast("Any", mass))
     source_format = codec_audio_format(ContentType.FLAC, 48000, 24)
     pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
     audio.set_room_correction_preview("player-1", preview)
