@@ -131,8 +131,8 @@ class BlindCompare(Result):
                 self._require_alone()
                 self._require_unchanged(asked)
                 # both play as loud as the quieter of the two would once saved
-                loudness = min(self._levels[key] + self.level_match_gain(key) for key in keys)
-                gains = {key: loudness - self._levels[key] for key in keys}
+                loudness = min(self._level_db(key) + self.level_match_gain(key) for key in keys)
+                gains = {key: loudness - self._level_db(key) for key in keys}
         except BaseException:
             self._retire(stages)
             raise
@@ -338,7 +338,9 @@ class BlindCompare(Result):
         self._blind_files.append(path)
         await asyncio.to_thread(os.makedirs, self.session_dir, exist_ok=True)
         await asyncio.to_thread(audio_utils.write_wav, path, taps.astype(np.float32), sample_rate)
-        return RoomCorrectionStage(path, sample_rate, taps.shape[1], delay)
+        return RoomCorrectionStage(
+            path, sample_rate, taps.shape[1], delay, virtual_bass=self._virtual_bass(key)
+        )
 
     def _can_answer(self) -> bool:
         """Return True when `blind/answer` takes an answer now."""

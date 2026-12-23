@@ -8,6 +8,7 @@ import logging
 import math
 import time
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -35,6 +36,7 @@ from music_assistant_models.dsp import (
     ToneControlFilter,
 )
 from music_assistant_models.enums import (
+    ChannelLayout,
     ContentType,
     CrossfadeMode,
     MediaType,
@@ -73,6 +75,7 @@ from music_assistant.helpers.dsp import (
     ComplexFilter,
     RoomCorrectionPreview,
     RoomCorrectionStage,
+    VirtualBass,
     filter_to_ffmpeg_params,
     room_correction_params,
 )
@@ -2247,6 +2250,47 @@ def test_room_correction_plays_with_its_limiter_while_the_dsp_is_off() -> None:
     assert plan.output_details.dsp == AudioDSPDetails(
         state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER], room_correction_name="Sofa"
     )
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["saved", "preview"])
+@pytest.mark.parametrize(
+    ("layout", "channel", "with_subwoofer", "virtual_bass"),
+    [
+        (None, None, False, True),
+        (ChannelLayout.STEREO, SpeakerChannel.FRONT_LEFT, False, True),
+        # the speakers of a set whose subwoofer plays, each with a stream of its own
+        (None, SpeakerChannel.LFE, True, False),
+        (None, SpeakerChannel.FRONT_LEFT, True, False),
+        # a set that splits the bass of its one stream itself, or whose subwoofer is away
+        (ChannelLayout.LAYOUT_2_1, None, False, False),
+        (ChannelLayout.LAYOUT_5_1, None, False, False),
+    ],
+)
+def test_a_set_with_a_subwoofer_plays_its_room_correction_without_virtual_bass(
+    layout: ChannelLayout | None,
+    channel: SpeakerChannel | None,
+    with_subwoofer: bool,
+    virtual_bass: bool,
+    preview: bool,
+) -> None:
+    """No speaker of such a set plays virtual bass, since the subwoofer plays those notes itself."""
+    mass = _room_correction_mass(filters=[])
+    protocol = mass.players.get_output_protocol("protocol-1")
+    protocol._attr_channel_layout = layout
+    protocol.player.update_state()
+    audio = StreamsAudio(cast("Any", mass))
+    stage = replace(ROOM_CORRECTION_STAGE, virtual_bass=VirtualBass(120.0))
+    mass.room_correction.correction_stage.return_value = stage
+    if preview:
+        audio.set_room_correction_preview("player-1", RoomCorrectionPreview(stage))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    plan = audio.get_player_output_plan(
+        "protocol-1", pcm_format, pcm_format, channel=channel, with_subwoofer=with_subwoofer
+    )
+
+    played = room_correction_params(stage if virtual_bass else ROOM_CORRECTION_STAGE, pcm_format)
+    assert plan.filter_params[: plan.dsp_param_count] == played
 
 
 def test_a_room_correction_switched_off_takes_its_limiter_along() -> None:

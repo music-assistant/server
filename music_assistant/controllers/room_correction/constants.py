@@ -63,6 +63,10 @@ SIGNAL_ROUTE_PREFIX: Final = "/room_correction"
 SIGNAL_CODECS: Final = (ContentType.FLAC, ContentType.WAV, ContentType.MP3, ContentType.AAC)
 
 ANALYSIS_SAMPLE_RATE: Final = 48000
+# the design option that plays virtual bass, which the models do not name
+VIRTUAL_BASS_OPTION: Final = "virtual_bass"
+# virtual bass is for speakers that play down to the first at best, its cutoff is at most the last
+VIRTUAL_BASS_CUTOFF_HZ: Final = (80.0, 250.0)
 MIN_CAPTURE_SAMPLE_RATE: Final = 8000
 # a recording is analyzed at 48 kHz, a higher rate would only make the ring larger
 MAX_CAPTURE_SAMPLE_RATE: Final = ANALYSIS_SAMPLE_RATE

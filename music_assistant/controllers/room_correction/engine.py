@@ -76,6 +76,7 @@ from music_assistant.helpers.room_correction.target import (
     TARGET_PRESETS,
     WEIGHT_FLOOR,
     TargetCurve,
+    bass_limit_hz,
     desired_corrections,
     stereo_centering,
 )
@@ -222,6 +223,9 @@ class DesignOptions:
     pair_cancel: bool = False
     # boost no bass where the speaker was seen to process its own bass
     respect_speaker_bass: bool = True
+    # play overtones of the notes too deep for the speakers, next to the correction, which is
+    # the same with and without it
+    virtual_bass: bool = False
 
     @classmethod
     def names(cls) -> list[str]:
@@ -389,6 +393,13 @@ class Engine(Protocol):
 
     def load_room(self, data: dict[str, Any]) -> Any:
         """Return the room state `dump_room` stored, raising ValueError when it is unusable."""
+
+    def bass_limit_hz(self, state: Any) -> float:
+        """
+        Return the frequency the deepest of the speakers plays down to.
+
+        :param state: `RoomResult.state`, or what `load_room` returned.
+        """
 
     def follows_speaker(self, state: Any, options: DesignOptions) -> bool:
         """
@@ -568,6 +579,10 @@ class RoomCorrectionEngine(Engine):
         except LookupError as err:
             raise ValueError("unreadable room") from err
         return _RoomState.load(stored)
+
+    @override
+    def bass_limit_hz(self, state: Any) -> float:
+        return bass_limit_hz(cast("_RoomState", state).room)
 
     @override
     def follows_speaker(self, state: Any, options: DesignOptions) -> bool:

@@ -190,6 +190,7 @@ from music_assistant.helpers.dsp import (
     ComplexFilter,
     RoomCorrectionPreview,
     filter_to_ffmpeg_params,
+    has_subwoofer,
     room_correction_params,
 )
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
@@ -1613,7 +1614,14 @@ class StreamsAudio:
             dsp_config_id = protocol_id
             dsp = self._get_dsp_config(protocol_id)
         room_correction: StoredProfile | None = None
-        correction = self._room_correction_filters(dsp_config_id, player, input_format)
+        splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
+        # the subwoofer plays the deep notes itself, also in a set that splits the bass itself
+        virtual_bass = not splits_bass and not (
+            player and player.player and has_subwoofer(player.player.state.channel_layout)
+        )
+        correction = self._room_correction_filters(
+            dsp_config_id, player, input_format, virtual_bass=virtual_bass
+        )
         if correction is not None:
             filter_params.extend(correction[0])
             room_correction = correction[1]
@@ -1713,7 +1721,6 @@ class StreamsAudio:
                 filter_params.append(f"pan=mono|c0={channel_mix}")
             else:
                 filter_params.append(f"pan=stereo|c0={channel_mix}|c1={channel_mix}")
-        splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
         if splits_bass:
             filter_params.extend(
                 self._get_crossover_params(
@@ -6011,7 +6018,12 @@ class StreamsAudio:
         return player is None or not is_grouping_preventing_dsp(player)
 
     def _room_correction_filters(
-        self, dsp_config_id: str, player: PlayerProtocol | None, input_format: AudioFormat
+        self,
+        dsp_config_id: str,
+        player: PlayerProtocol | None,
+        input_format: AudioFormat,
+        *,
+        virtual_bass: bool,
     ) -> tuple[list[str | ComplexFilter], StoredProfile | None] | None:
         """
         Return the filter params of the room correction a stream plays, None when it plays none.
@@ -6019,6 +6031,7 @@ class StreamsAudio:
         :param dsp_config_id: The player whose room correction it is.
         :param player: The protocol that streams.
         :param input_format: The PCM format entering the player's DSP.
+        :param virtual_bass: False to leave out the virtual bass of the correction.
         :return: The params and the stored profile they play, which is None for a preview.
         """
         if not self._room_correction_plays(dsp_config_id, player):
@@ -6026,18 +6039,22 @@ class StreamsAudio:
         if (preview := self._room_correction_previews.get(dsp_config_id)) is not None:
             if preview.stereo_only and input_format.channels != 2:
                 return None
-            params = room_correction_params(preview.stage, input_format) if preview.stage else []
+            stage = preview.stage
+            if stage is not None and not virtual_bass:
+                stage = replace(stage, virtual_bass=None)
+            params = room_correction_params(stage, input_format) if stage else []
             # a correction the stream cannot carry stays out with its gain
-            if preview.stage is not None and not params:
+            if stage is not None and not params:
                 return None
             if preview.gain_db:
                 params.append(f"volume={preview.gain_db}dB")
             return params, None
         profile = self.mass.room_correction.playing_profile(dsp_config_id)
         assert profile is not None
-        params = room_correction_params(
-            self.mass.room_correction.correction_stage(profile), input_format
-        )
+        stage = self.mass.room_correction.correction_stage(profile)
+        if not virtual_bass:
+            stage = replace(stage, virtual_bass=None)
+        params = room_correction_params(stage, input_format)
         return (params, profile) if params else None
 
     def _remove_live_dsp_handler(
