@@ -8,8 +8,6 @@ on:
     types: [opened, synchronize, reopened]
     branches:
       - dev
-      # only base image bumps, from the Refresh base images workflow
-      - stable
   push:
     branches:
       - dev
@@ -43,7 +41,6 @@ jobs:
       )
 
     permissions:
-      checks: read
       contents: write
       pull-requests: write
 
@@ -102,9 +99,6 @@ jobs:
             fi
           elif [[ "$BRANCH" != auto-update-frontend-* && "$BRANCH" != auto-update-models-* ]]; then
             echo "❌ Branch name does not match expected pattern: $BRANCH"
-            exit 1
-          elif [ "$BASE_BRANCH" != "dev" ]; then
-            echo "❌ Package updates only go into dev, not $BASE_BRANCH"
             exit 1
           fi
 
@@ -400,31 +394,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # stable has no required checks or merge queue, so this waits for the tests itself
-      - name: Wait for the tests on stable
-        if: github.event.pull_request.base.ref == 'stable'
-        timeout-minutes: 120
-        env:
-          # not the merge token: an App token expires after an hour
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPOSITORY: ${{ github.repository }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          for CHECK in lint test; do
-            while true; do
-              RESULT=$(gh api "repos/$REPOSITORY/commits/$HEAD_SHA/check-runs?check_name=$CHECK" \
-                --jq '.check_runs | sort_by(.started_at) | last | "\(.status) \(.conclusion)"')
-              case "$RESULT" in
-                "completed success") break ;;
-                completed*)
-                  echo "❌ $CHECK ended as $RESULT"
-                  exit 1
-                  ;;
-              esac
-              sleep 60
-            done
-          done
-
       # Enqueue with the App token: GitHub never triggers workflows for events caused by
       # GITHUB_TOKEN, so neither the queue's checks nor the discover-stale job below would run.
       - name: Create merge token
@@ -451,24 +420,13 @@ jobs:
 
       # The merge queue sets the merge method, and --auto enqueues once required checks pass
       - name: Add to merge queue
-        if: github.event.pull_request.base.ref == 'dev'
         run: |
           gh pr merge "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" --auto
         env:
           GH_TOKEN: ${{ steps.merge_token.outputs.token }}
 
-      - name: Merge into stable
-        if: github.event.pull_request.base.ref == 'stable'
-        env:
-          GH_TOKEN: ${{ steps.merge_token.outputs.token }}
-          REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          gh pr merge "$PR_NUMBER" -R "$REPOSITORY" --squash --match-head-commit "$HEAD_SHA"
-
       - name: Comment on success
-        if: success() && github.event.pull_request.base.ref == 'dev'
+        if: success()
         run: |
           gh pr comment "${{ steps.pr.outputs.number }}" -R "${{ github.repository }}" --body "🤖 This PR has been automatically approved and will be added to the merge queue once all checks pass."
         env:
