@@ -32,7 +32,6 @@ async def run_setup(session: SetupSession) -> None:
                     type=ConfigEntryType.INTEGER,
                     default_value=DEFAULT_PORT,
                     value=suggested_port,
-                    range=(1024, 65535),
                 )
             ],
             step_id="user",
