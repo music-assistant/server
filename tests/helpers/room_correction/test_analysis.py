@@ -248,6 +248,23 @@ def test_analysis_repairs_a_dropped_capture_buffer(schedule: Schedule) -> None:
     assert _flatness_db(result, "A") < 1.0
 
 
+def test_long_repeat_that_no_pilot_places_leaves_the_next_marker_whole() -> None:
+    """Audio the capture gave twice is taken out before the marker that follows it."""
+    schedule = build_schedule(ScheduleSpec(["A", "B"], pilots=False))
+    rec = _record(schedule)
+    sweep = next(e for e in schedule.events if e.kind == "sweep" and e.channel == "B")
+    at = int((LEAD_S + sweep.start_s + 1.0) * FS)
+    rec = np.concatenate([rec[:at], rec[at - int(0.24 * FS) :]])
+
+    result = analyze_spot(rec, FS, schedule)
+
+    repaired = next(i for i in result.issues if i.code == "recording_repaired")
+    assert repaired.detail["gap_ms"] == [-240.0]
+    assert result.phase_usable
+    assert result.drift_ppm == pytest.approx(DRIFT_PPM, abs=0.05)
+    assert result.channels["B"].delay_s == pytest.approx(B_DELAY_N / FS, abs=10e-6)
+
+
 def test_drops_that_take_every_sweep_of_a_speaker_ask_for_another_recording(
     schedule: Schedule,
 ) -> None:

@@ -1259,7 +1259,9 @@ def _repair_drops(
             continue
         at = _locate_drop(rec, schedule, hits[j], hits[j + 1], n_drop, slope)
         if at is None:
+            # a repeated stretch is cut from there on, so it has to end before the marker too
             at = int(hits[j + 1].arrival) - int(DROP_FALLBACK_BEFORE_MARKER_S * fs)
+            at += min(n_drop, 0)
             unplaced.append((hits[j], hits[j + 1]))
         drops.append((at, n_drop))
     drops.sort()
