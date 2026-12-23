@@ -926,7 +926,7 @@
   "core.config.setup_flow.sync_retried.title": "Syncing again",
   "core.config.setup_flow.sync_running.description": "A library sync runs right now, and what is missing can show up as it goes. Look again once it is done.",
   "core.config.setup_flow.sync_running.title": "Your library is syncing",
-  "core.config.setup_flow.wifi_checklist.description": "There is no setting left to change for this. Playback that stutters or drops out usually comes from the Wi-Fi of the player:\n\n- **Weak signal**: place the player closer to the access point, or connect it with a cable.\n- **Busy 2.4 GHz channel**: pick another Wi-Fi channel in your router, or connect the player to 5 GHz if it can.\n- **Router or access point**: restart it. If it uses band steering or fast roaming, try with those turned off.",
+  "core.config.setup_flow.wifi_checklist.description": "Playback that stutters or drops out usually comes from the Wi-Fi of the player:\n\n- **Weak signal**: place the player closer to the access point, or connect it with a cable.\n- **Busy 2.4 GHz channel**: pick another Wi-Fi channel in your router, or connect the player to 5 GHz if it can.\n- **Router or access point**: restart it. If it uses band steering or fast roaming, try with those turned off.",
   "core.config.setup_flow.wifi_checklist.title": "Check the Wi-Fi of the player",
   "core.dashboard.errors.remote_access_required": "Remote access, an HTTPS base URL or an HTTPS external URL is required to cast dashboards",
   "core.dashboard.manifest.description": "Casts Music Assistant dashboards to display devices.",

@@ -190,7 +190,7 @@
     },
     "wifi_checklist": {
       "title": "Check the Wi-Fi of the player",
-      "description": "There is no setting left to change for this. Playback that stutters or drops out usually comes from the Wi-Fi of the player:\n\n- **Weak signal**: place the player closer to the access point, or connect it with a cable.\n- **Busy 2.4 GHz channel**: pick another Wi-Fi channel in your router, or connect the player to 5 GHz if it can.\n- **Router or access point**: restart it. If it uses band steering or fast roaming, try with those turned off."
+      "description": "Playback that stutters or drops out usually comes from the Wi-Fi of the player:\n\n- **Weak signal**: place the player closer to the access point, or connect it with a cable.\n- **Busy 2.4 GHz channel**: pick another Wi-Fi channel in your router, or connect the player to 5 GHz if it can.\n- **Router or access point**: restart it. If it uses band steering or fast roaming, try with those turned off."
     },
     "reach_music_assistant": {
       "title": "Let the player reach Music Assistant",
