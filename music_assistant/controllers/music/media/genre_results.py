@@ -68,6 +68,7 @@ class TagPage(DataClassDictMixin):
 
     items: list[TagEntry]
     total: int
+    unused_aliases: list[str] = field(default_factory=list)
 
 
 @dataclass

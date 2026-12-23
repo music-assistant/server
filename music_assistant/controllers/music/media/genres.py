@@ -312,6 +312,11 @@ class GenreController(MediaControllerBase[Genre]):
             required_scope=Scope.LIBRARY_MANAGE,
         )
         self.mass.register_api_command(
+            "music/genres/tag_to_own_genre",
+            self.tag_to_own_genre,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+        self.mass.register_api_command(
             "music/genres/ignore_tag",
             self.ignore_tag,
             required_scope=Scope.LIBRARY_MANAGE,
@@ -1130,6 +1135,7 @@ class GenreController(MediaControllerBase[Genre]):
         order_by: str = TAGS_ORDER_BY_COUNT,
         limit: int = 50,
         offset: int = 0,
+        genre_id: int | None = None,
     ) -> TagPage:
         """
         Return the distinct raw genre tags of the music library and what they resolve to.
@@ -1138,6 +1144,8 @@ class GenreController(MediaControllerBase[Genre]):
         :param order_by: Sort by "count" (most used first) or "name" (alphabetical).
         :param limit: Maximum number of tags to return.
         :param offset: Number of tags to skip.
+        :param genre_id: Only return tags that resolve to this genre, and list its aliases that
+            no item carries as a tag.
         """
         if order_by not in (TAGS_ORDER_BY_COUNT, TAGS_ORDER_BY_NAME):
             msg = f"order_by must be '{TAGS_ORDER_BY_COUNT}' or '{TAGS_ORDER_BY_NAME}'"
@@ -1146,6 +1154,7 @@ class GenreController(MediaControllerBase[Genre]):
         spellings: dict[str, dict[str, int]] = {}
         counts_by_norm: dict[str, MediaTypeCounts] = {}
         search_lower = search.strip().lower() if search else ""
+        alias_to_genre, primary_name_to_genre = await self._build_genre_lookup(None)
         for index, row in enumerate(await self._count_tag_spellings(TAG_COUNT_TABLES)):
             if index % LOOP_YIELD_EVERY_ROWS == 0:
                 await asyncio.sleep(0)
@@ -1162,6 +1171,10 @@ class GenreController(MediaControllerBase[Genre]):
                 await asyncio.sleep(0)
             if search_lower and not any(search_lower in tag.lower() for tag in tag_counts):
                 continue
+            if genre_id is not None and genre_id not in self._resolve_tag(
+                tag_norm, alias_to_genre, primary_name_to_genre
+            ):
+                continue
             display_tag = max(tag_counts, key=lambda tag: (tag_counts[tag], tag))
             entries.append((tag_norm, display_tag, counts_by_norm[tag_norm]))
         if order_by == TAGS_ORDER_BY_NAME:
@@ -1170,7 +1183,6 @@ class GenreController(MediaControllerBase[Genre]):
             entries.sort(key=lambda entry: (-self._total_count(entry[2]), entry[1].lower()))
         page = entries[max(offset, 0) : max(offset, 0) + max(limit, 0)]
 
-        alias_to_genre, primary_name_to_genre = await self._build_genre_lookup(None)
         genre_names = await self._get_genre_names(None)
         excluded_rows = await self.mass.music.database.get_rows_from_query(
             f"SELECT search_name FROM {DB_TABLE_GENRES} "
@@ -1202,7 +1214,10 @@ class GenreController(MediaControllerBase[Genre]):
                     status=status,
                 )
             )
-        return TagPage(items=items, total=len(entries))
+        unused_aliases = (
+            await self._get_unused_aliases(genre_id, set(spellings)) if genre_id is not None else []
+        )
+        return TagPage(items=items, total=len(entries), unused_aliases=unused_aliases)
 
     async def map_tag(self, tag: str, genre_ids: list[int]) -> list[Genre]:
         """
@@ -1250,6 +1265,42 @@ class GenreController(MediaControllerBase[Genre]):
         await self._propagate_genre_mappings_to_parents()
         return [await self.get_library_item(target_id) for target_id in target_ids]
 
+    async def tag_to_own_genre(self, tag: str) -> Genre:
+        """
+        Make a raw genre tag resolve to a music genre of its own.
+
+        :param tag: The raw genre tag.
+        :raises InvalidDataError: When the tags are used as they are or the tag is empty.
+        """
+        self._raise_if_tags_as_is()
+        tag = tag.strip()
+        tag_norm = create_safe_string(tag, True, True)
+        if not tag_norm:
+            msg = "A tag is required"
+            raise InvalidDataError(msg)
+        alias_to_genre, primary_name_to_genre = await self._build_genre_lookup(None)
+        named_genre_id = primary_name_to_genre.get(tag_norm)
+        for owner_id in alias_to_genre.get(tag_norm, []):
+            if owner_id != named_genre_id:
+                await self.remove_alias(owner_id, tag)
+        if named_genre_id is not None:
+            genre_id = named_genre_id
+        elif excluded_rows := await self._get_excluded_music_genre_rows(tag_norm):
+            genre_id = int(excluded_rows[0]["item_id"])
+            await self.remove_global_genre_exclusion(genre_id)
+        else:
+            genre_id = await self._insert_music_genre(tag, tag_norm)
+        spellings = [
+            row["tag"]
+            for row in await self._count_tag_spellings(MUSIC_BUCKET_TABLES)
+            if create_safe_string(row["tag"], True, True) == tag_norm
+        ]
+        await self._map_tag_spellings(genre_id, spellings)
+        await self._propagate_genre_mappings_to_parents()
+        genre = await self.get_library_item(genre_id)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, genre.uri, genre)
+        return genre
+
     async def ignore_tag(self, tag: str) -> None:
         """
         Make a raw genre tag resolve to no genre, so items carrying it get none from it.
@@ -1269,32 +1320,9 @@ class GenreController(MediaControllerBase[Genre]):
             raise InvalidDataError(msg)
         for owner_id in alias_to_genre.get(tag_norm, []):
             await self.remove_alias(owner_id, tag)
-        excluded_rows = await self.mass.music.database.get_rows_from_query(
-            f"SELECT item_id FROM {DB_TABLE_GENRES} "
-            "WHERE search_name = :search_name AND is_excluded = 1 AND content_type IS NULL",
-            {"search_name": tag_norm},
-            limit=1,
-        )
-        if excluded_rows:
+        if await self._get_excluded_music_genre_rows(tag_norm):
             return
-        async with self._db_add_lock:
-            new_id = await self.mass.music.database.insert(
-                DB_TABLE_GENRES,
-                {
-                    "name": tag,
-                    "sort_name": tag,
-                    "description": None,
-                    "metadata": serialize_to_json({}),
-                    "genre_aliases": serialize_to_json([tag]),
-                    "play_count": 0,
-                    "last_played": 0,
-                    "search_name": tag_norm,
-                    "search_sort_name": tag_norm,
-                    "timestamp_added": UNSET,
-                    "is_default": 0,
-                    "content_type": None,
-                },
-            )
+        new_id = await self._insert_music_genre(tag, tag_norm)
         await self.remove_item_from_library(new_id)
 
     async def unignore_tag(self, tag: str) -> None:
@@ -1303,11 +1331,8 @@ class GenreController(MediaControllerBase[Genre]):
 
         :param tag: The raw genre tag.
         """
-        excluded_rows = await self.mass.music.database.get_rows_from_query(
-            f"SELECT item_id FROM {DB_TABLE_GENRES} "
-            "WHERE search_name = :search_name AND is_excluded = 1 AND content_type IS NULL",
-            {"search_name": create_safe_string(tag.strip(), True, True)},
-            limit=1,
+        excluded_rows = await self._get_excluded_music_genre_rows(
+            create_safe_string(tag.strip(), True, True)
         )
         if excluded_rows:
             await self.remove_global_genre_exclusion(int(excluded_rows[0]["item_id"]))
@@ -3155,3 +3180,59 @@ class GenreController(MediaControllerBase[Genre]):
     def _total_count(counts: MediaTypeCounts) -> int:
         """Return the number of items over all media types."""
         return counts.track + counts.album + counts.artist
+
+    async def _get_excluded_music_genre_rows(self, search_name: str) -> Sequence[Mapping[str, Any]]:
+        """
+        Return the globally excluded music genre with a primary name, if any.
+
+        :param search_name: The normalised primary name.
+        """
+        return await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_GENRES} "
+            "WHERE search_name = :search_name AND is_excluded = 1 AND content_type IS NULL",
+            {"search_name": search_name},
+            limit=1,
+        )
+
+    async def _insert_music_genre(self, name: str, search_name: str) -> int:
+        """
+        Insert a non-default music genre that has its own name as alias.
+
+        :param name: The genre name.
+        :param search_name: The normalised name.
+        :return: Database ID of the new genre.
+        """
+        async with self._db_add_lock:
+            return await self.mass.music.database.insert(
+                DB_TABLE_GENRES,
+                {
+                    "name": name,
+                    "sort_name": name,
+                    "description": None,
+                    "metadata": serialize_to_json({}),
+                    "genre_aliases": serialize_to_json([name]),
+                    "play_count": 0,
+                    "last_played": 0,
+                    "search_name": search_name,
+                    "search_sort_name": search_name,
+                    "timestamp_added": UNSET,
+                    "is_default": 0,
+                    "content_type": None,
+                },
+            )
+
+    async def _get_unused_aliases(self, genre_id: int, carried_tag_norms: set[str]) -> list[str]:
+        """
+        Return the aliases of a genre that no music item carries as a tag.
+
+        :param genre_id: Database ID of the genre.
+        :param carried_tag_norms: Normalised tags carried by music items.
+        """
+        genre = await self.get_library_item(genre_id)
+        name_norm = create_safe_string(genre.name, True, True)
+        unused: dict[str, str] = {}
+        for alias in genre.genre_aliases or []:
+            alias_norm = create_safe_string(alias, True, True)
+            if alias_norm and alias_norm != name_norm and alias_norm not in carried_tag_norms:
+                unused.setdefault(alias_norm, alias)
+        return list(unused.values())

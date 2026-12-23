@@ -9,7 +9,11 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import Genre
 
-from music_assistant.constants import DB_TABLE_GENRE_MEDIA_ITEM_MAPPING, DB_TABLE_GENRES
+from music_assistant.constants import (
+    DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
+    DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+    DB_TABLE_GENRES,
+)
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.mass import MusicAssistant
 from tests.controllers.music.test_genres import (
@@ -162,6 +166,33 @@ class TestTags:
         with pytest.raises(InvalidDataError):
             await genre_ctrl.get_tags(order_by="size")
 
+    async def test_genre_filter_and_unused_aliases(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """The genre filter keeps tags resolving to it and lists its aliases no item carries."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("TgfGenre"))
+        other = await genre_ctrl.add_item_to_library(_make_genre("TgfOther"))
+        await genre_ctrl.add_alias(genre.item_id, "TgfUsed")
+        await genre_ctrl.add_alias(genre.item_id, "TgfShared")
+        await genre_ctrl.add_alias(other.item_id, "TgfShared")
+        await genre_ctrl.add_alias(genre.item_id, "Tgf-Unused")
+        track = await _add_test_track(mass, "Tgf Track")
+        await _set_track_genres(
+            mass, int(track.item_id), ["tgf used", "TgfShared", "TgfOther", "TgfGenre"]
+        )
+
+        page = await genre_ctrl.get_tags(genre_id=int(genre.item_id), order_by="name")
+        unfiltered = await genre_ctrl.get_tags(search="tgf")
+
+        assert [entry.tag for entry in page.items] == ["tgf used", "TgfGenre", "TgfShared"]
+        assert page.total == 3
+        shared = next(entry for entry in page.items if entry.tag == "TgfShared")
+        assert {g.name for g in shared.genres} == {"TgfGenre", "TgfOther"}
+        assert page.unused_aliases == ["Tgf-Unused"]
+        assert page.to_dict()["unused_aliases"] == ["Tgf-Unused"]
+        assert unfiltered.unused_aliases == []
+        assert unfiltered.total == 4
+
 
 class TestMapTag:
     """Tests for map_tag."""
@@ -230,6 +261,74 @@ class TestMapTag:
             )
         with pytest.raises(InvalidDataError):
             await genre_ctrl.map_tag("MtEmpty", [])
+
+
+class TestTagToOwnGenre:
+    """Tests for tag_to_own_genre."""
+
+    async def test_creates_genre_and_maps_items(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """The tag leaves every genre, a new genre appears and items follow at once."""
+        old = await genre_ctrl.add_item_to_library(_make_genre("TogOld"))
+        await genre_ctrl.add_alias(old.item_id, "TogTag")
+        track = await _add_test_track(mass, "Tog Track")
+        track_id = int(track.item_id)
+        await _set_track_genres(mass, track_id, ["TogTag"])
+        await _insert_scan_mapping(mass, int(old.item_id), track_id, "TogTag")
+
+        genre = await genre_ctrl.tag_to_own_genre("TogTag")
+
+        assert genre.name == "TogTag"
+        assert await _mapped_genre_ids(mass, "track", track_id) == {int(genre.item_id)}
+        old_after = await genre_ctrl.get_library_item(old.item_id)
+        assert "TogTag" not in (old_after.genre_aliases or [])
+        page = await genre_ctrl.get_tags(search="TogTag")
+        assert [(g.name, g.via) for g in page.items[0].genres] == [("TogTag", "name")]
+
+    async def test_lifts_exclusion_of_ignored_tag(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """An ignored tag gets its excluded genre back and items are mapped to it."""
+        track = await _add_test_track(mass, "TogIgn Track")
+        track_id = int(track.item_id)
+        await _set_track_genres(mass, track_id, ["TogIgn"])
+        await genre_ctrl.ignore_tag("TogIgn")
+
+        genre = await genre_ctrl.tag_to_own_genre("TogIgn")
+
+        assert await _mapped_genre_ids(mass, "track", track_id) == {int(genre.item_id)}
+        page = await genre_ctrl.get_tags(search="TogIgn")
+        assert page.items[0].status == "mapped"
+
+    async def test_reuses_existing_genre_and_keeps_exclusions(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A genre with the tag as name is reused, excluded items stay out."""
+        named = await genre_ctrl.add_item_to_library(_make_genre("TogNamed"))
+        track = await _add_test_track(mass, "TogNamed Track")
+        excluded_track = await _add_test_track(mass, "TogNamed Excluded Track")
+        for item in (track, excluded_track):
+            await _set_track_genres(mass, int(item.item_id), ["togNamed"])
+        await mass.music.database.insert(
+            DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
+            {
+                "genre_id": int(named.item_id),
+                "media_id": int(excluded_track.item_id),
+                "media_type": "track",
+            },
+        )
+
+        genre = await genre_ctrl.tag_to_own_genre("TogNamed")
+
+        assert genre.item_id == named.item_id
+        assert await _mapped_genre_ids(mass, "track", int(track.item_id)) == {int(genre.item_id)}
+        assert await _mapped_genre_ids(mass, "track", int(excluded_track.item_id)) == set()
+
+    async def test_empty_tag_raises(self, genre_ctrl: GenreController) -> None:
+        """An empty tag is refused."""
+        with pytest.raises(InvalidDataError):
+            await genre_ctrl.tag_to_own_genre("  ")
 
 
 class TestIgnoreTag:
