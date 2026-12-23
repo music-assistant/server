@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+import pytest
 from aiohttp.test_utils import TestServer
 
 from music_assistant.controllers.provider_proxy import constants, routes
@@ -18,7 +19,12 @@ from .conftest import DIRECT_BODY, FakeProvider, FakeProxy, make_route
 if TYPE_CHECKING:
     import pathlib
 
-    import pytest
+
+@pytest.fixture(scope="module")
+def default_address_for_shared_fixtures() -> str:
+    """Return the default address as a fixture shared by a whole module finds it."""
+    address: str = vars(controller_module)["PROXY_BASE_URL"]
+    return address
 
 
 async def test_inactive_is_inert(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -91,3 +97,8 @@ async def test_default_address_switches_the_proxy_on(
             diagnostics = await mass.provider_proxy.get_diagnostics()
             assert diagnostics["active"] is True
             assert diagnostics["default_address"] is True
+
+
+def test_hosted_proxy_is_off_for_shared_fixtures(default_address_for_shared_fixtures: str) -> None:
+    """A server that a module or class shares, made before its first test, gets no address."""
+    assert default_address_for_shared_fixtures == ""
