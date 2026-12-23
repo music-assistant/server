@@ -806,6 +806,29 @@ def test_quieter_sweep_finds_a_bass_that_depends_on_level(seat_schedule: Schedul
     assert shaped.channels["A"].linearity[mid].min() > 0.9
 
 
+@pytest.mark.parametrize("ahead_s", [0.2, 2.0], ids=["just before", "in the silence"])
+@pytest.mark.parametrize("moved_n", [24, 144], ids=["17 cm", "1 m"])
+def test_phone_moved_before_the_quieter_sweeps_is_not_a_level_dependent_speaker(
+    moved_n: int, ahead_s: float
+) -> None:
+    """A response that changed as the phone moved away tells nothing of the speaker's bass."""
+    schedule = build_schedule(ScheduleSpec(["A", "B"], level_check_db=0.0, level_check_gap_s=3.0))
+    first_check = min(e.start_s for e in schedule.events if e.kind == "sweep" and e.repeat == -2)
+    n = int((LEAD_S + first_check - ahead_s) * FS)
+    volume = np.ones(int((LEAD_S + schedule.duration_s + 2.0) * FS))
+    volume[int((LEAD_S + first_check - 2.4) * FS) :] = 10 ** (-10 / 20)
+    here = _record(schedule, gain=volume)
+    bass_moved = _record(schedule, gain=volume, quiet_bass=1.0)
+    # further from both speakers, where the room gives more bass
+    away = np.concatenate([np.zeros(moved_n), bass_moved[:-moved_n]])
+
+    result = analyze_spot(np.concatenate([here[:n], away[n:]]), FS, schedule)
+
+    assert not result.refused
+    assert "level_dependent" not in [issue.code for issue in result.issues]
+    assert [channel.linearity for channel in result.channels.values()] == [None, None]
+
+
 def test_quieter_sweep_played_by_a_lower_volume_compares_only_the_shape() -> None:
     """A volume drop before the level check is no capture gain or bass change, only its size counts."""
     schedule = build_schedule(ScheduleSpec(["A", "B"], level_check_db=0.0, level_check_gap_s=3.0))
