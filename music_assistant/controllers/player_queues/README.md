@@ -671,7 +671,12 @@ Every refill runs as the queue's owner, except the next episode or book, which r
 the item it follows. The pool's dynamic batches, the Autoplay batches and the refill at the last
 item leave out the tracks that user disliked, by track, album, artist or genre, and the library
 mix also keeps their disliked genres out of its genre bias; a finite source the user added is never
-filtered.
+filtered for dislikes.
+
+When that user may not get explicit content, every refill also leaves the explicit items out: the
+pool's dynamic batches, the tracks of a finite source (narrowed again each round, as the queue may
+have changed hands since the source was fetched), the Autoplay batches, the refill at the last item
+and the next episode or book, which Autoplay then does not add.
 
 An enqueue that makes a queue dynamic, or replaces the sources of one, rebuilds the upcoming tail:
 what the player holds or has asked for stays, the rest makes way for a fresh pool over all sources;

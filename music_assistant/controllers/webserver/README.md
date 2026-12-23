@@ -558,6 +558,12 @@ Sendspin server directly is bound to nothing.
   ([Browser and App Players](#browser-and-app-players)). Which music sources a
   user may see is not set on the user: it follows from the owner and sharing on each source
   (`config/providers/set_access`)
+- **Explicit content**: Each user has an `allow_explicit` setting, on by default. Only a user
+  with the `USERS_MANAGE` scope sets it (`auth/user/create`, `auth/user/update`), so a user
+  without that scope can not change their own. With it off, the server leaves explicit tracks,
+  albums, podcasts and audiobooks out of that user's listings, searches, recommendations and
+  playback. A change applies to the user's open sessions right away. The Home Assistant system
+  account can not have it off: voice and automations play through it unrestricted
 - **Token revocation**: Immediate WebSocket disconnect on token revocation
 
 ### Network Security

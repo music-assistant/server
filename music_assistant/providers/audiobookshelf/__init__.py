@@ -8,6 +8,7 @@ import itertools
 import time
 from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 
@@ -132,8 +133,13 @@ from music_assistant.constants import (
     PlaylistPlayableItem,
 )
 from music_assistant.controllers.cache import forget_cached, use_cache
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.playlists import move_playlist_block
+from music_assistant.helpers.provider_access import restricts_explicit
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 from music_assistant.providers.audiobookshelf.parsers import (
@@ -867,7 +873,21 @@ for more details.
         """
         if item_id == "browse":
             return self._browse_recommendation_items()
-        return await self._recommendation_items_from_payload(item_id)
+        items = await self._recommendation_items_from_payload(item_id)
+        if not restricts_explicit(get_current_user()) or not any(
+            isinstance(item, MediaCollection) for item in items
+        ):
+            return items
+        # the shared payload counts every book of a series: a member kept from explicit content
+        # gets each series as their own library shows it, and none that holds only explicit books
+        own_collections = await self._get_series_collections()
+        narrowed: UniqueList[MediaItemType | ItemMapping | BrowseFolder] = UniqueList()
+        for item in items:
+            if not isinstance(item, MediaCollection):
+                narrowed.append(item)
+            elif (own_collection := own_collections.get(item.name)) is not None:
+                narrowed.append(own_collection)
+        return narrowed
 
     @handle_refresh_token
     async def get_bookmarks(
@@ -1743,8 +1763,19 @@ for more details.
                 items.append(mass_item)
         return items
 
-    async def _get_series_collections(self) -> dict[str, MediaCollection[Audiobook]]:
-        """Get the library collections of this provider's series by name."""
+    async def _get_series_collections(
+        self, *, include_explicit: bool = False
+    ) -> dict[str, MediaCollection[Audiobook]]:
+        """
+        Get the library collections of this provider's series by name.
+
+        :param include_explicit: Also hold the explicit books the current user may be kept from,
+            for what is shared between all users.
+        """
+        user = get_current_user()
+        if include_explicit and user is not None and restricts_explicit(user):
+            with user_auth_context(replace(user, allow_explicit=True)):
+                return await self._get_series_collections()
         return {
             item.name: item
             for item in await self.mass.music.audiobooks.library_items(
@@ -2261,7 +2292,7 @@ for more details.
         limit_items_per_lib = max_items_per_row // num_libraries
         limit_items_per_lib = 1 if limit_items_per_lib == 0 else limit_items_per_lib
 
-        series_collections = await self._get_series_collections()
+        series_collections = await self._get_series_collections(include_explicit=True)
         for library_id in all_libraries:
             shelves = await self._client.get_library_personalized_view(
                 library_id=library_id, limit=limit_items_per_lib

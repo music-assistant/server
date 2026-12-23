@@ -10,18 +10,30 @@ closest to the user only, and by others that are set to step in when those are b
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable
 from dataclasses import replace
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Final, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 from music_assistant_models.access import ProviderAccess
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import ProviderSharing, ProviderType, SharedPlayback
-from music_assistant_models.media_items import MediaItem
+from music_assistant_models.enums import (
+    MediaType,
+    ProviderSharing,
+    ProviderType,
+    SharedPlayback,
+)
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
+from music_assistant_models.media_items import ItemMapping, MediaItem, Podcast, PodcastEpisode
 
-from music_assistant.constants import CONF_PROVIDERS, EXTERNAL_ID_PROVIDER, MASS_LOGGER_NAME
+from music_assistant.constants import (
+    CONF_PROVIDERS,
+    DB_TABLE_PROVIDER_MAPPINGS,
+    EXTERNAL_ID_PROVIDER,
+    MASS_LOGGER_NAME,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.access import AccessRecord
@@ -39,6 +51,17 @@ _ANONYMOUS_PLAYBACK_USER: Final = User(
 )
 # a record we can not read hides its source instead of exposing it
 _UNREADABLE_ACCESS = ProviderAccess(sharing=ProviderSharing.PRIVATE)
+
+# the most library ids looked up for their explicit flag in one query
+_EXPLICIT_LOOKUP_BATCH_SIZE: Final = 500
+# the podcasts asked of their music source at once, for episodes of shows not in the library
+_PODCAST_LOOKUP_CONCURRENCY: Final = 4
+
+# the media types a member who may not get explicit content is kept from by their own flag;
+# a podcast episode goes by its own flag and by its podcast's
+EXPLICIT_FLAGGED_MEDIA_TYPES = frozenset(
+    {MediaType.TRACK, MediaType.ALBUM, MediaType.PODCAST, MediaType.AUDIOBOOK}
+)
 
 
 class PlaybackSources(NamedTuple):
@@ -442,6 +465,114 @@ class _MusicSource(NamedTuple):
     access: ProviderAccess | None
 
 
+def restricts_explicit(user: User | None) -> bool:
+    """
+    Return whether the given user is kept from explicit content.
+
+    :param user: The user; None for anonymous requests and playback, which are not restricted.
+    """
+    return user is not None and not user.allow_explicit
+
+
+def explicit_allowed_by_flag(item: object, user: User | None) -> bool:
+    """
+    Return whether the user may see and play the item, judged by the flags it carries.
+
+    The part of :func:`explicit_allowed` that needs no look up: a library reference, or the
+    podcast an episode only maps, counts as allowed here.
+
+    :param item: A media item, item mapping or browse folder.
+    :param user: The user the item is for, None for no restriction.
+    """
+    if not restricts_explicit(user) or isinstance(item, ItemMapping):
+        return True
+    if getattr(item, "media_type", None) in EXPLICIT_FLAGGED_MEDIA_TYPES:
+        return not _flagged_explicit(item)
+    if isinstance(item, PodcastEpisode):
+        if _flagged_explicit(item):
+            return False
+        return not (isinstance(item.podcast, Podcast) and _flagged_explicit(item.podcast))
+    return True
+
+
+async def explicit_allowed(
+    mass: MusicAssistant,
+    item: object,
+    user: User | None,
+    podcasts: dict[tuple[str, str], bool] | None = None,
+) -> bool:
+    """
+    Return whether the user may see and play the item, as far as explicit content goes.
+
+    Tracks, albums, podcasts and audiobooks go by their own flag, a podcast episode by its own
+    flag and by its podcast's. An item without a flag, or one that can not be resolved, counts
+    as allowed.
+
+    :param mass: The MusicAssistant instance.
+    :param item: A media item, item mapping or browse folder.
+    :param user: The user the item is for, None for no restriction.
+    :param podcasts: Whether each podcast (by provider and item id) is explicit, as already
+        looked up for an earlier item, so a listing looks each podcast up once.
+    """
+    if not restricts_explicit(user):
+        return True
+    if isinstance(item, ItemMapping):
+        if item.provider != "library" or item.media_type not in EXPLICIT_FLAGGED_MEDIA_TYPES:
+            # a reference without metadata that is not a library item can not be judged
+            return True
+        try:
+            item = await mass.music.get_controller(item.media_type).get_library_item(item.item_id)
+        except MusicAssistantError:
+            return True
+    if isinstance(item, PodcastEpisode) and isinstance(item.podcast, ItemMapping):
+        if _flagged_explicit(item):
+            return False
+        return not await _podcast_explicit(mass, item, podcasts if podcasts is not None else {})
+    return explicit_allowed_by_flag(item, user)
+
+
+async def ensure_explicit_allowed(mass: MusicAssistant, item: Any, user: User | None) -> None:
+    """
+    Raise when the user may not play the item for it being explicit.
+
+    :param mass: The MusicAssistant instance.
+    :param item: The already-resolved item about to be enqueued.
+    :param user: The user the playback is for; None for anonymous playback.
+    :raises MediaNotFoundError: The item is explicit content the user may not play.
+    """
+    if await explicit_allowed(mass, item, user):
+        return
+    msg = f"{item.name} is explicit content, which this user may not play"
+    raise MediaNotFoundError(msg, translation_key="media_explicit_not_allowed")
+
+
+async def without_disallowed_explicit[T](
+    mass: MusicAssistant, items: Iterable[T], user: User | None
+) -> list[T]:
+    """
+    Return the items, leaving out the explicit ones the user may not see and play.
+
+    :param mass: The MusicAssistant instance.
+    :param items: The items to narrow.
+    :param user: The user to narrow the items for, None for no narrowing at all.
+    """
+    items = list(items)
+    if not restricts_explicit(user):
+        return items
+    explicit_references = await _explicit_library_references(mass, items)
+    podcasts = await _explicit_podcasts(mass, items)
+    allowed: list[T] = []
+    for item in items:
+        if _is_library_reference(item):
+            reference = cast("ItemMapping", item)
+            if (reference.media_type, reference.item_id) not in explicit_references:
+                allowed.append(item)
+        elif await explicit_allowed(mass, item, user, podcasts):
+            allowed.append(item)
+        await asyncio.sleep(0)
+    return allowed
+
+
 def _visible_sources(sources: list[_MusicSource], user: User | None) -> list[str] | None:
     """Return the music sources allowed for the user, or None if that is all of them."""
     allowed: list[str] = []
@@ -584,3 +715,156 @@ def _parse_access(instance_id: str, raw_conf: dict[str, Any]) -> ProviderAccess 
     except (ValueError, TypeError) as err:
         LOGGER.debug("Ignoring malformed access record of %s: %s", instance_id, err)
         return _UNREADABLE_ACCESS
+
+
+def _is_library_reference(item: object) -> bool:
+    """Return whether the item is a reference to a library item that carries an explicit flag."""
+    return (
+        isinstance(item, ItemMapping)
+        and item.provider == "library"
+        and item.media_type in EXPLICIT_FLAGGED_MEDIA_TYPES
+    )
+
+
+async def _explicit_library_references(
+    mass: MusicAssistant, items: Iterable[object]
+) -> set[tuple[MediaType, str]]:
+    """Return the media type and id of each library reference among the items flagged explicit."""
+    item_ids: dict[MediaType, list[str]] = {}
+    for item in items:
+        if _is_library_reference(item):
+            reference = cast("ItemMapping", item)
+            item_ids.setdefault(reference.media_type, []).append(reference.item_id)
+        await asyncio.sleep(0)
+    explicit: set[tuple[MediaType, str]] = set()
+    for media_type, ids in item_ids.items():
+        db_table = mass.music.get_controller(media_type).db_table
+        for batch in _batches(list(dict.fromkeys(ids))):
+            params = {f"item_id_{index}": item_id for index, item_id in enumerate(batch)}
+            placeholders = ", ".join(f":{name}" for name in params)
+            rows = await mass.music.database.get_rows_from_query(
+                f"SELECT item_id FROM {db_table} WHERE item_id IN ({placeholders}) "
+                "AND json_extract(metadata, '$.explicit') = 1",
+                params,
+                limit=0,
+            )
+            explicit.update((media_type, str(row["item_id"])) for row in rows)
+    return explicit
+
+
+def _flagged_explicit(item: object) -> bool:
+    """Return whether the item carries the explicit flag of its music source."""
+    metadata = getattr(item, "metadata", None)
+    return metadata is not None and metadata.explicit is True
+
+
+async def _podcast_explicit(
+    mass: MusicAssistant, episode: PodcastEpisode, podcasts: dict[tuple[str, str], bool]
+) -> bool:
+    """Return whether the podcast an episode maps to is marked explicit, looking it up."""
+    key = (episode.podcast.provider, episode.podcast.item_id)
+    if key not in podcasts:
+        podcasts.update(await _explicit_podcasts(mass, [episode]))
+    return podcasts.get(key, False)
+
+
+def _podcast_key(item: object) -> tuple[str, str] | None:
+    """Return the provider and item id of the podcast an unflagged episode only maps to."""
+    if (
+        isinstance(item, PodcastEpisode)
+        and isinstance(item.podcast, ItemMapping)
+        and not _flagged_explicit(item)
+    ):
+        return (item.podcast.provider, item.podcast.item_id)
+    return None
+
+
+async def _explicit_podcasts(
+    mass: MusicAssistant, items: Iterable[object]
+) -> dict[tuple[str, str], bool]:
+    """
+    Return whether each podcast the episodes among the items only map to is marked explicit.
+
+    The podcasts in the library are looked up at once, without a metadata refresh. Any other is
+    asked of its music source, a few at a time; a podcast that can not be looked up does not
+    keep its episodes from a user.
+
+    :param mass: The MusicAssistant instance.
+    :param items: The items, of which only the podcast episodes count.
+    """
+    keys: dict[tuple[str, str], None] = {}
+    for item in items:
+        if (key := _podcast_key(item)) is not None:
+            keys[key] = None
+        await asyncio.sleep(0)
+    if not keys:
+        return {}
+    podcasts = await _library_podcasts_explicit(mass, list(keys))
+    semaphore = asyncio.Semaphore(_PODCAST_LOOKUP_CONCURRENCY)
+
+    async def look_up(key: tuple[str, str]) -> None:
+        provider, item_id = key
+        async with semaphore:
+            try:
+                podcast = await mass.music.podcasts.get_provider_item(
+                    item_id, provider, allow_fallback=False
+                )
+            except MusicAssistantError:
+                podcasts[key] = False
+            else:
+                podcasts[key] = _flagged_explicit(podcast)
+
+    await asyncio.gather(*(look_up(key) for key in keys if key not in podcasts))
+    return podcasts
+
+
+async def _library_podcasts_explicit(
+    mass: MusicAssistant, keys: list[tuple[str, str]]
+) -> dict[tuple[str, str], bool]:
+    """
+    Return whether each of the given podcasts found in the library is marked explicit.
+
+    A library reference that is not in the library counts as not explicit; a podcast of a music
+    source that is not in the library is left out.
+
+    :param mass: The MusicAssistant instance.
+    :param keys: The provider (instance id, domain or "library") and item id of each podcast.
+    """
+    db_table = mass.music.podcasts.db_table
+    explicit_column = f"json_extract({db_table}.metadata, '$.explicit') = 1"
+    found: dict[tuple[str, str], bool] = {}
+    library_ids = [item_id for provider, item_id in keys if provider == "library"]
+    for batch in _batches(library_ids):
+        found.update((("library", item_id), False) for item_id in batch)
+        params = {f"item_id_{index}": item_id for index, item_id in enumerate(batch)}
+        rows = await mass.music.database.get_rows_from_query(
+            f"SELECT item_id, {explicit_column} AS explicit FROM {db_table} "
+            f"WHERE item_id IN ({', '.join(f':{name}' for name in params)})",
+            params,
+            limit=0,
+        )
+        found.update((("library", str(row["item_id"])), bool(row["explicit"])) for row in rows)
+    wanted = {key for key in keys if key[0] != "library"}
+    for batch in _batches(list(dict.fromkeys(item_id for _, item_id in wanted))):
+        params = {f"item_id_{index}": item_id for index, item_id in enumerate(batch)}
+        rows = await mass.music.database.get_rows_from_query(
+            "SELECT pm.provider_domain, pm.provider_instance, pm.provider_item_id, "
+            f"{explicit_column} AS explicit FROM {DB_TABLE_PROVIDER_MAPPINGS} AS pm "
+            f"JOIN {db_table} ON {db_table}.item_id = pm.item_id "
+            "WHERE pm.media_type = 'podcast' "
+            f"AND pm.provider_item_id IN ({', '.join(f':{name}' for name in params)})",
+            params,
+            limit=0,
+        )
+        for row in rows:
+            for provider in (row["provider_instance"], row["provider_domain"]):
+                key = (str(provider), str(row["provider_item_id"]))
+                if key in wanted:
+                    found[key] = found.get(key, False) or bool(row["explicit"])
+    return found
+
+
+def _batches(values: list[str]) -> Iterable[list[str]]:
+    """Return the values in batches small enough for one query each."""
+    for start in range(0, len(values), _EXPLICIT_LOOKUP_BATCH_SIZE):
+        yield values[start : start + _EXPLICIT_LOOKUP_BATCH_SIZE]

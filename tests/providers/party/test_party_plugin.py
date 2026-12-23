@@ -7,7 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.auth import Scope
+from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import (
     ConfigEntryType,
@@ -19,9 +19,11 @@ from music_assistant_models.errors import (
     ActionUnavailable,
     InsufficientPermissions,
     InvalidDataError,
+    MediaNotFoundError,
 )
 
 from music_assistant.controllers.config import ConfigController
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 from music_assistant.helpers.shared_playback import SharedPlaybackMode
 from music_assistant.providers.party import (
     CONF_ENABLE_ADD_QUEUE,
@@ -96,6 +98,45 @@ async def test_add_to_queue_rechecks_duplicates_during_priority_insert() -> None
         await plugin.add_to_queue(uri)
 
     player_queues.load.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state", [PlaybackState.PLAYING, PlaybackState.IDLE], ids=["playing", "not_playing"]
+)
+@pytest.mark.parametrize("allow_explicit", [False, True], ids=["restricted", "allowed"])
+async def test_add_to_queue_follows_the_explicit_setting_of_the_member(
+    state: PlaybackState, allow_explicit: bool
+) -> None:
+    """A member kept from explicit content can not add an explicit track to the party queue."""
+    plugin = _create_party_plugin()
+    player_queues = cast("MagicMock", plugin.mass.player_queues)
+    music = cast("MagicMock", plugin.mass.music)
+    queue = MagicMock(state=state, current_index=0, index_in_buffer=0)
+    player_queues.get.return_value = queue
+    player_queues.items.return_value = []
+    player_queues.load = AsyncMock()
+    player_queues.play_index = AsyncMock()
+    explicit_track = MagicMock(media_type=MediaType.TRACK)
+    explicit_track.name = "Explicit song"
+    explicit_track.metadata.explicit = True
+    music.get_item_by_uri = AsyncMock(return_value=explicit_track)
+    member = User(user_id="kid", username="kid", role=UserRole.USER, allow_explicit=allow_explicit)
+
+    with (
+        patch(
+            "music_assistant.providers.party.build_queue_item",
+            return_value=MagicMock(extra_attributes={}),
+        ),
+        user_auth_context(member),
+    ):
+        if allow_explicit:
+            await plugin.add_to_queue("spotify://track/explicit")
+        else:
+            with pytest.raises(MediaNotFoundError):
+                await plugin.add_to_queue("spotify://track/explicit")
+
+    assert player_queues.load.await_count == (1 if allow_explicit else 0)
 
 
 def _create_skip_vote_plugin(votes_required: int) -> tuple[PartyPlugin, MagicMock, MagicMock]:

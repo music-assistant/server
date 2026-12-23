@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import AlbumType, MediaType, SortDirection, SortField
 from music_assistant_models.media_items import ItemMapping
 
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import Album
 
     from music_assistant.mass import MusicAssistant
+
+LISTING_CACHE = "music_assistant.controllers.music.listing_cache"
 
 # the service pages a discography of this many releases, newest first, by this many at a time
 RELEASES = 250
@@ -280,3 +283,34 @@ async def test_a_next_page_overtaken_by_an_invalidation_is_not_kept(
     assert await _newest_first(mass, PAGE) == [f"a{index}" for index in range(100, 150)]
 
     assert service.await_args_list == [*_pages("100"), *_pages("100")]
+
+
+async def test_a_member_kept_from_explicit_content_scrolls_on_past_hidden_releases(
+    mass: MusicAssistant,
+) -> None:
+    """Scrolling on as a member kept from explicit releases loads on, without showing them."""
+    fetch = _service()
+    serve_page = fetch.side_effect
+
+    async def _with_explicit(*args: Any) -> Listing[Album]:
+        page: Listing[Album] = await serve_page(*args)
+        for album in page.items:
+            album.metadata.explicit = int(album.item_id[1:]) % 4 == 0
+        return page
+
+    fetch.side_effect = _with_explicit
+    kid = User(user_id="kid", username="kid", role=UserRole.USER, allow_explicit=False)
+
+    with (
+        _serving(mass, fetch),
+        # the cached listings are narrowed for the member who reads them
+        patch(f"{LISTING_CACHE}.get_current_user", return_value=kid),
+    ):
+        scrolled = [
+            album_id
+            for offset in range(0, 200, 50)
+            for album_id in await _newest_first(mass, offset)
+        ]
+
+    assert scrolled == [f"a{index}" for index in range(RELEASES) if index % 4][:200]
+    assert fetch.await_args_list == _pages("100", "200")

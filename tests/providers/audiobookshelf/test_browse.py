@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,15 +12,21 @@ from aioaudiobookshelf.schema.author import AuthorExpanded
 from aioaudiobookshelf.schema.shelf import SeriesShelf, ShelfAuthors, ShelfSeries
 from aioaudiobookshelf.schema.shelf import ShelfId as AbsShelfId
 from aioaudiobookshelf.schema.shelf import ShelfType as AbsShelfType
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import (
     Artist,
     MediaCollection,
     MediaItemType,
     ProviderMapping,
+    RecommendationFolder,
     UniqueList,
 )
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.collections import get_collection_item_id
 from music_assistant.providers.audiobookshelf import Audiobookshelf
 
@@ -140,3 +147,65 @@ async def test_browse_series(provider: Audiobookshelf) -> None:
         (MediaCollection, "Discworld"),
         (MediaCollection, "Wheel of Time"),
     ]
+
+
+KID = User(user_id="kid", username="kid", role=UserRole.USER, allow_explicit=False)
+PARENT = User(user_id="parent", username="parent", role=UserRole.USER)
+
+
+def _stub_series_by_user(provider: Audiobookshelf) -> None:
+    """Have the library hold a series of explicit books only, which a kept member never sees."""
+
+    async def _library_items(**_kwargs: object) -> list[MediaCollection[Mock]]:
+        user = get_current_user()
+        collections = [_collection("Discworld")]
+        if user is None or user.allow_explicit:
+            collections.append(_collection("Explicit only"))
+        return collections
+
+    provider.mass.music.audiobooks.library_items = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_library_items
+    )
+
+
+@pytest.mark.parametrize("user", [KID, PARENT])
+@pytest.mark.asyncio
+async def test_shared_series_hold_explicit_books_whoever_builds_them(
+    provider: Audiobookshelf, user: User
+) -> None:
+    """The series shared by all users are the same whoever's request builds them."""
+    _stub_series_by_user(provider)
+
+    with user_auth_context(user):
+        shared = await provider._get_series_collections(include_explicit=True)
+        own = await provider._get_series_collections()
+
+    assert sorted(shared) == ["Discworld", "Explicit only"]
+    assert sorted(own) == (["Discworld"] if user is KID else ["Discworld", "Explicit only"])
+
+
+@pytest.mark.parametrize(
+    ("user", "expected"),
+    [(KID, ["Discworld", "book"]), (PARENT, ["Discworld", "Explicit only", "book"])],
+)
+@pytest.mark.asyncio
+async def test_series_recommendations_follow_the_member(
+    provider: Audiobookshelf, user: User, expected: list[str]
+) -> None:
+    """A member kept from explicit content is served the series as their own library has them."""
+    _stub_series_by_user(provider)
+    book = Mock()
+    book.name = "book"
+    row = RecommendationFolder(
+        item_id="row",
+        provider=INSTANCE_ID,
+        name="Series",
+        items=UniqueList([_collection("Discworld"), _collection("Explicit only"), book]),
+    )
+    provider._recommendation_payload_memory = [row]
+    provider._recommendation_payload_timestamp = time.monotonic()
+
+    with user_auth_context(user):
+        items = await provider.get_recommendation_items("row")
+
+    assert [item.name for item in items] == expected

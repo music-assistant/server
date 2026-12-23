@@ -40,6 +40,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers import guest_access
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
+from music_assistant.helpers.provider_access import ensure_explicit_allowed
 from music_assistant.helpers.shared_playback import (
     SharedPlaybackMode,
     SharedPlaybackSession,
@@ -691,6 +692,7 @@ class PartyPlugin(PluginProvider):
                     MediaType.RADIO,
                 ):
                     raise InvalidDataError(f"Cannot add {uri} to queue - not a playable item")
+                await ensure_explicit_allowed(self.mass, media_item, get_current_user())
                 queue_item = build_queue_item(
                     queue_id,
                     media_item,  # type: ignore[arg-type]
@@ -996,6 +998,7 @@ class PartyPlugin(PluginProvider):
             MediaType.RADIO,
         ):
             raise InvalidDataError(f"Cannot add {uri} to queue - not a playable item")
+        await ensure_explicit_allowed(self.mass, media_item, get_current_user())
 
         # Create a QueueItem from the media item
         queue_item = build_queue_item(
