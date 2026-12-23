@@ -10,7 +10,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS
-from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
+from music_assistant.controllers.streams.audio_analysis import (
+    LOUDNESS_ANALYSIS_DOMAIN,
+    PROVIDER_LOUDNESS_DOMAIN,
+    AudioAnalysisController,
+)
 from music_assistant.controllers.streams.constants import AA_TABLE_ANALYSIS, AA_TABLE_FAILURES
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.models.audio_analysis import AudioAnalysisData
@@ -311,6 +315,31 @@ async def test_candidate_gate_tracks_versions_per_domain(
     assert len(candidates) == 1
     assert candidates[0]["item_id"] == "t1"
     assert candidates[0]["missing_domains"] == ["sonic_analysis"]
+
+
+@pytest.mark.asyncio
+async def test_candidate_gate_skips_loudness_measurement_for_provider_loudness(
+    real_db: DatabaseConnection, tmp_path: pathlib.Path
+) -> None:
+    """A track with loudness from its tags is no loudness_analysis candidate, nor pending."""
+    music_prov = _make_fs_music_provider()
+    controller = await _make_controller(real_db, music_prov, tmp_path)
+
+    await _insert_pm(real_db, "tagged")
+    await _insert_analysis(
+        controller.database, "tagged", version=None, aa_domain=PROVIDER_LOUDNESS_DOMAIN
+    )
+    await _insert_pm(real_db, "untagged")
+
+    candidates = await controller._find_candidates_missing_analysis(
+        {"sonic_analysis": 2, LOUDNESS_ANALYSIS_DOMAIN: 2}, limit=0
+    )
+    missing = {c["item_id"]: c["missing_domains"] for c in candidates}
+    assert missing == {
+        "tagged": ["sonic_analysis"],
+        "untagged": [LOUDNESS_ANALYSIS_DOMAIN, "sonic_analysis"],
+    }
+    assert await controller._count_candidates_missing_analysis(LOUDNESS_ANALYSIS_DOMAIN, 2) == 1
 
 
 @pytest.mark.asyncio
