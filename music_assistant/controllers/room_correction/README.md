@@ -50,13 +50,15 @@ The stage runs first, ahead of the DSP filters. On a stream at another rate than
 
 ## Stored data
 
-Everything lives under `room_correction/` in the Music Assistant storage folder.
+Profiles live under `room_correction/` in the Music Assistant storage folder:
 
 | Path | Content |
 |---|---|
 | `profiles/<profile id>/profile.json` | A profile, as listed above. |
 | `profiles/<profile id>/correction.wav` | The profile's taps at their own rate, as 32 bit float. |
 | `profiles/<profile id>/room.json` | What the profile can be designed again from. |
+
+The test signal a measurement session plays lies in the folder of that session, `room_correction/sessions/<session id>/` in the cache folder, while it plays. The folder is removed when the session ends, and the server clears all of these folders when it starts.
 
 The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its `correction.wav` is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers. Any other error while reading an entry skips it the same way, and a profiles folder the server cannot list leaves it without profiles.
 
