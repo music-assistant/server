@@ -3224,10 +3224,10 @@ def test_pin_pairing_keeps_its_own_setup_reason(airplay_player: AirPlayPlayer) -
         (3000, None),
     ],
 )
-async def test_troubleshoot_problems_offer_the_streaming_mode_and_a_deeper_buffer(
+async def test_troubleshoot_problems_propose_a_deeper_buffer(
     airplay_player: AirPlayPlayer, buffer_depth: int, proposed_depth: int | None
 ) -> None:
-    """A silent speaker gets the streaming mode to pick, and the next deeper buffer if any."""
+    """A speaker offers its delay for the user to set, and the next deeper buffer when there is one."""
     _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
     _configure_player(
         airplay_player,
@@ -3236,34 +3236,53 @@ async def test_troubleshoot_problems_offer_the_streaming_mode_and_a_deeper_buffe
 
     problems = await airplay_player.get_troubleshoot_problems()
 
-    deeper = {CONF_BUFFER_DEPTH: proposed_depth} if proposed_depth is not None else {}
+    deeper = (
+        [TroubleshootProblem("silent_while_playing", settings={CONF_BUFFER_DEPTH: proposed_depth})]
+        if proposed_depth is not None
+        else []
+    )
     assert problems == [
         TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None}),
-        TroubleshootProblem("silent_while_playing", settings={CONF_STREAMING_MODE: None, **deeper}),
+        *deeper,
     ]
 
 
 async def test_troubleshoot_problems_leave_out_the_buffer_on_raop(
     airplay_player: AirPlayPlayer,
 ) -> None:
-    """A speaker that streams RAOP is offered the streaming mode, without the buffer depth."""
+    """The buffer depth does not apply to a speaker that streams RAOP, so it is not offered."""
     _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
     _configure_player(airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_RAOP})
 
     problems = await airplay_player.get_troubleshoot_problems()
 
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC]
+
+
+@pytest.mark.parametrize("streaming_mode", [STREAMING_MODE_AUTO, STREAMING_MODE_RAOP])
+async def test_troubleshoot_problems_offer_the_streaming_mode_after_a_clock_stall(
+    airplay_player: AirPlayPlayer, streaming_mode: str
+) -> None:
+    """A speaker that did not follow the clock is offered the streaming mode, not the buffer."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(airplay_player, {CONF_STREAMING_MODE: streaming_mode})
+    airplay_player.ptp_clock_stalled = True
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
     assert problems == [
         TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None}),
-        TroubleshootProblem("silent_while_playing", settings={CONF_STREAMING_MODE: None}),
+        TroubleshootProblem("ptp_clock_stalled", settings={CONF_STREAMING_MODE: None}),
     ]
 
 
-async def test_troubleshoot_problems_leave_out_the_silent_card_without_another_mode(
+async def test_troubleshoot_problems_leave_out_the_streaming_mode_without_another_mode(
     airplay_player: AirPlayPlayer,
 ) -> None:
-    """A speaker that only speaks RAOP has no other streaming mode, so only its delay is offered."""
+    """A speaker that only speaks RAOP has no other streaming mode to offer after a clock stall."""
     _set_discovery_info(airplay_player, raop=True, airplay=False)
     _configure_player(airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AUTO})
+    airplay_player.ptp_clock_stalled = True
 
     problems = await airplay_player.get_troubleshoot_problems()
 
