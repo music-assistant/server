@@ -79,6 +79,9 @@ if TYPE_CHECKING:
 PHONE_MOVED = RoomCorrectionIssue(
     code=RoomCorrectionIssueCode.PHONE_MOVED, severity=RoomCorrectionIssueSeverity.REPEAT
 )
+RECORDING_HICCUP = RoomCorrectionIssue(
+    code=RoomCorrectionIssueCode.RECORDING_HICCUP, severity=RoomCorrectionIssueSeverity.REPEAT
+)
 SPEAKER_NOT_HEARD = RoomCorrectionIssue(
     code=RoomCorrectionIssueCode.SPEAKER_NOT_HEARD, severity=RoomCorrectionIssueSeverity.REFUSE
 )
@@ -821,6 +824,21 @@ async def test_phone_check_advises_on_the_test_volume(
 
     assert session.checks.level is not None
     assert session.checks.level.hint == hint
+
+
+async def test_phone_check_with_a_broken_recording_advises_nothing_on_the_test_volume(
+    controller: RoomCorrectionController,
+) -> None:
+    """A recording with gaps is no sign that the player is too quiet."""
+    engine = cast("FakeEngine", controller.engine)
+    engine.level_offset_db = 0.0
+    engine.level_issues = [RECORDING_HICCUP]
+    session = await start_session(controller)
+
+    await measure_step(session)
+
+    assert session.checks.level is not None
+    assert (session.checks.level.ok, session.checks.level.hint) == (False, None)
 
 
 async def test_cancel_during_playback_restores_volume_and_dsp(

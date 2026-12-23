@@ -841,6 +841,9 @@ def stage_progress(
 def _volume_hint(level: LevelStepResult) -> RoomCorrectionLevelHint | None:
     """Return whether another test volume would measure better, None when it is fine."""
     codes = {issue.code for issue in level.issues}
+    # a recording with gaps or cut short tells nothing about the volume
+    if RoomCorrectionIssueCode.RECORDING_HICCUP in codes:
+        return None
     offset_db = level.sweep_level_offset_db
     if RoomCorrectionIssueCode.CLIPPING in codes or (
         offset_db is not None and offset_db <= -VOLUME_LOWER_ADVICE_DB
