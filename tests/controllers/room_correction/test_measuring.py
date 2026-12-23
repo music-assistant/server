@@ -1022,16 +1022,16 @@ async def test_other_media_started_during_a_test_signal_keeps_playing(
     follow_dsp_change.assert_awaited_once_with(PLAYER_ID, plays_changed=dsp_active)
 
 
+@pytest.mark.parametrize("error", [PlayerCommandFailed("no stream"), RuntimeError("no stream")])
 async def test_step_ended_by_other_media_tells_so_when_playback_does_not_follow_the_dsp(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
     player: PlayerDouble,
     monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
 ) -> None:
     """The step fails for what ended it and leaves no signal file, and the session goes on."""
-    monkeypatch.setattr(
-        mass.config, "follow_dsp_change", AsyncMock(side_effect=PlayerCommandFailed("no stream"))
-    )
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock(side_effect=error))
     capture = FakeCapture()
     session = await start_session(controller, capture)
     await measure_step(session)
@@ -1805,6 +1805,38 @@ async def test_player_that_cannot_be_switched_on_fails_only_the_step(
     assert (session.state, session.error) == (state, ErrorCode.PLAYBACK_FAILED)
 
 
+@pytest.mark.parametrize(
+    "error", [RuntimeError("no connection"), asyncio.CancelledError()], ids=["raised", "lost"]
+)
+@pytest.mark.parametrize("command", ["cmd_stop", "cmd_volume_mute", "cmd_volume_set", "play_media"])
+async def test_command_that_fails_with_any_error_fails_only_the_step(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    error: BaseException,
+) -> None:
+    """A player or a control of Home Assistant that raises its own error leaves the session to go on."""
+    player.state.volume_muted = command == "cmd_volume_mute"
+    session = await start_session(controller)
+    works = getattr(mass.players, command)
+    monkeypatch.setattr(mass.players, command, AsyncMock(side_effect=error))
+
+    await measure_step(session)
+
+    failed = (session.state, session.error)
+    monkeypatch.setattr(mass.players, command, works)
+    player.state.volume_muted = False
+    await measure_step(session)
+    assert failed == (SessionState.READY, ErrorCode.PLAYBACK_FAILED)
+    assert (session.state, session.error, session._phone_checked) == (
+        SessionState.READY,
+        None,
+        True,
+    )
+
+
 async def test_music_started_in_the_quiet_check_ends_the_step_and_plays_on(
     mass: MusicAssistant, controller: RoomCorrectionController, player: PlayerDouble
 ) -> None:
@@ -2216,6 +2248,47 @@ async def test_player_that_refuses_its_volume_is_still_muted_and_switched_off(
 
     mute.assert_awaited_with(PLAYER_ID, True)
     power.assert_awaited_with(PLAYER_ID, False)
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("no connection"), asyncio.CancelledError()], ids=["raised", "lost"]
+)
+async def test_cancel_goes_through_when_every_command_fails_with_any_error(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+) -> None:
+    """Each thing to give back is tried, and the session ends and lets the microphone go."""
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    player.state.powered = False
+    player.state.volume_muted = True
+    for name in ("cmd_power", "_handle_cmd_power", "cmd_volume_mute"):
+        monkeypatch.setattr(mass.players, name, AsyncMock())
+    capture = FakeCapture()
+    session = await start_session(controller, capture, volume=20)
+    await measure_step(session)
+    capture.block.clear()
+    capture.recording.clear()
+    session.measure()
+    await capture.recording.wait()
+    failing = AsyncMock(side_effect=error)
+    commands = {
+        name: AsyncMock(side_effect=error)
+        for name in ("cmd_stop", "cmd_volume_set", "cmd_volume_mute", "cmd_power")
+    }
+    for name, command in commands.items():
+        monkeypatch.setattr(mass.players, name, command)
+    monkeypatch.setattr(mass.player_queues, "play_index", failing)
+
+    await controller.cancel_session(session.session_id)
+
+    assert [name for name, command in commands.items() if not command.await_count] == []
+    failing.assert_awaited_once()
+    assert (session.state, capture.closed) == (SessionState.CANCELLED, True)
+    assert session.session_id not in controller.sessions
 
 
 async def test_volume_the_session_never_changed_is_not_written_back(
