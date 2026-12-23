@@ -221,7 +221,7 @@ class ProfileStore:
         async with self._files_lock:
             for profile_id in profile_ids:
                 try:
-                    await asyncio.to_thread(_delete_folder, self._profile_dir(profile_id))
+                    await asyncio.to_thread(delete_folder, self._profile_dir(profile_id))
                 except OSError as err:
                     failed[profile_id] = str(err)
         return failed
@@ -283,7 +283,7 @@ def write_json(path: str, data: dict[str, Any]) -> None:
     Path(f"{path}.tmp").replace(path)
 
 
-def _delete_folder(folder: str) -> None:
+def delete_folder(folder: str) -> None:
     """
     Remove a folder with all of its contents that can be removed (blocking).
 

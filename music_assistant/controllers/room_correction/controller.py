@@ -94,7 +94,7 @@ from .constants import (
     lost_command_as_error,
 )
 from .models import StoredCalibration, StoredRoom
-from .profiles import PROFILE_ID_RE, ProfileStore, equalizer_apo, write_json
+from .profiles import PROFILE_ID_RE, ProfileStore, delete_folder, equalizer_apo, write_json
 
 PRUNE_UNSAVED_TASK_ID = "room_correction_prune_unsaved"
 
@@ -193,11 +193,12 @@ class RoomCorrectionController(CoreController):
         # a profile this server cannot read, such as one a newer version wrote, may own a folder
         if every_profile_read:
             try:
-                await asyncio.to_thread(
+                failed = await asyncio.to_thread(
                     _delete_folders_without_profile,
                     self._sessions_dir(kept=True),
                     self.profiles.session_ids(),
                 )
+                self._log_undeleted_recordings(failed)
             except OSError:
                 self.logger.exception("Could not delete the kept recordings without a profile")
         try:
@@ -755,7 +756,7 @@ class RoomCorrectionController(CoreController):
         finally:
             # also when playback failed to follow, else the profile is back after a restart
             await self._delete_profile_files([profile_id])
-            await self._delete_kept_sessions({profile.session_id})
+            await self._delete_kept_sessions(player_id, {profile.session_id})
             self._signal_profiles(player_id)
 
     @api_command("room_correction/get", required_scope=Scope.CONFIG_PLAYERS_READ)
@@ -1112,16 +1113,19 @@ class RoomCorrectionController(CoreController):
         """
         for session in [s for s in self.sessions.values() if s.player_id == player_id]:
             await self._end_session(session, resume_music=False)
-        await self._delete_kept_sessions(session_ids)
+        await self._delete_kept_sessions(player_id, session_ids)
         await self._prune_unsaved(removed_player_id=player_id)
 
-    async def _delete_kept_sessions(self, session_ids: set[str]) -> None:
-        """Delete the kept folders of measurements that no profile uses."""
+    async def _delete_kept_sessions(self, player_id: str, session_ids: set[str]) -> None:
+        """Delete the kept folders of measurements of a player that no profile uses."""
         for session_id in (session_ids & self._kept_sessions) - self.profiles.session_ids():
-            self._kept_sessions.discard(session_id)
-            await asyncio.to_thread(
-                shutil.rmtree, Path(self._sessions_dir(kept=True), session_id), ignore_errors=True
-            )
+            folder = Path(self._sessions_dir(kept=True), session_id)
+            try:
+                await asyncio.to_thread(_delete_kept_folder, folder, player_id)
+            except OSError as err:
+                self._log_undeleted_recordings({session_id: str(err)})
+            else:
+                self._kept_sessions.discard(session_id)
 
     async def _prune_unsaved(self, removed_player_id: str | None = None) -> None:
         """
@@ -1132,7 +1136,7 @@ class RoomCorrectionController(CoreController):
         :param removed_player_id: A removed player, whose measurements all go.
         """
         now = utc_timestamp()
-        deleted, next_expiry = await asyncio.to_thread(
+        deleted, failed, next_expiry = await asyncio.to_thread(
             _prune_unsaved_folders,
             self._sessions_dir(kept=True),
             self.profiles.session_ids() | set(self.sessions),
@@ -1140,9 +1144,19 @@ class RoomCorrectionController(CoreController):
             removed_player_id,
         )
         self._kept_sessions -= deleted
+        self._log_undeleted_recordings(failed)
         if next_expiry is not None:
             self.mass.call_later(
                 next_expiry - now, self._prune_unsaved, task_id=PRUNE_UNSAVED_TASK_ID
+            )
+
+    def _log_undeleted_recordings(self, failed: dict[str, str]) -> None:
+        """Log each kept session whose folder is still there after its deletion, with the reason."""
+        for session_id, reason in failed.items():
+            self.logger.error(
+                "Could not delete the kept recordings of session %s, trying again later: %s",
+                session_id,
+                reason,
             )
 
     async def _replace_results(self, player_id: str) -> None:
@@ -1483,7 +1497,7 @@ def _folder_names(path: str) -> set[str]:
     )
 
 
-def _delete_folders_without_profile(sessions_dir: str, saved: Collection[str]) -> None:
+def _delete_folders_without_profile(sessions_dir: str, saved: Collection[str]) -> dict[str, str]:
     """
     Delete the kept session folders of measurements no profile was saved from (blocking).
 
@@ -1491,13 +1505,36 @@ def _delete_folders_without_profile(sessions_dir: str, saved: Collection[str]) -
 
     :param sessions_dir: The folder of the session folders.
     :param saved: The measurements a profile was saved from, whose folders stay.
+    :return: Why each session that is still there could not be deleted.
     """
+    failed: dict[str, str] = {}
     folder = Path(sessions_dir)
     if not folder.is_dir():
-        return
+        return failed
     for child in folder.iterdir():
         if child.is_dir() and child.name not in saved and _read_ended(child) is None:
-            shutil.rmtree(child, ignore_errors=True)
+            try:
+                delete_folder(str(child))
+            except OSError as err:
+                failed[child.name] = str(err)
+    return failed
+
+
+def _delete_kept_folder(folder: Path, player_id: str) -> None:
+    """
+    Delete a kept session folder (blocking).
+
+    :param folder: The folder.
+    :param player_id: The player the session measured.
+    :raises OSError: When a part of it is still there, which `_prune_unsaved_folders` deletes later.
+    """
+    try:
+        delete_folder(str(folder))
+    except OSError:
+        # its mark may be gone already, and what is left never counts as the newest
+        with suppress(OSError):
+            _mark_ended(str(folder), player_id, 0.0)
+        raise
 
 
 def _mark_ended(session_dir: str, player_id: str, ended_at: float) -> None:
@@ -1523,7 +1560,7 @@ def _read_ended(session_dir: Path) -> tuple[str, float] | None:
 
 def _prune_unsaved_folders(
     sessions_dir: str, in_use: Collection[str], now: float, removed_player_id: str | None
-) -> tuple[set[str], float | None]:
+) -> tuple[set[str], dict[str, str], float | None]:
     """
     Delete the kept measurements that ended unsaved, but the newest per player (blocking).
 
@@ -1533,16 +1570,18 @@ def _prune_unsaved_folders(
     :param in_use: The sessions that are open or that a profile was saved from.
     :param now: The current time, epoch seconds.
     :param removed_player_id: A removed player, whose measurements all go.
-    :return: The deleted sessions and when the next one that stays expires.
+    :return: The deleted sessions, why each one that is still there could not be deleted, and when
+        the next one that stays expires.
     """
     folder = Path(sessions_dir)
     if not folder.is_dir():
-        return set(), None
+        return set(), {}, None
     unsaved: list[tuple[float, str, Path]] = []
     for child in folder.iterdir():
         if child.is_dir() and child.name not in in_use and (ended := _read_ended(child)):
             unsaved.append((ended[1], ended[0], child))
     deleted: set[str] = set()
+    failed: dict[str, str] = {}
     next_expiry: float | None = None
     players_kept: set[str] = set()
     for ended_at, player_id, child in sorted(unsaved, reverse=True):
@@ -1553,12 +1592,15 @@ def _prune_unsaved_folders(
             or expires <= now
             or not any(child.glob("*.flac"))
         ):
-            shutil.rmtree(child, ignore_errors=True)
-            deleted.add(child.name)
+            try:
+                _delete_kept_folder(child, player_id)
+                deleted.add(child.name)
+            except OSError as err:
+                failed[child.name] = str(err)
             continue
         players_kept.add(player_id)
         next_expiry = expires if next_expiry is None else min(next_expiry, expires)
-    return deleted, next_expiry
+    return deleted, failed, next_expiry
 
 
 async def _remove_test_signal(session_dir: str) -> None:

@@ -6,6 +6,8 @@ import asyncio
 import io
 import json
 import logging
+import os
+import shutil
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -456,6 +458,52 @@ async def test_unsaved_kept_measurement_goes_after_a_week_or_with_its_player(
     await controller.close()
     assert not (sessions_dir / "newest").exists()
     assert (sessions_dir / "other").is_dir()
+
+
+async def test_kept_recordings_that_cannot_be_deleted_are_logged_and_deleted_later(
+    controller: RoomCorrectionController,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Recordings of a room that stay on disk are never taken as gone, whatever deletes them."""
+    saved = await start_session(controller, keep_recordings=True)
+    await measure_to_result(saved)
+    profile = await controller.save_profile(saved.session_id, PARAMETRIC, "Sofa")
+    earlier = await start_session(controller, keep_recordings=True)
+    await measure_step(earlier)
+    await controller.cancel_session(earlier.session_id)
+    latest = await start_session(controller, keep_recordings=True)
+    await measure_step(latest)
+    folders = [Path(session.session_dir) for session in (saved, earlier)]
+    rmtree = shutil.rmtree
+
+    def _in_use(path: Any, ignore_errors: bool = False, *, onexc: Any = None) -> None:
+        if Path(path) not in folders:
+            rmtree(path, ignore_errors=ignore_errors, onexc=onexc)
+        elif onexc is not None:
+            # it gets as far as the mark of an ended session
+            Path(path, ENDED_FILENAME).unlink(missing_ok=True)
+            onexc(os.unlink, path, PermissionError(f"in use: {path}"))
+
+    monkeypatch.setattr(shutil, "rmtree", _in_use)
+
+    await controller.delete_profile(profile.profile_id)
+    await controller.cancel_session(latest.session_id)
+
+    kept = {session.session_id for session in (saved, earlier, latest)}
+    assert controller._kept_sessions == kept
+    assert [f"in use: {folder}" in caplog.text for folder in folders] == [True, True]
+
+    caplog.clear()
+    await controller.close()
+    await controller.setup(MagicMock())
+    assert controller._kept_sessions == kept
+    assert [f"in use: {folder}" in caplog.text for folder in folders] == [True, True]
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    await controller._prune_unsaved()
+    assert controller._kept_sessions == {latest.session_id}
+    assert [folder.exists() for folder in folders] == [False, False]
 
 
 async def test_kept_measurement_open_at_shutdown_stays_when_its_player_is_not_given_back(
