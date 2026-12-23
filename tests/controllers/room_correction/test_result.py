@@ -692,6 +692,39 @@ async def test_result_previews_the_selected_version_on_the_resumed_music(
     assert restart.await_count == (1 if preview else 0)
 
 
+@pytest.mark.parametrize(("resumes", "preview"), [(True, PARAMETRIC), (False, None)])
+async def test_result_previews_the_selected_version_on_a_resumed_source(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    resumes: bool,
+    preview: str | None,
+) -> None:
+    """A source that is no queue gets the preview when it plays again, not when it stays silent."""
+    monkeypatch.setattr(mass.config, "follow_dsp_change", AsyncMock())
+    queue = music_queue(PlaybackState.IDLE)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    player.state.playback_state = PlaybackState.PLAYING
+    player.state.active_source = "line_in"
+    player.state.current_media = PlayerMedia(uri="line_in://1")
+
+    async def _stop(_player_id: str) -> None:
+        player.state.playback_state = PlaybackState.IDLE
+
+    async def _resume(*_args: Any) -> None:
+        if resumes:
+            player.state.playback_state = PlaybackState.PLAYING
+
+    monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock(side_effect=_stop))
+    monkeypatch.setattr(mass.players, "cmd_resume", AsyncMock(side_effect=_resume))
+    session = await start_session(controller)
+
+    await measure_to_result(session)
+
+    assert (session.state, session.preview) == (SessionState.RESULT, preview)
+
+
 async def test_music_started_on_a_result_plays_the_selected_version(
     mass: MusicAssistant,
     controller: RoomCorrectionController,

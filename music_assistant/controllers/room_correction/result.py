@@ -517,9 +517,10 @@ class Result(Measuring):
         """Play the selected version on the music that measuring resumed, while it still plays."""
         resumed, self._resumed = self._resumed, False
         queue = self.mass.player_queues.get_active_queue(self.player_id)
-        if not resumed or queue is None or queue.state != PlaybackState.PLAYING:
-            return
-        await self._preview_selected()
+        # a source that is no queue leaves the queue of the player idle
+        queue_plays = queue is not None and queue.state == PlaybackState.PLAYING
+        if resumed and (queue_plays or self._player_playing()):
+            await self._preview_selected()
 
     async def _preview_selected(self) -> None:
         """Play the selected version, leaving later music alone when it cannot start."""

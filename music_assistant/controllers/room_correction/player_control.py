@@ -496,6 +496,7 @@ class PlayerControl(SessionBase):
                         self._resumed = True
                     elif self._resume_source is not None:
                         await self.mass.players.cmd_resume(self.player_id, *self._resume_source)
+                        self._resumed = True
             except Exception as err:  # noqa: BLE001
                 self.logger.warning("Could not resume the music of %s: %s", self.player_id, err)
         # forgotten last, so a cancel that interrupts this restores the player once more
