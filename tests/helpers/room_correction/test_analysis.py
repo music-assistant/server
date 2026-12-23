@@ -699,6 +699,44 @@ def test_pilot_gate_blames_a_limiter_in_the_first_speaker_on_the_speaker(
     ]
 
 
+@pytest.mark.parametrize(
+    ("duck_db", "expected"),
+    [(7.0, ("speaker_limiter", "repeat")), (4.0, ("phone_unsteady", "info"))],
+)
+def test_unsteady_phone_does_not_hide_a_limiter_that_flattens_the_bass(
+    duck_db: float, expected: tuple[str, str]
+) -> None:
+    """A spot with flattened bass peaks is repeated, also when the phone moved as well."""
+    gate = PilotGate(
+        checked=True,
+        unsteady=True,
+        span_db=duck_db,
+        speaker_limiter=True,
+        duck_db={"A": duck_db, "B": 0.2},
+    )
+
+    issue = _pilot_issue(gate, "A", phase_usable=False)
+
+    assert issue is not None
+    assert (issue.code, issue.severity) == expected
+
+
+@pytest.mark.parametrize("limiter_db", [6.5, 9.0])
+def test_limiter_that_flattens_the_bass_is_found_on_a_moving_phone(
+    schedule: Schedule, limiter_db: float
+) -> None:
+    """The recording of a moving phone still shows how far the speaker turned itself down."""
+    moving = _record_moving(schedule, [0, 3, 3, 0, 0, 3])
+    # only the first speaker plays during its sweeps, so its gain is the recording's
+    gain = 10 ** (-limiter_db * _sweep_dips(schedule, "A", 0.8, 3.8)[: len(moving)] / 20)
+
+    result = analyze_spot(moving * gain, FS, schedule)
+
+    assert result.pilot_gate.unsteady
+    assert result.pilot_gate.duck_db["A"] >= 6.0
+    assert ("speaker_limiter", "repeat") in [(i.code, i.severity) for i in result.issues]
+
+
 def test_pilot_gate_compensates_a_phone_gain_that_follows_every_sweep(schedule: Schedule) -> None:
     """Pilots ducked during both speakers' sweeps come from the phone and are undone."""
     gain = 10 ** (-4.0 * _sweep_dips(schedule, None, 0.8, 3.8) / 20)

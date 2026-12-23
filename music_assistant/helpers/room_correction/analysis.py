@@ -750,10 +750,12 @@ def _pilot_issue(
         if gate.unsteady and faded_before_sweeps_only(gate) and not faded_before:
             return Issue("phone_moved", "repeat", detail=detail)
         return Issue("gain_control_uncorrectable", "refuse", detail=detail)
-    if gate.unsteady and not phase_usable and gate.span_db > PILOT_SPAN_COMPENSATED_DB:
+    deep = gate.speaker_limiter and gate.duck_db[pilot_channel] >= SPEAKER_LIMITER_REPEAT_DB
+    # the note on the phone lets the spot count, which flattened bass peaks must not
+    unsteady = gate.unsteady and not phase_usable and gate.span_db > PILOT_SPAN_COMPENSATED_DB
+    if unsteady and not deep:
         return Issue("phone_unsteady", "info", detail=detail)
     if gate.speaker_limiter:
-        deep = gate.duck_db[pilot_channel] >= SPEAKER_LIMITER_REPEAT_DB
         return Issue("speaker_limiter", "repeat" if deep else "info", pilot_channel, detail)
     if gate.compensated:
         return Issue("gain_control_compensated", "info", detail=detail)

@@ -59,6 +59,10 @@ PILOT_DUCK_REF_S = 0.1
 PILOT_DUCK_SKIP_S = 0.3
 PILOT_DUCK_SPEAKER_MIN_DB = 2.0
 PILOT_DUCK_PHONE_MAX_DB = 1.0
+# A moving phone changes the drop of every speaker, by up to 1.5 dB more in the first one
+# (simulated). A deep drop this much deeper than the others' is still the speaker's own.
+PILOT_DUCK_MOVING_MIN_DB = 6.0
+PILOT_DUCK_MOVING_MARGIN_DB = 3.0
 PILOT_SMOOTH_S = 0.25
 PILOT_RATE_WINDOW_S = 0.2
 PILOT_RATE_SPREAD_MAX_PPM = 400.0
@@ -495,7 +499,7 @@ def compensate_pilots(  # noqa: PLR0915
         and gate.preroll_index_db > PILOT_PREROLL_MIN_DB
     )
     gate.unsteady = gate.movement_db > PILOT_MOVEMENT_MAX_DB
-    gate.speaker_limiter = _speaker_side(gate.duck_db, schedule.spec.channels)
+    gate.speaker_limiter = _speaker_side(gate.duck_db, schedule.spec.channels, gate.unsteady)
     if (
         not gate.passed
         or gate.unsteady
@@ -830,13 +834,22 @@ def _ducking(trace: FloatArray, sweeps: list[tuple[int, int]], fs: float) -> flo
     return float(np.median(ducks)) if ducks else 0.0
 
 
-def _speaker_side(duck_db: dict[str, float], channels: list[str]) -> bool:
-    """Return whether only the first speaker's own sweeps duck the pilots it plays."""
+def _speaker_side(duck_db: dict[str, float], channels: list[str], unsteady: bool) -> bool:
+    """
+    Return whether only the first speaker's own sweeps duck the pilots it plays.
+
+    :param duck_db: How far the pilots drop during the sweeps of each speaker.
+    :param channels: The measured speakers, the first one plays the pilots.
+    :param unsteady: The phone moved, which changes the drop of every speaker.
+    """
     first, *others = channels
-    return bool(others) and (
-        duck_db.get(first, 0.0) >= PILOT_DUCK_SPEAKER_MIN_DB
-        and max(duck_db.get(ch, 0.0) for ch in others) < PILOT_DUCK_PHONE_MAX_DB
-    )
+    if not others:
+        return False
+    own = duck_db.get(first, 0.0)
+    other = max(duck_db.get(ch, 0.0) for ch in others)
+    if unsteady and own >= PILOT_DUCK_MOVING_MIN_DB:
+        return own - other >= PILOT_DUCK_MOVING_MARGIN_DB
+    return own >= PILOT_DUCK_SPEAKER_MIN_DB and other < PILOT_DUCK_PHONE_MAX_DB
 
 
 def _preroll_index(rec: FloatArray, schedule: Schedule, start: int, fs: int) -> float:
