@@ -900,14 +900,17 @@ async def test_sweep_progress_is_signaled_while_measuring(
     assert sweeps[-1] is None
 
 
+@pytest.mark.parametrize("dsp_active", [False, True])
 async def test_other_media_started_during_a_test_signal_keeps_playing(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
     player: PlayerDouble,
     overrides: list[Any],
     monkeypatch: pytest.MonkeyPatch,
+    dsp_active: bool,
 ) -> None:
     """A player that plays other media ends the step, and the session leaves it with its DSP."""
+    monkeypatch.setattr(mass.streams.audio, "player_dsp_active", lambda _player_id: dsp_active)
     queue = music_queue(PlaybackState.PLAYING)
     monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
     follow_dsp_change = AsyncMock()
@@ -934,7 +937,7 @@ async def test_other_media_started_during_a_test_signal_keeps_playing(
     cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
     assert player.state.volume_level == 35
     assert overrides[-1] is False
-    follow_dsp_change.assert_awaited_once_with(PLAYER_ID)
+    follow_dsp_change.assert_awaited_once_with(PLAYER_ID, plays_changed=dsp_active)
 
 
 async def test_step_ended_by_other_media_tells_so_when_playback_does_not_follow_the_dsp(
@@ -1021,7 +1024,8 @@ async def test_switched_off_player_is_switched_on_to_measure_and_off_again(
     player.state.powered = False
     commands: list[tuple[str, Any]] = []
 
-    async def _power(_player_id: str, powered: bool) -> None:
+    async def _power(_player_id: str, powered: bool, skip_auto_play: bool = False) -> None:
+        assert skip_auto_play is powered
         commands.append(("power", powered))
         player.state.powered = powered
 
@@ -1030,6 +1034,7 @@ async def test_switched_off_player_is_switched_on_to_measure_and_off_again(
         player.state.volume_level = volume_level
 
     monkeypatch.setattr(mass.players, "cmd_power", AsyncMock(side_effect=_power))
+    monkeypatch.setattr(mass.players, "_handle_cmd_power", AsyncMock(side_effect=_power))
     monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
     session = await start_session(controller, volume=35)
     await measure_step(session)
@@ -1262,7 +1267,6 @@ async def test_recording_runs_on_for_the_slowest_start_seen_and_the_spread(
         # AirPlay plays only ALAC, and its provider decodes the signal itself
         ([(44100, 16)], "alac", ["alac"], (44100, "PCM_16", "flac")),
         ([(48000, 24)], "ogg", ["ogg", "mp3"], (48000, "PCM_24", "mp3")),
-        # a Squeezebox plays more in FLAC than in the WAV it is set to
         ([(44100, 16), (48000, 24)], "wav", ["flac", "wav"], (44100, "PCM_16", "wav")),
         # a Squeezebox set to WAV would play its header as audio
         ([(44100, 16), (48000, 24)], "wav raw", ["wav", "flac"], (48000, "PCM_24", "flac")),
@@ -1560,6 +1564,167 @@ async def test_music_someone_starts_between_spots_is_left_as_it_is(
     assert (player.state.volume_level, muted) == (35, [False])
 
 
+async def test_track_resumed_between_spots_is_left_as_it_is(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The music the session stopped counts as someone else's once it plays again."""
+    queue = music_queue(PlaybackState.PLAYING)
+    monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+    player.state.current_media = PlayerMedia(uri="http://server/single/music.flac")
+    session = await start_session(controller, volume=35)
+    await measure_step(session)
+    await measure_step(session)
+
+    player.state.playback_state = PlaybackState.PLAYING
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    await asyncio.sleep(0)
+    await controller.cancel_session(session.session_id)
+
+    cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
+    assert player.state.volume_level == 35
+
+
+async def test_music_started_in_the_quiet_check_ends_the_step_and_plays_on(
+    mass: MusicAssistant, controller: RoomCorrectionController, player: PlayerDouble
+) -> None:
+    """The phone check stops the player once, not again after someone else played on it."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture, volume=35)
+    capture.block.clear()
+    session.measure()
+    await capture.recording.wait()
+
+    player.state.current_media = PlayerMedia(uri="http://server/single/other.flac")
+    player.state.playback_state = PlaybackState.PLAYING
+    mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+    await asyncio.sleep(0)
+    capture.block.set()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    assert (session.state, session.error) == (SessionState.READY, ErrorCode.PLAYBACK_FAILED)
+    cast("AsyncMock", mass.players.cmd_stop).assert_awaited_once()
+    cast("AsyncMock", mass.players.play_media).assert_not_awaited()
+    assert player.state.volume_level == ORIGINAL_VOLUME
+
+
+@pytest.mark.parametrize(
+    ("happened", "code"),
+    [
+        ({"active_group": "group-1"}, ErrorCode.GROUPED_PLAYER),
+        ({"available": False}, ErrorCode.PLAYBACK_FAILED),
+        (
+            {
+                "current_media": PlayerMedia(uri="http://server/single/other.flac"),
+                "playback_state": PlaybackState.PLAYING,
+            },
+            ErrorCode.PLAYBACK_FAILED,
+        ),
+    ],
+    ids=["grouped", "gone", "plays_other"],
+)
+async def test_player_lost_before_the_recording_starts_ends_the_step(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    happened: dict[str, Any],
+    code: ErrorCode,
+) -> None:
+    """What happens to the player during the play command ends the step without a later update."""
+    capture = FakeCapture()
+    session = await start_session(controller, capture)
+    await measure_step(session)
+    recordings = len(capture.windows)
+
+    async def _play(_player_id: str, _media: PlayerMedia) -> None:
+        vars(player.state).update(happened)
+        mass.signal_event(EventType.PLAYER_UPDATED, PLAYER_ID)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))
+
+    await measure_step(session)
+
+    assert session.error == code
+    assert len(capture.windows) == recordings
+
+
+async def test_player_grouped_while_it_is_switched_on_keeps_its_volume(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player may take long to start up, and by then belongs to the group it joined."""
+    player.state.powered = False
+    player.state.volume_muted = True
+
+    async def _power(_player_id: str, powered: bool, **_kwargs: Any) -> None:
+        player.state.powered = powered
+        player.state.active_group = "group-1"
+
+    monkeypatch.setattr(mass.players, "_handle_cmd_power", AsyncMock(side_effect=_power))
+    mute = AsyncMock()
+    monkeypatch.setattr(mass.players, "cmd_volume_mute", mute)
+    session = await start_session(controller, volume=35)
+
+    await measure_step(session)
+
+    assert session.error == ErrorCode.GROUPED_PLAYER
+    mute.assert_not_awaited()
+    cast("AsyncMock", mass.players.cmd_volume_set).assert_not_awaited()
+
+
+async def test_volume_chosen_before_the_noise_plays_leaves_the_music_alone(
+    mass: MusicAssistant, controller: RoomCorrectionController, player: PlayerDouble
+) -> None:
+    """The player is not the session's while the noise is prepared, so its volume stays."""
+    player.state.playback_state = PlaybackState.PLAYING
+    session = await start_session(controller)
+    controller.start_level(session.session_id)
+    assert session.state == SessionState.LEVEL
+
+    controller.set_volume(session.session_id, 40)
+    await asyncio.sleep(0)
+    await controller.cancel_session(session.session_id)
+
+    cast("AsyncMock", mass.players.cmd_volume_set).assert_not_awaited()
+    assert session.volume == 40
+
+
+async def test_volume_chosen_while_the_player_takes_the_one_before_it_is_set_as_well(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The noise starts at the volume the user chose last."""
+    session = await start_session(controller, volume=20)
+
+    async def _set_volume(_player_id: str, volume_level: int) -> None:
+        if volume_level == 20:
+            controller.set_volume(session.session_id, 40)
+        player.state.volume_level = volume_level
+
+    played_at: list[int] = []
+    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(
+        mass.players,
+        "play_media",
+        AsyncMock(side_effect=lambda *_args: played_at.append(player.state.volume_level)),
+    )
+    playing = next_event(mass, lambda data: data.live_level is not None)
+    controller.start_level(session.session_id)
+    await playing
+    await controller.cancel_session(session.session_id)
+
+    assert played_at == [40]
+
+
 async def test_test_signal_that_cannot_be_stored_fails_only_the_step(
     controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1616,7 +1781,7 @@ async def test_music_restarted_during_a_test_signal_is_not_taken_for_the_signal(
 
     assert error == ErrorCode.PLAYBACK_FAILED
     cast("AsyncMock", mass.player_queues.play_index).assert_not_awaited()
-    follow_dsp_change.assert_awaited_once_with(PLAYER_ID)
+    follow_dsp_change.assert_awaited_once_with(PLAYER_ID, plays_changed=False)
 
 
 async def test_recording_starts_at_the_play_command_for_a_player_that_never_asks(
@@ -1696,7 +1861,8 @@ async def test_muted_player_that_is_off_is_unmuted_once_it_is_on(
     player.state.volume_muted = True
     commands: list[tuple[str, bool]] = []
 
-    async def _power(_player_id: str, powered: bool) -> None:
+    async def _power(_player_id: str, powered: bool, skip_auto_play: bool = False) -> None:
+        assert skip_auto_play is powered
         commands.append(("power", powered))
         player.state.powered = powered
 
@@ -1705,6 +1871,7 @@ async def test_muted_player_that_is_off_is_unmuted_once_it_is_on(
         player.state.volume_muted = muted
 
     monkeypatch.setattr(mass.players, "cmd_power", AsyncMock(side_effect=_power))
+    monkeypatch.setattr(mass.players, "_handle_cmd_power", AsyncMock(side_effect=_power))
     monkeypatch.setattr(mass.players, "cmd_volume_mute", AsyncMock(side_effect=_mute))
     session = await start_session(controller, volume=ORIGINAL_VOLUME)
     await measure_step(session)
@@ -1725,6 +1892,7 @@ async def test_player_that_refuses_its_volume_is_still_muted_and_switched_off(
     player.state.volume_muted = True
     power, mute = AsyncMock(), AsyncMock()
     monkeypatch.setattr(mass.players, "cmd_power", power)
+    monkeypatch.setattr(mass.players, "_handle_cmd_power", AsyncMock())
     monkeypatch.setattr(mass.players, "cmd_volume_mute", mute)
     session = await start_session(controller, volume=20)
     await measure_step(session)

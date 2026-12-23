@@ -210,7 +210,8 @@ class Measuring(PlayerControl):
         self._level_result = None
         self.checks = RoomCorrectionChecks()
         self.issues = []
-        if self.state == SessionState.LEVEL:
+        # before the noise plays, what the player plays may still be the user's music
+        if self.state == SessionState.LEVEL and self._signal_plays:
             self.mass.create_task(self._set_test_volume())
         self._notify()
 
@@ -349,6 +350,7 @@ class Measuring(PlayerControl):
 
     async def _run_step(self, step: Callable[[], Coroutine[Any, Any, None]]) -> None:
         """Run a step, turning its failure into the session's error."""
+        self._take_over_anew()
         try:
             await step()
             if self.error is not None:

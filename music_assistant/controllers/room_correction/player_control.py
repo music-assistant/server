@@ -151,14 +151,11 @@ class PlayerControl(SessionBase):
             before = player.state.current_media if player else None
             self._signal = (signal.token, before.uri if before else None)
             try:
-                await self._power_on()
-                await self._unmute()
-                await self._set_test_volume()
-                # playing would take the player out of a group it joined meanwhile
-                if self.grouped:
-                    raise StepError(ErrorCode.GROUPED_PLAYER)
-                if self._playback_taken:
-                    raise StepError(ErrorCode.PLAYBACK_FAILED)
+                # each may take a while, in which someone else can group the player or play on it
+                for make_ready in (self._power_on, self._unmute, self._set_test_volume):
+                    self._require_own_player()
+                    await make_ready()
+                self._require_own_player()
                 self._expected = Expected.SIGNAL
                 await self.mass.players.play_media(
                     self.player_id,
@@ -173,13 +170,13 @@ class PlayerControl(SessionBase):
                 raise StepError(ErrorCode.PLAYBACK_FAILED) from err
             played_at = asyncio.get_running_loop().time()
             signal.playing = True
-            # the player starts no earlier than the signal is asked for, so the recording starts there
-            try:
-                async with asyncio.timeout(SIGNAL_FETCH_WAIT_SECONDS):
-                    start = await signal.fetched
-            except TimeoutError:
-                start = played_at
             async with self._while_signal_plays():
+                # the player starts no earlier than it asks for the signal, so record from there
+                try:
+                    async with asyncio.timeout(SIGNAL_FETCH_WAIT_SECONDS):
+                        start = await signal.fetched
+                except TimeoutError:
+                    start = played_at
                 yield start
         finally:
             self.controller.unpublish_signal(signal)
@@ -190,6 +187,10 @@ class PlayerControl(SessionBase):
     @asynccontextmanager
     async def _while_signal_plays(self) -> AsyncIterator[None]:
         """Run a block, ending it with an error once the player is gone or plays something else."""
+        # it may be so already, and no update of the player need follow
+        if self._signal_lost:
+            self._require_own_player()
+            raise StepError(ErrorCode.PLAYBACK_FAILED)
         self._signal_ended = ended = asyncio.timeout(None)
         try:
             async with ended:
@@ -212,11 +213,29 @@ class PlayerControl(SessionBase):
             self._playback_taken = True
         if self._expected is not Expected.SIGNAL:
             return
+        ended = self._signal_ended
+        if self._signal_lost and ended and not ended.expired():
+            ended.reschedule(asyncio.get_running_loop().time())
+
+    @property
+    def _signal_plays(self) -> bool:
+        """Return True while the player is the session's and plays its test signal."""
+        return self._expected is Expected.SIGNAL and not self._playback_taken
+
+    @property
+    def _signal_lost(self) -> bool:
+        """Return True once the player cannot play the test signal anymore."""
         player = self.mass.players.get_player(self.player_id)
         gone = player is None or not player.state.available
-        ended = self._signal_ended
-        if (gone or self.grouped or self._playback_taken) and ended and not ended.expired():
-            ended.reschedule(asyncio.get_running_loop().time())
+        return gone or self.grouped or self._playback_taken
+
+    def _require_own_player(self) -> None:
+        """Raise when someone else grouped the player or plays on it since the session took it."""
+        # playing would take the player out of its group, and a stop would stop the group
+        if self.grouped:
+            raise StepError(ErrorCode.GROUPED_PLAYER)
+        if self._playback_taken:
+            raise StepError(ErrorCode.PLAYBACK_FAILED)
 
     def _plays_other(self) -> bool:
         """Return True while the player plays what the session did not start, as far as it tells."""
@@ -230,6 +249,9 @@ class PlayerControl(SessionBase):
         media = player.state.current_media
         if media is None:
             return False
+        # between two signals nothing of the session plays, so what played before was resumed
+        if self._expected is Expected.STOPPED:
+            return token not in media.uri
         # a player may name the signal under another url
         if token in media.uri:
             self._signal = (token, None)
@@ -259,14 +281,9 @@ class PlayerControl(SessionBase):
         """
         Stop what the player plays and wait until it reports stopped.
 
-        The first stop takes the player over and keeps what it played. So does a stop after
-        someone else played on it, who by then owns what the player is set to.
+        The first stop takes the player over and keeps what it played.
         """
-        # a stop would stop the group the player joined meanwhile
-        if self.grouped:
-            raise StepError(ErrorCode.GROUPED_PLAYER)
-        if self._playback_taken:
-            self._forget_player()
+        self._require_own_player()
         try:
             if not self._taken:
                 player = self.mass.players.get_player(self.player_id)
@@ -287,6 +304,11 @@ class PlayerControl(SessionBase):
         if not self._player_playing():
             self._expected = Expected.STOPPED
 
+    def _take_over_anew(self) -> None:
+        """Let the next stop take the player from who played on it since the session took it."""
+        if self._playback_taken:
+            self._forget_player()
+
     async def _send_stop(self) -> None:
         """Stop the player, which may go on reporting what it played for a moment."""
         self._expected = Expected.STOPPING
@@ -302,8 +324,9 @@ class PlayerControl(SessionBase):
         # what plays now was started by someone else, who keeps it, as a group keeps its player
         if self._playback_taken:
             # it may have started without the DSP while the bypass was set
+            dsp_active = self.mass.streams.audio.player_dsp_active(self.player_id)
             try:
-                await self.mass.config.follow_dsp_change(self.player_id)
+                await self.mass.config.follow_dsp_change(self.player_id, plays_changed=dsp_active)
             except MusicAssistantError as err:
                 self.logger.warning(
                     "Could not give player %s its DSP back while it plays: %s", self.player_id, err
@@ -320,7 +343,8 @@ class PlayerControl(SessionBase):
         """Switch on a player that is off, which takes no volume and plays at the one it had."""
         player = self.mass.players.get_player(self.player_id)
         if player is not None and player.state.powered is False:
-            await self.mass.players.cmd_power(self.player_id, True)
+            # the auto play on power on would resume the queue at the volume of the user
+            await self.mass.players._handle_cmd_power(self.player_id, True, skip_auto_play=True)
             self._powered_on = True
 
     async def _unmute(self) -> None:
@@ -332,11 +356,15 @@ class PlayerControl(SessionBase):
 
     async def _set_test_volume(self) -> None:
         """Set the player to the test volume unless it is there already."""
-        player = self.mass.players.get_player(self.player_id)
-        # a player may take the lowered volume of a level check without reporting it
-        if self._volume_lowered or player is None or player.state.volume_level != self.volume:
-            await self._change_volume(self.volume)
-            self._volume_lowered = False
+        volume = None
+        # the user may choose another volume while the player takes this one
+        while volume != self.volume:
+            volume = self.volume
+            player = self.mass.players.get_player(self.player_id)
+            # a player may take the lowered volume of a level check without reporting it
+            if self._volume_lowered or player is None or player.state.volume_level != volume:
+                await self._change_volume(volume)
+                self._volume_lowered = False
 
     async def _change_volume(self, volume: int) -> None:
         """Set the volume of the player, keeping the one it had before the session changed it."""
