@@ -22,6 +22,8 @@ RINGING_FALL_DB = 30.0
 RINGING_RATIO = 1.5
 RINGING_SPOT_SHARE = 2 / 3
 SAME_FREQ_SHARE = 0.03
+# fewer spots cannot tell a mode of the room from what one place in it does
+RINGING_MIN_SPOTS = 3
 
 REFLECTION_BAND_HZ = (500.0, 8000.0)
 REFLECTION_SPAN_S = (0.0007, 0.020)
@@ -87,11 +89,10 @@ def _ringing_advice(spots: list[SpotResult]) -> list[dict[str, Any]]:
         return []
     found: list[tuple[float, float, float]] = []
     for channel in spots[0].channels:
-        peaks = [
-            _ringing_peaks(p.channels[channel].ir, p.channels[channel].onset_index, p.fs)
-            for p in spots
-            if channel in p.channels
-        ]
+        measured = [(p.channels[channel], p.fs) for p in spots if channel in p.channels]
+        if len(measured) < RINGING_MIN_SPOTS:
+            continue
+        peaks = [_ringing_peaks(ch.ir, ch.onset_index, fs) for ch, fs in measured]
         need = math.ceil(RINGING_SPOT_SHARE * len(peaks))
         for freq, _, _ in sorted({peak for found_at in peaks for peak in found_at}):
             matches = [

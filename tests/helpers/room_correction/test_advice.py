@@ -31,6 +31,14 @@ def test_ringing_mode_is_reported() -> None:
     assert advice[0]["spacing_m"] == [round(n * half_wave_m, 1) for n in (1, 2, 3)]
 
 
+def test_ringing_needs_three_spots() -> None:
+    """One or two spots cannot tell a room mode from the place the phone was held."""
+    spots = [_spot(_room_ir(seed, mode_hz=130.0)) for seed in range(2)]
+
+    assert room_advice(spots[:1], "android") == []
+    assert room_advice(spots, "android") == []
+
+
 def test_room_without_mode_gets_no_advice() -> None:
     """An even bass decay gets no advice."""
     spots = [_spot(_room_ir(seed)) for seed in range(3)]
