@@ -49,6 +49,7 @@ def _create_provider(
     provider.config = MagicMock(get_value=MagicMock(side_effect=config_values.get))
     provider.media_content_type = "music"
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.logger = MagicMock()
     provider.available = True
     provider.base_path = "/media"
@@ -67,7 +68,8 @@ def _create_provider(
         )
     )
     provider.mass.storage.get_unavailable_locations = AsyncMock(return_value=[])
-    provider.cache = MagicMock(get=AsyncMock(return_value=None))
+    # no lyrics file was read for a track before
+    provider.cache = MagicMock(get=AsyncMock(return_value=None), get_all=AsyncMock(return_value={}))
     provider._process_deletions = AsyncMock()  # type: ignore[method-assign]
     provider._process_orphaned_albums_and_artists = AsyncMock()  # type: ignore[method-assign]
     provider._set_available = MagicMock()  # type: ignore[method-assign]

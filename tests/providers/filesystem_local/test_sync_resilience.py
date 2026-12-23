@@ -48,6 +48,7 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
     provider.config = mock_config
     provider.media_content_type = "music"
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.logger = MagicMock()
     provider.available = True
     provider.base_path = "/media"
@@ -66,8 +67,8 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
         )
     )
     provider.mass.storage.get_unavailable_locations = AsyncMock(return_value=[])
-    # no folder was read for its album before
-    provider.cache = MagicMock(get=AsyncMock(return_value=None))
+    # no folder was read for its album before, and no lyrics file for its track
+    provider.cache = MagicMock(get=AsyncMock(return_value=None), get_all=AsyncMock(return_value={}))
     provider.mass.music.database.get_rows_from_query = AsyncMock(
         return_value=[
             {"provider_item_id": FOUND_FILE, "details": "1"},
