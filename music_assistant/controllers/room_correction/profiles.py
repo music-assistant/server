@@ -103,9 +103,13 @@ class ProfileStore:
             player_id=player_id,
             created_at=created_at,
         )
-        await asyncio.to_thread(
-            _write_profile, self._profile_dir(profile_id), profile, correction, room
-        )
+        folder = self._profile_dir(profile_id)
+        try:
+            await asyncio.to_thread(_write_profile, folder, profile, correction, room)
+        except OSError:
+            # half a profile would be skipped with a warning at every start
+            await asyncio.to_thread(shutil.rmtree, folder, ignore_errors=True)
+            raise
         self._index[profile_id] = profile
         return profile
 

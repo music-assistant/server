@@ -762,6 +762,20 @@ async def test_profile_files_download_with_the_bands_as_equalizer_apo_reads_them
     assert listed == {"Sofa": True, "Desk": False, "Couch": False}
 
 
+async def test_profile_that_cannot_be_written_leaves_no_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A save on a full disk fails and leaves nothing for the next start to skip."""
+    store = ProfileStore(str(tmp_path))
+    monkeypatch.setattr(profiles_module, "json_dumps", MagicMock(side_effect=OSError("disk full")))
+
+    with pytest.raises(OSError, match="disk full"):
+        await store.add(PLAYER_ID, "Sofa", DETAILS, _identity_wav())
+
+    assert list(tmp_path.iterdir()) == []
+    assert store.player_profiles(PLAYER_ID) == []
+
+
 def _owner_on_disk(store: ProfileStore, profile_id: str) -> str:
     """Return the player a profile belongs to in its stored profile.json."""
     path = Path(store.correction_path(profile_id)).with_name("profile.json")
