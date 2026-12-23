@@ -79,6 +79,33 @@ def test_low_limit_follows_the_speakers_roll_off(roll_off_hz: float) -> None:
     assert correction.corrected_range_hz[0] == pytest.approx(roll_off_hz * 2**-0.25, rel=0.08)
 
 
+@pytest.mark.parametrize("range_hi_hz", [8000.0, 16000.0, 20000.0])
+@pytest.mark.parametrize("roll_off_hz", [60.0, 150.0, 500.0])
+def test_treble_a_phone_reads_too_loud_is_not_taken_for_the_low_limit(
+    roll_off_hz: float, range_hi_hz: float
+) -> None:
+    """A phone that reads the treble 18 dB too loud leaves the limit at the speaker's roll-off."""
+    treble = np.interp(np.log2(FREQ_HZ), np.log2([4000, 8000]), [0, 18])
+    roll_off = np.clip(np.log2(FREQ_HZ / roll_off_hz) * 24, -40, 0)
+    channel = RoomChannel(roll_off + treble, np.ones(len(FREQ_HZ)), 0.0, 0.0)
+    room = RoomResult(FREQ_HZ, {"A": channel}, [0], [])
+
+    correction = desired_corrections(room, TargetCurve(), range_hi_hz)["A"]
+
+    assert correction.low_limit_found
+    assert correction.corrected_range_hz[0] == pytest.approx(roll_off_hz * 2**-0.25, rel=0.08)
+
+
+def test_a_speaker_without_treble_that_is_down_at_1_khz_is_not_read_as_playing_bass() -> None:
+    """A roll-off found below 2 kHz counts even when the whole range does not show it."""
+    mag_db = np.select([FREQ_HZ < 1200, FREQ_HZ < 2000], [-10.0, 0.0], -14.0)
+
+    correction = _correction(mag_db, np.ones(len(FREQ_HZ)), TargetCurve())
+
+    assert correction.low_limit_found
+    assert correction.corrected_range_hz[0] >= 1000.0
+
+
 def test_a_response_without_a_roll_off_says_that_no_low_limit_was_found() -> None:
     """A speaker that plays down to the lowest frequency is corrected from 25 Hz, and says so."""
     correction = _correction(np.zeros(len(FREQ_HZ)), np.ones(len(FREQ_HZ)), TargetCurve())
