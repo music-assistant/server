@@ -28,6 +28,7 @@ from music_assistant_models.player import PlayerMedia
 
 from . import audio_utils
 from .constants import (
+    PLAYER_POWER_ON_TIMEOUT_SECONDS,
     PLAYER_STOP_TIMEOUT_SECONDS,
     RESUMED_CHECK_SECONDS,
     SIGNAL_CODECS,
@@ -94,6 +95,8 @@ class PlayerControl(SessionBase):
         self._user_volume: int | None = None
         self._unmuted = False
         self._powered_on = False
+        # the switch on was cancelled or failed, and the player may still come on
+        self._coming_on = False
         # the queue, item and position in seconds the player played when the session took it
         self._resume: tuple[str, str, int] | None = None
         # the source and media the player played then, when it was no queue
@@ -392,8 +395,9 @@ class PlayerControl(SessionBase):
         try:
             async with lock:
                 # kept before the command, which may be cancelled or fail with the player on
-                self._powered_on = True
+                self._powered_on = self._coming_on = True
                 await players._handle_cmd_power(self.player_id, True, skip_auto_play=True)
+                self._coming_on = False
         except Exception as err:
             self.logger.warning("Could not switch on player %s: %s", self.player_id, err)
             raise StepError(ErrorCode.PLAYBACK_FAILED) from err
@@ -449,7 +453,7 @@ class PlayerControl(SessionBase):
             await self._give_back(players.cmd_volume_mute(self.player_id, True))
         # switching it off would take it out of a group it joined meanwhile
         if self._powered_on and not self._playback_taken and not self.grouped:
-            await self._give_back(players.cmd_power(self.player_id, False))
+            await self._give_back(self._power_off())
         if resume_music and not self._playback_taken and not self.grouped:
             # what the session resumes itself is no playback of someone else
             self._expected = Expected.STOPPING
@@ -463,6 +467,23 @@ class PlayerControl(SessionBase):
                 self.logger.warning("Could not resume the music of %s: %s", self.player_id, err)
         # forgotten last, so a cancel that interrupts this restores the player once more
         self._forget_player()
+
+    async def _power_off(self) -> None:
+        """Switch the player off again, also one that came on late or cannot be reached."""
+        players = self.mass.players
+        if self._coming_on:
+            # a player that still reads off takes no switch off
+            async with players.wait_for_player_update(
+                self.player_id, "powered", True, timeout=PLAYER_POWER_ON_TIMEOUT_SECONDS
+            ):
+                pass
+        player = players.get_player(self.player_id)
+        control = players.get_player_control(player.power_control) if player else None
+        if player and not player.state.available and control and control.power_off:
+            # an unavailable player takes no command, but its power control does
+            await control.power_off()
+            return
+        await players.cmd_power(self.player_id, False)
 
     async def _give_back(self, command: Awaitable[None]) -> None:
         """Run a command that restores one thing on the player, whose failure leaves the others."""
@@ -481,7 +502,7 @@ class PlayerControl(SessionBase):
         self._signals = []
         self._uri_before = self._stopped_uri = None
         self._forget_resumed()
-        self._volume_changed = self._unmuted = self._powered_on = False
+        self._volume_changed = self._unmuted = self._powered_on = self._coming_on = False
         self._user_volume = None
         self._resume = self._resume_source = None
 

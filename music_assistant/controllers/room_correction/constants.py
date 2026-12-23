@@ -77,6 +77,8 @@ LEVEL_METER_INTERVAL_SECONDS: Final = 1.0
 SIGNAL_LEAD_IN_SECONDS: Final = 1.0
 # how long the player may take to report it stopped before it gets its volume back
 PLAYER_STOP_TIMEOUT_SECONDS: Final = 3.0
+# how long a player whose switch on was cut short may take to report it on, to be switched off
+PLAYER_POWER_ON_TIMEOUT_SECONDS: Final = 4.0
 # how long a player that plays again after a stop does so before it counts as someone else's
 # playback, as a late report may name it playing once more
 RESUMED_CHECK_SECONDS: Final = 2.0

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
+from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import PlaybackState, PlayerType
 
 from tests.controllers.room_correction.common import (
@@ -33,6 +34,7 @@ def player() -> PlayerDouble:
         resolve_output_protocol=lambda: None,
         attached_protocols={},
         offline_by_power_control=False,
+        power_control=PLAYER_CONTROL_NATIVE,
         state=SimpleNamespace(
             available=True,
             volume_level=ORIGINAL_VOLUME,
