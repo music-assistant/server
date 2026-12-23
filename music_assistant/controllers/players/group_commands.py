@@ -536,10 +536,11 @@ class GroupCommandsMixin(_PlayerControllerBase):
             return None
         new_leader_protocol = protocols[new_leader_id]
         # without multi-device DSP the session plays one stream, built for the leader that
-        # started it, which the new leader would have to restart for its DSP or channels
+        # started it, which the new leader would have to restart for its DSP, room correction or
+        # channels
         output_channels = self.mass.streams.audio.get_output_channels
         if PlayerFeature.MULTI_DEVICE_DSP not in session.supported_features and (
-            self.mass.config.get_player_dsp_config(new_leader_id).enabled
+            self.mass.streams.audio.player_dsp_active(new_leader_id)
             or output_channels(new_leader_protocol, new_leader_protocol.protocol_id)
             != output_channels(session, session.protocol_id)
         ):

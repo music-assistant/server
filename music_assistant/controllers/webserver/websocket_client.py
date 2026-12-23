@@ -637,6 +637,8 @@ class WebsocketClientHandler:
                     EventType.QUEUE_ITEMS_UPDATED,
                     EventType.QUEUE_TIME_UPDATED,
                     EventType.QUEUE_UPDATED,
+                    EventType.ROOM_CORRECTION_SETTING_UPDATED,
+                    EventType.ROOM_CORRECTION_PROFILES_UPDATED,
                 )
                 and object_id
                 and object_id not in player_filter
