@@ -236,7 +236,7 @@ Once the result is computed, the capture client gets `done` and is closed, and a
 
 `combine_spots` in `combine.py` turns the kept spots into one room response per speaker:
 
-- Spots with a blocking issue are skipped. From 3 spots on, a spot whose response shape (normalized to its 500 Hz to 2 kHz level) strays far from the median shape between 100 Hz and 5 kHz is dropped as an outlier, and the session shows it with the status `dropped`. When the speakers together rule out every spot, all of them count.
+- Spots with a blocking issue are skipped. From 3 spots on, a spot whose response shape (normalized to its 500 Hz to 2 kHz level) strays far from the median shape between 100 Hz and 5 kHz is dropped as an outlier, and the session shows it with the status `dropped`. When the speakers together leave fewer than two spots, all of them count.
 - The rest are brought to the same 500 Hz to 2 kHz level, one gain per spot for all its channels, and power averaged after 1/6 octave smoothing. Each frequency skips the spots whose SNR there is under 10 dB, unless no spot reaches it, so a spot noisy only in the treble still counts in the bass. The seat counts double in seat mode. From 5 spots on, the highest and lowest spot are left out at each frequency, never the seat in seat mode.
 - Delay and level come from the seat, or the median of the spots when the seat was not kept.
 
