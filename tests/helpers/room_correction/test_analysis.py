@@ -262,7 +262,7 @@ def test_silent_recording_is_refused_with_finite_numbers(schedule: Schedule) -> 
     json.dumps(result.to_dict(), allow_nan=False)
 
 
-@pytest.mark.parametrize("cut_s", [18.0, 24.5, 33.0])
+@pytest.mark.parametrize("cut_s", [2.0, 8.0, 12.0, 18.0, 24.5, 33.0])
 def test_recording_that_ends_before_the_schedule_is_measured_again(
     schedule: Schedule, cut_s: float
 ) -> None:
@@ -271,9 +271,17 @@ def test_recording_that_ends_before_the_schedule_is_measured_again(
 
     result = analyze_spot(recording, FS, schedule)
 
-    assert ("recording_hiccup", "repeat") in {(i.code, i.severity) for i in result.issues}
+    assert [(i.code, i.severity) for i in result.issues] == [("recording_hiccup", "repeat")]
     assert result.channels == {}
     assert result.marker_offset_s == pytest.approx(LEAD_S, abs=0.01)
+
+
+def test_recording_that_ends_before_the_first_marker_is_measured_again(schedule: Schedule) -> None:
+    """Too little was recorded to tell that a speaker was not heard."""
+    result = analyze_spot(_record(schedule)[: int(LEAD_S * FS)], FS, schedule)
+
+    assert [(i.code, i.severity) for i in result.issues] == [("recording_hiccup", "repeat")]
+    assert result.marker_offset_s is None
 
 
 def test_recording_that_ends_in_the_last_quieter_sweep_is_measured_again(

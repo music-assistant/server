@@ -326,13 +326,13 @@ def _analyze_recording(
             )
         )
     hits = _detect_markers(rec, schedule, env=None if drops else env)
+    # judged first, as a recording that ends early misses markers of speakers that did play
+    if _ends_early(rec, schedule, hits):
+        issues.append(Issue("recording_hiccup", "repeat", detail={"samples": "too_few"}))
+        return _refused(spec, issues, _marker_offset_s(_found(hits), spec.fs))
     heard = _heard_channels(hits, spec, issues)
     if not heard:
         return _refused(spec, issues)
-    if _ends_early(rec, schedule, hits[-1]):
-        # the recording ends before the schedule does
-        issues.append(Issue("recording_hiccup", "repeat", detail={"samples": "too_few"}))
-        return _refused(spec, issues, _marker_offset_s(hits, heard, spec.fs))
     full_level = [e for e in schedule.events if e.kind == "sweep" and e.repeat >= 0]
     if any(
         all((e.channel, e.repeat) in skipped for e in full_level if e.channel == channel)
@@ -422,7 +422,7 @@ def _analyze_recording(
         phase_usable,
         pilot_gate,
         clock.residual_max_s * 1e6,
-        marker_offset_s=_marker_offset_s(hits, heard, spec.fs),
+        marker_offset_s=_marker_offset_s([h for h in hits if h.channel in heard], spec.fs),
     )
 
 
@@ -433,25 +433,31 @@ def _refused(
     return SpotResult({}, spec.fs, 0.0, issues, False, PilotGate(), marker_offset_s=marker_offset_s)
 
 
-def _ends_early(rec: FloatArray, schedule: Schedule, last: _MarkerHit) -> bool:
+def _found(hits: list[_MarkerHit]) -> list[_MarkerHit]:
+    """Return the markers that stand out of the recording."""
+    return [h for h in hits if h.pnr_db >= MARKER_PNR_MIN_DB]
+
+
+def _ends_early(rec: FloatArray, schedule: Schedule, hits: list[_MarkerHit]) -> bool:
     """Return True when `rec` stops before the last marker or before the last sweep's tail."""
     spec = schedule.spec
     # the quieter sweeps of the level check come after the last marker
     end_n = max(
-        last.sched_n + MARKER_S * spec.fs,
+        hits[-1].sched_n + MARKER_S * spec.fs,
         *(
             (e.start_s + sweep_duration(spec) + SWEEP_TAIL_S) * spec.fs
             for e in schedule.events
             if e.kind == "sweep"
         ),
     )
-    return last.arrival - last.sched_n + end_n > len(rec)
+    if not (found := _found(hits)):
+        return len(rec) < schedule.duration_s * spec.fs
+    return found[-1].arrival - found[-1].sched_n + end_n > len(rec)
 
 
-def _marker_offset_s(hits: list[_MarkerHit], heard: list[str], fs: int) -> float:
-    """Return how much later than scheduled the first marker of a heard speaker arrived."""
-    hit = next(h for h in hits if h.channel in heard)
-    return float((hit.arrival - hit.sched_n) / fs)
+def _marker_offset_s(hits: list[_MarkerHit], fs: int) -> float | None:
+    """Return how much later than scheduled the first of the markers arrived, None without one."""
+    return float((hits[0].arrival - hits[0].sched_n) / fs) if hits else None
 
 
 def _without_rate_steering(rec: FloatArray, schedule: Schedule, heard: list[str]) -> FloatArray:
