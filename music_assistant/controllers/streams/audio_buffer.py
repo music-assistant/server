@@ -178,7 +178,8 @@ class AudioBuffer:
         :param ready_threshold: Seconds of audio to buffer before signaling ready.
         :param is_realtime: Whether the source hands its audio over at playback pace.
         :param is_live_stream: Whether the source is a live stream without a start, such as a
-            radio station, which a reader joins where it is rather than at a position.
+            radio station, which a reader joins where it is rather than at a position. A reader
+            that comes after another one gets the last ready_threshold seconds of that one again.
         """
         self.pcm_format = pcm_format
         self.is_realtime = is_realtime
@@ -190,6 +191,9 @@ class AudioBuffer:
         self._ready_at_chunk = ready_threshold  # updated by get_buffer to account for seek
         self._chunks: deque[bytes] = deque()
         self._discarded_chunks = 0
+        # what a live stream handed out last, as much as its start takes: a player that asks
+        # twice at the start (a Sonos does) drops this, and starts from it on its second request
+        self._last_handed_out: deque[bytes] = deque(maxlen=ready_threshold)
         # furthest chunk a playback reader has requested
         self._read_position = 0
         self._lock = asyncio.Lock()
@@ -395,6 +399,7 @@ class AudioBuffer:
 
         reader = BufferUser("reader")
         reader.attach(self)
+        self._take_back_last_handed_out()
         try:
             while True:
                 try:
@@ -582,6 +587,7 @@ class AudioBuffer:
 
         async with self._lock:
             self._chunks = deque()
+            self._last_handed_out.clear()
             self._discarded_chunks = 0
             self._read_position = 0
             self._eof_received = False
@@ -911,8 +917,16 @@ class AudioBuffer:
 
         result = self._chunks.popleft()
         self._discarded_chunks += 1
+        if self.is_live_stream:
+            self._last_handed_out.append(result)
         self._space_available.notify_all()
         return result
+
+    def _take_back_last_handed_out(self) -> None:
+        """Put the audio a live stream handed out last in front again, for a new reader."""
+        self._chunks.extendleft(reversed(self._last_handed_out))
+        self._discarded_chunks -= len(self._last_handed_out)
+        self._last_handed_out.clear()
 
     async def _get_seekable(self, chunk_number: int) -> bytes:
         """
@@ -1092,7 +1106,10 @@ def _new_buffer(
         # nothing for such a source, because its fade streams in as it arrives and
         # is sized by the tail the outgoing track banked, not by what is resident
         # here.
-        ready_threshold = 1
+        # A radio station gets one second more: one that sends no burst at its start
+        # fills one chunk per second, and a player that starts on a single chunk (a
+        # Sonos does on 24-bit FLAC) runs dry each time before the next one is in.
+        ready_threshold = 2 if streamdetails.media_type == MediaType.RADIO else 1
         remaining = (streamdetails.duration or 0) - seek_seconds
         if (
             session_start
