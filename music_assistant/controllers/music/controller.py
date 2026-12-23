@@ -2032,7 +2032,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self._link_genres_if_unmapped(library_item)
         return library_item
 
-    @api_command("music/refresh_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command("music/refresh_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True)
     async def refresh_item(  # noqa: C901, PLR0912, PLR0915
         self,
         media_item: str | MediaItemType,

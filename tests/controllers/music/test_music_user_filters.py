@@ -790,6 +790,11 @@ async def test_refresh_item_fetches_from_the_account_serving_the_mapping(
     assert all(call.args[1] == "spotify--mine" for call in ctrl.get_provider_item.await_args_list)
 
 
+def test_refresh_item_accepts_a_user() -> None:
+    """Home Assistant can refresh an item as one of its users, so it reaches their playlists."""
+    assert getattr(MusicController.refresh_item, "api_allow_impersonation", False)
+
+
 def _mapping(provider_instance: str) -> ProviderMapping:
     """Create an in-library provider mapping with a unique provider item id."""
     return ProviderMapping(
