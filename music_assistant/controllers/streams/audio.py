@@ -1625,7 +1625,7 @@ class StreamsAudio:
         ):
             dsp_state = DSPState.DISABLED_BY_UNSUPPORTED_GROUP
         else:
-            dsp_state = DSPState.ENABLED if dsp.enabled or correction else DSPState.DISABLED
+            dsp_state = DSPState.ENABLED if dsp.enabled else DSPState.DISABLED
 
         enabled_filters = [dsp_filter for dsp_filter in dsp.filters if dsp_filter.enabled]
         # a neutral filter (0 dB gain, centered balance) emits no params; exclude
