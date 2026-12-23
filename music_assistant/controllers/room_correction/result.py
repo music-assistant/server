@@ -398,7 +398,7 @@ class Result(Measuring):
         )
         return details, wav, await self._room(key[2])
 
-    async def edit(self, profile: StoredProfile, room: StoredRoom) -> None:
+    async def open_profile(self, profile: StoredProfile, room: StoredRoom) -> None:
         """
         Open the room of a saved profile with what the profile plays, to change it.
 
@@ -409,6 +409,11 @@ class Result(Measuring):
         self.profile_id = profile.profile_id
         self._edited = profile
         await self._open_room(room, profile.sound, profile.options, profile.variant)
+
+    async def show_profile(self) -> None:
+        """Show the opened profile as a result to change, playing on music that plays already."""
+        self._show_result()
+        self._design_ahead()
         self._auto_preview = True
         if self._player_playing():
             await self._preview_selected()
@@ -575,8 +580,6 @@ class Result(Measuring):
         versions = list(dict.fromkeys((RoomCorrectionVariant.OFF, self.selected)))
         for version in versions:
             await self._design(self._key(version))
-        self._show_result()
-        self._design_ahead()
 
     async def _preview_resumed_music(self) -> None:
         """Play the selected version on the music that measuring resumed, while it still plays."""

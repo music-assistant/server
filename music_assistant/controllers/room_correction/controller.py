@@ -343,15 +343,19 @@ class RoomCorrectionController(CoreController):
                 session_dir=session_dir,
             )
             try:
-                await session.edit(profile, room)
-            except ValueError as err:
+                await self._open_in_session(session, profile, room)
+            except BaseException as err:
                 await asyncio.to_thread(shutil.rmtree, session_dir, ignore_errors=True)
+                if not isinstance(err, ValueError):
+                    raise
                 self.logger.warning(
                     "Room correction profile %s cannot be changed: %s", profile_id, err
                 )
                 raise api_error(ActionUnavailable, ErrorCode.NOT_ADJUSTABLE) from err
+            # known to the commands before any client hears of it
             self._add_session(session)
             session.hold_dsp_live()
+            await session.show_profile()
         return session.snapshot()
 
     @api_command("room_correction/session/get", required_scope=Scope.CONFIG_PLAYERS_READ)
@@ -871,6 +875,20 @@ class RoomCorrectionController(CoreController):
         """
         if asked_to_play:
             self._signals.pop(token, None)
+
+    async def _open_in_session(
+        self, session: RoomCorrectionSession, profile: StoredProfile, room: StoredRoom
+    ) -> None:
+        """
+        Open a profile in a new edit session, which no command reaches yet.
+
+        :raises InvalidCommand: When the profile was deleted meanwhile, or its player removed.
+        :raises PlayerUnavailableError: When its player was merged into another meanwhile.
+        :raises ValueError: When the room cannot be designed from.
+        """
+        await session.open_profile(profile, room)
+        if self._get_profile(profile.profile_id).player_id != session.player_id:
+            raise PlayerUnavailableError(f"Player {session.player_id} is not available")
 
     async def _save_edit(
         self,

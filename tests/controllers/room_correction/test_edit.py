@@ -11,7 +11,12 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 from music_assistant_models.enums import EventType, PlaybackState
-from music_assistant_models.errors import ActionUnavailable, InvalidCommand, PlayerCommandFailed
+from music_assistant_models.errors import (
+    ActionUnavailable,
+    InvalidCommand,
+    PlayerCommandFailed,
+    PlayerUnavailableError,
+)
 
 from music_assistant.controllers.room_correction import controller as controller_module
 from music_assistant.controllers.room_correction.constants import (
@@ -169,6 +174,73 @@ async def test_edit_saved_while_its_profile_is_deleted_stays_deleted(
 
     assert controller.list_profiles(PLAYER_ID) == []
     assert not Path(controller.profiles.correction_path(saved.profile_id)).exists()
+
+
+@pytest.mark.parametrize("gone", ["deleted", "removed", "merged"])
+async def test_edit_whose_profile_goes_while_it_opens_is_refused(
+    controller: RoomCorrectionController, monkeypatch: pytest.MonkeyPatch, gone: str
+) -> None:
+    """A profile deleted, or whose player is gone, by the time it is designed opens no session."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    saved = await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
+    engine = cast("FakeEngine", controller.engine)
+    load_room = FakeEngine.load_room
+    loading = threading.Event()
+
+    def _load_room(data: Any) -> Any:
+        loading.set()
+        return load_room(engine, data)
+
+    monkeypatch.setattr(engine, "load_room", _load_room)
+    async with controller.engine_lock:
+        editing = asyncio.create_task(controller.edit_profile(saved.profile_id))
+        await asyncio.to_thread(loading.wait)
+        if gone == "deleted":
+            await controller.delete_profile(saved.profile_id)
+        elif gone == "removed":
+            controller.remove_player_profiles(PLAYER_ID)
+        else:
+            controller.move_player_profiles(PLAYER_ID, "player-2")
+
+    with pytest.raises(PlayerUnavailableError if gone == "merged" else InvalidCommand):
+        await editing
+
+    assert controller.sessions == {}
+    assert not list(Path(controller._edits_dir()).iterdir())
+
+
+async def test_edit_takes_commands_as_soon_as_clients_hear_of_it(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that hears of the edit while its preview still starts can end it."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    saved = await controller.save_profile(session.session_id, PARAMETRIC, "Sofa")
+    switching, switched = asyncio.Event(), asyncio.Event()
+
+    async def _slow_switch(*_args: Any, **_kwargs: Any) -> None:
+        switching.set()
+        await switched.wait()
+
+    monkeypatch.setattr(mass.config, "follow_dsp_change", _slow_switch)
+    player.state.playback_state = PlaybackState.PLAYING
+    announced = next_event(mass, lambda data: data.profile_id == saved.profile_id)
+    editing = asyncio.create_task(controller.edit_profile(saved.profile_id))
+    data = await announced
+    await switching.wait()
+
+    assert controller.get_session(data.session_id).state == SessionState.RESULT
+    ending = asyncio.create_task(controller.discard_session(data.session_id))
+    await asyncio.sleep(0)
+    switched.set()
+    await asyncio.gather(editing, ending)
+
+    assert controller.sessions == {}
+    assert PLAYER_ID not in mass.streams.audio._room_correction_previews
 
 
 async def test_edit_saved_while_playback_fails_to_follow_ends_its_session(
