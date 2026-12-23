@@ -99,7 +99,8 @@ class SnapcastMAStream:
         self._setup_done = False
         self._is_streaming = False
         self._restart_requested: bool = False
-        # only a restart stops without draining, as play_media detaches the group first
+        # only a restart, or a start that finds a stop in flight, stops without draining,
+        # as nobody listens to the run it replaces
         self._stop_without_drain: bool = False
         self._stop_requested: bool = False
         self._streaming_started_at: float | None = None
@@ -109,6 +110,7 @@ class SnapcastMAStream:
         self._socket_server: SnapcastSocketServer | None = None
         self._socket_path: str | None = None
         self._streamer_task: asyncio.Task[None] | None = None
+        self._ffmpeg_proc: FFMpeg | None = None
         self._stop_streamer_evt = asyncio.Event()
         self._streamer_started_evt = asyncio.Event()
         self._stop_timer: asyncio.Handle | None = None
@@ -188,6 +190,7 @@ class SnapcastMAStream:
 
         self.request_stop_stream()
         await self.wait_for_stopped()
+        # a run ends once idle: removing a stream that still reads crashes snapserver (v0.35.0)
         await self._remove_snap_source()
         await self._stop_socket_server()
 
@@ -195,8 +198,9 @@ class SnapcastMAStream:
         """
         Start streaming the configured media to the Snapcast source.
 
-        If the stream is still stopping after a stop request, this waits until that run has
-        finished, so a group attached afterwards does not hear its leftover audio.
+        If the stream is still stopping after a stop request, this ends that run at once and
+        waits until it has finished, so a group attached afterwards does not hear its leftover
+        audio.
 
         Raises:
             RuntimeError: If the streamer task is already running.
@@ -212,6 +216,7 @@ class SnapcastMAStream:
                         stopping_task = self._streamer_task
                     # stop in flight; _on_streamer_done will start the fresh run
                     self._restart_requested = True
+                    self._end_stopping_run()
                 else:
                     self._restart_if_running()
             else:
@@ -393,6 +398,7 @@ class SnapcastMAStream:
                 audio_output=stream_path,
                 extra_input_args=["-y", "-re"],
             ) as ffmpeg_proc:
+                self._ffmpeg_proc = ffmpeg_proc
                 wait_ffmpeg = self._mass.create_task(ffmpeg_proc.wait())
                 wait_stop = self._mass.create_task(self._stop_streamer_evt.wait())
                 self._streaming_started_at = time.time()
@@ -433,6 +439,7 @@ class SnapcastMAStream:
             self._logger.error("Snapcast stream %s error: %s", self.stream_name, err, exc_info=err)
             raise
         finally:
+            self._ffmpeg_proc = None
             self._is_streaming = False
             self._logger.debug("Finished streaming to %s", stream_path)
             await self._wait_stream_idle()
@@ -470,7 +477,8 @@ class SnapcastMAStream:
                         stream_is_idle = snap_stream.status == "idle"
                     if self._mass.closing or stream_is_idle:
                         break
-                    await asyncio.sleep(0.25)
+                    # a cheap local lookup, and a run that replaces this one waits for it
+                    await asyncio.sleep(0.05)
 
             await asyncio.wait_for(wait_until_idle(), timeout=10.0)
         except TimeoutError:
@@ -528,6 +536,15 @@ class SnapcastMAStream:
         self._stop_timer_started_at = None
         if self._stop_timer:
             self._stop_timer.cancel()
+
+    def _end_stopping_run(self) -> None:
+        """End the run of a stop in flight at once, also when it is already draining."""
+        self._stop_without_drain = True
+        ffmpeg_proc = self._ffmpeg_proc
+        if ffmpeg_proc and ffmpeg_proc.proc and ffmpeg_proc.returncode is None:
+            # a draining run waits in FFMpeg.close(), which reaps the killed process itself
+            with suppress(ProcessLookupError):
+                ffmpeg_proc.proc.kill()
 
     async def _restart_stream_locked(self) -> None:
         """Restart the streamer under the lifecycle lock."""
