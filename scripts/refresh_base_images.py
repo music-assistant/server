@@ -217,7 +217,7 @@ def plan(
     states: Mapping[str, BaseImageState],
     tags: Iterable[str],
     backport: BackportBranch,
-) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str | bool]]]:
+) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
     """
     Return the base images to build and the changes that move the pins to them.
 
@@ -233,7 +233,7 @@ def plan(
     new_versions = next_versions((line.version for line in stale), tags)
     builds = [{"version": new_versions[line.version], "ref": line.sha} for line in stale]
     bumps: list[dict[str, str]] = []
-    backports: list[dict[str, str | bool]] = []
+    backports: list[dict[str, str]] = []
     for line in stale:
         new_version = new_versions[line.version]
         state = states[line.version]
@@ -243,7 +243,6 @@ def plan(
                     {
                         "branch": backport.name,
                         "release": backport.version,
-                        "exists": backport.exists,
                         "old": line.version,
                         "new": new_version,
                         "message": commit_message(line, new_version, state),

@@ -192,12 +192,29 @@ jobs:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
-      - name: Check out the next stable patch release
+      - name: Check out stable
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ matrix.exists && matrix.branch || 'stable' }}
+          ref: stable
           path: backport
           token: ${{ steps.token.outputs.token }}
+
+      # a backport can create or remove the branch while the base image builds
+      - name: Switch to the backport branch when it exists
+        working-directory: backport
+        env:
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          FOUND=0
+          git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" > /dev/null || FOUND=$?
+          case "$FOUND" in
+            0)
+              git fetch --quiet --depth=1 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+              git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+              ;;
+            2) echo "$BRANCH does not exist yet, starting it from stable" ;;
+            *) exit "$FOUND" ;;
+          esac
 
       - name: Move the base image pin
         id: commit

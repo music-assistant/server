@@ -204,7 +204,6 @@ def test_plan_moves_the_next_stable_patch_release_on_its_backport_branch() -> No
         {
             "branch": "backport/2.11.2",
             "release": "2.11.2",
-            "exists": True,
             "old": "1.7.4",
             "new": "1.7.5",
         }
@@ -226,8 +225,8 @@ def test_plan_moves_a_shared_version_on_both_sides() -> None:
     assert builds == [{"version": "1.7.5", "ref": STABLE_SHA}]
     assert [(bump["branch"], bump["new"]) for bump in bumps] == [("dev", "1.7.5")]
     assert f"a rebuild from `stable` at {STABLE_SHA}" in bumps[0]["body"]
-    assert [(entry["branch"], entry["exists"], entry["new"]) for entry in backports] == [
-        ("backport/2.11.2", False, "1.7.5")
+    assert [(entry["branch"], entry["new"]) for entry in backports] == [
+        ("backport/2.11.2", "1.7.5")
     ]
     assert f"a rebuild from `stable` at {STABLE_SHA}" in str(backports[0]["message"])
 
@@ -296,8 +295,8 @@ def test_plan_command_reads_the_next_stable_patch_release_and_dev(
     ]
     assert [bump["branch"] for bump in json.loads(outputs["bumps"])] == ["dev"]
     backports = json.loads(outputs["backports"])
-    assert [(entry["branch"], entry["release"], entry["exists"]) for entry in backports] == [
-        ("backport/2.11.2", "2.11.2", backport_pin is not None)
+    assert [(entry["branch"], entry["release"]) for entry in backports] == [
+        ("backport/2.11.2", "2.11.2")
     ]
     first_version, _sha, first_branches = expected_lines[0]
     assert f"{first_version} ({', '.join(first_branches)}): Python 3.14.10" in (
@@ -457,6 +456,27 @@ def test_refresh_moves_the_backport_branch_without_force_and_one_at_a_time() -> 
     assert 'git push origin "HEAD:refs/heads/$BRANCH"' in push
     assert "--force" not in push
     assert "+HEAD" not in push
+
+
+def test_refresh_finds_the_backport_branch_when_it_moves_the_pin() -> None:
+    """The branch is looked up after the build, so one a backport created meanwhile is used."""
+    job = yaml.safe_load(REFRESH_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["backport"]
+    names = [step.get("name") for step in job["steps"]]
+    checkout = next(step for step in job["steps"] if step.get("name") == "Check out stable")
+    switch = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Switch to the backport branch when it exists"
+    )
+
+    assert checkout["with"]["ref"] == "stable"
+    assert (
+        names.index("Check out stable")
+        < names.index(switch["name"])
+        < names.index("Move the base image pin")
+    )
+    assert 'git ls-remote --exit-code --heads origin "refs/heads/$BRANCH"' in switch["run"]
+    assert 'git checkout --quiet -B "$BRANCH" "origin/$BRANCH"' in switch["run"]
 
 
 def _commit_branch(repository: Path, branch: str, version: str, tags: tuple[str, ...] = ()) -> str:
