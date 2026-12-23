@@ -1527,6 +1527,8 @@ def _prune_unsaved_folders(
     """
     Delete the kept measurements that ended unsaved, but the newest per player (blocking).
 
+    One that recorded nothing goes too, and does not count as the newest.
+
     :param sessions_dir: The folder of the session folders.
     :param in_use: The sessions that are open or that a profile was saved from.
     :param now: The current time, epoch seconds.
@@ -1545,7 +1547,12 @@ def _prune_unsaved_folders(
     players_kept: set[str] = set()
     for ended_at, player_id, child in sorted(unsaved, reverse=True):
         expires = ended_at + UNSAVED_RECORDINGS_SECONDS
-        if player_id in players_kept or player_id == removed_player_id or expires <= now:
+        if (
+            player_id in players_kept
+            or player_id == removed_player_id
+            or expires <= now
+            or not any(child.glob("*.flac"))
+        ):
             shutil.rmtree(child, ignore_errors=True)
             deleted.add(child.name)
             continue

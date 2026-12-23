@@ -391,6 +391,21 @@ async def test_unsaved_kept_measurement_stays_until_the_next_one_of_its_player_e
     assert Path(second.session_dir, ENDED_FILENAME).is_file()
 
 
+async def test_session_that_ends_before_it_recorded_keeps_the_recordings_of_the_one_before(
+    controller: RoomCorrectionController,
+) -> None:
+    """Starting once more and cancelling costs nothing of the measurement that went wrong."""
+    failed = await start_session(controller, keep_recordings=True)
+    await measure_step(failed)
+    empty = await start_session(controller, keep_recordings=True)
+
+    await controller.cancel_session(empty.session_id)
+
+    assert Path(failed.session_dir, "check_level.flac").is_file()
+    assert not Path(empty.session_dir).exists()
+    assert empty.session_id not in controller._kept_sessions
+
+
 async def test_session_that_cannot_be_marked_as_ended_still_lets_go_of_player_and_microphone(
     controller: RoomCorrectionController,
     player: PlayerDouble,
@@ -426,6 +441,7 @@ async def test_unsaved_kept_measurement_goes_after_a_week_or_with_its_player(
         ("other", "player-3", 1),
     ):
         (sessions_dir / name).mkdir(parents=True)
+        (sessions_dir / name / "pos0.flac").write_bytes(b"")
         (sessions_dir / name / ENDED_FILENAME).write_text(
             json.dumps({"player_id": player_id, "ended_at": now - days_ago * 24 * 3600})
         )
@@ -656,6 +672,7 @@ async def test_recordings_download_needs_access_to_the_player(
         )
         statuses.append((await download_recordings(controller, open_session.session_id))[0])
     unsaved = await start_session(controller, keep_recordings=True)
+    await measure_step(unsaved)
     await controller.discard_session(unsaved.session_id)
     for user in (limited, allowed):
         monkeypatch.setattr(
