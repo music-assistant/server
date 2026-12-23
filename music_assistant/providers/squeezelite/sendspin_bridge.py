@@ -728,6 +728,21 @@ class SendspinSqueezeliteBridge:
         """
         self._schedule_rejoin(group, RECONNECT_REJOIN_DELAYS)
 
+    def returns_to_group(self, group_id: str) -> bool:
+        """
+        Return whether the bridge is to return to the Sendspin group of a group player.
+
+        :param group_id: Id of the group player.
+        """
+        if (group := self._rejoin_group) is None:
+            return False
+        return any(
+            (protocol := self.mass.players.get_protocol(client.client_id)) is not None
+            and protocol.player is not None
+            and protocol.player.active_group == group_id
+            for client in group.clients
+        )
+
     def update_name(self) -> None:
         """
         Give the Sendspin client of the bridge the name its player has now.
@@ -1804,6 +1819,16 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         """Stop all bridges and unsubscribe event listeners."""
         self._groups_to_return_to.clear()
         await super().close()
+
+    def returns_to_group(self, protocol_id: str, group_id: str) -> bool:
+        """
+        Return whether the bridge of a protocol brings itself back to a group player.
+
+        :param protocol_id: The id of the squeezelite protocol.
+        :param group_id: Id of the group player.
+        """
+        bridge = self._bridges.get(protocol_id)
+        return bridge is not None and bridge.returns_to_group(group_id)
 
     def get_transport_command_target(self, protocol_id: str) -> str | None:
         """

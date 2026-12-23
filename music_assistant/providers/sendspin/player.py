@@ -119,7 +119,7 @@ from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, Ste
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
 from . import announce
-from .bridge_manager import evaluate_bridge_of, hand_static_delay_over
+from .bridge_manager import bridge_returns_to_group, evaluate_bridge_of, hand_static_delay_over
 from .bridge_role import BridgePlayerRole
 from .constants import (
     BRIDGE_PREFIX,
@@ -2375,6 +2375,17 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         super().ride_on(underlying_protocol_id)
         hand_static_delay_over(self.mass, self.protocol_id, underlying_protocol_id)
+
+    def rejoins_group(self, group_id: str) -> bool:
+        """
+        Return whether this protocol brings itself back to a group player it fell out of.
+
+        :param group_id: Id of the group player.
+        """
+        underlying_id = self.underlying_protocol_id
+        return underlying_id is not None and bridge_returns_to_group(
+            self.mass, underlying_id, group_id
+        )
 
     async def on_attach(self, player: Player) -> None:
         """Follow the client, from the volume, mute and controls it declares now."""
