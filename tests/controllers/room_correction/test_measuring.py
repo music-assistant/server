@@ -239,6 +239,26 @@ async def test_skip_after_measure_again_keeps_the_spot(
     assert session.next_spot == 2
 
 
+async def test_skip_of_a_refused_spot_keeps_the_choice_to_measure_a_kept_spot_again(
+    controller: RoomCorrectionController,
+) -> None:
+    """Skipping the spot an analysis refused meanwhile leads to the kept spot the user asked for."""
+    session = await start_session(controller)
+    await measure_step(session)
+    await measure_step(session)
+    await session.controller.engine_lock.acquire()
+    controller.engine.spot_issues = [PHONE_MOVED]  # type: ignore[union-attr]
+    await record_spot(session)
+    controller.measure_again(session.session_id, 0)
+    session.controller.engine_lock.release()
+    await asyncio.wait(session._analyses)
+
+    session.skip_spot()
+
+    assert [(item.index, item.status) for item in session.spots] == [(0, "ok"), (1, "dropped")]
+    assert session.next_spot == 0
+
+
 async def test_spot_that_is_not_kept_cannot_be_measured_again(
     controller: RoomCorrectionController,
 ) -> None:

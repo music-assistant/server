@@ -254,9 +254,10 @@ class Measuring(PlayerControl):
         """Leave out the current spot, or keep a kept spot asked for again, and move to the next."""
         if not self.can_skip:
             raise api_error(InvalidCommand, ErrorCode.INVALID_STATE)
-        if self.next_spot != self._again:
+        if self.next_spot == self._again:
+            self._again = None
+        else:
             self._record_spot(self.next_spot, RoomCorrectionSpotStatus.DROPPED, [])
-        self._again = None
         self.issues = []
         self._advance()
         self._set_state(SessionState.SPOT_DONE)
