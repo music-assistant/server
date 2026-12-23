@@ -2328,7 +2328,9 @@ three once Den has started up.
 Kitchen comes before Office in the idle sync group Downstairs, and is switched off at its plug. So
 the source menu of Downstairs offers the TV input of Office. A user who may use Office and not
 Kitchen selects it: Kitchen's plug is switched on and the command waits. Once Kitchen has started
-up it joins Office, and Office switches to its TV, whether or not Kitchen has a TV input too.
+up it joins Office, and Office switches to its TV, whether or not Kitchen has a TV input too. That
+also holds when the user selects the queue of Downstairs, or the input again, while Kitchen starts
+up.
 
 - End-to-end: **possible with** a power control the lab can switch, and two speakers of one kind
   that have an input to select.

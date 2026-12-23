@@ -1406,8 +1406,9 @@ async def test_an_idle_group_offers_the_inputs_of_the_first_member_that_is_on(
 
 @pytest.mark.parametrize("group", ["dynamic sync group", "fixed sync group"])
 @pytest.mark.parametrize("kitchen_input", ["tv", "line_in"])
+@pytest.mark.parametrize("meanwhile", ["nothing", "its own queue", "the input again"])
 async def test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_it(
-    scenario: Scenario, group: str, kitchen_input: str
+    scenario: Scenario, group: str, kitchen_input: str, meanwhile: str
 ) -> None:
     """
     An input of an idle sync group plays on the member that offered it, whoever is switched on.
@@ -1417,6 +1418,7 @@ async def test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_i
     lead the group again, but joins Office, which plays its TV.
 
     :param kitchen_input: The input that Kitchen has.
+    :param meanwhile: What the user selects on the group while Kitchen starts up.
     """
     group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
         scenario, group, "Kitchen", "Office"
@@ -1431,17 +1433,23 @@ async def test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_i
     for speaker in (kitchen, office):
         speaker.commands.clear()
 
-    with as_user([group_id, office_id]):
-        select = await scenario.command(scenario.mass.players.select_source(group_id, "tv"))
+    async def _select(source: str | None) -> asyncio.Task[None]:
+        with as_user([group_id, office_id]):
+            return await scenario.command(scenario.mass.players.select_source(group_id, source))
+
+    selects = [await _select("tv")]
     await scenario.advance(5)
-    assert not select.done()
+    if meanwhile != "nothing":
+        selects.append(await _select("tv" if meanwhile == "the input again" else None))
+        await scenario.advance(1)
+    assert not selects[0].done()
     assert plug.commands == [True]
     await _come_back(scenario, kitchen)
-    await select
+    await asyncio.gather(*selects)
     await scenario.report(office, playback_state=PlaybackState.PLAYING)
     await scenario.idle()
 
-    assert office.commands == [
+    assert office.commands[:2] == [
         ("set_members", ["sonos_kitchen"], None),
         ("select_source", "tv"),
     ]

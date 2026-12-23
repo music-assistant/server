@@ -667,8 +667,10 @@ class SyncGroupPlayer(PlayerProtocol):
 
         :param source: The source(id) that is about to be selected.
         """
-        if any(x.id == source for x in self.source_list):
-            self._selected_input_leader = self._input_leader()
+        if not any(x.id == source for x in self.source_list):
+            yield
+            return
+        self._selected_input_leader = self._input_leader()
         try:
             yield
         finally:
