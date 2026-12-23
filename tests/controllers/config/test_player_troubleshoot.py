@@ -88,6 +88,8 @@ FIX_KEY = f"troubleshoot_{PROBLEM_OUT_OF_SYNC}_fix"
 PLAYER_IP = "192.168.3.20"
 PUBLISHED_IP = "192.168.2.56"
 ROUTED_IP = "192.168.3.56"
+# the networks of the addresses of this host, by the prefix of the addresses on them
+NETWORKS = {PUBLISHED_IP: "192.168.2.", ROUTED_IP: "192.168.3."}
 # the protocols play media and take a queue, so they get every playback setting
 FEATURES = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE}
 
@@ -262,7 +264,7 @@ def _use_streams(
     *,
     routed_ip: str = ROUTED_IP,
     candidates: tuple[str, ...] = (PUBLISHED_IP, ROUTED_IP),
-    on_subnet: bool = True,
+    networks: dict[str, str] | None = None,
 ) -> MagicMock:
     """Give the server a stream server that publishes an address the player is not routed to."""
     streams = MagicMock()
@@ -285,8 +287,11 @@ def _use_streams(
     monkeypatch.setattr(
         player_troubleshoot, "get_publish_ip_candidates", AsyncMock(return_value=candidates)
     )
+    networks = NETWORKS if networks is None else networks
     monkeypatch.setattr(
-        player_troubleshoot, "is_on_local_subnet", AsyncMock(return_value=on_subnet)
+        player_troubleshoot,
+        "is_on_local_subnet",
+        AsyncMock(side_effect=lambda local, target: target.startswith(networks.get(local, "-"))),
     )
     return streams
 
@@ -654,20 +659,28 @@ async def test_unreachable_published_address_is_offered_first_and_saved(
 
 
 @pytest.mark.parametrize(
-    ("player_ip", "routed_ip", "candidates", "on_subnet", "role"),
+    ("player_ip", "routed_ip", "candidates", "networks", "role"),
     [
         # the address of the player is not known
-        (None, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), True, UserRole.ADMIN),
+        (None, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.ADMIN),
         # the player reaches the published address already
-        (PLAYER_IP, PUBLISHED_IP, (PUBLISHED_IP, ROUTED_IP), True, UserRole.ADMIN),
+        (PLAYER_IP, PUBLISHED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.ADMIN),
         # the player reaches this host on an address no device on the network may use
-        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP,), True, UserRole.ADMIN),
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP,), NETWORKS, UserRole.ADMIN),
         # an address of the other IP family
-        ("fd00::20", "fd00::56", (PUBLISHED_IP, "fd00::56"), True, UserRole.ADMIN),
+        ("fd00::20", "fd00::56", (PUBLISHED_IP, "fd00::56"), NETWORKS, UserRole.ADMIN),
         # the player is on another network, like a container on a bridged network
-        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), False, UserRole.ADMIN),
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), {}, UserRole.ADMIN),
+        # both addresses of this host are on the network of the player
+        (
+            PLAYER_IP,
+            ROUTED_IP,
+            (PUBLISHED_IP, ROUTED_IP),
+            {PUBLISHED_IP: "192.168.3.", ROUTED_IP: "192.168.3."},
+            UserRole.ADMIN,
+        ),
         # the caller may not change the settings of Music Assistant itself
-        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), True, UserRole.SERVICE),
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.SERVICE),
     ],
 )
 async def test_published_address_is_not_offered_without_a_better_one(
@@ -676,12 +689,12 @@ async def test_published_address_is_not_offered_without_a_better_one(
     player_ip: str | None,
     routed_ip: str,
     candidates: tuple[str, ...],
-    on_subnet: bool,
+    networks: dict[str, str],
     role: UserRole,
 ) -> None:
     """The playback quality is offered as usual when no other address can be proposed."""
     _attach_player_on_network(mass, player_ip=player_ip)
-    _use_streams(mass, monkeypatch, routed_ip=routed_ip, candidates=candidates, on_subnet=on_subnet)
+    _use_streams(mass, monkeypatch, routed_ip=routed_ip, candidates=candidates, networks=networks)
     set_current_user(User(user_id="caller", username="caller", role=role))
 
     step = await _pick(mass, "dropouts")
@@ -701,12 +714,6 @@ async def test_published_address_is_not_offered_when_other_players_rely_on_it(
     protocol._attr_device_info.ip_address = "192.168.2.30"
     other.refresh_state(signal_event=False)
     _use_streams(mass, monkeypatch)
-    networks = {PUBLISHED_IP: "192.168.2.", ROUTED_IP: "192.168.3."}
-    monkeypatch.setattr(
-        player_troubleshoot,
-        "is_on_local_subnet",
-        AsyncMock(side_effect=lambda local, target: target.startswith(networks[local])),
-    )
 
     step = await _pick(mass, "dropouts")
 

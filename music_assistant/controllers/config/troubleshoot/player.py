@@ -381,6 +381,8 @@ async def _get_publish_ip_change(mass: MusicAssistant, player: Player) -> Config
         # a player on another network reaches this host through a router or NAT, such as a
         # container on a bridged network, where the published address may be right
         or not await is_on_local_subnet(source_ip, player_ip)
+        # the player reaches the published address on its own network already
+        or await is_on_local_subnet(publish_ip, player_ip)
     ):
         return None
     for other in mass.players.iter_players():
