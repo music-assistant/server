@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import math
+from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -210,6 +212,22 @@ def write_wav(path: str, audio: npt.NDArray[Any], sample_rate: int, subtype: str
     try:
         soundfile.write(path, audio, sample_rate, subtype=subtype, format="WAV")
     except soundfile.LibsndfileError as err:
+        raise OSError(f"Could not write {path}: {err}") from err
+
+
+def write_flac(path: str, audio: npt.NDArray[Any], sample_rate: int) -> None:
+    """
+    Write audio to a 24 bit FLAC file, which appears once it is whole (blocking).
+
+    :raises OSError: When the file cannot be written.
+    """
+    partial = Path(f"{path}.tmp")
+    try:
+        soundfile.write(partial, audio, sample_rate, subtype="PCM_24", format="FLAC")
+        partial.replace(path)
+    except (OSError, soundfile.LibsndfileError) as err:
+        with suppress(OSError):
+            partial.unlink()
         raise OSError(f"Could not write {path}: {err}") from err
 
 

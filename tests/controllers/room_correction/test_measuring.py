@@ -36,11 +36,11 @@ from music_assistant_models.room_correction import (
 )
 
 from music_assistant.controllers.room_correction import controller as controller_module
-from music_assistant.controllers.room_correction import player_control as player_control_module
 from music_assistant.controllers.room_correction.constants import (
     ANALYSIS_SAMPLE_RATE,
     ERROR_MESSAGES,
     MOVE_SECONDS,
+    PLAYING_SIGNAL_FILENAME,
     SIGNAL_HEAD_MARGIN_SECONDS,
     SIGNAL_LEAD_IN_SECONDS,
     SIGNAL_ROUTE_PREFIX,
@@ -1458,7 +1458,7 @@ async def test_test_signal_has_a_format_the_player_takes(
     formats: list[tuple[int, str, str]] = []
 
     async def _play(_player_id: str, media: PlayerMedia) -> None:
-        info = sf.info(Path(session.session_dir, player_control_module.PLAYING_SIGNAL_FILENAME))
+        info = sf.info(Path(session.session_dir, PLAYING_SIGNAL_FILENAME))
         formats.append((info.samplerate, info.subtype, media.uri.rpartition(".")[2]))
 
     monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))

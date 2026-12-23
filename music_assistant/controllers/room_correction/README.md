@@ -58,7 +58,7 @@ Profiles live under `room_correction/` in the Music Assistant storage folder:
 | `profiles/<profile id>/correction.wav` | The profile's taps at their own rate, as 32 bit float, until their first change (see [Changing a profile](#changing-a-profile)). |
 | `profiles/<profile id>/room.json` | What the profile can be designed again from. |
 
-The test signal a measurement session plays lies in the folder of that session, `room_correction/sessions/<session id>/` in the cache folder, while it plays, next to the taps of the versions the session previews. The folder is removed when the session ends, and the server clears all of these folders when it starts.
+The test signal a measurement session plays lies in the folder of that session, `room_correction/sessions/<session id>/` in the cache folder, while it plays, next to the taps of the versions the session previews. The folder is removed when the session ends, and the server clears all of these folders when it starts. A session that keeps its recordings has its folder in the storage folder instead, see [Kept recordings](#kept-recordings).
 
 The setting lives in the Music Assistant config under `room_correction/<player id>/setting`, removed with the player. The profiles are read once when the server starts. An entry is skipped with a warning that names the reason when its `profile.json` is unusable or of a newer `format_version`, or when its taps file (`correction.wav`, or `correction_<N>.wav` after a change) is missing, unreadable, of another format than `profile.json` names, longer than 20 s, silent or holds values that are no numbers. Any other error while reading an entry skips it the same way, and a profiles folder the server cannot list leaves it without profiles.
 
@@ -75,6 +75,7 @@ A session measures one player with a microphone, usually the one in a phone. A c
 - `replace`: a player that has a session refuses the start with `session_exists` and the session's `session_id` in the error data. With `replace` the start ends that session instead, which reports `replaced`.
 - `volume`: the volume the test signals play at. It starts at `QUIET_START_VOLUME`, so the first signal never plays loud, and a volume given at the start is capped at `TEST_VOLUME_CAP`. `session/set_volume` can raise it to any volume. A player without volume control fails with `no_volume_control`.
 - `mono`: measure the player as one speaker even when its output is stereo, see [Measuring](#measuring). Off by default.
+- `keep_recordings`: keep the recordings of the measurement, see [Kept recordings](#kept-recordings).
 
 ### Clients that drive a session
 
@@ -412,6 +413,18 @@ A measurement microphone usually comes with a calibration file. `room_correction
 
 The microphone calibration of a session can change until the first spot is recorded and not refused. A stored calibration lives in `calibrations/<calibration id>.json` with its curve.
 
+## Kept recordings
+
+A session started with `keep_recordings` writes what it records into its folder, as 24 bit FLAC, which then lives under `room_correction/sessions/<session id>/` in the Music Assistant storage folder. Without it no recording of the room is written to disk at all. The session tells so with `recordings_kept`. A session that ends without a saved profile keeps its folder for `UNSAVED_RECORDINGS_SECONDS` (7 days), so a measurement that went wrong can be looked into: one that is stopped, cancelled, discarded with its result, replaced from another client, failed and closed as idle, or still open when the server stops. The folder then gets an `ended.json` with the player and the time the session ended. When that cannot be written, on a full disk for example, an error is logged and a later start deletes the folder. Only the newest such folder of each player stays: one that ends deletes the older ones of its player. A session that ends before it recorded anything keeps no folder and deletes none. The 7 days are checked at start, each time such a session ends and when the next one expires, and all of a player's go when the player is removed or merged into another. An unsaved result keeps its folder while its session is open, also through its idle close, which only ends the preview. Once the result is saved, the folder stays until the last profile saved from it is deleted or the player of those profiles is removed, and those profiles tell so with `recordings_kept`. At start the server deletes every kept session folder that does not belong to a profile and has no `ended.json`, such as one of a session that was open when the server stopped without closing it, unless a profile folder could not be read (one a newer version wrote, or a damaged one) or the profiles folder could not be listed, since a profile the server did not read may own any of them. A folder that cannot be deleted, or only in part, is logged as an error and tried again each time the 7 days are checked, one without an `ended.json` that the start could not delete at the next start. The test signal file of a step (`playing.wav`) is no recording and never stays in the folder. A file that cannot be written, on a full disk for example, is logged and left out, and the measurement goes on.
+
+**Downloading recordings.** `GET /room_correction/sessions/<session id>.zip` on the webserver returns the recordings (`.flac`) and the analysis files (`.json`) of a kept session folder as a zip, without the test signals and previews of a session that is still open (`Content-Disposition: attachment; filename="room-correction-<session id>.zip"`), written while it is sent, so without a `Content-Length`. It needs a bearer token or a Home Assistant Ingress login (401 without) of a user with the `config.players.write` scope and access to the player the recordings were made on (403 without), also after the session ended while its folder stays, and answers 404 for any session whose folder is not kept or has gone.
+
+| Path | Content |
+|---|---|
+| `sessions/<session id>/result.json` | The result as first computed, as sent to clients. |
+| `sessions/<session id>/schedule.flac`, `schedule.json` | The seat's test signal and its description. |
+| `sessions/<session id>/check_quiet.*`, `check_level.*`, `live_level.*` | Recording (`.flac`) and analysis (`.json`) of the quiet check, level step and live level step. |
+| `sessions/<session id>/pos<N>.flac`, `pos<N>.json` | Recording and analysis of spot N. An earlier attempt is kept as `pos<N>_try<K>`. |
 ## Limits
 
 - **Dips.** Boosts stay small (+3 dB in the bass, +2 dB above, +6 dB for a broad dip with `dip_lift`) while cuts may go deep (-12 dB in the bass), so a dip is only partly filled.

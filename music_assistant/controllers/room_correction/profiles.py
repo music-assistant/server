@@ -63,6 +63,18 @@ class ProfileStore:
         """Return a profile, None when there is no such profile."""
         return self._index.get(profile_id) if profile_id else None
 
+    def session_ids(self) -> set[str]:
+        """Return the measurements the profiles were saved from."""
+        return {profile.session_id for profile in self._index.values()}
+
+    def session_player_ids(self, session_id: str) -> set[str]:
+        """Return the players of the profiles saved from a measurement."""
+        return {
+            profile.player_id
+            for profile in self._index.values()
+            if profile.session_id == session_id
+        }
+
     def player_profiles(self, player_id: str) -> list[StoredProfile]:
         """Return the profiles of a player, newest first."""
         return sorted(
@@ -209,7 +221,7 @@ class ProfileStore:
         async with self._files_lock:
             for profile_id in profile_ids:
                 try:
-                    await asyncio.to_thread(_delete_folder, self._profile_dir(profile_id))
+                    await asyncio.to_thread(delete_folder, self._profile_dir(profile_id))
                 except OSError as err:
                     failed[profile_id] = str(err)
         return failed
@@ -271,7 +283,7 @@ def write_json(path: str, data: dict[str, Any]) -> None:
     Path(f"{path}.tmp").replace(path)
 
 
-def _delete_folder(folder: str) -> None:
+def delete_folder(folder: str) -> None:
     """
     Remove a folder with all of its contents that can be removed (blocking).
 

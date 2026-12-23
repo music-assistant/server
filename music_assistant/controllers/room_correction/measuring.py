@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.errors import ActionUnavailable, InvalidCommand, MusicAssistantError
@@ -30,6 +32,7 @@ from music_assistant_models.room_correction import (
 from music_assistant.helpers.room_correction.analysis import NOISY_SNR_DB
 from music_assistant.helpers.room_correction.combine import SEAT_SPOT
 
+from . import audio_utils
 from .constants import (
     ANALYSIS_SAMPLE_RATE,
     IDLE_STATES,
@@ -59,6 +62,7 @@ from .constants import (
     api_error,
 )
 from .player_control import PlayerControl
+from .profiles import write_json
 from .session_base import StepError
 
 if TYPE_CHECKING:
@@ -82,6 +86,7 @@ class Measuring(PlayerControl):
         engine: Engine,
         channels: list[str],
         calibration: StoredCalibration | None = None,
+        keep_recordings: bool = False,
         **kwargs: Any,
     ) -> None:
         """
@@ -91,11 +96,13 @@ class Measuring(PlayerControl):
         :param channels: The speakers to measure.
         :param calibration: The stored calibration of the microphone with its curve, None for a
             microphone without one.
+        :param keep_recordings: Keep the recordings with the session folder.
         """
         super().__init__(*args, **kwargs)
         self.engine = engine
         self.channels = channels
         self.calibration = calibration
+        self.keep_recordings = keep_recordings
         # the spot to measure next
         self.next_spot = 0
         self.spots_recommended = SPOTS_RECOMMENDED[self.mode]
@@ -186,6 +193,7 @@ class Measuring(PlayerControl):
             sweep=self.sweep,
             live_level=self.live_level,
             progress=self._progress(),
+            recordings_kept=self.keep_recordings,
         )
 
     def measure(self) -> None:
@@ -445,15 +453,20 @@ class Measuring(PlayerControl):
         finally:
             self.checks = replace(self.checks, quiet_live=None)
         self._notify()
+        # each kept as soon as it is there, so a later failure costs no recording
+        await self._store("check_quiet", quiet_recording)
         level_recording = await self._play_and_record(level_signal)
+        await self._store("check_level", level_recording)
         quiet = await self.controller.run_engine(
             partial(self.engine.quiet_check, quiet_recording, ANALYSIS_SAMPLE_RATE)
         )
+        await self._store("check_quiet", data=quiet.data)
         level = await self.controller.run_engine(
             partial(
                 self.engine.level_step_check, level_recording, ANALYSIS_SAMPLE_RATE, level_signal
             )
         )
+        await self._store("check_level", data=level.data)
         self.checks = RoomCorrectionChecks(
             quiet=RoomCorrectionQuietCheck(ok=quiet.ok),
             level=RoomCorrectionLevelCheck(ok=level.ok, hint=_volume_hint(level)),
@@ -478,6 +491,7 @@ class Measuring(PlayerControl):
         self._schedule = await asyncio.to_thread(
             self.engine.build_schedule, self.channels, self._level_result, False
         )
+        await self._store("schedule", self._seat_schedule.audio, self._seat_schedule.description)
         self._set_state(self._idle_state())
 
     async def _run_live_level(self) -> None:
@@ -485,9 +499,11 @@ class Measuring(PlayerControl):
         self._set_state(SessionState.LEVEL)
         capture = self._connected_capture()
         loop = asyncio.get_running_loop()
+        begin = loop.time()
         noise = await asyncio.to_thread(
             self.engine.build_live_noise, self.channels, LIVE_LEVEL_SECONDS
         )
+        curve = []
         heard = False
         async with self._playing(noise, LIVE_LEVEL_LEAD_IN_SECONDS) as start:
             floor_start = start + LIVE_LEVEL_FLOOR_OFFSET_SECONDS
@@ -511,6 +527,15 @@ class Measuring(PlayerControl):
                 level = await asyncio.to_thread(
                     self.engine.live_level, floor, recording, ANALYSIS_SAMPLE_RATE
                 )
+                player = self.mass.players.get_player(self.player_id)
+                curve.append(
+                    {
+                        "t": round(now - noise_start, 2),
+                        **asdict(level),
+                        "volume": self.volume,
+                        "reported": player is not None and player.state.volume_level == self.volume,
+                    }
+                )
                 # a player that still starts is no reason to raise its volume
                 heard = heard or level.hint != "not_heard"
                 if heard or now >= noise_start + self._tail_s:
@@ -520,8 +545,22 @@ class Measuring(PlayerControl):
                         seconds_left=max(0, round(end - now)),
                     )
                     self._notify()
+            stopped = loop.time()
         if self.live_level is not None:
             self.live_level = replace(self.live_level, timed_out=not self._level_stop.is_set())
+        if self.keep_recordings:
+            # the level stands without its recording, which a phone that is gone by now cannot give
+            with suppress(StepError):
+                await self._store(
+                    "live_level",
+                    await capture.record(begin, stopped),
+                    {
+                        "floor_start": floor_start - begin,
+                        "floor_seconds": LIVE_LEVEL_FLOOR_SECONDS,
+                        "noise_start": noise_start - begin,
+                        "curve": curve,
+                    },
+                )
         if self._measure_after_level:
             self._measure_after_level = False
             await self._run_phone_check()
@@ -541,6 +580,7 @@ class Measuring(PlayerControl):
         )
         self._set_state(SessionState.MEASURING)
         recording = await self._play_and_record(schedule)
+        await self._store(f"pos{index}", recording)
         if index == self._again:
             self._again = None
         self._record_spot(index, RoomCorrectionSpotStatus.ANALYZING, [])
@@ -576,6 +616,7 @@ class Measuring(PlayerControl):
             if earlier is not None:
                 await asyncio.wait([earlier])
             result = await self._analyze(recording, schedule, index in self._faded_spots)
+            await self._store(f"pos{index}", data=result.data)
         # an analysis that dies unhandled would leave its spot analyzing for good
         except Exception:
             self.logger.exception("Room correction session %s failed", self.session_id)
@@ -705,6 +746,34 @@ class Measuring(PlayerControl):
                 await self._change_volume(volume)
         except MusicAssistantError as err:
             self.logger.warning("Could not lower the volume of %s: %s", self.player_id, err)
+
+    async def _store(
+        self, name: str, recording: npt.NDArray[Any] | None = None, data: Any = None
+    ) -> None:
+        """
+        Keep what a step recorded or found with a session that keeps its recordings.
+
+        The measurement goes on without a file that cannot be written.
+
+        :param name: The file name of the step, without extension.
+        :param recording: Its audio at the analysis rate, earlier attempts keep theirs.
+        :param data: What the engine found in it.
+        """
+        if not self.keep_recordings:
+            return
+        base = os.path.join(self.session_dir, name)
+        writes: list[Callable[[], None]] = []
+        if recording is not None:
+            writes.append(partial(_write_recording, base, recording))
+        if data is not None:
+            writes.append(partial(write_json, f"{base}.json", data))
+        for write in writes:
+            try:
+                await asyncio.to_thread(write)
+            except OSError as err:
+                self.logger.warning(
+                    "Could not keep %s of session %s: %s", name, self.session_id, err
+                )
 
     def _spot_hint(self) -> RoomCorrectionSpotHint:
         """Return the hint that tells the user where to hold the phone next."""
@@ -884,6 +953,30 @@ def stage_progress(
         seconds_left=None if seconds_left is None else whole_seconds(seconds_left),
         step_seconds_left=None if step_seconds_left is None else whole_seconds(step_seconds_left),
     )
+
+
+def _write_recording(base: str, recording: npt.NDArray[Any]) -> None:
+    """
+    Write the recording of a step, next to those of its earlier attempts (blocking).
+
+    :param base: The path of the file, without extension.
+    :param recording: The audio at the analysis rate.
+    :raises OSError: When the file cannot be written.
+    """
+    _keep_earlier_attempt(base)
+    audio_utils.write_flac(f"{base}.flac", recording, ANALYSIS_SAMPLE_RATE)
+
+
+def _keep_earlier_attempt(base: str) -> None:
+    """Rename the files of an earlier attempt at a step to the next free numbered name (blocking)."""
+    if not Path(f"{base}.flac").exists():
+        return
+    attempt = 1
+    while Path(f"{base}_try{attempt}.flac").exists():
+        attempt += 1
+    for extension in ("flac", "json"):
+        if (path := Path(f"{base}.{extension}")).exists():
+            path.replace(f"{base}_try{attempt}.{extension}")
 
 
 def _volume_hint(level: LevelStepResult) -> RoomCorrectionLevelHint | None:
