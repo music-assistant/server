@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
+from xml.sax.saxutils import escape
 
 import pytest
 from async_upnp_client.client import UpnpRequester
@@ -18,6 +19,13 @@ from tests.common import MockProvider
 
 BASE_URL = "http://192.168.1.60:55178"
 TRACK_URI = "http://192.168.1.2:8097/single/track.flac"
+TRACK_METADATA = (
+    '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"'
+    ' xmlns:dc="http://purl.org/dc/elements/1.1/"'
+    ' xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+    '<item id="1" parentID="0" restricted="1"><dc:title>Track One</dc:title>'
+    "<upnp:class>object.item.audioItem.musicTrack</upnp:class></item></DIDL-Lite>"
+)
 # per service, the output arguments of each action with the value the renderer answers
 SERVICES = {
     "AVTransport": {
@@ -25,7 +33,7 @@ SERVICES = {
         "GetTransportInfo": {"CurrentTransportState": "PLAYING"},
         "GetPositionInfo": {
             "TrackDuration": "0:03:20",
-            "TrackMetaData": "",
+            "TrackMetaData": TRACK_METADATA,
             "TrackURI": TRACK_URI,
             "RelTime": "0:00:42",
         },
@@ -46,7 +54,7 @@ class _LinnRequester(UpnpRequester):
         if http_request.method != "POST":
             return HttpResponse(501, {}, None)
         action = http_request.headers["SOAPAction"].strip('"').split("#")[1]
-        values = "".join(f"<{k}>{v}</{k}>" for k, v in SERVICES[path][action].items())
+        values = "".join(f"<{k}>{escape(v)}</{k}>" for k, v in SERVICES[path][action].items())
         return HttpResponse(
             200,
             {},
@@ -121,6 +129,7 @@ async def test_polled_state(linn: DLNAPlayer) -> None:
     assert linn.playback_state == PlaybackState.PLAYING
     assert linn.current_media is not None
     assert linn.current_media.uri == TRACK_URI
+    assert linn.current_media.title == "Track One"
     assert linn.current_media.duration == 200
     assert linn.elapsed_time == 42
     assert linn.volume_level is None

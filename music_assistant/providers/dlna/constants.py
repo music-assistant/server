@@ -14,8 +14,8 @@ COMMAND_REFRESH_DELAYS = (1, 5)
 FILE_START_CHECK_INTERVAL = 0.2
 FILE_START_CHECK_TIMEOUT = 5
 
-# the names Linn's UPnP stack (ohNet) gives the state variables that MA reads. Seek mode and volume
-# stay out on purpose: a Linn seeks relative to its position and lists 2147483647 as maximum volume
+# the names Linn's UPnP stack (ohNet) gives the playback state variables. Seek mode and volume stay
+# out on purpose: a Linn seeks relative to its position and lists 2147483647 as its maximum volume
 OHNET_STATE_VARIABLES = {
     "A_ARG_TYPE_GetTransportInfo_CurrentTransportState": "TransportState",
     "A_ARG_TYPE_GetPositionInfo_TrackDuration": "CurrentTrackDuration",
