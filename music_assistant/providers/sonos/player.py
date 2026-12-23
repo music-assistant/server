@@ -3449,7 +3449,6 @@ class SonosPlayer(PlayerProtocol):
         if (
             self.player is None
             or group is None
-            or queue_id != self.cloud_queue_id
             or queue_id != self.mass.player_queues.queue_id_for(self.player.player_id)
         ):
             return False
@@ -3499,11 +3498,30 @@ class SonosPlayer(PlayerProtocol):
         target_queue_id = queues.queue_id_for(target.player_id)
         deadline = time.monotonic() + MOVED_GROUP_TIMEOUT
         leads = new_coordinator.client.player
+        generation = self.cloud_queue_item_generation
+        new_coordinator_generation = new_coordinator.cloud_queue_item_generation
         with queues.changing_hands(queue_id, target_queue_id):
             try:
                 # the queue moves once that speaker leads: never to the player of a member
                 await self._poll_groups((new_coordinator,), lambda: leads.is_coordinator, deadline)
-                if leads.is_coordinator:
+                if not leads.is_coordinator:
+                    self.logger.debug(
+                        "%s did not take over the group of %s in time, leaving its queue here",
+                        new_coordinator.display_name,
+                        self.display_name,
+                    )
+                elif (
+                    self.cloud_queue_item_generation != generation
+                    or new_coordinator.cloud_queue_item_generation != new_coordinator_generation
+                ):
+                    # one of them was given something (else) to play in the meantime
+                    self.logger.debug(
+                        "%s or %s plays something else by now, leaving the queue of %s here",
+                        self.display_name,
+                        new_coordinator.display_name,
+                        self.display_name,
+                    )
+                else:
                     queues.move_playing_queue(queue_id, target_queue_id)
                     self.logger.info(
                         "The speakers moved the group of %s to %s outside Music Assistant, "
@@ -3512,12 +3530,6 @@ class SonosPlayer(PlayerProtocol):
                         new_coordinator.display_name,
                     )
                     new_coordinator.on_player_event(None)
-                else:
-                    self.logger.debug(
-                        "%s did not take over the group of %s in time, leaving its queue here",
-                        new_coordinator.display_name,
-                        self.display_name,
-                    )
                 await asyncio.gather(*(member._refresh_groups() for member in members))
             finally:
                 await self._report_once_alone(None, members, deadline)

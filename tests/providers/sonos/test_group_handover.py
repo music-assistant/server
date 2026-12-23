@@ -174,17 +174,6 @@ class _Queues(UnlinkedQueueIds):
         finally:
             self.changing.difference_update(queue_ids)
 
-    def _swap_players(self, source_queue_id: str, target_queue_id: str) -> None:
-        """Give the player of each queue the other queue, as a move does."""
-        source_player_id = self._player_by_queue_id.get(source_queue_id, source_queue_id)
-        target_player_id = self._player_by_queue_id.get(target_queue_id, target_queue_id)
-        for player_id, queue_id in (
-            (source_player_id, target_queue_id),
-            (target_player_id, source_queue_id),
-        ):
-            self._queue_id_by_player[player_id] = queue_id
-            self._player_by_queue_id[queue_id] = player_id
-
     def get(self, queue_id: str) -> MagicMock | None:
         """Return the queue with the given id."""
         return self._queues[queue_id].queue if queue_id in self._queues else None
@@ -214,6 +203,17 @@ class _Queues(UnlinkedQueueIds):
             queue_item_id=queue_item.queue_item_id,
             source_id=queue_item.queue_id,
         )
+
+    def _swap_players(self, source_queue_id: str, target_queue_id: str) -> None:
+        """Give the player of each queue the other queue, as a move does."""
+        source_player_id = self._player_by_queue_id.get(source_queue_id, source_queue_id)
+        target_player_id = self._player_by_queue_id.get(target_queue_id, target_queue_id)
+        for player_id, queue_id in (
+            (source_player_id, target_queue_id),
+            (target_player_id, source_queue_id),
+        ):
+            self._queue_id_by_player[player_id] = queue_id
+            self._player_by_queue_id[queue_id] = player_id
 
 
 class _Household:
@@ -1203,6 +1203,31 @@ async def test_an_own_queue_moves_only_to_a_member_that_reports_the_role_in_time
     assert home.kitchen.playback_state == PlaybackState.IDLE
 
 
+@pytest.mark.parametrize("speaker", [KITCHEN, BATHROOM])
+async def test_an_own_queue_stays_when_a_speaker_plays_something_else_before_the_move(
+    home: _Household, monkeypatch: pytest.MonkeyPatch, speaker: str
+) -> None:
+    """Test a new play on either speaker, while the new leader's role is waited for, ends the move."""
+    monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
+    _play(home, "own queue")
+    # Bathroom does not report the role yet
+    home.asked_too_early[BATHROOM] = 1000
+    await home.leave()
+    # the hand-over waits for the role by now
+    await _until(lambda: home.asked_too_early[BATHROOM] < 1000)
+    # what play_media does first, on the speaker that is given something else to play
+    home.speakers[speaker].cloud_queue_item_generation += 1
+
+    home.asked_too_early[BATHROOM] = 0
+    await asyncio.gather(*home.tasks)
+
+    assert home.bathroom.client.player.is_coordinator is True
+    home.queues.move_playing_queue.assert_not_called()
+    assert home.mass.player_queues.queue_id_for(f"pl_{KITCHEN}") == KITCHEN_QUEUE
+    assert home.queues.changing == set()
+    assert home.kitchen._stepping_out is False
+
+
 @pytest.mark.parametrize("ends", ["with an error", "cancelled"])
 async def test_the_hold_on_the_old_leader_ends_with_the_move_of_its_own_queue(
     home: _Household, ends: str
@@ -1241,10 +1266,10 @@ async def test_the_hold_on_the_old_leader_ends_with_the_move_of_its_own_queue(
         "goes to a speaker that plays in flow mode",
     ],
 )
-async def test_an_own_queue_the_new_leader_can_not_play_on_is_loaded_there_again(
+async def test_an_own_queue_the_new_leader_can_not_play_on_is_transferred(
     make_home: Callable[..., _Household], monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
-    """Test the queue is handed to the player of the new leader and loaded there anew."""
+    """Test the queue is transferred to the player of the new leader, and not handed over."""
     home = make_home(
         "lossless_compressed" if state == "gets its track as a stream" else "lossless_uncompressed"
     )
