@@ -1036,6 +1036,9 @@ def _fit_clock(
     if not hinge or fit.residual_max_s <= CLOCK_RESIDUAL_MAX_S:
         return fit
     sched = np.sort(rows[:, -1])
+    if sched[1] >= sched[-2]:
+        # Three markers leave no room for a rate change between them.
+        return fit
     grid = HINGE_GRID_S * fs
     residual, break_n, coef = _best_hinge(rows, y, np.arange(sched[1], sched[-2], grid))
     residual, break_n, coef = _best_hinge(

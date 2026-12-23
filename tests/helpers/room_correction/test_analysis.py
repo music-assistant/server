@@ -186,6 +186,23 @@ def test_one_late_marker_is_not_a_rate_change(schedule: Schedule) -> None:
     assert "recording_hiccup" not in [i.code for i in result.issues]
 
 
+def test_three_markers_that_miss_the_clock_leave_the_spot_without_phase() -> None:
+    """One speaker measured twice gives too few markers to look for a rate change."""
+    schedule = build_schedule(ScheduleSpec(["A"], repeats=2))
+    second = next(e.start_s for e in schedule.events if e.kind == "marker" and e.repeat == 1)
+    audio = schedule.audio.reshape(len(schedule.audio), -1)[:, 0]
+    played = np.concatenate([np.zeros(int(LEAD_S * FS)), audio, np.zeros(FS)])
+    at = int((LEAD_S + second - 0.1) * FS)
+    played = np.concatenate([played[:at], np.zeros(10), played[at:]])
+    rec = sig.fftconvolve(played, room_ir(100, 0.0))
+    rec += 1e-4 * np.random.default_rng(0).standard_normal(len(rec))
+
+    result = analyze_spot(rec, FS, schedule)
+
+    assert not result.phase_usable
+    assert "recording_hiccup" not in [i.code for i in result.issues]
+
+
 def test_player_that_stalls_mid_run_has_the_spot_measured_again(schedule: Schedule) -> None:
     """Sweeps that a stall moved away from the clock refuse the spot instead of failing it."""
     rec = _record(schedule)
