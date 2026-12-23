@@ -402,18 +402,19 @@ class PlayerControl(SessionBase):
         )
         try:
             async with lock:
+                # kept before the command, which may be cancelled or fail with the player on
+                self._powered_on = True
                 await players._handle_cmd_power(self.player_id, True, skip_auto_play=True)
         except Exception as err:
             self.logger.warning("Could not switch on player %s: %s", self.player_id, err)
             raise StepError(ErrorCode.PLAYBACK_FAILED) from err
-        self._powered_on = True
 
     async def _unmute(self) -> None:
         """Unmute a muted player, which takes that once it is stopped and switched on."""
         player = self.mass.players.get_player(self.player_id)
         if player is not None and player.state.volume_muted:
-            await self.mass.players.cmd_volume_mute(self.player_id, False)
             self._unmuted = True
+            await self.mass.players.cmd_volume_mute(self.player_id, False)
 
     async def _reach_test_volume(self) -> None:
         """Set the test volume, again when the user chose another while the player took it."""
@@ -457,7 +458,8 @@ class PlayerControl(SessionBase):
         # after the volume, which a mute that parks the player at volume 0 hides behind
         if self._unmuted and not self._playback_taken:
             await self._give_back(players.cmd_volume_mute(self.player_id, True))
-        if self._powered_on and not self._playback_taken:
+        # switching it off would take it out of a group it joined meanwhile
+        if self._powered_on and not self._playback_taken and not self.grouped:
             await self._give_back(players.cmd_power(self.player_id, False))
         if resume_music and not self._playback_taken and not self.grouped:
             # what the session resumes itself is no playback of someone else

@@ -2067,6 +2067,69 @@ async def test_muted_player_that_is_off_is_unmuted_once_it_is_on(
     assert commands == [("power", True), ("mute", False), ("mute", True), ("power", False)]
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["cancelled", "failed"])
+@pytest.mark.parametrize("command", ["_handle_cmd_power", "cmd_volume_mute"])
+async def test_change_that_reached_the_player_goes_back_when_its_command_does_not_finish(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    fails: bool,
+) -> None:
+    """A player that starts up or unmutes goes back also when that is cancelled or fails."""
+    player.state.powered = command != "_handle_cmd_power"
+    player.state.volume_muted = command == "cmd_volume_mute"
+    reached = asyncio.Event()
+
+    async def _change(*_args: Any, **_kwargs: Any) -> None:
+        player.state.powered, player.state.volume_muted = True, False
+        if reached.is_set():
+            return
+        reached.set()
+        if fails:
+            raise PlayerCommandFailed("not reached")
+        await asyncio.Event().wait()
+
+    power, mute = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(mass.players, "cmd_power", power)
+    monkeypatch.setattr(mass.players, "cmd_volume_mute", mute)
+    monkeypatch.setattr(mass.players, command, AsyncMock(side_effect=_change))
+    session = await start_session(controller)
+    session.measure()
+    await reached.wait()
+    if fails:
+        assert session._task is not None
+        await asyncio.wait([session._task])
+
+    await controller.cancel_session(session.session_id)
+
+    if command == "_handle_cmd_power":
+        power.assert_awaited_once_with(PLAYER_ID, False)
+    else:
+        cast("AsyncMock", mass.players.cmd_volume_mute).assert_awaited_with(PLAYER_ID, True)
+
+
+async def test_player_grouped_after_it_was_switched_on_stays_on(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching the player off would take it out of the group it joined."""
+    player.state.powered = False
+    power = AsyncMock()
+    monkeypatch.setattr(mass.players, "cmd_power", power)
+    monkeypatch.setattr(mass.players, "_handle_cmd_power", AsyncMock())
+    session = await start_session(controller)
+    await measure_step(session)
+    player.state.active_group = "group-1"
+
+    await controller.cancel_session(session.session_id)
+
+    power.assert_not_awaited()
+
+
 async def test_player_that_refuses_its_volume_is_still_muted_and_switched_off(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
