@@ -2015,6 +2015,7 @@ async def test_real_engine_session_corrects_a_simulated_room(
         "get_player",
         lambda player_id, *_args, **_kwargs: player if player_id == PLAYER_ID else None,
     )
+    monkeypatch.setattr(mass.players, "get_fresh_start_protocol", lambda _player: None)
     monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock())
     monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock())
     monkeypatch.setattr(mass.players, "get_active_queue", lambda _player: None)
