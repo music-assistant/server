@@ -457,8 +457,7 @@ async def _compose(
             _player_id(sendspin, RIGHT): SpeakerChannel.FRONT_RIGHT,
         },
     )
-    set_protocol = _set_of(sendspin, player)
-    await _wait_for(lambda: {LEFT, RIGHT} <= _group_client_ids(set_protocol))
+    await _combined(mass, _set_of(sendspin, player), {LEFT, RIGHT})
     return player, left, right
 
 
@@ -489,9 +488,22 @@ async def _compose_with_subwoofer(
         "Kitchen",
         {_player_id(sendspin, client_id): channel for client_id, channel in channels.items()},
     )
-    set_protocol = _set_of(sendspin, player)
-    await _wait_for(lambda: set(channels) <= _group_client_ids(set_protocol))
+    await _combined(mass, _set_of(sendspin, player), set(channels))
     return player
+
+
+async def _combined(
+    mass: MusicAssistant, set_protocol: SendspinMultiChannelPlayer, client_ids: set[str]
+) -> None:
+    """
+    Wait until the speakers of a new set play in its group, with no restart left waiting.
+
+    :param set_protocol: The protocol of the set.
+    :param client_ids: The client ids of its speakers.
+    """
+    await _wait_for(lambda: client_ids <= _group_client_ids(set_protocol))
+    # the speakers that joined one by one ask for a restart, which a test would take for its own
+    mass.cancel_timer(f"sendspin_mc_channels_{set_protocol.protocol_id}")
 
 
 def _stored_group(
@@ -1031,9 +1043,9 @@ async def test_a_speaker_that_is_away_leaves_every_channel_to_the_other(
     a speaker that is back takes the volume of the set.
     """
     sendspin = _sendspin(mass)
+    player, _, right = await _compose(mass, sendspin)
     restart = AsyncMock()
     monkeypatch.setattr(mass.players, "on_player_dsp_change", restart)
-    player, _, right = await _compose(mass, sendspin)
     set_protocol = _set_of(sendspin, player)
     session = set_protocol.playback_session
     assert sendspin.speaker_output(LEFT) == (
@@ -1169,9 +1181,9 @@ async def test_a_channel_set_on_a_speaker_swaps_with_the_speaker_that_had_it(
 ) -> None:
     """Giving a speaker the channel of the other speaker swaps their channels."""
     sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
     restart = AsyncMock()
     monkeypatch.setattr(mass.players, "on_player_dsp_change", restart)
-    player, _, _ = await _compose(mass, sendspin)
 
     await mass.config.save_player_config(
         player.player_id, {"speaker_1_channel_setting": "front_right"}
@@ -1793,9 +1805,9 @@ async def test_a_speaker_that_becomes_unavailable_is_away_until_the_next_playbac
     again or when the set changes group, and comes back when the next playback session starts.
     """
     sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
     restart = AsyncMock()
     monkeypatch.setattr(mass.players, "on_player_dsp_change", restart)
-    player, _, _ = await _compose(mass, sendspin)
     set_protocol = _set_of(sendspin, player)
     set_id = set_protocol.protocol_id
     left_client = sendspin.server_api.get_client(LEFT)
@@ -2678,9 +2690,9 @@ async def test_a_set_with_a_subwoofer_plays_on_while_a_speaker_is_away(
     stream again as the speaker goes and as it comes back.
     """
     sendspin = _sendspin(mass)
+    player = await _compose_with_subwoofer(mass, sendspin)
     restart = AsyncMock()
     monkeypatch.setattr(mass.players, "on_player_dsp_change", restart)
-    player = await _compose_with_subwoofer(mass, sendspin)
     set_protocol = _set_of(sendspin, player)
     set_id = set_protocol.protocol_id
 
