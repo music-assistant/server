@@ -14,6 +14,7 @@ import music_assistant
 from music_assistant.constants import CONF_OUTPUT_CHANNELS, CONF_STEREO_SOURCES
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol
+from tests.controllers.streams.multi_channel_rig import add_demo_players, wait_for_queue
 
 from .helpers import attach_on_config
 
@@ -111,14 +112,41 @@ async def test_the_setting_stays_while_a_stored_layout_does(
     assert entries[CONF_STEREO_SOURCES].advanced
 
 
+async def test_a_saved_choice_survives_a_save_of_another_setting(mass: MusicAssistant) -> None:
+    """The choice of a player that lists stereo only, with a stored 5.1, stays through a save."""
+    await add_demo_players(mass, 1)
+    protocol = await wait_for_queue(mass, "demo_0")
+    assert protocol.player is not None
+    player_id = protocol.player.player_id
+    assert all(playable.channels == (2,) for playable in protocol.playable_formats)
+    mass.config.set_protocol_value("demo_0", CONF_OUTPUT_CHANNELS, "5.1")
+    await mass.config.save_player_config(player_id, {CONF_STEREO_SOURCES: "upmix"})
+
+    await mass.config.save_player_config(player_id, {"demo_player_setting": "another value"})
+
+    assert (mass.config.get_protocol_record("demo_0") or {})["values"][CONF_STEREO_SOURCES] == (
+        "upmix"
+    )
+    config = await mass.config.get_player_config(player_id)
+    assert config.get_value(CONF_STEREO_SOURCES) == "upmix"
+
+
 @pytest.mark.parametrize(
     ("output_channels", "usable"),
-    [("stereo", False), ("5.1", True), ("7.1", True)],
+    [
+        ("stereo", False),
+        ("5.1", True),
+        ("7.1", True),
+        # one value only can be named, so it is usable here too, where it does nothing
+        ("left", True),
+        ("right", True),
+        ("mono", True),
+    ],
 )
-async def test_the_setting_is_usable_with_a_surround_layout(
+async def test_the_setting_is_usable_unless_the_output_is_stereo(
     mass_minimal: MusicAssistant, output_channels: str, usable: bool
 ) -> None:
-    """The choice can be made while the output channel mode is 5.1 or 7.1."""
+    """The choice can be made unless the output channel mode is stereo."""
     _, entries = await _entries(mass_minimal, _formats(2, 6, 8))
     output_entry = replace(entries[CONF_OUTPUT_CHANNELS], value=output_channels)
 

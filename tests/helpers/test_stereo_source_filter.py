@@ -131,12 +131,14 @@ def test_the_upmix_plays_a_mono_source_on_the_centre(output_channels: int) -> No
 def test_the_placement_lines_up_with_its_source(
     stereo_sources: str, output_channels: int, sample_rate: int
 ) -> None:
-    """An impulse comes out at its own sample and the audio keeps its length, at every rate."""
-    # an odd length, and the impulse well inside the first window of the upmix
+    """Impulses in the first window and the last frame come out at their own sample."""
+    # an odd length, one impulse well inside the first window of the upmix and one in the
+    # last frame, which only a tail of the source itself carries
     length = sample_rate + 1234
-    position = 1000
+    half = length // 2
     source = np.zeros((length, 2), dtype="<f4")
-    source[position] = 0.5
+    source[1000] = 0.5
+    source[length - 1] = 0.5
 
     placed = _frames(
         _place(stereo_sources, source.tobytes(), 2, output_channels, sample_rate),
@@ -144,10 +146,12 @@ def test_the_placement_lines_up_with_its_source(
     )
 
     assert len(placed) == length
-    peaks = np.abs(placed).argmax(axis=0)
-    assert peaks[0] == peaks[1] == position
-    if stereo_sources == "upmix":
-        assert peaks[CENTRE] == position
+    channels = [0, 1, CENTRE] if stereo_sources == "upmix" else [0, 1]
+    for channel in channels:
+        played = np.abs(placed[:, channel])
+        assert played[:half].argmax() == 1000, channel
+        assert played[half:].argmax() == length - 1 - half, channel
+        assert played[length - 1] > 0.1, (channel, played[length - 1])
 
 
 @pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])

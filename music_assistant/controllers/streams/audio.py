@@ -1908,12 +1908,9 @@ class StreamsAudio:
 
         :param queue_item: The queue item, which plays on the player of its queue.
         """
-        player = self.mass.players.get_player(
+        protocol = self._get_next_play_protocol(
             self.mass.player_queues.player_id_for(queue_item.queue_id)
         )
-        # the output a play request picks, so that audio prepared ahead of a start is in the
-        # layout the start plays
-        protocol = self.mass.players.get_next_play_protocol(player) if player is not None else None
         if protocol is None:
             return 2
         return self.stream_channel_count(
@@ -6065,15 +6062,24 @@ class StreamsAudio:
         :param input_channels: Channel count of the audio being read.
         :param output_channels: Channel count of the stream being opened.
         """
-        if input_channels > 2 or output_channels <= 2 or player_id is None:
+        if input_channels > 2 or output_channels <= 2:
             return None
-        player = self.mass.players.get_player(player_id)
-        protocol = player.resolve_output_protocol() if player is not None else None
-        if protocol is None:
+        if (protocol := self._get_next_play_protocol(player_id)) is None:
             return None
         return get_ffmpeg_stereo_source_filter(
             self.get_stereo_sources(protocol), input_channels, output_channels
         )
+
+    def _get_next_play_protocol(self, player_id: str | None) -> PlayerProtocol | None:
+        """
+        Return the protocol a player renders through when it plays now, or None.
+
+        :param player_id: The player of the queue or the source.
+        """
+        player = self.mass.players.get_player(player_id) if player_id else None
+        # the output a play request picks, so that audio prepared ahead of a start is in the
+        # layout the start plays
+        return self.mass.players.get_next_play_protocol(player) if player is not None else None
 
     def _get_rendering_protocol_value(
         self, player: PlayerProtocol | None, protocol_id: str, key: str, default: str
