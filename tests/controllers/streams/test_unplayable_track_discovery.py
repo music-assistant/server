@@ -228,6 +228,8 @@ async def test_an_unplayable_track_plays_from_a_copy_the_strict_match_found() ->
     search = mass.music.tracks.match_provider.await_args
     assert search.args[1] is spotify
     assert search.kwargs["strict"] is True
+    # any copy will do, so the search stops at the first match
+    assert search.kwargs["first_match_only"] is True
 
 
 async def test_a_track_whose_source_is_unreachable_is_not_searched() -> None:

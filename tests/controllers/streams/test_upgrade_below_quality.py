@@ -212,6 +212,8 @@ async def test_a_copy_below_the_upgrade_quality_plays_a_better_match() -> None:
     # strictness is what prevents ever playing the wrong track
     assert mass.music.tracks.match_provider.await_args.args[1] is tidal
     assert mass.music.tracks.match_provider.await_args.kwargs["strict"] is True
+    # a better copy may follow a lower quality match, so every match is kept
+    assert mass.music.tracks.match_provider.await_args.kwargs["first_match_only"] is False
     # stored for the next plays, without merging another library item into this one
     await asyncio.sleep(0)
     mass.music.tracks.add_unclaimed_provider_mappings.assert_awaited_once_with(LIBRARY_ID, [match])
