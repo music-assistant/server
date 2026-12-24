@@ -597,7 +597,8 @@ class WebRTCGateway:
         Handle an HTTP proxy request from a remote client.
 
         :param channel: Data channel the request arrived on, and the response is sent back on.
-        :param request_data: The decoded ``http-proxy-request`` message.
+        :param request_data: The decoded ``http-proxy-request`` message. Its optional ``body``
+            is base64-encoded; one that does not decode is answered with a 400.
         :param send_lock: Send lock of the dedicated http proxy channel, which answers with a
             JSON header plus a raw binary body. Omitted for clients that proxy over the API
             channel, which get the whole response hex-encoded in one JSON message instead.
@@ -606,6 +607,21 @@ class WebRTCGateway:
         method = request_data.get("method", "GET")
         path = request_data.get("path", "/")
         headers = request_data.get("headers", {})
+        encoded_body = request_data.get("body")
+        try:
+            request_body = (
+                base64.b64decode(encoded_body, validate=True) if encoded_body is not None else None
+            )
+        except TypeError, ValueError:
+            await self._send_http_proxy_response(
+                channel,
+                request_id,
+                400,
+                {"Content-Type": "text/plain"},
+                b"Request body is not valid base64",
+                send_lock,
+            )
+            return
 
         # Build local HTTP URL from the WebSocket URL.
         # Handle both ws:// and wss:// schemes.
@@ -635,6 +651,7 @@ class WebRTCGateway:
                     method,
                     local_http_url,
                     headers=forwarded_headers,
+                    data=request_body,
                     ssl=False,
                     allow_redirects=False,
                     timeout=HTTP_PROXY_FETCH_TIMEOUT,

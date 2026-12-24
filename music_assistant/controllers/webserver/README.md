@@ -387,6 +387,15 @@ does not recognise becomes the API channel (the frontend labels it `ma-api`) and
 would replace the live bridge and break the session. The API channel shares its lifetime with
 the session: when it or its local WebSocket closes, the whole session is torn down.
 
+A client sends a proxied request as one JSON message: `type` (`http-proxy-request`), `id`,
+`method`, `path`, `headers` and an optional `body`, base64-encoded. The gateway decodes the body
+and sends it with the local request; a body that does not decode is answered with a 400. Older
+gateways drop the body, so a client sends one only to a server at `API_SCHEMA_VERSION >= 138`.
+A request is never split: on `http_proxy` the gateway ignores `__chunk__` frames, and on `ma-api`
+a reassembled message goes to the local API, not to the proxy. So the whole request, its base64
+body included, has to fit in one message of the channel's `max_message_size` (below), and a
+client refuses a larger body before it sends it; the frontend keeps a relayed body under 64 KiB.
+
 Proxied HTTP requests are answered on the channel they arrived on. That is what keeps older
 clients working: they send `http-proxy-request` over `ma-api` and get the response back there,
 so the gateway needs no version negotiation of its own.
