@@ -1673,7 +1673,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             raise UnsupportedFeaturedException(
                 f"Library sync is not supported for {media_type} on {self.instance_id}"
             )
-        return TaskSchedule.hourly(every=12)
+        # a streaming service is asked daily to keep its requests down
+        return TaskSchedule.hourly(every=24 if self.is_streaming_provider else 12)
 
     def library_sync_deletions_enabled(self) -> bool:
         """Return if Library sync deletions is enabled for this provider."""
