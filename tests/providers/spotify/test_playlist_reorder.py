@@ -19,6 +19,7 @@ def _make_provider(total: int = 10) -> SpotifyProvider:
     provider = object.__new__(SpotifyProvider)
     provider.logger = MagicMock()
     provider._put_data = AsyncMock()  # type: ignore[method-assign]
+    provider.forget_playlist_tracks = AsyncMock()  # type: ignore[method-assign]
     provider._get_data = AsyncMock(return_value={"total": total})  # type: ignore[method-assign]
     tracks = [MagicMock(position=i) for i in range(1, total + 1)]
     provider.get_playlist_tracks = AsyncMock(  # type: ignore[method-assign]

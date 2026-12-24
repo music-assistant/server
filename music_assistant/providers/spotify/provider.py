@@ -1095,8 +1095,15 @@ class SpotifyProvider(MusicProvider):
         track_uris = []
         for pos in positions_to_remove:
             uri = f"playlists/{prov_playlist_id}/items"
+            # With a market Spotify replaces a track that is unavailable there by a playable
+            # copy, and silently ignores a removal that names the copy.
             spotify_result = await self._get_data(
-                uri, limit=1, offset=pos - 1, additional_types=PLAYLIST_ITEM_TYPES
+                uri,
+                limit=1,
+                offset=pos - 1,
+                additional_types=PLAYLIST_ITEM_TYPES,
+                market=None,
+                country=None,
             )
             for item in spotify_result["items"]:
                 item_data = item and (item.get("item") or item.get("track"))
@@ -1106,6 +1113,15 @@ class SpotifyProvider(MusicProvider):
                 track_uris.append({"uri": f"spotify:{item_type}:{item_data['id']}"})
         data = {"items": track_uris}
         await self._delete_data(f"playlists/{prov_playlist_id}/items", data=data)
+
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop the kept pages of a playlist, so the next read fetches them anew."""
+        # Spotify still hands out the old snapshot id up to a minute after an edit, so that id
+        # does not tell that the pages kept under it are outdated
+        await self.mass.cache.delete_prefix(
+            f"playlists/{prov_playlist_id}/items.", provider=self.instance_id
+        )
+        await super().forget_playlist_tracks(prov_playlist_id)
 
     async def move_playlist_track(
         self, prov_playlist_id: str, from_position: int, to_position: int
@@ -2202,6 +2218,7 @@ class SpotifyProvider(MusicProvider):
                 raise
             msg = f"Spotify refused to move tracks of playlist {prov_playlist_id}"
             raise InvalidDataError(msg) from err
+        await self.forget_playlist_tracks(prov_playlist_id)
 
     async def _request_on_session[T](
         self, use_global_session: bool, request: Callable[[SpotifySession], Awaitable[T]]
