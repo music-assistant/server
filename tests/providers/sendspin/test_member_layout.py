@@ -7,7 +7,8 @@ from unittest.mock import MagicMock
 
 import pytest
 from aiosendspin.models import AudioCodec
-from aiosendspin.models.player import SupportedAudioFormat
+from aiosendspin.models.core import ClientStatePayload
+from aiosendspin.models.player import PlayerStatePayload, SupportedAudioFormat
 from music_assistant_models.enums import ContentType
 
 from music_assistant.constants import PlaybackMethod
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
 PCM_8CH = SupportedAudioFormat(codec=AudioCodec.PCM, channels=8, sample_rate=48000, bit_depth=16)
 # a client that plays stereo, 5.1 and 7.1 in FLAC, and stereo in Opus
 LAYOUT_CLIENT = [FLAC_48K, FLAC_96K, _flac(6), _flac(6, 96000), _flac(8), OPUS_48K]
+# a client that lists its 5.1 format first
+SIX_FIRST = [_flac(6), FLAC_48K, OPUS_48K]
 
 
 @pytest.fixture(autouse=True)
@@ -224,3 +227,58 @@ def test_a_silent_client_has_no_say_in_what_is_pulled(monkeypatch: pytest.Monkey
     provider.is_silent_client.side_effect = lambda client_id: client_id == "display"
 
     assert leader.pull_channel_count(None) == 6
+
+
+@pytest.mark.parametrize("session_rate", [None, 44100, 48000, 96000])
+@pytest.mark.parametrize(
+    ("formats", "output_channels", "channels"),
+    [(LAYOUT_CLIENT, "5.1", 6), (LAYOUT_CLIENT, "7.1", 8), (SIX_FIRST, "5.1", 6)],
+)
+async def test_a_client_with_a_layout_is_always_set_to_a_format_of_it(
+    formats: list[SupportedAudioFormat],
+    output_channels: str,
+    channels: int,
+    session_rate: int | None,
+) -> None:
+    """The format of a client with a layout is set, also where it would pick that format itself."""
+    player, role = _member(formats, output_channels)
+    player._session_sample_rate = session_rate
+
+    await player._apply_preferred_format()
+
+    assert role._state().preferred_format_override is not None
+    assert role.preferred_format is not None
+    assert role.preferred_format.channels == channels
+    assert role.preferred_codec == AudioCodec.FLAC
+    listed_rates = {fmt.sample_rate for fmt in formats if fmt.channels == channels}
+    assert role.preferred_format.sample_rate == (
+        session_rate if session_rate in listed_rates else 48000
+    )
+
+
+async def test_a_format_the_client_asks_for_does_not_replace_its_layout() -> None:
+    """A client set to 5.1 that asks for stereo itself keeps the format its audio is made in."""
+    player, role = _member(SIX_FIRST, "5.1")
+    await player._apply_preferred_format()
+
+    role.on_initial_client_state(ClientStatePayload(player=PlayerStatePayload(format=FLAC_48K)))
+    await player._apply_preferred_format()
+
+    assert role.preferred_format is not None
+    assert role.preferred_format.channels == player.layout_channel_count() == 6
+
+
+@pytest.mark.parametrize("session_rate", [None, 44100, 48000, 96000])
+@pytest.mark.parametrize("formats", [SIX_FIRST, LAYOUT_CLIENT, ALL_CODECS])
+@pytest.mark.parametrize("output_channels", ["stereo", "left"])
+async def test_a_client_without_a_layout_is_set_as_it_was(
+    formats: list[SupportedAudioFormat], output_channels: str, session_rate: int | None
+) -> None:
+    """A client that asks for no layout gets the format call it got without layouts."""
+    player, role = _member(formats, output_channels)
+    player._session_sample_rate = session_rate
+    role.set_preferred_format = MagicMock()  # type: ignore[method-assign]
+
+    await player._apply_preferred_format()
+
+    role.set_preferred_format.assert_called_once_with(*player._session_format(role, session_rate))

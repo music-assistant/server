@@ -1990,7 +1990,9 @@ class SendspinPlayer(SendspinBasePlayer):
         pcm_format = await self.mass.streams.audio.select_flow_pcm_format(
             self, start_streamdetails=start_streamdetails
         )
-        return self._played_session_format(player_role, pcm_format.sample_rate)
+        return self._played_session_format(
+            player_role, pcm_format.sample_rate, self.layout_channel_count()
+        )
 
     async def on_group_content_takeover(self) -> object:
         """Clear the protocol snapshot before a new content owner joins."""
@@ -2916,6 +2918,15 @@ class SendspinPlayer(SendspinBasePlayer):
         player_role = self._player_role
         if player_role is None:
             return
+        if (channels := self.layout_channel_count()) is not None and (
+            # never left to the client: a format it asks for itself must not replace the
+            # layout its audio is made in
+            layout_format := self._played_session_format(
+                player_role, self._session_sample_rate, channels
+            )
+        ):
+            player_role.set_preferred_format(*layout_format)
+            return
         player_role.set_preferred_format(
             *self._session_format(player_role, self._session_sample_rate)
         )
@@ -2923,14 +2934,14 @@ class SendspinPlayer(SendspinBasePlayer):
     def _played_session_format(
         self,
         player_role: PlayerRoleProtocol,
-        session_sample_rate: int,
+        session_sample_rate: int | None,
         channels: int | None = None,
     ) -> tuple[SendspinAudioFormat, AudioCodec] | None:
         """
         Return the format and codec a client plays in a session at a sample rate.
 
         :param player_role: The player role of the client.
-        :param session_sample_rate: The sample rate of the session.
+        :param session_sample_rate: The sample rate of the session, None for none.
         :param channels: The number of channels the client must be streamed in, None for any.
         :return: The format and codec, or None for a client that lists no format.
         """
