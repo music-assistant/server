@@ -1970,7 +1970,7 @@ def _migrate_library_sync_schedule(data: dict[str, Any]) -> bool:
         if (
             not isinstance(provider_cfg, dict)
             or provider_cfg.get("type") != ProviderType.MUSIC.value
-            # Apple Music had a move of its own, which keeps a 12 hour schedule picked afterwards
+            # its own migration already moved the former default, so 12 hours is a user's choice
             or provider_cfg.get("domain") == "apple_music"
         ):
             continue
