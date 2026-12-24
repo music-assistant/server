@@ -5,8 +5,10 @@ import logging
 import time
 from collections.abc import AsyncIterator, Coroutine, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.timeline_clock import TimelineClock
@@ -19,9 +21,6 @@ from music_assistant.providers.airplay.ptp_daemon import (
     PtpDaemon,
     _Hold,
 )
-
-if TYPE_CHECKING:
-    import pytest
 
 MODULE = "music_assistant.providers.airplay.ptp_daemon"
 
@@ -62,7 +61,7 @@ def _daemon(source_ip: str | None = None) -> PtpDaemon:
 
 
 def _live_process() -> MagicMock:
-    """Build a process mock that remains alive until its wait task is cancelled."""
+    """Build a process mock that remains alive until :func:`_crash` ends it."""
     process = MagicMock()
     process.closed = False
     process.returncode = None
@@ -75,13 +74,20 @@ def _live_process() -> MagicMock:
         yield
 
     process.iter_stderr = _no_lines
+    process.exited = asyncio.Event()
 
-    async def _wait_forever() -> int:
-        await asyncio.Event().wait()
-        return 0
+    async def _wait_for_exit() -> int:
+        await process.exited.wait()
+        return int(process.returncode)
 
-    process.wait = AsyncMock(side_effect=_wait_forever)
+    process.wait = AsyncMock(side_effect=_wait_for_exit)
     return process
+
+
+def _crash(process: MagicMock) -> None:
+    """Let a process of :func:`_live_process` exit by itself."""
+    process.returncode = 1
+    process.exited.set()
 
 
 @contextmanager
@@ -117,6 +123,12 @@ def _eager_tasks(daemon: PtpDaemon) -> list[asyncio.Task[None]]:
 
     _mass_of(daemon).create_task.side_effect = _create_task
     return tasks
+
+
+async def _settled(daemon: PtpDaemon) -> None:
+    """Wait until every start and stop asked for so far is done."""
+    async with daemon._lock:
+        pass
 
 
 # --- spawning ----------------------------------------------------------------------
@@ -204,6 +216,35 @@ async def test_first_holder_starts_the_daemon_and_the_last_stops_it() -> None:
     assert running_after_first
     assert not daemon.running
     process.close.assert_awaited_once()
+
+
+async def test_last_release_ends_the_output_reader() -> None:
+    """Nothing reads the output of the daemon any more once the last release returns."""
+    daemon = _daemon()
+    process = _live_process()
+    reader_ended = False
+
+    async def _read(_size: int) -> bytes:
+        nonlocal reader_ended
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            reader_ended = True
+        return b""
+
+    process.read = _read
+    _eager_tasks(daemon)
+    with _spawn(process):
+        await daemon.acquire("airplay", daemon.logger)
+    reader = daemon._stdout_task
+    assert reader is not None
+    assert not reader.done()
+
+    await daemon.release("airplay")
+
+    assert reader_ended
+    assert reader.cancelled()
 
 
 async def test_release_of_an_unknown_holder_keeps_the_daemon() -> None:
@@ -329,8 +370,7 @@ async def test_new_timeline_rate_keeps_nqptp_compatibility() -> None:
 
     with _spawn() as process_cls:
         clock.set_rate(857_000)
-        assert daemon._restart_task is not None
-        await daemon._restart_task
+        await _settled(daemon)
 
     assert "--nqptp-compat" in process_cls.call_args.args[0]
 
@@ -487,6 +527,72 @@ async def test_crash_restarts_once_with_the_same_mode() -> None:
     restart.assert_awaited_once()
 
 
+@pytest.mark.parametrize("meanwhile", ["last release", "new holder"])
+async def test_a_restart_after_a_crash_leaves_one_daemon_per_need(meanwhile: str) -> None:
+    """A holder that comes or goes during the restart gets one daemon, or leaves none behind."""
+    daemon = _daemon()
+    _eager_tasks(daemon)
+    crashed = _live_process()
+    with _spawn(crashed):
+        await daemon.acquire("airplay", daemon.logger)
+    daemon._started -= 60
+    binary_found = asyncio.Event()
+
+    async def _find_binary() -> str:
+        await binary_found.wait()
+        return "/bin/cliairplay"
+
+    spawned = [_live_process(), _live_process()]
+    with _spawn(*spawned), patch(f"{MODULE}.get_cli_binary", _find_binary):
+        _crash(crashed)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        change = asyncio.create_task(
+            daemon.release("airplay")
+            if meanwhile == "last release"
+            else daemon.acquire("airplay_receiver", daemon.logger)
+        )
+        await asyncio.sleep(0)
+        binary_found.set()
+        await change
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    left = [p for p in spawned if p.start.await_count and not p.close.await_count]
+    assert len(left) == (1 if meanwhile == "new holder" else 0)
+    assert daemon.running is (meanwhile == "new holder")
+
+
+async def test_a_crash_during_an_acquire_is_replaced_once() -> None:
+    """The holder that finds the daemon gone starts the new one, and nobody else does."""
+    daemon = _daemon()
+    _eager_tasks(daemon)
+    crashed = _live_process()
+    with _spawn(crashed):
+        await daemon.acquire("airplay", daemon.logger)
+    daemon._started -= 60
+    help_read = asyncio.Event()
+
+    async def _read_help(*_args: str, **_kwargs: int) -> tuple[int, bytes]:
+        await help_read.wait()
+        return 0, b"--nqptp-compat"
+
+    with _spawn() as process_cls, patch(f"{MODULE}.check_output", _read_help):
+        acquire = asyncio.create_task(
+            daemon.acquire("airplay_receiver", daemon.logger, nqptp_compat=True)
+        )
+        await asyncio.sleep(0)
+        _crash(crashed)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        help_read.set()
+        await acquire
+        await _settled(daemon)
+
+    assert process_cls.call_count == 1
+    assert daemon.running
+
+
 async def test_bind_failure_degrades_without_restart() -> None:
     """A privileged-port bind failure leaves streams on NTP timing, without a restart."""
     daemon = _daemon()
@@ -526,9 +632,8 @@ async def test_new_timeline_rate_restarts_the_running_daemon() -> None:
     with _spawn() as process_cls:
         clock.set_rate(857_000)
         # no stream may attach to the daemon on its way out
-        assert not daemon._ready.is_set()
-        assert daemon._restart_task is not None
-        await daemon._restart_task
+        assert not daemon.ready
+        await _settled(daemon)
 
     old.close.assert_awaited_once()
     args = process_cls.call_args.args[0]
@@ -541,7 +646,7 @@ async def test_new_timeline_rate_leaves_a_stopped_daemon_alone() -> None:
     daemon = _daemon()
 
     with patch.object(daemon, "_start", new_callable=AsyncMock) as start:
-        await daemon._restart()
+        await daemon._follow_timeline()
 
     start.assert_not_awaited()
 
@@ -557,22 +662,6 @@ async def test_a_holder_running_a_stream_holds_the_rate_back() -> None:
     assert clock.rate_pinned
 
 
-async def test_restart_stops_at_release() -> None:
-    """A restart that the last release overtakes leaves no daemon behind."""
-    daemon = _daemon()
-    daemon._process = process = _live_process()
-
-    async def _close() -> None:
-        daemon._stop_requested = True
-
-    process.close = AsyncMock(side_effect=_close)
-
-    with patch.object(daemon, "_start", new_callable=AsyncMock) as start:
-        await daemon._restart()
-
-    start.assert_not_awaited()
-
-
 async def test_release_waits_for_a_running_restart() -> None:
     """The last release returns only once a restart in flight is done, so no daemon outlives it."""
     daemon = _daemon()
@@ -582,8 +671,9 @@ async def test_release_waits_for_a_running_restart() -> None:
     release_close = asyncio.Event()
     _process_of(daemon).close = AsyncMock(side_effect=release_close.wait)
     _eager_tasks(daemon)
+    replacement = _live_process()
 
-    with patch.object(daemon, "_start", new_callable=AsyncMock) as start:
+    with _spawn(replacement):
         # the restart runs up to closing the old daemon
         clock.set_rate(857_000)
         release = asyncio.create_task(daemon.release("airplay"))
@@ -593,7 +683,7 @@ async def test_release_waits_for_a_running_restart() -> None:
         await release
 
     assert not released_early
-    start.assert_not_awaited()
+    replacement.close.assert_awaited_once()
     assert not daemon.running
 
 
@@ -607,9 +697,11 @@ async def test_daemon_spawned_on_an_old_rate_starts_over() -> None:
         clock.set_rate(857_000)
 
     first.start = AsyncMock(side_effect=_keeper_applies_a_rate)
+    _eager_tasks(daemon)
 
     with _spawn(first, second) as process_cls:
-        await daemon._start()
+        await daemon.acquire("airplay", daemon.logger)
+        await _settled(daemon)
 
     first_args, second_args = (call.args[0] for call in process_cls.call_args_list)
     assert first_args[first_args.index("--clock-rate-ppb") + 1] == "0"
@@ -618,22 +710,42 @@ async def test_daemon_spawned_on_an_old_rate_starts_over() -> None:
     assert daemon._process is second
 
 
+async def test_daemon_spawned_on_the_new_rate_is_kept() -> None:
+    """A new rate just before the daemon spawns is one it already runs on."""
+    daemon = _daemon()
+    clock: TimelineClock = daemon.mass.timeline_clock
+    _eager_tasks(daemon)
+
+    async def _find_binary() -> str:
+        clock.set_rate(857_000)
+        return "/bin/cliairplay"
+
+    with _spawn() as process_cls, patch(f"{MODULE}.get_cli_binary", _find_binary):
+        await daemon.acquire("airplay", daemon.logger)
+        await _settled(daemon)
+
+    assert process_cls.call_count == 1
+    args = process_cls.call_args.args[0]
+    assert args[args.index("--clock-rate-ppb") + 1] == "857000"
+
+
 async def test_daemon_spawned_during_release_is_closed() -> None:
     """A daemon that the last release overtakes while it spawns is closed again."""
     daemon = _daemon()
     process = _live_process()
-
-    async def _holder_releases() -> None:
-        daemon._stop_requested = True
-
-    process.start = AsyncMock(side_effect=_holder_releases)
+    spawned = asyncio.Event()
+    process.start = AsyncMock(side_effect=spawned.wait)
 
     with _spawn(process):
-        await daemon._start()
+        acquire = asyncio.create_task(daemon.acquire("airplay", daemon.logger))
+        await asyncio.sleep(0)
+        release = asyncio.create_task(daemon.release("airplay"))
+        await asyncio.sleep(0)
+        spawned.set()
+        await asyncio.gather(acquire, release)
 
     process.close.assert_awaited_once()
-    assert daemon._process is None
-    _mass_of(daemon).create_task.assert_not_called()
+    assert not daemon.running
 
 
 # --- waiting for readiness ---------------------------------------------------------------

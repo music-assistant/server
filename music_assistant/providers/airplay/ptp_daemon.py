@@ -63,17 +63,17 @@ class PtpDaemon:
         self.mass = mass
         self.logger = logging.getLogger(__name__)
         self._holders: dict[str, _Hold] = {}
+        # held for every start and stop, so they never overlap
         self._lock = asyncio.Lock()
         self._process: AsyncProcess | None = None
         self._stdout_task: asyncio.Task[None] | None = None
         self._started: float = 0.0
         self._restarted = False
-        self._stop_requested = False
         self._unsub_timeline_rate: Callable[[], None] | None = None
-        self._restart_task: asyncio.Task[None] | None = None
         self._compat = False
         self._compat_blocked = False
-        # what the running daemon was started with: its interface and whether it traces
+        # what the running daemon was started with: its timeline, interface and whether it traces
+        self._clock_args: list[str] = []
         self._source_ip: str | None = None
         self._trace = False
         self._nqptp_active = False
@@ -250,7 +250,7 @@ class PtpDaemon:
 
     async def _start(self, nqptp_compat: bool = False) -> None:
         """
-        Spawn the daemon (cliairplay --ptp-daemon).
+        Spawn the daemon (cliairplay --ptp-daemon); call with the lock held.
 
         :param nqptp_compat: Let the daemon stand in for nqptp, to time a local shairport-sync.
         """
@@ -272,10 +272,8 @@ class PtpDaemon:
         if_arg = await self.mass.streams.get_source_ip()
         if if_arg:
             args += ["--if", if_arg]
-        # Read after the last await before the spawn. A new rate while the daemon spawns
-        # finds no daemon to restart, so the timeline is checked again once it runs.
-        clock_args = cli_clock_args(self.mass.timeline_clock)
-        args += clock_args
+        self._clock_args = cli_clock_args(self.mass.timeline_clock)
+        args += self._clock_args
         if trace := self._wants_trace():
             args += ["--debug", "10"]
         # The binding the daemon ends up with is the first thing needed when triaging
@@ -297,57 +295,36 @@ class PtpDaemon:
         self._compat = nqptp_compat
         self._source_ip = if_arg
         self._trace = trace
-        self._stop_requested = False
         self._reset_warn_budget()
         await daemon.start()
-        if self._stop_requested:
-            # the last holder released the daemon while it spawned
-            await daemon.close()
-            return
         self._process = daemon
         self._started = time.monotonic()
         daemon.attach_stderr_reader(self.mass.create_task(self._stderr_reader(daemon)))
         self._stdout_task = self.mass.create_task(self._stdout_reader(daemon))
         self.mass.create_task(self._monitor(daemon))
-        if cli_clock_args(self.mass.timeline_clock) != clock_args:
-            await self._restart()
 
     async def _stop(self) -> None:
-        """Terminate the daemon, and a restart of it in flight."""
-        self._stop_requested = True
-        if self._ready is not None:
-            self._ready.clear()
-        if (restart_task := self._restart_task) is not None:
-            # it stops at the flag, and closes a daemon it spawned meanwhile
-            await asyncio.wait([restart_task])
-        stdout_task = self._stdout_task
-        if stdout_task and not stdout_task.done():
-            stdout_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await stdout_task
-        if self._process and not self._process.closed:
-            await self._process.close()
-        self._process = None
-
-    def _on_timeline_rate_changed(self) -> None:
-        """Put the daemon on the new rate of the timeline."""
-        self._restart_task = self.mass.create_task(self._restart())
-
-    async def _restart(self) -> None:
-        """Restart a running daemon, so it runs on the current timeline."""
-        if (daemon := self._process) is None or self._stop_requested:
-            return
-        # Detached first, so its monitor takes this exit for a wanted one, and with
-        # readiness dropped, so no stream attaches to it on its way out.
-        self._process = None
-        if self._ready is not None:
-            self._ready.clear()
+        """Terminate the daemon; call with the lock held."""
+        # detached first, so its monitor takes this exit for a wanted one, and no stream
+        # attaches to it on its way out
+        daemon, self._process = self._process, None
         if (stdout_task := self._stdout_task) and not stdout_task.done():
             stdout_task.cancel()
             with suppress(asyncio.CancelledError):
                 await stdout_task
-        await daemon.close()
-        if not self._stop_requested:
+        if daemon and not daemon.closed:
+            await daemon.close()
+
+    def _on_timeline_rate_changed(self) -> None:
+        """Put the daemon on the new rate of the timeline."""
+        self.mass.create_task(self._follow_timeline())
+
+    async def _follow_timeline(self) -> None:
+        """Restart a daemon that runs on a rate the timeline no longer has."""
+        async with self._lock:
+            if not self.running or self._clock_args == cli_clock_args(self.mass.timeline_clock):
+                return
+            await self._stop()
             await self._start(self._compat)
 
     async def _stderr_reader(self, daemon: AsyncProcess) -> None:
@@ -446,46 +423,50 @@ class PtpDaemon:
     async def _monitor(self, daemon: AsyncProcess) -> None:
         """Watch the daemon process and restart it once if it crashes."""
         returncode = await daemon.wait()
-        if self._stop_requested or self._process is not daemon:
+        if self._process is not daemon:
             return
-        self._process = None
         # Crash detected: drop readiness immediately so a session starting during
         # the restart window degrades consistently instead of attaching to a dead
         # clock (a restart re-sets it once the new daemon reports ready).
         if self._ready is not None:
             self._ready.clear()
-        if self._compat and returncode == PTP_DAEMON_EXIT_NQPTP:
-            # A real nqptp holds UDP 9000: keep PTP for the sender, and let the
-            # receiver fall back to classic AirPlay.
-            self._compat_blocked = True
+        async with self._lock:
+            # the last holder may have released it since, or a new one replaced it
+            if self._process is not daemon:
+                return
+            self._process = None
+            if self._compat and returncode == PTP_DAEMON_EXIT_NQPTP:
+                # A real nqptp holds UDP 9000: keep PTP for the sender, and let the
+                # receiver fall back to classic AirPlay.
+                self._compat_blocked = True
+                self.logger.warning(
+                    "UDP port 9000 is taken (is nqptp running on this host?) - "
+                    "AirPlay 2 receiving is unavailable"
+                )
+                await self._start(False)
+                return
+            runtime = time.monotonic() - self._started
+            if runtime < 5:
+                # immediate exit: UDP 319/320 already taken or missing privileges
+                # (root or CAP_NET_BIND_SERVICE) - streams fall back to their
+                # in-process timing engine, so playback keeps working.
+                self.logger.warning(
+                    "PTP clock daemon could not start (exit code %s) - PTP timing is degraded. "
+                    "Multi-room sync of native AirPlay 2 players may drift; ensure UDP ports "
+                    "319/320 are free and run the server as root or grant cliairplay "
+                    "CAP_NET_BIND_SERVICE.",
+                    returncode,
+                )
+                return
+            if not self._restarted:
+                self._restarted = True
+                self.logger.warning(
+                    "PTP clock daemon stopped unexpectedly (exit code %s) - restarting", returncode
+                )
+                await self._start(self._compat)
+                return
             self.logger.warning(
-                "UDP port 9000 is taken (is nqptp running on this host?) - "
-                "AirPlay 2 receiving is unavailable"
-            )
-            await self._start(False)
-            return
-        runtime = time.monotonic() - self._started
-        if runtime < 5:
-            # immediate exit: UDP 319/320 already taken or missing privileges
-            # (root or CAP_NET_BIND_SERVICE) - streams fall back to their
-            # in-process timing engine, so playback keeps working.
-            self.logger.warning(
-                "PTP clock daemon could not start (exit code %s) - PTP timing is degraded. "
-                "Multi-room sync of native AirPlay 2 players may drift; ensure UDP ports "
-                "319/320 are free and run the server as root or grant cliairplay "
-                "CAP_NET_BIND_SERVICE.",
+                "PTP clock daemon stopped again (exit code %s) - giving up. "
+                "PTP timing is degraded until the provider is reloaded.",
                 returncode,
             )
-            return
-        if not self._restarted:
-            self._restarted = True
-            self.logger.warning(
-                "PTP clock daemon stopped unexpectedly (exit code %s) - restarting", returncode
-            )
-            await self._start(self._compat)
-            return
-        self.logger.warning(
-            "PTP clock daemon stopped again (exit code %s) - giving up. "
-            "PTP timing is degraded until the provider is reloaded.",
-            returncode,
-        )

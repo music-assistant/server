@@ -701,9 +701,11 @@ Native AirPlay 2 receivers that advertise `SupportsPTP` are timed via PTP
 grandmaster, so a server runs **one** `cliairplay --ptp-daemon`: the shared
 `PtpDaemon`. A provider that needs it acquires it at setup and releases it at
 unload. It runs while anyone holds it and is restarted once if it crashes, and
-also when a holder needs it on another network address. AirPlay 2-capable streams are started with `--ptp-shared` once the
-daemon reports it is serving, attaching them to its elected clock via shared
-memory. A sync group resolves that choice once and applies it to every member,
+also when a holder needs it on another network address. Every start and stop
+happens under one lock, so there is never a second daemon, nor one that nobody
+holds. AirPlay 2-capable streams are started with `--ptp-shared` once the daemon
+reports it is serving, attaching them to its elected clock via shared memory. A
+sync group resolves that choice once and applies it to every member,
 so a group never mixes members on the shared clock with members off it.
 
 Sendspin-bridged players hold the same line across their Sendspin group. Their
