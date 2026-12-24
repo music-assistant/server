@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 _SECOND_NS = 1_000_000_000
 
 
-async def _received_audio(timing: LiveTiming, _pcm_format: PcmFormat) -> AsyncGenerator[bytes]:
+async def _received_audio(
+    timing: LiveTiming, _pcm_format: PcmFormat, _max_lead_ms: int | None
+) -> AsyncGenerator[bytes]:
     timing.add_audio(100, 10 * _SECOND_NS)
     yield b"\x00" * 400
 

@@ -93,8 +93,9 @@ MAX_AUDIO_LEAD_MS = 1700
 # how long before it is due shairport-sync hands its audio over, for MA and the players to
 # play it on time
 AUDIO_LEAD_MS = 1500
-# leaves a lead of 1 s
-MAX_LIP_SYNC_CORRECTION_MS = 700
+# the same for a player that plays the audio as it arrives, whatever the lip sync correction
+AS_IT_ARRIVES_LEAD_MS = 1000
+MAX_LIP_SYNC_CORRECTION_MS = MAX_AUDIO_LEAD_MS - AS_IT_ARRIVES_LEAD_MS
 
 # milliseconds to wait for a device on the network that already uses a name
 MDNS_NAME_LOOKUP_TIMEOUT = 1000
@@ -177,6 +178,8 @@ class _ReceiverDaemon:
     audio_reader: BlockAudioReader | None = None
     # codec of the audio the client sends, for display
     source_codec: ContentType = ContentType.ALAC
+    # whether the player that streams the audio plays it at its play times
+    follows_play_times: bool = False
     # the stream reading the audio and the play times of what it read
     audio_stream: tuple[StreamDetails, LiveTiming] | None = None
     runner_error_count: int = 0
@@ -479,6 +482,10 @@ class AirPlayReceiverProvider(PluginProvider):
         # tell whether it is the live teardown or a stale callback from a
         # superseded same-queue request.
         daemon.active_session_id = stream_session_id
+        protocol = self.mass.players.get_output_protocol(player_id)
+        daemon.follows_play_times = protocol is not None and protocol.follows_source_play_times
+        # the stream details of a source that plays on are from before its pause
+        self._update_shown_codec(daemon)
 
         # Update the active player
         daemon.active_player_id = active_player_id
@@ -778,8 +785,11 @@ class AirPlayReceiverProvider(PluginProvider):
                 await daemon.runner_task
             daemon.runner_task = None
 
-        # the runner withdraws the service when its process exits, but a stop that lands
-        # while the runner already closes the process cuts that teardown short
+        # the runner does this when its process exits, but a stop that lands while the
+        # runner already closes the process cuts that teardown short
+        if daemon.audio_reader:
+            await daemon.audio_reader.stop()
+            daemon.audio_reader = None
         await self._unpublish_mdns_service(daemon)
 
         # Reset the shairport process reference
@@ -1165,13 +1175,7 @@ class AirPlayReceiverProvider(PluginProvider):
 
         if "source_codec" in metadata:
             daemon.source_codec = ContentType.try_parse(metadata["source_codec"])
-            if daemon.in_use_by_player:
-                self.mass.players.audio_sources.update_codec(
-                    daemon.in_use_by_player,
-                    daemon.player_id,
-                    self.instance_id,
-                    daemon.source_codec,
-                )
+            self._update_shown_codec(daemon)
             return
 
         # Handle metadata start (new track starting)
@@ -1195,6 +1199,13 @@ class AirPlayReceiverProvider(PluginProvider):
                 daemon.player_id,
                 self.instance_id,
                 daemon.stream_metadata,
+            )
+
+    def _update_shown_codec(self, daemon: _ReceiverDaemon) -> None:
+        """Show the codec a receiver's client sends on the player that plays it, if any."""
+        if daemon.in_use_by_player:
+            self.mass.players.audio_sources.update_codec(
+                daemon.in_use_by_player, daemon.player_id, self.instance_id, daemon.source_codec
             )
 
     def _handle_play_state_change(self, daemon: _ReceiverDaemon, play_state: str) -> None:
@@ -1587,8 +1598,9 @@ class AirPlayReceiverProvider(PluginProvider):
         assert arriving is not None  # for type checking
         pcm_format = PcmFormat(arriving.sample_rate, arriving.channels, arriving.bit_depth)
         daemon.audio_stream = (streamdetails, timing)
+        max_lead_ms = None if daemon.follows_play_times else AS_IT_ARRIVES_LEAD_MS
         try:
-            async for chunk in daemon.audio_reader.iter_audio(timing, pcm_format):
+            async for chunk in daemon.audio_reader.iter_audio(timing, pcm_format, max_lead_ms):
                 yield chunk
         finally:
             if daemon.audio_stream and daemon.audio_stream[1] is timing:

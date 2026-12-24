@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
+from weakref import WeakKeyDictionary
 
 import ifaddr
 import pytest
@@ -40,7 +41,11 @@ from music_assistant.providers.airplay_receiver.metadata import MdnsService
 from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant_models.config_entries import ConfigValueType
+
+    from music_assistant.helpers.live_timing import LiveTiming
 from music_assistant.providers.airplay_receiver.provider import _ReceiverDaemon
 
 MODULE = "music_assistant.providers.airplay_receiver.provider"
@@ -782,7 +787,64 @@ async def test_codec_reported_during_a_stream_reaches_its_player() -> None:
     await prov.on_source_selected("p1", "p2", "p2", "session1")
     prov._on_metadata_update(daemon, {"source_codec": "AAC"})
 
-    update_codec.assert_called_once_with("p2", "p1", "airplay_receiver", ContentType.AAC)
+    update_codec.assert_called_with("p2", "p1", "airplay_receiver", ContentType.AAC)
+
+
+async def test_codec_changed_during_a_pause_reaches_the_player_on_resume() -> None:
+    """A source that plays on shows the codec the client switched to while it was paused."""
+    prov, mocks = _session_provider("p1", {"p1": "Kitchen"})
+    daemon = prov._daemons["p1"]
+    daemon.client_active = True
+    update_codec = mocks.mass.players.audio_sources.update_codec
+    prov._on_metadata_update(daemon, {"source_codec": "ALAC"})
+    await prov.on_source_selected("p1", "p1", "p1", "session1")
+    await prov.on_source_unselected("p1", "p1", "session1")
+    update_codec.reset_mock()
+
+    prov._on_metadata_update(daemon, {"source_codec": "AAC"})
+    update_codec.assert_not_called()
+    await prov.on_source_selected("p1", "p1", "p1", "session2")
+
+    update_codec.assert_called_once_with("p1", "p1", "airplay_receiver", ContentType.AAC)
+
+
+@pytest.mark.parametrize(
+    ("protocol", "max_lead_ms"),
+    [
+        pytest.param(MagicMock(follows_source_play_times=True), None, id="at-its-play-times"),
+        pytest.param(MagicMock(follows_source_play_times=False), 1000, id="as-it-arrives"),
+        pytest.param(None, 1000, id="unknown"),
+    ],
+)
+async def test_player_that_plays_audio_as_it_arrives_gets_it_at_a_fixed_lead(
+    protocol: MagicMock | None, max_lead_ms: int | None
+) -> None:
+    """Only a player that follows the play times gets the audio as early as it can."""
+    prov, mocks = _session_provider("p1", {"p1": "Kitchen"})
+    daemon = prov._daemons["p1"]
+    daemon.client_active = True
+    get_output_protocol = mocks.mass.players.get_output_protocol
+    get_output_protocol.return_value = protocol
+    pcm_format = PcmFormat(44100, 2, 16)
+    prov._stream_timings = WeakKeyDictionary()
+    leads: list[int | None] = []
+
+    async def _iter_audio(
+        _timing: LiveTiming, _pcm_format: PcmFormat, max_lead_ms: int | None
+    ) -> AsyncGenerator[bytes]:
+        leads.append(max_lead_ms)
+        yield b"audio"
+
+    daemon.audio_reader = MagicMock(
+        wait_for_format=AsyncMock(return_value=pcm_format), iter_audio=_iter_audio
+    )
+
+    await prov.on_source_selected("p1", "protocol1", "p1", "session1")
+    streamdetails = await prov.get_stream_details("p1", MediaType.AUDIO_SOURCE)
+    assert [chunk async for chunk in prov.get_audio_stream(streamdetails)] == [b"audio"]
+
+    get_output_protocol.assert_called_once_with("protocol1")
+    assert leads == [max_lead_ms]
 
 
 async def test_stream_opens_without_audio_in_the_usual_format() -> None:
@@ -1427,6 +1489,22 @@ async def test_stopping_a_receiver_withdraws_its_service(
 
     aiozc.async_unregister_service.assert_awaited_once()
     assert not daemon.mdns_infos
+
+
+async def test_stopping_a_receiver_stops_reading_its_audio(
+    mdns_receiver: tuple[AirPlayReceiverProvider, MagicMock, MagicMock],
+) -> None:
+    """A stop closes the audio pipe, also when it cuts the runner's own teardown short."""
+    prov, _, _ = mdns_receiver
+    daemon = prov._daemons["p1"]
+    audio_reader = daemon.audio_reader = MagicMock(stop=AsyncMock())
+    # a runner cancelled while closing its process never gets to the reader
+    daemon.runner_task = asyncio.ensure_future(asyncio.sleep(10))
+
+    await AirPlayReceiverProvider._stop_receiver(prov, daemon)
+
+    audio_reader.stop.assert_awaited_once()
+    assert daemon.audio_reader is None
 
 
 async def test_the_goodbye_follows_the_announcements_in_flight(

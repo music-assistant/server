@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from music_assistant.helpers.live_timing import LiveTiming
+from music_assistant.helpers.timeline_clock import raw_clock_ns
 from music_assistant.providers.airplay_receiver.block_audio import (
     CRC_OFFSET,
     FLAG_FLUSH,
@@ -370,6 +371,70 @@ async def test_reader_keeps_up_with_a_long_stream(tmp_path: Path) -> None:
         os.close(fd)
         await reader.stop()
         await stream.aclose()
+
+
+async def test_audio_waits_for_the_longest_lead(tmp_path: Path) -> None:
+    """With a longest lead, audio is held until that long before it is due."""
+    reader, path = _reader(tmp_path)
+    await reader.start()
+    stream = reader.iter_audio(LiveTiming(RATE), CD, max_lead_ms=1000)
+    writer = _Writer()
+    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        play_ns = raw_clock_ns() + SECOND_NS * 13 // 10
+        # what is due earlier doesn't wait
+        os.write(fd, writer.record(FLAG_TIMED, 441, play_ns - SECOND_NS, fill=1))
+        assert await asyncio.wait_for(anext(stream), 0.2) == b"\x01" * 1764
+        os.write(fd, writer.record(FLAG_TIMED, 441, play_ns, fill=2))
+        assert await asyncio.wait_for(anext(stream), 2) == b"\x02" * 1764
+        assert play_ns - raw_clock_ns() == pytest.approx(SECOND_NS, abs=SECOND_NS // 10)
+    finally:
+        os.close(fd)
+        await reader.stop()
+        await stream.aclose()
+
+
+async def test_flushed_audio_holds_up_nothing(tmp_path: Path) -> None:
+    """Audio that a flush drops while it is held doesn't delay what comes after it."""
+    reader, path = _reader(tmp_path)
+    await reader.start()
+    stream = reader.iter_audio(LiveTiming(RATE), CD, max_lead_ms=1000)
+    pending = asyncio.ensure_future(anext(stream))
+    writer = _Writer()
+    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        now = raw_clock_ns()
+        os.write(fd, writer.record(FLAG_TIMED, 441, now + 60 * SECOND_NS, fill=1))
+        await asyncio.sleep(0.05)
+        assert not pending.done()
+        os.write(fd, writer.record(FLAG_FLUSH))
+        await asyncio.sleep(0.05)
+        assert not pending.done()
+        os.write(fd, writer.record(FLAG_TIMED, 441, now + SECOND_NS, fill=2))
+        assert await asyncio.wait_for(pending, 1) == b"\x02" * 1764
+    finally:
+        os.close(fd)
+        await reader.stop()
+        await stream.aclose()
+
+
+async def test_stream_that_holds_audio_ends_with_the_reader(tmp_path: Path) -> None:
+    """A stop of the reader ends a stream that waits to hand its audio over."""
+    reader, path = _reader(tmp_path)
+    await reader.start()
+    stream = reader.iter_audio(LiveTiming(RATE), CD, max_lead_ms=1000)
+    pending = asyncio.ensure_future(anext(stream))
+    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(fd, _Writer().record(FLAG_TIMED, 441, raw_clock_ns() + 60 * SECOND_NS))
+        await asyncio.sleep(0.05)
+        assert not pending.done()
+        await reader.stop()
+        await asyncio.wait_for(pending, 1)
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(stream), 1)
+    finally:
+        os.close(fd)
 
 
 async def test_stream_gets_only_audio_in_its_own_format(tmp_path: Path) -> None:

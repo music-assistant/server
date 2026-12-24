@@ -31,6 +31,11 @@ The `blockaudio` backend writes blocks of audio that carry their play time and t
 buffered audio. A stream keeps the format it opened with, so the receiver starts its playback
 again when the client switches to another one.
 
+shairport-sync hands audio over 1.5 seconds before its play time, or less with a large lip sync
+correction. A player that follows the play times gets it right away. Any other player plays audio
+as it arrives, so the receiver holds it until 1 second before its play time. That way a lip sync
+correction shifts the sound by its full length on both.
+
 ## Local development
 
 Install a package that is 5.8.2 or newer and has the `blockaudio` backend. Otherwise build it

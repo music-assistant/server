@@ -206,6 +206,7 @@ async def test_teardown_cancels_inflight_start_and_ignores_late_events(
     provider.daemon.stop_called = False
     provider.daemon.pending_start_task = None
     provider.daemon.metadata_reader = None
+    provider.daemon.audio_reader = None
     provider.daemon.runner_task = None
 
     _handle(provider, "playing")

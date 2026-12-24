@@ -11,6 +11,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
+from music_assistant.helpers.timeline_clock import raw_clock_ns
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
     from logging import Logger
@@ -233,8 +235,9 @@ class BlockAudioParser:
 class _Consumer:
     """The audio queued for the stream that currently reads the pipe."""
 
-    def __init__(self, pcm_format: PcmFormat) -> None:
+    def __init__(self, pcm_format: PcmFormat, max_lead_ms: int | None) -> None:
         self.pcm_format = pcm_format
+        self.max_lead_ms = max_lead_ms
         # audio arrived in another format, which this stream can't carry
         self.outdated = False
         self.max_frames = MAX_QUEUED_SECONDS * pcm_format.sample_rate
@@ -262,14 +265,24 @@ class _Consumer:
         self._wakeup.set()
 
     async def get(self) -> tuple[bytes, int | None, int] | None:
-        while not self.records:
-            if self.closed:
+        while not self.records or self._early_s() > 0:
+            if self.closed and not self.records:
                 return None
             self._wakeup.clear()
-            await self._wakeup.wait()
+            with suppress(TimeoutError):
+                # looks again after the wait, as a flush may have dropped what it waited for
+                async with asyncio.timeout(self._early_s() if self.records else None):
+                    await self._wakeup.wait()
         record = self.records.popleft()
         self.frames -= record[2]
         return record
+
+    def _early_s(self) -> float:
+        """Return how many seconds are left before the next audio may go to the stream."""
+        play_ns = self.records[0][1]
+        if self.closed or self.max_lead_ms is None or play_ns is None:
+            return 0
+        return (play_ns - raw_clock_ns()) / 1e9 - self.max_lead_ms / 1000
 
 
 class BlockAudioReader:
@@ -330,16 +343,20 @@ class BlockAudioReader:
             await self._pcm_format_known.wait()
         return self._pcm_format
 
-    async def iter_audio(self, timing: LiveTiming, pcm_format: PcmFormat) -> AsyncGenerator[bytes]:
+    async def iter_audio(
+        self, timing: LiveTiming, pcm_format: PcmFormat, max_lead_ms: int | None = None
+    ) -> AsyncGenerator[bytes]:
         """
         Yield the received audio until the reader stops or another stream attaches.
 
         :param timing: Receives the play time of every frame yielded.
         :param pcm_format: The format of the stream. Audio in another format is left out.
+        :param max_lead_ms: Yield audio no earlier than this many milliseconds before its play
+            time, or as soon as it arrives when None.
         """
         if self._consumer is not None:
             self._consumer.close()
-        consumer = self._consumer = _Consumer(pcm_format)
+        consumer = self._consumer = _Consumer(pcm_format, max_lead_ms)
         self._timing = timing
         try:
             while (record := await consumer.get()) is not None:
