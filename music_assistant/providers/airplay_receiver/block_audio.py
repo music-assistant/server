@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
     from logging import Logger
 
     from music_assistant.helpers.live_timing import LiveTiming
@@ -30,8 +30,12 @@ FLAG_STOP = 4
 MAX_HEADER_LENGTH = 1024
 # shairport-sync's sps_format_t for little-endian PCM of each bit depth
 SPS_FORMATS = {16: 3, 24: 7, 32: 9}
-# the lead-in after a session start can be well over a second in a single record
-MAX_RECORD_SECONDS = 10
+SPS_BIT_DEPTHS = {value: bit_depth for bit_depth, value in SPS_FORMATS.items()}
+SPS_FORMAT_BITS = 6
+SPS_RATE_BITS = 19
+# the lead-in after a session start can be well over a second in a single record; this is
+# 10 seconds of 48 kHz 24-bit stereo
+MAX_PAYLOAD_LENGTH = 10 * 48000 * 6
 # what the reader holds for a consumer that falls behind, before dropping the oldest audio
 MAX_QUEUED_SECONDS = 10
 READ_SIZE = 64 * 1024
@@ -51,15 +55,40 @@ class _Header(NamedTuple):
     play_ns: int
 
 
-def encoded_format(sample_rate: int, channels: int, bit_depth: int) -> int:
-    """
-    Return shairport-sync's encoded output format for little-endian PCM.
+class PcmFormat(NamedTuple):
+    """The format of a block of interleaved little-endian PCM."""
 
-    :param sample_rate: Frames per second.
-    :param channels: Number of channels.
-    :param bit_depth: Bits per sample: 16, 24 (packed in 3 bytes) or 32.
-    """
-    return (channels << 25) | ((sample_rate // 2) << 6) | SPS_FORMATS[bit_depth]
+    sample_rate: int
+    channels: int
+    # 16, 24 (packed in 3 bytes) or 32
+    bit_depth: int
+
+    @property
+    def bytes_per_frame(self) -> int:
+        """Return the size of one sample of every channel."""
+        return self.channels * self.bit_depth // 8
+
+    @classmethod
+    def decode(cls, encoded: int) -> PcmFormat | None:
+        """
+        Return the format shairport-sync encoded, or None if it isn't little-endian PCM.
+
+        :param encoded: The format field of a record.
+        """
+        bit_depth = SPS_BIT_DEPTHS.get(encoded & ((1 << SPS_FORMAT_BITS) - 1))
+        sample_rate = ((encoded >> SPS_FORMAT_BITS) & ((1 << SPS_RATE_BITS) - 1)) * 2
+        channels = encoded >> (SPS_FORMAT_BITS + SPS_RATE_BITS)
+        if bit_depth is None or not sample_rate or not channels:
+            return None
+        return cls(sample_rate, channels, bit_depth)
+
+    def encode(self) -> int:
+        """Return the format the way shairport-sync encodes it."""
+        return (
+            (self.channels << (SPS_FORMAT_BITS + SPS_RATE_BITS))
+            | ((self.sample_rate // 2) << SPS_FORMAT_BITS)
+            | SPS_FORMATS[self.bit_depth]
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +99,8 @@ class PipeRecord:
     # ns on shairport-sync's clock at which the first frame should be played; 0 when untimed
     play_ns: int
     pcm: bytes
+    # None for a marker
+    pcm_format: PcmFormat | None = None
     # records were lost right before this one, so what was received before doesn't continue
     discontinuity: bool = False
 
@@ -77,20 +108,11 @@ class PipeRecord:
 class BlockAudioParser:
     """Split the pipe's byte stream into records."""
 
-    def __init__(self, sample_rate: int, channels: int, bit_depth: int) -> None:
-        """
-        Initialize the parser.
-
-        :param sample_rate: The sample rate shairport-sync is configured to output.
-        :param channels: The number of channels it is configured to output.
-        :param bit_depth: The bits per sample it is configured to output.
-        """
-        self.sample_rate = sample_rate
-        self.bytes_per_frame = channels * ((bit_depth + 7) // 8)
-        self.format = encoded_format(sample_rate, channels, bit_depth)
+    def __init__(self) -> None:
+        """Initialize the parser."""
         # records lost to a resync or a gap in the sequence, after the first record
         self.discontinuities = 0
-        # formats of records skipped because they aren't the configured one
+        # encoded formats of records skipped because they aren't little-endian PCM
         self.rejected_formats: set[int] = set()
         self._buffer = bytearray()
         self._sequence: int | None = None
@@ -138,9 +160,10 @@ class BlockAudioParser:
         payload_length = header.payload_length
         if header.flags & (FLAG_FLUSH | FLAG_STOP):
             return payload_length == 0
+        pcm_format = PcmFormat.decode(header.format)
         return (
-            0 < payload_length <= MAX_RECORD_SECONDS * self.sample_rate * self.bytes_per_frame
-            and payload_length % self.bytes_per_frame == 0
+            0 < payload_length <= MAX_PAYLOAD_LENGTH
+            and (pcm_format is None or payload_length % pcm_format.bytes_per_frame == 0)
             and bool(header.play_ns) == bool(header.flags & FLAG_TIMED)
         )
 
@@ -181,12 +204,13 @@ class BlockAudioParser:
         if self._sequence is not None and header.sequence != (self._sequence + 1) & 0xFFFFFFFF:
             self._lose()
         self._sequence = header.sequence
-        if pcm and header.format != self.format:
+        pcm_format = PcmFormat.decode(header.format) if pcm else None
+        if pcm and pcm_format is None:
             self.rejected_formats.add(header.format)
             self._lose()
             return None
         discontinuity, self._lost = self._lost, False
-        return PipeRecord(header.flags, header.play_ns, pcm, discontinuity)
+        return PipeRecord(header.flags, header.play_ns, pcm, pcm_format, discontinuity)
 
     def _resync(self) -> bool:
         """Drop bytes up to the next candidate header; False when more data is needed."""
@@ -209,8 +233,11 @@ class BlockAudioParser:
 class _Consumer:
     """The audio queued for the stream that currently reads the pipe."""
 
-    def __init__(self, max_frames: int) -> None:
-        self.max_frames = max_frames
+    def __init__(self, pcm_format: PcmFormat) -> None:
+        self.pcm_format = pcm_format
+        # audio arrived in another format, which this stream can't carry
+        self.outdated = False
+        self.max_frames = MAX_QUEUED_SECONDS * pcm_format.sample_rate
         self.records: deque[tuple[bytes, int | None, int]] = deque()
         self.frames = 0
         self.dropped_frames = 0
@@ -254,20 +281,23 @@ class BlockAudioReader:
     """
 
     def __init__(
-        self, path: str, sample_rate: int, channels: int, bit_depth: int, logger: Logger
+        self, path: str, logger: Logger, on_format_change: Callable[[PcmFormat], None]
     ) -> None:
         """
         Initialize the reader.
 
         :param path: Path of the audio FIFO.
-        :param sample_rate: The sample rate shairport-sync is configured to output.
-        :param channels: The number of channels it is configured to output.
-        :param bit_depth: The bits per sample it is configured to output.
         :param logger: Logger instance.
+        :param on_format_change: Called with the new format when the audio is no longer in
+            that of the attached stream, which gets no more audio from then on.
         """
         self.path = path
         self.logger = logger
-        self._parser = BlockAudioParser(sample_rate, channels, bit_depth)
+        self._on_format_change = on_format_change
+        self._parser = BlockAudioParser()
+        # the format of the current play session, None until its first audio
+        self._pcm_format: PcmFormat | None = None
+        self._pcm_format_known = asyncio.Event()
         self._fd: int | None = None
         self._consumer: _Consumer | None = None
         self._timing: LiveTiming | None = None
@@ -294,15 +324,22 @@ class BlockAudioReader:
                 os.close(self._fd)
             self._fd = None
 
-    async def iter_audio(self, timing: LiveTiming) -> AsyncGenerator[bytes]:
+    async def wait_for_format(self) -> PcmFormat:
+        """Return the format of the current play session, once its audio starts to arrive."""
+        while self._pcm_format is None:
+            await self._pcm_format_known.wait()
+        return self._pcm_format
+
+    async def iter_audio(self, timing: LiveTiming, pcm_format: PcmFormat) -> AsyncGenerator[bytes]:
         """
         Yield the received audio until the reader stops or another stream attaches.
 
         :param timing: Receives the play time of every frame yielded.
+        :param pcm_format: The format of the stream. Audio in another format is left out.
         """
         if self._consumer is not None:
             self._consumer.close()
-        consumer = self._consumer = _Consumer(MAX_QUEUED_SECONDS * self._parser.sample_rate)
+        consumer = self._consumer = _Consumer(pcm_format)
         self._timing = timing
         try:
             while (record := await consumer.get()) is not None:
@@ -314,7 +351,7 @@ class BlockAudioReader:
             if consumer.dropped_frames:
                 self.logger.warning(
                     "AirPlay audio stream fell behind, dropped %.1f s of audio",
-                    consumer.dropped_frames / self._parser.sample_rate,
+                    consumer.dropped_frames / pcm_format.sample_rate,
                 )
             if self._consumer is consumer:
                 self._consumer = None
@@ -336,17 +373,32 @@ class BlockAudioReader:
     def _handle_record(self, record: PipeRecord) -> None:
         if record.discontinuity or record.flags & (FLAG_FLUSH | FLAG_STOP):
             self._flush()
-            if not record.pcm:
-                return
-        frames = len(record.pcm) // self._parser.bytes_per_frame
+        if record.flags & FLAG_STOP:
+            self._set_format(None)
+        if record.pcm_format is None:
+            return
+        self._set_format(record.pcm_format)
+        frames = len(record.pcm) // record.pcm_format.bytes_per_frame
         # untimed audio after timed audio fills a gap (missing packets) and plays on from
         # it; untimed audio before it is the lead-in silence nobody needs
         play_ns = record.play_ns if record.flags & FLAG_TIMED else self._next_play_ns
         if play_ns is None:
             return
-        self._next_play_ns = play_ns + frames * 1_000_000_000 // self._parser.sample_rate
-        if self._consumer is not None:
-            self._consumer.put(record.pcm, play_ns, frames)
+        self._next_play_ns = play_ns + frames * 1_000_000_000 // record.pcm_format.sample_rate
+        if (consumer := self._consumer) is None:
+            return
+        if consumer.pcm_format == record.pcm_format:
+            consumer.put(record.pcm, play_ns, frames)
+        elif not consumer.outdated:
+            consumer.outdated = True
+            self._on_format_change(record.pcm_format)
+
+    def _set_format(self, pcm_format: PcmFormat | None) -> None:
+        self._pcm_format = pcm_format
+        if pcm_format is None:
+            self._pcm_format_known.clear()
+        else:
+            self._pcm_format_known.set()
 
     def _flush(self) -> None:
         """Drop what is queued: the sender discarded it, or it no longer continues."""
@@ -368,7 +420,5 @@ class BlockAudioReader:
         for fmt in parser.rejected_formats - self._formats_logged:
             self._formats_logged.add(fmt)
             self.logger.error(
-                "shairport-sync sends audio in format 0x%08x instead of the configured 0x%08x",
-                fmt,
-                parser.format,
+                "shairport-sync sends audio in format 0x%08x, which is not supported", fmt
             )

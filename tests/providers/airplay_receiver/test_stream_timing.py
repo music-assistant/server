@@ -14,11 +14,12 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from music_assistant.helpers.live_timing import LiveTiming
+    from music_assistant.providers.airplay_receiver.block_audio import PcmFormat
 
 _SECOND_NS = 1_000_000_000
 
 
-async def _received_audio(timing: LiveTiming) -> AsyncGenerator[bytes]:
+async def _received_audio(timing: LiveTiming, _pcm_format: PcmFormat) -> AsyncGenerator[bytes]:
     timing.add_audio(100, 10 * _SECOND_NS)
     yield b"\x00" * 400
 
@@ -26,7 +27,6 @@ async def _received_audio(timing: LiveTiming) -> AsyncGenerator[bytes]:
 def _provider() -> AirPlayReceiverProvider:
     """Return a provider with one running receiver, without starting any daemon."""
     provider = object.__new__(AirPlayReceiverProvider)
-    provider._decoded_audio_format = AudioFormat(sample_rate=1000, bit_depth=16, channels=2)
     provider._stream_timings = WeakKeyDictionary()
     daemon = MagicMock()
     daemon.audio_stream = None
@@ -38,7 +38,10 @@ def _provider() -> AirPlayReceiverProvider:
 async def test_silence_of_a_superseded_stream_stays_with_it() -> None:
     """Silence reported for an old stream does not shift the new stream's play times."""
     provider = _provider()
-    streamdetails = MagicMock(item_id="receiver")
+    streamdetails = MagicMock(
+        item_id="receiver",
+        decoded_audio_format=AudioFormat(sample_rate=1000, bit_depth=16, channels=2),
+    )
     old = provider.get_audio_stream(streamdetails)
     await anext(old)
     old_timing = provider.get_audio_source_timing(streamdetails)

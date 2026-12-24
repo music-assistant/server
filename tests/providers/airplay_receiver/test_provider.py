@@ -31,6 +31,7 @@ from music_assistant.providers.airplay_receiver import (
     AirPlayReceiverProvider,
     airplay_receiver_ports,
 )
+from music_assistant.providers.airplay_receiver.block_audio import PcmFormat
 from music_assistant.providers.airplay_receiver.helpers import (
     ShairportSyncCapabilities,
     get_shairport_sync_capabilities,
@@ -647,7 +648,6 @@ def _session_provider(
     prov.config.name = "AirPlay Receiver"
     prov.manifest = MagicMock(domain="airplay_receiver")
     prov._ports = {connected: 7000}
-    prov._audio_format = AudioFormat(content_type=ContentType.ALAC)
     prov._setup_shairport_daemon = MagicMock()  # type: ignore[method-assign]
     AirPlayReceiverProvider._start_receiver(
         prov, connected, mocks.mass.players.get_player(connected), "Receiver | Music Assistant"
@@ -714,6 +714,106 @@ async def test_selecting_the_source_stops_only_a_player_still_streaming_it() -> 
 
     await prov.on_source_selected("p1", "p1", "p1", "session3")
     mocks.mass.players.cmd_stop.assert_awaited_once_with("p2")
+
+
+@pytest.mark.parametrize(
+    ("codec", "pcm_format", "source", "decoded"),
+    [
+        pytest.param(
+            "ALAC", PcmFormat(44100, 2, 16), ContentType.ALAC, ContentType.PCM_S16LE, id="realtime"
+        ),
+        pytest.param(
+            "ALAC", PcmFormat(48000, 2, 24), ContentType.ALAC, ContentType.PCM_S24LE, id="lossless"
+        ),
+        pytest.param(
+            "AAC", PcmFormat(48000, 2, 24), ContentType.AAC, ContentType.PCM_S24LE, id="aac"
+        ),
+    ],
+)
+async def test_stream_has_the_format_the_client_sends(
+    codec: str, pcm_format: PcmFormat, source: ContentType, decoded: ContentType
+) -> None:
+    """A stream opens in the rate and depth of the arriving audio, and names its codec."""
+    prov, _ = _session_provider("p1", {"p1": "Kitchen"})
+    daemon = prov._daemons["p1"]
+    daemon.client_active = True
+    daemon.audio_reader = MagicMock(wait_for_format=AsyncMock(return_value=pcm_format))
+    prov._on_metadata_update(daemon, {"source_codec": codec})
+
+    streamdetails = await prov.get_stream_details("p1", MediaType.AUDIO_SOURCE)
+
+    rate, _, depth = pcm_format
+    assert streamdetails.audio_format == AudioFormat(
+        content_type=source, sample_rate=rate, bit_depth=depth
+    )
+    assert streamdetails.decoded_audio_format == AudioFormat(
+        content_type=decoded, sample_rate=rate, bit_depth=depth
+    )
+
+
+async def test_stream_opens_without_audio_in_the_usual_format() -> None:
+    """A client that connects without sending audio doesn't hold up the stream."""
+    prov, _ = _session_provider("p1", {"p1": "Kitchen"})
+    daemon = prov._daemons["p1"]
+    daemon.client_active = True
+    daemon.audio_reader = MagicMock(wait_for_format=asyncio.Event().wait)
+
+    with patch(f"{MODULE}.AUDIO_FORMAT_TIMEOUT", 0.01):
+        streamdetails = await prov.get_stream_details("p1", MediaType.AUDIO_SOURCE)
+
+    assert streamdetails.decoded_audio_format == AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16
+    )
+
+
+async def test_playback_restarts_when_the_client_switches_format() -> None:
+    """A format change plays the source again on its player, after a start still in flight."""
+    prov, mocks = _session_provider("p1", {"p1": "Kitchen", "p2": "Bedroom"})
+    daemon = prov._daemons["p1"]
+    play_media = mocks.mass.player_queues.play_media
+    in_flight = asyncio.Event()
+
+    async def _play_media(*_args: str) -> None:
+        await in_flight.wait()
+
+    play_media.side_effect = _play_media
+    prov._handle_play_state_change(daemon, "playing")
+    await asyncio.sleep(0.01)
+    # the user moved the source to another player
+    await prov.on_source_selected("p1", "p2", "p2", "session1")
+    streamdetails = await prov.get_stream_details("p1", MediaType.AUDIO_SOURCE)
+    daemon.audio_stream = (streamdetails, MagicMock())
+
+    prov._on_format_change(daemon, PcmFormat(48000, 2, 24))
+    await asyncio.sleep(0.01)
+    assert play_media.call_count == 1
+    in_flight.set()
+    await asyncio.sleep(0.01)
+    assert [call.args for call in play_media.await_args_list] == [
+        ("p1", str(daemon.audio_source.uri)),
+        ("p2", str(daemon.audio_source.uri)),
+    ]
+    # the source keeps its stream details, so they have to carry the new format
+    assert streamdetails.audio_format == AudioFormat(
+        content_type=ContentType.ALAC, sample_rate=48000, bit_depth=24
+    )
+    assert streamdetails.decoded_audio_format == AudioFormat(
+        content_type=ContentType.PCM_S24LE, sample_rate=48000, bit_depth=24
+    )
+
+
+async def test_format_change_starts_nothing_once_the_source_stopped() -> None:
+    """A format change right before the end of the playback doesn't start it again."""
+    prov, mocks = _session_provider("p1", {"p1": "Kitchen"})
+    daemon = prov._daemons["p1"]
+    daemon.client_active = True
+    daemon.audio_stream = (MagicMock(), MagicMock())
+    prov._on_format_change(daemon, PcmFormat(48000, 2, 24))
+    await prov.on_source_selected("p1", "p1", "p1", "session1")
+    prov._on_format_change(daemon, PcmFormat(48000, 2, 24))
+    prov._handle_play_state_change(daemon, "stopped")
+    await asyncio.sleep(0.01)
+    mocks.mass.player_queues.play_media.assert_not_awaited()
 
 
 async def test_playback_starts_once_an_unavailable_player_comes_back() -> None:
@@ -990,10 +1090,11 @@ async def test_receiver_config_receives_classic_airplay_as_the_provider_reads_it
     config = (tmp_path / "shairport.conf").read_text(encoding="utf-8")
     general_section = config.split("metadata =", 1)[0]
     assert 'service_type = "classic";' in general_section
-    pipe_section = config.split("\npipe =", 1)[1].split("};", 1)[0]
-    assert 'output_format = "S16_LE";' in pipe_section
-    assert "output_rate = 44100;" in pipe_section
-    assert "output_channels = 2;" in pipe_section
+    audio_section = config.split("\nblockaudio =", 1)[1].split("};", 1)[0]
+    # what AirPlay clients send, so shairport-sync converts nothing
+    assert 'output_format = ( "S16_LE", "S24_3LE" );' in audio_section
+    assert "output_rate = ( 44100, 48000 );" in audio_section
+    assert "output_channels = 2;" in audio_section
 
 
 # --- mDNS publishing -------------------------------------------------------------
@@ -1321,7 +1422,6 @@ def test_receiver_pipes_and_config_live_in_the_runtime_dir() -> None:
     prov.config.name = "AirPlay Receiver"
     prov.manifest = MagicMock(domain="airplay_receiver")
     prov._ports = {"p1": 7000}
-    prov._audio_format = AudioFormat(content_type=ContentType.ALAC)
     prov._setup_shairport_daemon = MagicMock()  # type: ignore[method-assign]
     player = MagicMock(player_id="p1")
     player.name = "Player A"
@@ -1348,7 +1448,6 @@ def test_receiver_source_is_named_by_the_provider_until_a_track_plays() -> None:
     prov.config.name = "AirPlay Receiver"
     prov.manifest = MagicMock(domain="airplay_receiver")
     prov._ports = {"p1": 7000}
-    prov._audio_format = AudioFormat(content_type=ContentType.ALAC)
     prov._setup_shairport_daemon = MagicMock()  # type: ignore[method-assign]
     player = MagicMock(player_id="p1")
     player.name = "Player A"
@@ -1374,7 +1473,6 @@ def test_receiver_of_a_merged_player_keeps_the_port_and_pipes_of_its_stored_id()
     prov.config.name = "AirPlay Receiver"
     prov.manifest = MagicMock(domain="airplay_receiver")
     prov._ports = {"p_old": 7000}
-    prov._audio_format = AudioFormat(content_type=ContentType.ALAC)
     prov._setup_shairport_daemon = MagicMock()  # type: ignore[method-assign]
 
     AirPlayReceiverProvider._start_receiver(
@@ -1430,7 +1528,6 @@ def _airplay2_provider(*, airplay2: bool, source_ip: str | None = None) -> AirPl
     prov.manifest = MagicMock(domain="airplay_receiver")
     prov._daemons = {}
     prov._ports = {"media_player.kitchen": 7123}
-    prov._audio_format = MagicMock()
     prov._ptp_daemon = MagicMock() if airplay2 else None
     prov._setup_shairport_daemon = MagicMock()  # type: ignore[method-assign]
     return prov
@@ -1608,7 +1705,7 @@ async def test_shairport_sync_capabilities() -> None:
         b"Available mDNS backends: \n    tinysvcmdns\n    metadata\n\n"
         b"Available audio backends: \n    pipe\n"
     )
-    version = b"5.6.3-AirPlay2-smi11-OpenSSL-pipe-metadata\n"
+    version = b"5.8.2-AirPlay2-smi11-OpenSSL-pipe-blockaudio-metadata\n"
     outputs = {"-V": (0, version), "-h": (0, usage)}
 
     async def check_output(_binary: str, arg: str) -> tuple[int, bytes]:
@@ -1624,5 +1721,5 @@ async def test_shairport_sync_capabilities() -> None:
         outputs["-h"] = (0, usage.replace(b"    metadata\n", b"") + b"    metadata\n")
         assert not (await get_shairport_sync_capabilities("ssp")).mdns_metadata
 
-        outputs["-V"] = (0, b"5.6.3-OpenSSL-pipe-metadata\n")
+        outputs["-V"] = (0, b"5.8.2-OpenSSL-pipe-blockaudio-metadata\n")
         assert not (await get_shairport_sync_capabilities("ssp")).airplay2
