@@ -213,7 +213,7 @@ async def test_favorites_recommendation_uses_music_folder(
     provider.conn = Mock()
     provider.conn.get_starred2 = AsyncMock(return_value=Mock(album=None, artist=None, song=None))
 
-    await provider._favorites_recommendation()
+    await provider._favorites_recommendation(provider._music_folder_id)
     await asyncio.gather(*store_tasks)
 
     provider.conn.get_starred2.assert_awaited_once_with(music_folder_id="1")
