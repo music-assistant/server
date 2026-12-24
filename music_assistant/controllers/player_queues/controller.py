@@ -159,6 +159,10 @@ _WIRE_SOURCE_MEDIA_TYPES: Final = frozenset(
 # how many times play_index will try to load an item before giving up
 _MAX_LOAD_ATTEMPTS: Final = 5
 
+# how many items after the current one are tried for the next playable item; loading and
+# looking up the next item share it, so a lookup always finds the item a load settled on
+_NEXT_ITEM_LOOKAHEAD: Final = 10
+
 # the listing whose order an album or playlist plays in
 _PLAYBACK_LISTINGS: Final[dict[MediaType, ListingType]] = {
     MediaType.ALBUM: ListingType.ALBUM_TRACKS,
@@ -1919,8 +1923,8 @@ class PlayerQueuesController(
             queue_item = self.get_item(queue_id, next_index)
             if queue_item is None:
                 raise QueueEmpty("No more tracks left in the queue.")
-            if idx >= 10:
-                # we only allow 10 retries to prevent infinite loops
+            if idx >= _NEXT_ITEM_LOOKAHEAD:
+                # we only allow so many retries to prevent infinite loops
                 raise QueueEmpty("No more (playable) tracks left in the queue.")
             try:
                 # a repeat plays the item over from the start, not from where it was left off
@@ -2375,7 +2379,7 @@ class PlayerQueuesController(
         else:
             index = cur_index
         # At this point index is guaranteed to be int
-        for skip in range(5):
+        for skip in range(_NEXT_ITEM_LOOKAHEAD):
             if (next_index := self._get_next_index(queue_id, index + skip)) is None:
                 break
             next_item = self.get_item(queue_id, next_index)
