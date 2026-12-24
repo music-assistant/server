@@ -284,7 +284,7 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
         riff_size = min(header_size - 8 + data_size, riff_size)
         data_chunk_size = min(data_size, data_chunk_size)
     if channels > 2:
-        mask = _WAVE_CHANNEL_MASK.get(channels, (1 << channels) - 1)
+        mask = _WAVE_CHANNEL_MASK[channels]
         fmt = (
             struct.pack(
                 "<LHHLLHHHHL",
