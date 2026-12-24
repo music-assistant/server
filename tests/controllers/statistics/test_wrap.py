@@ -305,7 +305,7 @@ async def test_wrap_recaps_the_season(
     assert [
         (entry.item.item_id, entry.play_count, entry.listening_seconds)
         for entry in wrap.top_artists
-    ] == [("101", 45, 7500), ("102", 15, 1500), ("artist-c", 5, 0)]
+    ] == [("101", 45, 7500), ("102", 15, 1500), ("artist-c", 5, None)]
     assert [
         (
             entry.item.item_id,
@@ -411,6 +411,21 @@ async def test_wrap_counts_tracks_and_artists_as_their_rankings(mass: MusicAssis
     summary = wrap.summary
     assert (summary.unique_tracks, summary.unique_artists) == (len(tracks), len(artists)) == (2, 2)
     assert (summary.unique_albums, summary.total_listening_seconds) == (0, 0)
+
+
+async def test_wrap_holds_every_genre(mass: MusicAssistant) -> None:
+    """The genres cover the whole season, so that a share can be taken from their sum."""
+    user = await mass.webserver.auth.create_user("wrap-genres")
+    for index in range(12):
+        await _add_library_track(mass, f"track-{index}", 200, 1995, f"Genre {index}")
+        await _insert_plays(mass, user, f"track-{index}", f"2027-01-{index + 1:02}T12:00:00", 5)
+
+    with _as_user(user), _frozen_now("2027-03-10T12:00:00"):
+        wrap = await mass.statistics.get_seasonal_wrap()
+
+    assert wrap is not None
+    assert len(wrap.genres) == 12
+    assert sum(genre.value for genre in wrap.genres) == wrap.summary.total_plays == 60
 
 
 async def test_wrap_is_cached_per_user(mass: MusicAssistant) -> None:

@@ -20,6 +20,7 @@ from music_assistant_models.statistics import (
 
 from music_assistant.constants import DB_TABLE_PLAY_HISTORY, DB_TABLE_TRACKS
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.statistics.base import MAX_STATISTICS_RESULT_LIMIT
 from music_assistant.controllers.statistics.queries import (
     PLAYED_ITEM_KEY_COLUMNS,
     PLAYED_ITEM_MAPPING_JOIN,
@@ -42,7 +43,7 @@ SEASON_MONTHS = 3
 MIN_WRAP_PLAYS = 50
 WRAP_TOP_ARTISTS = 5
 WRAP_TOP_TRACKS = 10
-WRAP_DISTRIBUTION_LIMIT = 10
+WRAP_DECADES = 10
 
 
 class WrapMixin(RankingsMixin, TimeSeriesMixin):
@@ -90,8 +91,9 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
             MediaType.TRACK, user_ids, start_timestamp, end_timestamp, WRAP_TOP_TRACKS
         )
         await self._set_track_artists(top_tracks, user_ids, start_timestamp, end_timestamp)
+        # clients show a genre as its share of all genres, so none is left out
         genres = await self._get_genre_distribution(
-            user_ids, start_timestamp, end_timestamp, WRAP_DISTRIBUTION_LIMIT
+            user_ids, start_timestamp, end_timestamp, MAX_STATISTICS_RESULT_LIMIT
         )
         summary.top_genre = genres[0].name if genres else None
 
@@ -113,7 +115,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
             top_tracks=top_tracks,
             genres=genres,
             decades=await self._get_decade_distribution(
-                user_ids, start_timestamp, end_timestamp, WRAP_DISTRIBUTION_LIMIT
+                user_ids, start_timestamp, end_timestamp, WRAP_DECADES
             ),
             # every kind of play counts here, as in the heatmap of the statistics page
             listening_activity=await self._get_listening_activity(
@@ -209,7 +211,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
                 SUM(track_artists.play_count) AS play_count,
                 SUM(
                     CASE WHEN tracks.duration > 0
-                        THEN tracks.duration * track_artists.play_count ELSE 0 END
+                        THEN tracks.duration * track_artists.play_count END
                 ) AS listening_seconds
             FROM track_artists
             LEFT JOIN {DB_TABLE_TRACKS} AS tracks
@@ -357,11 +359,12 @@ def _longest_streak(days: Iterable[date]) -> int:
 
 
 def _artist_result(row: Mapping[str, Any]) -> TopItemResult:
-    """Return the ranking entry of an artist row with plays and listening time."""
+    """Return the ranking entry of an artist row, without listening time when none is known."""
+    listening_seconds = row["listening_seconds"]
     return TopItemResult(
         item=_artist_mapping(row),
         play_count=row["play_count"],
-        listening_seconds=float(row["listening_seconds"]),
+        listening_seconds=None if listening_seconds is None else float(listening_seconds),
     )
 
 
