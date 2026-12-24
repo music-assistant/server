@@ -1690,20 +1690,12 @@ class StreamsAudio:
                     continue
                 if isinstance(dsp_filter, SpeakerDistanceFilter):
                     # reported apart from the filters, which older models fail to read with it
-                    for name, samples in speaker_delays(
-                        dsp_filter, input_format, mono_widened=mono_widened
-                    ).items():
+                    for name, samples in speaker_delays(dsp_filter, input_format).items():
                         speaker_delays_ms[AudioChannel(name)] = round(
                             samples * 1000 / input_format.sample_rate, 2
                         )
                     filter_params.extend(
-                        filter_to_ffmpeg_params(
-                            dsp_filter,
-                            input_format,
-                            ir_dir=ir_dir,
-                            irs=irs,
-                            mono_widened=mono_widened,
-                        )
+                        filter_to_ffmpeg_params(dsp_filter, input_format, ir_dir=ir_dir, irs=irs)
                     )
                     continue
                 if isinstance(dsp_filter, ConvolutionFilter):
