@@ -352,3 +352,33 @@ async def test_a_command_that_gives_up_waiting_by_its_own_timeout_holds_nothing(
     async with players.get_playback_locks(*player_ids):
         pass
     assert waits == []
+
+
+@pytest.mark.parametrize(
+    "regrouped",
+    [{"b": "a", "c": "a"}, {"c": "b"}],
+    ids=["B still follows A", "B leads C"],
+)
+async def test_a_command_takes_the_players_it_holds_again_when_its_own_time_has_run_out(
+    regrouped: dict[str, str],
+) -> None:
+    """
+    A command that holds its players takes them again even when its own time has run out.
+
+    It holds A with its members B and C, which regroup among themselves meanwhile; taking A and B
+    again waits for nothing, so a timeout of its own that has run out does not end it.
+
+    :param regrouped: The owner of each player that has one by then.
+    """
+    owners = {"b": "a", "c": "a"}
+    players = _players(owners)
+    waits = record_lock_waits(players)
+
+    async with players.get_playback_locks("a", "b", "c"):
+        owners.clear()
+        owners.update(regrouped)
+        async with asyncio.timeout(0), players.get_playback_locks("a", "b"):
+            assert _locked(players, "a", "b", "c") == ["a", "b", "c"]
+
+    assert waits == []
+    assert _locked(players, "a", "b", "c") == []
