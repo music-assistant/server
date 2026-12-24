@@ -369,6 +369,7 @@ def _stream_sample_rates(player: PlayerProtocol, codec: ContentType, channels: i
     if channels > 2:
         # only the formats that list this many channels in the codec carry the stream
         return [sr for sr, _ in player.get_supported_sample_rates(codec, channels)]
+    # those of the formats that list two channels
     return [sr for sr, _ in player.get_supported_sample_rates()]
 
 
@@ -1898,7 +1899,9 @@ class StreamsAudio:
         player = self.mass.players.get_player(
             self.mass.player_queues.player_id_for(queue_item.queue_id)
         )
-        protocol = player.resolve_output_protocol() if player is not None else None
+        # the output a play request picks, so that audio prepared ahead of a start is in the
+        # layout the start plays
+        protocol = self.mass.players.get_next_play_protocol(player) if player is not None else None
         if protocol is None:
             return 2
         return self.stream_channel_count(

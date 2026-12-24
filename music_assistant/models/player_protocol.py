@@ -1947,7 +1947,7 @@ class PlayerProtocol(ABC):
 
     @final
     def get_supported_sample_rates(
-        self, codec: ContentType | None = None, channels: int | None = None
+        self, codec: ContentType | None = None, channels: int = 2
     ) -> list[tuple[int, int]]:
         """
         Return the resolved (sample_rate, bit_depth) pairs the player can play.
@@ -1957,13 +1957,12 @@ class PlayerProtocol(ABC):
 
         :param codec: Return the pairs the player plays this codec in (see
             ``playable_formats``); a codec it lists no format for gets every pair.
-        :param channels: Return the pairs of the formats that list this channel count only.
+        :param channels: The channel count of the stream: the pairs come from the formats that
+            list it.
         """
-        playable_formats = self.playable_formats
-        if channels is not None:
-            playable_formats = [
-                playable for playable in playable_formats if channels in playable.channels
-            ]
+        playable_formats = [
+            playable for playable in self.playable_formats if channels in playable.channels
+        ]
         if self.declares_supported_sample_rates:
             declared = {
                 (sample_rate, bit_depth)

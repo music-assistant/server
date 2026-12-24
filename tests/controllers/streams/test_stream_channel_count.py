@@ -2,31 +2,49 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
+from functools import partial
+from types import MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
+from music_assistant_models.dsp import DSPConfig
 from music_assistant_models.enums import (
     ContentType,
     MediaType,
+    PlaybackState,
     PlayerFeature,
     PlayerType,
     ProtocolRole,
     StreamType,
+    VolumeNormalizationMode,
 )
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_OUTPUT_CHANNELS, PlaybackMethod
+from music_assistant.constants import (
+    CONF_OUTPUT_CHANNELS,
+    CONF_PREFERRED_OUTPUT_PROTOCOL,
+    PlaybackMethod,
+)
+from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.audio import two_channel_output_mode
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
 from tests.controllers.streams.route_rig import real_streams_controller
+from tests.controllers.streams.test_audio_buffer import (
+    _make_mass_for_get_buffer,
+    _make_stream_details,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant.models.player import Player
 
 RATES = (44100, 48000)
@@ -73,6 +91,26 @@ class _Rig:
                 self.stored.get(protocol_id, default) if key == CONF_OUTPUT_CHANNELS else default
             )
         )
+        # the players controller picks the output of a player for real
+        self.preferred_output: dict[str, str] = {}
+        self.mass.config.get_player_value = MagicMock(
+            side_effect=lambda player_id, key, default=None: (
+                self.preferred_output.get(player_id, default)
+                if key == CONF_PREFERRED_OUTPUT_PROTOCOL
+                else default
+            )
+        )
+        for name in (
+            "get_next_play_protocol",
+            "get_fresh_start_protocol",
+            "_select_best_output_protocol",
+            "_get_grouped_output_protocol",
+        ):
+            setattr(
+                self.mass.players,
+                name,
+                MethodType(getattr(PlayerController, name), self.mass.players),
+            )
         self.audio: Any = object.__new__(StreamsAudio)
         self.audio.mass = self.mass
         self.mass.streams = real_streams_controller(self.mass, self.audio, {})
@@ -111,6 +149,7 @@ class _Rig:
         )
         assert isinstance(protocol, _Protocol)
         protocol.formats = formats
+        protocol._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
         if output_channels is not None:
             self.stored[protocol_id] = output_channels
         return protocol
@@ -214,9 +253,90 @@ def test_the_protocol_that_renders_sets_the_layout_of_a_queue_item(rig: _Rig) ->
     item = rig.queue_item(native, MediaType.TRACK)
     assert rig.audio.queue_item_channel_count(item) == 2
 
-    native.player._active_output_protocol = audio_protocol.protocol_id
+    # the output the player starts to play through, before it has played at all
+    rig.preferred_output[native.player.player_id] = audio_protocol.protocol_id
 
     assert rig.audio.queue_item_channel_count(item) == 6
+
+
+def test_a_playing_player_keeps_the_layout_of_its_output(rig: _Rig) -> None:
+    """While a player plays, its items keep the layout of the output it plays through."""
+    native = rig.protocol("native", STEREO, "stereo")
+    assert native.player is not None
+    audio_protocol = rig.protocol(
+        "audio", WIDE, "5.1", domain="other", player=native.player, role=ProtocolRole.AUDIO
+    )
+    item = rig.queue_item(native, MediaType.TRACK)
+    native.player.set_active_output_protocol(audio_protocol.protocol_id)
+    # a player that does not play picks its output anew, whatever it played through last
+    assert rig.audio.queue_item_channel_count(item) == 2
+
+    audio_protocol._attr_playback_state = PlaybackState.PLAYING
+    native.player.update_state(signal_event=False)
+
+    assert native.player.playback_state == PlaybackState.PLAYING
+    assert rig.audio.queue_item_channel_count(item) == 6
+
+
+def test_a_player_with_only_an_audio_protocol_starts_in_the_layout_of_that_protocol(
+    rig: _Rig,
+) -> None:
+    """An idle player without a protocol of its own plays in the layout of its audio protocol."""
+    audio_protocol = rig.protocol("audio", WIDE, "5.1", role=ProtocolRole.AUDIO)
+    assert audio_protocol.player is not None
+    assert audio_protocol.player.resolve_output_protocol() is None
+
+    item = rig.queue_item(audio_protocol, MediaType.TRACK)
+
+    assert rig.audio.queue_item_channel_count(item) == 6
+
+
+async def test_a_cold_start_on_an_audio_protocol_opens_a_wide_source_once(rig: _Rig) -> None:
+    """The buffer made ahead of a first start is the one that plays, and the one analysed."""
+    audio_protocol = rig.protocol("audio", WIDE, "5.1", role=ProtocolRole.AUDIO)
+    player = audio_protocol.player
+    assert player is not None
+    item = rig.queue_item(audio_protocol, MediaType.TRACK)
+    details = _make_stream_details(
+        MediaType.TRACK, duration=4, allow_seek=True, queue_id=item.queue_id
+    )
+    details.audio_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=6
+    )
+    buffer_mass, start_analysis, scheduled_tasks = _make_mass_for_get_buffer()
+    opened: list[int] = []
+
+    async def source(
+        _details: StreamDetails, pcm_format: AudioFormat, **_kwargs: Any
+    ) -> AsyncGenerator[bytes]:
+        opened.append(pcm_format.channels)
+        for _ in range(4):
+            yield bytes(pcm_format.pcm_sample_size)
+
+    buffer_mass.streams.audio.get_media_stream = source
+    stream_channels = partial(rig.audio.queue_item_channel_count, item)
+
+    prepared = await AudioBuffer.get_buffer(
+        buffer_mass, details, wait_ready=True, reason="prepare", stream_channels=stream_channels
+    )
+    # the start picks the output of the player and makes it the active one
+    _protocol, output = rig.mass.players._select_best_output_protocol(player)
+    assert output is not None
+    player.set_active_output_protocol(output.output_protocol_id)
+    played = await AudioBuffer.get_buffer(
+        buffer_mass, details, wait_ready=True, reason="stream", stream_channels=stream_channels
+    )
+
+    try:
+        await asyncio.gather(*scheduled_tasks)
+        assert played is prepared
+        assert opened == [6]
+        start_analysis.assert_awaited_once()
+        (analysed, *_), _ = start_analysis.await_args_list[0]
+        assert analysed is played
+    finally:
+        await prepared.clear()
+        await played.clear()
 
 
 def test_the_native_protocol_does_not_widen_a_stream_another_protocol_renders(rig: _Rig) -> None:
@@ -229,7 +349,7 @@ def test_the_native_protocol_does_not_widen_a_stream_another_protocol_renders(ri
     item = rig.queue_item(native, MediaType.TRACK)
     assert rig.audio.queue_item_channel_count(item) == 6
 
-    native.player._active_output_protocol = audio_protocol.protocol_id
+    rig.preferred_output[native.player.player_id] = audio_protocol.protocol_id
 
     assert rig.audio.queue_item_channel_count(item) == 2
 
@@ -302,12 +422,61 @@ async def test_a_wide_stream_takes_its_rate_and_depth_from_a_format_that_lists_i
     player = rig.protocol("player", ONE_WIDE_ENTRY, output_channels)
     rig.audio.needs_normalization_headroom = MagicMock(return_value=False)
     rig.audio.dsp_may_process = MagicMock(return_value=False)
+    # nothing processes the audio, so its PCM keeps the depth of the source
+    rig.audio._resolve_player_dsp_config = MagicMock(return_value=DSPConfig(enabled=False))
+    rig.audio._room_correction_plays = MagicMock(return_value=False)
     details = _hi_res_details()
+    details.volume_normalization_mode = VolumeNormalizationMode.DISABLED
 
     pcm_format = await rig.audio.select_pcm_format(player, details, crossfade_enabled=False)
     output_format = rig.audio.item_output_format(ContentType.FLAC, player, details)
 
     assert (pcm_format.sample_rate, pcm_format.channels) == (expected[0], expected[2])
+    assert (pcm_format.content_type, pcm_format.bit_depth) == (ContentType.PCM_S24LE, 24)
+    assert (
+        output_format.sample_rate,
+        output_format.bit_depth,
+        output_format.channels,
+    ) == expected
+
+
+# a player that plays stereo up to 48 kHz, and 96 kHz in 5.1 only
+HI_RES_IN_5_1_ONLY = [
+    PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24)),
+    PlayableFormat(ContentType.FLAC, (96000,), (24,), channels=(6,)),
+]
+
+
+def test_the_sample_rates_of_a_player_are_those_of_the_formats_that_list_the_channels(
+    rig: _Rig,
+) -> None:
+    """The pairs a player plays are those of two channels, or of the channel count asked for."""
+    player = rig.protocol("player", HI_RES_IN_5_1_ONLY)
+
+    stereo = [(44100, 16), (44100, 24), (48000, 16), (48000, 24)]
+    assert player.get_supported_sample_rates() == stereo
+    assert player.get_supported_sample_rates(ContentType.FLAC) == stereo
+    assert player.get_supported_sample_rates(ContentType.FLAC, 6) == [(96000, 24)]
+
+
+@pytest.mark.parametrize(
+    ("output_channels", "expected"), [("stereo", (48000, 24, 2)), ("5.1", (96000, 24, 6))]
+)
+async def test_a_stereo_stream_takes_its_rate_from_a_format_that_lists_two_channels(
+    rig: _Rig, output_channels: str, expected: tuple[int, int, int]
+) -> None:
+    """A stereo stream stays out of the sample rates a player only plays in 5.1."""
+    player = rig.protocol("player", HI_RES_IN_5_1_ONLY, output_channels)
+    rig.audio.needs_normalization_headroom = MagicMock(return_value=False)
+    rig.audio.dsp_may_process = MagicMock(return_value=False)
+    details = _hi_res_details()
+
+    pcm_format = await rig.audio.select_pcm_format(player, details, crossfade_enabled=False)
+    flow_format = await rig.audio.select_flow_pcm_format(player, details)
+    output_format = rig.audio.item_output_format(ContentType.FLAC, player, details)
+
+    assert (pcm_format.sample_rate, pcm_format.channels) == (expected[0], expected[2])
+    assert (flow_format.sample_rate, flow_format.channels) == (expected[0], expected[2])
     assert (
         output_format.sample_rate,
         output_format.bit_depth,
