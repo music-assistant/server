@@ -53,6 +53,7 @@ def test_open_url_https_only_for_community_providers(
     [
         "item",
         "item?uri=library%3A//track/1",
+        "item?uri=library%3A%2F%2Ftrack%2F1",
         "?uri=spotify%3A//track/1",
         "chapters/edit?back=../list",
         "./item",
@@ -87,7 +88,7 @@ def test_open_page_kept_for_a_relative_path(caplog: pytest.LogCaptureFixture, pa
         "..%2Fapi",
         "..%2fapi",
         "item%5C..%5Capi",
-        "item?uri=library%3A%2F%2Ftrack%2F1",
+        "item%2F..%2F..%2Fapi?uri=x",
     ],
 )
 def test_open_page_dropped_for_a_path_outside_the_page(

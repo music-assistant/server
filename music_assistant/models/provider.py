@@ -136,7 +136,7 @@ class Provider:
         ``open_page`` is a path relative to the page this provider declares, with an optional
         query (``f"item?uri={quote(uri)}"``). It is only opened for a user who holds the scope of
         the page; the server leaves out a path that can leave the page, such as one that starts
-        with ``/``, holds a ``..`` segment or an encoded slash (``%2F``).
+        with ``/``, or holds a ``..`` segment or an encoded slash (``%2F``) before its query.
 
         :param action_id: The id of the menu action in the manifest.
         :param uri: The uri of the media item the action was chosen for.

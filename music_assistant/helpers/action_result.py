@@ -84,11 +84,12 @@ def _page_path_problem(provider: Provider, path: str, from_player_settings: bool
 
 def _is_relative_page_path(path: str) -> bool:
     """Return True when a path is relative to a page and stays inside it; a query is allowed."""
-    # a proxy that decodes the path before it resolves dot segments (Home Assistant's Ingress)
-    # turns an encoded slash or backslash into a way out of the page
-    if "%2f" in path.lower() or "%5c" in path.lower():
-        return False
     parts = urlsplit(path)
+    # a proxy that decodes the path before it resolves dot segments (Home Assistant's Ingress)
+    # turns an encoded slash or backslash in it into a way out of the page; the query plays no
+    # part in that
+    if "%2f" in parts.path.lower() or "%5c" in parts.path.lower():
+        return False
     page_path = unquote(parts.path)
     return (
         not parts.scheme

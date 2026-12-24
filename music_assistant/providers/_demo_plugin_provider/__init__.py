@@ -195,8 +195,7 @@ class MyDemoPluginprovider(PluginProvider):
         # Answer nothing, or a ConfigActionResult with a message the app shows and/or a url
         # it opens once; its translation_key is looked up in config_actions of strings.json.
         # A provider that declares a "page" can also answer open_page: a path relative to that
-        # page, with an optional query, that the app opens (show_on_page below). quote() keeps
-        # the slashes of a uri as they are: the server drops a path with an encoded slash.
+        # page, with an optional query, that the app opens (show_on_page below).
         # Raise a MusicAssistantError to tell the user the action failed: get_item_by_uri
         # below raises MediaNotFoundError for an unknown item.
         if action_id == "show_on_page":
