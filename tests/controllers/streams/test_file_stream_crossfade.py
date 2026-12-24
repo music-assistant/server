@@ -847,7 +847,7 @@ async def test_a_speaker_takes_a_mixed_track_over_while_its_end_is_made(
     first_task = _serve(rig, first_request)
     await _until(lambda: first.stalled.is_set() or len(first.body) == rig.offset(END))
     if phase == "the mix into the next track":
-        # until the track is read out, a second speaker gets a pass that makes the end for both
+        # a second speaker that catches up before the track is read out gets a pass of its own
         await _until(lambda: rig.mass.player_queues.load_next_queue_item.called)
     begin = rig.offset(1)
     second_request, second = rig.request("b", f"bytes={begin}-", address=OTHER_ADDRESS)

@@ -37,8 +37,6 @@ async def test_a_speaker_that_goes_away_while_the_set_follows_dsp_changes_switch
     sendspin = _sendspin(mass)
     player, _, _ = await _compose(mass, sendspin)
     set_protocol = _set_of(sendspin, player)
-    # combining the speakers has a change of channels waiting too, which is not the one to hear
-    mass.cancel_timer(f"sendspin_mc_channels_{set_protocol.protocol_id}")
     session = set_protocol.playback_session
     mass.streams.audio.mark_dsp_live(mass.config.get_player_dsp_config_id(player.player_id))
     session._switching = session._short_buffer = True
