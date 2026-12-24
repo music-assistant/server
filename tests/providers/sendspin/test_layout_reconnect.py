@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import Mock
-from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -79,7 +78,7 @@ class _WideStream:
         assert self.player.playback_session is not None
         self.session = self.player.playback_session
         # the channel of the 5.1 audio the session makes for the client
-        self.channel = uuid4()
+        self.channel = self.session._get_or_create_preassigned_channel(self.player.protocol_id)
         self.session._member_pipelines[self.player.protocol_id] = _MemberPipeline(
             self.player.protocol_id,
             self.channel,
@@ -121,6 +120,13 @@ class _WideStream:
             self.stream.prepare_audio(wide, _stream_format(6), channel_id=self.channel)
             await self.stream.commit_audio()
 
+    async def end_last_item(self) -> None:
+        """Let the session end its last item, whose last audio is still to be played."""
+        self.session._pull_channels = 6
+        cast("Any", self.session)._get_output_plan = Mock(return_value=None)
+        await self.session._restart_member_pipelines()
+        await self.stream.flush_audio()
+
     def come_back(self, formats: list[SupportedAudioFormat]) -> None:
         """
         Let the connection of the client drop and come back, up to where its roles are attached.
@@ -136,18 +142,24 @@ class _WideStream:
             cast("Any", self.player.provider), self.player.protocol_id
         )
 
-    async def join(self) -> list[tuple[int, bytes]]:
-        """Let the client that came back join the stream, and return what it is sent from there."""
+    async def join(self, *, more_audio: bool = True) -> list[tuple[int, bytes]]:
+        """
+        Let the client that came back join the stream, and return what it is sent from there.
+
+        :param more_audio: False for a session that has no audio left to send.
+        """
         sent_before = len(self.sent)
         self.client.is_connected = True
         self.stream.on_role_join(self.role)
         for _ in range(100):
-            await self.commit(1)
+            if more_audio:
+                await self.commit(1)
             if len(self.sent) > sent_before:
                 break
             # a role that catches up at another sample rate makes its audio in a worker
             await asyncio.sleep(0.01)
-        await self.commit(4)
+        if more_audio:
+            await self.commit(4)
         await self.stream.flush_audio()
         return self.sent[sent_before:]
 
@@ -188,6 +200,24 @@ async def test_a_client_that_comes_back_without_its_layout_gets_the_stereo_audio
         levels = np.concatenate([np.frombuffer(data, dtype="<i2") for _, data in sent]) / 32768
         # the mix the session made, not one of the role that is far louder
         assert np.allclose(levels, _LEVEL, atol=0.001)
+    rig.stream.stop()
+
+
+async def test_a_client_that_comes_back_while_the_last_audio_plays_gets_the_stereo_audio() -> None:
+    """A client that comes back in stereo at the end of the last item gets the mix of the session."""
+    rig = _WideStream()
+    await rig.start()
+    await rig.end_last_item()
+    assert not rig.session._member_pipelines
+
+    rig.come_back([PCM_STEREO])
+
+    assert (rig.requirements().channels, rig.requirements().channel_id) == (2, MAIN_CHANNEL)
+    sent = await rig.join(more_audio=False)
+    assert sent
+    levels = np.concatenate([np.frombuffer(data, dtype="<i2") for _, data in sent]) / 32768
+    # the audio that is still to be played, not the 5.1 audio of it folded by the role
+    assert np.allclose(levels, _LEVEL, atol=0.001)
     rig.stream.stop()
 
 
