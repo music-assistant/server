@@ -2186,6 +2186,28 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             ],
         )
 
+    @final
+    async def remove_external_ids(
+        self, item_id: str | int, external_ids: Iterable[tuple[ExternalID, str]]
+    ) -> None:
+        """
+        Remove external ids from a library item, which may leave it without any.
+
+        :param item_id: Library id of the item.
+        :param external_ids: The external ids to remove; one the item does not have is ignored.
+        """
+        async with self.mass.music.database.deferred_commit():
+            for external_id_type, external_id in normalize_external_ids(external_ids):
+                await self.mass.music.database.delete(
+                    DB_TABLE_EXTERNAL_ID_LOOKUP,
+                    {
+                        "media_type": self.media_type.value,
+                        "item_id": int(item_id),
+                        "external_id_type": external_id_type.value,
+                        "external_id": external_id,
+                    },
+                )
+
     @abstractmethod
     async def match_providers(self, db_item: ItemCls) -> None:
         """

@@ -382,6 +382,7 @@ async def test_refresh_item_preserves_in_library_state() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.metadata.unlink_clean_edition = AsyncMock(side_effect=lambda album: album)
     mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
@@ -427,6 +428,7 @@ async def test_refresh_item_preserves_in_library_false() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.metadata.unlink_clean_edition = AsyncMock(side_effect=lambda album: album)
     mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
@@ -472,6 +474,7 @@ async def test_refresh_item_respects_provider_set_in_library() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
+    mass.metadata.unlink_clean_edition = AsyncMock(side_effect=lambda album: album)
     mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)
@@ -534,6 +537,7 @@ async def test_refresh_item_fetches_the_item_once_from_its_provider() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock(instance_id="spotify_1")
     mass.metadata = AsyncMock()
+    mass.metadata.unlink_clean_edition = AsyncMock(side_effect=lambda album: album)
     mass.cache.delete = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)

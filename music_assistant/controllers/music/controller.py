@@ -2069,6 +2069,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # its name, images and biography back
             media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
             library_id = media_item.item_id
+        elif isinstance(media_item, Album) and library_id is not None:
+            # done before a copy is picked below, as the clean copy may be the preferred one
+            media_item = await self.mass.metadata.unlink_clean_edition(media_item)
 
         # cache in_library state before the provider fetch overwrites media_item
         in_library_cache: dict[tuple[str, str], bool] = {}
