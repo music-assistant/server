@@ -74,7 +74,6 @@ from plexapi.playlist import Playlist as PlexPlaylist
 from plexapi.server import PlexServer
 
 from music_assistant.constants import (
-    DB_TABLE_EXTERNAL_ID_LOOKUP,
     DB_TABLE_PROVIDER_MAPPINGS,
     DEFAULT_AUDIOBOOK_PODCAST_GENRE,
     LOUDNESS_MEASUREMENT_MIN_LUFS,
@@ -1439,33 +1438,25 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         """
         # the sync leaves an unchanged track alone and an update only adds external ids,
         # so neither takes a wrong recording id away
-        rows = await self.mass.music.database.get_rows_from_query(
-            f"SELECT item_id, external_id FROM {DB_TABLE_EXTERNAL_ID_LOOKUP} "
-            "WHERE media_type = :media_type AND external_id_type = :external_id_type "
-            "AND external_id IN :external_ids",
-            {
-                "media_type": MediaType.TRACK.value,
-                "external_id_type": ExternalID.MB_RECORDING.value,
-                "external_ids": tuple(set(release_track_ids.values())),
-            },
-            limit=0,
+        tracks = self.mass.music.tracks
+        stored = await tracks.get_library_items_by_external_id_batch(
+            ExternalID.MB_RECORDING, release_track_ids.values()
         )
-        for row in rows:
-            stored_id: str = row["external_id"]
-            try:
-                library_track = await self.mass.music.tracks.get_library_item(row["item_id"])
-            except MediaNotFoundError:
-                continue  # removed in the meantime
-            if not any(
-                mapping.provider_instance == self.instance_id
-                and release_track_ids.get(mapping.item_id) == stored_id
+        for item_id, release_track_id in release_track_ids.items():
+            if (library_track := stored.get(release_track_id)) is None or not any(
+                mapping.provider_instance == self.instance_id and mapping.item_id == item_id
                 for mapping in library_track.provider_mappings
             ):
                 continue
-            await self.mass.music.tracks.set_external_ids(
+            try:
+                # read again, to keep any id added since the lookup
+                library_track = await tracks.get_library_item(library_track.item_id)
+            except MediaNotFoundError:
+                continue  # removed in the meantime
+            await tracks.set_external_ids(
                 library_track.item_id,
-                (library_track.external_ids - {(ExternalID.MB_RECORDING, stored_id)})
-                | {(ExternalID.MB_TRACK, stored_id)},
+                (library_track.external_ids - {(ExternalID.MB_RECORDING, release_track_id)})
+                | {(ExternalID.MB_TRACK, release_track_id)},
             )
 
     async def _watch_library_changes(self) -> None:
