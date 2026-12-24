@@ -72,10 +72,7 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_OUTPUT_CHANNELS,
-    CONF_STEREO_UPMIX,
-    CONF_STEREO_UPMIX_CENTRE,
-    CONF_STEREO_UPMIX_LFE_HZ,
-    CONF_STEREO_UPMIX_SUB,
+    CONF_STEREO_SOURCES,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
     CONF_VALUE_DISABLED,
@@ -88,7 +85,6 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION_TRACKS,
     DEFAULT_CROSSOVER_FREQUENCY,
     DEFAULT_HIGH_PASS_MAIN_SPEAKERS,
-    DEFAULT_STEREO_UPMIX_LFE_HZ,
     DEFAULT_SUBWOOFER_LEVEL,
     DEFAULT_SUBWOOFER_OWN_CROSSOVER,
     DSP_IRS_DIRNAME,
@@ -97,11 +93,7 @@ from music_assistant.constants import (
     MASS_LOGGER_NAME,
     MIN_CROSSFADE_DURATION,
     MULTI_CHANNEL_LAYOUTS,
-    STEREO_UPMIX_ALL,
-    STEREO_UPMIX_CENTRE_MIX,
-    STEREO_UPMIX_CENTRE_OFF,
-    STEREO_UPMIX_FRONT,
-    STEREO_UPMIX_SUB_LOWPASS,
+    STEREO_SOURCES_FRONT_SPEAKERS,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
@@ -210,6 +202,7 @@ from music_assistant.helpers.ffmpeg import (
     FFMpeg,
     add_input_fflag,
     get_ffmpeg_overlay_stream,
+    get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -227,7 +220,6 @@ from music_assistant.helpers.playlists import (
 )
 from music_assistant.helpers.process import descriptor_path
 from music_assistant.helpers.provider_access import exact_provider, playback_sources
-from music_assistant.helpers.surround import stereo_upmix_filters
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 from music_assistant.helpers.util import (
     remove_file,
@@ -1861,16 +1853,22 @@ class StreamsAudio:
         :param player: The protocol that renders the audio, if it is attached.
         :param protocol_id: The id of the protocol that renders the audio.
         """
-        own = player.player.own_protocol if player and player.player else None
-        fallback = (
-            self.mass.config.get_protocol_value(own.protocol_id, CONF_OUTPUT_CHANNELS, "stereo")
-            if own
-            else "stereo"
+        return self._get_rendering_protocol_value(
+            player, protocol_id, CONF_OUTPUT_CHANNELS, "stereo"
         )
-        source_id = protocol_id
-        if player:
-            source_id = player.underlying_protocol_id or player.protocol_id
-        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
+
+    def get_stereo_sources(self, player: PlayerProtocol) -> str:
+        """
+        Return how a stereo or mono source plays in the 5.1 or 7.1 stream of a protocol.
+
+        Front speakers only, all speakers or upmix, stored where the output channels of that
+        protocol are (see `get_output_channels`).
+
+        :param player: The protocol that renders the audio.
+        """
+        return self._get_rendering_protocol_value(
+            player, player.protocol_id, CONF_STEREO_SOURCES, STEREO_SOURCES_FRONT_SPEAKERS
+        )
 
     def stream_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
         """
@@ -2141,7 +2139,13 @@ class StreamsAudio:
             else None
         )
         try:
-            async with aclosing(self._iter_audio_source_pcm(streamdetails, pcm_format)) as pcm:
+            async with aclosing(
+                self._iter_audio_source_pcm(
+                    streamdetails,
+                    pcm_format,
+                    source_session.player_id if source_session is not None else None,
+                )
+            ) as pcm:
                 async for chunk in pcm:
                     bytes_received += len(chunk)
                     if analysis_tap is not None:
@@ -2372,16 +2376,17 @@ class StreamsAudio:
                 )
             # read from buffer with filters applied (volume normalization, speed, fade-in, etc.)
             # if no processing needed, this yields directly from the buffer
-            upmix = self._stereo_upmix_filters(
-                streamdetails.queue_id,
-                audio_buffer.pcm_format.channels,
-                pcm_format.channels,
-            )
             channel_conform = True
-            if upmix:
-                # the upmix places the channels itself. The usual widen would run first
-                # and leave the other speakers silent for the copy to read.
-                filter_params.extend(upmix)
+            if pcm_format.channels > 2 and (
+                stereo_source_filter := self._stereo_source_filter(
+                    self.mass.player_queues.player_id_for(queue_item.queue_id),
+                    audio_buffer.pcm_format.channels,
+                    pcm_format.channels,
+                )
+            ):
+                # after the volume normalization of the item, in place of the widening onto
+                # the front pair, which FFmpeg would run ahead of every filter
+                filter_params.append(stereo_source_filter)
                 channel_conform = False
             media_stream_gen = audio_buffer.get_stream(
                 output_format=pcm_format,
@@ -5945,8 +5950,16 @@ class StreamsAudio:
         self,
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
+        player_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
-        """Yield PCM for an AudioSource, bypassing ffmpeg when formats match."""
+        """
+        Yield PCM for an AudioSource, bypassing ffmpeg when formats match.
+
+        :param streamdetails: The stream details of the source.
+        :param pcm_format: Output PCM format the consumer wants.
+        :param player_id: The player the source plays on, whose stereo sources setting
+            places a stereo source in a 5.1 or 7.1 stream.
+        """
         # deliberately the advertised format: an AudioSource provider states the
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
@@ -5956,18 +5969,20 @@ class StreamsAudio:
                     yield chunk
             return
         # format mismatch → fall back to ffmpeg for resampling (still small chunks)
-        upmix = self._stereo_upmix_filters(
-            streamdetails.queue_id,
-            streamdetails.audio_format.channels,
-            pcm_format.channels,
+        stereo_source_filter = (
+            self._stereo_source_filter(
+                player_id, streamdetails.audio_format.channels, pcm_format.channels
+            )
+            if pcm_format.channels > 2
+            else None
         )
         async with aclosing(
             self.get_media_stream(
                 streamdetails=streamdetails,
                 pcm_format=pcm_format,
-                filter_params=upmix or None,
+                filter_params=[stereo_source_filter] if stereo_source_filter else None,
                 chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
-                channel_conform=not upmix,
+                channel_conform=stereo_source_filter is None,
             )
         ) as media_stream:
             async for chunk in media_stream:
@@ -6040,46 +6055,45 @@ class StreamsAudio:
             dsp.enabled = False
         return dsp
 
-    def _stereo_upmix_filters(
-        self, queue_id: str | None, input_channels: int, output_channels: int
-    ) -> list[str]:
+    def _stereo_source_filter(
+        self, player_id: str | None, input_channels: int, output_channels: int
+    ) -> str | None:
         """
-        Return the upmix filters for a stereo source on this queue, or none.
+        Return the filter that places a mono or stereo source in the stream of a player, or None.
 
-        :param queue_id: The queue the audio plays on.
+        :param player_id: The player the audio plays on.
         :param input_channels: Channel count of the audio being read.
         :param output_channels: Channel count of the stream being opened.
         """
-        if not queue_id or input_channels > 2 or output_channels <= 2:
-            return []
-        player = self.mass.players.get_player(self.mass.player_queues.player_id_for(queue_id))
-        protocol = player.own_protocol if player is not None else None
+        if input_channels > 2 or output_channels <= 2 or player_id is None:
+            return None
+        player = self.mass.players.get_player(player_id)
+        protocol = player.resolve_output_protocol() if player is not None else None
         if protocol is None:
-            return []
-        level = self.mass.config.get_protocol_value(
-            protocol.protocol_id, CONF_STEREO_UPMIX, STEREO_UPMIX_FRONT
+            return None
+        return get_ffmpeg_stereo_source_filter(
+            self.get_stereo_sources(protocol), input_channels, output_channels
         )
-        if level != STEREO_UPMIX_ALL:
-            return []
-        centre = (
-            self.mass.config.get_protocol_value(
-                protocol.protocol_id, CONF_STEREO_UPMIX_CENTRE, STEREO_UPMIX_CENTRE_OFF
-            )
-            == STEREO_UPMIX_CENTRE_MIX
+
+    def _get_rendering_protocol_value(
+        self, player: PlayerProtocol | None, protocol_id: str, key: str, default: str
+    ) -> str:
+        """
+        Return an audio setting of the protocol that renders the audio (see `get_output_channels`).
+
+        :param player: The protocol that renders the audio, if it is attached.
+        :param protocol_id: The id of the protocol that renders the audio.
+        :param key: The key of the setting.
+        :param default: The value when no protocol stores one.
+        """
+        own = player.player.own_protocol if player and player.player else None
+        fallback = (
+            self.mass.config.get_protocol_value(own.protocol_id, key, default) if own else default
         )
-        sub = self.mass.config.get_protocol_value(
-            protocol.protocol_id, CONF_STEREO_UPMIX_SUB, STEREO_UPMIX_SUB_LOWPASS
-        )
-        lfe_hz = self.mass.config.get_protocol_value(
-            protocol.protocol_id, CONF_STEREO_UPMIX_LFE_HZ, DEFAULT_STEREO_UPMIX_LFE_HZ
-        )
-        return stereo_upmix_filters(
-            input_channels,
-            output_channels,
-            centre=centre,
-            lfe=sub == STEREO_UPMIX_SUB_LOWPASS,
-            lfe_hz=int(lfe_hz) if lfe_hz is not None else DEFAULT_STEREO_UPMIX_LFE_HZ,
-        )
+        source_id = protocol_id
+        if player:
+            source_id = player.underlying_protocol_id or player.protocol_id
+        return self.mass.config.get_protocol_value(source_id, key, fallback)
 
     def _is_dsp_active_for_queue(self, queue_id: str | None) -> bool:
         """

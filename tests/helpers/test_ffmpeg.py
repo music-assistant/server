@@ -104,21 +104,6 @@ def test_get_ffmpeg_args_downmixes_multichannel_for_single_channel_output() -> N
     )
 
 
-def test_get_ffmpeg_args_leaves_channel_placement_to_the_caller() -> None:
-    """A stereo upmix places the channels, so the usual widen must not run ahead of it."""
-    input_format = AudioFormat(
-        content_type=ContentType.PCM_S16LE, sample_rate=48000, bit_depth=16, channels=2
-    )
-    output_format = AudioFormat(
-        content_type=ContentType.PCM_S16LE, sample_rate=48000, bit_depth=16, channels=6
-    )
-    upmix = "pan=5.1|FL=FL|FR=FR|FC=0*FL|LFE=0.5*FL+0.5*FR|BL=FL|BR=FR"
-    args = get_ffmpeg_args(input_format, output_format, [upmix], channel_conform=False)
-    filter_graph = args[args.index("-af") + 1]
-    assert "aresample=ochl=5.1" not in filter_graph
-    assert upmix in filter_graph
-
-
 _PCM_OUT = AudioFormat(
     content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=2
 )

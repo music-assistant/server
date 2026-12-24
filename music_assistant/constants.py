@@ -188,19 +188,11 @@ MULTI_CHANNEL_LAYOUTS: Final[dict[int, str]] = {
     6: ChannelLayout.LAYOUT_5_1.value,
     8: ChannelLayout.LAYOUT_7_1.value,
 }
-# How a stereo source is placed in a surround layout.
-CONF_STEREO_UPMIX: Final[str] = "stereo_upmix"
-STEREO_UPMIX_FRONT: Final[str] = "front"
-STEREO_UPMIX_ALL: Final[str] = "all"
-CONF_STEREO_UPMIX_CENTRE: Final[str] = "stereo_upmix_centre"
-STEREO_UPMIX_CENTRE_OFF: Final[str] = "off"
-STEREO_UPMIX_CENTRE_MIX: Final[str] = "mix"
-CONF_STEREO_UPMIX_SUB: Final[str] = "stereo_upmix_sub"
-STEREO_UPMIX_SUB_OFF: Final[str] = "off"
-STEREO_UPMIX_SUB_LOWPASS: Final[str] = "lowpass"
-CONF_STEREO_UPMIX_LFE_HZ: Final[str] = "stereo_upmix_lfe_hz"
-DEFAULT_STEREO_UPMIX_LFE_HZ: Final[int] = 80
-STEREO_UPMIX_LFE_HZ_RANGE: Final[tuple[int, int]] = (40, 200)
+# How a stereo or mono source plays in a 5.1 or 7.1 stream.
+CONF_STEREO_SOURCES: Final[str] = "stereo_sources"
+STEREO_SOURCES_FRONT_SPEAKERS: Final[str] = "front_speakers"
+STEREO_SOURCES_ALL_SPEAKERS: Final[str] = "all_speakers"
+STEREO_SOURCES_UPMIX: Final[str] = "upmix"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
@@ -608,57 +600,21 @@ CONF_ENTRY_OUTPUT_CHANNELS = ConfigEntry(
     requires_reload=True,
 )
 
-CONF_ENTRY_STEREO_UPMIX = ConfigEntry(
-    key=CONF_STEREO_UPMIX,
+CONF_ENTRY_STEREO_SOURCES = ConfigEntry(
+    key=CONF_STEREO_SOURCES,
     type=ConfigEntryType.STRING,
     options=[
-        ConfigValueOption(STEREO_UPMIX_FRONT),
-        ConfigValueOption(STEREO_UPMIX_ALL),
+        ConfigValueOption(STEREO_SOURCES_FRONT_SPEAKERS),
+        ConfigValueOption(STEREO_SOURCES_ALL_SPEAKERS),
+        ConfigValueOption(STEREO_SOURCES_UPMIX),
     ],
-    default_value=STEREO_UPMIX_FRONT,
+    default_value=STEREO_SOURCES_FRONT_SPEAKERS,
     category="protocol_generic",
-    depends_on=CONF_SURROUND_OUTPUT,
-    depends_on_value_not=SURROUND_OFF,
+    # one value only can be named: left, right and mono enable it too, where it does nothing
+    depends_on=CONF_OUTPUT_CHANNELS,
+    depends_on_value_not="stereo",
+    requires_reload=True,
 )
-
-CONF_ENTRY_STEREO_UPMIX_CENTRE = ConfigEntry(
-    key=CONF_STEREO_UPMIX_CENTRE,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption(STEREO_UPMIX_CENTRE_OFF),
-        ConfigValueOption(STEREO_UPMIX_CENTRE_MIX),
-    ],
-    default_value=STEREO_UPMIX_CENTRE_OFF,
-    category="protocol_generic",
-    depends_on=CONF_STEREO_UPMIX,
-    depends_on_value=STEREO_UPMIX_ALL,
-)
-
-CONF_ENTRY_STEREO_UPMIX_SUB = ConfigEntry(
-    key=CONF_STEREO_UPMIX_SUB,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption(STEREO_UPMIX_SUB_OFF),
-        ConfigValueOption(STEREO_UPMIX_SUB_LOWPASS),
-    ],
-    default_value=STEREO_UPMIX_SUB_LOWPASS,
-    category="protocol_generic",
-    depends_on=CONF_STEREO_UPMIX,
-    depends_on_value=STEREO_UPMIX_ALL,
-)
-
-CONF_ENTRY_STEREO_UPMIX_LFE_HZ = ConfigEntry(
-    key=CONF_STEREO_UPMIX_LFE_HZ,
-    type=ConfigEntryType.INTEGER,
-    default_value=DEFAULT_STEREO_UPMIX_LFE_HZ,
-    range=STEREO_UPMIX_LFE_HZ_RANGE,
-    category="protocol_generic",
-    # sub defaults to low-pass, so a cutoff that depended on the sub choice
-    # would stay enabled while the upmix level is still front speakers only
-    depends_on=CONF_STEREO_UPMIX,
-    depends_on_value=STEREO_UPMIX_ALL,
-)
-
 
 CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(
     key=CONF_VOLUME_NORMALIZATION_TARGET,

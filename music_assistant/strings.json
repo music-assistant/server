@@ -215,33 +215,14 @@
         "mono": "[%key:common::config_entries::output_channels::options::mono%]"
       }
     },
-    "stereo_upmix": {
-      "label": "Upmix level",
-      "description": "Front speakers only keeps a stereo or mono source on the front pair. All speakers copies front left to every left speaker and front right to every right speaker. A source that already has more than two channels is left as it is.",
+    "stereo_sources": {
+      "label": "Stereo sources",
+      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Front speakers only plays it on the front left and right speakers. All speakers also plays the left channel on every left speaker and the right channel on every right speaker. Surround spreads it over the speakers: what both channels share goes to the centre and the ambience to the surround speakers, a little quieter overall. The subwoofer gets no stereo music, and music recorded in surround is left as it is.",
       "options": {
-        "front": "Front speakers only",
-        "all": "All speakers"
+        "front_speakers": "Front speakers only",
+        "all_speakers": "All speakers",
+        "upmix": "Surround"
       }
-    },
-    "stereo_upmix_centre": {
-      "label": "Upmix centre channel",
-      "description": "Off leaves the centre silent. Mix puts the average of left and right on the centre speaker.",
-      "options": {
-        "off": "Off",
-        "mix": "Mix of left and right"
-      }
-    },
-    "stereo_upmix_sub": {
-      "label": "Upmix subwoofer",
-      "description": "Off leaves the subwoofer silent. Low-pass sends the average of left and right through the cutoff below.",
-      "options": {
-        "off": "Off",
-        "lowpass": "Low-pass of left and right"
-      }
-    },
-    "stereo_upmix_lfe_hz": {
-      "label": "Upmix subwoofer low-pass",
-      "description": "Low-pass cutoff, in hertz, of the left and right average sent to the subwoofer."
     },
     "playback_quality": {
       "label": "Playback quality",

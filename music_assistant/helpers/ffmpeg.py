@@ -22,6 +22,8 @@ from music_assistant.constants import (
     CACHE_ATTR_LIBSOXR_PRESENT,
     MASS_USER_AGENT,
     MULTI_CHANNEL_LAYOUTS,
+    STEREO_SOURCES_ALL_SPEAKERS,
+    STEREO_SOURCES_UPMIX,
     VERBOSE_LOG_LEVEL,
 )
 
@@ -58,6 +60,16 @@ _CREDENTIAL_HEADER_PATTERN: Final = re.compile(r"\b(authorization|cookie):[^\n]*
 # restores its original level. _get_channel_conform_filter avoids the same loss on the
 # main decode path by duplicating the channel instead.
 _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
+
+# Each side of a stereo source on every speaker of that side, centre and LFE silent.
+_ALL_SPEAKERS_PANS: Final[dict[int, str]] = {
+    6: "pan=5.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR",
+    8: "pan=7.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR|SL=FL|SR=FR",
+}
+# The surround filter puts out its audio half a window (4096 samples by default) late, at
+# every sample rate. Padding the end and trimming that much off the start lines the upmix up
+# with its source to the sample and keeps its length.
+_UPMIX_DELAY_SAMPLES: Final[int] = 2048
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
 # so every input we open has to bring its own copy.
@@ -715,6 +727,39 @@ def get_ffmpeg_resample_filter(
     if output_format.bit_depth == 16 and input_format.bit_depth > 16:
         resample_filter += ":osf=s16:dither_method=triangular_hp"
     return resample_filter
+
+
+def get_ffmpeg_stereo_source_filter(
+    stereo_sources: str, input_channels: int, output_channels: int
+) -> str | None:
+    """
+    Return the filter that places a mono or stereo source in a 5.1 or 7.1 stream.
+
+    The filter puts out the full layout, so it takes the place of the widening onto the front
+    pair: pass ``channel_conform=False`` with it. None means the source plays on the front
+    pair as it does without the filter: for front speakers only, for a source of more than
+    two channels and for a stream that is not 5.1 or 7.1.
+
+    :param stereo_sources: How stereo sources play (the stereo sources setting).
+    :param input_channels: Channel count of the source.
+    :param output_channels: Channel count of the stream.
+    """
+    layout = MULTI_CHANNEL_LAYOUTS.get(output_channels)
+    if layout is None or input_channels > 2:
+        return None
+    if stereo_sources == STEREO_SOURCES_ALL_SPEAKERS:
+        placement = _ALL_SPEAKERS_PANS[output_channels]
+    elif stereo_sources == STEREO_SOURCES_UPMIX:
+        placement = (
+            f"apad=pad_len={_UPMIX_DELAY_SAMPLES},"
+            f"surround=chl_out={layout}:lfe=0,"
+            f"atrim=start_sample={_UPMIX_DELAY_SAMPLES}"
+        )
+    else:
+        return None
+    if input_channels == 1:
+        return f"pan=stereo|c0=c0|c1=c0,{placement}"
+    return placement
 
 
 def get_ffmpeg_args(  # noqa: PLR0915
