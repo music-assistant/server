@@ -50,6 +50,45 @@ MEDIA_TABLES = (
 )
 
 
+async def test_clear_empty_audible_descriptions(database: DatabaseConnection) -> None:
+    """Only placeholder descriptions on Audible audiobooks need a fresh lookup."""
+    await database.execute("ALTER TABLE audiobooks ADD COLUMN metadata TEXT")
+    await database.execute(
+        "CREATE TABLE provider_mappings (item_id INTEGER, media_type TEXT, provider_domain TEXT)"
+    )
+    await database.execute(
+        """INSERT INTO audiobooks (item_id, metadata) VALUES
+            (1, '{"description":"","chapters":[1]}'),
+            (2, '{"description":"None"}'),
+            (3, '{"description":"A voyage."}'),
+            (4, '{"description":"None"}'),
+            (5, '{"description":""}'),
+            (6, '{broken'),
+            (7, NULL)"""
+    )
+    await database.execute(
+        """INSERT INTO provider_mappings VALUES
+            (1, 'audiobook', 'audible'), (2, 'audiobook', 'audible'),
+            (3, 'audiobook', 'audible'), (4, 'audiobook', 'other'),
+            (5, 'podcast', 'audible'), (6, 'audiobook', 'audible'),
+            (7, 'audiobook', 'audible')"""
+    )
+    for _ in range(2):
+        await migrate_database(
+            MagicMock(), database, MagicMock(), prev_version=76, create_tables=AsyncMock()
+        )
+    rows = await database.get_rows_from_query("SELECT metadata FROM audiobooks ORDER BY item_id")
+    assert [row["metadata"] for row in rows] == [
+        '{"chapters":[1]}',
+        "{}",
+        '{"description":"A voyage."}',
+        '{"description":"None"}',
+        '{"description":""}',
+        "{broken",
+        None,
+    ]
+
+
 async def test_migration_adds_disc_subtitle_column_to_album_tracks(
     database: DatabaseConnection,
 ) -> None:
