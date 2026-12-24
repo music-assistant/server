@@ -450,12 +450,13 @@ class _PipelineConfig:
     on_layout: bool = False
 
     @property
-    def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...], int, int]:
+    def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...], int, int, bool]:
         return (
             self.requires_transform,
             self.filter_params,
             self.input_channels,
             self.output_channels,
+            self.on_layout,
         )
 
 

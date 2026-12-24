@@ -651,7 +651,7 @@ def test_a_member_without_a_layout_keeps_its_pipeline(pull_channels: int) -> Non
 
     assert (config.input_channels, config.output_channels) == (2, 2)
     assert config.filter_params == ("volume=0.5",)
-    assert config.signature == (True, ("volume=0.5",), 2, 2)
+    assert config.signature == (True, ("volume=0.5",), 2, 2, False)
     plan_call = cast("MagicMock", session.player.mass.streams.audio.get_player_output_plan)
     assert plan_call.call_args.args[1] is session._pcm_format
     assert plan_call.call_args.kwargs["handoff_format"] is session._pcm_format
@@ -666,6 +666,13 @@ def test_a_pipeline_is_another_one_when_it_takes_or_gives_other_channels() -> No
     }
 
     assert len(signatures) == 5
+
+
+def test_a_pipeline_on_a_layout_is_another_one_than_the_same_chain_without_a_layout() -> None:
+    """The same filters and channel counts on a layout make another pipeline."""
+    on_layout = _PipelineConfig(True, ("volume=0.5",), on_layout=True)
+
+    assert on_layout.signature != _PipelineConfig(True, ("volume=0.5",)).signature
 
 
 @pytest.mark.parametrize(
@@ -941,3 +948,16 @@ async def test_a_client_of_a_pipeline_on_a_layout_gets_its_channel_in_the_count_
     channel = session._resolve_channel_for_player(MEMBER_ID)
 
     assert channel == (pipeline.channel_id if own_channel else MAIN_CHANNEL)
+
+
+async def test_a_pipeline_that_leaves_its_layout_with_the_same_chain_starts_over() -> None:
+    """A pipeline on a layout does not count as playing the same chain without a layout."""
+    session = _layout_member_session(2, None)
+    _stereo_output_pipeline(session, on_layout=True)
+    cast("Any", session)._read_pipeline_config = lambda _player_id, **_kwargs: _PipelineConfig(
+        True, ("volume=0.5",), "dsp-config"
+    )
+
+    answer = await session._hand_over_dsp("dsp-config", heard_late=True)
+
+    assert answer == LiveDspAnswer(taken=False)
