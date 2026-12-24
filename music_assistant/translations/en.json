@@ -1188,6 +1188,7 @@
   "core.room_correction.errors.invalid_calibration": "The microphone calibration file cannot be read.",
   "core.room_correction.errors.invalid_state": "The measurement cannot do this right now.",
   "core.room_correction.errors.listen_longer": "Listen to both sounds a little longer first.",
+  "core.room_correction.errors.multi_channel_output": "Room correction works on stereo output. Set the output channels of this player to stereo first.",
   "core.room_correction.errors.no_capture": "No microphone is connected to the measurement.",
   "core.room_correction.errors.no_pair_cancel": "The speaker pair has no bass mode it can cancel.",
   "core.room_correction.errors.no_volume_control": "Room correction needs a player whose volume can be set.",

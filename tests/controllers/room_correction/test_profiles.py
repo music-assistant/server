@@ -10,6 +10,7 @@ import shutil
 import threading
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -30,6 +31,7 @@ from music_assistant_models.dsp import (
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InsufficientPermissions, InvalidCommand, InvalidDataError
 from music_assistant_models.room_correction import (
+    RoomCorrectionErrorCode,
     RoomCorrectionProfile,
     RoomCorrectionSetting,
     RoomCorrectionVariant,
@@ -50,7 +52,11 @@ from music_assistant.controllers.streams.audio import LiveDspAnswer
 from tests.common import as_user
 
 if TYPE_CHECKING:
+    from music_assistant_models.event import MassEvent
+
+    from music_assistant.controllers.room_correction.controller import RoomCorrectionController
     from music_assistant.mass import MusicAssistant
+    from tests.controllers.room_correction.common import PlayerDouble
 
 PLAYER_ID = "player-1"
 DETAILS = ProfileDetails(
@@ -569,6 +575,39 @@ async def test_a_setting_that_names_a_profile_that_is_not_stored_counts_as_off(
         player_id=PLAYER_ID
     )
     assert mass.room_correction.playing_profile(PLAYER_ID) is None
+
+
+async def test_the_setting_says_when_the_output_of_its_player_plays_no_correction(
+    mass: MusicAssistant, controller: RoomCorrectionController, player: PlayerDouble
+) -> None:
+    """While its player's own stream plays 5.1 or 7.1 a setting says so, and keeps its profile."""
+    profile = await _add(mass)
+    mass.config.set(
+        f"room_correction/{PLAYER_ID}/setting", {"enabled": True, "profile_id": profile.profile_id}
+    )
+    stereo = controller.get_room_correction(PLAYER_ID)
+    sent: asyncio.Future[RoomCorrectionSetting] = asyncio.get_running_loop().create_future()
+
+    def _on_setting(event: MassEvent) -> None:
+        if not sent.done():
+            sent.set_result(event.data)
+
+    mass.subscribe(_on_setting, EventType.ROOM_CORRECTION_SETTING_UPDATED, PLAYER_ID)
+
+    player.fresh_start_protocol = SimpleNamespace(layout_channel_count=lambda: 6)
+    mass.signal_event(EventType.PLAYER_CONFIG_UPDATED, object_id=PLAYER_ID)
+    async with asyncio.timeout(1):
+        await sent
+
+    wide = replace(stereo, unavailable_reason=RoomCorrectionErrorCode.MULTI_CHANNEL_OUTPUT)
+    assert stereo == RoomCorrectionSetting(
+        player_id=PLAYER_ID, enabled=True, profile_id=profile.profile_id
+    )
+    assert controller.get_room_correction(PLAYER_ID) == wide
+    assert sent.result() == wide
+    selected = controller.selected_profile(PLAYER_ID)
+    assert selected is not None
+    assert selected.profile_id == profile.profile_id
 
 
 async def test_a_kept_player_that_chose_no_profile_plays_the_correction_of_the_merged_one(

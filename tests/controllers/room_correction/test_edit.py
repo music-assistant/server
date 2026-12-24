@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -106,6 +107,25 @@ async def test_edit_opens_what_the_profile_plays_and_saves_it_in_place(
     playing = controller.playing_profile(PLAYER_ID)
     assert playing is not None
     assert playing.profile_id == saved.profile_id
+
+
+async def test_edit_of_a_player_whose_stream_plays_5_1_or_7_1_is_refused(
+    controller: RoomCorrectionController, player: PlayerDouble
+) -> None:
+    """A profile is not opened while its player's own stream plays 5.1 or 7.1, and stays chosen."""
+    session = await start_session(controller)
+    await measure_to_result(session)
+    saved = await controller.save_profile(session.session_id, DETAILED, "Sofa")
+    player.fresh_start_protocol = SimpleNamespace(
+        protocol_id="protocol-1", layout_channel_count=lambda: 6
+    )
+
+    with pytest.raises(ActionUnavailable, match=ERROR_MESSAGES[ErrorCode.MULTI_CHANNEL_OUTPUT]):
+        await controller.edit_profile(saved.profile_id)
+
+    assert controller.sessions == {}
+    assert controller.list_profiles(PLAYER_ID) == [saved]
+    assert controller.get_room_correction(PLAYER_ID).profile_id == saved.profile_id
 
 
 @pytest.mark.parametrize("other_selected", [False, True])

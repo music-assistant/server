@@ -554,7 +554,7 @@ async def test_speaker_set_to_one_channel_is_measured_as_one_speaker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The output channels set for the output an idle player will play through count."""
-    output = SimpleNamespace(protocol_id="protocol-1")
+    output = SimpleNamespace(protocol_id="protocol-1", layout_channel_count=lambda: None)
     player.fresh_start_protocol = output
     channels = Mock(return_value="left")
     monkeypatch.setattr(mass.streams.audio, "get_output_channels", channels)
@@ -566,15 +566,17 @@ async def test_speaker_set_to_one_channel_is_measured_as_one_speaker(
 
 
 @pytest.mark.parametrize("output_channels", ["5.1", "7.1"])
-async def test_speaker_set_to_5_1_or_7_1_is_measured_as_a_stereo_player(
+async def test_speaker_set_to_5_1_or_7_1_that_gets_a_stereo_stream_is_measured_as_stereo(
     mass: MusicAssistant,
     controller: RoomCorrectionController,
     player: PlayerDouble,
     monkeypatch: pytest.MonkeyPatch,
     output_channels: str,
 ) -> None:
-    """A 5.1 or 7.1 choice plays the stereo sweep on the front pair, so both are measured."""
-    player.fresh_start_protocol = SimpleNamespace(protocol_id="protocol-1")
+    """A 5.1 or 7.1 choice whose codec does not carry that layout plays stereo, both are measured."""
+    player.fresh_start_protocol = SimpleNamespace(
+        protocol_id="protocol-1", layout_channel_count=lambda: None
+    )
     monkeypatch.setattr(
         mass.streams.audio, "get_output_channels", Mock(return_value=output_channels)
     )
@@ -582,6 +584,33 @@ async def test_speaker_set_to_5_1_or_7_1_is_measured_as_a_stereo_player(
     data = await controller.start_session(PLAYER_ID)
 
     assert data.channels == ["FL", "FR"]
+
+
+@pytest.mark.parametrize(("output_channels", "layout"), [("5.1", 6), ("7.1", 8)])
+async def test_player_whose_stream_plays_5_1_or_7_1_is_not_measured(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    output_channels: str,
+    layout: int,
+) -> None:
+    """A player whose own stream plays 5.1 or 7.1 plays no correction, so it plays no signal."""
+    player.fresh_start_protocol = SimpleNamespace(
+        protocol_id="protocol-1", layout_channel_count=lambda: layout
+    )
+    monkeypatch.setattr(
+        mass.streams.audio, "get_output_channels", Mock(return_value=output_channels)
+    )
+
+    with pytest.raises(
+        ActionUnavailable, match=ERROR_MESSAGES[ErrorCode.MULTI_CHANNEL_OUTPUT]
+    ) as refused:
+        await controller.start_session(PLAYER_ID)
+
+    assert refused.value.data == {"code": ErrorCode.MULTI_CHANNEL_OUTPUT.value}
+    assert controller.sessions == {}
+    cast("AsyncMock", mass.players.play_media).assert_not_awaited()
 
 
 async def test_room_session_guides_through_room_spots(
