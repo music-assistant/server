@@ -251,6 +251,36 @@ async def test_no_marker_without_item_linkage(
     assert marker is None
 
 
+@pytest.mark.parametrize(
+    "linkage",
+    [
+        [],
+        [{"id": "300", "type": "tracks"}],
+        [{"id": "300", "type": "tracks", "meta": {"addedAt": None}}],
+        [{"type": "tracks", "meta": {"addedAt": ITEMS[0][1]}}],
+    ],
+    ids=["no_entries", "no_meta", "null_date", "no_id"],
+)
+async def test_no_marker_without_newest_item_of_filled_collection(
+    library_manager: TidalLibraryManager, provider_mock: Mock, linkage: list[dict[str, Any]]
+) -> None:
+    """A filled collection without the id and date of its newest item gives no marker."""
+    body = _collection("userCollectionTracks", "tracks", 3, ITEMS)
+    body["data"]["relationships"]["items"]["data"] = linkage
+    [marker] = await _markers(library_manager, provider_mock, MediaType.TRACK, body)
+    assert marker is None
+
+
+async def test_marker_with_null_last_modified(
+    library_manager: TidalLibraryManager, provider_mock: Mock
+) -> None:
+    """A collection without a change date still has a marker of its count and newest item."""
+    body = _collection("userCollectionTracks", "tracks", 3, ITEMS)
+    body["data"]["attributes"]["lastModifiedAt"] = None
+    [marker] = await _markers(library_manager, provider_mock, MediaType.TRACK, body)
+    assert marker == f"3||{ITEMS[0][0]}|{ITEMS[0][1]}"
+
+
 @pytest.mark.parametrize(("media_type", "resource", "item_type"), MARKER_MEDIA_TYPES)
 async def test_marker_takes_one_throttled_request(
     library_manager: TidalLibraryManager,

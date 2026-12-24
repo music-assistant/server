@@ -201,14 +201,11 @@ class TidalLibraryManager:
             return None
         # the linkage is the first page of the listing, which Tidal sorts newest first
         newest = linkage[0] if linkage else {}
-        return "|".join(
-            (
-                str(count),
-                attributes.get("lastModifiedAt", ""),
-                newest.get("id", ""),
-                (newest.get("meta") or {}).get("addedAt", ""),
-            )
-        )
+        newest_id = newest.get("id") or ""
+        added_at = (newest.get("meta") or {}).get("addedAt") or ""
+        if count and not (newest_id and added_at):
+            return None
+        return f"{count}|{attributes.get('lastModifiedAt') or ''}|{newest_id}|{added_at}"
 
     async def add_item(self, item: MediaItemType) -> bool:
         """Add item to library."""
