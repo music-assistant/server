@@ -29,6 +29,11 @@ MAX_TRACEBACK_CHARS = 6000
 MAX_MESSAGE_CHARS = 500
 TRACEBACK_FRAME_LIMIT = 50
 
+# how long to work on a whole log before a pause: without one, the event loop can not keep up
+# with streaming audio
+LOG_WORK_SECONDS = 0.005
+LOG_PAUSE_SECONDS = 0.005
+
 REDACTION_NOTICE = (
     "This report is automatically redacted: passwords, tokens, cookies, account names, "
     "e-mail addresses, IP and MAC addresses, the names of players, users and private "
@@ -74,6 +79,11 @@ _RE_SECRET_ASSIGNMENT = re.compile(
 _RE_COOKIES = re.compile(r"(?:\b(?!q=)[\w-]+=[^;\s\"']*;\s*){2,}[\w-]+=[^;\s\"']*")
 # a user name as a (failed) sign-in reports it, which can be one this server does not know
 _RE_USERNAME = re.compile(r"(?i)\b(user(?:name)?\s)(\"[^\"\r\n]*\"|'[^'\r\n]*')")
+# the name or id of the account that a provider signed in with
+_RE_SIGNED_IN_ACCOUNT = re.compile(
+    r"((?i:\b(?:logged|signed) in(?: to [^\r\n]+?)?|\bconnected to [^\r\n]+?) as (?:user )?|"
+    r"\bauthenticated for ui[dn] )([^\r\n]+)"
+)
 # long token blobs: 32+ chars of token-ish alphabet containing at least one digit
 # (the digit requirement spares long snake_case identifiers and module paths)
 _RE_LONG_TOKEN = re.compile(
@@ -172,11 +182,12 @@ _RE_MAC_ADDRESS = re.compile(
     r"[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])"
 )
 # MAC addresses without separators: behind the prefix of a player id, or a word of its own
-# that holds both letters and digits (which spares timestamps)
+# that holds both letters and digits (which spares timestamps) or is the id of a PTP clock
 _RE_COMPACT_MAC_ADDRESS = re.compile(
     r"(?<![0-9A-Za-z])(?:(ap|up|RINCON_)([0-9A-Fa-f]{12})|"
     # the address of an object is no MAC address, also when its repr is shortened with dots
-    r"(?<!\.\.)((?=\d*[A-Fa-f])(?=[A-Fa-f]*\d)[0-9A-Fa-f]{12})(?![0-9A-Za-z]))"
+    r"(?<!\.\.)((?=\d*[A-Fa-f])(?=[A-Fa-f]*\d)[0-9A-Fa-f]{12}|"
+    r"[0-9A-Fa-f]{6}(?i:fffe)[0-9A-Fa-f]{6})(?![0-9A-Za-z]))"
 )
 _RE_SONOS_HOUSEHOLD = re.compile(r"\bSonos_\w{20,}(?:\.\w+)?")
 # the name a device announces itself with over mDNS, as in "name._googlecast._tcp.local"
@@ -215,6 +226,10 @@ _RE_IPV6_CANDIDATE = re.compile(
 )
 _RE_IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _RE_HOME_DIR = re.compile(r"(?:/(?:Users|home)/|[A-Za-z]:\\Users\\)[^/\\\s:;,'\"]+")
+# the start of a record in the log file: the time, and the level, thread and logger
+_RE_LOG_RECORD = re.compile(
+    r"((?:\A|\n)\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} )(\w+ \([^\r\n]*?\) \[[^\]\r\n]*\] )"
+)
 
 
 class PersonalData:
@@ -299,8 +314,11 @@ def sanitize_text(text: str, personal_data: PersonalData | None = None) -> str:
     :param text: The raw text to sanitize.
     :param personal_data: The personal data of this install to redact as well.
     """
-    text = _RE_SITE_PACKAGES_PATH.sub("", text)
-    text = _RE_MASS_ROOT_PATH.sub("music_assistant/", text)
+    # a pattern that is slow on a long log is skipped for a text that can not match it
+    if "site-packages" in text:
+        text = _RE_SITE_PACKAGES_PATH.sub("", text)
+    if "music_assistant" in text:
+        text = _RE_MASS_ROOT_PATH.sub("music_assistant/", text)
     # the exact values go first, as the patterns below can replace a part of one
     if personal_data:
         text = personal_data.redact_secrets(text)
@@ -311,14 +329,19 @@ def sanitize_text(text: str, personal_data: PersonalData | None = None) -> str:
     text = _RE_AUTH_SCHEME.sub(r"\1 <redacted>", text)
     text = _RE_SECRET_ASSIGNMENT.sub(r"\1\2<redacted>", text)
     text = _RE_USERNAME.sub(r"\1<redacted-username>", text)
+    if " as " in text or " for ui" in text:
+        text = _RE_SIGNED_IN_ACCOUNT.sub(_redact_account, text)
     text = _RE_SONOS_HOUSEHOLD.sub("<redacted-token>", text)
-    if "._" in text:
+    if "._tcp" in text or "._udp" in text:
         text = _RE_MDNS_NAME.sub(_redact_device, text)
-    text = _RE_LOGGED_DEVICE.sub(_redact_logged_device, text)
+    if "(" in text:
+        text = _RE_LOGGED_DEVICE.sub(_redact_logged_device, text)
     text = _RE_LONG_TOKEN.sub("<redacted-token>", text)
-    text = _RE_SHARE.sub(_redact_share, text)
+    if "//" in text:
+        text = _RE_SHARE.sub(_redact_share, text)
     text = _RE_SHARE_NAME.sub(_redact_share_name, text)
-    text = _RE_SHARE_SERVER.sub(_redact_host, text)
+    if "resolve" in text:
+        text = _RE_SHARE_SERVER.sub(_redact_host, text)
     if _RE_MEDIA_EXTENSION.search(text):
         text = _RE_MEDIA_PATH.sub(_redact_media_path, text)
         text = _RE_RELATIVE_MEDIA_PATH.sub(_redact_media_path, text)
@@ -336,7 +359,42 @@ def sanitize_text(text: str, personal_data: PersonalData | None = None) -> str:
     if personal_data:
         text = personal_data.redact_names(text)
     text = _RE_LOCAL_HOST.sub(_redact_local_host, text)
-    return _RE_HOME_ASSISTANT_HOST.sub(_redact_host, text)
+    if ":8123" in text:
+        text = _RE_HOME_ASSISTANT_HOST.sub(_redact_host, text)
+    return text
+
+
+def sanitize_log(log: str, personal_data: PersonalData | None = None) -> str:
+    """
+    Redact privacy-sensitive data from a whole log file, as sanitize_text() does for one text.
+
+    This can take many seconds, so run it in a thread. It pauses often to leave a server that
+    is streaming audio the time for that.
+
+    :param log: The content of the log file.
+    :param personal_data: The personal data of this install to redact as well.
+    """
+    # a log that grew large mostly repeats itself
+    sanitized: dict[str, str] = {}
+    pause_at = time.monotonic() + LOG_WORK_SECONDS
+
+    def sanitize_once(text: str) -> str:
+        nonlocal pause_at
+        if (result := sanitized.get(text)) is None:
+            result = sanitized[text] = sanitize_text(text, personal_data)
+            if time.monotonic() >= pause_at:
+                time.sleep(LOG_PAUSE_SECONDS)
+                pause_at = time.monotonic() + LOG_WORK_SECONDS
+        return result
+
+    parts: list[str] = []
+    position = 0
+    for record in _RE_LOG_RECORD.finditer(log):
+        logged_at, origin = record.groups()
+        parts += (sanitize_once(log[position : record.start()]), logged_at, sanitize_once(origin))
+        position = record.end()
+    parts.append(sanitize_once(log[position:]))
+    return "".join(parts)
 
 
 def redact_url_credentials(text: str) -> str:
@@ -526,6 +584,11 @@ def _compile_any(values: Collection[str], template: str) -> re.Pattern[str] | No
     # the longest first, so a value that holds another one is replaced as a whole
     alternatives = "|".join(re.escape(value) for value in sorted(values, key=len, reverse=True))
     return re.compile(template.replace("{}", alternatives))
+
+
+def _redact_account(match: re.Match[str]) -> str:
+    """Replace the matched account with a stable placeholder behind its lead-in."""
+    return match.group(1) + get_placeholder("account", match.group(2))
 
 
 def _redact_media_path(match: re.Match[str]) -> str:
