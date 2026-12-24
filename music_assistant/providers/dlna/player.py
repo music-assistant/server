@@ -341,29 +341,6 @@ class DLNAPlayer(PlayerProtocol):
         await self.device.async_play()
         self._schedule_state_refresh()
 
-    def _display_metadata(
-        self, media: PlayerMedia, url: str, serves_as_file: bool
-    ) -> tuple[PlayerMedia, str]:
-        """Build DLNA metadata for the selected title format."""
-        title_format = self.get_config_value("dlna_title_format", return_type=str)
-        separators = {"title-artist-album": " - ", "title-artist-album-slash": " / "}
-        if (separator := separators.get(title_format)) and media.title:
-            media = replace(
-                media, title=separator.join(filter(None, (media.title, media.artist, media.album)))
-            )
-        metadata = create_didl_metadata(media, url, serves_as_file)
-        if self.get_config_value("dlna_title_utf8", return_type=bool):
-            metadata = re.sub(
-                r"(<(dc:title|dc:creator|upnp:artist|upnp:album)>)(.*?)(</\2>)",
-                lambda match: (
-                    match.group(1)
-                    + re.sub(r"&#(\d+);", lambda char: chr(int(char.group(1))), match.group(3))
-                    + match.group(4)
-                ),
-                metadata,
-            )
-        return media, metadata
-
     @catch_request_errors
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on given player."""
@@ -555,6 +532,29 @@ class DLNAPlayer(PlayerProtocol):
         await super().on_detach()
         self._cancel_file_start_check()
         await self._device_disconnect()
+
+    def _display_metadata(
+        self, media: PlayerMedia, url: str, serves_as_file: bool
+    ) -> tuple[PlayerMedia, str]:
+        """Build DLNA metadata for the selected title format."""
+        title_format = self.get_config_value("dlna_title_format", return_type=str)
+        separators = {"title-artist-album": " - ", "title-artist-album-slash": " / "}
+        if (separator := separators.get(title_format)) and media.title:
+            media = replace(
+                media, title=separator.join(filter(None, (media.title, media.artist, media.album)))
+            )
+        metadata = create_didl_metadata(media, url, serves_as_file)
+        if self.get_config_value("dlna_title_utf8", return_type=bool):
+            metadata = re.sub(
+                r"(<(dc:title|dc:creator|upnp:artist|upnp:album)>)(.*?)(</\2>)",
+                lambda match: (
+                    match.group(1)
+                    + re.sub(r"&#(\d+);", lambda char: chr(int(char.group(1))), match.group(3))
+                    + match.group(4)
+                ),
+                metadata,
+            )
+        return media, metadata
 
     async def _device_connect(self) -> None:
         """Connect DLNA/DMR Device."""

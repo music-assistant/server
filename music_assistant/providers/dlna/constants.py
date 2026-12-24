@@ -31,9 +31,9 @@ PLAYER_CONFIG_ENTRIES = [
         type=ConfigEntryType.STRING,
         default_value="title",
         options=[
-            ConfigValueOption("title", title="Title only"),
-            ConfigValueOption("title-artist-album", title="Title - Artist - Album"),
-            ConfigValueOption("title-artist-album-slash", title="Title / Artist / Album"),
+            ConfigValueOption("title"),
+            ConfigValueOption("title-artist-album"),
+            ConfigValueOption("title-artist-album-slash"),
         ],
     ),
     ConfigEntry(
