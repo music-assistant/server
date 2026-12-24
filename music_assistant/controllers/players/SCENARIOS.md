@@ -2749,7 +2749,7 @@ started with. DSP is off on every speaker: a speaker with DSP that can not apply
 restarts its playback when its first member joins or its last one leaves, and that start has
 the layout the speakers give by then.
 
-### GROUP-92 · A speaker that plays alone gets its 5.1 or 7.1 stream
+### GROUP-93 · A speaker that plays alone gets its 5.1 or 7.1 stream
 
 Kitchen plays a 5.1 track alone, each channel on its own speaker, and a 7.1 track the same way
 once its output channels are set to 7.1. A stereo track in the same queue plays on its front
@@ -2761,7 +2761,7 @@ pair.
   - `tests/integration/test_multi_channel_members.py::test_a_player_that_plays_alone_gets_its_layout`
   - `tests/integration/test_multi_channel_members.py::test_a_stereo_track_plays_on_the_front_pair_of_a_wide_stream`
 
-### GROUP-93 · A speaker that joins or leaves changes the layout of the next start, not of what plays
+### GROUP-94 · A speaker that joins or leaves changes the layout of the next start, not of what plays
 
 Kitchen plays a 5.1 track alone when Office joins it. Kitchen gets the one grouping command and
 nothing else: its stream and its playback session stay the ones it had. A track that is started
@@ -2775,7 +2775,7 @@ in stereo while Office plays along, in 5.1 once it left.
   - `tests/integration/test_multi_channel_members.py::test_a_change_of_members_leaves_the_stream_alone_and_the_next_start_follows_it`
   - `tests/integration/test_multi_channel_members.py::test_a_seek_and_a_next_by_command_start_in_the_layout_the_members_give`
 
-### GROUP-94 · A continuous stream plays on in its layout after a speaker joined or left
+### GROUP-95 · A continuous stream plays on in its layout after a speaker joined or left
 
 Kitchen plays its queue as one continuous 5.1 stream when Office joins. The stream plays on in
 5.1 into the next track, which fills its front pair, folded to stereo. A Kitchen that leads
@@ -2786,7 +2786,7 @@ Office plays a stereo stream, and that stays stereo into the next track after Of
 - Proven by:
   `tests/integration/test_multi_channel_members.py::test_a_continuous_stream_keeps_its_layout_into_the_next_item`
 
-### GROUP-95 · A next track taken ahead of time starts in the layout the speakers give by then
+### GROUP-96 · A next track taken ahead of time starts in the layout the speakers give by then
 
 Kitchen takes its next track ahead of time and plays a 5.1 track when Office joins. The track
 plays to its end in 5.1 and the next one starts as a stereo stream. After Office left a Kitchen
@@ -2801,7 +2801,7 @@ leads Office.
   - `tests/integration/test_multi_channel_members.py::test_a_next_track_taken_ahead_of_time_starts_in_the_layout_the_members_give`
   - `tests/integration/test_multi_channel_members.py::test_two_tracks_of_the_same_width_crossfade`
 
-### GROUP-96 · A speaker that plays stereo only is not affected by its members
+### GROUP-97 · A speaker that plays stereo only is not affected by its members
 
 Office, whose protocol lists stereo only, plays stereo alone, while Den plays along and after
 Den left, also with its output channels set to 5.1. It gets the one grouping command for each
