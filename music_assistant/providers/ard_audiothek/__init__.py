@@ -911,7 +911,11 @@ class ARDAudiothek(MusicProvider):
             show_title = result["title"]
             length = result["items"]["totalCount"]
             newest = result["items"]["nodes"]
-            checksum = f"{length}.{newest[0]['coreId'] if newest else ''}"
+            checksum = str(length)
+            if newest:
+                # an episode without audio is left out of the listing, so the newest one
+                # getting its audio changes the listing as well
+                checksum += f".{newest[0]['coreId']}.{bool(newest[0]['audioList'])}"
             if (
                 episodes := await self.mass.cache.get(
                     cache_key, provider=self.instance_id, checksum=checksum, allow_bypass=True

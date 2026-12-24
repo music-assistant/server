@@ -303,6 +303,23 @@ async def test_new_episode_reads_the_pages_again(cached_mass: MusicAssistant) ->
     assert [ep.item_id for ep in listed] == ["c", "b"]
 
 
+async def test_newest_episode_that_gets_its_audio_reads_the_pages_again(
+    cached_mass: MusicAssistant,
+) -> None:
+    """An episode that was listed without audio shows up once its audio is there."""
+    api = _FakeApi([_episode("b", 2) | {"audioList": []}, _episode("a", 1)])
+    provider = _provider(cached_mass, api)
+    first = [ep async for ep in provider.get_podcast_episodes("show-1")]
+    api.episodes = [_episode("b", 2), _episode("a", 1)]
+    api.requests.clear()
+
+    listed = [ep async for ep in provider.get_podcast_episodes("show-1")]
+
+    assert [ep.item_id for ep in first] == ["a"]
+    assert len(api.requests) == 2
+    assert [ep.item_id for ep in listed] == ["b", "a"]
+
+
 async def test_changed_count_reads_the_pages_again(cached_mass: MusicAssistant) -> None:
     """A show whose episode count changed is read again."""
     api = _FakeApi([_episode("b", 2), _episode("a", 1)])
