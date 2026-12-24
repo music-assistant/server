@@ -54,7 +54,7 @@ meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
 music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.412/music_assistant_frontend-2.17.412-py3-none-any.whl#sha256=1e58706f513e8f09e0fea67f0b83d200a3b5321406988ef3fc5a662b9f72b03d
-music-assistant-models==1.1.272
+music-assistant-models==1.1.273
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
