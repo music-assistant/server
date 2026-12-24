@@ -463,6 +463,7 @@ class MediaResolver:
         )
         if chapter is not None:
             # user explicitly selected a chapter to play
+            audio_book.resume_position_timestamp = None
             start_chapter = int(chapter) if isinstance(chapter, str) else chapter
             if chapters := audio_book.metadata.chapters:
                 if _chapter := next((x for x in chapters if x.position == start_chapter), None):
@@ -575,6 +576,7 @@ class MediaResolver:
             # play the resolved episode from the position without touching stored progress
             resolved_episode.fully_played = False
             resolved_episode.resume_position_ms = int(start_position * 1000)
+            resolved_episode.resume_position_timestamp = None
         # get the index of the episode
         episode_index = all_episodes.index(resolved_episode)
         # return the (remaining) episode(s) to play
@@ -740,6 +742,7 @@ class MediaResolver:
         if start_position is not None:
             episode.fully_played = False
             episode.resume_position_ms = int(start_position * 1000)
+            episode.resume_position_timestamp = None
             return
         fully_played, resume_position_ms = await self.mass.music.get_resume_position(
             episode, userid=userid
@@ -1043,6 +1046,7 @@ class MediaResolver:
             media_item.fully_played = False
             if start_position is not None:
                 media_item.resume_position_ms = int(start_position * 1000)
+                media_item.resume_position_timestamp = None
             else:
                 # ensure we grab the correct/latest resume point info
                 media_item.resume_position_ms = await self.get_audiobook_resume_point(

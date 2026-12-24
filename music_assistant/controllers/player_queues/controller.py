@@ -1570,6 +1570,8 @@ class PlayerQueuesController(
             resume_pos = 0
         else:
             resume_pos = queue.resume_pos or self._last_played_position(queue)
+            if resume_item is not None:
+                resume_pos = await self._rewind_on_resume(resume_item, int(resume_pos))
 
         if queue.ended and len(queue_items) > 0:
             # the queue played to its end and is parked on its last item,
@@ -3654,14 +3656,6 @@ class PlayerQueuesController(
                     f"Player {self.player_id_for(queue_id)} is not available"
                 )
             session_id = self._open_session(queue_id, queue_data)
-            # handle resume point of audiobook(chapter) or podcast(episode)
-            if seek_position is None:
-                seek_position = (
-                    await self._get_resume_position(queue_item)
-                    if not restarting_ended_queue and (queue_item := self.get_item(queue_id, index))
-                    else 0
-                )
-
             # restore the persisted playback speed for a freshly queued audiobook/episode
             # (an in-session item already carries its speed in extra_attributes)
             if (
@@ -3676,6 +3670,14 @@ class PlayerQueuesController(
                 )
                 if stored_speed != 1.0:
                     queue_item.extra_attributes["playback_speed"] = stored_speed
+
+            # handle resume point of audiobook(chapter) or podcast(episode)
+            if seek_position is None:
+                seek_position = (
+                    await self._get_resume_position(queue_item)
+                    if not restarting_ended_queue and (queue_item := self.get_item(queue_id, index))
+                    else 0
+                )
 
             # try to load the item, retry with next item if it fails
             requested_index = index

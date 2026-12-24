@@ -77,6 +77,14 @@ CONF_PAUSE_TIMEOUT = "pause_timeout"
 DEFAULT_PAUSE_TIMEOUT = 30
 PAUSE_TIMEOUT_RANGE = (30, BUFFER_INACTIVITY_TIMEOUT - 60)
 
+# user preference: the most seconds an audiobook or episode rewinds when it resumes (0 = off)
+PREF_REWIND_ON_RESUME = "rewind_on_resume"
+# no rewind after a shorter pause, which also covers a restart of the stream
+REWIND_MIN_PAUSE = 60
+REWIND_MIN_SECONDS = 5
+# the pause that rewinds by the user's maximum
+REWIND_FULL_PAUSE = 3600
+
 CONF_SMART_SHUFFLE_ENABLED = "smart_shuffle_enabled"
 CONF_SMART_SHUFFLE_SONG_RECENCY = "smart_shuffle_song_recency"
 CONF_SMART_SHUFFLE_ARTIST_RECENCY = "smart_shuffle_artist_recency"

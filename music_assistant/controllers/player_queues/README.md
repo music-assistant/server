@@ -867,6 +867,14 @@ report after a stream error, of an item under 5 seconds that did not play to its
 resuming from idle or a pause does not. The controller also computes and applies resume positions
 for audiobooks and podcast episodes; a finished one starts over from the beginning.
 
+A user can let their audiobooks and episodes rewind a little when they resume (the
+`rewind_on_resume` preference, the most seconds to rewind). The rewind grows with the pause, from
+5 seconds after a minute to the full amount after an hour, and is scaled by the playback speed. It
+counts from `resume_position_timestamp` of the media item: the time of the stored progress, or of
+the last pause or stop in the queue. That time is cleared once used and while the item plays, so a
+stream that restarts after an announcement does not rewind, and it is not set for an explicit start
+position or chapter. The stored progress itself does not change.
+
 Data flow: playback-progress reports / idle transitions → should-count decision → record play count;
 resume-position lookups → seek/resume.
 

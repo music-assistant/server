@@ -67,6 +67,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_impersonated_user,
 )
 from music_assistant.helpers.compare import compare_item_ids
+from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.helpers.util import get_changed_keys, percentage
 from music_assistant.models.music_provider import MusicProvider
@@ -1358,10 +1359,13 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 else None,
             )
         )
-        if not is_playing and isinstance(media_item, Audiobook | PodcastEpisode):
-            # a later pass over the queue resumes from this, not from the enqueue-time bookmark
-            media_item.fully_played = fully_played
-            media_item.resume_position_ms = 0 if fully_played else seconds_played * 1000
+        if isinstance(media_item, Audiobook | PodcastEpisode):
+            # only set while it does not play, so a restart mid-play does not count as a pause
+            media_item.resume_position_timestamp = None if is_playing else utc()
+            if not is_playing:
+                # a later pass over the queue resumes from this, not from the enqueue-time bookmark
+                media_item.fully_played = fully_played
+                media_item.resume_position_ms = 0 if fully_played else seconds_played * 1000
         if fully_played and not is_playing:
             if credit_album := self._claim_album_credit(queue_data, item_to_report):
                 self.mass.create_task(

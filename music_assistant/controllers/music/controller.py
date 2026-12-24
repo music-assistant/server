@@ -2544,7 +2544,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         Returns a boolean with the fully_played status
         and an integer with the resume position in ms.
 
-        :param media_item: The audiobook or episode to get the resume point of.
+        :param media_item: The audiobook or episode to get the resume point of, which gets the
+            time that point was set.
         :param userid: The user to get the resume point for, by default the session user.
         :param pinned: The (provider instance, item id) of the copy the item plays from, whose
             resume point is asked for first.
@@ -2620,9 +2621,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         db_entry = await self.database.get_row(DB_TABLE_MEDIA_PROGRESS, params)
         playlog_point = ResumePoint.from_playlog_row(db_entry) if db_entry else None
 
-        if point := select_resume_point(provider_point, playlog_point):
-            return point.fully_played, point.position_ms
-        return False, 0
+        point = select_resume_point(provider_point, playlog_point)
+        media_item.resume_position_timestamp = point.timestamp if point else None
+        return (point.fully_played, point.position_ms) if point else (False, 0)
 
     async def get_playback_speed(
         self, media_item: Audiobook | PodcastEpisode, userid: str | None = None

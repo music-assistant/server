@@ -65,6 +65,7 @@ from music_assistant.controllers.player_queues.constants import (
     ENQUEUE_OPTION_AUTO,
     MANAGED_POOL_MAX,
     ORDERED_MEDIA_TYPES,
+    PREF_REWIND_ON_RESUME,
     PROBED_DURATION_MEDIA_TYPES,
 )
 from music_assistant.controllers.player_queues.helpers import (
@@ -72,6 +73,7 @@ from music_assistant.controllers.player_queues.helpers import (
     can_be_enqueued,
     external_track_placeholder,
     first_autoplay_index,
+    get_playback_speed,
     handle_play_action,
     has_dynamic_source,
     interleave_groups,
@@ -82,6 +84,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_as_part_of_album,
     played_from_album,
     replace_media_item,
+    rewind_seconds,
 )
 from music_assistant.controllers.player_queues.managed_pool import gate_tracks
 from music_assistant.controllers.players.constants import SwitchedOffAction
@@ -617,7 +620,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the client may have fetched the item before its duration was known
         await self._restore_probed_duration(queue_item)
         if queue_item.duration or getattr(queue_item.media_item, "duration", 0):
-            return max(0, int((resume_position_ms - 500) / 1000))
+            position = max(0, int((resume_position_ms - 500) / 1000))
+            return await self._rewind_on_resume(queue_item, position)
         # seeking needs a duration, which is determined while streaming
         self.logger.debug(
             "Can not resume %s at %ss: its duration is not known (yet)",
@@ -625,6 +629,29 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             int(resume_position_ms / 1000),
         )
         return 0
+
+    async def _rewind_on_resume(self, queue_item: QueueItem, position: int) -> int:
+        """
+        Return where to resume an audiobook or episode, rewound as its user prefers.
+
+        :param queue_item: The queue item that resumes.
+        :param position: The position in seconds it was left at.
+        """
+        media_item = queue_item.media_item
+        if not isinstance(media_item, Audiobook | PodcastEpisode) or position <= 1:
+            return position
+        if not (left_at := media_item.resume_position_timestamp) or not queue_item.userid:
+            return position
+        # one rewind per pause: the next pause or stop sets it again
+        media_item.resume_position_timestamp = None
+        if not (user := await self.mass.webserver.auth.get_user(queue_item.userid)):
+            return position
+        max_rewind = user.preferences.get(PREF_REWIND_ON_RESUME)
+        if not isinstance(max_rewind, int):
+            return position
+        rewind = rewind_seconds(time.time() - left_at.timestamp(), max_rewind)
+        # a start at 0 would mean its resume position
+        return max(1, int(position - rewind * get_playback_speed(queue_item)))
 
     async def _restore_probed_duration(self, queue_item: QueueItem) -> None:
         """
