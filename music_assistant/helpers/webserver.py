@@ -30,18 +30,37 @@ ResponsePrepareHook = Callable[[web.Request, web.StreamResponse], Awaitable[None
 
 
 REDACTED_HEADER_VALUE: Final = "<redacted>"
+# the only request headers whose value is logged: any other one can hold a credential or name
+# the user, such as the host names and the signed-in user that a reverse proxy adds
+LOGGED_HEADERS: Final = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "connection",
+        "content-length",
+        "content-type",
+        "icy-metadata",
+        "range",
+        "sec-websocket-version",
+        "upgrade",
+        "user-agent",
+        "x-forwarded-proto",
+    }
+)
 
 
 def redact_sensitive_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """
-    Return request headers with credential-bearing values redacted.
+    Return request headers with every value redacted that can be private.
 
     :param headers: Headers to prepare for logging.
     """
     return {
-        key: REDACTED_HEADER_VALUE
-        if key.lower().startswith(("authorization", "proxy-authorization"))
-        else value
+        key: value
+        if key.lower() in LOGGED_HEADERS or key.lower().endswith(".dlna.org")
+        else REDACTED_HEADER_VALUE
         for key, value in headers.items()
     }
 

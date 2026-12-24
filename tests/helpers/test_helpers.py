@@ -28,12 +28,18 @@ from music_assistant.helpers.webserver import Webserver, redact_sensitive_header
 
 
 def test_redact_sensitive_headers() -> None:
-    """Credential-bearing request headers are redacted without hiding diagnostics."""
+    """Request headers that can be private are redacted without hiding diagnostics."""
     headers = {
         "Accept": "application/json",
         "Authorization": "Bearer secret-token",
         "aUtHoRiZaTiOn-Extra": "secret-extra",
         "PROXY-AUTHORIZATION": "Basic secret-proxy",
+        "Host": "music.alice.example",
+        "X-Forwarded-Host": "music.alice.example",
+        "X-Remote-User-Display-Name": "Alice",
+        "Cookie": "session=secret-cookie",
+        "User-Agent": "Test/1.0",
+        "transferMode.dlna.org": "Streaming",
     }
 
     assert redact_sensitive_headers(headers) == {
@@ -41,6 +47,12 @@ def test_redact_sensitive_headers() -> None:
         "Authorization": "<redacted>",
         "aUtHoRiZaTiOn-Extra": "<redacted>",
         "PROXY-AUTHORIZATION": "<redacted>",
+        "Host": "<redacted>",
+        "X-Forwarded-Host": "<redacted>",
+        "X-Remote-User-Display-Name": "<redacted>",
+        "Cookie": "<redacted>",
+        "User-Agent": "Test/1.0",
+        "transferMode.dlna.org": "Streaming",
     }
     assert "secret-token" not in str(redact_sensitive_headers(headers))
     assert "secret-proxy" not in str(redact_sensitive_headers(headers))
