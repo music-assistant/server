@@ -38,7 +38,8 @@ def test_identity_of_all_claims() -> None:
         "picture": "https://idp.example/me.png",
         "groups": ["family", "admins"],
     }
-    identity = _build({**claims, "nonce": "n", "at_hash": "a", "c_hash": "c"})
+    sign_in_claims = {"nonce": "n", "at_hash": "a", "c_hash": "c", "exp": 2, "iat": 1, "sid": "s"}
+    identity = _build({**claims, **sign_in_claims})
     assert identity.provider_type is AuthProviderType.OIDC
     assert (identity.issuer, identity.subject) == (ISSUER, "subject-1")
     assert (identity.username, identity.display_name) == ("listener", "A Listener")

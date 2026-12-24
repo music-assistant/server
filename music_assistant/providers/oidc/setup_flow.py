@@ -137,6 +137,10 @@ async def _ask_issuer(
         if await _is_issuer_in_use(session, metadata["issuer"]):
             errors = {CONF_ISSUER: "issuer_already_configured"}
             continue
+        if "code_challenge_methods_supported" not in metadata:
+            LOGGER.info(
+                "The identity provider at %s names no PKCE methods, S256 is sent anyway", issuer
+            )
         setup_data[CONF_ISSUER] = metadata["issuer"]
         setup_data[CONF_VERIFY_SSL] = verify_ssl
         return metadata

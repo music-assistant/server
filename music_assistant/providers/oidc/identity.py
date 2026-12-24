@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 
 MAX_CLAIMS_SIZE: Final = 8 * 1024
 # claims that only say something about the one sign-in
-SIGN_IN_CLAIMS: Final = frozenset({"nonce", "at_hash", "c_hash"})
+SIGN_IN_CLAIMS: Final = frozenset(
+    {"nonce", "at_hash", "c_hash", "exp", "iat", "nbf", "jti", "auth_time", "sid"}
+)
 
 
 def build_identity(
