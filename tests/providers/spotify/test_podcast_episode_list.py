@@ -113,8 +113,9 @@ def _make_provider(
 
 
 def _expire_check(store: dict[str, Any]) -> None:
-    """Let the recent check run out, as it has by the next sync."""
+    """Let the recent checks of the list and of its played state run out, as by the next sync."""
     store.pop("podcast_episodes.show1.checked")
+    store.pop("podcast_episodes.show1.progress_checked", None)
 
 
 async def _episode_ids(provider: SpotifyProvider) -> list[str]:
@@ -248,7 +249,12 @@ async def test_a_feed_that_drops_its_oldest_episode_takes_two_requests() -> None
 
 @pytest.mark.parametrize(
     "change",
-    ["removed_from_the_middle", "replaced_on_the_first_page", "more_than_a_page_of_new_episodes"],
+    [
+        "removed_from_the_middle",
+        "replaced_on_the_first_page",
+        "unresolved_on_the_first_page",
+        "more_than_a_page_of_new_episodes",
+    ],
 )
 async def test_an_unexplained_change_lists_the_show_again(change: str) -> None:
     """A change the first and last page do not explain lists the whole show again."""
@@ -262,10 +268,14 @@ async def test_an_unexplained_change_lists_the_show_again(change: str) -> None:
         show.episode_ids.remove("e60")
     elif change == "replaced_on_the_first_page":
         show.episode_ids[show.episode_ids.index("e100")] = "e100b"
+    elif change == "unresolved_on_the_first_page":
+        show.unresolved = {"e100"}
     else:
         show.publish(51)
 
-    assert await _episode_ids(provider) == show.episode_ids
+    assert await _episode_ids(provider) == [
+        item_id for item_id in show.episode_ids if item_id not in show.unresolved
+    ]
     # the first page is already in hand, so the rest of the listing follows it
     rest_of_listing = list(range(50, len(show.episode_ids), 50))
     offsets = _offsets(get_data)
@@ -330,6 +340,21 @@ async def test_a_persons_request_reads_the_page_of_the_oldest_unplayed_episode()
     assert _offsets(get_data) == [0, 70]
     assert _played_ids(episodes) == show.played
     assert [episode["id"] for episode in episodes] == show.episode_ids
+
+
+async def test_a_whole_load_asks_no_progress_page() -> None:
+    """A list read whole carries the played state of every episode, also on a refresh."""
+    show = _Show(120)
+    provider, get_data, store, bypass = _make_provider(show, progress_sync=True)
+    bypass["active"] = True
+    await _episode_ids(provider)
+    assert _offsets(get_data) == [0, 50, 100]
+
+    get_data.reset_mock()
+    bypass["active"] = False
+    store.pop("podcast_episodes.show1.checked")
+    await _episode_ids(provider)
+    assert _offsets(get_data) == [0]
 
 
 async def test_the_progress_page_allows_for_entries_spotify_cannot_resolve() -> None:

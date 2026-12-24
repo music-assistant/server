@@ -2048,7 +2048,7 @@ class SpotifyProvider(MusicProvider):
             ):
                 return await self._update_episode_progress(prov_podcast_id, stored)
             try:
-                updated = await self._update_podcast_episodes(prov_podcast_id, stored)
+                updated, read_whole = await self._update_podcast_episodes(prov_podcast_id, stored)
             except MediaNotFoundError:
                 self.logger.warning("Podcast %s not found", prov_podcast_id)
                 return []
@@ -2069,12 +2069,27 @@ class SpotifyProvider(MusicProvider):
                 expiration=EPISODE_LIST_CHECK_INTERVAL,
                 provider=self.instance_id,
             )
+            if read_whole:
+                # the pages just read carry the played state of every episode
+                await self.mass.cache.set(
+                    f"{cache_key}.progress_checked",
+                    True,
+                    expiration=EPISODE_PROGRESS_CHECK_INTERVAL,
+                    provider=self.instance_id,
+                )
+                return cast("list[dict[str, Any]]", updated["episodes"])
             return await self._update_episode_progress(prov_podcast_id, updated)
 
     async def _update_podcast_episodes(
         self, prov_podcast_id: str, stored: dict[str, Any] | None
-    ) -> dict[str, Any]:
-        """Return the cache entry of an episode list, brought up to date with Spotify."""
+    ) -> tuple[dict[str, Any], bool]:
+        """
+        Return the cache entry of an episode list, brought up to date with Spotify.
+
+        :param prov_podcast_id: Spotify podcast ID.
+        :param stored: The cache entry held so far, None when there is none.
+        :return: The cache entry, and whether the whole listing was read for it.
+        """
         endpoint = f"shows/{prov_podcast_id}/episodes"
         # the listing is newest first, so new episodes show up on its first page; the whole
         # listing is only requested when that page and the last cannot explain a change
@@ -2082,37 +2097,38 @@ class SpotifyProvider(MusicProvider):
         total = int(first_page.get("total", 0))
         page_episodes = self._page_episodes(first_page)
         if total <= EPISODE_PAGE_SIZE:
-            return {"total": total, "episodes": page_episodes}
+            return {"total": total, "episodes": page_episodes}, True
         if stored:
-            known_ids = {episode["id"] for episode in stored["episodes"]}
+            page_ids = [episode["id"] for episode in page_episodes]
+            held_ids = [episode["id"] for episode in stored["episodes"]]
+            known_ids = set(held_ids)
             new_count = next(
-                (idx for idx, episode in enumerate(page_episodes) if episode["id"] in known_ids),
+                (idx for idx, item_id in enumerate(page_ids) if item_id in known_ids),
                 None,
             )
-            # new episodes come on top of the listing; an unknown episode below them means
-            # a held one was replaced, which the first page alone cannot resolve
-            if new_count is not None and all(
-                episode["id"] in known_ids for episode in page_episodes[new_count:]
+            # new episodes come on top of the listing and the rest of the page repeats the
+            # start of the held list; otherwise an episode was replaced, removed or can no
+            # longer be resolved, which the first page alone cannot sort out
+            if (
+                new_count is not None
+                and page_ids[new_count:] == held_ids[: len(page_ids) - new_count]
             ):
-                page_ids = {episode["id"] for episode in page_episodes}
-                episodes = page_episodes + [
-                    episode for episode in stored["episodes"] if episode["id"] not in page_ids
-                ]
+                episodes = page_episodes + stored["episodes"][len(page_ids) - new_count :]
                 dropped = stored["total"] + new_count - total
                 if dropped == 0:
-                    return {**stored, "total": total, "episodes": episodes}
+                    return {**stored, "total": total, "episodes": episodes}, False
                 # a feed that keeps a fixed number of episodes drops its oldest for a new one
                 if dropped > 0 and await self._last_page_matches(
                     endpoint, total, episodes[:-dropped]
                 ):
-                    return {**stored, "total": total, "episodes": episodes[:-dropped]}
+                    return {**stored, "total": total, "episodes": episodes[:-dropped]}, False
         other_episodes = await collect_cooperatively(
             self._get_all_items(
                 endpoint, limit=EPISODE_PAGE_SIZE, use_cache=False, start=EPISODE_PAGE_SIZE
             )
         )
         episodes = page_episodes + [item for item in other_episodes if item.get("id")]
-        return {"total": total, "episodes": episodes}
+        return {"total": total, "episodes": episodes}, True
 
     async def _update_episode_progress(
         self, prov_podcast_id: str, entry: dict[str, Any]

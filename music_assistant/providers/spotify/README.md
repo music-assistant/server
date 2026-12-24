@@ -38,7 +38,8 @@ listing:
   last page of the listing ends the same way. That covers a feed that keeps a fixed number of
   episodes and drops its oldest for each new one, in two requests.
 - Anything else (no held list, more than a page of new episodes, an episode removed from the
-  middle or replaced on the first page) loads the whole listing again.
+  middle, or a first page that does not continue with the start of the held list) loads the
+  whole listing again.
 
 The list is served without a check for 12 hours, the library sync interval, so the background
 jobs check it about twice a day. A refresh, and a sync that sees the episode count change, check
@@ -47,11 +48,11 @@ Playing a podcast skips the episodes the list marks as played and, with podcast 
 on, requests the live resume point of each one it does not, until it finds the one to play. So
 when a person (not a background job) asks for the list and its oldest unplayed episode lies past
 the first page, the provider also reads the page that ends with that episode, at most once an
-hour, which keeps that walk short for episodes finished in the Spotify app. Entries Spotify
-cannot resolve are left out of the list but count in the listing, so that page starts as many
-places further down. The played state of episodes on neither page stays as it was until the
-list is loaded whole again, and so does a removal hidden by an episode added further down the
-listing, which leaves the count unchanged.
+hour and not after a whole load, which keeps that walk short for episodes finished in the
+Spotify app. Entries Spotify cannot resolve are left out of the list but count in the listing,
+so that page starts as many places further down. The played state of episodes on neither page
+stays as it was until the list is loaded whole again, and so does a removal hidden by an
+episode added further down the listing, which leaves the count unchanged.
 
 ## Soloist specifics
 
