@@ -1514,6 +1514,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         change since its last complete sync. The marker must cost a single request and change
         whenever the listing changes, for example its total combined with the id of the newest
         item. A full sync still runs at least once a week, for changes a marker cannot see.
+        Give no marker for a media type whose items change while the listing stays the same,
+        such as the tracks of a playlist or the episode count of a podcast, unless the marker
+        covers those changes.
 
         :param media_type: The media type of the library listing.
         :return: The marker, or None when the provider cannot tell a change cheaply, which makes
