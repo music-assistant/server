@@ -51,6 +51,15 @@ pages expire a week after it, so the next sync requests them again, changed or n
 as a full read. Saved audiobooks carry no save date, so their listing is read whole after every
 change.
 
+A scheduled library sync is skipped when the listing's sync marker equals the one of the last
+complete sync (`get_library_sync_marker`). For saved tracks, albums and audiobooks the marker is
+the item count and the ETag of the one-item change check, which the sync right after it takes
+from the short cache, so the marker costs no request of its own. For audiobooks, which carry no
+save date, that ETag covers only the first one, as it does for the page cache. A listing without
+an ETag or a count gives no marker. Saved shows and playlists have none, as a new episode or a
+playlist edit leaves their listing unchanged, and neither do the followed artists, as the start
+of that listing shows only part of them, in an order Spotify does not document.
+
 ## Podcast episode lists
 
 Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a
