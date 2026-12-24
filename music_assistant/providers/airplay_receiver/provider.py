@@ -690,7 +690,10 @@ class AirPlayReceiverProvider(PluginProvider):
             stream_metadata=StreamMetadata(title=""),
         )
         if self._ptp_daemon is not None:
-            digest = hashlib.md5(receiver_key.encode(), usedforsecurity=False).digest()
+            # with the server in it: a second server may offer a player with the same id
+            digest = hashlib.md5(
+                f"{self.mass.server_id}_{receiver_key}".encode(), usedforsecurity=False
+            ).digest()
             daemon.smi_name = f"/ma-{digest.hex()[:12]}"
             # a locally administered unicast MAC, so it cannot clash with real hardware
             daemon.device_id = bytes([(digest[0] | 0x02) & 0xFE, *digest[1:6]]).hex().upper()

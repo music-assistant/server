@@ -1425,6 +1425,14 @@ async def test_airplay2_identity_survives_a_rename() -> None:
     assert not first_octet & 0x01
 
 
+async def test_airplay2_identity_differs_between_servers() -> None:
+    """Two servers offering the same player show up as two devices."""
+    ours, theirs = _airplay2_provider(airplay2=True), _airplay2_provider(airplay2=True)
+    cast("MagicMock", ours.mass).server_id = "server-a"
+    cast("MagicMock", theirs.mass).server_id = "server-b"
+    assert _started(ours).device_id != _started(theirs).device_id
+
+
 def _enable_provider(*, ready: bool, nqptp: bool) -> tuple[AirPlayReceiverProvider, MagicMock]:
     prov = AirPlayReceiverProvider.__new__(AirPlayReceiverProvider)
     prov.logger = MagicMock()
