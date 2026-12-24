@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
@@ -10,9 +11,11 @@ from aiosendspin.models import AudioCodec
 from aiosendspin.models.core import ClientStatePayload
 from aiosendspin.models.player import PlayerStatePayload, SupportedAudioFormat
 from music_assistant_models.enums import ContentType
+from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player_protocol import PlayableFormat, playable_formats_for
+from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.providers.sendspin.test_playback_quality import ALL_CODECS
 from tests.providers.sendspin.test_session_sample_rate import (
@@ -227,6 +230,60 @@ def test_a_silent_client_has_no_say_in_what_is_pulled(monkeypatch: pytest.Monkey
     provider.is_silent_client.side_effect = lambda client_id: client_id == "display"
 
     assert leader.pull_channel_count(None) == 6
+
+
+@pytest.mark.parametrize(
+    ("member_layouts", "continuous", "source_channels"),
+    [
+        (("stereo", "stereo"), False, 6),
+        (("stereo", "5.1"), False, 2),
+        (("stereo", "5.1"), False, 6),
+        (("stereo", "5.1"), False, 8),
+        (("stereo", "display", "5.1"), True, 2),
+        (("7.1", "display", "7.1"), True, 2),
+    ],
+)
+def test_a_session_pulls_an_item_as_its_group_pulls_a_source_of_those_channels(
+    monkeypatch: pytest.MonkeyPatch,
+    member_layouts: tuple[str, ...],
+    continuous: bool,
+    source_channels: int,
+) -> None:
+    """The session asks each item in the channel count the hook of its leader gives the core."""
+    if continuous:
+        monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.CONTINUOUS)
+    leader = _group(
+        *(
+            _member(
+                ALL_CODECS if layout == "display" else LAYOUT_CLIENT,
+                "stereo" if layout == "display" else layout,
+                player_id=f"{layout}-{index}",
+            )[0]
+            for index, layout in enumerate(member_layouts)
+        )
+    )
+    provider = cast("MagicMock", leader.provider)
+    provider.is_silent_client.side_effect = lambda client_id: client_id.startswith("display")
+    session = SendspinPlaybackSession(leader)
+    source_format = AudioFormat(channels=source_channels)
+    monkeypatch.setattr(
+        session,
+        "_get_item_streamdetails",
+        lambda _media: SimpleNamespace(decoded_audio_format=source_format),
+    )
+
+    assert session._item_pull_channels(MagicMock()) == leader.pull_channel_count(source_channels)
+
+
+def test_a_session_pulls_an_item_without_stream_details_in_stereo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An item the queue holds no stream details of is asked in stereo."""
+    leader = _group(_member(LAYOUT_CLIENT, "5.1")[0])
+    session = SendspinPlaybackSession(leader)
+    monkeypatch.setattr(session, "_get_item_streamdetails", lambda _media: None)
+
+    assert session._item_pull_channels(MagicMock()) == 2
 
 
 @pytest.mark.parametrize("session_rate", [None, 44100, 48000, 96000])

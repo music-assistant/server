@@ -102,7 +102,6 @@ from music_assistant.constants import (
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
-from music_assistant.helpers.audio import decoded_channels
 from music_assistant.helpers.player import get_active_queue_or_source
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
@@ -167,6 +166,7 @@ from .playback import (
     ANCHOR_REBASE_SIGNIFICANT_US,
     SendspinPlaybackSession,
     later_item_sample_rate,
+    pull_channel_count,
 )
 
 # Supported group commands for Sendspin players
@@ -1865,10 +1865,8 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Return the channel count the session of this player's group pulls a source in.
 
-        Two while no member of the group has a layout (see `layout_channel_count`). With
-        one, a source of more than two channels is pulled in the nearest of 5.1 and 7.1 it
-        has, and a continuous (flow) stream in the layout of the members when they all have
-        the same one.
+        Two while no member of the group has a layout (see `layout_channel_count`), else
+        what `playback.pull_channel_count` gives for the layouts of its members.
 
         :param source_channels: Channel count of the source, None for the most channels any
             source is pulled in.
@@ -1883,14 +1881,7 @@ class SendspinPlayer(SendspinBasePlayer):
         }
         if layouts <= {None}:
             return 2
-        if self.flow_mode:
-            # one stream carries every item, so it has a layout only when all members share it
-            return (len(layouts) == 1 and layouts.pop()) or 2
-        if source_channels is None:
-            return max(MULTI_CHANNEL_LAYOUTS)
-        if source_channels <= 2:
-            return 2
-        return decoded_channels(source_channels, max(MULTI_CHANNEL_LAYOUTS))
+        return pull_channel_count(layouts, self.flow_mode, source_channels)
 
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""

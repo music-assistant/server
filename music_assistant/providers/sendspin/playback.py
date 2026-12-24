@@ -19,10 +19,16 @@ from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, 
 from music_assistant_models.errors import AudioError, MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
-from music_assistant.constants import PlaybackMethod
+from music_assistant.constants import MULTI_CHANNEL_LAYOUTS, PlaybackMethod
 from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
-from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
+from music_assistant.helpers.audio import (
+    arriving_audio_format,
+    decoded_channels,
+    fold_pcm_to_stereo,
+    iter_pcm_slices,
+    resample_pcm_audio,
+)
 from music_assistant.helpers.dsp_loudness import plays_loudness
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
@@ -336,6 +342,9 @@ class _HistoryChunk:
     pcm: bytes
     timeline_start_us: int
     pcm_format: AudioFormat
+    # the audio as it was pulled, of an item pulled in more than two channels
+    pulled: bytes | None = None
+    pull_channels: int = 2
 
 
 @dataclass(slots=True)
@@ -344,6 +353,8 @@ class _PendingChunk:
     duration_us: int
     # the later item whose first chunk this is
     starts_item: PlayerMedia | None = None
+    # the audio as it was pulled, of an item pulled in more than two channels
+    pulled: bytes | None = None
 
 
 class _PendingQueue(asyncio.Queue[_PendingChunk | None]):
@@ -541,6 +552,9 @@ class SendspinPlaybackSession:
         # F32 is always used internally for DSP headroom.
         self._pcm_format: AudioFormat = _DEFAULT_PCM_FORMAT
         self._sendspin_pcm_format: SendspinAudioFormat = _DEFAULT_SENDSPIN_PCM_FORMAT
+        # The channel count the item that is opened is pulled in: 2, or the 5.1 or 7.1 of
+        # its source while a member takes a layout. The session audio is its stereo mix.
+        self._pull_channels = 2
         self._queue_id: str | None = None
         self._queue_session_id: str | None = None
         # stream details of the item the session sends, which the players' sample rate follows
@@ -1270,6 +1284,9 @@ class SendspinPlaybackSession:
                 [client.client_id for client in self.player.api.group.clients]
             )
             self._pcm_format, self._sendspin_pcm_format = self._select_session_pcm_formats()
+            self._pull_channels = (
+                2 if source_stream is not None else self._item_pull_channels(media)
+            )
             self._queue_id = media.source_id
             self._queue_session_id = get_media_session_id(media)
             self._pipeline_config_cache.clear()
@@ -1378,12 +1395,18 @@ class SendspinPlaybackSession:
                 and (end_offset_us := overlay.end_offset_us) is not None
                 and (
                     silence := self._silence_for_duration_us(
-                        min(_PRODUCER_SLICE_US, end_offset_us - produced_us)
+                        slice_us := min(_PRODUCER_SLICE_US, end_offset_us - produced_us)
                     )
                 )
             ):
                 await _queue_chunk(
-                    _PendingChunk(silence, self._duration_us(silence, self._pcm_format))
+                    _PendingChunk(
+                        silence,
+                        self._duration_us(silence, self._pcm_format),
+                        pulled=self._silence_for_duration_us(slice_us, self._pull_channels)
+                        if self._pull_channels > 2
+                        else None,
+                    )
                 )
 
         async def _queue_chunk(pending: _PendingChunk) -> None:
@@ -1476,12 +1499,13 @@ class SendspinPlaybackSession:
                 )
                 if starts_item is not None:
                     await _switch_to_item_format(item_media)
+                pull_format = _with_channels(self._pcm_format, self._pull_channels)
                 audio_source = (
                     source_stream.stream(self._pcm_format)
                     if source_stream is not None
                     else self.player.mass.streams.get_stream(
                         item_media,
-                        self._pcm_format,
+                        pull_format,
                         self.player.protocol_id,
                     )
                 )
@@ -1489,16 +1513,21 @@ class SendspinPlaybackSession:
                     if not chunk:
                         continue
                     for slice_chunk in iter_pcm_slices(
-                        chunk, self._pcm_format, target_duration_ms=_PRODUCER_SLICE_US // 1000
+                        chunk, pull_format, target_duration_ms=_PRODUCER_SLICE_US // 1000
                     ):
                         if not slice_chunk:
                             continue
-                        duration_us = self._duration_us(slice_chunk, self._pcm_format)
+                        duration_us = self._duration_us(slice_chunk, pull_format)
                         if duration_us <= 0:
                             continue
                         pending = _PendingChunk(
                             pcm=slice_chunk, duration_us=duration_us, starts_item=starts_item
                         )
+                        if pull_format.channels > 2:
+                            # Here and not in a thread: the fold of a chunk takes about
+                            # 0.1 ms in 7.1 at 48 kHz and 0.4 ms at 192 kHz.
+                            pending.pulled = slice_chunk
+                            pending.pcm = fold_pcm_to_stereo(slice_chunk, pull_format)
                         starts_item = self._opening_item = None
                         await _queue_chunk(pending)
                     if realtime_since_us is not None:
@@ -1528,23 +1557,30 @@ class SendspinPlaybackSession:
             if (streamdetails := self._get_item_streamdetails(item_media)) is None:
                 return
             sample_rate = await self._later_item_sample_rate(streamdetails)
-            if sample_rate == self._pcm_format.sample_rate:
+            pull_channels = self._item_pull_channels(item_media)
+            if sample_rate == self._pcm_format.sample_rate and pull_channels == self._pull_channels:
                 return
-            pcm_format, sendspin_pcm_format = _session_pcm_formats(sample_rate)
-            # the member DSP processes run at one rate, so they play out and restart at the new one
-            # and a join catch-up promoted while they drain gets its EOF too
+            pcm_format, sendspin_pcm_format = self._pcm_format, self._sendspin_pcm_format
+            if rate_changed := sample_rate != pcm_format.sample_rate:
+                pcm_format, sendspin_pcm_format = _session_pcm_formats(sample_rate)
+            # the member DSP processes run at one rate and take one layout, so they play out and
+            # restart for the new one, and a join catch-up promoted while they drain gets its
+            # EOF too
             self._producer_eof_sent = True
             await self._write_eof_to_member_pipelines()
             await _commit_queued_chunks()
             async with self._state_lock:
                 self._pcm_format = pcm_format
                 self._sendspin_pcm_format = sendspin_pcm_format
+                self._pull_channels = pull_channels
                 self._producer_eof_sent = False
             await self._restart_member_pipelines()
-            if (overlay := self._announcement) is not None:
+            if rate_changed and (overlay := self._announcement) is not None:
                 await overlay.convert(pcm_format)
             self.player.logger.debug(
-                "Sendspin session PCM format: %d Hz / F32", pcm_format.sample_rate
+                "Sendspin session PCM format: %d Hz / F32, pulled in %d channels",
+                pcm_format.sample_rate,
+                pull_channels,
             )
 
         async def _flush_member_pipelines() -> None:
@@ -1772,7 +1808,10 @@ class SendspinPlaybackSession:
             if len(chunks) == 1:
                 return first, source_ended
             pcm = b"".join(chunk.pcm for chunk in chunks)
-            return _PendingChunk(pcm, self._duration_us(pcm, self._pcm_format)), source_ended
+            joined = _PendingChunk(pcm, self._duration_us(pcm, self._pcm_format))
+            if first.pulled is not None:
+                joined.pulled = b"".join(chunk.pulled or b"" for chunk in chunks)
+            return joined, source_ended
 
         async def _commit_pending_chunks() -> None:  # noqa: PLR0915
             nonlocal pending_duration_us
@@ -1869,6 +1908,8 @@ class SendspinPlaybackSession:
                     # aiosendspin moves the schedule forward when the producer falls behind.
                     timeline_start_us=int(commit_start_us) - self._produced_audio_us,
                     pcm_format=self._pcm_format,
+                    pulled=pending.pulled,
+                    pull_channels=self._pull_channels,
                 )
                 async with self._state_lock:
                     # A commit in flight when the next playback replaced this stream still
@@ -2489,6 +2530,37 @@ class SendspinPlaybackSession:
         queue_item = self.player.mass.player_queues.get_item(media.source_id, media.queue_item_id)
         return queue_item.streamdetails if queue_item else None
 
+    def _item_pull_channels(self, media: PlayerMedia) -> int:
+        """
+        Return the channel count an item of this session is pulled in.
+
+        :param media: The item.
+        """
+        if (streamdetails := self._get_item_streamdetails(media)) is None:
+            return 2
+        provider = cast("SendspinProvider", self.player.provider)
+        layouts = {
+            self._member_layout(client.client_id)
+            for client in self.player.api.group.clients
+            if not provider.is_silent_client(client.client_id)
+        }
+        if layouts <= {None}:
+            return 2
+        return pull_channel_count(
+            layouts, self.player.flow_mode, arriving_audio_format(streamdetails).channels
+        )
+
+    def _member_layout(self, player_id: str) -> int | None:
+        """
+        Return the channel count of the 5.1 or 7.1 layout a member is streamed in, or None.
+
+        :param player_id: The Sendspin client id of the member.
+        """
+        from .player import SendspinPlayer  # noqa: PLC0415 - player.py imports this module
+
+        member = self.player.provider.get_protocol(player_id)
+        return member.layout_channel_count() if isinstance(member, SendspinPlayer) else None
+
     def _leaves_source_room_for_fade(self, media: PlayerMedia) -> bool:
         """Return whether a queue item is a track from a just-in-time source on a queue that fades."""
         streamdetails = self._get_item_streamdetails(media)
@@ -2832,7 +2904,9 @@ class SendspinPlaybackSession:
                     chunk for chunk in self._history if chunk.start_time_us < cut_us
                 )
                 self._produced_audio_us = cut_offset_us
-            requeued = [_PendingChunk(chunk.pcm, chunk.duration_us) for chunk in resend]
+            requeued = [
+                _PendingChunk(chunk.pcm, chunk.duration_us, pulled=chunk.pulled) for chunk in resend
+            ]
             pending_chunks.requeue(requeued)
             pending_backlog.extendleft(reversed(requeued))
             start_offset_us = cut_offset_us + max(0, not_before_us - cut_us)
@@ -2888,6 +2962,7 @@ class SendspinPlaybackSession:
                 or chunk.start_time_us - chunk.timeline_start_us < self._member_format_offset_us
                 # mostly the very same format object, which spares comparing all of its fields
                 or (chunk.pcm_format is not pcm_format and chunk.pcm_format != pcm_format)
+                or chunk.pull_channels != self._pull_channels
             ):
                 break
             resend.append(chunk)
@@ -2971,9 +3046,13 @@ class SendspinPlaybackSession:
         warm_up: list[_PendingChunk] = []
         duration_us = 0
         for chunk in reversed(self._history):
-            if chunk.pcm_format != self._pcm_format or duration_us >= _HISTORY_KEEP_PAST_US:
+            if (
+                chunk.pcm_format != self._pcm_format
+                or chunk.pull_channels != self._pull_channels
+                or duration_us >= _HISTORY_KEEP_PAST_US
+            ):
                 break
-            warm_up.append(_PendingChunk(chunk.pcm, chunk.duration_us))
+            warm_up.append(_PendingChunk(chunk.pcm, chunk.duration_us, pulled=chunk.pulled))
             duration_us += chunk.duration_us
         warm_up.reverse()
         return warm_up
@@ -3300,12 +3379,17 @@ class SendspinPlaybackSession:
             return 0
         return int((len(audio) / bytes_per_second) * 1_000_000)
 
-    def _silence_for_duration_us(self, duration_us: int) -> bytes:
-        """Generate silent PCM with frame-aligned duration for the current session format."""
+    def _silence_for_duration_us(self, duration_us: int, channels: int | None = None) -> bytes:
+        """
+        Generate silent PCM with frame-aligned duration at the current session rate.
+
+        :param duration_us: The length of the silence.
+        :param channels: The channel count of the silence, None for that of the session format.
+        """
         if duration_us <= 0:
             return b""
         bytes_per_sample = max(1, int(self._pcm_format.bit_depth // 8))
-        frame_size = bytes_per_sample * int(self._pcm_format.channels)
+        frame_size = bytes_per_sample * (channels or int(self._pcm_format.channels))
         samples = max(0, round((duration_us / 1_000_000) * int(self._pcm_format.sample_rate)))
         return b"\x00" * (samples * frame_size)
 
@@ -3392,6 +3476,34 @@ class SendspinPlaybackSession:
         return max(_SWITCHING_BUFFER_LIMIT_US, lead_us + _SWITCHING_BUFFER_MARGIN_US)
 
 
+def pull_channel_count(
+    layouts: set[int | None], flow_mode: bool, source_channels: int | None
+) -> int:
+    """
+    Return the channel count a group pulls a source in.
+
+    Two while no member has a layout. With one, a source of more than two channels is
+    pulled in the nearest of 5.1 and 7.1 it has, and a continuous (flow) stream in the
+    layout of the members when they all have the same one.
+
+    :param layouts: The 5.1 or 7.1 channel count of each member that renders audio, None for
+        a member without a layout.
+    :param flow_mode: Whether the group plays its queue as one continuous stream.
+    :param source_channels: Channel count of the source, None for the most channels any
+        source is pulled in.
+    """
+    if layouts <= {None}:
+        return 2
+    if flow_mode:
+        # one stream carries every item, so it has a layout only when all members share it
+        return (len(layouts) == 1 and next(iter(layouts))) or 2
+    if source_channels is None:
+        return max(MULTI_CHANNEL_LAYOUTS)
+    if source_channels <= 2:
+        return 2
+    return decoded_channels(source_channels, max(MULTI_CHANNEL_LAYOUTS))
+
+
 def later_item_sample_rate(sample_rate: int, session_sample_rate: int) -> int:
     """
     Return the sample rate a session plays a later item at: it switches only up, to a higher rate.
@@ -3464,6 +3576,23 @@ def _session_pcm_formats(sample_rate: int) -> tuple[AudioFormat, SendspinAudioFo
         sample_type="float",
     )
     return pcm_format, sendspin_pcm_format
+
+
+def _with_channels(pcm_format: AudioFormat, channels: int) -> AudioFormat:
+    """
+    Return a PCM format in another channel count, the format itself when it has that count.
+
+    :param pcm_format: The PCM format.
+    :param channels: The channel count.
+    """
+    if pcm_format.channels == channels:
+        return pcm_format
+    return AudioFormat(
+        content_type=pcm_format.content_type,
+        sample_rate=pcm_format.sample_rate,
+        bit_depth=pcm_format.bit_depth,
+        channels=channels,
+    )
 
 
 def _to_audio_format(audio_format: SendspinAudioFormat, codec: SendspinAudioCodec) -> AudioFormat:
