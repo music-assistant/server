@@ -2,7 +2,6 @@
 
 import asyncio
 import functools
-import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
@@ -543,17 +542,12 @@ class DLNAPlayer(PlayerProtocol):
             media = replace(
                 media, title=separator.join(filter(None, (media.title, media.artist, media.album)))
             )
-        metadata = create_didl_metadata(media, url, serves_as_file)
-        if self.get_config_value("dlna_title_utf8", return_type=bool):
-            metadata = re.sub(
-                r"(<(dc:title|dc:creator|upnp:artist|upnp:album)>)(.*?)(</\2>)",
-                lambda match: (
-                    match.group(1)
-                    + re.sub(r"&#(\d+);", lambda char: chr(int(char.group(1))), match.group(3))
-                    + match.group(4)
-                ),
-                metadata,
-            )
+        metadata = create_didl_metadata(
+            media,
+            url,
+            serves_as_file,
+            utf8=self.get_config_value("dlna_title_utf8", return_type=bool),
+        )
         return media, metadata
 
     async def _device_connect(self) -> None:

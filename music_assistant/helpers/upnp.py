@@ -181,7 +181,11 @@ def get_xml_soap_create_queue() -> tuple[str, str]:
 
 # DIDL-LITE
 def create_didl_metadata(
-    media: PlayerMedia, url: str | None = None, served_as_file: bool = False
+    media: PlayerMedia,
+    url: str | None = None,
+    served_as_file: bool = False,
+    *,
+    utf8: bool = False,
 ) -> str:
     """
     Create DIDL metadata string from url and PlayerMedia.
@@ -189,14 +193,17 @@ def create_didl_metadata(
     :param media: The media the metadata describes.
     :param url: The url the player fetches the media from, when that is not its uri.
     :param served_as_file: Whether that url answers requests for a part of the media.
+    :param utf8: Preserve non-ASCII characters in display text instead of using numeric references.
     """
     uri = url or media.uri
     # the same flag the stream itself answers with
     dlna_op = "01" if served_as_file else "00"
 
-    def escape_metadata(data: str) -> str:
+    def escape_metadata(data: str, *, display: bool = False) -> str:
         """Escape didl metadata."""
         data = xmlescape(data)
+        if utf8 and display:
+            return data
         # Escape non-ascii to decimal code.
         result = ""
         for char in data:
@@ -218,7 +225,7 @@ def create_didl_metadata(
         return (
             '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
             f'<item id="flowmode" parentID="0" restricted="1">'
-            f"<dc:title>{escape_metadata(title)}</dc:title>"
+            f"<dc:title>{escape_metadata(title, display=True)}</dc:title>"
             f"<upnp:albumArtURI>{escape_metadata(image_url)}</upnp:albumArtURI>"
             f"<dc:queueItemId>{escape_metadata(uri)}</dc:queueItemId>"
             f"<dc:description>Music Assistant</dc:description>"
@@ -245,10 +252,10 @@ def create_didl_metadata(
     return (
         '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/">'
         f'<item id="{media.queue_item_id or xmlescape(uri)}" restricted="true" parentID="{media.source_id or ""}">'
-        f"<dc:title>{escape_metadata(media.title or uri)}</dc:title>"
-        f"<dc:creator>{escape_metadata(media.artist or '')}</dc:creator>"
-        f"<upnp:album>{escape_metadata(media.album or '')}</upnp:album>"
-        f"<upnp:artist>{escape_metadata(media.artist or '')}</upnp:artist>"
+        f"<dc:title>{escape_metadata(media.title or uri, display=True)}</dc:title>"
+        f"<dc:creator>{escape_metadata(media.artist or '', display=True)}</dc:creator>"
+        f"<upnp:album>{escape_metadata(media.album or '', display=True)}</upnp:album>"
+        f"<upnp:artist>{escape_metadata(media.artist or '', display=True)}</upnp:artist>"
         f"<dc:queueItemId>{escape_metadata(media.queue_item_id)}</dc:queueItemId>"
         f"<dc:description>Music Assistant</dc:description>"
         f"<upnp:albumArtURI>{escape_metadata(image_url)}</upnp:albumArtURI>"
