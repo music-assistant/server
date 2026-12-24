@@ -50,6 +50,7 @@ from yarl import URL
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.helpers.podcast_parsers import get_publisher_number
+from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
 
 from .constants import (
     API_DEFAULT_RESOURCE_VERSION,
@@ -61,6 +62,8 @@ from .constants import (
     API_HEADER_CONTENT_TYPE_SEARCH,
     API_HEADER_STORYTEL_MEDIA_ACCEPT,
     API_HEADER_STORYTEL_MEDIA_FORMATS,
+    API_RATE_LIMIT,
+    API_RATE_PERIOD,
     URL_BOOKMARK_GET,
     URL_BOOKMARK_SET,
     URL_CONSUMABLE_DETAILS,
@@ -137,6 +140,7 @@ class StorytelHelper:
         self._resource_version: str | None = None
         self._revalidate_lock = Lock()
         self.logger = logger or logging.getLogger("storytel_helper")
+        self.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
 
     @property
     def authorized(self) -> bool:
@@ -841,7 +845,10 @@ class StorytelHelper:
             headers = self.headers_api()
             headers[API_HEADER_STORYTEL_MEDIA_ACCEPT] = API_HEADER_STORYTEL_MEDIA_FORMATS
 
-            async with self.session.get(stream_info_url, headers=headers) as stream_info_response:
+            async with (
+                self.throttler.acquire(),
+                self.session.get(stream_info_url, headers=headers) as stream_info_response,
+            ):
                 await self.raise_for_status(stream_info_response)
                 response = await stream_info_response.json()
                 stream_url = (response.get("result") or {}).get("signedUrl") or ""
@@ -924,6 +931,7 @@ class StorytelHelper:
             duration=content_duration_seconds,
         )
 
+    @throttle_with_retries
     async def _request_json(
         self,
         method: str,
@@ -933,7 +941,7 @@ class StorytelHelper:
         json_data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
-        Perform a Storytel API request and return the parsed JSON response body.
+        Perform a Storytel API request within the rate limit and return the parsed JSON body.
 
         :param method: the HTTP method to use, e.g. "GET" or "POST".
         :param url: the request URL.

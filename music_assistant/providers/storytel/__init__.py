@@ -533,11 +533,15 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
                     )
                     return None
 
+        podcast = await self.get_podcast(prov_podcast_id, use_cache=use_cache)
+        # a cached episode list only holds while the podcast reports the same episode count
+        episodes_checksum = str(podcast.total_episodes)
         if use_cache:
             cached_episodes = await self.mass.cache.get(
                 key=prov_podcast_id,
                 provider=self.instance_id,
                 category=CACHE_CATEGORY_PODCAST_EPISODES,
+                checksum=episodes_checksum,
                 default=None,
             )
             if cached_episodes is not None:
@@ -553,7 +557,6 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
                 if not yielded_any and failed_provider_error is not None:
                     raise failed_provider_error
                 return
-        podcast = await self.get_podcast(prov_podcast_id, use_cache=use_cache)
         episode_languages = {lang for lang in self.api.languages_query.split(",") if lang}
         podcast_languages: UniqueList[str] = podcast.metadata.languages or UniqueList()
         episode_languages.update(
@@ -573,6 +576,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
                     category=CACHE_CATEGORY_PODCAST_EPISODES,
                     data=podcast_episodes,
                     expiration=CACHE_EXPIRATION_PODCAST_EPISODES,
+                    checksum=episodes_checksum,
                 )
             async with TaskGroup() as tg:
                 live_tasks: list[Task[PodcastEpisode | None]] = []
