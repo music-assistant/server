@@ -729,6 +729,7 @@ async def test_resolve_live_track_id_cache_hit_dead_reresolves(
     lib_track = Mock()
     lib_track.item_id = 1
     lib_track.external_ids = [(ExternalID.ISRC, "US1234567890")]
+    lib_track.provider_mappings = []
     mass_mock.music.tracks.get_library_item_by_prov_id = AsyncMock(return_value=lib_track)
     mass_mock.create_task = Mock(side_effect=lambda coro, **_kw: coro.close())
 
@@ -831,6 +832,7 @@ async def test_resolve_live_track_id_stale_caches_and_schedules_heal(
     lib_track = Mock()
     lib_track.item_id = 1
     lib_track.external_ids = [(ExternalID.ISRC, "US1234567890")]
+    lib_track.provider_mappings = []
     mass_mock.music.tracks.get_library_item_by_prov_id = AsyncMock(return_value=lib_track)
 
     # Discard the scheduled coroutine (avoid "never awaited" warnings) while
@@ -876,6 +878,7 @@ async def test_heal_track_mapping_adds_before_removing(
     live_track = Mock()
     live_track.provider_mappings = [new_mapping]
 
+    mass_mock.music.tracks.get_library_item = AsyncMock(return_value=Mock(provider_mappings=[]))
     mass_mock.music.tracks.add_provider_mappings = AsyncMock(side_effect=_fake_add)
     mass_mock.music.tracks.remove_provider_mapping = AsyncMock(side_effect=_fake_remove)
 
