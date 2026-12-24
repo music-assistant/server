@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import deque
 from collections.abc import Sequence
 from contextlib import asynccontextmanager, suppress
@@ -57,6 +58,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.cache.helpers import forget_cached
 from music_assistant.controllers.tasks.context import (
+    get_current_task,
     report_current_task_failure,
     update_current_task_progress_text,
 )
@@ -89,6 +91,9 @@ if TYPE_CHECKING:
     from music_assistant.models.audio_analysis import TrackIdentification
 
 CACHE_CATEGORY_PREV_LIBRARY_IDS: Final[int] = 1
+# a library sync with an unchanged sync marker still runs in full this often, to catch the
+# changes a marker cannot see
+LIBRARY_FULL_SYNC_INTERVAL: Final[int] = 7 * 24 * 3600
 DEFAULT_MAX_CONCURRENT_STREAMS: Final[int] = 5
 # seconds a source-stream slot stays reserved for the queue whose source gave it back,
 # so the next source of that queue finds it: longer than a queue takes to ask for its
@@ -1501,13 +1506,55 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             raise NotImplementedError
         return []
 
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker of the library listing of the given media type.
+
+        Implement this to let a scheduled library sync skip a media type whose listing did not
+        change since its last complete sync. The marker must cost a single request and change
+        whenever the listing changes, for example its total combined with the id of the newest
+        item. A full sync still runs at least once a week, for changes a marker cannot see.
+
+        :param media_type: The media type of the library listing.
+        :return: The marker, or None when the provider cannot tell a change cheaply, which makes
+            every run a full sync.
+        """
+        return None
+
     async def sync_library(self, media_type: MediaType) -> None:
-        """Run library sync for this provider."""
-        token = SYNC_RUN_STATE.set(SyncRunState())
+        """
+        Run library sync for this provider.
+
+        :param media_type: The media type to sync.
+        :raises NothingToSync: When a scheduled run finds the library sync marker unchanged
+            since the last complete sync.
+        """
+        marker = await self._fetch_library_sync_marker(media_type)
+        state_key = f"library_sync_state.{media_type.value}"
+        task = get_current_task()
+        started_by_user = task is not None and task.last_run_user_id is not None
+        if marker is not None and not started_by_user:
+            state = await self.mass.cache.get(state_key, provider=self.instance_id)
+            if (
+                state
+                and state["marker"] == marker
+                and time.time() - state["full_sync_at"] < LIBRARY_FULL_SYNC_INTERVAL
+            ):
+                raise NothingToSync
+        sync_state = SyncRunState()
+        token = SYNC_RUN_STATE.set(sync_state)
         try:
             await self._run_library_sync(media_type)
         finally:
             SYNC_RUN_STATE.reset(token)
+        # a run with failed items stores no marker, so the next run does not skip them
+        if marker is not None and not sync_state.failures:
+            await self.mass.cache.set(
+                key=state_key,
+                data={"marker": marker, "full_sync_at": time.time()},
+                expiration=LIBRARY_FULL_SYNC_INTERVAL,
+                provider=self.instance_id,
+            )
 
     def report_skipped_sync_item(
         self, media_type: MediaType, item_id: str | None, err: Exception
@@ -1664,6 +1711,18 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             held.cancel()
             for watch in ready_watches:
                 watch.cancel()
+
+    async def _fetch_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """Return the library sync marker of the given media type, None if it is unknown."""
+        try:
+            return await self.get_library_sync_marker(media_type)
+        except Exception as err:  # noqa: BLE001 - a failed check must never become a skip
+            self.logger.warning(
+                "Could not check %s library for changes, running a full sync: %s",
+                media_type.value,
+                err,
+            )
+            return None
 
     async def _run_library_sync(self, media_type: MediaType) -> None:  # noqa: PLR0915
         """Sync the given media type into the library and process its deletions."""
