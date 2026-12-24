@@ -64,10 +64,9 @@
     "issuer_mismatch": "The identity provider calls itself by another address. Enter the issuer URL exactly as the provider shows it.",
     "issuer_missing_endpoints": "The identity provider does not offer all that signing in needs over https.",
     "issuer_no_code_flow": "The identity provider does not support the authorization code flow.",
-    "issuer_no_pkce": "The identity provider does not say that it supports PKCE with S256, which Music Assistant needs.",
+    "issuer_no_pkce": "The identity provider does not support PKCE with S256, which Music Assistant needs.",
     "issuer_no_signing_algorithm": "The identity provider signs with an algorithm Music Assistant does not accept. Choose a signing key (RS256 or ES256) for this application at the provider.",
     "issuer_keys_unavailable": "The signing keys of the identity provider could not be read.",
-    "client_secret_required": "The identity provider does not allow clients without a secret. Enter the client secret.",
     "client_auth_unsupported": "The identity provider does not accept a client secret in a way Music Assistant supports."
   },
   "manifest": {

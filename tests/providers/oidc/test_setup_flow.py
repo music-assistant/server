@@ -221,7 +221,7 @@ async def test_google_needs_an_https_external_url(start: StartFlow, flow_mass: M
         ("https://idp.example/?tenant=1", {}, "issuer_invalid_url"),
         ("https://127.0.0.1:1", {}, "issuer_unreachable"),
         (None, {"issuer": "https://another-issuer.example"}, "issuer_mismatch"),
-        (None, {"code_challenge_methods_supported": []}, "issuer_no_pkce"),
+        (None, {"code_challenge_methods_supported": ["plain"]}, "issuer_no_pkce"),
     ],
 )
 async def test_unusable_issuer(
@@ -292,16 +292,45 @@ async def test_reconfigure_keeps_the_secret_of_the_same_client(
 
 
 async def test_client_the_provider_does_not_accept(start: StartFlow, idp: IdentityProvider) -> None:
-    """A client the provider has no authentication for is refused, as is one that fails to load."""
+    """A secret the provider has no authentication for is refused, as is a client that fails to load."""
+    idp.metadata_overrides = {"token_endpoint_auth_methods_supported": ["private_key_jwt"]}
+    flow = start()
+    await flow.submit(preset="generic")
+    await flow.submit(issuer=idp.issuer)
+    step = await flow.submit(**CLIENT)
+    assert step.errors == {"base": "client_auth_unsupported"}
     idp.metadata_overrides = {"token_endpoint_auth_methods_supported": ["client_secret_post"]}
     flow = start()
     await flow.submit(preset="generic")
     await flow.submit(issuer=idp.issuer)
-    step = await flow.submit(client_id=CLIENT_ID)
-    assert step.errors == {"client_secret": "client_secret_required"}
     flow.finish.side_effect = SetupFlowError("The provider does not load")
     step = await flow.submit(**CLIENT)
     assert step.errors == {"base": "The provider does not load"}
     flow.finish.side_effect = None
     assert (await flow.submit(**CLIENT)).type is FlowStepType.FINISH
     assert flow.saved["token_endpoint_auth_method"] == "client_secret_post"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"]},
+        {"code_challenge_methods_supported": None},
+    ],
+    ids=["public_client_not_listed", "pkce_not_listed"],
+)
+async def test_what_a_provider_leaves_out_of_discovery_is_not_in_the_way(
+    start: StartFlow, idp: IdentityProvider, overrides: Any
+) -> None:
+    """
+    A public client is set up at a provider that does not list public clients or PKCE.
+
+    :param overrides: What is different in the discovery document.
+    """
+    idp.metadata_overrides = overrides
+    flow = start()
+    await flow.submit(preset="generic")
+    await flow.submit(issuer=idp.issuer)
+    assert (await flow.submit(client_id=CLIENT_ID)).type is FlowStepType.FINISH
+    assert flow.saved["client_secret"] == ""
+    assert flow.saved["token_endpoint_auth_method"] == "none"

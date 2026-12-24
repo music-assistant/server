@@ -11,7 +11,6 @@ from music_assistant_models.enums import ConfigEntryType
 from music_assistant.constants import APP_MA_HOST, CONF_VERIFY_SSL, MASS_LOGGER_NAME
 from music_assistant.helpers.oidc import (
     OIDCError,
-    OIDCErrorReason,
     discover,
     is_valid_oidc_url,
     select_client_auth_method,
@@ -132,7 +131,7 @@ async def _ask_issuer(
             )
         except OIDCError as err:
             LOGGER.warning("The identity provider at %s can not be used: %s", issuer, err)
-            errors = {CONF_ISSUER: f"issuer_{err.reason or OIDCErrorReason.INVALID_DOCUMENT}"}
+            errors = {CONF_ISSUER: f"issuer_{err.reason}"}
             continue
         if await _is_issuer_in_use(session, metadata["issuer"]):
             errors = {CONF_ISSUER: "issuer_already_configured"}
@@ -183,11 +182,7 @@ async def _ask_client(
             client_secret = _get_stored_secret(session, metadata["issuer"], client_id)
         auth_method = select_client_auth_method(metadata, has_secret=bool(client_secret))
         if auth_method is None:
-            errors = (
-                {"base": "client_auth_unsupported"}
-                if client_secret
-                else {CONF_CLIENT_SECRET: "client_secret_required"}
-            )
+            errors = {"base": "client_auth_unsupported"}
             continue
         setup_data[CONF_CLIENT_ID] = client_id
         setup_data[CONF_CLIENT_SECRET] = client_secret
