@@ -826,18 +826,25 @@ another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
 
 **DSP** on a stream of more than two channels (`helpers/dsp.py`, `STREAM_SPEAKERS`):
 
+- A DSP config names the speakers, not the channels of a layout. The surround pair is `SL`/`SR`
+  in 5.1 and in 7.1, the rear pair `BL`/`BR` exists in 7.1 only, so a surround setting stays
+  when the output changes between 5.1 and 7.1. FFmpeg's 5.1 layout names its surround pair
+  `BL`/`BR`; the helper turns a speaker into the FFmpeg channel of the stream in one place
+  (`_ffmpeg_channel()`).
+
 - A filter set on all channels (equalizer bands, tone controls, gain, compressor, limiter)
   runs on every channel. A high or low pass set on all channels leaves the LFE alone, so it
   never cuts the bass the LFE carries; one set on the LFE itself runs on the LFE.
 - An equalizer band, a high or low pass and the preamp per channel can be set on one speaker
   and run on that speaker only. On a stream without that speaker (a stereo stream, a 5.1
-  stream for a side speaker) the filter is left out. The overall preamp plays on every
-  speaker, on top of the preamp of the speaker. A mono stream plays on the front pair and
-  takes the filters set on those speakers; its preamp per channel widens it to that pair.
-- Speaker distances delay each speaker by the time its sound reaches the listener earlier
-  than that of the farthest speaker, in whole samples at the speed of sound
-  (`SPEED_OF_SOUND_M_S`). A speaker without a distance is not delayed and does not count as
-  the farthest. The delays are reported apart from the filters, in milliseconds per speaker
+  stream for a rear speaker) the filter is left out. The overall preamp plays on every
+  speaker, on top of the preamp of the speaker. A mono item is widened to the front pair
+  ahead of the DSP, so it counts as the front pair and takes the filters of those speakers.
+- Speaker distances, on stereo too, delay each speaker by the time its sound reaches the
+  listener earlier than that of the farthest speaker, in whole samples at the speed of sound
+  (`SPEED_OF_SOUND_M_S`), with one `adelay`. A speaker without a distance is not delayed and
+  does not count as the farthest. The stream ends later by the largest delay. The delays are
+  reported apart from the filters, in milliseconds per speaker
   (`speaker_delays_ms` of the DSP details), as a client on an older models version fails to
   read a filter list that holds the filter; such an output is never reported bit perfect.
 - Convolution uses the impulse response set per speaker (`per_channel_irs`) and leaves the
@@ -845,8 +852,8 @@ another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
   response, as resampling the impulse response changes its level. Of a stereo file a left
   speaker takes the left channel, a right speaker the right channel and the centre and the
   LFE the mix of both.
-- A delay and a convolution run each speaker on a branch of its own that is added back to the
-  stream, which keeps every other speaker bit for bit and the stream at its length.
+- A convolution runs each speaker on a branch of its own that is added back to the stream,
+  which keeps every other speaker bit for bit and the stream at its length.
 - Room correction and the filters that exist for two channels only (balance, stereo width,
   crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
   restarts playback.

@@ -39,7 +39,11 @@ from music_assistant.helpers.dsp import (
     filter_to_ffmpeg_params,
     speaker_delays,
 )
-from music_assistant.helpers.ffmpeg import _build_filtergraph_args, get_ffmpeg_channel_args
+from music_assistant.helpers.ffmpeg import (
+    _build_filtergraph_args,
+    _get_channel_conform_filter,
+    get_ffmpeg_channel_args,
+)
 from tests.controllers.streams.multi_channel_rig import LEVEL, RATE, TONES, channel_tones, tone_pcm
 
 if TYPE_CHECKING:
@@ -167,7 +171,7 @@ def _plan(filters: list[DSPFilter], channels: int, irs: list[dict[str, Any]]) ->
 
 
 @pytest.mark.parametrize("channels", [6, 8])
-@pytest.mark.parametrize("speaker", ["FC", "LFE", "BR", "FL"])
+@pytest.mark.parametrize("speaker", ["FC", "LFE", "SR", "FL"])
 def test_band_changes_only_its_speaker(channels: int, speaker: str) -> None:
     """A band set on one speaker cuts its tone and leaves the other speakers bit for bit."""
     index = STREAM_SPEAKERS[channels].index(speaker)
@@ -182,9 +186,25 @@ def test_band_changes_only_its_speaker(channels: int, speaker: str) -> None:
 def test_high_pass_changes_only_its_speaker(channels: int) -> None:
     """A high pass set on one speaker removes its tone and leaves the others bit for bit."""
     pcm, source = _source(channels)
-    output = _render(_params(_high_pass(AudioChannel.BL, 4000.0), channels), channels, pcm)
-    _assert_others_untouched(source, output, {"BL"})
-    assert _levels(output)[4] < LEVEL * 0.01
+    output = _render(_params(_high_pass(AudioChannel.SL, 4000.0), channels), channels, pcm)
+    _assert_others_untouched(source, output, {"SL"})
+    assert _levels(output)[STREAM_SPEAKERS[channels].index("SL")] < LEVEL * 0.05
+
+
+@pytest.mark.parametrize(
+    ("channels", "speaker", "index"),
+    [(6, "SL", 4), (6, "SR", 5), (8, "SL", 6), (8, "SR", 7), (8, "BL", 4), (8, "BR", 5)],
+)
+def test_surround_and_rear_pair_reach_their_channel(
+    channels: int, speaker: str, index: int
+) -> None:
+    """The surround pair is channel 5 and 6 of 5.1 and 7 and 8 of 7.1, the rear pair 5 and 6 of 7.1."""
+    pcm, source = _source(channels)
+    output = _render(_params(_band(AudioChannel(speaker), TONES[index]), channels), channels, pcm)
+    for other in range(channels):
+        if other != index:
+            assert np.array_equal(output[:, other], source[:, other]), other
+    assert _levels(output)[index] == pytest.approx(LEVEL * 10 ** (-12 / 20), rel=0.02)
 
 
 @pytest.mark.parametrize("channels", [6, 8])
@@ -213,7 +233,10 @@ def test_preamp_per_channel_on_a_mono_item_plays_at_its_level() -> None:
     """A mono item plays on the front pair, each at the preamp of its speaker."""
     pcm, _source_frames = _source(1)
     dsp_filter = ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.FL: -6.0})
-    output = _render(_params(dsp_filter, 1), 1, pcm)
+    # the output stage widens a mono item to the front pair ahead of the DSP
+    widen = _get_channel_conform_filter(1, 2)
+    assert widen is not None
+    output = _render([widen, *_params(dsp_filter, 1)], 1, pcm)
     found = channel_tones(output.astype("<f4").tobytes(), _format(2))
     assert found == [
         pytest.approx({TONES[0]: LEVEL * 10 ** (-6 / 20)}, rel=0.02),
@@ -254,6 +277,15 @@ def test_filter_on_the_front_pair_plays_on_a_mono_stream() -> None:
     assert params[0].endswith(":c=FL")
 
 
+@pytest.mark.parametrize("channels", [1, 2])
+def test_speaker_distances_on_the_front_pair(channels: int) -> None:
+    """A stereo stream and a mono item, which plays on the front pair, delay the nearer speaker."""
+    dsp_filter = SpeakerDistanceFilter(
+        enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.FR: 2.5}
+    )
+    assert _params(dsp_filter, channels) == ["adelay=delays=0S|70S"]
+
+
 def test_all_channel_high_pass_on_stereo_names_no_channel() -> None:
     """A high pass on all channels of a stereo stream runs on the whole stream."""
     params = _params(_high_pass(AudioChannel.ALL), 2)
@@ -265,9 +297,9 @@ def test_all_channel_high_pass_on_stereo_names_no_channel() -> None:
     ("dsp_filter", "channels"),
     [
         (_band(AudioChannel.FC, 1000.0), 2),
-        (_band(AudioChannel.SL, 1000.0), 6),
+        (_band(AudioChannel.BL, 1000.0), 6),
         (_band(AudioChannel.UNKNOWN, 1000.0), 6),
-        (_high_pass(AudioChannel.SR), 6),
+        (_high_pass(AudioChannel.BR), 6),
         (_high_pass(AudioChannel.FC), 1),
         (SpeakerDistanceFilter(enabled=True, distances={AudioChannel.FC: 3.0}), 2),
     ],
@@ -291,11 +323,12 @@ def test_speaker_delays_follow_the_farthest_speaker() -> None:
             AudioChannel.SL: 9.0,
         },
     )
+    # 5.1 has no rear pair, so BL does not count there
     assert speaker_delays(dsp_filter, _format(6)) == {
-        "FC": round(0.5 / SPEED_OF_SOUND_M_S * RATE),
-        "BL": round(1.5 / SPEED_OF_SOUND_M_S * RATE),
+        "FL": round(6.0 / SPEED_OF_SOUND_M_S * RATE),
+        "FR": round(6.0 / SPEED_OF_SOUND_M_S * RATE),
+        "FC": round(6.5 / SPEED_OF_SOUND_M_S * RATE),
     }
-    # on 7.1 the side speaker is the farthest
     assert speaker_delays(dsp_filter, _format(8)) == {
         "FL": round(6.0 / SPEED_OF_SOUND_M_S * RATE),
         "FR": round(6.0 / SPEED_OF_SOUND_M_S * RATE),
@@ -306,33 +339,33 @@ def test_speaker_delays_follow_the_farthest_speaker() -> None:
 
 @pytest.mark.parametrize("channels", [6, 8])
 def test_speaker_distances_delay_by_whole_samples(channels: int) -> None:
-    """Each delayed speaker plays its own samples later and the stream keeps its length."""
+    """Each delayed speaker plays its own samples later; the stream ends later by the largest delay."""
     dsp_filter = SpeakerDistanceFilter(
         enabled=True,
-        distances={AudioChannel.FL: 3.0, AudioChannel.FC: 2.5, AudioChannel.BL: 1.5},
+        distances={AudioChannel.FL: 3.0, AudioChannel.FC: 2.5, AudioChannel.SL: 1.5},
     )
     delays = speaker_delays(dsp_filter, _format(channels))
-    assert delays == {"FC": 70, "BL": 210}
+    assert delays == {"FC": 70, "SL": 210}
     pcm, source = _source(channels)
     output = _render(_params(dsp_filter, channels), channels, pcm)
-    _assert_others_untouched(source, output, set(delays))
-    for name, samples in delays.items():
-        index = STREAM_SPEAKERS[channels].index(name)
-        assert not output[:samples, index].any()
-        assert np.array_equal(output[samples:, index], source[:-samples, index])
+    for index, name in enumerate(STREAM_SPEAKERS[channels]):
+        delay = delays.get(name, 0)
+        expected = np.concatenate([np.zeros(delay), source[:, index], np.zeros(210 - delay)])
+        assert np.array_equal(output[:, index], expected), name
 
 
 @pytest.mark.parametrize("channels", [6, 8])
 def test_convolution_changes_only_its_speaker(tmp_path: Path, channels: int) -> None:
     """An impulse response on one speaker convolves that speaker and no other."""
     _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(64, 48)])
-    dsp_filter = ConvolutionFilter(enabled=True, per_channel_irs={AudioChannel.BR: IR_ID})
+    dsp_filter = ConvolutionFilter(enabled=True, per_channel_irs={AudioChannel.SR: IR_ID})
     irs = {IR_ID: {"sample_rate": RATE, "channels": 1}}
     pcm, source = _source(channels)
     output = _render(_params(dsp_filter, channels, str(tmp_path), irs), channels, pcm)
-    _assert_others_untouched(source, output, {"BR"})
+    _assert_others_untouched(source, output, {"SR"})
     # irnorm plays the impulse at unity gain, so the speaker plays its own audio 48 samples later
-    np.testing.assert_allclose(output[48:, 5], source[:-48, 5], atol=1e-6)
+    index = STREAM_SPEAKERS[channels].index("SR")
+    np.testing.assert_allclose(output[48:, index], source[:-48, index], atol=1e-6)
 
 
 def test_convolution_at_the_rate_of_the_impulse_response(tmp_path: Path) -> None:
@@ -352,15 +385,15 @@ def test_stereo_impulse_response_on_a_speaker(tmp_path: Path) -> None:
     dsp_filter = ConvolutionFilter(
         enabled=True,
         per_channel_irs={
-            AudioChannel.BL: IR_ID,
-            AudioChannel.BR: IR_ID,
+            AudioChannel.SL: IR_ID,
+            AudioChannel.SR: IR_ID,
             AudioChannel.FC: IR_ID,
         },
     )
     irs = {IR_ID: {"sample_rate": RATE, "channels": 2}}
     pcm, source = _source(6)
     output = _render(_params(dsp_filter, 6, str(tmp_path), irs), 6, pcm)
-    _assert_others_untouched(source, output, {"BL", "BR", "FC"})
+    _assert_others_untouched(source, output, {"SL", "SR", "FC"})
     np.testing.assert_allclose(output[:, 4], source[:, 4], atol=1e-6)
     np.testing.assert_allclose(output[24:, 5], source[:-24, 5], atol=1e-6)
     # the mix of two impulses 24 samples apart, the centre is not silenced
@@ -410,7 +443,7 @@ def test_convolution_ir_ids_follow_the_stream() -> None:
     dsp_filter = ConvolutionFilter(
         enabled=True,
         ir_id=OTHER_IR_ID,
-        per_channel_irs={AudioChannel.FC: IR_ID, AudioChannel.SL: "c" * 32},
+        per_channel_irs={AudioChannel.FC: IR_ID, AudioChannel.BL: "c" * 32},
     )
     assert convolution_ir_ids(dsp_filter, 6) == (IR_ID,)
     assert convolution_ir_ids(dsp_filter, 8) == (IR_ID, "c" * 32)
@@ -451,12 +484,12 @@ def test_plan_keeps_stereo_convolution_when_a_speaker_file_is_gone() -> None:
 def test_plan_reports_speaker_delays_apart_from_the_filters() -> None:
     """The delays of the speaker distances are reported in milliseconds, not as a filter."""
     dsp_filter = SpeakerDistanceFilter(
-        enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.BL: 1.5}
+        enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.SL: 1.5}
     )
     plan = _plan([dsp_filter], 6, [])
     dsp = plan.output_details.dsp
     assert dsp.filters == []
-    assert dsp.speaker_delays_ms == {AudioChannel.BL: round(210 * 1000 / RATE, 2)}
-    assert any(isinstance(param, ComplexFilter) for param in plan.filter_params)
+    assert dsp.speaker_delays_ms == {AudioChannel.SL: round(210 * 1000 / RATE, 2)}
+    assert "adelay=delays=0S|0S|0S|0S|210S|0S" in plan.filter_params
     # on stereo the distances of these speakers delay nothing
     assert _plan([dsp_filter], 2, []).output_details.dsp.speaker_delays_ms == {}

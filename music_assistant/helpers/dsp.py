@@ -39,12 +39,15 @@ if TYPE_CHECKING:
 
 # a true stereo impulse response holds the paths L to L, R to R, R to L and L to R
 TRUE_STEREO_IR_CHANNELS: Final = 4
-# the speakers of a stream by its channel count, in the order of its channels
+# the speakers of a stream by its channel count, in the order of its channels. The surround
+# pair is SL/SR in 5.1 and 7.1, the rear pair BL/BR exists in 7.1 only
 STREAM_SPEAKERS: Final[dict[int, tuple[str, ...]]] = {
     2: ("FL", "FR"),
-    6: ("FL", "FR", "FC", "LFE", "BL", "BR"),
+    6: ("FL", "FR", "FC", "LFE", "SL", "SR"),
     8: ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"),
 }
+# FFmpeg names the surround pair of its 5.1 layout BL/BR
+_FFMPEG_CHANNEL_NAMES: Final[dict[int, dict[str, str]]] = {6: {"SL": "BL", "SR": "BR"}}
 # turns the distance of a speaker into the time its sound takes to the listener
 SPEED_OF_SOUND_M_S: Final = 343.0
 
@@ -361,10 +364,9 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         # "volume" is handled for the whole audio stream only, so we'll use the pan filter instead
         elif has_per_channel_preamp:
             channel_config = []
-            # a mono stream plays on the front pair, so the preamp per channel widens it to that pair
-            for name in STREAM_SPEAKERS.get(input_format.channels, STREAM_SPEAKERS[2]):
+            for name in _stream_speakers(input_format.channels):
                 channel_id = AudioChannel(name)
-                source = "c0" if input_format.channels == 1 else channel_id
+                ffmpeg_channel = _ffmpeg_channel(name, input_format.channels)
                 # Get gain for this channel, default to 0 if not specified
                 gain_db = dsp_filter.per_channel_preamp.get(channel_id, 0)
                 # Apply both the overall preamp and the per-channel preamp
@@ -374,9 +376,9 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 if total_gain_db != 0:
                     # Convert dB to linear gain
                     gain = 10 ** (total_gain_db / 20)
-                    channel_config.append(f"{channel_id}={gain}*{source}")
+                    channel_config.append(f"{ffmpeg_channel}={gain}*{ffmpeg_channel}")
                 else:
-                    channel_config.append(f"{channel_id}={source}")
+                    channel_config.append(f"{ffmpeg_channel}={ffmpeg_channel}")
             # a pan in the layout of a 5.1 or 7.1 stream keeps its channels
             layout = MULTI_CHANNEL_LAYOUTS.get(input_format.channels, "stereo")
             filter_params.append(f"pan={layout}|" + "|".join(channel_config))
@@ -505,13 +507,11 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
     if isinstance(dsp_filter, SpeakerDistanceFilter) and (
         delays := speaker_delays(dsp_filter, input_format)
     ):
+        # one delay per channel, in the order of the channels
         filter_params.append(
-            _speaker_branches(
-                input_format.channels,
-                {
-                    name: f"[{{out}}{name}]adelay={samples}S[{{out}}{name}f]"
-                    for name, samples in delays.items()
-                },
+            "adelay=delays="
+            + "|".join(
+                f"{delays.get(name, 0)}S" for name in _stream_speakers(input_format.channels)
             )
         )
 
@@ -553,7 +553,7 @@ def convolution_ir_ids(dsp_filter: ConvolutionFilter, channels: int) -> tuple[st
     if channels > 2:
         return tuple(
             ir_id
-            for name in STREAM_SPEAKERS.get(channels, ())
+            for name in _stream_speakers(channels)
             if (ir_id := dsp_filter.per_channel_irs.get(AudioChannel(name), ""))
         )
     return (dsp_filter.ir_id,) if dsp_filter.ir_id else ()
@@ -572,7 +572,7 @@ def speaker_delays(dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat)
     """
     distances = {
         name: distance
-        for name in STREAM_SPEAKERS.get(input_format.channels, ())
+        for name in _stream_speakers(input_format.channels)
         if (distance := dsp_filter.distances.get(AudioChannel(name))) is not None
     }
     if not distances:
@@ -625,9 +625,8 @@ def _channel_option(channel: AudioChannel, stream_channels: int) -> str | None:
     """
     if channel is AudioChannel.ALL:
         return ""
-    # a mono stream plays on the front pair and takes the filters of those speakers
-    if str(channel) in STREAM_SPEAKERS.get(max(stream_channels, 2), ()):
-        return f":c={channel}"
+    if str(channel) in _stream_speakers(stream_channels):
+        return f":c={_ffmpeg_channel(str(channel), stream_channels)}"
     # a speaker the stream does not carry, or a channel name these models do not know
     return None
 
@@ -639,10 +638,12 @@ def _high_low_pass_channel_option(channel: AudioChannel, stream_channels: int) -
     :param channel: The channel the pass is set on, ALL for every channel.
     :param stream_channels: Channel count of the stream it runs on.
     """
-    speakers = STREAM_SPEAKERS.get(stream_channels, ())
+    speakers = _stream_speakers(stream_channels)
     # a high or low pass on all channels of a 5.1 or 7.1 stream leaves the LFE alone
     if channel is AudioChannel.ALL and "LFE" in speakers:
-        return ":c=" + "+".join(name for name in speakers if name != "LFE")
+        return ":c=" + "+".join(
+            _ffmpeg_channel(name, stream_channels) for name in speakers if name != "LFE"
+        )
     return _channel_option(channel, stream_channels)
 
 
@@ -659,21 +660,21 @@ def _speaker_branches(
         ``[{out}<speaker>]`` and writes it to ``[{out}<speaker>f]``.
     :param inputs: Extra inputs the graphs read as ``{in0}``, ``{in1}`` and so on.
     """
-    speakers = STREAM_SPEAKERS[channels]
     layout = MULTI_CHANNEL_LAYOUTS.get(channels, "stereo")
+    names = {name: _ffmpeg_channel(name, channels) for name in _stream_speakers(channels)}
     # each filtered speaker is silent on the main path and added back from its own branch,
     # so every other speaker passes bit for bit. amix takes its length from the main path
     graph = [
         f"[{{in}}]asplit={len(chains) + 1}[{{out}}main]"
         + "".join(f"[{{out}}{name}in]" for name in chains),
         f"[{{out}}main]pan={layout}|"
-        + "|".join(f"{name}=0*{name}" if name in chains else f"{name}={name}" for name in speakers)
+        + "|".join(f"{ch}=0*{ch}" if name in chains else f"{ch}={ch}" for name, ch in names.items())
         + "[{out}rest]",
     ]
     for name, chain in chains.items():
-        graph.append(f"[{{out}}{name}in]pan=mono|c0={name}[{{out}}{name}]")
+        graph.append(f"[{{out}}{name}in]pan=mono|c0={names[name]}[{{out}}{name}]")
         graph.append(chain)
-        graph.append(f"[{{out}}{name}f]pan={layout}|{name}=c0[{{out}}{name}out]")
+        graph.append(f"[{{out}}{name}f]pan={layout}|{names[name]}=c0[{{out}}{name}out]")
     graph.append(
         "[{out}rest]"
         + "".join(f"[{{out}}{name}out]" for name in chains)
@@ -699,7 +700,7 @@ def _speaker_convolution(
     resampler = get_resampler_filter()
     chains: dict[str, str] = {}
     inputs: list[ComplexFilterInput] = []
-    for name in STREAM_SPEAKERS.get(input_format.channels, ()):
+    for name in _stream_speakers(input_format.channels):
         ir_id = dsp_filter.per_channel_irs.get(AudioChannel(name), "")
         # the id rule also rejects the empty "no impulse response selected" value
         if not DSP_IR_ID_RE.match(ir_id):
@@ -729,3 +730,23 @@ def _speaker_convolution(
     if not chains:
         return None
     return _speaker_branches(input_format.channels, chains, inputs)
+
+
+def _stream_speakers(channels: int) -> tuple[str, ...]:
+    """
+    Return the speakers of a stream in the order of its channels.
+
+    :param channels: Channel count of the stream.
+    """
+    # a mono stream is widened to the front pair ahead of the DSP
+    return STREAM_SPEAKERS.get(max(channels, 2), ())
+
+
+def _ffmpeg_channel(speaker: str, channels: int) -> str:
+    """
+    Return FFmpeg's name of the channel that carries a speaker in a stream.
+
+    :param speaker: The speaker as a DSP config names it.
+    :param channels: Channel count of the stream.
+    """
+    return _FFMPEG_CHANNEL_NAMES.get(channels, {}).get(speaker, speaker)

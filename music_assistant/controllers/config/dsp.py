@@ -586,7 +586,7 @@ def _blank_convolution_ir(config: DSPConfig, ir_id: str) -> bool:
                 cleared = True
             for channel, assigned in list(dsp_filter.per_channel_irs.items()):
                 if assigned == ir_id:
-                    dsp_filter.per_channel_irs[channel] = ""
+                    del dsp_filter.per_channel_irs[channel]
                     cleared = True
     return cleared
 
