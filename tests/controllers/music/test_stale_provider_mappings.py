@@ -86,6 +86,7 @@ def _build_mass(
     mass = MagicMock()
     mass.cache.get = AsyncMock(return_value=list(listed_albums.values()))
     mass.cache.set = AsyncMock()
+    mass.cache.delete = AsyncMock()
     mass.music.library_supported = MagicMock(return_value=True)
     mass.music.genres.sync_media_item_genres = AsyncMock()
 
