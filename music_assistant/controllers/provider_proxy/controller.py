@@ -50,7 +50,7 @@ from .constants import (
     PROXY_TIMEOUT,
     PROXY_URL_ENV,
     X_CACHE,
-    X_CACHE_FETCHED,
+    X_CACHE_HIT,
 )
 
 if TYPE_CHECKING:
@@ -205,8 +205,7 @@ class ProviderProxyController(CoreController):
         started = monotonic()
         reserved = 0
         try:
-            self._check_usable(AGGREGATE_ROUTE)
-            reserved = self._reserve_background_points(AGGREGATE_ROUTE)
+            reserved = self._check_usable(AGGREGATE_ROUTE)
             resp = await self._send_with_token(
                 AGGREGATE_ROUTE,
                 url,
@@ -304,8 +303,7 @@ class ProviderProxyController(CoreController):
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
         :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
         """
-        self._check_usable(route)
-        reserved = self._reserve_background_points(route)
+        reserved = self._check_usable(route)
         started = monotonic()
         try:
             resp = await self._send_with_token(
@@ -319,7 +317,7 @@ class ProviderProxyController(CoreController):
         except ProxyUnavailableError, ProxyBudgetUsedUpError:
             self._give_back_background_points(reserved)
             raise
-        if resp.headers[X_CACHE].upper() not in X_CACHE_FETCHED:
+        if resp.headers[X_CACHE].upper() == X_CACHE_HIT:
             self._give_back_background_points(reserved)
         self._record_success(route)
         if self._route_breakers[route.key].record_success():
@@ -374,13 +372,15 @@ class ProviderProxyController(CoreController):
                 raise ProxyUnavailableError("unauthorized")
             self._handle_refusal(route, resp.status, resp.headers)
 
-    def _check_usable(self, route: routes.Route) -> None:
+    def _check_usable(self, route: routes.Route) -> int:
         """
         Check whether a request of the route may go to the proxy now.
 
+        :returns: The points taken from the share of background work, to give back with
+            _give_back_background_points when the request spends less.
         :raises ProxyUnavailableError: The request goes directly to the provider instead.
-        :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request is
-            background work.
+        :raises ProxyBudgetUsedUpError: The request is background work, and the proxy budget
+            or the share of background work is used up.
         """
         budget_wait = self._budget_wait_until - monotonic()
         if budget_wait > 0 and current_priority() is RequestPriority.LOW:
@@ -389,8 +389,12 @@ class ProviderProxyController(CoreController):
             raise ProxyUnavailableError("refused")
         if self._not_served_until.get(route.key, 0) > monotonic():
             raise ProxyUnavailableError("not_served")
+        reserved = self._reserve_background_points(route)
+        # asked last: a breaker whose pause ended lets only this one request try
         if not self._breaker.allows() or not self._route_breakers[route.key].allows():
+            self._give_back_background_points(reserved)
             raise ProxyUnavailableError("breaker_open")
+        return reserved
 
     def _reserve_background_points(self, route: routes.Route) -> int:
         """
@@ -416,7 +420,12 @@ class ProviderProxyController(CoreController):
                 route.key,
                 wait,
             )
-            raise self._budget_limited(route, wait, counter="background_share_limited")
+            raise self._budget_limited(
+                route,
+                wait,
+                counter="background_share_limited",
+                message="Background work spent its share of the provider proxy budget",
+            )
         self._background_points -= route.miss_cost
         return route.miss_cost
 
@@ -605,7 +614,12 @@ class ProviderProxyController(CoreController):
         }
 
     def _budget_limited(
-        self, route: routes.Route, wait: float, *, counter: str = "budget_limited"
+        self,
+        route: routes.Route,
+        wait: float,
+        *,
+        counter: str = "budget_limited",
+        message: str = "The provider proxy budget is used up",
     ) -> ProxyBudgetUsedUpError:
         """
         Count a request the proxy budget holds back, and return the error for it.
@@ -613,11 +627,12 @@ class ProviderProxyController(CoreController):
         :param route: The route of the request.
         :param wait: Seconds until the request may be sent.
         :param counter: The route's counter the request counts under.
+        :param message: What holds the request back.
         """
         self._counters[route.key][counter] += 1
         translation_key, translation_args = rate_limit_translation(wait)
         return ProxyBudgetUsedUpError(
-            "The provider proxy budget is used up",
+            message,
             backoff_time=math.ceil(wait),
             translation_key=translation_key,
             translation_args=translation_args,

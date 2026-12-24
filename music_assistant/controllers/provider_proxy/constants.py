@@ -22,9 +22,9 @@ REGISTRATION_TASK_ID: Final = "provider_proxy_register"
 # set on every answer that comes from the provider; of the proxy's own answers only its 502
 # and 503 carry it
 X_CACHE: Final = "X-Cache"
-# the X-Cache answers of a request that led a fetch from the provider, the only ones the proxy
-# charges points for
-X_CACHE_FETCHED: Final = frozenset({"MISS", "BYPASS"})
+# the X-Cache answer the proxy never charges points for; any other may follow a fetch it led,
+# also a stale one, served when that fetch failed
+X_CACHE_HIT: Final = "HIT"
 # in the body of the proxy's own 503, which did not ask the provider and asks to try again
 NOT_SERVED_MARKER: Final = b"Not served; retry"
 

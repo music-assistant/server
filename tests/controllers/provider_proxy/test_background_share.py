@@ -67,7 +67,7 @@ async def test_background_spends_its_share_then_waits_for_the_refill(
     rig = registered
     await _spend_the_share(rig)
     with request_priority(RequestPriority.LOW):
-        with pytest.raises(ProxyBudgetUsedUpError) as err:
+        with pytest.raises(ProxyBudgetUsedUpError, match="its share") as err:
             await rig.get_json("/api/get")
         # 5 points at 30 points a minute
         assert err.value.backoff_time == 10
@@ -131,7 +131,6 @@ async def test_share_refusal_starts_no_budget_wait(
     "answer",
     [
         HIT,
-        Answer(headers={"X-Cache": "STALE"}),
         # the provider fails behind the proxy, or the proxy fails: the request goes directly
         Answer(502, {"X-Cache": "MISS"}, {"message": "Bad Gateway"}),
         Answer(504, {}, {"message": "Gateway Timeout"}),
@@ -150,6 +149,16 @@ async def test_answer_without_a_fetch_gives_the_points_back(
             await rig.get_json("/api/get")
     assert await _points_left(rig) == 150
     assert "background_share_limited" not in rig.counters()
+
+
+@pytest.mark.usefixtures("clock")
+async def test_stale_answer_keeps_the_points(registered: Rig) -> None:
+    """A stale answer spends the share: the proxy also serves one after a fetch that failed."""
+    rig = registered
+    rig.proxy.default_answer = Answer(headers={"X-Cache": "STALE"})
+    with request_priority(RequestPriority.LOW):
+        assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert await _points_left(rig) == 145
 
 
 @pytest.mark.usefixtures("clock")

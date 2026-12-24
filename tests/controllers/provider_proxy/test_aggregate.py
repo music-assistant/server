@@ -485,6 +485,30 @@ async def test_background_aggregate_leaves_120_points_for_other_lookups(
     assert (await rig.controller.get_diagnostics())["budget_wait_s"] == 0
 
 
+async def test_aggregate_the_share_holds_back_leaves_the_breaker_its_one_try(
+    registered: Rig, clock: ManualClock
+) -> None:
+    """An aggregate the share holds back does not use the one try of an open breaker."""
+    rig = registered
+    rig.proxy.answers.extend([Answer(500, {}, {})] * 3)
+    for _ in range(3):
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    # the pause of the aggregate's breaker ends: the next aggregate may try
+    clock.now += 60
+    with request_priority(RequestPriority.LOW):
+        # other lookups leave 131 points, one short of what an aggregate needs
+        for _ in range(19):
+            assert await rig.get_json("/api/get") == PROXIED_BODY
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    rig.proxy.answers.append(_answer("album-release-group.json"))
+    assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
+    assert dict(rig.controller._counters["aggregate"]) == {
+        "fallback_proxy_error": 3,
+        "background_share_limited": 1,
+        "complete": 1,
+    }
+
+
 async def test_retry_after_extends_the_budget_wait(registered: Rig, clock: ManualClock) -> None:
     """An answer with retry_after starts the budget wait, which holds back background work."""
     rig = registered
