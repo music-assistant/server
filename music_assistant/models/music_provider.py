@@ -279,7 +279,7 @@ def provider_fetch_log_level(err: Exception) -> int:
     return logging.DEBUG if isinstance(err, MediaNotFoundError) else logging.WARNING
 
 
-def describe_sync_error(err: Exception) -> str:
+def describe_sync_error(err: BaseException) -> str:
     """Return a short description of a sync failure, safe to log and to report to clients."""
     if isinstance(err, MusicAssistantError):
         return str(err)
