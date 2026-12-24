@@ -25,6 +25,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
 - [Audio Analysis](#audio-analysis)
 - [Smart Fades](#smart-fades)
 - [Audio Overlay](#audio-overlay)
+- [Multi-channel Streams](#multi-channel-streams)
 - [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)
 - [DSP loudness filter](#dsp-loudness-filter)
 - [Stream Types](#stream-types)
@@ -714,6 +715,64 @@ audio stream:
 - Note: audio already sitting in a player's (pre)buffer is unaffected by overlay changes,
   which is why the queue controller restarts playback on an audible change. For the same
   reason a seek can momentarily shift the overlay position — acceptable for ambient content.
+
+## Multi-channel Streams
+
+A stream has one of three widths: stereo, 5.1 (six channels) or 7.1 (eight channels,
+`MULTI_CHANNEL_LAYOUTS`). There is no other width: a source of four channels plays in a 5.1
+stream on a player that takes one, and is folded to stereo on every other player.
+
+**Which width a stream gets** is answered in one place, `StreamsAudio.stream_channel_count()`
+(`queue_item_channel_count()` for a queue item). It is more than two only when all of this holds:
+
+- the output channels setting of the protocol that renders the audio asks for 5.1 or 7.1;
+- the playable formats of that protocol list that channel count for the codec the stream goes
+  out in. A layout the codec is not listed in gives stereo, never the next smaller layout;
+- the protocol plays on its own: a group, a protocol that syncs players itself and a player
+  that plays along in a group get stereo.
+
+The buffer, the PCM format of an item, of a flow stream and of a live source, the output
+format and the announcement route all ask it, so a stream has one layout from its source to
+the player. The sample rates of such a stream come from the playable formats that list the
+layout. Every item of the stream plays in the layout, so a mixed queue never changes format:
+
+| Source | In a 5.1 stream | In a 7.1 stream |
+|---|---|---|
+| Mono | On front left and right, at its own level | The same |
+| Stereo | On front left and right | The same |
+| Four channels (quad) | Its own channels, centre and LFE silent | The same, sides silent too |
+| 5.1 | As it is | Its own channels, sides silent |
+| 7.1 | Folded: the sides join the backs and every channel plays 4.65 dB lower, so the sum can not clip | As it is |
+
+**The buffer** holds the channels of its source: one and two channels as they are, whatever the
+stream, and a wider source in stereo for a stereo stream, in 5.1 up to six channels and in 7.1
+above that, never in more channels than its stream has. FFmpeg folds where the source is
+decoded into the buffer, with `rematrix_maxval=1` so that the fold has the same level in every
+sample format. A buffer that is narrower than its stream is widened where it is read
+(`get_stream()`), mono duplicated to the front pair first. A buffer of a wider source that
+holds another channel count than its stream asks of it now (the setting changed, the player
+joined a group) is not valid for any read (`is_valid()`), so every path that reuses a buffer
+makes a new one. A buffer of more than two channels has the byte bound of a DSD buffer.
+
+**Output.** FLAC, WAV and raw PCM carry the layout, in the order FL FR FC LFE BL BR, in 7.1
+followed by SL SR. A WAV stream of more than two channels gets the extensible header with the
+speaker mask of the layout, one of one or two channels the plain 44-byte header. PCM that is
+read from a process as it comes is cut in whole frames (`iter_whole_pcm_frames()`), as a pipe
+read can end inside a frame of six or eight channels. An announcement and the audio overlay
+play on the front pair.
+
+**Analysis** always gets stereo. A buffer of more than two channels is folded per chunk in the
+analysis executor (`fold_pcm_to_stereo()`, the same mix as FFmpeg's fold), once for the
+providers of a session that read close together. A buffer that holds its source in another
+layout (a 7.1 source in a 5.1 buffer, four channels in a 5.1 buffer) is not analysed: its stereo
+mix is not the one a stereo play of the item measures.
+
+**DSP** on a stream of more than two channels: the filters that take any channel count
+(equalizer bands, tone controls, gain, compressor, limiter) run on every channel. The preamp
+per channel of the equalizer sets the front pair and passes the other channels on as they are.
+Room correction, convolution and the filters that exist for two channels only (balance, stereo
+width, crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
+restarts playback.
 
 ## Changing the DSP while a stream plays
 

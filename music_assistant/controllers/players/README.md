@@ -1203,9 +1203,13 @@ example.
    that is incomplete. It names only protocol ids of the provider itself, and the provider
    registers no protocol for a speaker while its set names it. A protocol of another provider that
    still finds such a speaker gets a new player, which the user removes.
-8. A player that takes surround lists those channel counts on each lossless `PlayableFormat`.
-   The counts are 2, 4, 6 and 8. The server then sends one fixed format in FLAC and WAVE order.
-   A stereo source sits on the front pair. `demo_0` is the example.
+8. A protocol whose device plays 5.1 or 7.1 lists 6 or 8 next to 2 in the `channels` of each
+   `PlayableFormat` it takes that layout in. FLAC, WAV and raw PCM carry a layout. The sample
+   rates and bit depths of a `PlayableFormat` hold for every channel count it lists, so a layout
+   with other limits gets an entry of its own. The output channels setting of the protocol then
+   offers 5.1 or 7.1, and a stream in that layout arrives in the order FL FR FC LFE BL BR, in
+   7.1 followed by SL SR. A protocol that syncs players itself always gets stereo (see
+   [Multi-channel Streams](../streams/README.md#multi-channel-streams)).
 9. Leave the power of other players to the controller (see [Power](#power)). Whether another
    player takes part in what a protocol does (a member of its group, the target of a handover) is
    the `available` that player published. A player that is off or starting up at a power control
