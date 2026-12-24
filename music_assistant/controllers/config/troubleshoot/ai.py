@@ -17,18 +17,17 @@ import logging
 import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final
-from urllib.parse import urlparse
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
-from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.controllers.config.troubleshoot.helpers import (
     describe_settings,
     get_effective_value,
     get_english_text,
     offers,
 )
+from music_assistant.helpers.diagnostics import sanitize_text
 from music_assistant.helpers.json import (
     JSON_DECODE_EXCEPTIONS,
     json_dumps,
@@ -40,15 +39,12 @@ from music_assistant.helpers.plugin_engines import (
     engine_display_name,
     get_default_engine,
 )
-from music_assistant.helpers.security import contains_encrypted_value
 from music_assistant.models.plugin import AIEngine
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
 
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.player import Player
-    from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.setup_flow import SetupSession
 
 LOGGER = logging.getLogger(__name__)
@@ -90,10 +86,6 @@ MAX_ANSWER_CHARS: Final[int] = 2000
 # the analysis goes into the link that opens the problem report, whose length is limited
 MAX_ANALYSIS_CHARS: Final[int] = 2000
 AI_QUERY_TIMEOUT: Final[int] = 150
-# a host name with a dot and a letter in its last part, such as "music.example.net"
-HOST_NAME_PATTERN: Final = re.compile(
-    r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z0-9-]*[a-z][a-z0-9-]*", re.IGNORECASE
-)
 
 PROMPT_INSTRUCTIONS: Final[str] = """\
 You help a user of Music Assistant, a server that plays music from streaming services and \
@@ -176,7 +168,7 @@ async def run_ai_troubleshooter(
     """
     mass = session.mass
     description = await _ask_description(session, engine)
-    prompt, settings = _build_prompt(mass, description, target)
+    prompt, settings = await _build_prompt(mass, description, target)
     if (reply := await _get_reply(session, engine, prompt)) is None:
         return AIOutcome(description=description)
     suggestions = get_suggested_changes(reply.settings, settings)
@@ -263,7 +255,7 @@ def get_suggested_changes(
     return changes
 
 
-def _build_prompt(
+async def _build_prompt(
     mass: MusicAssistant, description: str, target: AITarget
 ) -> tuple[str, dict[str, ConfigEntry]]:
     """
@@ -279,9 +271,9 @@ def _build_prompt(
     settings = {
         key: entry for key, entry in target.settings.items() if _takes_fixed_value(mass, entry)
     }
-    personal_names = _get_personal_names(mass)
-    details = [_redact(line, personal_names) for line in target.details]
-    errors = [_redact(line, personal_names) for line in _get_error_lines(mass, target.logger_names)]
+    personal_data = await mass.diagnostics.get_personal_data()
+    details = [sanitize_text(line, personal_data) for line in target.details]
+    errors = await _get_error_lines(mass, target.logger_names)
     prompt = ""
     for with_descriptions, with_errors in ((True, True), (False, True), (False, False)):
         prompt = "\n\n".join(
@@ -476,7 +468,7 @@ def _get_first_sentence(text: str) -> str:
     return sentence[:MAX_SETTING_DESCRIPTION_CHARS].rsplit(" ", 1)[0] + "..."
 
 
-def _get_error_lines(mass: MusicAssistant, logger_names: tuple[str, ...]) -> list[str]:
+async def _get_error_lines(mass: MusicAssistant, logger_names: tuple[str, ...]) -> list[str]:
     """
     Return the recent errors that the given loggers logged, sanitized, one line each.
 
@@ -487,80 +479,8 @@ def _get_error_lines(mass: MusicAssistant, logger_names: tuple[str, ...]) -> lis
         return []
     return [
         f"- {error['type']}, {error['count']} times, at {error['origin']}: {error['message']}"
-        for error in mass.diagnostics.get_recent_exceptions(logger_names, MAX_ERRORS)
+        for error in await mass.diagnostics.get_recent_exceptions(logger_names, MAX_ERRORS)
     ]
-
-
-def _get_personal_names(mass: MusicAssistant) -> dict[str, str]:
-    """
-    Return the personal names of all players and providers, with what replaces them.
-
-    These are the names of the players and of their devices, and the names of the providers,
-    which by default hold an account or a server, as in "Spotify [account]". The names of those
-    the user may not see count as well, as errors can mention them.
-
-    :param mass: The MusicAssistant instance.
-    """
-    names: dict[str, str] = {}
-    devices: list[Player | PlayerProtocol] = [
-        *mass.players.iter_players(return_unavailable=True, return_disabled=True),
-        *mass.players.iter_protocols(),
-    ]
-    # a device named after its make or model has no personal name
-    models = [
-        f"{device.device_info.manufacturer} {device.device_info.model}".casefold()
-        for device in devices
-    ]
-    for device in devices:
-        if device.name and not any(device.name.casefold() in model for model in models):
-            names[device.name] = "<player>"
-    for raw_conf in mass.config.get(CONF_PROVIDERS, {}).values():
-        try:
-            manifest_name: str | None = mass.get_provider_manifest(raw_conf["domain"]).name
-        except KeyError:
-            manifest_name = None
-        for name in (raw_conf.get("name"), raw_conf.get("default_name")):
-            if not name or name == manifest_name:
-                continue
-            names[name] = "<provider>"
-            if account := re.fullmatch(r".*\[(.+)\]", name):
-                names[account.group(1)] = "<provider>"
-        # the server a provider connects to, which an error about reaching it names
-        for value in (raw_conf.get("values") or {}).values():
-            if host := _get_host(value):
-                names[host] = "<host>"
-    return names
-
-
-def _get_host(value: object) -> str | None:
-    """
-    Return the host name a setting holds, as in a server address; None for any other value.
-
-    :param value: The stored value of the setting.
-    """
-    if not isinstance(value, str) or contains_encrypted_value(value):
-        return None
-    text = value.strip()
-    if "://" in text:
-        return urlparse(text).hostname
-    # without a scheme only a name with a dot is taken for a host, as "example.com:8096";
-    # an IP address is masked by the sanitizer already
-    host = text.rsplit(":", 1)[0] if text.count(":") == 1 else text
-    return host if HOST_NAME_PATTERN.fullmatch(host) else None
-
-
-def _redact(text: str, personal_names: dict[str, str]) -> str:
-    """
-    Return a text with its personal names replaced.
-
-    :param text: The text.
-    :param personal_names: The personal names, each with what replaces it.
-    """
-    # the longest names first, so a name that holds another one is replaced as a whole
-    for name in sorted(personal_names, key=len, reverse=True):
-        pattern = rf"(?<!\w){re.escape(name)}(?!\w)"
-        text = re.sub(pattern, personal_names[name], text, flags=re.IGNORECASE)
-    return text
 
 
 def _get_valid_value(entry: ConfigEntry, value: object) -> ConfigValueType:
