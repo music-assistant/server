@@ -2,6 +2,9 @@
   "menu_actions": {
     "show_item": {
       "label": "Ask the demo plugin about this"
+    },
+    "show_on_page": {
+      "label": "Show on the demo plugin page"
     }
   },
   "config_actions": {

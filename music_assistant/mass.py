@@ -109,7 +109,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_scope,
     system_auth_context,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.api import APICommandHandler, api_command
 from music_assistant.helpers.build_info import get_official_build_info
@@ -661,7 +661,8 @@ class MusicAssistant:
         """
         Run a menu action of a provider instance for a media item, as the calling user.
 
-        Answers nothing, or the outcome to show the user (a message and/or a url to open once).
+        Answers nothing, or the outcome to show the user (a message, and/or a url or a path of
+        the provider's page to open once).
 
         :param instance_id: The provider instance that declares the action.
         :param action_id: The id of the action in the manifest of the provider.
@@ -702,7 +703,7 @@ class MusicAssistant:
         result = await provider.handle_menu_action(action_id, uri, player_id)
         if result is not None:
             result.translation_owner = result.translation_owner or provider.translation_owner
-            result = without_insecure_open_url(provider, result)
+            result = checked_action_result(provider, result)
         return result
 
     @api_command("providers/open_page", required_scope=Scope.PROVIDERS_READ)
