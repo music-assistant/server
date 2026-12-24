@@ -1234,8 +1234,14 @@ def _build_filtergraph_args(
                 source = label
             source_labels.append(source)
         label = next_label()
-        inputs = f"[{current}]" + "".join(f"[{sl}]" for sl in source_labels)
-        parts.append(f"{inputs}{item.body}[{label}]")
+        if "{in}" in item.body and "{out}" in item.body:
+            rendered = item.body.replace("{in}", current).replace("{out}", label)
+            for index, source in enumerate(source_labels):
+                rendered = rendered.replace(f"{{in{index}}}", source)
+            parts.append(rendered)
+        else:
+            inputs = f"[{current}]" + "".join(f"[{sl}]" for sl in source_labels)
+            parts.append(f"{inputs}{item.body}[{label}]")
         current = label
     flush_pending()
 

@@ -41,6 +41,7 @@ from music_assistant_models.dsp import (
     HighLowPassSlope,
     LoudnessFilter,
     SafetyLimiterFilter,
+    SpeakerDistanceFilter,
 )
 from music_assistant_models.enums import (
     ContentType,
@@ -193,9 +194,11 @@ from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import (
     ComplexFilter,
     RoomCorrectionPreview,
+    convolution_ir_ids,
     filter_to_ffmpeg_params,
     has_subwoofer,
     room_correction_params,
+    speaker_delays,
 )
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
 from music_assistant.helpers.ffmpeg import (
@@ -1667,6 +1670,7 @@ class StreamsAudio:
         # it so it is not reported as an active, non-bit-perfect stage
         effective_filters: list[DSPFilter] = []
         loudness_bass: float | None = None
+        speaker_delays_ms: dict[AudioChannel, float] = {}
         if correction and not dsp.enabled:
             # a correction pushes loud audio over full scale, and no filter of the user follows it
             limiter = SafetyLimiterFilter(enabled=True)
@@ -1675,6 +1679,8 @@ class StreamsAudio:
         if dsp.enabled:
             ir_dir = os.path.join(self.mass.storage_path, DSP_IRS_DIRNAME)
             irs = {record["ir_id"]: record for record in self.mass.config.get_dsp_irs()}
+            # FFmpeg widens a mono stream ahead of these filters, unless it goes out in one channel
+            mono_widened = (handoff_format or output_format).channels > 1
             for dsp_filter in enabled_filters:
                 if isinstance(dsp_filter, LoudnessFilter):
                     # reported apart from the filters, which older models fail to read with it
@@ -1682,18 +1688,43 @@ class StreamsAudio:
                     if loudness_bass is not None:
                         filter_params.extend(loudness_params(loudness_bass))
                     continue
-                if isinstance(dsp_filter, ConvolutionFilter) and dsp_filter.ir_id:
+                if isinstance(dsp_filter, SpeakerDistanceFilter):
+                    # reported apart from the filters, which older models fail to read with it
+                    for name, samples in speaker_delays(
+                        dsp_filter, input_format, mono_widened=mono_widened
+                    ).items():
+                        speaker_delays_ms[AudioChannel(name)] = round(
+                            samples * 1000 / input_format.sample_rate, 2
+                        )
+                    filter_params.extend(
+                        filter_to_ffmpeg_params(
+                            dsp_filter,
+                            input_format,
+                            ir_dir=ir_dir,
+                            irs=irs,
+                            mono_widened=mono_widened,
+                        )
+                    )
+                    continue
+                if isinstance(dsp_filter, ConvolutionFilter):
+                    missing = [
+                        ir_id
+                        for ir_id in convolution_ir_ids(dsp_filter, input_format.channels)
+                        if ir_id not in irs
+                    ]
                     # ffmpeg fails to open the graph if the impulse response file is gone,
                     # which costs the player all audio, so drop the filter instead
-                    if dsp_filter.ir_id not in irs:
+                    if missing:
                         self.logger.warning(
                             "Skipping the convolution filter of player %s: "
                             "impulse response %s is not stored",
                             protocol_id,
-                            dsp_filter.ir_id,
+                            missing[0],
                         )
                         continue
-                params = filter_to_ffmpeg_params(dsp_filter, input_format, ir_dir=ir_dir, irs=irs)
+                params = filter_to_ffmpeg_params(
+                    dsp_filter, input_format, ir_dir=ir_dir, irs=irs, mono_widened=mono_widened
+                )
                 if not params:
                     continue
                 filter_params.extend(params)
@@ -1762,6 +1793,7 @@ class StreamsAudio:
                 filters=effective_filters,
                 preset_id=dsp.preset_id,
                 loudness_bass_db=loudness_bass,
+                speaker_delays_ms=speaker_delays_ms,
                 room_correction_name=room_correction.name if room_correction else None,
             ),
             # together the speakers of a multi-channel player play every channel, so of a

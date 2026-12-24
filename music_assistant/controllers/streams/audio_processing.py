@@ -904,6 +904,7 @@ def _is_bit_perfect(
     dsp_alters_audio = (
         bool(details.dsp.filters)
         or details.dsp.loudness_bass_db is not None
+        or bool(details.dsp.speaker_delays_ms)
         or details.dsp.room_correction_name is not None
     )
     return not (dsp_alters_audio or details.source_channel is not None)
