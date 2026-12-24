@@ -95,6 +95,7 @@ from music_assistant.constants import (
     CONF_ALLOW_AUDIO_ANALYSIS,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_PLAYBACK_QUALITY,
+    MULTI_CHANNEL_LAYOUTS,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -514,9 +515,12 @@ class SendspinBasePlayer(PlayerProtocol):
         if (player_role := self._player_role) is not None:
             codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
         # without a codec of its own the player still has the sample rates it plays
-        return playable_formats_for(
-            codecs or [ContentType.UNKNOWN], self._played_sample_rates(player_role)
-        )
+        return [
+            *playable_formats_for(
+                codecs or [ContentType.UNKNOWN], self._played_sample_rates(player_role)
+            ),
+            *self._layout_formats(player_role),
+        ]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -997,6 +1001,26 @@ class SendspinBasePlayer(PlayerProtocol):
             if isinstance(role, PlayerRoleProtocol):
                 return role
         return None
+
+    def _layout_formats(self, player_role: PlayerRoleProtocol | None) -> list[PlayableFormat]:
+        """
+        Return the playable formats of the 5.1 and 7.1 formats the client lists.
+
+        :param player_role: The player role of this client, None while it has none.
+        """
+        formats = (player_role.get_supported_formats() or []) if player_role is not None else []
+        # a layout has the sample rates and bit depths of its own formats, per codec
+        pairs: dict[tuple[int, ContentType], list[tuple[int, int]]] = {}
+        for fmt in formats:
+            if fmt.channels in MULTI_CHANNEL_LAYOUTS:
+                pairs.setdefault((fmt.channels, _content_type(fmt.codec)), []).append(
+                    (fmt.sample_rate, fmt.bit_depth)
+                )
+        return [
+            replace(playable, channels=(channels,))
+            for (channels, codec), codec_pairs in pairs.items()
+            for playable in playable_formats_for([codec], sorted(codec_pairs))
+        ]
 
     def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
         """
