@@ -74,6 +74,8 @@ class LiveTimeline:
         self.latency_us = 0
         # lead aiosendspin needs from now on (the players' buffer), learned when it moves a commit
         self._floor_us: int | None = None
+        # the source's lead grew, so the audio that plays too late is being skipped
+        self._winning_back = False
         self._generation = 0
         self._end_us: float | None = None
         # input frames fed to the resampler that it has not put out yet
@@ -104,10 +106,15 @@ class LiveTimeline:
             ):
                 # the audio that now plays too late is skipped below, in one cut
                 self.latency_us -= min(self.latency_us, round(spare_us))
+                self._winning_back = True
         play_us += self.latency_us
         if self._end_us is not None:
             deviation_us = play_us - self._held_frames * 1e6 / rate - self._end_us
-            if abs(deviation_us) <= MAX_DEVIATION_US:
+            # steering away what was won back would take up to half a minute, with the players
+            # of one source each on a time of their own
+            max_late_us = 0 if self._winning_back else MAX_DEVIATION_US
+            if -max_late_us <= deviation_us <= MAX_DEVIATION_US:
+                self._winning_back = False
                 if self._end_us + frames * 1e6 / rate < earliest_end_us:
                     self._late(frames)
                     return None
@@ -119,11 +126,14 @@ class LiveTimeline:
                     self._late(frames)
                     return None
                 self.skipped_frames += skip
+                # a chunk skipped whole leaves the rest to the next one
+                self._winning_back &= skip == frames
                 return Placement(skip, None, self._adjust, self._generation, now_us)
         if play_us + frames * 1e6 / rate < earliest_end_us:
             self._late(frames)
             return None
         self.anchors += 1
+        self._winning_back = False
         self._deviation_us = 0.0
         self._adjust = self._clamp(self._skew)
         return Placement(0, round(play_us), self._adjust, self._generation, now_us)

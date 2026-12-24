@@ -160,7 +160,8 @@ def _leads(chunks: int, short_until: int, short_us: int, long_us: int) -> list[i
     return [_START_US + i * 100_000 - lead for i, lead in enumerate(leads)]
 
 
-def test_short_lead_is_won_back_once_the_source_sends_further_ahead() -> None:
+@pytest.mark.parametrize("behind_us", [300_000, 17_000, 3_500])
+def test_short_lead_is_won_back_once_the_source_sends_further_ahead(behind_us: int) -> None:
     """
     Audio sent too late for the players' buffer plays late until the source sends further ahead.
 
@@ -169,15 +170,45 @@ def test_short_lead_is_won_back_once_the_source_sends_further_ahead() -> None:
     timeline = LiveTimeline(_RATE)
     play = [_START_US + i * 100_000 for i in range(60)]
 
-    placements = _run(timeline, play, now_us=_leads(60, 20, 300_000, 1_200_000), floor_us=600_000)
+    placements = _run(
+        timeline,
+        play,
+        now_us=_leads(60, 20, 300_000, 1_200_000),
+        floor_us=300_000 + behind_us,
+    )
 
     assert timeline.rebases == 1
     assert timeline.latency_us == 0
     skipped = [i for i, p in enumerate(placements) if p.skip_frames]
-    # one cut: the 300 ms the players were behind, in consecutive chunks
+    # one cut: all the players were behind, in consecutive chunks
     assert skipped == list(range(skipped[0], skipped[0] + len(skipped)))
-    assert timeline.skipped_frames == pytest.approx(0.3 * _RATE, abs=_RATE // 1000)
+    assert timeline.skipped_frames == pytest.approx(behind_us * _RATE / 1e6, abs=_RATE // 1000)
     assert abs(_deviation_us(timeline, _START_US + 6_000_000)) < 1_000
+
+
+def test_winning_back_more_than_a_chunk_skips_on_into_the_next() -> None:
+    """What the players are behind is skipped whole, however short the chunks are."""
+    timeline = LiveTimeline(_RATE)
+    frames, chunk_us = 240, 5_000
+    now_us = _START_US - 300_000
+    first = timeline.place(_START_US, frames, now_us)
+    assert first is not None
+    timeline.committed(first, _START_US, frames, frames)
+    second = timeline.place(_START_US + chunk_us, frames, now_us)
+    assert second is not None
+    # the players' buffer moves it 12 ms
+    timeline.committed(second, _START_US + chunk_us + 12_000, frames, frames)
+
+    skips = []
+    for index in range(2, 7):
+        placement = timeline.place(_START_US + index * chunk_us, frames, now_us - 100_000)
+        assert placement is not None
+        skips.append(placement.skip_frames)
+        if frames_in := frames - placement.skip_frames:
+            assert timeline._end_us is not None
+            timeline.committed(placement, round(timeline._end_us), frames_in, frames_in)
+
+    assert skips == [240, 240, 96, 0, 0]
 
 
 def test_lead_that_stays_short_keeps_the_latency() -> None:
