@@ -1256,8 +1256,9 @@ class ArtistsController(MediaControllerBase[Artist]):
 
         The result combines (and deduplicates, preserving order) the top tracks from the music
         providers attached to the artist. Only when those return nothing are the metadata and
-        plugin providers implementing the feature consulted. Empty when no provider yields a
-        result, incomplete when a provider failed or is not loaded.
+        plugin providers implementing the feature consulted, and is the longest of their
+        rankings returned. Empty when no provider yields a result, incomplete when a provider
+        failed or is not loaded.
 
         :param item_id: The library item ID of the artist.
         :param provider_filter: Optional provider instance ID, or IDs, to limit the result to.
@@ -1272,6 +1273,7 @@ class ArtistsController(MediaControllerBase[Artist]):
                 mapping.item_id, mapping.provider_instance
             ),
             lambda prov: prov.get_artist_toptracks(ref_item),
+            longest_only=True,
         )
         # interleave the providers' rankings by position (zip), deduplicating with the compare
         # helper (which also matches on version/duration)
@@ -1842,6 +1844,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         allowed: list[str] | None,
         music_fetch: Callable[[ProviderMapping], Awaitable[list[T]]],
         discovery_fetch: Callable[[MusicDiscoveryMixin], Awaitable[list[T]]],
+        longest_only: bool = False,
     ) -> tuple[list[list[T]], bool]:
         """
         Return the per-provider listings of a feature for an in-library artist.
@@ -1855,6 +1858,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         :param allowed: Optional provider instance IDs to limit the providers to.
         :param music_fetch: Fetches the listing for one of the artist's provider mappings.
         :param discovery_fetch: Fetches the listing from a metadata or plugin provider.
+        :param longest_only: Return just the longest listing of the metadata and plugin providers.
         :returns: The listings of the providers that answered, and whether they are incomplete:
             a provider failed, or a mapped source is not loaded.
         """
@@ -1879,6 +1883,10 @@ class ArtistsController(MediaControllerBase[Artist]):
                 if allowed is None or prov.instance_id in allowed
             ],
         )
+        if longest_only:
+            # such a provider may leave out what the user does not have, so the same position in
+            # two of their rankings says nothing about how the items compare
+            listings = [max(listings, key=len, default=[])]
         return listings, failed or unanswered
 
     async def _gather_provider_listings[T](

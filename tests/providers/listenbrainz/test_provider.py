@@ -9,11 +9,17 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from aiohttp import ClientConnectionError
 from music_assistant_models.enums import ConfigEntryType, ExternalID
-from music_assistant_models.errors import InvalidToken, LoginFailed, SetupFailedError
+from music_assistant_models.errors import (
+    InvalidToken,
+    LoginFailed,
+    RetriesExhausted,
+    SetupFailedError,
+)
 from music_assistant_models.media_items import Artist
 
 from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.models.setup_flow import SetupFlowError
+from music_assistant.providers.listenbrainz.client import ListenBrainzClient
 from music_assistant.providers.listenbrainz.provider import CONF_USER_TOKEN
 from music_assistant.providers.listenbrainz.setup_flow import run_setup
 
@@ -22,6 +28,7 @@ from .helpers import (
     USER_TOKEN,
     answer_listenbrainz,
     loaded_provider,
+    own_throttler,
     unloaded_provider,
 )
 
@@ -40,8 +47,9 @@ def _artist(provider: str = "library") -> Artist:
 
 
 @pytest.fixture(name="mass")
-def mass_fixture(mass_minimal: MusicAssistant) -> MusicAssistant:
+def mass_fixture(mass_minimal: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> MusicAssistant:
     """Return an instance on which the setup flow stored a user token."""
+    monkeypatch.setattr(ListenBrainzClient, "throttler", own_throttler())
     mass_minimal.config.set(
         f"{CONF_PROVIDERS}/listenbrainz/setup_data",
         {CONF_USER_TOKEN: mass_minimal.config.encrypt_string(USER_TOKEN)},
@@ -81,6 +89,20 @@ async def test_provider_does_not_load_when_listenbrainz_is_out_of_reach(
         await unloaded_provider(mass).handle_async_init()
 
     assert raised.value.translation_key == "connection_failed"
+
+
+async def test_loading_again_sends_nothing_while_listenbrainz_asks_to_wait(
+    mass: MusicAssistant,
+) -> None:
+    """A rate limit is reported as such, and loading the provider again respects the wait."""
+    get = answer_listenbrainz(mass, status=429, headers={"X-RateLimit-Reset-In": "120"})
+
+    for _ in range(2):
+        with pytest.raises(RetriesExhausted) as raised:
+            await unloaded_provider(mass).handle_async_init()
+        assert raised.value.translation_key == "rate_limited_minutes"
+
+    assert get.call_count == 1
 
 
 async def test_token_rejected_later_unloads_the_provider(mass: MusicAssistant) -> None:

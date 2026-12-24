@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 LASTFM = "lastfm_recommendations"
+LISTENBRAINZ = "listenbrainz"
 RADIOHEAD_MBID = "a74b1b7f-71a5-4011-9441-d0b5e4122711"
 
 
@@ -31,14 +32,23 @@ def _load_providers(
     source.available = True
     source.is_streaming_provider = False
     source.supported_features = features
-    lastfm = MagicMock()
-    lastfm.instance_id = lastfm.domain = LASTFM
-    lastfm.type = ProviderType.METADATA
-    lastfm.available = True
-    lastfm.supported_features = {ProviderFeature.ARTIST_TOPTRACKS}
-    lastfm.get_artist_toptracks = AsyncMock(return_value=[_track("library", "Last.fm pick")])
-    mass._providers = {instance_id: source, LASTFM: lastfm}
-    return lastfm
+    mass._providers = {instance_id: source}
+    return _load_metadata_provider(mass, LASTFM, "Last.fm pick")
+
+
+def _load_metadata_provider(mass: MusicAssistant, domain: str, *names: str) -> MagicMock:
+    """Load a metadata provider that ranks library tracks with the given names."""
+    provider = MagicMock()
+    provider.instance_id = provider.domain = domain
+    provider.type = ProviderType.METADATA
+    provider.priority = 50
+    provider.available = True
+    provider.supported_features = {ProviderFeature.ARTIST_TOPTRACKS}
+    provider.get_artist_toptracks = AsyncMock(
+        return_value=[_track("library", name) for name in names]
+    )
+    mass._providers[domain] = provider
+    return provider
 
 
 def _track(provider: str, name: str) -> Track:
@@ -98,6 +108,50 @@ async def test_metadata_providers_rank_the_tracks_when_no_music_provider_does(
     assert [track.name for track in listing.items] == ["Last.fm pick"]
     assert listing.complete
     lastfm.get_artist_toptracks.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("lastfm_names", "listenbrainz_names"),
+    [
+        (["Creep"], ["Karma Police", "Creep", "No Surprises"]),
+        (["Karma Police", "Creep", "No Surprises"], ["Creep"]),
+        (["Karma Police", "Creep", "No Surprises"], []),
+    ],
+    ids=["second is longer", "first is longer", "second has none"],
+)
+async def test_longest_ranking_of_the_metadata_providers_is_listed(
+    music_mass_with_cache: MusicAssistant,
+    lastfm_names: list[str],
+    listenbrainz_names: list[str],
+) -> None:
+    """The tracks are in the order of one ranking, a shorter one moves none of them up."""
+    mass = music_mass_with_cache
+    artist = await _add_artist(mass, "filesystem_local--files")
+    _load_providers(mass, "filesystem_local--files", set())
+    _load_metadata_provider(mass, LASTFM, *lastfm_names)
+    _load_metadata_provider(mass, LISTENBRAINZ, *listenbrainz_names)
+
+    listing = await mass.music.artists.get_library_artist_toptracks(artist.item_id)
+
+    assert [track.name for track in listing.items] == ["Karma Police", "Creep", "No Surprises"]
+    assert listing.complete
+
+
+async def test_provider_filter_leaves_the_other_metadata_providers_out(
+    music_mass_with_cache: MusicAssistant,
+) -> None:
+    """A listing limited to a provider is that provider's, also when another ranks more tracks."""
+    mass = music_mass_with_cache
+    artist = await _add_artist(mass, "filesystem_local--files")
+    _load_providers(mass, "filesystem_local--files", set())
+    listenbrainz = _load_metadata_provider(mass, LISTENBRAINZ, "Karma Police", "Creep")
+
+    listing = await mass.music.artists.get_library_artist_toptracks(
+        artist.item_id, provider_filter=LASTFM
+    )
+
+    assert [track.name for track in listing.items] == ["Last.fm pick"]
+    listenbrainz.get_artist_toptracks.assert_not_awaited()
 
 
 @pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])

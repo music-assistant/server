@@ -25,6 +25,8 @@ from music_assistant.helpers.util import join_task
 from music_assistant.providers.coverartarchive import CAA_BASE_URL
 
 if TYPE_CHECKING:
+    from aiohttp import ClientResponse
+
     from music_assistant.mass import MusicAssistant
 
 LB_BASE_URL: Final = "https://api.listenbrainz.org/1"
@@ -84,16 +86,19 @@ class ListenBrainzClient:
         self._headers = {"User-Agent": MASS_USER_AGENT, "Authorization": f"Token {user_token}"}
         self.logger = logging.getLogger(__name__)
 
+    @throttle_with_retries
     async def validate_token(self) -> bool:
         """
         Return whether ListenBrainz accepts the user token.
 
+        :raises RetriesExhausted: ListenBrainz rate limited the request.
         :raises aiohttp.ClientError: ListenBrainz could not be asked, or answered with an error.
         :raises TimeoutError: ListenBrainz did not answer within REQUEST_TIMEOUT.
         """
         async with self.mass.http_session.get(
             f"{LB_BASE_URL}/validate-token", headers=self._headers, timeout=REQUEST_TIMEOUT
         ) as response:
+            _raise_when_rate_limited(response)
             if response.status == 401:
                 return False
             response.raise_for_status()
@@ -157,9 +162,7 @@ class ListenBrainzClient:
         async with self.mass.http_session.get(
             url, headers=self._headers, timeout=REQUEST_TIMEOUT
         ) as response:
-            if response.status == 429:
-                backoff_time = parse_retry_after(response.headers.get("X-RateLimit-Reset-In"))
-                raise RateLimited("ListenBrainz rate limit", backoff_time=backoff_time)
+            _raise_when_rate_limited(response)
             if response.status == 401:
                 raise LoginFailed(
                     "ListenBrainz rejected the user token",
@@ -169,6 +172,13 @@ class ListenBrainzClient:
             response.raise_for_status()
             answer: list[dict[str, Any]] = await response.json(loads=json_loads)
             return answer
+
+
+def _raise_when_rate_limited(response: ClientResponse) -> None:
+    """Raise RateLimited, with the wait ListenBrainz asks for, when it refused the request."""
+    if response.status == 429:
+        backoff_time = parse_retry_after(response.headers.get("X-RateLimit-Reset-In"))
+        raise RateLimited("ListenBrainz rate limit", backoff_time=backoff_time)
 
 
 def _top_recordings(answer: list[dict[str, Any]], artist_mbid: str) -> list[TopRecording]:
