@@ -548,6 +548,11 @@ class SendspinBasePlayer(PlayerProtocol):
         return False
 
     @property
+    def follows_source_play_times(self) -> bool:
+        """Return True: a live source plays at the play times it gives."""
+        return True
+
+    @property
     def needs_setup(self) -> bool:
         """
         Whether the device is encrypted but not yet usable for playback.
