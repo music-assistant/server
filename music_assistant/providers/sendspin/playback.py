@@ -150,6 +150,9 @@ _ANNOUNCEMENT_MAX_WAIT_US = 3_000_000
 # This pre-history also warms up ffmpeg's internal filter buffers so the DSP
 # output has settled by the time the member's channel goes live.
 _HISTORY_KEEP_PAST_US = 1_000_000
+# A member that joins has the stream start again when it was pulled in too few channels.
+# Members that join and leave within this time are one check.
+_PULL_CHECK_DELAY_S = 1.0
 
 
 class _BufferedFfmpegProcessor:
@@ -576,6 +579,8 @@ class SendspinPlaybackSession:
         self._start_mixes: tuple[bool, bool] = (False, False)
         # the session's items in play order, each with where its audio starts in the session audio
         self._item_starts: list[tuple[int, PlayerMedia]] = []
+        # the channel count each of those items was pulled in, by where it starts
+        self._item_pulls: dict[int, int] = {}
         # the opened item whose source sent no audio yet
         self._opening_item: PlayerMedia | None = None
         # the item the queue handed over to play after the last opened one
@@ -963,6 +968,8 @@ class SendspinPlaybackSession:
             await self.remove_member(player_id)
         for player_id in member_ids - current_members:
             await self.add_member(player_id)
+        if member_ids - current_members:
+            self._check_pull_later()
 
     def move_member(self, player_id: str, set_format: Callable[[], None]) -> bool:
         """
@@ -1347,6 +1354,7 @@ class SendspinPlaybackSession:
             self._pull_channels = (
                 2 if source_stream is not None else self._item_pull_channels(media)
             )
+            self._item_pulls = {}
             self._queue_id = media.source_id
             self._queue_session_id = get_media_session_id(media)
             self._pipeline_config_cache.clear()
@@ -1550,6 +1558,8 @@ class SendspinPlaybackSession:
 
         async def _produce_item_chunks(item_media: PlayerMedia) -> None:
             starts_item = item_media if self._item_starts else None
+            item_offset_us = produced_us
+            self._item_pulls.pop(item_offset_us, None)
             self._item_starts.append((produced_us, item_media))
             audio_source: AsyncGenerator[bytes] | None = None
             completed = False
@@ -1561,6 +1571,8 @@ class SendspinPlaybackSession:
                 if starts_item is not None:
                     await _switch_to_item_format(item_media)
                 pull_format = _with_channels(self._pcm_format, self._pull_channels)
+                if source_stream is None:
+                    self._item_pulls[item_offset_us] = pull_format.channels
                 audio_source = (
                     source_stream.stream(self._pcm_format)
                     if source_stream is not None
@@ -2650,6 +2662,53 @@ class SendspinPlaybackSession:
             layouts, self.player.flow_mode, arriving_audio_format(streamdetails).channels
         )
 
+    def _pulled_too_narrow(self) -> bool:
+        """
+        Return whether audio that is still to be heard was pulled in too few channels.
+
+        That is the item that plays or one opened behind it, pulled in fewer channels than
+        the members take of it now. A continuous stream counts when it would be pulled in
+        other channels at all.
+        """
+        if (push_stream := self._push_stream) is None or not self._item_pulls:
+            return False
+        playing_offset_us = 0
+        if (anchor_us := self._timeline_start_us) is not None:
+            playing_offset_us, _ = self._playing_item(anchor_us, push_stream.now_us())
+        for offset_us, media in self._item_starts:
+            if offset_us < playing_offset_us or (pulled := self._item_pulls.get(offset_us)) is None:
+                continue
+            wanted = self._item_pull_channels(media)
+            if wanted != pulled if self.player.flow_mode else wanted > pulled:
+                return True
+        return False
+
+    def _check_pull_later(self) -> None:
+        """Have the stream start again, in a moment, when it is still pulled too narrow then."""
+        if not self._pulled_too_narrow():
+            return
+        self.player.mass.call_later(
+            _PULL_CHECK_DELAY_S,
+            self._restart_pulled_too_narrow,
+            self.playback_task,
+            task_id=f"sendspin_pull_{self.player.protocol_id}",
+        )
+
+    async def _restart_pulled_too_narrow(self, playback_task: asyncio.Task[None] | None) -> None:
+        """
+        Start the stream again when it is pulled in too few channels for its members.
+
+        :param playback_task: The playback that was found pulled too narrow.
+        """
+        if (player := self.player.player) is None:
+            return
+        players = self.player.mass.players
+        # a command that runs ends first: the stream it starts is pulled as its members take it
+        async with players.get_group_and_player_lock(player.player_id):
+            if self.playback_task is not playback_task or not self._pulled_too_narrow():
+                return
+            await players.on_player_dsp_change(player.player_id, after_group_change=True)
+
     def _member_layout(self, player_id: str) -> int | None:
         """
         Return the channel count of the 5.1 or 7.1 layout a member is streamed in, or None.
@@ -2993,6 +3052,8 @@ class SendspinPlaybackSession:
             if pipeline.processor is not None:
                 await self._close_member_ffmpeg(pipeline.processor)
         await self._feed_member_pipelines_again(pending_backlog)
+        # a player that got a layout takes more channels, as one that joins
+        self._check_pull_later()
         return True
 
     async def _start_pending_announcement(
@@ -3423,6 +3484,7 @@ class SendspinPlaybackSession:
             self._item_streamdetails = None
             self._start_mixes = (False, False)
             self._item_starts = []
+            self._item_pulls = {}
             self._switching = self._short_buffer = False
             self._live_dsp_ids = set()
             # Drop cached DSP decisions so next playback reflects latest config.
