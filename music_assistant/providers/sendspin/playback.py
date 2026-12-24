@@ -568,6 +568,8 @@ class SendspinPlaybackSession:
         self._playback_running = False
         self._producer_eof_sent = False
         self._timeline_start_us: int | None = None
+        # where the next chunk to commit starts in the session audio, which counts the audio
+        # a live source had left out too
         self._produced_audio_us = 0
         self._history: deque[_HistoryChunk] = deque()
         self._join_catchup: dict[str, _JoinCatchupState] = {}
@@ -1939,6 +1941,8 @@ class SendspinPlaybackSession:
 
         commit_count = 0
         previous_timeline_start_us: int | None = None
+        # session audio that was not played, which moves the timeline without a gap
+        left_out_us = 0
         # Clock times of the commit loop, for the debug line about a moved timeline.
         first_lead_us = 0
         previous_commit_called_us = 0
@@ -1949,12 +1953,17 @@ class SendspinPlaybackSession:
             member_pipelines: list[_MemberPipeline],
             duration_us: int,
             waiting_since_us: int,
+            session_us: int,
             play_start_us: int | None = None,
             pulled: bytes | None = None,
         ) -> int | None:
-            """Commit a chunk and return where it starts, or None once the stream stopped."""
+            """
+            Commit a chunk and return where it starts, or None once the stream stopped.
+
+            ``session_us`` is its length in the session audio, which resampling changes a little.
+            """
             nonlocal commit_count, previous_timeline_start_us, first_lead_us
-            nonlocal previous_commit_called_us
+            nonlocal previous_commit_called_us, left_out_us
             push_stream.prepare_audio(pcm, self._sendspin_pcm_format, channel_id=MAIN_CHANNEL)
             for pipeline, member_pcm in member_chunks:
                 push_stream.prepare_audio(
@@ -2009,11 +2018,12 @@ class SendspinPlaybackSession:
                 anchor_us = self._playing_timeline_start_us_locked(commit_now_us)
                 self._timeline_start_us = anchor_us
                 if (overlay := self._announcement) is not None:
-                    overlay.on_committed(self._produced_audio_us, int(commit_start_us), duration_us)
-                self._produced_audio_us += duration_us
+                    overlay.on_committed(self._produced_audio_us, int(commit_start_us), session_us)
+                self._produced_audio_us += session_us
                 self._prune_history_locked(commit_now_us)
             commit_count += 1
-            timeline_start_us = committed_history_chunk.timeline_start_us
+            timeline_start_us = committed_history_chunk.timeline_start_us + left_out_us
+            left_out_us += session_us - duration_us
             lead_us = int(commit_start_us) - commit_called_us
             if commit_count == 1:
                 first_lead_us = lead_us
@@ -2044,6 +2054,17 @@ class SendspinPlaybackSession:
             await self._fanout_history_chunk_to_join_processors(committed_history_chunk)
             return int(commit_start_us)
 
+        async def _leave_out(duration_us: int) -> bool:
+            """Pass over session audio that is not played, or return False once the stream stopped."""
+            nonlocal left_out_us
+            async with self._state_lock:
+                # like a commit, this must not touch a replacing stream's state
+                if push_stream.is_stopped or self._push_stream is not push_stream:
+                    return False
+                self._produced_audio_us += duration_us
+            left_out_us += duration_us
+            return True
+
         async def _commit_timed(
             timing: LiveTiming,
             pending: _PendingChunk,
@@ -2064,17 +2085,17 @@ class SendspinPlaybackSession:
                 last_timeline_log_us = now_us
             if found is None:
                 # inserted silence, or audio the source flushed
-                return True
+                return await _leave_out(pending.duration_us)
             offset, play_ns = found
             # the source times its audio on the raw clock of the host, Sendspin on the
             # server's timeline, which runs at the rate the server corrects it to
             play_us = self.player.mass.timeline_clock.from_raw_ns(play_ns) / 1000
             placement = live_timeline.place(play_us, frames - offset, now_us)
             if placement is None:
-                return True
+                return await _leave_out(pending.duration_us)
             offset += placement.skip_frames
             if offset == frames:
-                return True
+                return await _leave_out(pending.duration_us)
             if placement.play_start_us is not None:
                 drift_resampler.reset()
             start = offset * frame_size
@@ -2088,7 +2109,10 @@ class SendspinPlaybackSession:
             frames_out = len(pcm) // frame_size
             if not frames_out:
                 # a new anchor's first frames are all still inside the resampler
-                return True
+                return await _leave_out(pending.duration_us)
+            skipped_us = offset * 1_000_000 // sample_rate
+            if offset and not await _leave_out(skipped_us):
+                return False
             # set before the commit, so a flush while it is in flight still clears it
             committed_since_clear = True
             commit_start_us = await _commit(
@@ -2102,6 +2126,7 @@ class SendspinPlaybackSession:
                 member_pipelines,
                 frames_out * 1_000_000 // sample_rate,
                 waiting_since_us,
+                pending.duration_us - skipped_us,
                 placement.play_start_us,
             )
             if commit_start_us is None:
@@ -2223,6 +2248,7 @@ class SendspinPlaybackSession:
                             transform_pipelines,
                             pending.duration_us,
                             waiting_since_us,
+                            pending.duration_us,
                             pulled=pending.pulled,
                         )
                         is None

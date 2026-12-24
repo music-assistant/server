@@ -6,16 +6,20 @@ import asyncio
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
+from aiosendspin.server.push_stream import MAIN_CHANNEL
 from music_assistant_models.dsp import DSPConfig
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
+from music_assistant.helpers.announcements import ANNOUNCEMENT_DUCK_LEAD_S
 from music_assistant.helpers.live_timing import LiveTiming
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
+from music_assistant.providers.sendspin.announce_overlay import AnnouncementOverlay
 from music_assistant.providers.sendspin.playback import (
     _START_LOG_COMMITS,
     SendspinPlaybackSession,
@@ -24,6 +28,7 @@ from music_assistant.providers.sendspin.playback import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+    from uuid import UUID
 
 _SAMPLE_RATE = 48_000
 _FRAME_SIZE = 4 * 2
@@ -38,6 +43,8 @@ _PLAY_US = _NOW_US + 1_000_000
 _PLAY_NS = _PLAY_US * 1000
 # frames a new anchor's resampler holds back
 _HELD = 240
+_CLIP_LEVEL = 0.25
+_CLIP_FRAMES = 3 * _CHUNK_FRAMES
 
 
 class _FakePushStream:
@@ -46,7 +53,11 @@ class _FakePushStream:
     def __init__(self) -> None:
         # explicit start (None in auto mode), start used and frames of each commit
         self.commits: list[tuple[int | None, int, int]] = []
+        # main channel audio of each commit
+        self.audio: list[bytes] = []
         self.clears = 0
+        # the session that plays on this stream
+        self.session: SendspinPlaybackSession
         self.is_stopped = False
         self.committed = asyncio.Event()
         # how far the clock moves while a commit waits for the buffer to drain
@@ -55,23 +66,25 @@ class _FakePushStream:
         self.commit_gate: asyncio.Event | None = None
         self.commit_started = asyncio.Event()
         self._now_us = _NOW_US
-        self._pcm_len = 0
+        self._pcm = b""
         self._cursor_us = float(_NOW_US)
 
     def set_live_source(self, _live: bool) -> None:
         pass
 
-    def prepare_audio(self, pcm: bytes, *_args: object, **_kwargs: object) -> None:
-        self._pcm_len = len(pcm)
+    def prepare_audio(self, pcm: bytes, *_args: object, channel_id: UUID) -> None:
+        if channel_id == MAIN_CHANNEL:
+            self._pcm = pcm
 
     async def commit_audio(self, *, play_start_us: int | None = None) -> int:
         # an explicit start moves the cursor, auto mode continues it
         if play_start_us is not None:
             self._cursor_us = play_start_us
         start_us = int(self._cursor_us)
-        frames = self._pcm_len // _FRAME_SIZE
+        frames = len(self._pcm) // _FRAME_SIZE
         self._cursor_us += frames * 1e6 / _SAMPLE_RATE
         self.commits.append((play_start_us, start_us, frames))
+        self.audio.append(self._pcm)
         self.commit_started.set()
         if self.commit_gate is not None:
             await self.commit_gate.wait()
@@ -81,6 +94,25 @@ class _FakePushStream:
     @property
     def explicit_starts(self) -> list[int | None]:
         return [explicit for explicit, _, _ in self.commits]
+
+    async def wait_for_commits(self, count: int) -> None:
+        async with asyncio.timeout(2):
+            while len(self.commits) < count:
+                await asyncio.sleep(0)
+
+    def heard_clip(self) -> list[tuple[int, int]]:
+        """Return the start time and frames of each uninterrupted part of the clip."""
+        parts: list[tuple[int, int]] = []
+        for (_, start_us, _), pcm in zip(self.commits, self.audio, strict=True):
+            audible = np.flatnonzero(np.frombuffer(pcm, np.float32)[::2] > _CLIP_LEVEL / 2)
+            if not len(audible):
+                continue
+            clip_us = start_us + round(int(audible[0]) * 1e6 / _SAMPLE_RATE)
+            if parts and abs(parts[-1][0] + parts[-1][1] * 1e6 / _SAMPLE_RATE - clip_us) < 1_000:
+                parts[-1] = (parts[-1][0], parts[-1][1] + len(audible))
+            else:
+                parts.append((clip_us, len(audible)))
+        return parts
 
     async def sleep_to_limit_buffer(self, _limit_us: int) -> None:
         self._now_us += self.commit_wait_us
@@ -133,6 +165,7 @@ async def _play(
     monkeypatch.setattr(
         session, "_select_session_pcm_formats", lambda: (_PCM_FORMAT, _SENDSPIN_PCM_FORMAT)
     )
+    push_stream.session = session
     monkeypatch.setattr(session, "_create_push_stream", lambda: push_stream)
     monkeypatch.setattr(session, "_wait_for_buffer_drain", AsyncMock())
     monkeypatch.setattr(
@@ -158,6 +191,11 @@ async def _play_chunks(
 
     push_stream, _ = await _play(monkeypatch, timing, _source)
     return push_stream
+
+
+def _overlay() -> AnnouncementOverlay:
+    clip = np.full(_CLIP_FRAMES * 2, _CLIP_LEVEL, dtype=np.float32).tobytes()
+    return AnnouncementOverlay(clip, _PCM_FORMAT)
 
 
 async def test_commits_at_the_sources_play_times(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,8 +363,11 @@ async def test_flush_anchors_the_next_audio_anew(monkeypatch: pytest.MonkeyPatch
     assert push_stream.clears == 1
 
 
-async def test_anchor_at_a_play_time_is_no_gap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A later commit at the source's play time moves the timeline on purpose, not as a gap."""
+@pytest.mark.parametrize("jump_ms", [30, -30])
+async def test_following_the_play_times_is_no_gap(
+    monkeypatch: pytest.MonkeyPatch, jump_ms: int
+) -> None:
+    """A new anchor and skipped audio move the timeline on purpose, not as a gap."""
     moves: list[int] = []
     monkeypatch.setattr(
         _TimelineMoveWarnings,
@@ -337,10 +378,51 @@ async def test_anchor_at_a_play_time_is_no_gap(monkeypatch: pytest.MonkeyPatch) 
     jump_at = _START_LOG_COMMITS + 2
     timing = LiveTiming(_SAMPLE_RATE)
     for i in range(chunks):
-        jump_ns = 30_000_000 if i >= jump_at else 0
+        jump_ns = jump_ms * 1_000_000 if i >= jump_at else 0
         timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + i * 100_000_000 + jump_ns)
 
     push_stream = await _play_chunks(monkeypatch, timing, chunks)
 
-    assert push_stream.explicit_starts[jump_at] is not None
+    anchored = push_stream.explicit_starts[jump_at] is not None
+    assert anchored == (jump_ms > 0)
     assert moves == []
+
+
+@pytest.mark.parametrize("dropped", ["silence", "flushed", "late"])
+async def test_announcement_after_dropped_audio_is_heard_whole(
+    monkeypatch: pytest.MonkeyPatch, dropped: str
+) -> None:
+    """Audio that was left out before an announcement takes nothing off the start of its clip."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    overlay = _overlay()
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+        yield _CHUNK
+        await push_stream.wait_for_commits(1)
+        for i in range(1, 11):
+            if dropped == "silence":
+                timing.add_silence(_CHUNK_FRAMES, _CHUNK_FRAMES)
+            else:
+                play_ns = _PLAY_NS if dropped == "flushed" else (_NOW_US - 5_000_000) * 1000
+                timing.add_audio(_CHUNK_FRAMES, play_ns + i * 100_000_000)
+        if dropped == "flushed":
+            timing.new_epoch()
+        for _ in range(10):
+            yield _CHUNK
+        for i in range(25):
+            timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + (11 + i) * 100_000_000)
+            yield _CHUNK
+            await push_stream.wait_for_commits(2 + i)
+            if i == 0:
+                assert push_stream.session.mix_announcement(overlay)
+
+    push_stream, _ = await _play(monkeypatch, timing, _source)
+
+    # it starts with the audio that follows what was sent when it was asked for
+    start_us = await overlay.wait_started()
+    assert start_us == pytest.approx(_PLAY_US + 1_200_000, abs=6_000)
+    assert start_us is not None
+    heard = push_stream.heard_clip()
+    assert [frames for _, frames in heard] == pytest.approx([_CLIP_FRAMES], abs=10)
+    assert heard[0][0] == pytest.approx(start_us + ANNOUNCEMENT_DUCK_LEAD_S * 1_000_000, abs=6_000)
