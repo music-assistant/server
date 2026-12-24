@@ -29,6 +29,7 @@ from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
     EventType,
+    ExternalID,
     ImageType,
     MediaType,
     PlaybackState,
@@ -84,7 +85,7 @@ from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.helpers.tags import async_parse_tags, clean_mbid
 from music_assistant.helpers.util import parse_title_and_version
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 from music_assistant.providers.plex.constants import (
     AUTH_TOKEN_UNAUTH,
@@ -603,6 +604,8 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         """Retrieve library tracks from Plex Music."""
         page_size = 500
         offset = 0
+        # browsing lists the library as well, but only a sync writes to it
+        syncing = SYNC_RUN_STATE.get() is not None
         while True:
             # maxresults caps a single page; without it container_size is only the HTTP
             # batch size and plexapi keeps fetching until the end of the library, so every
@@ -619,10 +622,17 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             )
             if not batch:
                 break
+            release_track_ids: dict[str, str] = {}
             async for plex_track in self._load_full_metadata(batch):
                 parsed = await self._parse_or_skip(self._parse_track, plex_track, MediaType.TRACK)
                 if parsed is not None:
+                    if syncing and (
+                        release_track_id := parsed.get_external_id(ExternalID.MB_TRACK)
+                    ):
+                        release_track_ids[parsed.item_id] = release_track_id
                     yield parsed
+            if release_track_ids:
+                await self._correct_stored_recording_ids(release_track_ids)
             offset += page_size
 
     async def get_library_audiobooks(self) -> AsyncGenerator[Audiobook]:
@@ -1418,6 +1428,37 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 best_per_title[title] = plex_track
         return sorted(best_per_title.values(), key=lambda track: track.ratingCount, reverse=True)
 
+    async def _correct_stored_recording_ids(self, release_track_ids: dict[str, str]) -> None:
+        """
+        Store release track ids as such on library tracks that hold them as recording id.
+
+        Any other recording id of those tracks is kept.
+
+        :param release_track_ids: The MusicBrainz release track ids Plex reports, by item id.
+        """
+        # the sync leaves an unchanged track alone and an update only adds external ids,
+        # so neither takes a wrong recording id away
+        tracks = self.mass.music.tracks
+        stored = await tracks.get_library_items_by_external_id_batch(
+            ExternalID.MB_RECORDING, release_track_ids.values()
+        )
+        for item_id, release_track_id in release_track_ids.items():
+            if (library_track := stored.get(release_track_id)) is None or not any(
+                mapping.provider_instance == self.instance_id and mapping.item_id == item_id
+                for mapping in library_track.provider_mappings
+            ):
+                continue
+            try:
+                # read again, to keep any id added since the lookup
+                library_track = await tracks.get_library_item(library_track.item_id)
+            except MediaNotFoundError:
+                continue  # removed in the meantime
+            await tracks.set_external_ids(
+                library_track.item_id,
+                (library_track.external_ids - {(ExternalID.MB_RECORDING, release_track_id)})
+                | {(ExternalID.MB_TRACK, release_track_id)},
+            )
+
     async def _watch_library_changes(self) -> None:
         """Start a sync whenever Plex reports that the content of this library changed."""
         url = f"{self._baseurl.replace('http', 'ws', 1)}/:/websockets/notifications"
@@ -2075,7 +2116,8 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         if mbid := clean_mbid(
             get_musicbrainz_id(plex_track), f"track {plex_track.title}", self.logger
         ):
-            track.mbid = mbid
+            # for a track, Plex reports the id of the release track, not of the recording
+            track.add_external_id(ExternalID.MB_TRACK, mbid)
         if plex_track.parentKey:
             track.album = self._get_item_mapping(
                 MediaType.ALBUM, plex_track.parentKey, plex_track.parentTitle
