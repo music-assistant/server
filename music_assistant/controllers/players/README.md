@@ -1016,11 +1016,12 @@ leader takes the other members over. That needs a protocol that hands its sessio
 station or live source on a protocol that is handed no next item), a session that holds exactly the
 members that stay, each on the session's protocol and able to play on it, a new leader that can play
 that stream as it is (on a protocol without `MULTI_DEVICE_DSP`: no DSP or room correction of its own
-and the same output channels) and no overlay on the leader's queue or the new leader's. The check
-and the steps run under the playback locks of the leader and of every member that stays. When the
-step-out fails, the queue stays with the leader; when the take-over fails, it stays with the new
-leader. Either way both queues follow what their players report from then on. In every other case
-the leader stops and the new leader starts the queue again where it was, with a short gap.
+and the same output channels) and no overlay on the leader's queue or the new leader's. Both ways
+of stepping out, with the check before them, run under the playback locks of the leader and of
+every member that stays. When the step-out of a session fails, the queue stays with the leader; when
+the take-over fails, it stays with the new leader. Either way both queues follow what their players
+report from then on. In every other case the leader stops and the new leader starts the queue again
+where it was, with a short gap.
 
 ## Locking
 
@@ -1104,10 +1105,11 @@ A command holds the lock of the player it works on, and of no player it only pas
   on), does not take the lock of the players it takes, so a player that a transfer holds can still
   get another owner. The transfer then starts the target once it let go of both players, as a
   play action of its own, which takes the new owner's lock first.
-- The hand-over of a sync leader's group to a new leader takes no lock of its own. It runs
-  under the locks its caller holds (a member change on the old leader, such as its ungroup, holds
-  that leader's); a queue move inside it holds both leaders while it moves the queue, and the
-  regroup and the resume take their own locks, so a play action can come between them.
+- The hand-over of a sync leader's group to a new leader runs under the locks its caller holds
+  (a member change on the old leader, such as its ungroup, holds that leader's). A leader that
+  steps out of its group or its session does so under the playback locks of itself and of every
+  member that stays. When the queue starts again on a new leader, its move holds both leaders,
+  and the regroup and the resume take their own locks, so a play action can come between them.
 
 Either way the command never holds a player's lock while it waits for the lock of that player's
 owner:
