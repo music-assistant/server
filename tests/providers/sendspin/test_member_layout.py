@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
+
 import pytest
 from aiosendspin.models import AudioCodec
 from aiosendspin.models.player import SupportedAudioFormat
 from music_assistant_models.enums import ContentType
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player_protocol import PlayableFormat, playable_formats_for
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.providers.sendspin.test_playback_quality import ALL_CODECS
 from tests.providers.sendspin.test_session_sample_rate import (
     FLAC_44K,
@@ -25,7 +30,51 @@ def _flac(channels: int, sample_rate: int = 48000, bit_depth: int = 24) -> Suppo
     )
 
 
+if TYPE_CHECKING:
+    from aiosendspin.server.roles.player.v1 import PlayerV1Role
+
 PCM_8CH = SupportedAudioFormat(codec=AudioCodec.PCM, channels=8, sample_rate=48000, bit_depth=16)
+# a client that plays stereo, 5.1 and 7.1 in FLAC, and stereo in Opus
+LAYOUT_CLIENT = [FLAC_48K, FLAC_96K, _flac(6), _flac(6, 96000), _flac(8), OPUS_48K]
+
+
+@pytest.fixture(autouse=True)
+def _plays_item_by_item(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the players of these tests play a queue item by item, unless a test sets another way."""
+    monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.PLAYER_QUEUE)
+
+
+def _member(
+    formats: list[SupportedAudioFormat],
+    output_channels: str = "stereo",
+    *,
+    player_id: str = "client-0",
+    playback_quality: str | None = None,
+) -> tuple[SendspinPlayer, PlayerV1Role]:
+    """
+    Build a Sendspin player with an output channels setting.
+
+    :param formats: The formats the client lists.
+    :param output_channels: The value of its output channels setting.
+    :param player_id: The client id.
+    :param playback_quality: The value of its playback quality setting, None for its default.
+    """
+    player, role = _player(formats, player_id=player_id, playback_quality=playback_quality)
+    audio = cast("Any", player.mass.streams.audio)
+    audio.get_output_channels = MagicMock(return_value=output_channels)
+    provider = cast("MagicMock", player.provider)
+    provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    return player, role
+
+
+def _group(*members: SendspinPlayer) -> SendspinPlayer:
+    """Put players in one Sendspin group and return its leader, the first of them."""
+    by_id = {member.protocol_id: member for member in members}
+    clients = [member.api for member in members]
+    for member in members:
+        cast("Any", member.api.group).clients = clients
+        cast("MagicMock", member.provider).get_protocol = by_id.get
+    return members[0]
 
 
 @pytest.mark.parametrize(
@@ -57,3 +106,121 @@ def test_a_layout_is_listed_with_the_rates_of_its_own_formats() -> None:
         PlayableFormat(ContentType.FLAC, (48000,), (24,), channels=(8,)),
         PlayableFormat(ContentType.PCM, (48000,), (16,), channels=(8,)),
     ]
+
+
+@pytest.mark.parametrize(
+    ("formats", "output_channels", "playback_quality", "layout"),
+    [
+        (LAYOUT_CLIENT, "5.1", None, 6),
+        (LAYOUT_CLIENT, "7.1", None, 8),
+        (LAYOUT_CLIENT, "stereo", None, None),
+        (LAYOUT_CLIENT, "left", None, None),
+        # Opus has no layout, so the client is streamed in stereo
+        (LAYOUT_CLIENT, "5.1", "compressed", None),
+        # a layout the client does not list
+        ([FLAC_48K, _flac(6)], "7.1", None, None),
+        ([FLAC_48K, FLAC_96K], "5.1", None, None),
+    ],
+)
+def test_a_client_has_the_layout_its_setting_asks_for_and_its_codec_lists(
+    formats: list[SupportedAudioFormat],
+    output_channels: str,
+    playback_quality: str | None,
+    layout: int | None,
+) -> None:
+    """A client is streamed in 5.1 or 7.1 when its setting asks for it in its streamed codec."""
+    player, _ = _member(formats, output_channels, playback_quality=playback_quality)
+
+    assert player.layout_channel_count() == layout
+
+
+def test_a_speaker_of_a_multi_channel_player_has_no_layout() -> None:
+    """A speaker that plays the channels of a multi-channel player is streamed as that asks."""
+    player, _ = _member(LAYOUT_CLIENT, "5.1")
+    provider = cast("MagicMock", player.provider)
+    provider.speaker_output.side_effect = lambda _client_id: ("multi-channel-player", None, False)
+
+    assert player.layout_channel_count() is None
+
+
+def test_a_client_without_a_layout_format_is_not_asked_for_its_settings() -> None:
+    """A client that lists stereo formats only has no layout without a look at its settings."""
+    player, _ = _member(ALL_CODECS, "5.1")
+    audio = cast("Any", player.mass.streams.audio)
+
+    assert player.layout_channel_count() is None
+    audio.get_output_channels.assert_not_called()
+    cast("MagicMock", player.provider).speaker_output.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("member_layouts", "source_channels", "pulled"),
+    [
+        # no member with a layout: stereo, whatever the source
+        (("stereo", "stereo"), None, 2),
+        (("stereo", "stereo"), 6, 2),
+        (("stereo",), 8, 2),
+        # with one, a source keeps the nearest of 5.1 and 7.1 it has
+        (("stereo", "5.1"), None, 8),
+        (("stereo", "5.1"), 1, 2),
+        (("stereo", "5.1"), 2, 2),
+        (("stereo", "5.1"), 4, 6),
+        (("stereo", "5.1"), 6, 6),
+        (("stereo", "5.1"), 8, 8),
+        (("7.1", "5.1"), 6, 6),
+        (("7.1",), 8, 8),
+        (("5.1",), 12, 8),
+    ],
+)
+def test_a_source_is_pulled_in_its_own_layout_while_a_member_has_one(
+    member_layouts: tuple[str, ...], source_channels: int | None, pulled: int
+) -> None:
+    """The group pulls a wide source in the layout of the source, and in stereo without a layout."""
+    leader = _group(
+        *(
+            _member(LAYOUT_CLIENT, layout, player_id=f"client-{index}")[0]
+            for index, layout in enumerate(member_layouts)
+        )
+    )
+
+    assert leader.pull_channel_count(source_channels) == pulled
+
+
+@pytest.mark.parametrize(
+    ("member_layouts", "pulled"),
+    [
+        (("stereo", "stereo"), 2),
+        (("5.1",), 6),
+        (("7.1", "7.1"), 8),
+        # members that differ share a stereo stream
+        (("stereo", "5.1"), 2),
+        (("7.1", "5.1"), 2),
+    ],
+)
+@pytest.mark.parametrize("source_channels", [None, 2, 6, 8])
+def test_a_continuous_stream_has_the_layout_all_members_share(
+    monkeypatch: pytest.MonkeyPatch,
+    member_layouts: tuple[str, ...],
+    pulled: int,
+    source_channels: int | None,
+) -> None:
+    """A continuous stream is pulled in one layout for every source: that of all its members."""
+    monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.CONTINUOUS)
+    leader = _group(
+        *(
+            _member(LAYOUT_CLIENT, layout, player_id=f"client-{index}")[0]
+            for index, layout in enumerate(member_layouts)
+        )
+    )
+
+    assert leader.pull_channel_count(source_channels) == pulled
+
+
+def test_a_silent_client_has_no_say_in_what_is_pulled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client that renders no audio does not keep a continuous stream in stereo."""
+    monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.CONTINUOUS)
+    leader = _group(_member(LAYOUT_CLIENT, "5.1")[0], _member(ALL_CODECS, player_id="display")[0])
+    provider = cast("MagicMock", leader.provider)
+    provider.is_silent_client.side_effect = lambda client_id: client_id == "display"
+
+    assert leader.pull_channel_count(None) == 6

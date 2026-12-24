@@ -102,6 +102,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.helpers.audio import decoded_channels
 from music_assistant.helpers.player import get_active_queue_or_source
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
@@ -1836,6 +1837,60 @@ class SendspinPlayer(SendspinBasePlayer):
             # the position can run past the reported duration, which a seek refuses
             position = min(position, int(queue.current_item.duration))
         self.mass.create_task(self.mass.player_queues.seek(queue.queue_id, position))
+
+    def layout_channel_count(self) -> int | None:
+        """
+        Return the channel count of the 5.1 or 7.1 layout this client is streamed in, or None.
+
+        That is the layout its output channels setting asks for, when the client lists it in
+        the codec it is streamed in. A speaker of a multi-channel player has no layout.
+        """
+        player_role = self._player_role
+        if player_role is None or not any(
+            fmt.channels in MULTI_CHANNEL_LAYOUTS
+            for fmt in player_role.get_supported_formats() or []
+        ):
+            return None
+        provider = cast("SendspinProvider", self.provider)
+        if provider.speaker_output(self.protocol_id)[0] != self.protocol_id:
+            return None
+        if not (formats := self._codec_formats(player_role)):
+            return None
+        channels = self.mass.streams.audio.requested_channel_count(
+            self, _content_type(formats[0].codec)
+        )
+        return channels if channels in MULTI_CHANNEL_LAYOUTS else None
+
+    def pull_channel_count(self, source_channels: int | None) -> int | None:
+        """
+        Return the channel count the session of this player's group pulls a source in.
+
+        Two while no member of the group has a layout (see `layout_channel_count`). With
+        one, a source of more than two channels is pulled in the nearest of 5.1 and 7.1 it
+        has, and a continuous (flow) stream in the layout of the members when they all have
+        the same one.
+
+        :param source_channels: Channel count of the source, None for the most channels any
+            source is pulled in.
+        """
+        provider = cast("SendspinProvider", self.provider)
+        layouts = {
+            member.layout_channel_count()
+            if isinstance(member := provider.get_protocol(client.client_id), SendspinPlayer)
+            else None
+            for client in self.api.group.clients
+            if not provider.is_silent_client(client.client_id)
+        }
+        if layouts <= {None}:
+            return 2
+        if self.flow_mode:
+            # one stream carries every item, so it has a layout only when all members share it
+            return (len(layouts) == 1 and layouts.pop()) or 2
+        if source_channels is None:
+            return max(MULTI_CHANNEL_LAYOUTS)
+        if source_channels <= 2:
+            return 2
+        return decoded_channels(source_channels, max(MULTI_CHANNEL_LAYOUTS))
 
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
