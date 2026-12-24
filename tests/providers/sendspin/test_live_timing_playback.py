@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
 
 import numpy as np
 import pytest
@@ -26,6 +27,7 @@ from music_assistant.providers.sendspin.playback import (
     _START_LOG_COMMITS,
     SendspinPlaybackSession,
     _JoinCatchupState,
+    _MemberPipeline,
     _PipelineConfig,
     _players_live_lead_us,
     _TimelineMoveWarnings,
@@ -33,7 +35,8 @@ from music_assistant.providers.sendspin.playback import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
-    from uuid import UUID
+
+    from aiosendspin.server.roles import Role
 
 _SAMPLE_RATE = 48_000
 _FRAME_SIZE = 4 * 2
@@ -60,7 +63,11 @@ class _FakePushStream:
         self.commits: list[tuple[int | None, int, int]] = []
         # main channel audio of each commit
         self.audio: list[bytes] = []
+        # start time of the audio sent to a player that joined, for each part of it
+        self.historical_starts: list[int | None] = []
         self.clears = 0
+        # the roles whose stream ended with the last clear
+        self.ended_roles: set[Role] = set()
         # the session that plays on this stream
         self.session: SendspinPlaybackSession
         self.is_stopped = False
@@ -82,6 +89,11 @@ class _FakePushStream:
     def prepare_audio(self, pcm: bytes, *_args: object, channel_id: UUID) -> None:
         if channel_id == MAIN_CHANNEL:
             self._pcm = pcm
+
+    def prepare_historical_audio(
+        self, *_args: object, start_time_us: int | None, **_: UUID
+    ) -> None:
+        self.historical_starts.append(start_time_us)
 
     async def commit_audio(self, *, play_start_us: int | None = None) -> int:
         # an explicit start moves the cursor, auto mode continues it
@@ -132,8 +144,9 @@ class _FakePushStream:
     def stop(self, *, keep_stream: bool = False) -> None:
         self.is_stopped = True
 
-    def clear(self) -> None:
+    def clear(self, *, end_roles: set[Role]) -> None:
         self.clears += 1
+        self.ended_roles = end_roles
 
 
 async def _play(
@@ -159,6 +172,7 @@ async def _play(
     player.mass.config.get_raw_player_config_value.return_value = "stereo"
     player.api.group.stop = AsyncMock()
     player.api.group.clients = clients if clients is not None else []
+    player.provider.server_api.clients = player.api.group.clients
     # without a rate correction, the timeline is the raw clock the play times are on
     player.mass.timeline_clock = TimelineClock()
     provider = MagicMock(spec=PluginProvider)
@@ -210,7 +224,54 @@ def _client(min_buffer_us: int, output_delay_us: int = 0) -> MagicMock:
     role.get_min_buffer_us.return_value = min_buffer_us
     role.get_required_lead_time_us.return_value = min_buffer_us
     role.get_output_delay_us.return_value = output_delay_us
-    return MagicMock(active_roles=[role])
+    client = MagicMock(active_roles=[role])
+    client.connection.uses_pre_spec_177_wire = False
+    return client
+
+
+def _join_processor(
+    monkeypatch: pytest.MonkeyPatch, session: SendspinPlaybackSession, **attributes: object
+) -> list[MagicMock]:
+    """
+    Have a player with DSP in the group, and return the DSP processors that get started for it.
+
+    :param attributes: Attributes for each of those processors.
+    """
+    processors: list[MagicMock] = []
+
+    async def _start() -> None:
+        # as slow as the commit loop needs to get at its next chunk
+        for _ in range(50):
+            await asyncio.sleep(0)
+
+    async def _never(_duration_us: int) -> bytes:
+        await asyncio.Event().wait()
+        return b""
+
+    def _processor(*_args: object) -> MagicMock:
+        processor = MagicMock(
+            start=AsyncMock(side_effect=_start),
+            push=AsyncMock(),
+            drain_forever=AsyncMock(),
+            close=AsyncMock(),
+            read_duration_us=_never,
+            produced_output_us=0,
+        )
+        processor.configure_mock(**attributes)
+        processors.append(processor)
+        return processor
+
+    monkeypatch.setattr(
+        "music_assistant.providers.sendspin.playback._BufferedFfmpegProcessor", _processor
+    )
+    config = _PipelineConfig(requires_transform=True, filter_params=())
+    # until the player caught up, its own processor has nothing to read
+    pipeline = _MemberPipeline("joining", uuid4(), config, processor=_processor())
+    processors.clear()
+    monkeypatch.setattr(session, "_sync_member_pipeline", AsyncMock(return_value=pipeline))
+    monkeypatch.setattr(session, "_create_member_ffmpeg", MagicMock())
+    session._member_pipelines["joining"] = pipeline
+    return processors
 
 
 def _overlay() -> AnnouncementOverlay:
@@ -325,67 +386,70 @@ async def test_flush_clears_the_clients(monkeypatch: pytest.MonkeyPatch) -> None
         await asyncio.sleep(0)
         yield _CHUNK
 
-    push_stream, _ = await _play(monkeypatch, timing, _source)
+    old_client = _client(500_000)
+    old_client.connection.uses_pre_spec_177_wire = True
+
+    push_stream, _ = await _play(
+        monkeypatch, timing, _source, clients=[_client(500_000), old_client]
+    )
 
     assert push_stream.explicit_starts == [_PLAY_US]
     assert push_stream.clears == 1
+    # an old client only plays on after a clear once its stream starts again
+    assert push_stream.ended_roles == set(old_client.active_roles)
 
 
-@pytest.mark.parametrize("sent", ["audio", "silence"])
+@pytest.mark.parametrize("sent", ["audio", "audio_on_its_way", "silence"])
 async def test_joining_player_with_dsp_starts_over_with_audio_that_is_dropped(
     monkeypatch: pytest.MonkeyPatch, sent: str
 ) -> None:
-    """A player still joining takes the new audio at its play time, not after what was dropped."""
+    """
+    A player still joining takes the new audio at its play time, not after what was dropped.
+
+    The group plays on meanwhile.
+    """
     timing = LiveTiming(_SAMPLE_RATE)
-    new_us = _PLAY_US + 50_000
+    new_us = _PLAY_US + 150_000
     processors: list[MagicMock] = []
-
-    def _processor(*_args: object) -> MagicMock:
-        processors.append(
-            MagicMock(
-                start=AsyncMock(),
-                push=AsyncMock(),
-                drain_forever=AsyncMock(),
-                close=AsyncMock(),
-                produced_output_us=0,
-            )
-        )
-        return processors[-1]
-
-    monkeypatch.setattr(
-        "music_assistant.providers.sendspin.playback._BufferedFfmpegProcessor", _processor
-    )
     joining: list[_JoinCatchupState] = []
 
     async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
-        session = cast("Any", push_stream.session)
-        config = _PipelineConfig(requires_transform=True, filter_params=())
-        session._sync_member_pipeline = AsyncMock(return_value=MagicMock(config=config))
-        session._create_member_ffmpeg = MagicMock()
-        # the player is still catching up all the time
-        session._inject_ready_join_historical = AsyncMock()
-        if sent == "audio":
-            timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
-        else:
+        session = push_stream.session
+        processors_started = _join_processor(monkeypatch, session)
+        if sent == "silence":
             # the server's silence, sent while the source has no play times yet
             timing.add_silence(0, _CHUNK_FRAMES)
+        else:
+            timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
         yield _CHUNK
         await push_stream.wait_for_commits(1)
         await asyncio.sleep(0)
-        session.pending_join_members.add("joining")
-        await session._start_join_catchup("joining")
-        if sent == "audio":
+        await session.add_member("joining")
+        if sent == "audio_on_its_way":
+            push_stream.commit_gate = asyncio.Event()
+            timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + 100_000_000)
+            yield _CHUNK
+            await push_stream.wait_for_commits(2)
+        if sent != "silence":
             timing.new_epoch()
-        timing.add_audio(_CHUNK_FRAMES, new_us * 1000)
-        yield b"\x01" * len(_CHUNK)
-        await push_stream.wait_for_commits(2)
+        if push_stream.commit_gate is not None:
+            async with asyncio.timeout(2):
+                while not push_stream.clears:
+                    await asyncio.sleep(0)
+            push_stream.commit_gate.set()
+        commits = len(push_stream.commits)
+        for i in range(3):
+            timing.add_audio(_CHUNK_FRAMES, new_us * 1000 + i * 100_000_000)
+            yield b"\x01" * len(_CHUNK)
+        await push_stream.wait_for_commits(commits + 3)
         async with asyncio.timeout(2):
-            while len(processors) < 2 or not processors[1].push.await_count:
+            while not processors_started[-1].push.await_count:
                 await asyncio.sleep(0)
+        processors.extend(processors_started)
         joining.append(session._join_catchup["joining"])
 
     push_stream, _ = await _play(
-        monkeypatch, timing, _source, untimed_chunks=0 if sent == "audio" else 1
+        monkeypatch, timing, _source, untimed_chunks=1 if sent == "silence" else 0
     )
 
     assert push_stream.clears == 1
@@ -393,7 +457,58 @@ async def test_joining_player_with_dsp_starts_over_with_audio_that_is_dropped(
     # nothing of what was dropped
     assert all(any(call.args[0]) for call in processors[-1].push.await_args_list)
     # the first catch-up was stopped
+    assert len(processors) == 2
     processors[0].close.assert_awaited_once()
+
+
+async def test_player_with_dsp_gets_no_dropped_audio_when_it_joins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A flush that comes while a player is let in leaves it with the audio from there on only."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    new_us = _PLAY_US + 150_000
+    reads: list[int] = []
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        async def _push(pcm: bytes) -> None:
+            if any(pcm):
+                # the chunk after the join: the player caught up and is let in
+                timing.new_epoch()
+                while not push_stream.clears:
+                    await asyncio.sleep(0)
+
+        async def _read(duration_us: int) -> bytes:
+            reads.append(duration_us)
+            return bytes(duration_us * _SAMPLE_RATE // 1_000_000 * _FRAME_SIZE)
+
+        _join_processor(
+            monkeypatch,
+            push_stream.session,
+            push=_push,
+            read_duration_us=_read,
+            produced_output_us=10**9,
+        )
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+        yield _CHUNK
+        await push_stream.wait_for_commits(1)
+        await asyncio.sleep(0)
+        await push_stream.session.add_member("joining")
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + 100_000_000)
+        yield b"\x01" * len(_CHUNK)
+        while not push_stream.clears:
+            await asyncio.sleep(0)
+        for i in range(3):
+            timing.add_audio(_CHUNK_FRAMES, new_us * 1000 + i * 100_000_000)
+            yield _CHUNK
+        await push_stream.wait_for_commits(4)
+
+    async with asyncio.timeout(5):
+        push_stream, _ = await _play(monkeypatch, timing, _source)
+
+    assert push_stream.explicit_starts == [_PLAY_US, new_us, None, None]
+    assert push_stream.historical_starts == []
+    # all that was sent before the flush, then chunk by chunk with the group
+    assert reads == pytest.approx([95_000, *[100_000] * 4], abs=1_000)
 
 
 async def test_flush_after_the_stream_was_replaced_leaves_it_alone(
@@ -517,7 +632,7 @@ async def test_following_the_play_times_is_no_gap(
     assert moves == []
 
 
-@pytest.mark.parametrize("dropped", ["silence", "flushed", "late"])
+@pytest.mark.parametrize("dropped", ["silence", "flushed", "flushed_on_its_way", "late"])
 async def test_announcement_after_dropped_audio_is_heard_whole(
     monkeypatch: pytest.MonkeyPatch, dropped: str
 ) -> None:
@@ -527,10 +642,19 @@ async def test_announcement_after_dropped_audio_is_heard_whole(
 
     async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
         timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+        if dropped == "flushed_on_its_way":
+            push_stream.commit_gate = asyncio.Event()
         yield _CHUNK
         await push_stream.wait_for_commits(1)
+        if push_stream.commit_gate is not None:
+            await asyncio.sleep(0)
+            timing.new_epoch()
+            async with asyncio.timeout(2):
+                while not push_stream.clears:
+                    await asyncio.sleep(0)
+            push_stream.commit_gate.set()
         for i in range(1, 11):
-            if dropped == "silence":
+            if dropped in ("silence", "flushed_on_its_way"):
                 timing.add_silence(_CHUNK_FRAMES, _CHUNK_FRAMES)
             else:
                 play_ns = _PLAY_NS if dropped == "flushed" else (_NOW_US - 5_000_000) * 1000
@@ -574,6 +698,38 @@ async def test_announcement_is_planned_after_the_audio_that_was_sent(
     await _play(monkeypatch, timing, _source)
 
     assert offered == [pytest.approx(_PLAY_US + 800_000, abs=6_000)]
+
+
+async def test_announcement_to_a_group_starts_on_time_after_a_long_silence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Silence that was left out doesn't delay an announcement that waits for the group's start."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    overlay = _overlay()
+    push_stream = _FakePushStream()
+    push_stream.players_lead_us = 300_000
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+        yield _CHUNK
+        await push_stream.wait_for_commits(1)
+        for i in range(60):
+            timing.add_silence(_CHUNK_FRAMES, _CHUNK_FRAMES)
+            yield _CHUNK
+            for _ in range(20):
+                await asyncio.sleep(0)
+            push_stream._now_us += 100_000
+            if i == 30:
+                overlay.not_before_us = push_stream.session.earliest_announcement_us()
+                assert push_stream.session.mix_announcement(overlay)
+
+    await _play(monkeypatch, timing, _source, push_stream=push_stream)
+
+    start_us = await overlay.wait_started()
+    assert start_us is not None
+    assert overlay.not_before_us is not None
+    # with the audio that is sent next
+    assert 0 <= start_us - overlay.not_before_us <= 100_000
 
 
 async def test_track_skip_during_an_announcement_leaves_it_whole(

@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Sequence
 
     from aiosendspin.server.client import SendspinClient
+    from aiosendspin.server.roles import Role
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
@@ -1948,6 +1949,8 @@ class SendspinPlaybackSession:
         previous_timeline_start_us: int | None = None
         # session audio that was not played, which moves the timeline without a gap
         left_out_us = 0
+        # times the audio that was sent was dropped
+        clears = 0
         # Clock times of the commit loop, for the debug line about a moved timeline.
         first_lead_us = 0
         previous_commit_called_us = 0
@@ -1969,6 +1972,7 @@ class SendspinPlaybackSession:
             """
             nonlocal commit_count, previous_timeline_start_us, first_lead_us
             nonlocal previous_commit_called_us, left_out_us
+            clears_before = clears
             push_stream.prepare_audio(pcm, self._sendspin_pcm_format, channel_id=MAIN_CHANNEL)
             for pipeline, member_pcm in member_chunks:
                 push_stream.prepare_audio(
@@ -2019,6 +2023,11 @@ class SendspinPlaybackSession:
                 if push_stream.is_stopped or self._push_stream is not push_stream:
                     self.player.logger.debug("Stopping commit loop: the push stream was replaced")
                     return None
+                if clears != clears_before:
+                    # dropped while it was on its way, so a joining player must not get it either
+                    self._produced_audio_us += session_us
+                    left_out_us += session_us
+                    return int(commit_start_us)
                 self._history.append(committed_history_chunk)
                 anchor_us = self._playing_timeline_start_us_locked(commit_now_us)
                 self._timeline_start_us = anchor_us
@@ -2141,6 +2150,19 @@ class SendspinPlaybackSession:
             live_timeline.committed(placement, commit_start_us, frames - offset, frames_out)
             return True
 
+        async def _clear_sent_audio() -> None:
+            """Have the players drop the audio they were sent, so the next audio is placed anew."""
+            nonlocal clears
+            async with self._state_lock:
+                # like a commit, this must not touch a replacing stream's state
+                if push_stream.is_stopped or self._push_stream is not push_stream:
+                    return
+                # aiosendspin's clear() forgets its timeline, so the next commit anchors anew
+                live_timeline.reset()
+                push_stream.clear(end_roles=self._roles_ended_by_a_clear())
+                self._history.clear()
+                clears += 1
+
         async def _clear_on_new_epoch(timing: LiveTiming) -> None:
             """Drop audio the source flushed right away, not only once new audio arrives."""
             nonlocal committed_since_clear
@@ -2151,22 +2173,19 @@ class SendspinPlaybackSession:
                 if not committed_since_clear or self._announcement is not None:
                     continue
                 committed_since_clear = False
-                async with self._state_lock:
-                    # like a commit, a flush must not touch a replacing stream's state
-                    if push_stream.is_stopped or self._push_stream is not push_stream:
-                        return
-                    # aiosendspin's clear() forgets its timeline, so the next commit anchors anew
-                    live_timeline.reset()
-                    push_stream.clear()
-                    self._history.clear()
-                # one still taking the dropped audio would put the next audio after it
-                await self._restart_join_catchups(list(self._join_catchup))
+                await _clear_sent_audio()
 
         resolve_live_timing = self._may_have_live_timing(media)
 
         async def _commit_pending_chunks() -> None:  # noqa: PLR0915
             nonlocal pending_duration_us, live_timing, last_timeline_log_us
             clear_task: asyncio.Task[None] | None = None
+            # the clears after which the players that are joining started over
+            handled_clears = 0
+
+            def _joining_takes_dropped_audio() -> bool:
+                return clears != handled_clears
+
             await start_queued.wait()
             source_ended = False
             self._timed_live_audio = False
@@ -2196,10 +2215,7 @@ class SendspinPlaybackSession:
                                 # what went out so far is the server's silence, scheduled on
                                 # Sendspin's own timeline, which the source's play times may
                                 # overlap
-                                push_stream.clear()
-                                async with self._state_lock:
-                                    self._history.clear()
-                                await self._restart_join_catchups(list(self._join_catchup))
+                                await _clear_sent_audio()
                             clear_task = asyncio.create_task(_clear_on_new_epoch(live_timing))
                             self._attach_task_exception_logger(clear_task, "clear_on_new_epoch")
                     # a member that joined before the start gets its audio in the commits after
@@ -2207,7 +2223,17 @@ class SendspinPlaybackSession:
                     # chunk by chunk: a joined chunk could span a flush, or inserted silence.
                     if commit_count == 0 and not self._join_catchup and not resolve_live_timing:
                         pending, source_ended = _take_start_queue(pending)
-                    await self._inject_ready_join_historical(push_stream, pending_backlog, pending)
+                    if _joining_takes_dropped_audio():
+                        # Such a player would put the next audio after the audio that was dropped.
+                        # This loop would wait for its audio while it starts over, so do it here.
+                        handled_clears = clears
+                        await self._restart_join_catchups(list(self._join_catchup))
+                    await self._inject_ready_join_historical(
+                        push_stream,
+                        pending_backlog,
+                        pending,
+                        _joining_takes_dropped_audio,
+                    )
                     if pending.starts_item is not None:
                         client_ids = [client.client_id for client in self.player.api.group.clients]
                         if streamdetails := self._get_item_streamdetails(pending.starts_item):
@@ -2392,6 +2418,7 @@ class SendspinPlaybackSession:
         push_stream: PushStream,
         pending_backlog: deque[_PendingChunk],
         pending: _PendingChunk,
+        sent_audio_dropped: Callable[[], bool],
     ) -> bool:
         """
         Inject join-catchup historical audio once processor output reaches history end.
@@ -2404,6 +2431,11 @@ class SendspinPlaybackSession:
            catchup processor is promoted to the member's live DSP pipeline and its
            output up to the live tail is injected as the member's history.
         4. If promotion doesn't complete within _JOIN_PROMOTION_TIMEOUT_S, it's aborted.
+
+        :param push_stream: The stream of the running playback.
+        :param pending_backlog: The chunks that were produced and wait for their commit.
+        :param pending: The chunk that is committed next.
+        :param sent_audio_dropped: Whether the audio the players catch up with was dropped.
         """
         injected_any = False
         async with self._state_lock:
@@ -2453,20 +2485,17 @@ class SendspinPlaybackSession:
             if max_ready_end_us + _JOIN_PROMOTE_TOLERANCE_US < target_end_us:
                 continue
             pipeline = await self._sync_member_pipeline(player_id)
-            async with self._state_lock:
-                live_tail_us = (
-                    self._history[-1].start_time_us + self._history[-1].duration_us
-                    if self._history
-                    else target_end_us
-                )
             await self._prefeed_pending_backlog_for_join(state, pending, pending_backlog)
             await self._promote_join_catchup_processor(player_id, pipeline, target_end_us)
             if pipeline.processor is not state.processor:
                 continue
             # Read after promotion so its flush has written the newest committed PCM to ffmpeg.
             transformed_history = await state.processor.read_duration_us(
-                live_tail_us - first_history_start_us
+                history_end_us - first_history_start_us
             )
+            if sent_audio_dropped():
+                # the player takes part from the next audio on
+                continue
             # Split the blob into slices so push_stream can yield between encodes.
             member_format = (
                 self._sendspin_pcm_format
@@ -3362,7 +3391,9 @@ class SendspinPlaybackSession:
         else:
             # a live source: what was sent plays out and the announcement starts with
             # the audio that is sent next
-            start_offset_us = self._produced_audio_us + max(0, not_before_us - sent_until_us)
+            start_offset_us = self._produced_audio_us + max(
+                0, not_before_us - max(sent_until_us, earliest_us)
+            )
         if self._announcement is overlay:
             overlay.start(start_offset_us)
             # all audio that is (again) waiting for commit was produced without the announcement
@@ -3675,20 +3706,21 @@ class SendspinPlaybackSession:
             # it is down the freeze can just re-emit the last anchor that was pushed.
             metadata_role.freeze_progress()
         if keep_stream:
-            server_api = cast("SendspinProvider", self.player.provider).server_api
-            # Unencrypted and pre-spec-#177 clients predate reliable stream/clear handling.
-            # All server clients are checked, since the stream stays with its group when its
-            # leader leaves.
-            ps.clear(
-                end_roles={
-                    role
-                    for client in server_api.clients
-                    if (connection := client.connection) is not None
-                    and connection.uses_pre_spec_177_wire
-                    for role in client.active_roles
-                }
-            )
+            ps.clear(end_roles=self._roles_ended_by_a_clear())
         ps.stop(keep_stream=keep_stream)
+
+    def _roles_ended_by_a_clear(self) -> set[Role]:
+        """Return the roles whose stream has to end when the audio they were sent is cleared."""
+        server_api = cast("SendspinProvider", self.player.provider).server_api
+        # Unencrypted and pre-spec-#177 clients predate reliable stream/clear handling.
+        # All server clients are checked, since the stream stays with its group when its
+        # leader leaves.
+        return {
+            role
+            for client in server_api.clients
+            if (connection := client.connection) is not None and connection.uses_pre_spec_177_wire
+            for role in client.active_roles
+        }
 
     async def _reset_session_state(self) -> None:
         """Drop all per-session playback state so the next session starts clean."""
