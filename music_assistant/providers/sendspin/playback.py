@@ -1122,7 +1122,9 @@ class SendspinPlaybackSession:
         async with state.write_lock:
             first_history_start_us: int | None = None
             previous_end_us: int | None = None
-            for hist_chunk in await self._history_in_session_format(history_snapshot):
+            for hist_chunk in await self._history_in_session_format(
+                history_snapshot, state.input_channels
+            ):
                 if first_history_start_us is None:
                     first_history_start_us = hist_chunk.start_time_us
                     async with self._state_lock:
@@ -1142,16 +1144,23 @@ class SendspinPlaybackSession:
                     if current is not None and current.processor is processor:
                         current.fed_until_us = previous_end_us
 
-    async def _history_in_session_format(self, history: list[_HistoryChunk]) -> list[_HistoryChunk]:
+    async def _history_in_session_format(
+        self, history: list[_HistoryChunk], input_channels: int = 2
+    ) -> list[_HistoryChunk]:
         """
         Return history with the audio sent before a format switch converted to the session format.
 
         :param history: Committed history chunks, oldest first.
+        :param input_channels: The channel count the pipeline takes that the history is for:
+            with more than two, audio that was sent in another layout is converted to that one.
         """
+        session_format = _with_channels(self._pcm_format, input_channels)
         converted: list[_HistoryChunk] = []
-        for pcm_format, group in groupby(history, key=lambda chunk: chunk.pcm_format):
+        for pcm_format, group in groupby(
+            history, key=lambda chunk: _member_input_format(chunk, input_channels)
+        ):
             chunks = list(group)
-            if pcm_format == self._pcm_format:
+            if pcm_format == session_format:
                 converted.extend(chunks)
                 continue
             start_us = chunks[0].start_time_us
@@ -1163,13 +1172,13 @@ class SendspinPlaybackSession:
                     (chunk.start_time_us - previous_end_us) * pcm_format.sample_rate / 1_000_000
                 )
                 pcm += bytes(max(0, gap_frames) * frame_size)
-                pcm += chunk.pcm
+                pcm += _member_input(chunk, input_channels)
                 previous_end_us = chunk.start_time_us + chunk.duration_us
             resampled = b"".join(
                 [
                     resampled_chunk
                     async for resampled_chunk in resample_pcm_audio(
-                        bytes(pcm), pcm_format, self._pcm_format
+                        bytes(pcm), pcm_format, session_format
                     )
                 ]
             )
@@ -1180,6 +1189,8 @@ class SendspinPlaybackSession:
                     pcm=resampled,
                     timeline_start_us=chunks[0].timeline_start_us,
                     pcm_format=self._pcm_format,
+                    pulled=resampled if input_channels > 2 else None,
+                    pull_channels=input_channels,
                 )
             )
         return converted
@@ -3686,6 +3697,18 @@ def _member_input(chunk: _PendingChunk | _HistoryChunk, input_channels: int) -> 
     if input_channels > 2 and chunk.pulled is not None:
         return chunk.pulled
     return chunk.pcm
+
+
+def _member_input_format(chunk: _HistoryChunk, input_channels: int) -> AudioFormat:
+    """
+    Return the format of the audio `_member_input` gives for a chunk that was sent.
+
+    :param chunk: The chunk.
+    :param input_channels: The channel count the pipeline takes.
+    """
+    if input_channels > 2 and chunk.pulled is not None:
+        return _with_channels(chunk.pcm_format, chunk.pull_channels)
+    return chunk.pcm_format
 
 
 def _with_channels(pcm_format: AudioFormat, channels: int) -> AudioFormat:
