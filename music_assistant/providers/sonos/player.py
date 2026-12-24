@@ -57,7 +57,11 @@ from music_assistant_models.enums import (
     PlayerType,
     RepeatMode,
 )
-from music_assistant_models.errors import PlayerCommandFailed, PlayerUnavailableError
+from music_assistant_models.errors import (
+    PlayerCommandFailed,
+    PlayerUnavailableError,
+    ResourceBusyError,
+)
 from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.player import PlayerMedia, PlayerOptionValueType
 
@@ -2170,14 +2174,16 @@ class SonosPlayer(PlayerProtocol):
             )
             return
         generation = self.cloud_queue_item_generation
-        if self._sync_group_plays_on():
+        sync_group_plays_on = self._sync_group_plays_on()
+        if sync_group_plays_on or self._own_queue_plays_on(queue_id, new_coordinator):
             # the speaker asks for its part of the track within a fraction of a second,
             # which is answered from what is kept for the queue
             members = self._other_group_members()
             item_id = self._playing_wire_id(self.group_controller)
             self._stepping_out = True
             self._hand_cloud_queue_to(new_coordinator, item_id)
-            hand_over = self._follow_moved_group(new_coordinator, queue_id, members)
+            follow = self._follow_moved_group if sync_group_plays_on else self._move_own_queue
+            hand_over = follow(new_coordinator, queue_id, members)
         else:
             hand_over = self._hand_over_moved_group(
                 new_coordinator,
@@ -2241,12 +2247,7 @@ class SonosPlayer(PlayerProtocol):
                 self.display_name,
                 new_coordinator.display_name,
             )
-            try:
-                await new_coordinator.stop()
-            except FailedCommand as err:
-                self.logger.warning(
-                    "Could not stop playback on %s: %s", new_coordinator.display_name, err
-                )
+            await self._stop_moved_copy(new_coordinator, queue_id)
             return
         target = new_coordinator.player
         assert target is not None  # checked before the hand-over was started
@@ -3436,6 +3437,25 @@ class SonosPlayer(PlayerProtocol):
         playing = PLAYBACK_STATE_MAP.get(group.playback_state) == PlaybackState.PLAYING
         return playing and self._plays_item_in_parts(group)
 
+    def _own_queue_plays_on(self, queue_id: str, new_coordinator: SonosPlayer) -> bool:
+        """
+        Return whether the own queue of this speaker's player can play on, led by another speaker.
+
+        :param queue_id: The queue the group of this speaker plays.
+        :param new_coordinator: The speaker that leads the group now.
+        """
+        group = self.client.player.group
+        if (
+            self.player is None
+            or group is None
+            or queue_id != self.mass.player_queues.queue_id_for(self.player.player_id)
+        ):
+            return False
+        # the new leader asks for the rest of the track, as for a sync group; in flow mode it
+        # would end the window it builds next at that track, and the music with it
+        playing = PLAYBACK_STATE_MAP.get(group.playback_state) == PlaybackState.PLAYING
+        return playing and self._plays_item_in_parts(group) and not new_coordinator.flow_mode
+
     async def _follow_moved_group(
         self, new_coordinator: SonosPlayer, queue_id: str, members: list[SonosPlayer]
     ) -> None:
@@ -3460,6 +3480,136 @@ class SonosPlayer(PlayerProtocol):
         finally:
             # only now: the sync group reads what its leader reports
             await self._report_once_alone(None, members, deadline)
+
+    async def _move_own_queue(
+        self, new_coordinator: SonosPlayer, queue_id: str, members: list[SonosPlayer]
+    ) -> None:
+        """
+        Move the own queue of this speaker's player to the player of the speaker its group moved to.
+
+        :param new_coordinator: That speaker, which holds what is kept for the queue.
+        :param queue_id: The own queue of this speaker's player.
+        :param members: The speakers that were in the group with this one.
+        """
+        player, target = self.player, new_coordinator.player
+        # both checked before the hand-over was started
+        assert player is not None
+        assert target is not None
+        queues = self.mass.player_queues
+        target_queue_id = queues.queue_id_for(target.player_id)
+        deadline = time.monotonic() + MOVED_GROUP_TIMEOUT
+        leads = new_coordinator.client.player
+        generation = self.cloud_queue_item_generation
+        new_coordinator_generation = new_coordinator.cloud_queue_item_generation
+        session_id = queues.queue_data(queue_id).session_id
+
+        def _plays_the_copy() -> bool:
+            return new_coordinator.cloud_queue_item_generation == new_coordinator_generation
+
+        async with contextlib.AsyncExitStack() as held:
+            held.enter_context(queues.changing_hands(queue_id, target_queue_id))
+            try:
+                try:
+                    # a command on either player waits, and then runs as one asked for after
+                    # the move: on the queue its player holds by then, so what is asked of the
+                    # speaker that left does not reach the group it left
+                    async with asyncio.timeout(deadline - time.monotonic()):
+                        await held.enter_async_context(
+                            self.mass.players.get_playback_locks(player.player_id, target.player_id)
+                        )
+                except TimeoutError, ResourceBusyError:
+                    self.logger.debug(
+                        "A command on %s or %s still runs, leaving the queue of %s here",
+                        self.display_name,
+                        new_coordinator.display_name,
+                        self.display_name,
+                    )
+                    return
+                if (
+                    queues.queue_id_for(player.player_id) != queue_id
+                    or queues.queue_id_for(target.player_id) != target_queue_id
+                ):
+                    self.logger.debug(
+                        "%s or %s holds another queue by now, leaving the queues where they are",
+                        self.display_name,
+                        new_coordinator.display_name,
+                    )
+                    return
+                # the queue moves once that speaker leads: never to the player of a member
+                await self._poll_groups((new_coordinator,), lambda: leads.is_coordinator, deadline)
+                queue_data = queues.queue_data(queue_id)
+                # the queue plays on in its session: not stopped, paused, cleared or started anew
+                plays_in_its_session = (
+                    queue_data.session_id == session_id
+                    and bool(queue_data.items)
+                    and not queue_data.halted_by_command
+                )
+                if not leads.is_coordinator:
+                    self.logger.debug(
+                        "%s did not take over the group of %s in time, leaving its queue here",
+                        new_coordinator.display_name,
+                        self.display_name,
+                    )
+                elif (
+                    self.cloud_queue_item_generation != generation
+                    or not _plays_the_copy()
+                    or not plays_in_its_session
+                    or queue_data.transitioning
+                ):
+                    # one of them was given something (else) to play in the meantime, the queue
+                    # was stopped or paused, or a step within it (next, previous) has yet to
+                    # play its item, which it does on the player that holds the queue when it runs
+                    self.logger.debug(
+                        "%s, %s or the queue was asked something else by now, leaving the queue "
+                        "of %s here",
+                        self.display_name,
+                        new_coordinator.display_name,
+                        self.display_name,
+                    )
+                    if _plays_the_copy() and not plays_in_its_session:
+                        # no queue drives what the group still plays, which that speaker
+                        # reads a moment after it reports to lead the group
+                        await self._poll_groups(
+                            (new_coordinator,),
+                            lambda: self._leads_moved_group(new_coordinator),
+                            deadline,
+                        )
+                        if self._leads_moved_group(new_coordinator) and _plays_the_copy():
+                            await self._stop_moved_copy(new_coordinator, queue_id)
+                else:
+                    queues.move_playing_queue(queue_id, target_queue_id)
+                    # that speaker renders the queue itself now, as after a play on its
+                    # player, and this one plays nothing anymore
+                    target.set_active_output_protocol(OUTPUT_PROTOCOL_NATIVE)
+                    self.mass.players.schedule_active_output_protocol_clear(player)
+                    self.logger.info(
+                        "The speakers moved the group of %s to %s outside Music Assistant, "
+                        "its queue plays on there",
+                        self.display_name,
+                        new_coordinator.display_name,
+                    )
+                    new_coordinator.on_player_event(None)
+                await asyncio.gather(*(member._refresh_groups() for member in members))
+            finally:
+                # under the locks when they are held: a command that waits for them runs once
+                # this speaker reports for itself again
+                await self._report_once_alone(None, members, deadline)
+
+    async def _stop_moved_copy(self, new_coordinator: SonosPlayer, queue_id: str) -> None:
+        """
+        Stop the group a speaker took over, while it still plays the copy of a queue it was handed.
+
+        :param new_coordinator: The speaker that leads the group now.
+        :param queue_id: The queue the group played when it moved.
+        """
+        if not self._plays_queue(new_coordinator.group_controller, queue_id):
+            return
+        try:
+            await new_coordinator.stop()
+        except FailedCommand as err:
+            self.logger.warning(
+                "Could not stop playback on %s: %s", new_coordinator.display_name, err
+            )
 
     async def _sync_group_follows(self, queue_id: str, new_coordinator: SonosPlayer) -> bool:
         """
