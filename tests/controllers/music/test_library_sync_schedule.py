@@ -195,17 +195,18 @@ async def test_the_schedule_of_a_media_type_whose_sync_is_off_moves_too(
 
 async def test_an_overdue_task_still_runs_after_the_initial_delay(mass: MusicAssistant) -> None:
     """A task that last ran days ago runs right after the load, not a day later."""
-    last_run = (utc() - timedelta(days=3)).isoformat()
+    last_run = utc() - timedelta(days=3)
     _add_provider(
         mass,
         _StreamingProvider,
-        {TRACKS_TASK_ID: {**_state(_hourly(12)), "last_run": last_run}},
+        {TRACKS_TASK_ID: {**_state(_hourly(12)), "last_run": last_run.isoformat()}},
     )
 
     await mass.music.schedule_provider_sync(INSTANCE_ID)
 
     task = mass.tasks.get_task(TRACKS_TASK_ID)
     assert task.schedule == TaskSchedule.hourly(every=24)
+    assert task.last_run == last_run
     assert task.next_run is not None
     assert task.next_run <= utc() + timedelta(seconds=INITIAL_SYNC_DELAY)
 
