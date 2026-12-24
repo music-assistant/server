@@ -1533,6 +1533,7 @@ async def test_leadership_transfer_runs_as_the_server(mock_mass: MagicMock) -> N
 
     mock_mass.player_queues.transfer_queue = AsyncMock(side_effect=_transfer)
     mock_mass.player_queues.resume = AsyncMock(side_effect=_transfer)
+    mock_mass.player_queues.queue_data.return_value.halted_by_command = False
     user = User(user_id="u1", username="u1", role=UserRole.USER, player_filter=["leader"])
     set_current_user(user)
     try:

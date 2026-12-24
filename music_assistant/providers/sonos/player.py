@@ -458,6 +458,14 @@ class SonosPlayer(PlayerProtocol):
         return self._plays_item_in_parts(self.group_controller)
 
     @property
+    def hands_over_own_queue(self) -> bool:
+        """Return whether its player's own queue plays on when the speaker leaves its group."""
+        if not self.connected or not self.client.player.is_coordinator:
+            return False
+        # Sonos picks the member that leads on, which can be any of them
+        return self._own_queue_plays_on(self.cloud_queue_id, self._other_group_members())
+
+    @property
     def stops_on_pause(self) -> bool:
         """Return whether a pause would stop the speaker, which can not resume what it plays."""
         if not self.connected or self.client.player.is_passive:
@@ -1551,9 +1559,9 @@ class SonosPlayer(PlayerProtocol):
         if (
             not player_ids_to_add
             and player_ids_to_remove == [self.protocol_id]
-            and self.can_hand_over_session
+            and (self.can_hand_over_session or self.hands_over_own_queue)
         ):
-            # a sync group changes its leader: its members play on, led by one of them
+            # the group changes its leader: its members play on, led by one of them
             await self._step_out_of_group()
             return
         if self._taken_over_item_id is not None and self.client.player.is_coordinator:
@@ -2175,7 +2183,7 @@ class SonosPlayer(PlayerProtocol):
             return
         generation = self.cloud_queue_item_generation
         sync_group_plays_on = self._sync_group_plays_on()
-        if sync_group_plays_on or self._own_queue_plays_on(queue_id, new_coordinator):
+        if sync_group_plays_on or self._own_queue_plays_on(queue_id, (new_coordinator,)):
             # the speaker asks for its part of the track within a fraction of a second,
             # which is answered from what is kept for the queue
             members = self._other_group_members()
@@ -3364,17 +3372,20 @@ class SonosPlayer(PlayerProtocol):
         """
         Leave the native group this speaker leads, which plays on led by one of its members.
 
-        What is kept for the cloud queue of the sync group it played goes to that member.
+        What is kept for the cloud queue it played goes to that member. An own queue of this
+        speaker's player that moves to the player of that member has moved when this returns.
         """
         item_id = self._playing_wire_id(self.group_controller)
         members = self._other_group_members()
+        # read before the queue is handed over, which leaves this speaker without it
+        own_queue_id = self.cloud_queue_id if self.hands_over_own_queue else None
         started = time.monotonic()
         deadline = started + MOVED_GROUP_TIMEOUT
         self._stepping_out = True
         self._moved_to = moved_to = asyncio.get_running_loop().create_future()
         # the group moves at once, while the answer of this speaker can take seconds
         leave = asyncio.ensure_future(self.client.player.leave_group())
-        reports_later = False
+        reports_once_alone = False
         try:
             # Sonos chooses the member that coordinates the group from here on: this speaker
             # is told which one, and the groups of every speaker show it
@@ -3393,6 +3404,15 @@ class SonosPlayer(PlayerProtocol):
                     time.monotonic() - started,
                 )
                 self._hand_cloud_queue_to(new_coordinator, item_id)
+                if own_queue_id is not None:
+                    # it did leave: its answer is not waited for, the move of its queue is, as
+                    # the caller goes on with its player (a power off stops it next)
+                    leave.add_done_callback(self._log_failed_leave)
+                    reports_once_alone = True
+                    await self._move_own_queue(
+                        new_coordinator, own_queue_id, members, leave, deadline
+                    )
+                    return
                 await self._read_moved_group(new_coordinator, members, deadline)
                 # it did leave: its answer is not waited for, and neither is its own report
                 leave.add_done_callback(self._log_failed_leave)
@@ -3400,14 +3420,14 @@ class SonosPlayer(PlayerProtocol):
                     self._report_once_alone(leave, members, deadline),
                     task_id=f"sonos_report_once_alone_{self.protocol_id}",
                 )
-                reports_later = True
+                reports_once_alone = True
                 return
             # no member is known to lead: its answer tells whether it left at all
             await leave
             await asyncio.gather(*(speaker._refresh_groups() for speaker in (self, *members)))
         finally:
             self._moved_to = None
-            if not reports_later:
+            if not reports_once_alone:
                 leave.cancel()
                 self._stepping_out = False
         self.logger.warning(
@@ -3437,12 +3457,14 @@ class SonosPlayer(PlayerProtocol):
         playing = PLAYBACK_STATE_MAP.get(group.playback_state) == PlaybackState.PLAYING
         return playing and self._plays_item_in_parts(group)
 
-    def _own_queue_plays_on(self, queue_id: str, new_coordinator: SonosPlayer) -> bool:
+    def _own_queue_plays_on(
+        self, queue_id: str | None, new_coordinators: Iterable[SonosPlayer]
+    ) -> bool:
         """
         Return whether the own queue of this speaker's player can play on, led by another speaker.
 
         :param queue_id: The queue the group of this speaker plays.
-        :param new_coordinator: The speaker that leads the group now.
+        :param new_coordinators: The speakers that lead the group now, or may lead it on.
         """
         group = self.client.player.group
         if (
@@ -3454,7 +3476,11 @@ class SonosPlayer(PlayerProtocol):
         # the new leader asks for the rest of the track, as for a sync group; in flow mode it
         # would end the window it builds next at that track, and the music with it
         playing = PLAYBACK_STATE_MAP.get(group.playback_state) == PlaybackState.PLAYING
-        return playing and self._plays_item_in_parts(group) and not new_coordinator.flow_mode
+        return (
+            playing
+            and self._plays_item_in_parts(group)
+            and not any(speaker.flow_mode for speaker in new_coordinators)
+        )
 
     async def _follow_moved_group(
         self, new_coordinator: SonosPlayer, queue_id: str, members: list[SonosPlayer]
@@ -3482,7 +3508,12 @@ class SonosPlayer(PlayerProtocol):
             await self._report_once_alone(None, members, deadline)
 
     async def _move_own_queue(
-        self, new_coordinator: SonosPlayer, queue_id: str, members: list[SonosPlayer]
+        self,
+        new_coordinator: SonosPlayer,
+        queue_id: str,
+        members: list[SonosPlayer],
+        leave: asyncio.Future[None] | None = None,
+        deadline: float | None = None,
     ) -> None:
         """
         Move the own queue of this speaker's player to the player of the speaker its group moved to.
@@ -3490,6 +3521,9 @@ class SonosPlayer(PlayerProtocol):
         :param new_coordinator: That speaker, which holds what is kept for the queue.
         :param queue_id: The own queue of this speaker's player.
         :param members: The speakers that were in the group with this one.
+        :param leave: The leave that is under way, when Music Assistant asked for it.
+        :param deadline: When to stop waiting for the speakers (time.monotonic); by default
+            MOVED_GROUP_TIMEOUT from now.
         """
         player, target = self.player, new_coordinator.player
         # both checked before the hand-over was started
@@ -3497,7 +3531,8 @@ class SonosPlayer(PlayerProtocol):
         assert target is not None
         queues = self.mass.player_queues
         target_queue_id = queues.queue_id_for(target.player_id)
-        deadline = time.monotonic() + MOVED_GROUP_TIMEOUT
+        if deadline is None:
+            deadline = time.monotonic() + MOVED_GROUP_TIMEOUT
         leads = new_coordinator.client.player
         generation = self.cloud_queue_item_generation
         new_coordinator_generation = new_coordinator.cloud_queue_item_generation
@@ -3583,8 +3618,7 @@ class SonosPlayer(PlayerProtocol):
                     target.set_active_output_protocol(OUTPUT_PROTOCOL_NATIVE)
                     self.mass.players.schedule_active_output_protocol_clear(player)
                     self.logger.info(
-                        "The speakers moved the group of %s to %s outside Music Assistant, "
-                        "its queue plays on there",
+                        "The speakers moved the group of %s to %s, its queue plays on there",
                         self.display_name,
                         new_coordinator.display_name,
                     )
@@ -3593,7 +3627,7 @@ class SonosPlayer(PlayerProtocol):
             finally:
                 # under the locks when they are held: a command that waits for them runs once
                 # this speaker reports for itself again
-                await self._report_once_alone(None, members, deadline)
+                await self._report_once_alone(leave, members, deadline)
 
     async def _stop_moved_copy(self, new_coordinator: SonosPlayer, queue_id: str) -> None:
         """

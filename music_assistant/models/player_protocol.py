@@ -1008,6 +1008,20 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def hands_over_own_queue(self) -> bool:
+        """
+        Return whether the own queue of this player plays on when it leaves the group it leads.
+
+        A `set_members` call with only this player's own id in `player_ids_to_remove` then keeps
+        the group playing, led by a member the devices pick, and moves the playing queue of this
+        player to the player of that member (`move_playing_queue`) before it returns. A call that
+        returns without that move leaves the queue to be stopped and started again on a member,
+        as it is without this. The answer may depend on what the player plays at the moment it
+        is asked.
+        """
+        return False
+
+    @property
     def can_group_with(self) -> set[str]:
         """
         Return the id's of players this player can group with.

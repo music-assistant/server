@@ -989,29 +989,39 @@ A sync leader that leaves its own group while it plays its own queue hands the g
 when that queue plays or is paused, and also when it is idle if the leader is taken out on request
 (unchecked in the member list of the group, which reaches the server as `players/cmd/set_members`).
 Members taken out in the same change leave the leader as well, after the hand-over.
-Of the members left that can be played to, the new leader is the first that renders audio and can
-play on the protocol the group plays on, else the first that renders audio. It takes a queue with
+Unless the protocol's devices pick it (below), the new leader is, of the members left that can be
+played to, the first that renders audio and can play on the protocol the group plays on, else the
+first that renders audio. It takes a queue with
 items over (a stopped one stays stopped at its position), the other members join it, and it plays
-on when the music was playing. With an empty queue nothing moves: the new leader is released from
-the old leader's group, keeps its own queue, and the other members join it. Without such a member,
-or with an idle queue when the leader leaves in another way (ungrouped, powered off, reporting
-itself off, taken by an external source), the group dissolves and the leader stops. How a sync
-group replaces a leader it loses is in
+on when the music was playing and was not paused or stopped by then. With an empty queue nothing
+moves: the new leader is released from the old leader's group, keeps its own queue, and the other
+members join it. Without such a member, or with an idle queue when the leader leaves in another
+way (ungrouped, powered off, reporting itself off, taken by an external source), the group
+dissolves and the leader stops. How a sync group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
-A playing queue reaches the new leader in one of two ways. When the new leader can lead the
-session on (`_session_to_hand_over`), the leader steps out of the session and nothing stops: the
-queue moves to the new leader while it plays (`move_playing_queue`), in the same playback session,
-and the new leader takes the other members over. That needs a protocol that hands its session over
+A playing queue reaches the new leader in one of three ways. On a protocol that moves the leader's
+own queue itself (`hands_over_own_queue`, Sonos), with a session that holds exactly the members that
+stay and a queue that is not about to start another item, Music Assistant picks no new leader: the
+leader steps out of its group (`set_members` with only its own id to remove), its devices pick the
+member that leads on, and the protocol moves the queue to that member's player while it plays
+(`move_playing_queue`) before the call returns. Nothing
+is regrouped, and a power off that follows finds the leader with the emptied queue. When the call
+returns with the queue still on the leader, the elected member takes it over as above;
+when it fails, the command fails. When the new leader can lead the session on
+(`_session_to_hand_over`), the leader steps out of the session and nothing stops: the queue moves to
+the new leader while it plays (`move_playing_queue`), in the same playback session, and the new
+leader takes the other members over. That needs a protocol that hands its session over
 (`can_hand_over_session`), a queue that plays the session as one stream (in flow mode, or a radio
 station or live source on a protocol that is handed no next item), a session that holds exactly the
 members that stay, each on the session's protocol and able to play on it, a new leader that can play
 that stream as it is (on a protocol without `MULTI_DEVICE_DSP`: no DSP or room correction of its own
-and the same output channels) and no overlay on the leader's queue or the new leader's. The check
-and the steps run under the playback locks of the leader and of every member that stays. When the
-step-out fails, the queue stays with the leader; when the take-over fails, it stays with the new
-leader. Either way both queues follow what their players report from then on. In every other case
-the leader stops and the new leader starts the queue again where it was, with a short gap.
+and the same output channels) and no overlay on the leader's queue or the new leader's. Both ways
+of stepping out, with the check before them, run under the playback locks of the leader and of
+every member that stays. When the step-out of a session fails, the queue stays with the leader; when
+the take-over fails, it stays with the new leader. Either way both queues follow what their players
+report from then on. In every other case the leader stops and the new leader takes the queue over as
+above, with a short gap when it plays on.
 
 ## Locking
 
@@ -1095,10 +1105,11 @@ A command holds the lock of the player it works on, and of no player it only pas
   on), does not take the lock of the players it takes, so a player that a transfer holds can still
   get another owner. The transfer then starts the target once it let go of both players, as a
   play action of its own, which takes the new owner's lock first.
-- The hand-over of a sync leader's group to a new leader takes no lock of its own. It runs
-  under the locks its caller holds (a member change on the old leader, such as its ungroup, holds
-  that leader's); a queue move inside it holds both leaders while it moves the queue, and the
-  regroup and the resume take their own locks, so a play action can come between them.
+- The hand-over of a sync leader's group to a new leader runs under the locks its caller holds
+  (a member change on the old leader, such as its ungroup, holds that leader's). A leader that
+  steps out of its group or its session does so under the playback locks of itself and of every
+  member that stays. When the queue starts again on a new leader, its move holds both leaders,
+  and the regroup and the resume take their own locks, so a play action can come between them.
 
 Either way the command never holds a player's lock while it waits for the lock of that player's
 owner:

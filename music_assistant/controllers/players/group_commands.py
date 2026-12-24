@@ -414,10 +414,13 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Transfer leadership of an ad-hoc sync group to a remaining member.
 
         Called when the sync leader of an ad-hoc group is unjoined while other
-        members remain. A queue that plays in a session the new leader can lead on (see
-        _session_to_hand_over) moves to it without a stop: the old leader steps out of the
+        members remain. On a protocol that hands its own queue over (see
+        _own_queue_handed_over) the leader steps out, and the queue moves while it plays to
+        the member its devices pick. A queue that plays in a session the new leader can lead on
+        (see _session_to_hand_over) moves to it without a stop: the old leader steps out of the
         session. Otherwise a queue with items is moved to a newly selected leader, which
-        resumes it at the saved position when it played (accepting a brief audio gap).
+        resumes it at the saved position when it played and was not paused or stopped since
+        (accepting a brief audio gap).
         An empty queue stays with the old leader, and the new leader keeps its own.
         The other remaining members are regrouped under the new leader.
 
@@ -426,22 +429,23 @@ class GroupCommandsMixin(_PlayerControllerBase):
             that should keep playing under a new leader.
         """
         active_queue = self.get_active_queue(leader)
-        # a queue that was just cleared can still read as playing: it has no music to hand over
-        moved_queue = active_queue if active_queue is not None and active_queue.items else None
-        was_playing = moved_queue is not None and moved_queue.state == PlaybackState.PLAYING
-        new_leader_id = elect_ad_hoc_leader(
-            grouping_snapshot(self), leader.player_id, remaining_members
-        )
-        self.logger.info(
-            "Transferring leadership of %s to %s (%s remaining member(s))",
-            leader.name,
-            new_leader_id,
-            len(remaining_members),
-        )
+        # read before the leader steps out, which ends its own playback
+        was_playing = active_queue is not None and active_queue.state == PlaybackState.PLAYING
         # The user's permission was checked on the player they acted on; the new leader
         # is the server's choice, so these steps run as the server.
         with system_auth_context():
             async with self.get_playback_locks(leader.player_id, *remaining_members):
+                if await self._own_queue_handed_over(leader, remaining_members):
+                    return
+                new_leader_id = elect_ad_hoc_leader(
+                    grouping_snapshot(self), leader.player_id, remaining_members
+                )
+                self.logger.info(
+                    "Transferring leadership of %s to %s (%s remaining member(s))",
+                    leader.name,
+                    new_leader_id,
+                    len(remaining_members),
+                )
                 hand_over = self._session_to_hand_over(leader, new_leader_id, remaining_members)
                 if hand_over is not None:
                     session, new_leader_protocol, other_protocol_ids = hand_over
@@ -449,6 +453,15 @@ class GroupCommandsMixin(_PlayerControllerBase):
                         leader, session, new_leader_protocol, other_protocol_ids
                     )
                     return
+            # a queue that was just cleared can still read as playing: it has no music to hand over
+            moved_queue = active_queue if active_queue is not None and active_queue.items else None
+            # a queue that a command halted by now (a pause, or a stop its player does not show
+            # yet) does not play on
+            if (
+                moved_queue is None
+                or self.mass.player_queues.queue_data(moved_queue.queue_id).halted_by_command
+            ):
+                was_playing = False
             if moved_queue is not None:
                 # Move the queue to the new leader. transfer_queue frees the new leader from
                 # the old leader's group and stops the old leader; the playback position
@@ -473,6 +486,40 @@ class GroupCommandsMixin(_PlayerControllerBase):
                 await self.mass.player_queues.resume(
                     self.mass.player_queues.queue_id_for(new_leader_id)
                 )
+
+    async def _own_queue_handed_over(self, leader: Player, remaining_members: list[str]) -> bool:
+        """
+        Let a leader step out of its group for its devices to pick the member that leads on.
+
+        That is a leader whose session protocol hands its own queue over, in a session that
+        holds exactly the members that stay, while its queue is not about to start another item.
+        Skips permission checks and locking (internal use only); the caller holds the playback
+        locks of the leader and of every member that stays.
+
+        :param leader: The leader that leaves its group.
+        :param remaining_members: The members that stay.
+        :return: Whether the leader's queue moved to the player of a member that stays; False
+            when the leader did not step out, or stepped out without that move.
+        """
+        session = leader.resolve_output_protocol()
+        if (
+            session is None
+            or not session.hands_over_own_queue
+            or self._session_protocols_of(session, remaining_members) is None
+        ):
+            return False
+        queues = self.mass.player_queues
+        queue_id = queues.queue_id_for(leader.player_id)
+        # a step within the queue that is still on its way would start its item on the leader
+        if queues.queue_data(queue_id).transitioning:
+            return False
+        self.logger.info(
+            "Transferring leadership of %s to the member its devices pick (%s remaining member(s))",
+            leader.name,
+            len(remaining_members),
+        )
+        await session.set_members(player_ids_to_remove=[session.protocol_id])
+        return queues.player_id_for(queue_id) in remaining_members
 
     def _session_to_hand_over(
         self, leader: Player, new_leader_id: str, remaining_members: list[str]
@@ -514,26 +561,7 @@ class GroupCommandsMixin(_PlayerControllerBase):
             not live_item or PlayerFeature.ENQUEUE in session.supported_features
         ):
             return None
-        domain = session.provider.domain
-        protocols: dict[str, PlayerProtocol] = {}
-        for member_id in remaining_members:
-            if (member := self.get_player(member_id)) is None:
-                return None
-            protocol = next(
-                (
-                    attached
-                    for attached in member.attached_protocols.values()
-                    if attached.provider.domain == domain
-                ),
-                None,
-            )
-            # when a member can not play on the session, the provider may pass the session on to
-            # that member while the queue goes to the new leader
-            if protocol is None or not protocol.available_for_playback:
-                return None
-            protocols[member_id] = protocol
-        live_ids = set(session.live_session_members) - {session.protocol_id}
-        if live_ids != {protocol.protocol_id for protocol in protocols.values()}:
+        if (protocols := self._session_protocols_of(session, remaining_members)) is None:
             return None
         new_leader_protocol = protocols[new_leader_id]
         # without multi-device DSP the session plays one stream, built for the leader that
@@ -560,6 +588,41 @@ class GroupCommandsMixin(_PlayerControllerBase):
             if member_id != new_leader_id
         ]
         return session, new_leader_protocol, other_protocol_ids
+
+    def _session_protocols_of(
+        self, session: PlayerProtocol, remaining_members: list[str]
+    ) -> dict[str, PlayerProtocol] | None:
+        """
+        Return the protocols in a session of the members that stay when its leader leaves.
+
+        :param session: The protocol of the session the leader leads.
+        :param remaining_members: The members that stay.
+        :return: The protocol of each member that stays, by its player id; None when the session
+            does not hold exactly those members, each on the session's protocol and able to
+            play on it now.
+        """
+        domain = session.provider.domain
+        protocols: dict[str, PlayerProtocol] = {}
+        for member_id in remaining_members:
+            if (member := self.get_player(member_id)) is None:
+                return None
+            protocol = next(
+                (
+                    attached
+                    for attached in member.attached_protocols.values()
+                    if attached.provider.domain == domain
+                ),
+                None,
+            )
+            # when a member can not play on the session, the provider may pass the session on to
+            # that member while the queue goes to the new leader
+            if protocol is None or not protocol.available_for_playback:
+                return None
+            protocols[member_id] = protocol
+        live_ids = set(session.live_session_members) - {session.protocol_id}
+        if live_ids != {protocol.protocol_id for protocol in protocols.values()}:
+            return None
+        return protocols
 
     async def _hand_over_session(
         self,

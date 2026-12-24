@@ -36,6 +36,8 @@ from music_assistant.constants import (
     DEFAULT_POWER_ON_STARTUP_TIME,
     PlaybackMethod,
 )
+from music_assistant.controllers.players.grouping import grouping_snapshot
+from music_assistant.controllers.players.grouping_plan import elect_ad_hoc_leader
 from music_assistant.controllers.players.power import EXTERNAL_POWER_OFF_STOP_DELAY
 from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from tests.common import as_user
@@ -1023,7 +1025,6 @@ type Flip = Callable[[_Session], Awaitable[None]]
                 ("sonos_kitchen", "set_members"),
                 ("sonos_kitchen", "set_members"),
                 ("sonos_office", "set_members"),
-                ("sonos_office", "play_media"),
             ],
             id="stopped",
         ),
@@ -1157,9 +1158,9 @@ async def test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_i
     """
     A leader that leaves a session Office can not simply lead on hands its group over as before.
 
-    Kitchen lets Office go and stops; Office takes Den over and plays the queue again when it
-    played. That is the case while the queue is paused, just stopped, or steps to its next
-    track; when the speakers take their next item ahead of time or play track by
+    Kitchen lets Office go and stops; Office takes Den over and plays the queue again unless it
+    was paused or stopped. That is the case while the queue is paused, just stopped, or steps
+    to its next track; when the speakers take their next item ahead of time or play track by
     track; when the protocol keeps no session for another leader; when the session still feeds
     a member that dropped off; when Office plays with DSP, room correction or other output
     channels than Kitchen on a protocol without multi-device DSP; and when either queue mixes in
@@ -1472,6 +1473,315 @@ async def test_a_leader_with_a_member_that_can_not_play_on_the_session_stops_bef
     assert _state(scenario, den_id).synced_to == office_id
 
 
+async def _kitchen_leads_its_own_queue(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, *member_names: str
+) -> tuple[str, list[str]]:
+    """
+    Group speakers under Kitchen on a protocol that hands its own queue over, and play that queue.
+
+    It plays PLAYED_SECONDS, and the timeline starts after that. Office keeps a queue of its own
+    from before it joined (see _kitchen_leads).
+
+    :param member_names: The speakers that follow Kitchen, Office first.
+    :return: The id of Kitchen and those of its members, in order.
+    """
+    monkeypatch.setattr(FakeProtocol, "hands_over_own_queue", property(lambda _: True))
+    kitchen_id, member_ids = await _kitchen_leads(scenario, *member_names, kitchen_queue="playing")
+    await scenario.advance(PLAYED_SECONDS)
+    scenario.timeline.clear()
+    return kitchen_id, member_ids
+
+
+@pytest.mark.parametrize("action", ["uncheck", "ungroup", "power_off"])
+@pytest.mark.parametrize("picked", ["Office", "Den"])
+async def test_a_leader_that_hands_its_own_queue_over_leaves_it_to_the_member_its_speakers_pick(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, picked: str, action: LeaderLeave
+) -> None:
+    """
+    A leader whose protocol hands its own queue over leaves its group to the member it picks.
+
+    Kitchen steps out, and its speakers pick the member that leads on: Office, which Music
+    Assistant would pick as well, or Den. That member plays Kitchen's queue on at the place it
+    reached, in the same session, and leads the other. No speaker is told to stop, to play or to
+    regroup, and a power off stops no queue: it finds Kitchen idle with the emptied queue.
+    Kitchen stands alone, idle, with the queue the member had.
+
+    :param picked: The member the speakers pick to lead on.
+    :param action: How Kitchen leaves its group.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    leader_id, other_id = (office_id, den_id) if picked == "Office" else (den_id, office_id)
+    scenario.protocol("sonos_kitchen").picked_leader = f"sonos_{picked.lower()}"
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    assert elect_ad_hoc_leader(grouping_snapshot(players), kitchen_id, [office_id, den_id]) == (
+        office_id
+    )
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    leader_queue_id = queues.queue_id_for(leader_id)
+    session_id = queues.queue_data(kitchen_queue_id).session_id
+    state, item_id, items, elapsed = _music(scenario, kitchen_id)
+    started_at = scenario.wall_time()
+    stopped = _record_stops(scenario, monkeypatch)
+
+    await _leader_leaves(scenario, kitchen_id, action)
+
+    assert [entry for entry in scenario.timeline if entry[1][0] != "power"] == [
+        ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"]))
+    ]
+    assert stopped == []
+    assert (queues.queue_id_for(leader_id), queues.queue_id_for(kitchen_id)) == (
+        kitchen_queue_id,
+        leader_queue_id,
+    )
+    assert queues.queue_data(kitchen_queue_id).session_id == session_id
+    leader_music = _music(scenario, leader_id)
+    assert leader_music[:3] == (state, item_id, items)
+    assert leader_music[3] == pytest.approx(elapsed + scenario.wall_time() - started_at, abs=1)
+    assert state == PlaybackState.PLAYING
+    assert _state(scenario, leader_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, leader_id).group_members == [leader_id, other_id]
+    assert _state(scenario, other_id).synced_to == leader_id
+    assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, kitchen_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+def _record_stops(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """
+    Record the queues the server stops from now on.
+
+    :return: The list the id of each stopped queue is added to.
+    """
+    queues = scenario.mass.player_queues
+    handle_stop = queues._handle_stop
+    stopped: list[str] = []
+
+    async def _handle_stop(queue_id: str, *args: Any, **kwargs: Any) -> None:
+        stopped.append(queue_id)
+        await handle_stop(queue_id, *args, **kwargs)
+
+    monkeypatch.setattr(queues, "_handle_stop", _handle_stop)
+    return stopped
+
+
+async def test_a_member_taken_out_with_a_leader_that_hands_its_own_queue_over_is_not_led_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A member taken out together with a leader that hands its own queue over leaves it too.
+
+    Kitchen does not step out for its speakers to pick the member that leads on, as they could
+    pick Den. It hands its group over as before: Office plays the queue again, and all three
+    stand alone.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+
+    await _take_out_in_the_member_list(scenario, kitchen_id, den_id)
+
+    assert ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])) not in scenario.timeline
+    assert [entry for entry in _sent(scenario) if entry[1] == "play_media"] == [
+        ("sonos_office", "play_media")
+    ]
+    assert scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).group_members == []
+        assert _state(scenario, player_id).synced_to is None
+
+
+async def test_a_leader_that_hands_its_own_queue_over_stops_it_first_while_it_steps_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose queue still steps to its next track does not leave it to its speakers.
+
+    Next was pressed on Kitchen's queue just before Kitchen leaves: the step would start its
+    track on Kitchen. Kitchen does not step out for its speakers to pick the member that leads
+    on; it lets Office go and stops, and Office takes Den over and plays the queue again.
+    """
+    kitchen_id, (office_id, _) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    await _next(_Session(scenario, monkeypatch, kitchen_id, office_id))
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])) not in scenario.timeline
+    assert _sent(scenario) == RESTARTED_ON_OFFICE
+
+
+async def test_a_leader_whose_speakers_do_not_move_its_own_queue_has_it_played_again_on_a_member(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader that steps out while its queue stays with it has the queue played again on a member.
+
+    Kitchen steps out and its speakers pick Den to lead Office on, but the queue does not move
+    to Den's player. Office, the member Music Assistant picks, then takes the queue over as when
+    the protocol hands nothing over: it leaves Den, takes Den over and plays the queue again
+    once, where it was.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    scenario.protocol("sonos_kitchen").picked_leader = "sonos_den"
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+    started_at = scenario.wall_time()
+    monkeypatch.setattr(queues, "move_playing_queue", MagicMock())
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert scenario.timeline[0] == ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"]))
+    # Den lets Office go, Office takes Den over and plays
+    assert _sent(scenario)[1:] == [
+        ("sonos_den", "set_members"),
+        ("sonos_office", "set_members"),
+        ("sonos_office", "play_media"),
+    ]
+    assert queues.queue_id_for(office_id) == kitchen_queue_id
+    office_music = _music(scenario, office_id)
+    assert office_music[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert office_music[3] == pytest.approx(elapsed + scenario.wall_time() - started_at, abs=1)
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+async def _changed_while_kitchen_steps_out(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    kitchen_id: str,
+    change: Coroutine[Any, Any, None],
+) -> asyncio.Task[None]:
+    """
+    Take Kitchen out in the member list, and change its queue while it steps out.
+
+    Its speakers pick Den to lead Office on. The changed queue stays with Kitchen, and Den's
+    group stops what it still played, as the protocol has it for a queue that no longer plays.
+
+    :param change: What a client asks of Kitchen's queue before Den confirms that it leads.
+    :return: The task of that change, which can still wait for Kitchen.
+    """
+    kitchen = scenario.protocol("sonos_kitchen")
+    kitchen.picked_leader = "sonos_den"
+    queues = scenario.mass.player_queues
+    # a leader that handed its queue to its speakers stops for a pause
+    monkeypatch.setattr(FakeProtocol, "stops_on_pause", property(lambda _: True))
+    set_members = kitchen.set_members
+    stepping_out, changed, group_stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def _set_members(
+        player_ids_to_add: list[str] | None = None, player_ids_to_remove: list[str] | None = None
+    ) -> None:
+        stepping_out.set()
+        await changed.wait()
+        with monkeypatch.context() as patched:
+            patched.setattr(queues, "move_playing_queue", MagicMock())
+            await set_members(player_ids_to_add, player_ids_to_remove)
+        await scenario.protocol("sonos_den").stop()
+        await group_stopped.wait()
+
+    monkeypatch.setattr(kitchen, "set_members", _set_members)
+    leave = await scenario.command(_uncheck(scenario, kitchen_id))
+    assert stepping_out.is_set()
+    asked = await scenario.command(change)
+    # the speakers take a while, so the place of the change is not the place the clock is at
+    await scenario.advance(1)
+    changed.set()
+    await scenario.settle()
+    await scenario.report(
+        scenario.protocol("sonos_office"), playback_state=PlaybackState.IDLE, current_media=None
+    )
+    group_stopped.set()
+    await scenario.idle()
+    await leave
+    return asked
+
+
+async def test_a_queue_paused_while_its_leader_steps_out_is_taken_over_without_playing(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A queue that is paused while its leader steps out does not play again on a member.
+
+    Kitchen steps out and its queue is paused before Den, the member its speakers pick,
+    confirms that it leads. Office, the member Music Assistant picks, leaves Den and takes the
+    queue and Den over, and no speaker is told to play. Once it is resumed, the queue plays on
+    Office from the place of the pause.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+
+    pause = await _changed_while_kitchen_steps_out(
+        scenario, monkeypatch, kitchen_id, queues.pause(kitchen_queue_id)
+    )
+    await pause
+
+    assert [entry for entry in _sent(scenario) if entry[1] == "play_media"] == []
+    assert queues.queue_id_for(office_id) == kitchen_queue_id
+    office_music = _music(scenario, office_id)
+    assert office_music[0] != PlaybackState.PLAYING
+    assert office_music[1:3] == (item_id, items)
+    assert _state(scenario, office_id).playback_state != PlaybackState.PLAYING
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).group_members == []
+
+    await queues.resume(kitchen_queue_id)
+    await scenario.advance(1)
+
+    assert _sent(scenario)[-1] == ("sonos_office", "play_media")
+    office_music = _music(scenario, office_id)
+    assert office_music[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert office_music[3] == pytest.approx(elapsed + 1, abs=0.5)
+
+
+async def test_a_queue_cleared_while_its_leader_steps_out_stays_with_that_leader(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A queue that is cleared while its leader steps out moves to no member.
+
+    Kitchen steps out and its queue is cleared before Den, the member its speakers pick,
+    confirms that it leads. Office, the member Music Assistant picks, leaves Den and takes Den
+    over with the queue it had, and no speaker is told to play. Kitchen keeps its emptied queue.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+
+    async def _clear() -> None:
+        queues.clear(kitchen_queue_id)
+
+    await _changed_while_kitchen_steps_out(scenario, monkeypatch, kitchen_id, _clear())
+
+    assert [entry for entry in _sent(scenario) if entry[1] == "play_media"] == []
+    assert queues.queue_id_for(kitchen_id) == kitchen_queue_id
+    assert queues.queue_id_for(office_id) == office_queue_id
+    assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
+    assert _state(scenario, office_id).playback_state != PlaybackState.PLAYING
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).group_members == []
+
+
 def _slow_step_out(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Let Kitchen's device take two seconds to step out of its session.
@@ -1566,19 +1876,32 @@ async def test_a_queue_changing_hands_follows_the_track_that_ended_meanwhile(
     await leaves
 
 
+@pytest.mark.parametrize("hands_over", ["session", "own queue"])
 @pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
 async def test_a_leader_whose_step_out_fails_keeps_its_group_and_its_queue(
-    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, member_names: tuple[str, ...]
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    member_names: tuple[str, ...],
+    hands_over: str,
 ) -> None:
     """
     A leader whose device fails to step out of its session keeps playing it, and says so.
 
     The error reaches the caller; Kitchen keeps its queue, which plays on, and Office keeps
-    its own.
+    its own. That holds for a protocol that hands its session over and for one that hands its
+    own queue over.
 
     :param member_names: The speakers that follow Kitchen.
+    :param hands_over: What the protocol hands over when Kitchen steps out.
     """
-    kitchen_id, member_ids = await _kitchen_leads_a_session(scenario, monkeypatch, *member_names)
+    if hands_over == "session":
+        kitchen_id, member_ids = await _kitchen_leads_a_session(
+            scenario, monkeypatch, *member_names
+        )
+    else:
+        kitchen_id, member_ids = await _kitchen_leads_its_own_queue(
+            scenario, monkeypatch, *member_names
+        )
     office_id = member_ids[0]
     queues = scenario.mass.player_queues
     kitchen_queue_id = queues.queue_id_for(kitchen_id)
