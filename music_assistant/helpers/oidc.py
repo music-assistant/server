@@ -48,11 +48,13 @@ REQUEST_TIMEOUT: Final = 15
 MAX_RESPONSE_SIZE: Final = 1024 * 1024
 MAX_ERROR_TEXT_LENGTH: Final = 200
 SCOPE_TOKEN_RE: Final = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
+INVALID_ISSUER_MESSAGE: Final = "The issuer must be an https URL without a query or fragment"
 
 
 class OIDCErrorReason(StrEnum):
     """Why a provider can not be used or a sign-in failed, to explain it to the user."""
 
+    INVALID_URL = "invalid_url"
     UNREACHABLE = "unreachable"
     INVALID_DOCUMENT = "invalid_document"
     MISMATCH = "mismatch"
@@ -125,6 +127,8 @@ async def discover(session: ClientSession, issuer: str) -> dict[str, Any]:
     :param issuer: The issuer identifier of the provider.
     :raises OIDCError: If the provider can not be used, with the reason.
     """
+    if not is_valid_oidc_url(issuer, issuer=True):
+        raise OIDCError(INVALID_ISSUER_MESSAGE, OIDCErrorReason.INVALID_URL)
     metadata = await _fetch_metadata(session, issuer)
     published_issuer = metadata.get("issuer")
     if not isinstance(published_issuer, str) or published_issuer.rstrip("/") != issuer.rstrip("/"):
@@ -176,7 +180,7 @@ class OIDCClient:
         :param scopes: Space-separated scopes to request; openid is always added.
         """
         if not is_valid_oidc_url(issuer, issuer=True):
-            raise ValueError("The issuer must be an https URL without a query or fragment")
+            raise ValueError(INVALID_ISSUER_MESSAGE)
         if not client_id:
             raise ValueError("A client ID is required")
         if client_auth_method not in TOKEN_AUTH_METHODS:
