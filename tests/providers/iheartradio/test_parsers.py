@@ -134,6 +134,47 @@ def test_only_an_explicit_label_is_kept() -> None:
     assert labels == {False: (None, None), True: (True, True)}
 
 
+def test_a_version_in_a_title_is_split_off() -> None:
+    """A version iHeartRadio writes inside a title is kept apart, as other services do."""
+    track = parse_track(
+        {
+            "id": 330451535,
+            "title": "Have You Ever Seen The Rain (John's Version)",
+            "albumId": 330451533,
+            "albumName": "Up Around The Bend (John\u2019s Version)",
+        },
+        INSTANCE_ID,
+        DOMAIN,
+    )
+    featured = parse_track(
+        {
+            "id": 1063523,
+            "title": "Stop Draggin' My Heart Around (with Tom Petty and The Heartbreakers)",
+        },
+        INSTANCE_ID,
+        DOMAIN,
+    )
+    labelled = parse_track(
+        {"id": 48026875, "title": "Night Moves", "version": "Remastered 2011"}, INSTANCE_ID, DOMAIN
+    )
+    album = parse_album(
+        {"albumId": 330451533, "title": "Up Around The Bend (John\u2019s Version)"},
+        INSTANCE_ID,
+        DOMAIN,
+    )
+    assert track is not None
+    assert track.album is not None
+    assert featured is not None
+    assert labelled is not None
+    assert album is not None
+
+    assert (track.name, track.version) == ("Have You Ever Seen The Rain", "John's Version")
+    assert (track.album.name, track.album.version) == ("Up Around The Bend", "John\u2019s Version")
+    assert (featured.name, featured.version) == ("Stop Draggin' My Heart Around", "")
+    assert (labelled.name, labelled.version) == ("Night Moves", "Remastered 2011")
+    assert (album.name, album.version) == ("Up Around The Bend", "John\u2019s Version")
+
+
 def test_parse_playlist() -> None:
     """A collection becomes a read-only Playlist keyed by its owner and its own id."""
     playlist = parse_playlist(COLLECTION, INSTANCE_ID, DOMAIN)
