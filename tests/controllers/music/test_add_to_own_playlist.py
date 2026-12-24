@@ -36,7 +36,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.constants import EXTERNAL_ID_PROVIDER
+from music_assistant.constants import CONF_PROVIDERS, EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.helpers import (
     build_queue_item,
     media_item_with_image,
@@ -428,6 +428,7 @@ async def test_the_songs_of_a_queue_are_saved_as_a_lookup_would_save_them(
 ) -> None:
     """Songs on a queue are not looked up, and their entries miss nothing."""
     service = _service(mass)
+    await mass._update_available_providers_cache()
     # as the service returns it, before the queue drops what it does not need
     full_track = _track_with_album("t1", image_on)
     queued = [
@@ -468,13 +469,19 @@ async def test_a_finished_add_does_not_hold_on_to_its_songs(
     assert song() is None
 
 
+@pytest.mark.parametrize("lacks", ["isrc", "album on the service"])
 async def test_a_song_of_a_queue_without_all_its_details_is_looked_up(
-    mass: MusicAssistant, builtin: BuiltinProvider
+    mass: MusicAssistant, builtin: BuiltinProvider, lacks: str
 ) -> None:
-    """A song its service listed without its ISRC is saved with its full details."""
+    """A song listed without its ISRC, or by an album of the library, is saved in full."""
     service = _service(mass)
     track = _track("t1")
-    track.external_ids = set()
+    if lacks == "isrc":
+        track.external_ids = set()
+    else:
+        track.album = ItemMapping(
+            media_type=MediaType.ALBUM, item_id="12", provider="library", name="Album", year=1999
+        )
     db_id, playlist_id = await _target(mass, builtin)
 
     await _finished(mass, await mass.music.playlists.add_playlist_items(db_id, [track]))
@@ -482,6 +489,8 @@ async def test_a_song_of_a_queue_without_all_its_details_is_looked_up(
     assert service.lookups == ["t1"]
     (entry,) = await _entries(builtin, playlist_id)
     assert (entry.metadata or {})["isrc"]
+    assert entry.album is not None
+    assert (entry.album.provider_instance, entry.album.item_id) == (SERVICE, "a1")
 
 
 async def test_a_listed_song_of_the_library_keeps_all_its_sources(
@@ -757,6 +766,38 @@ async def test_a_listed_song_of_a_hidden_source_stays_out(
             )
             assert await _names(builtin, playlist_id) == ["Song visible"]
             await builtin.remove_playlist_tracks(playlist_id, (1,))
+
+
+async def test_a_queued_song_of_a_hidden_account_is_looked_up(
+    mass: MusicAssistant, builtin: BuiltinProvider
+) -> None:
+    """A song another user queued from their own account is saved from an account of the user."""
+    service = _service(mass)
+    set_music_source_access(
+        mass,
+        {
+            "builtin": None,
+            SERVICE: ProviderAccess(owner=MEMBER.user_id, sharing=ProviderSharing.PRIVATE),
+            "spotify--theirs": ProviderAccess(owner="user-other", sharing=ProviderSharing.PRIVATE),
+        },
+    )
+    mass.config.set(f"{CONF_PROVIDERS}/{SERVICE}/domain", "spotify")
+    track = _listed_on("t1", "spotify--theirs")
+    # some services name themselves in their items and not the account
+    track.provider = "spotify"
+    track.uri = "spotify://track/t1"
+    db_id, playlist_id = await _target(mass, builtin)
+
+    with patch.object(mass.webserver.auth, "get_user", AsyncMock(return_value=MEMBER)):
+        await asyncio.create_task(
+            mass.music.playlists._handle_add_playlist_tracks(
+                db_id, [track.uri], MEMBER.user_id, known_items={track.uri: track}
+            )
+        )
+
+    assert service.lookups == ["t1"]
+    (entry,) = await _entries(builtin, playlist_id)
+    assert [provider.instance_id for provider in entry.providers] == [SERVICE]
 
 
 def _listed_on(track_id: str, instance: str) -> Track:

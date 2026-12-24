@@ -19,7 +19,7 @@ from music_assistant_models.enums import (
     ProviderType,
 )
 from music_assistant_models.errors import InvalidDataError
-from music_assistant_models.helpers import create_uri
+from music_assistant_models.helpers import create_uri, get_global_cache_value
 from music_assistant_models.media_items import (
     Artist,
     Audiobook,
@@ -577,7 +577,7 @@ def construct_media_item_from_playlist_item(
     elif media_type == MediaType.PODCAST_EPISODE:
         if not item.podcast:
             return None
-        p_provider = _related_item_provider(item.podcast, item_provider, mass)
+        p_provider = item.podcast.provider_domain or item_provider
         p_item_id = item.podcast.item_id or item.podcast.name
         podcast_mapping = ItemMapping(
             item_id=p_item_id,
@@ -806,28 +806,19 @@ def _collect_external_ids(metadata: dict[str, str]) -> set[tuple[ExternalID, str
     return external_ids
 
 
-def _related_item_provider(
-    info: ArtistInfo | AlbumInfo | PodcastInfo, item_provider: str, mass: MusicAssistant
-) -> str:
-    """Return the provider instance or domain an entry's artist, album or podcast is on."""
-    # Prefer the captured instance when it exists locally; otherwise fall back to
-    # the domain so sibling instances can be tried later.
-    if info.provider_instance and (
-        not info.provider_domain
-        or mass.get_provider(info.provider_instance, return_unavailable=True)
-    ):
-        return info.provider_instance
-    return info.provider_domain or item_provider
-
-
 def _artist_provider(info: ArtistInfo, item_provider: str, mass: MusicAssistant) -> str:
     """Return the provider instance or domain an entry's artist is on."""
-    provider = mass.get_provider(info.provider_instance, return_unavailable=True)
-    if info.provider_domain and getattr(provider, "is_streaming_provider", False):
+    artist_provider = info.provider_domain or item_provider
+    provider = mass.get_provider(artist_provider, return_unavailable=True)
+    if (
+        provider
+        and provider.type == ProviderType.MUSIC
+        and cast("MusicProvider", provider).is_streaming_provider
+    ):
         # accounts of a streaming service share its catalog, so an artist has the same uri
         # in the entries of each of them
-        return info.provider_domain
-    return _related_item_provider(info, item_provider, mass)
+        return provider.domain
+    return artist_provider
 
 
 def _construct_track(
@@ -856,7 +847,15 @@ def _construct_track(
         )
     album_mapping: ItemMapping | None = None
     if item.album:
-        album_provider = _related_item_provider(item.album, item_provider, mass)
+        # Prefer the captured instance when it exists locally; otherwise fall back to
+        # the domain so sibling instances can be tried later.
+        album_provider = item.album.provider_instance or item.album.provider_domain or item_provider
+        if (
+            item.album.provider_instance
+            and item.album.provider_domain
+            and not mass.get_provider(item.album.provider_instance, return_unavailable=True)
+        ):
+            album_provider = item.album.provider_domain
         album_item_id = item.album.item_id or item.album.name
         album_year = metadata.get("album_year", "")
         album_mapping = ItemMapping(
@@ -920,13 +919,16 @@ def _select_provider_mapping(
 def _reference_provider(
     full_item: MediaItem, provider: str, preferred_instance: str | None
 ) -> tuple[str, str]:
-    """Return the domain and instance of the provider a reference to a related item names."""
-    # a reference has no mappings of its own, the item that holds it is on the same provider
+    """Return the domain and instance to serialize for a reference without mappings of its own."""
+    # an account of a streaming service is found among the mappings of the item that holds the
+    # reference; a local source is only known by its instance, as no other one has its items
+    streaming = cast("set[str]", get_global_cache_value("streaming_providers") or set())
     mapping = _select_provider_mapping(
         {
             mapping
             for mapping in full_item.provider_mappings
-            if provider in (mapping.provider_instance, mapping.provider_domain)
+            if mapping.provider_domain in streaming
+            and provider in (mapping.provider_instance, mapping.provider_domain)
         },
         preferred_instance,
     )
@@ -1020,8 +1022,9 @@ def collect_podcast_info(
         p_item_id = mapping.item_id
         p_instance = mapping.provider_instance
     else:
-        p_domain, p_instance = _reference_provider(full_item, podcast.provider, preferred_instance)
+        p_domain = podcast.provider
         p_item_id = podcast.item_id
+        p_instance = podcast.provider
     return PodcastInfo(
         name=podcast.name,
         provider_domain=p_domain,

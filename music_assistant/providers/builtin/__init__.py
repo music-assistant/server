@@ -105,7 +105,7 @@ from music_assistant.helpers.playlists import (
     parse_m3u_playlist_name,
     sanitize_playlist_filename,
 )
-from music_assistant.helpers.provider_access import has_visible_source
+from music_assistant.helpers.provider_access import has_visible_source, hidden_music_sources
 from music_assistant.helpers.security import is_safe_path
 from music_assistant.helpers.tags import AudioTags, async_parse_tags
 from music_assistant.helpers.track_filter import filter_tracks, get_track_filter
@@ -2094,6 +2094,8 @@ class BuiltinProvider(MusicProvider):
     ) -> dict[str, Track]:
         """Return the listed tracks, by uri, that can be saved without looking them up."""
         usable: dict[str, Track] = {}
+        user = get_current_user()
+        hidden_sources = hidden_music_sources(self.mass, user) if user else set()
         # per provider, the uri of each item id
         uri_by_id: dict[str, dict[str, str]] = defaultdict(dict)
         for uri in uris:
@@ -2104,10 +2106,12 @@ class BuiltinProvider(MusicProvider):
             _, provider_instance_id_or_domain, item_id = await parse_uri(uri)
             if provider_instance_id_or_domain in ("library", EXTERNAL_ID_PROVIDER):
                 continue
+            # a track of an account that is not this user's is looked up on one that is
+            if hidden_sources.issuperset(m.provider_instance for m in track.provider_mappings):
+                continue
             usable[uri] = track
             uri_by_id[provider_instance_id_or_domain][item_id] = uri
         # a track of the library is looked up there, for the mappings of all its sources
-        user = get_current_user()
         for provider, uris_of_provider in uri_by_id.items():
             for item_ids in batched(uris_of_provider, _LIBRARY_QUERY_BATCH_SIZE, strict=False):
                 for library_track in await self.mass.music.tracks.get_library_items_by_prov_id(
@@ -2416,8 +2420,11 @@ def _is_listed_in_full(track: Track) -> bool:
         return False
     if track.get_external_id(ExternalID.ISRC) is None:
         return False
-    # a service can list the name of an artist or album in place of its id
-    return all(item.item_id != item.name for item in (*track.artists, album))
+    # a service can list the name of an artist or album in place of its id, and the listing of
+    # a library album refers to that album by its id in the library
+    return all(
+        item.provider != "library" and item.item_id != item.name for item in (*track.artists, album)
+    )
 
 
 def _add_report_table(
