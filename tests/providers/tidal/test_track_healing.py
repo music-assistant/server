@@ -159,6 +159,56 @@ async def test_heal_leaves_the_live_track_as_tidal_lists_it(provider: TidalProvi
     assert await _tidal_mappings(provider, lib_track.item_id) == {LIVE_ID: True}
 
 
+@pytest.mark.parametrize("on_other_item", [False, True], ids=["same-item", "other-item"])
+@pytest.mark.parametrize("heal", [_heal_on_playback, _heal_on_replacement])
+async def test_healed_track_stays_in_library_with_known_live_id(
+    provider: TidalProvider, heal: Heal, on_other_item: bool
+) -> None:
+    """A live id the database already holds outside the library takes over the membership."""
+    tracks = provider.mass.music.tracks
+    known_live = ProviderMapping(
+        item_id=LIVE_ID, provider_domain="tidal", provider_instance=INSTANCE_ID, in_library=False
+    )
+    track = _track(STALE_ID, in_library=True)
+    other_item = None
+    if on_other_item:
+        other = _track(LIVE_ID, in_library=False)
+        other.name = "Song (Live)"
+        other.external_ids = set()
+        other_item = await tracks.add_item_to_library(other)
+    else:
+        track.provider_mappings.add(known_live)
+    lib_track = await tracks.add_item_to_library(track)
+    assert other_item is None or other_item.item_id != lib_track.item_id
+
+    await heal(provider)
+
+    assert await _tidal_mappings(provider, lib_track.item_id) == {LIVE_ID: True}
+    assert await _library_ids(provider) == [lib_track.item_id]
+
+
+async def test_heal_does_not_give_back_a_membership_taken_meanwhile(
+    provider: TidalProvider,
+) -> None:
+    """A track that leaves the library while its heal runs stays out of it."""
+    tracks = provider.mass.music.tracks
+    lib_track = await tracks.add_item_to_library(_track(STALE_ID, in_library=True))
+    add_provider_mappings = tracks.add_provider_mappings
+
+    async def _add_after_removal(item_id: str | int, mappings: list[ProviderMapping]) -> None:
+        await tracks.update_provider_mapping(item_id, INSTANCE_ID, STALE_ID, in_library=False)
+        await add_provider_mappings(item_id, mappings)
+
+    with (
+        patch.object(provider, "get_track", AsyncMock(return_value=_track(LIVE_ID))),
+        patch.object(tracks, "add_provider_mappings", _add_after_removal),
+    ):
+        await provider._heal_track_mapping(lib_track.item_id, STALE_ID, LIVE_ID)
+
+    assert await _tidal_mappings(provider, lib_track.item_id) == {LIVE_ID: False}
+    assert await _library_ids(provider) == []
+
+
 @pytest.mark.parametrize("other_mapping", OTHER_IN_LIBRARY)
 @pytest.mark.parametrize("heal", [_heal_on_playback, _heal_on_replacement])
 async def test_heal_outside_library_leaves_live_mapping_outside(

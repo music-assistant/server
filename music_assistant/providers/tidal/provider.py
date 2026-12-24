@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from datetime import datetime
 from sqlite3 import OperationalError
 from typing import TYPE_CHECKING, Any
@@ -546,11 +545,13 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
             if new_mapping is None:
                 return
 
+            await self.mass.music.tracks.add_provider_mappings(db_item_id, [new_mapping])
+            # read after the add: a membership a running sync just took away stays away
             lib_track = await self.mass.music.tracks.get_library_item(db_item_id)
             if self._stale_mapping_in_library(lib_track, stale_id):
-                # a copy, as the live track itself is what the track cache stores
-                new_mapping = replace(new_mapping, in_library=True)
-            await self.mass.music.tracks.add_provider_mappings(db_item_id, [new_mapping])
+                await self.mass.music.tracks.update_provider_mapping(
+                    db_item_id, self.instance_id, new_mapping.item_id, in_library=True
+                )
             await self.mass.music.tracks.remove_provider_mapping(
                 db_item_id, self.instance_id, stale_id
             )
