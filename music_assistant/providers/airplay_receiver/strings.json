@@ -10,7 +10,7 @@
     },
     "airplay2": {
       "label": "Receive AirPlay 2",
-      "description": "Advertise the receivers as AirPlay 2 devices instead of AirPlay 1. Needs the AirPlay provider's PTP clock daemon, so it is unavailable when another nqptp runs on this host; the receivers then stay AirPlay 1."
+      "description": "Show your players as AirPlay 2 speakers, so you can pick several of them at once on your iPhone or Mac, also together with other AirPlay 2 speakers. If another AirPlay 2 receiver runs on the same machine as Music Assistant, your players stay AirPlay 1."
     },
     "lip_sync_correction": {
       "label": "Lip sync correction for {0} (ms)",
