@@ -42,6 +42,7 @@ def _run(
     *,
     now_us: Sequence[int] | None = None,
     floor_us: int = 0,
+    players_lead_us: Sequence[int] | None = None,
 ) -> list[Placement]:
     """
     Place chunks at the given play times and commit them like aiosendspin does.
@@ -49,12 +50,16 @@ def _run(
     A continuing commit due sooner than ``floor_us`` from now is moved to that floor, as
     aiosendspin does for its players' buffer. The resampler is modelled as putting out
     ``frames * (1 + adjust)`` frames, without delay.
+
+    :param players_lead_us: The lead the players ask for at each chunk, on top of the floor.
     """
     placements: list[Placement] = []
     cursor = 0.0
     produced = 0.0
     for i, play in enumerate(play_us):
         now = now_us[i] if now_us is not None else 0
+        lead = players_lead_us[i] if players_lead_us is not None else 0
+        timeline.set_players_lead(lead)
         placement = timeline.place(play, _FRAMES, now)
         assert placement is not None
         placements.append(placement)
@@ -64,7 +69,7 @@ def _run(
         if placement.play_start_us is not None:
             cursor, produced = placement.play_start_us, 0.0
         else:
-            cursor = max(cursor, now + floor_us)
+            cursor = max(cursor, now + floor_us + lead)
         produced += frames_in * (1 + placement.adjust)
         frames_out = round(produced)
         produced -= frames_out
@@ -242,6 +247,38 @@ def test_latency_is_won_back_whole_once_the_lead_allows_it(lead_us: int, latency
     assert timeline.latency_us == pytest.approx(latency_us, abs=1_000)
     skipped = [i for i, p in enumerate(placements) if p.skip_frames]
     assert all(later - earlier == 1 for earlier, later in pairwise(skipped))
+
+
+@pytest.mark.parametrize(
+    ("later_lead_us", "latency_us"),
+    [
+        pytest.param(400_000, 0, id="the_others_need_less"),
+        pytest.param(1_900_000, 520_000, id="the_others_need_as_good_as_much"),
+    ],
+)
+def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
+    later_lead_us: int, latency_us: int
+) -> None:
+    """The latency one player needed goes when the players that stay don't need it."""
+    timeline = LiveTimeline(_RATE)
+    play = [_START_US + i * 100_000 for i in range(60)]
+
+    placements = _run(
+        timeline,
+        play,
+        now_us=[p - 1_500_000 for p in play],
+        # what aiosendspin adds to the lead the players ask for
+        floor_us=20_000,
+        players_lead_us=[2_000_000] * 20 + [later_lead_us] * 40,
+    )
+
+    assert timeline.rebases == 1
+    assert timeline.latency_us == pytest.approx(latency_us, abs=1_000)
+    skipped = [i for i, p in enumerate(placements) if p.skip_frames]
+    assert skipped == ([] if latency_us else list(range(20, 26)))
+    assert _deviation_us(timeline, _START_US + 6_000_000 + latency_us) == pytest.approx(
+        0, abs=1_000
+    )
 
 
 @pytest.mark.parametrize("lead_over_floor_us", range(-20_000, 40_000, 10_000))

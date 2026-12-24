@@ -262,7 +262,9 @@ device plays to. `LiveTimeline` decides where each chunk goes:
   need gets it moved later by the push stream (see [Sending ahead](#sending-ahead)). The
   session keeps that delay, as skipping audio would only get it moved again. Once the lead is
   40 ms more than the players need, the audio that is too late is skipped in one cut. The
-  margin keeps a lead that varies a little from causing a delay and a cut over and over.
+  margin keeps a lead that varies a little from causing a delay and a cut over and over. What
+  the players need follows the group: when a player with a long minimum buffer leaves, the
+  others catch up.
 - **Announcements.** While one is mixed in, all audio plays in the order it came in, also
   across a track skip, so the clip is heard whole. After it the play times count again, with
   one gap or cut to get back to them.

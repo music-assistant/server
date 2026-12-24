@@ -75,6 +75,8 @@ class LiveTimeline:
         self.latency_us = 0
         # lead aiosendspin needs from now on (the players' buffer), learned when it moves a commit
         self._floor_us: int | None = None
+        # lead the players ask for, which the floor follows when their group changes
+        self._players_lead_us = 0
         # the source's lead grew, so the audio that plays too late is being skipped
         self._winning_back = False
         self._generation = 0
@@ -85,6 +87,16 @@ class LiveTimeline:
         self._deviation_us = 0.0
         # the source's clock skew, learned by the loop; it survives resets like the clocks do
         self._skew = 0.0
+
+    def set_players_lead(self, lead_us: int) -> None:
+        """
+        Tell how far ahead the players of the group ask to get their audio now.
+
+        :param lead_us: The longest lead any of them asks for.
+        """
+        if self._floor_us is not None:
+            self._floor_us += lead_us - self._players_lead_us
+        self._players_lead_us = lead_us
 
     def place(self, play_us: float, frames: int, now_us: int) -> Placement | None:
         """

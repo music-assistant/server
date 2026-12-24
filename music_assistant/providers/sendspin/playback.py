@@ -13,7 +13,12 @@ from uuid import UUID, uuid4
 
 from aiosendspin.models.types import AudioCodec as SendspinAudioCodec
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
-from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream, StreamStoppedError
+from aiosendspin.server.push_stream import (
+    MAIN_CHANNEL,
+    MIN_LEAD_FLOOR_US,
+    PushStream,
+    StreamStoppedError,
+)
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
 from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, SpeakerChannel
 from music_assistant_models.errors import AudioError, MusicAssistantError
@@ -2083,6 +2088,7 @@ class SendspinPlaybackSession:
             if now_us - last_timeline_log_us >= _LIVE_TIMING_LOG_INTERVAL_US:
                 self.player.logger.debug("Live source timeline: %s", live_timeline.summary())
                 last_timeline_log_us = now_us
+            live_timeline.set_players_lead(_players_live_lead_us(self.player.api.group.clients))
             offset = 0
             placement: Placement | None = None
             if self._announcement is not None:
@@ -4022,6 +4028,19 @@ def _players_lead_us(clients: Iterable[SendspinClient], *, with_replace_lead: bo
                 else 0,
             )
             + role.get_output_delay_us()
+            for client in clients
+            for role in client.active_roles
+            if role.get_audio_requirements() is not None
+        ),
+        default=0,
+    )
+
+
+def _players_live_lead_us(clients: Iterable[SendspinClient]) -> int:
+    """Return the longest lead ahead of now that the players of a group need live audio."""
+    return max(
+        (
+            max(role.get_min_buffer_us(), MIN_LEAD_FLOOR_US) + role.get_output_delay_us()
             for client in clients
             for role in client.active_roles
             if role.get_audio_requirements() is not None

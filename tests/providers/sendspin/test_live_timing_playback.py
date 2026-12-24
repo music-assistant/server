@@ -24,6 +24,7 @@ from music_assistant.providers.sendspin.announce_overlay import AnnouncementOver
 from music_assistant.providers.sendspin.playback import (
     _START_LOG_COMMITS,
     SendspinPlaybackSession,
+    _players_live_lead_us,
     _TimelineMoveWarnings,
 )
 
@@ -61,6 +62,8 @@ class _FakePushStream:
         self.session: SendspinPlaybackSession
         self.is_stopped = False
         self.committed = asyncio.Event()
+        # the lead the players need, which an auto mode commit is moved to
+        self.players_lead_us = 0
         # how far the clock moves while a commit waits for the buffer to drain
         self.commit_wait_us = 0
         # when set, each commit stays in flight until the event is set
@@ -81,6 +84,8 @@ class _FakePushStream:
         # an explicit start moves the cursor, auto mode continues it
         if play_start_us is not None:
             self._cursor_us = play_start_us
+        elif self.players_lead_us:
+            self._cursor_us = max(self._cursor_us, self._now_us + self.players_lead_us)
         start_us = int(self._cursor_us)
         frames = len(self._pcm) // _FRAME_SIZE
         self._cursor_us += frames * 1e6 / _SAMPLE_RATE
@@ -135,6 +140,7 @@ async def _play(
     untimed_chunks: int = 0,
     media_type: MediaType = MediaType.AUDIO_SOURCE,
     push_stream: _FakePushStream | None = None,
+    clients: list[MagicMock] | None = None,
 ) -> tuple[_FakePushStream, MagicMock]:
     """
     Run one playback session of a live source that provides the given timing.
@@ -142,12 +148,14 @@ async def _play(
     :param untimed_chunks: Chunks committed before the source knows its timing.
     :param media_type: Media type the session plays.
     :param push_stream: Push stream to use, for tests that set it up beforehand.
+    :param clients: The clients of the group, a list the test can change during playback.
     """
     player = MagicMock()
     player.player_id = "leader"
     player.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     player.mass.config.get_raw_player_config_value.return_value = "stereo"
     player.api.group.stop = AsyncMock()
+    player.api.group.clients = clients if clients is not None else []
     # without a rate correction, the timeline is the raw clock the play times are on
     player.mass.timeline_clock = TimelineClock()
     provider = MagicMock(spec=PluginProvider)
@@ -192,6 +200,14 @@ async def _play_chunks(
 
     push_stream, _ = await _play(monkeypatch, timing, _source)
     return push_stream
+
+
+def _client(min_buffer_us: int, output_delay_us: int = 0) -> MagicMock:
+    role = MagicMock()
+    role.get_min_buffer_us.return_value = min_buffer_us
+    role.get_required_lead_time_us.return_value = min_buffer_us
+    role.get_output_delay_us.return_value = output_delay_us
+    return MagicMock(active_roles=[role])
 
 
 def _overlay() -> AnnouncementOverlay:
@@ -247,6 +263,50 @@ async def test_late_audio_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
     push_stream = await _play_chunks(monkeypatch, timing, 2)
 
     assert push_stream.explicit_starts == [_PLAY_US]
+
+
+async def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What one player had the whole group wait for is won back once it left the group."""
+    chunks = 20
+    timing = LiveTiming(_SAMPLE_RATE)
+    for i in range(chunks):
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + i * 100_000_000)
+    clients = [_client(min_buffer_us=1_500_000), _client(min_buffer_us=200_000)]
+    push_stream = _FakePushStream()
+    push_stream.players_lead_us = 1_500_000
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        for i in range(chunks):
+            if i == chunks // 2:
+                await push_stream.wait_for_commits(i)
+                del clients[0]
+                push_stream.players_lead_us = 200_000
+            yield _CHUNK
+            await push_stream.wait_for_commits(min(i, chunks // 2))
+            push_stream._now_us += 100_000
+
+    await _play(monkeypatch, timing, _source, push_stream=push_stream, clients=clients)
+
+    _, start_us, _ = push_stream.commits[5]
+    assert start_us - (_PLAY_US + 500_000) >= 500_000
+    _, start_us, _ = push_stream.commits[-1]
+    assert start_us == pytest.approx(_PLAY_US + (chunks - 1) * 100_000, abs=1_000)
+
+
+@pytest.mark.parametrize(
+    ("players", "lead_us"),
+    [
+        pytest.param([], 0, id="no_players"),
+        pytest.param([(200_000, 0), (1_500_000, 0)], 1_500_000, id="longest_buffer"),
+        pytest.param([(200_000, 100_000), (250_000, 0)], 300_000, id="output_delay"),
+        pytest.param([(0, 100_000)], 150_000, id="least_lead_of_aiosendspin"),
+    ],
+)
+def test_lead_the_players_need_for_live_audio(players: list[tuple[int, int]], lead_us: int) -> None:
+    """The player that needs its audio soonest decides for the group."""
+    assert _players_live_lead_us([_client(*player) for player in players]) == lead_us
 
 
 async def test_flush_clears_the_clients(monkeypatch: pytest.MonkeyPatch) -> None:
