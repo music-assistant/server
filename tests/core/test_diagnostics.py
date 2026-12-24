@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -27,6 +28,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.diagnostics import DiagnosticsController
 from music_assistant.helpers.diagnostics import (
+    LOG_PAUSE_SECONDS,
     LOG_RING_MAXLEN,
     MAX_EXCEPTION_FINGERPRINTS,
     DiagnosticsLogHandler,
@@ -34,6 +36,7 @@ from music_assistant.helpers.diagnostics import (
     get_placeholder,
     install_diagnostics_log_handler,
     sanitize_data,
+    sanitize_log,
     sanitize_text,
 )
 from music_assistant.helpers.json import json_dumps
@@ -252,6 +255,17 @@ if TYPE_CHECKING:
         ),
         ("Item not found: https://a.example/v2/albums/1", [], ["https://a.example/v2/albums/1"]),
         ("Album not found: 1234", [], ["Album not found: 1234"]),
+        # the account a provider signed in with
+        (
+            "Successfully logged in to Qobuz as Alice Example",
+            ["Alice", "Example"],
+            ["Successfully logged in to Qobuz as <account-"],
+        ),
+        ("[soloist] 10:03:01: logged in as 1234567", ["1234567"], ["logged in as <account-"]),
+        ("Connected to Zvuk Music as user 1234567", ["1234567"], ["as user <account-"]),
+        ("QQ Music authenticated for uin 1234567", ["1234567"], ["for uin <account-"]),
+        # the id of a PTP clock is made of a MAC address
+        ("announcing gm=20f83bfffe0903e2 prio1=248", ["20f83b", "0903e2"], ["gm=<mac-", " prio1"]),
         # timestamps and version numbers must survive
         ("at 12:34:56.789 version 1.2.3 happened", [], ["12:34:56.789", "1.2.3"]),
     ],
@@ -395,6 +409,40 @@ def test_sanitize_text_code_paths() -> None:
     raw = 'File "/opt/app/music_assistant/controllers/music.py", line 5'
     assert "/opt/app" not in sanitize_text(raw)
     assert 'File "music_assistant/controllers/music.py", line 5' in sanitize_text(raw)
+
+
+def test_sanitize_log() -> None:
+    """A log is sanitized as a whole, with every record and its time in place."""
+    name, placeholder = "Alices Den", get_placeholder("player", "Alices Den")
+    log = (
+        "the end of an older record of Alices Den\n"
+        f"2026-12-24 10:00:00.001 INFO (MainThread) [music_assistant.{name}] {name} left\n"
+        "2026-12-24 10:00:00.002 ERROR (Thread-5 (run)) [music_assistant] it broke\n"
+        "Traceback (most recent call last):\n"
+        f"RuntimeError: {name} is at 192.168.1.20\n"
+        f"2026-12-24 10:00:00.003 INFO (MainThread) [music_assistant.{name}] {name} left\n"
+    )
+
+    assert sanitize_log(log, PersonalData(names={name: placeholder})) == log.replace(
+        name, placeholder
+    ).replace("192.168.1.20", "<redacted-ip>")
+
+
+def test_sanitize_log_pauses() -> None:
+    """The work on a long log is interrupted by pauses, in which the event loop can run."""
+    log = "".join(
+        f"2026-12-24 10:00:00.001 INFO (MainThread) [music_assistant] message {number}\n"
+        for number in range(3)
+    )
+
+    with (
+        patch("music_assistant.helpers.diagnostics.LOG_WORK_SECONDS", 0),
+        patch("music_assistant.helpers.diagnostics.time.sleep") as sleep,
+    ):
+        assert sanitize_log(log) == log
+
+    assert sleep.call_count >= 3
+    sleep.assert_called_with(LOG_PAUSE_SECONDS)
 
 
 def test_sanitize_data_recurses() -> None:
@@ -618,6 +666,42 @@ async def test_report_holds_no_personal_data(mass: MusicAssistant) -> None:
     assert report["sections"]["failing"] == {"error": f"ValueError: {placeholder}"}
 
 
+async def test_get_log(mass: MusicAssistant, caplog: pytest.LogCaptureFixture) -> None:
+    """
+    Test that the log goes without the names of this install, also those that are gone.
+
+    :param mass: Full Music Assistant test instance.
+    :param caplog: Pytest fixture that captures the log records.
+    """
+    caplog.set_level(logging.INFO, "music_assistant")
+    mass.config.set(f"{CONF_PLAYERS}/known", {"name": "Alices Bedroom"})
+    mass.config.set(f"{CONF_PLAYERS}/gone", {"name": "Bobs Phone"})
+    provider = MockProvider("test_controls")
+    control = PlayerControl(
+        id="switch.amp", provider=provider.instance_id, name="Carols Amp (switch.amp)"
+    )
+    with patch.object(mass, "get_provider", return_value=provider):
+        await mass.players._publish_player(mass.players._create_player("gone"))
+        await mass.players.register_player_control(control)
+        await mass.players.remove("gone")
+    logger = logging.getLogger("music_assistant.test")
+    logger.info("Alices Bedroom and Bobs Phone play, Carols Amp is on")
+    formatter = logging.Formatter(
+        "%(asctime)s.%(msecs)03d %(levelname)s (%(threadName)s) [%(name)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    Path(mass.storage_path, "musicassistant.log").write_text(
+        "".join(f"{formatter.format(record)}\n" for record in caplog.records)
+    )
+
+    log = await mass.diagnostics.get_log()
+
+    names = ("Alices Bedroom", "Bobs Phone", "Carols Amp")
+    alice, bob, carol = (get_placeholder("player", name) for name in names)
+    assert f"{alice} and {bob} play, {carol} is on" in log
+    assert not [name for name in names if name in log]
+
+
 async def _seed_library_track(mass: MusicAssistant) -> None:
     """Add a single library track mapped to one (fake) provider instance."""
 
@@ -756,13 +840,15 @@ async def test_get_recent_exceptions(mass: MusicAssistant) -> None:
     assert latest == exceptions[:1]
 
 
-async def test_get_report_command_admin_only(mass: MusicAssistant) -> None:
+@pytest.mark.parametrize("command", ["diagnostics/get", "diagnostics/get_log"])
+async def test_commands_admin_only(mass: MusicAssistant, command: str) -> None:
     """
-    Test that the diagnostics/get API command is registered with admin-only scope.
+    Test that the diagnostics API commands are registered with admin-only scope.
 
     :param mass: Full Music Assistant test instance.
+    :param command: The API command.
     """
-    handler = mass.command_handlers["diagnostics/get"]
+    handler = mass.command_handlers[command]
     assert handler.required_scope == Scope.SYSTEM_MANAGE
 
 

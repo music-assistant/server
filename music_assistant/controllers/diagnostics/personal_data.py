@@ -20,7 +20,7 @@ from music_assistant.helpers.diagnostics import PersonalData, get_placeholder
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
@@ -113,7 +113,7 @@ ENTITY_ID_PATTERN: Final = re.compile(r"([a-z_]+)\.([a-z0-9_]+)")
 PROVIDER_ACCOUNT_PATTERN: Final = re.compile(r".*\[(.+)\]")
 
 
-async def get_personal_data(mass: MusicAssistant) -> PersonalData:
+async def get_personal_data(mass: MusicAssistant, player_names: Iterable[str] = ()) -> PersonalData:
     """
     Return the names, folders and secrets of this install.
 
@@ -121,6 +121,7 @@ async def get_personal_data(mass: MusicAssistant) -> PersonalData:
     the passwords, tokens and accounts the providers were set up with.
 
     :param mass: The MusicAssistant instance.
+    :param player_names: The names of players that this install may no longer know.
     """
     names: dict[str, str] = {}
     folders: set[str] = set()
@@ -147,7 +148,7 @@ async def get_personal_data(mass: MusicAssistant) -> PersonalData:
         _add_account(names, "user", user.username)
         _add_account(names, "user", user.display_name)
     # the names last, as the name of a player or provider says more than that of an account
-    _add_player_names(mass, names)
+    _add_player_names(mass, names, player_names)
     _add_provider_names(mass, names)
     # an account or player named after a provider is not personal, and logs are full of those
     provider_types = {
@@ -159,13 +160,15 @@ async def get_personal_data(mass: MusicAssistant) -> PersonalData:
     return PersonalData(names, folders, secret_values)
 
 
-def _add_player_names(mass: MusicAssistant, names: dict[str, str]) -> None:
+def _add_player_names(
+    mass: MusicAssistant, names: dict[str, str], other_names: Iterable[str]
+) -> None:
     """Add the names of all players and their devices, also of those that are gone."""
     devices: list[Player | PlayerProtocol] = [
         *mass.players.iter_players(return_unavailable=True, return_disabled=True),
         *mass.players.iter_protocols(),
     ]
-    device_names: list[str | None] = [device.name for device in devices]
+    device_names: list[str | None] = [*(device.name for device in devices), *other_names]
     # a device named after its make or model has no personal name
     models = "\n".join(
         f"{device.device_info.manufacturer} {device.device_info.model}" for device in devices

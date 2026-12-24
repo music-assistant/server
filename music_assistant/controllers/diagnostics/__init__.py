@@ -1,12 +1,13 @@
 """
-Diagnostics controller: on-demand, privacy-safe troubleshooting reports.
+Diagnostics controller: on-demand, privacy-safe troubleshooting reports and logs.
 
 Builds a single report combining the always-on exception/log capture (see
 helpers/diagnostics.py) with system info, an install census and pluggable
 sections contributed by core controllers, providers and external registrants.
 The report is returned on request via the `diagnostics/get` API command. All
 report building happens on request only; every string that ends up in the
-report is sanitized so it can safely be attached to a public GitHub issue.
+report is sanitized so it can safely be attached to a public GitHub issue, and so is
+the log file that the `diagnostics/get_log` API command returns.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import platform
+import re
 import resource
 import shutil
 import sys
@@ -32,6 +34,7 @@ from music_assistant.helpers.diagnostics import (
     REDACTION_NOTICE,
     install_diagnostics_log_handler,
     sanitize_data,
+    sanitize_log,
     sanitize_text,
 )
 from music_assistant.helpers.json import json_dumps, json_loads
@@ -56,6 +59,13 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 10
 # maximum time one section contributor may take before it is dropped from the report
 SECTION_TIMEOUT = 2.0
+
+# the name of a player, or of the entity that controls one, in the log record of its arrival
+_RE_LOGGED_PLAYER_NAME = re.compile(
+    r"\] (?:Player \(type \w+\) added|PlayerControl registered): [^/\r\n]+/"
+    r"([^\r\n]+?)(?: \(\w+\.\w+\))?$",
+    re.MULTILINE,
+)
 
 # core controller attributes on MusicAssistant that may implement get_diagnostics
 CORE_CONTROLLER_ATTRS = (
@@ -143,6 +153,15 @@ class DiagnosticsController(CoreController):
         :param include_log_tail: Include the recent warning/error log excerpt.
         """
         return await self._build_report(include_log_tail=include_log_tail)
+
+    @api_command("diagnostics/get_log", required_scope=Scope.SYSTEM_MANAGE)
+    async def get_log(self) -> str:
+        """Return the (sanitized) content of the current log file."""
+        log = await self.mass.get_application_log()
+        # a player that is gone, such as that of a web browser, only has its name in the log
+        player_names = set(_RE_LOGGED_PLAYER_NAME.findall(log))
+        personal_data = await get_personal_data(self.mass, player_names)
+        return await asyncio.to_thread(sanitize_log, log, personal_data)
 
     async def get_personal_data(self) -> PersonalData:
         """Return the personal data to sanitize a text with before it leaves this server."""
