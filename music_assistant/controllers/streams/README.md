@@ -756,10 +756,10 @@ makes a new one. A buffer of more than two channels has the byte bound of a DSD 
 
 **Output.** FLAC, WAV and raw PCM carry the layout, in the order FL FR FC LFE BL BR, in 7.1
 followed by SL SR. A WAV stream of more than two channels gets the extensible header with the
-speaker mask of the layout, one of one or two channels the plain 44-byte header. PCM that is
-read from a process as it comes is cut in whole frames (`iter_whole_pcm_frames()`), as a pipe
-read can end inside a frame of six or eight channels. An announcement and the audio overlay
-play on the front pair.
+speaker mask of the layout, one of one or two channels the plain 44-byte header. PCM of more
+than two channels that is read from a process as it comes is cut in whole frames
+(`iter_whole_pcm_frames()`), as a pipe read can end inside a frame of six or eight channels. An
+announcement and the audio overlay play on the front pair.
 
 **Analysis** always gets stereo. A buffer of more than two channels is folded per chunk in the
 analysis executor (`fold_pcm_to_stereo()`, the same mix as FFmpeg's fold), once for the

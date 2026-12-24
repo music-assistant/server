@@ -243,20 +243,108 @@ async def test_a_frame_cut_by_a_read_joins_the_next_chunk() -> None:
     assert b"".join(chunks) == audio
 
 
-async def test_a_chunk_of_whole_frames_is_passed_on_as_it_is() -> None:
-    """Nothing is copied while the reads end on a frame, as those of stereo audio do."""
-    stereo = _pcm_format(2)
-    reads = [bytes(8192), bytes(4096)]
+async def test_a_wide_chunk_of_whole_frames_is_passed_on_as_it_is() -> None:
+    """Nothing is copied while the reads end on a frame."""
+    six = _pcm_format(6)
+    reads = [bytes(2400), bytes(4800)]
 
     async def _reads() -> AsyncGenerator[bytes]:
         for read in reads:
             yield read
 
-    chunks = [chunk async for chunk in iter_whole_pcm_frames(_reads(), stereo)]
+    chunks = [chunk async for chunk in iter_whole_pcm_frames(_reads(), six)]
 
     assert len(chunks) == 2
     assert chunks[0] is reads[0]
     assert chunks[1] is reads[1]
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_audio_of_one_or_two_channels_is_read_as_it_comes(channels: int) -> None:
+    """Mono and stereo audio keeps the reads it comes in, wherever they end."""
+
+    async def _reads() -> AsyncGenerator[bytes]:
+        yield bytes(64000)
+
+    reads = _reads()
+
+    assert iter_whole_pcm_frames(reads, _packed_format(channels)) is reads
+
+
+def _packed_format(channels: int) -> AudioFormat:
+    """Return the format of 24 bit PCM, whose frames no read of 64,000 bytes ends on."""
+    return AudioFormat(
+        content_type=ContentType.PCM_S24LE, sample_rate=RATE, bit_depth=24, channels=channels
+    )
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
+    """Return the reads the output of FFmpeg comes in: cut every 64,000 bytes, as a full pipe is."""
+    made: list[bytes] = []
+    read_any = AsyncProcess.iter_any
+
+    async def _iter_any(self: AsyncProcess, _n: int = 0) -> AsyncGenerator[bytes]:
+        output = b"".join([chunk async for chunk in read_any(self)])
+        for start in range(0, len(output), 64000):
+            made.append(output[start : start + 64000])
+            yield made[-1]
+
+    monkeypatch.setattr(AsyncProcess, "iter_any", _iter_any)
+    return made
+
+
+async def _read_from_ffmpeg(site: str, pcm_format: AudioFormat, overlay: Path) -> list[bytes]:
+    """
+    Return the chunks one of the places that read PCM from FFmpeg as it comes delivers.
+
+    :param site: The place: the stream, the overlay mix or the crossfade.
+    :param pcm_format: The format of the audio, in and out.
+    :param overlay: An overlay file.
+    """
+    second = bytes(RATE * 3 * pcm_format.channels)
+    if site == "stream":
+        return [chunk async for chunk in get_ffmpeg_stream(_chunks(second), pcm_format, pcm_format)]
+    if site == "overlay":
+        return [
+            chunk
+            async for chunk in get_ffmpeg_overlay_stream(_chunks(second), str(overlay), pcm_format)
+        ]
+    fade = StandardCrossFade(logging.getLogger(), crossfade_duration=1)
+    fade.build(len(second) * 2, len(second) * 2, pcm_format)
+    return [chunk async for chunk in fade.apply(second * 2, second * 2, pcm_format)]
+
+
+@pytest.mark.parametrize("site", ["stream", "overlay", "crossfade"])
+@pytest.mark.parametrize("channels", [1, 2])
+async def test_mono_and_stereo_pcm_is_delivered_in_the_reads_of_ffmpeg(
+    reads: list[bytes], overlay_files: dict[int, Path], site: str, channels: int
+) -> None:
+    """24 bit mono and stereo audio is handed on in the very reads it came in, cut frames too."""
+    pcm_format = _packed_format(channels)
+
+    chunks = await _read_from_ffmpeg(site, pcm_format, overlay_files[2])
+
+    assert len(reads) > 1
+    assert any(len(read) % (3 * channels) for read in reads)
+    # a crossfade also hands on the audio around its mix, which FFmpeg never held
+    assert all(any(chunk is read for chunk in chunks) for read in reads)
+
+
+@pytest.mark.parametrize("site", ["stream", "overlay", "crossfade"])
+@pytest.mark.parametrize("channels", [6, 8])
+async def test_wide_pcm_is_delivered_in_whole_frames_wherever_a_read_ends(
+    reads: list[bytes], overlay_files: dict[int, Path], site: str, channels: int
+) -> None:
+    """24 bit audio in 5.1 and 7.1 is cut on whole frames where the reads of FFmpeg are not."""
+    pcm_format = _packed_format(channels)
+    frame_size = 3 * channels
+
+    chunks = await _read_from_ffmpeg(site, pcm_format, overlay_files[2])
+
+    assert any(len(read) % frame_size for read in reads)
+    assert all(len(chunk) % frame_size == 0 for chunk in chunks)
+    assert sum(map(len, chunks)) >= sum(map(len, reads))
 
 
 @pytest.mark.parametrize("channels", [6, 8])

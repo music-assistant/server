@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
@@ -565,7 +565,8 @@ async def get_ffmpeg_stream(
     :param output_format: The format to output the audio in.
     :param filter_params: The ffmpeg filters to apply to the audio.
     :param chunk_size: Read the output in chunks of exactly this many bytes (the last one may
-        be shorter); when omitted, as ffmpeg delivers it, PCM in whole frames.
+        be shorter); when omitted, as ffmpeg delivers it, PCM of more than two channels in
+        whole frames.
     :param extra_input_args: Extra ffmpeg arguments for the input.
     :param extra_output_args: Extra ffmpeg arguments for the output.
     :param pass_fds: Descriptors ffmpeg needs to open its input(s).
@@ -597,6 +598,7 @@ async def get_ffmpeg_stream(
         verify_ssl=verify_ssl,
     ) as ffmpeg_proc:
         # read final chunks from stdout
+        iterator: AsyncIterator[bytes]
         if chunk_size:
             iterator = ffmpeg_proc.iter_chunked(chunk_size)
         elif output_format.content_type.is_pcm():
@@ -651,7 +653,7 @@ async def get_ffmpeg_overlay_stream(
         percent (100 = equally loud, max 200).
     :param pcm_format: PCM format of both the main input and the mixed output.
     :param chunk_size: Optional exact chunk size for the yielded audio; when omitted, as
-        ffmpeg delivers it, in whole frames.
+        ffmpeg delivers it, more than two channels in whole frames.
     :param pass_fds: Descriptors ffmpeg needs to open the overlay input.
     :param verify_ssl: Whether the certificate of an https overlay must be verified.
     """
@@ -665,6 +667,7 @@ async def get_ffmpeg_overlay_stream(
         collect_log_history=True,
         pass_fds=pass_fds,
     ) as ffmpeg_proc:
+        iterator: AsyncIterator[bytes]
         if chunk_size:
             iterator = ffmpeg_proc.iter_chunked(chunk_size)
         else:

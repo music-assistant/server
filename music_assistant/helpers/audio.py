@@ -178,29 +178,22 @@ def take_aligned_pcm(pending: bytearray, pcm_format: AudioFormat) -> bytes:
     return aligned
 
 
-async def iter_whole_pcm_frames(
+def iter_whole_pcm_frames(
     chunks: AsyncIterator[bytes], pcm_format: AudioFormat
-) -> AsyncGenerator[bytes]:
+) -> AsyncIterator[bytes]:
     """
-    Yield PCM audio in chunks that each hold whole frames.
+    Return PCM audio of more than two channels in chunks that each hold whole frames.
 
     A frame cut at the end of a chunk is held back and joins the next chunk. A partial
-    frame left at the end of the audio is dropped.
+    frame left at the end of the audio is dropped. Audio of one or two channels is
+    returned as it comes.
 
     :param chunks: The PCM audio, cut at any byte.
     :param pcm_format: Format of that audio.
     """
-    # a pipe read ends at any byte: 8192 bytes hold whole stereo F32 frames (8 bytes),
-    # but end 8 bytes into a six-channel one (24 bytes)
-    frame_size = max(1, (pcm_format.bit_depth // 8) * pcm_format.channels)
-    pending = bytearray()
-    async for chunk in chunks:
-        if not pending and len(chunk) % frame_size == 0:
-            yield chunk
-            continue
-        pending.extend(chunk)
-        if aligned := take_aligned_pcm(pending, pcm_format):
-            yield aligned
+    if pcm_format.channels <= 2:
+        return chunks
+    return _whole_pcm_frames(chunks, pcm_format)
 
 
 async def strip_silence(
@@ -1132,6 +1125,28 @@ async def _relay_to_queue(
         await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
     else:
         await queue.put(None)
+
+
+async def _whole_pcm_frames(
+    chunks: AsyncIterator[bytes], pcm_format: AudioFormat
+) -> AsyncGenerator[bytes]:
+    """
+    Yield PCM audio in chunks that each hold whole frames.
+
+    :param chunks: The PCM audio, cut at any byte.
+    :param pcm_format: Format of that audio.
+    """
+    # a pipe read ends at any byte: 8192 bytes end 8 bytes into a six-channel F32 frame
+    # (24 bytes)
+    frame_size = max(1, (pcm_format.bit_depth // 8) * pcm_format.channels)
+    pending = bytearray()
+    async for chunk in chunks:
+        if not pending and len(chunk) % frame_size == 0:
+            yield chunk
+            continue
+        pending.extend(chunk)
+        if aligned := take_aligned_pcm(pending, pcm_format):
+            yield aligned
 
 
 def _match_float(pattern: re.Pattern[str], text: str) -> float | None:
