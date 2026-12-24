@@ -2159,6 +2159,8 @@ class SendspinPlaybackSession:
                     live_timeline.reset()
                     push_stream.clear()
                     self._history.clear()
+                # one still taking the dropped audio would put the next audio after it
+                await self._restart_join_catchups(list(self._join_catchup))
 
         resolve_live_timing = self._may_have_live_timing(media)
 
@@ -2197,6 +2199,7 @@ class SendspinPlaybackSession:
                                 push_stream.clear()
                                 async with self._state_lock:
                                     self._history.clear()
+                                await self._restart_join_catchups(list(self._join_catchup))
                             clear_task = asyncio.create_task(_clear_on_new_epoch(live_timing))
                             self._attach_task_exception_logger(clear_task, "clear_on_new_epoch")
                     # a member that joined before the start gets its audio in the commits after
@@ -3261,7 +3264,11 @@ class SendspinPlaybackSession:
         async with self._state_lock:
             self._pipeline_config_cache.clear()
         # a member still catching up starts over in the session's current format
-        for player_id in joining:
+        await self._restart_join_catchups(joining)
+
+    async def _restart_join_catchups(self, player_ids: list[str]) -> None:
+        """Start the DSP catch-up of joining members over, from the history there is now."""
+        for player_id in player_ids:
             try:
                 await self._start_join_catchup(player_id)
             except (MusicAssistantError, OSError) as err:

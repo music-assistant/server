@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -25,6 +25,8 @@ from music_assistant.providers.sendspin.live_timeline import MAX_DEVIATION_US
 from music_assistant.providers.sendspin.playback import (
     _START_LOG_COMMITS,
     SendspinPlaybackSession,
+    _JoinCatchupState,
+    _PipelineConfig,
     _players_live_lead_us,
     _TimelineMoveWarnings,
 )
@@ -327,6 +329,71 @@ async def test_flush_clears_the_clients(monkeypatch: pytest.MonkeyPatch) -> None
 
     assert push_stream.explicit_starts == [_PLAY_US]
     assert push_stream.clears == 1
+
+
+@pytest.mark.parametrize("sent", ["audio", "silence"])
+async def test_joining_player_with_dsp_starts_over_with_audio_that_is_dropped(
+    monkeypatch: pytest.MonkeyPatch, sent: str
+) -> None:
+    """A player still joining takes the new audio at its play time, not after what was dropped."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    new_us = _PLAY_US + 50_000
+    processors: list[MagicMock] = []
+
+    def _processor(*_args: object) -> MagicMock:
+        processors.append(
+            MagicMock(
+                start=AsyncMock(),
+                push=AsyncMock(),
+                drain_forever=AsyncMock(),
+                close=AsyncMock(),
+                produced_output_us=0,
+            )
+        )
+        return processors[-1]
+
+    monkeypatch.setattr(
+        "music_assistant.providers.sendspin.playback._BufferedFfmpegProcessor", _processor
+    )
+    joining: list[_JoinCatchupState] = []
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        session = cast("Any", push_stream.session)
+        config = _PipelineConfig(requires_transform=True, filter_params=())
+        session._sync_member_pipeline = AsyncMock(return_value=MagicMock(config=config))
+        session._create_member_ffmpeg = MagicMock()
+        # the player is still catching up all the time
+        session._inject_ready_join_historical = AsyncMock()
+        if sent == "audio":
+            timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+        else:
+            # the server's silence, sent while the source has no play times yet
+            timing.add_silence(0, _CHUNK_FRAMES)
+        yield _CHUNK
+        await push_stream.wait_for_commits(1)
+        await asyncio.sleep(0)
+        session.pending_join_members.add("joining")
+        await session._start_join_catchup("joining")
+        if sent == "audio":
+            timing.new_epoch()
+        timing.add_audio(_CHUNK_FRAMES, new_us * 1000)
+        yield b"\x01" * len(_CHUNK)
+        await push_stream.wait_for_commits(2)
+        async with asyncio.timeout(2):
+            while len(processors) < 2 or not processors[1].push.await_count:
+                await asyncio.sleep(0)
+        joining.append(session._join_catchup["joining"])
+
+    push_stream, _ = await _play(
+        monkeypatch, timing, _source, untimed_chunks=0 if sent == "audio" else 1
+    )
+
+    assert push_stream.clears == 1
+    assert joining[0].first_history_start_us == new_us
+    # nothing of what was dropped
+    assert all(any(call.args[0]) for call in processors[-1].push.await_args_list)
+    # the first catch-up was stopped
+    processors[0].close.assert_awaited_once()
 
 
 async def test_flush_after_the_stream_was_replaced_leaves_it_alone(
