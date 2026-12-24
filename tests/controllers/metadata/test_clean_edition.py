@@ -224,10 +224,18 @@ class _ServiceStub(MusicProvider):
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         """Return the tracks of an album of the service."""
         track_ids, _, _ = self._album(prov_album_id)
-        return [await self.get_track(track_id) for track_id in track_ids]
+        return [self._track(track_id) for track_id in track_ids]
 
     async def get_track(self, prov_track_id: str) -> Track:
         """Return a track of the service."""
+        return self._track(prov_track_id)
+
+    @property
+    def bit_rate(self) -> int:
+        """Return the bit rate, which makes Spotify the preferred copy."""
+        return 320 if self.domain == "spotify" else 128
+
+    def _track(self, prov_track_id: str) -> Track:
         for track_ids, explicit, _ in self.albums.values():
             if prov_track_id in track_ids:
                 number = track_ids.index(prov_track_id) + 1
@@ -247,11 +255,6 @@ class _ServiceStub(MusicProvider):
                     },
                 )
         raise MediaNotFoundError(prov_track_id)
-
-    @property
-    def bit_rate(self) -> int:
-        """Return the bit rate, which makes Spotify the preferred copy."""
-        return 320 if self.domain == "spotify" else 128
 
     def _album(
         self, album_id: str
@@ -476,6 +479,26 @@ async def test_an_explicit_copy_is_kept(rig: _Rig) -> None:
     unlinked = await rig.mass.metadata.unlink_clean_edition(album)
 
     assert {x.item_id for x in unlinked.provider_mappings} == {YTMUSIC_ALBUM, "dz-explicit"}
+
+
+async def test_the_tracks_are_rebuilt_without_asking_for_each(rig: _Rig) -> None:
+    """The tracks take their own copy's data from the tracklist that was already fetched."""
+    album = await rig.add_broken_album()
+    with (
+        patch.object(rig.ytmusic, "get_track", AsyncMock()) as get_track,
+        patch.object(rig.spotify, "get_album", wraps=rig.spotify.get_album) as get_album,
+    ):
+        await rig.mass.metadata.unlink_clean_edition(album)
+
+    get_track.assert_not_awaited()
+    get_album.assert_awaited_once_with(CLEAN.spotify_album)
+    tracks = await rig.mass.music.albums.get_library_album_tracks(album.item_id)
+    assert [track.metadata.explicit for track in tracks] == [True, True]
+    assert sorted(track.track_number for track in tracks) == [1, 2]
+    for track in tracks:
+        assert [(x.item_id, x.in_library) for x in track.provider_mappings] == [
+            (f"yt-{track.track_number}", True)
+        ]
 
 
 async def test_unlinking_twice_changes_nothing_more(rig: _Rig) -> None:

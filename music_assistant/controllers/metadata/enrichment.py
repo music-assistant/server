@@ -142,6 +142,8 @@ class _CleanEditionLink(NamedTuple):
     track_copies: set[tuple[str, str]]
     album_ids: set[tuple[ExternalID, str]]
     track_ids: set[tuple[ExternalID, str]]
+    # the tracks of the album's own copies, by (provider domain, track id)
+    own_tracks: dict[tuple[str, str], Track]
 
 
 class MetadataEnrichmentMixin:
@@ -1337,6 +1339,7 @@ class MetadataEnrichmentMixin:
             )
         ]
         clean_tracks = [track for copy in clean_copies for track in copy.tracks]
+        own_tracks = [track for copy in own_copies for track in copy.tracks]
         track_ids: set[tuple[ExternalID, str]] = set()
         for medium in release.media:
             for track in medium.tracks or ():
@@ -1356,7 +1359,12 @@ class MetadataEnrichmentMixin:
             )
             - own_album_ids,
             track_ids=(normalize_external_ids(track_ids) | _normalized_ids(clean_tracks))
-            - _normalized_ids(track for copy in own_copies for track in copy.tracks),
+            - _normalized_ids(own_tracks),
+            own_tracks={
+                (mapping.provider_domain, mapping.item_id): track
+                for track in own_tracks
+                for mapping in track.provider_mappings
+            },
         )
 
     async def _fetch_album_copy(self, mapping: ProviderMapping) -> _AlbumCopy:
@@ -1382,9 +1390,17 @@ class MetadataEnrichmentMixin:
             }
             # removing a track's only copy would remove the track itself
             if clean_copies != track.provider_mappings:
+                own_track = next(
+                    (
+                        link.own_tracks[key]
+                        for x in track.provider_mappings - clean_copies
+                        if (key := (x.provider_domain, x.item_id)) in link.own_tracks
+                    ),
+                    None,
+                )
                 for mapping in clean_copies:
                     await tracks.remove_provider_mapping(
-                        track.item_id, mapping.provider_instance, mapping.item_id
+                        track.item_id, mapping.provider_instance, mapping.item_id, own_track
                     )
                 await tracks.remove_external_ids(
                     track.item_id, link.track_ids & normalize_external_ids(track.external_ids)
