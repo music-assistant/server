@@ -19,9 +19,10 @@ from music_assistant.constants import (
     STEREO_SOURCES_FRONT_SPEAKERS,
     STEREO_SOURCES_UPMIX,
 )
-from music_assistant.controllers.streams.audio import LiveDspAnswer
+from music_assistant.controllers.streams.audio import LiveDspAnswer, StreamsAudio
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.audio import fold_pcm_to_stereo, resample_pcm_audio
-from music_assistant.helpers.ffmpeg import get_ffmpeg_stereo_source_filter
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stereo_source_filter, get_ffmpeg_stream
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
@@ -30,6 +31,8 @@ from music_assistant.providers.sendspin.playback import (
     _MemberPipeline,
     _PipelineConfig,
 )
+from tests.controllers.streams.test_audio_buffer import _make_mass_for_get_buffer
+from tests.controllers.streams.test_multi_channel_buffer import _details
 from tests.providers.sendspin.test_dsp_channel_alignment import _FifoFFMpeg
 from tests.providers.sendspin.test_per_track_playback import (
     _CHUNK_DURATION_US,
@@ -44,7 +47,7 @@ from tests.providers.sendspin.test_per_track_playback import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator
     from uuid import UUID
 
     from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
@@ -53,6 +56,8 @@ LEADER_ID = "leader"
 MEMBER_ID = "member"
 _CHUNK_FRAMES = _SAMPLE_RATE * _CHUNK_DURATION_US // 1_000_000
 _CHUNKS_PER_ITEM = 3
+# the level of the one channel a station of these tests has a signal on
+STATION_LEVEL = 0.25
 
 
 def _pcm(channels: int) -> AudioFormat:
@@ -63,6 +68,55 @@ def _pcm(channels: int) -> AudioFormat:
         bit_depth=32,
         channels=channels,
     )
+
+
+def station_stereo_mix_level() -> float:
+    """Return the level of a 5.1 or 7.1 station of these tests in its stereo mix."""
+    centre_only = np.zeros((1, 6), dtype="<f4")
+    centre_only[:, 2] = STATION_LEVEL
+    return float(_frames(fold_pcm_to_stereo(centre_only.tobytes(), _pcm(6)), 2)[0, 0])
+
+
+async def station_buffer(
+    leader: Any, source_channels: int
+) -> tuple[AudioBuffer, list[asyncio.Task[None]]]:
+    """
+    Return the buffer the streams controller keeps of a radio station, and the tasks that fill it.
+
+    The station has a signal on one channel only: its centre, or its right one in stereo.
+
+    :param leader: The player whose session pulls the station.
+    :param source_channels: The channel count of the station.
+    """
+    details = _details(source_channels)
+    details.media_type = MediaType.RADIO
+    details.duration = None
+    details.allow_seek = False
+    details.is_realtime = True
+    queue_item = SimpleNamespace(
+        media_type=MediaType.RADIO, queue_id=details.queue_id, streamdetails=details
+    )
+    mass, _start_analysis, tasks = _make_mass_for_get_buffer()
+    mass.players.get_next_play_protocol.return_value = leader
+
+    async def _signal() -> AsyncGenerator[bytes]:
+        frames = np.zeros((details.audio_format.sample_rate, source_channels), dtype="<i2")
+        frames[:, min(2, source_channels - 1)] = round(STATION_LEVEL * 32768)
+        for _ in range(3):
+            yield frames.tobytes()
+
+    mass.streams.audio.get_media_stream = lambda streamdetails, pcm_format, **_: get_ffmpeg_stream(
+        _signal(), streamdetails.audio_format, pcm_format, chunk_size=pcm_format.pcm_sample_size
+    )
+    audio = StreamsAudio(mass)
+    buffer = await AudioBuffer.get_buffer(
+        mass,
+        details,
+        wait_ready=True,
+        reason="test",
+        stream_channels=lambda: audio.queue_item_channel_count(cast("Any", queue_item)),
+    )
+    return buffer, tasks
 
 
 def _output_plan(*filter_params: str) -> SimpleNamespace:
@@ -126,6 +180,10 @@ class _LayoutSession:
         monkeypatch.setattr(playback, "_START_QUEUE_US", start_queue_us)
         monkeypatch.setattr(SendspinPlaybackSession, "_wait_for_buffer_drain", AsyncMock())
         monkeypatch.setattr(session, "_member_layout", layouts.get)
+        # what the player answers the streams controller for these layouts
+        player.pull_channel_count = lambda source_channels: playback.pull_channel_count(
+            set(layouts.values()), player.flow_mode, source_channels
+        )
         session._members.update(layouts.keys() - {LEADER_ID})
         audio = player.mass.streams.audio
         audio.get_stereo_sources.return_value = STEREO_SOURCES_FRONT_SPEAKERS
@@ -327,14 +385,23 @@ async def test_a_live_input_is_opened_in_its_own_layout_for_a_member_that_has_on
 
 
 @pytest.mark.parametrize(
-    ("source_channels", "layouts"),
-    [(2, {LEADER_ID: 6}), (6, {LEADER_ID: 6, MEMBER_ID: None})],
-    ids=["stereo", "5.1"],
+    ("source_channels", "layouts", "pulled"),
+    [
+        (2, {LEADER_ID: 6}, 2),
+        (6, {LEADER_ID: 6}, 6),
+        # no wider than the continuous stream of these members
+        (8, {LEADER_ID: 6}, 6),
+        (6, {LEADER_ID: 6, MEMBER_ID: None}, 2),
+    ],
+    ids=["stereo", "5.1", "7.1", "5.1 with a stereo member"],
 )
 async def test_a_station_on_a_continuous_player_is_pulled_as_an_item(
-    monkeypatch: pytest.MonkeyPatch, source_channels: int, layouts: dict[str, int | None]
+    monkeypatch: pytest.MonkeyPatch,
+    source_channels: int,
+    layouts: dict[str, int | None],
+    pulled: int,
 ) -> None:
-    """A radio station is a stream of its own on a continuous player, pulled in its own width."""
+    """A radio station is a stream of its own on a continuous player, pulled as an item is."""
     rig = _LayoutSession(monkeypatch, {"station": source_channels}, layouts)
     rig.player.flow_mode = True
     rig.media[0].media_type = MediaType.RADIO
@@ -347,8 +414,36 @@ async def test_a_station_on_a_continuous_player_is_pulled_as_an_item(
 
     await asyncio.wait_for(rig.play(), timeout=20)
 
-    assert rig.pulled_channels == [source_channels]
-    assert pulls == [{0: source_channels}]
+    assert rig.pulled_channels == [pulled]
+    assert pulls == [{0: pulled}]
+
+
+async def test_a_5_1_station_on_a_continuous_player_with_a_stereo_member_plays_as_its_stereo_mix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Members with and without a layout hear the stereo mix the streams controller keeps of it."""
+    rig = _LayoutSession(monkeypatch, {"station": 6}, {LEADER_ID: 6, MEMBER_ID: None})
+    rig.player.flow_mode = True
+    rig.player.resolve_output_protocol.return_value = rig.player
+    rig.media[0].media_type = MediaType.RADIO
+    buffer, tasks = await station_buffer(rig.player, 6)
+    rig.player.mass.streams.get_stream = MagicMock(
+        side_effect=lambda _media, pcm_format, *_: buffer.get_stream(pcm_format)
+    )
+
+    try:
+        await asyncio.wait_for(rig.play(), timeout=20)
+    finally:
+        await asyncio.gather(*tasks)
+        await buffer.clear()
+
+    assert rig.pulled_channels == [buffer.pcm_format.channels] == [2]
+    mix = station_stereo_mix_level()
+    stereo = _frames(rig.sent(), 2)
+    np.testing.assert_allclose(stereo[len(stereo) // 2], [mix, mix], atol=0.001)
+    # the member with the layout plays it on its front pair
+    played = _frames(rig.sent(rig.channel_of(LEADER_ID)), 6)
+    np.testing.assert_allclose(played[len(played) // 2], [mix, mix, 0, 0, 0, 0], atol=0.001)
 
 
 async def test_a_member_that_joins_while_a_change_of_format_plays_out_counts_for_the_next_item(

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 from aiosendspin.models import AudioCodec
 from music_assistant_models.enums import MediaType
@@ -25,8 +26,12 @@ from tests.providers.sendspin.test_member_layout import (
 from tests.providers.sendspin.test_multi_channel_session import (
     LEADER_ID,
     MEMBER_ID,
+    STATION_LEVEL,
+    _frames,
     _LayoutSession,
     _pcm,
+    station_buffer,
+    station_stereo_mix_level,
 )
 from tests.providers.sendspin.test_per_track_playback import _T0, _media
 
@@ -320,6 +325,51 @@ async def test_a_stereo_member_that_joins_a_station_on_a_continuous_player_start
 
     assert pulled == source_channels
     assert rig.restarts == 0
+
+
+@pytest.mark.parametrize(
+    ("source_channels", "layouts", "width", "levels"),
+    [
+        (2, {LEADER_ID: 6}, 2, [0, STATION_LEVEL]),
+        (6, {LEADER_ID: 6}, 6, [0, 0, STATION_LEVEL, 0, 0, 0]),
+        # the 5.1 the streams controller keeps of it, which has its centre lower
+        (8, {LEADER_ID: 6}, 6, None),
+        (6, {LEADER_ID: 6, MEMBER_ID: None}, 2, [station_stereo_mix_level()] * 2),
+    ],
+    ids=["stereo", "5.1", "7.1", "5.1 with a stereo member"],
+)
+async def test_a_station_on_a_continuous_player_is_pulled_in_the_channels_of_its_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+    source_channels: int,
+    layouts: dict[str, int | None],
+    width: int,
+    levels: list[float] | None,
+) -> None:
+    """A station is never pulled wider than the streams controller buffers it for the player."""
+    case = _Case([_Item(source_channels, None)], layouts, layouts, restarts=0, continuous=True)
+    rig = _RestartRig(monkeypatch, case)
+    rig.media[0].media_type = MediaType.RADIO
+    await rig.start()
+    buffer, tasks = await station_buffer(rig.leader, source_channels)
+
+    try:
+        pulled = rig.session._item_pull_channels(rig.media[0])
+        audio = b"".join([chunk async for chunk in buffer.get_stream(_pcm(pulled))])
+    finally:
+        await asyncio.gather(*tasks)
+        await buffer.clear()
+    rig.session._item_pulls = {0: pulled}
+
+    assert pulled == buffer.pcm_format.channels == width
+    frames = _frames(audio, pulled)
+    heard = frames[len(frames) // 2]
+    if levels is None:
+        assert 0 < heard[2] < STATION_LEVEL
+        assert not np.delete(heard, 2).any()
+    else:
+        np.testing.assert_allclose(heard, levels, atol=0.001)
+    # a station that plays in the channels it can get asks for no restart
+    assert not rig.session._restart_due()
 
 
 async def test_a_station_on_a_continuous_player_is_compared_as_an_item(

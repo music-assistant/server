@@ -2670,7 +2670,12 @@ class SendspinPlaybackSession:
         """
         if (streamdetails := self._get_item_streamdetails(media)) is None:
             return 2
-        return self._pull_channels_for(streamdetails, plays_as_flow(self.player, media.media_type))
+        pull = self._pull_channels_for(streamdetails, plays_as_flow(self.player, media.media_type))
+        if pull > 2:
+            # never more channels than the streams controller buffers an item in for this
+            # player, which a radio station on a continuous player would have
+            pull = min(pull, self.player.pull_channel_count(None))
+        return pull
 
     def _pull_channels_for(self, streamdetails: StreamDetails, flow_mode: bool) -> int:
         """

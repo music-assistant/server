@@ -1866,7 +1866,7 @@ class SendspinPlayer(SendspinBasePlayer):
                 return channels
         return None
 
-    def pull_channel_count(self, source_channels: int | None) -> int | None:
+    def pull_channel_count(self, source_channels: int | None) -> int:
         """
         Return the channel count the session of this player's group pulls a source in.
 
