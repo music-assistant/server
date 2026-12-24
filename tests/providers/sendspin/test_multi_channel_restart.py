@@ -1,37 +1,42 @@
-"""Tests for when a Sendspin stream starts again because a member takes more channels of it."""
+"""Tests for when a Sendspin stream starts again for the 5.1 or 7.1 layouts of its members."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
+from aiosendspin.models import AudioCodec
 from music_assistant_models.enums import MediaType
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
-from tests.providers.sendspin.test_multi_channel_move import _MovingSession
+from music_assistant.providers.sendspin.player import SendspinPlayer
+from tests.providers.sendspin.test_member_layout import LAYOUT_CLIENT, _member
 from tests.providers.sendspin.test_multi_channel_session import (
     LEADER_ID,
     MEMBER_ID,
     _LayoutSession,
     _pcm,
 )
-from tests.providers.sendspin.test_per_track_playback import _T0, _media, _player
+from tests.providers.sendspin.test_per_track_playback import _T0, _media
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from aiosendspin.server.roles.player.v1 import PlayerV1Role
     from music_assistant_models.media_items.audio_format import AudioFormat
 
     from music_assistant.models.player import PlayerMedia
 
 _ITEM_US = 60_000_000
 OTHER_ID = "other"
+_OUTPUT_CHANNELS = {None: "stereo", 6: "5.1", 8: "7.1"}
 
 
 @dataclass
@@ -48,17 +53,17 @@ class _Case:
     """A change of the members of a playing session, and whether its stream starts again."""
 
     items: list[_Item]
+    # per member the channel count of its layout, None for stereo
     before: dict[str, int | None]
     after: dict[str, int | None]
     restarts: int
     # the item that is heard, of those the session opened
     heard: int = 0
     continuous: bool = False
-    extra: dict[str, Any] = field(default_factory=dict)
 
 
 class _RestartRig:
-    """A playing session whose members change, with every play_media its player gets counted."""
+    """A playing session of real players whose members change, with every restart it asks for."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, case: _Case) -> None:
         """
@@ -67,18 +72,23 @@ class _RestartRig:
         :param case: The items it opened and the layouts of its members.
         """
         self.case = case
-        self.layouts = dict(case.before)
-        player = self.player = _player()
-        player.protocol_id = LEADER_ID
-        player.flow_mode = case.continuous
-        player.player = SimpleNamespace(player_id="leader-player")
-        player.provider.is_silent_client.return_value = False
-        self._set_clients()
-        session = self.session = SendspinPlaybackSession(player)
-        monkeypatch.setattr(session, "_member_layout", lambda player_id: self.layouts[player_id])
-        monkeypatch.setattr(session, "add_member", AsyncMock())
-        monkeypatch.setattr(session, "remove_member", AsyncMock())
-        session._members = set(case.before) - {LEADER_ID}
+        monkeypatch.setattr(
+            SendspinPlayer,
+            "playback_method",
+            PlaybackMethod.CONTINUOUS if case.continuous else PlaybackMethod.PLAYER_QUEUE,
+        )
+        self.players: dict[str, SendspinPlayer] = {}
+        self.roles: dict[str, PlayerV1Role] = {}
+        for player_id, layout in (case.after | case.before).items():
+            player, role = _member(LAYOUT_CLIENT, _OUTPUT_CHANNELS[layout], player_id=player_id)
+            cast("Any", player.provider).get_protocol = self.players.get
+            self.players[player_id], self.roles[player_id] = player, role
+        leader = self.leader = self.players[LEADER_ID]
+        leader._player = cast("Any", SimpleNamespace(player_id="leader-player"))
+        assert leader.playback_session is not None
+        session = self.session = leader.playback_session
+        # joining a stream is not what these tests look at
+        monkeypatch.setattr(session, "_start_join_catchup", AsyncMock())
         self.media = [_media(f"item-{index}") for index in range(len(case.items))]
         channels = {
             media.queue_item_id: item.source_channels
@@ -104,17 +114,49 @@ class _RestartRig:
         session.playback_task = cast("Any", object())
         # the timers the session sets, by their id
         self.timers: dict[str, tuple[float, Any, tuple[Any, ...]]] = {}
-        player.mass.call_later = self._call_later
-        self.play_media = 0
+        mass = cast("Any", leader.mass)
+        mass.call_later = self._call_later
+        self.restarts = 0
         self.locked = False
-        player.mass.players.get_group_and_player_lock = self._lock
-        player.mass.players.on_player_dsp_change = self._restart
+        mass.players.get_group_and_player_lock = self._lock
+        mass.players.on_player_dsp_change = self._restart
 
-    async def change_members(self) -> None:
-        """Let the members become those after the change, as the group of the leader reports."""
-        self.layouts = dict(self.case.after)
-        self._set_clients()
-        await self.session.sync_members(set(self.case.after) - {LEADER_ID})
+    async def start(self) -> None:
+        """Let the session send the members before the change audio, as a start of it does."""
+        self._set_group(self.case.before)
+        for player_id in self.case.before:
+            await self.players[player_id]._apply_preferred_format()
+        self.session._members = set(self.case.before) - {LEADER_ID}
+        self.session._playback_running = True
+
+    async def change_members(self, members: dict[str, int | None] | None = None) -> None:
+        """
+        Let the group of the leader get other members, as its group tells the session.
+
+        :param members: The members of the group, those after the change of the case for None.
+        """
+        members = self.case.after if members is None else members
+        self._set_group(members)
+        await self.session.sync_members(set(members) - {LEADER_ID})
+
+    async def set_layout(self, player_id: str, layout: int | None) -> None:
+        """
+        Save another output channels setting for a player.
+
+        :param player_id: The player.
+        :param layout: The channel count of its new layout, None for stereo.
+        """
+        player = self.players[player_id]
+        cast("Any", player.mass.streams.audio).get_output_channels.return_value = _OUTPUT_CHANNELS[
+            layout
+        ]
+        await player._apply_preferred_format()
+
+    def sent_format(self, player_id: str) -> tuple[int, AudioCodec | None]:
+        """Return the channel count and the codec of the format a player is set to."""
+        role = self.roles[player_id]
+        assert role.preferred_format is not None
+        return role.preferred_format.channels, role.preferred_codec
 
     async def run_timers(self) -> None:
         """Let the time of every timer pass."""
@@ -122,12 +164,15 @@ class _RestartRig:
         for _, callback, args in timers.values():
             await callback(*args)
 
-    def _set_clients(self) -> None:
-        self.player.api.group.clients = [
-            SimpleNamespace(client_id=client_id) for client_id in self.layouts
-        ]
+    def _set_group(self, members: dict[str, int | None]) -> None:
+        clients = [self.players[player_id].api for player_id in members]
+        for player_id, player in self.players.items():
+            cast("Any", player.api.group).clients = (
+                clients if player_id in members else [player.api]
+            )
 
     def _call_later(self, delay: float, callback: Any, *args: Any, task_id: str) -> None:
+        assert task_id == f"sendspin_layout_{LEADER_ID}"
         self.timers[task_id] = (delay, callback, args)
 
     @asynccontextmanager
@@ -140,11 +185,17 @@ class _RestartRig:
     async def _restart(self, player_id: str, *, after_group_change: bool) -> None:
         # the players controller starts the queue of a playing player again
         assert (player_id, after_group_change, self.locked) == ("leader-player", True, True)
-        self.play_media += 1
+        self.restarts += 1
 
 
 _STEREO: dict[str, int | None] = {LEADER_ID: None}
 _CASES = {
+    "a stereo member joins a stereo item": _Case(
+        [_Item(2, 2)], _STEREO, {LEADER_ID: None, MEMBER_ID: None}, restarts=0
+    ),
+    "a stereo member joins a 5.1 item of a stereo group": _Case(
+        [_Item(6, 2)], _STEREO, {LEADER_ID: None, MEMBER_ID: None}, restarts=0
+    ),
     "a 5.1 member joins a stereo item": _Case(
         [_Item(2, 2)], _STEREO, {LEADER_ID: None, MEMBER_ID: 6}, restarts=0
     ),
@@ -209,17 +260,25 @@ _CASES = {
 
 
 @pytest.mark.parametrize("case", _CASES.values(), ids=_CASES.keys())
-async def test_the_stream_starts_again_only_for_audio_pulled_too_narrow(
+async def test_a_change_of_members_starts_the_stream_again_only_for_audio_pulled_too_narrow(
     monkeypatch: pytest.MonkeyPatch, case: _Case
 ) -> None:
     """A change of members starts the stream again once, and only where the table says so."""
     rig = _RestartRig(monkeypatch, case)
+    await rig.start()
 
     await rig.change_members()
-    assert [delay for delay, _, _ in rig.timers.values()] == [1.0] * case.restarts
+
+    assert rig.session._members == set(case.after) - {LEADER_ID}
+    # a look is taken after a join, in a group with a layout
+    joined = set(case.after) - set(case.before)
+    looks = bool(joined) and any(layout is not None for layout in case.after.values())
+    assert [delay for delay, _, _ in rig.timers.values()] == (
+        [playback._RESTART_CHECK_DELAY_S] if looks else []
+    )
     await rig.run_timers()
 
-    assert rig.play_media == case.restarts
+    assert rig.restarts == case.restarts
     assert not rig.timers
 
 
@@ -229,27 +288,27 @@ async def test_members_that_join_and_leave_in_a_moment_are_one_restart(
     """A member that joins, leaves and joins again within the wait starts the stream once."""
     case = _CASES["a 5.1 member joins a 5.1 item that plays as its stereo mix"]
     rig = _RestartRig(monkeypatch, case)
+    await rig.start()
 
     await rig.change_members()
-    rig.layouts = dict(case.before)
-    await rig.session.sync_members(set())
+    await rig.change_members(case.before)
     await rig.change_members()
     await rig.run_timers()
 
-    assert rig.play_media == 1
+    assert rig.restarts == 1
 
 
 async def test_a_member_that_left_again_starts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """The stream plays on when the member that took more channels is gone once the wait is over."""
     case = _CASES["a 5.1 member joins a 5.1 item that plays as its stereo mix"]
     rig = _RestartRig(monkeypatch, case)
+    await rig.start()
 
     await rig.change_members()
-    rig.layouts = dict(case.before)
-    rig._set_clients()
+    await rig.change_members(case.before)
     await rig.run_timers()
 
-    assert rig.play_media == 0
+    assert rig.restarts == 0
 
 
 async def test_a_playback_that_was_replaced_meanwhile_is_left_alone(
@@ -258,24 +317,113 @@ async def test_a_playback_that_was_replaced_meanwhile_is_left_alone(
     """A stream that started after the check is pulled for its members, and not started again."""
     case = _CASES["a 5.1 member joins a 5.1 item that plays as its stereo mix"]
     rig = _RestartRig(monkeypatch, case)
+    await rig.start()
 
     await rig.change_members()
     # a seek or the next track started another playback, which found the same items to open
     rig.session.playback_task = cast("Any", object())
     await rig.run_timers()
 
-    assert rig.play_media == 0
+    assert rig.restarts == 0
 
 
 async def test_a_session_that_does_not_play_checks_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """A member that joins a session without a stream sets no timer."""
     case = _CASES["a 5.1 member joins a 5.1 item that plays as its stereo mix"]
     rig = _RestartRig(monkeypatch, case)
-    rig.session._push_stream = None
+    await rig.start()
+    rig.session._playback_running = False
 
     await rig.change_members()
 
     assert not rig.timers
+
+
+_LAYOUT_CHANGES = pytest.mark.parametrize(
+    ("before", "after", "source_channels", "pulled"),
+    [
+        (6, None, 6, 6),
+        (6, None, 2, 2),
+        (6, 8, 6, 6),
+        (None, 6, 2, 2),
+        (None, 6, 6, 2),
+    ],
+    ids=[
+        "5.1 to stereo in a 5.1 item",
+        "5.1 to stereo in a stereo item",
+        "5.1 to 7.1",
+        "stereo to 5.1 in a stereo item",
+        "stereo to 5.1 in a 5.1 item that plays as its stereo mix",
+    ],
+)
+
+
+@_LAYOUT_CHANGES
+@pytest.mark.parametrize("player_id", [LEADER_ID, MEMBER_ID])
+async def test_a_member_whose_layout_changes_while_it_plays_starts_the_stream_again_once(
+    monkeypatch: pytest.MonkeyPatch,
+    before: int | None,
+    after: int | None,
+    source_channels: int,
+    pulled: int,
+    player_id: str,
+) -> None:
+    """Another layout for a member that plays is one restart, with its format untouched till then."""
+    members = {LEADER_ID: None, MEMBER_ID: None} | {player_id: before}
+    rig = _RestartRig(monkeypatch, _Case([_Item(source_channels, pulled)], members, members, 0))
+    await rig.start()
+    sent_format = rig.sent_format(player_id)
+
+    await rig.set_layout(player_id, after)
+    # a second save within the wait
+    await rig.set_layout(player_id, after)
+
+    assert rig.sent_format(player_id) == sent_format
+    assert rig.session._member_layout(player_id) == before
+    assert rig.restarts == 0
+    assert [delay for delay, _, _ in rig.timers.values()] == [playback._RESTART_CHECK_DELAY_S]
+    await rig.run_timers()
+
+    assert rig.restarts == 1
+    assert rig.sent_format(player_id) == sent_format
+    assert not rig.timers
+
+
+@_LAYOUT_CHANGES
+async def test_a_layout_that_changed_before_the_playback_was_replaced_starts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    before: int | None,
+    after: int | None,
+    source_channels: int,
+    pulled: int,
+) -> None:
+    """The start that follows a saved setting has the new layout, so the check finds nothing."""
+    members = {LEADER_ID: None, MEMBER_ID: before}
+    rig = _RestartRig(monkeypatch, _Case([_Item(source_channels, pulled)], members, members, 0))
+    await rig.start()
+
+    await rig.set_layout(MEMBER_ID, after)
+    # the players controller started the queue again for the saved setting
+    rig.session.playback_task = cast("Any", object())
+    await rig.run_timers()
+
+    assert rig.restarts == 0
+
+
+async def test_a_layout_that_was_set_back_within_the_wait_starts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member that has the layout of its stream again when the look is taken plays on."""
+    members: dict[str, int | None] = {LEADER_ID: None, MEMBER_ID: 6}
+    rig = _RestartRig(monkeypatch, _Case([_Item(6, 6)], members, members, 0))
+    await rig.start()
+
+    await rig.set_layout(MEMBER_ID, None)
+    await rig.set_layout(MEMBER_ID, 6)
+    await rig.run_timers()
+
+    assert rig.restarts == 0
+    assert rig.sent_format(MEMBER_ID) == (6, AudioCodec.FLAC)
 
 
 async def test_a_session_records_the_channels_each_item_is_pulled_in(
@@ -347,30 +495,3 @@ async def test_a_source_that_is_not_pulled_from_a_queue_keeps_no_pull(
 
     assert rig.sent() == rig.source("item-1", 2)
     assert pulls == [{}]
-
-
-async def test_a_player_that_gets_a_layout_starts_a_stream_pulled_too_narrow_again(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A member set to 5.1 during a 5.1 item that plays as its stereo mix is checked as a join."""
-    rig = _MovingSession(
-        monkeypatch,
-        {"item-1": 6, "item-2": 6},
-        {LEADER_ID: None, MEMBER_ID: None},
-        moved=MEMBER_ID,
-        new_layout=6,
-    )
-    call_later = cast("MagicMock", rig.player.mass.call_later)
-
-    await asyncio.wait_for(rig.play(), timeout=20)
-
-    assert rig.left_to_session is True
-    # the first item was pulled in stereo, the next one in 5.1 for the member
-    assert rig.pulled_channels == [2, 6]
-    checks = [
-        call
-        for call in call_later.call_args_list
-        if call.kwargs.get("task_id") == f"sendspin_pull_{LEADER_ID}"
-    ]
-    assert len(checks) == 1
-    assert checks[0].args[0] == playback._PULL_CHECK_DELAY_S

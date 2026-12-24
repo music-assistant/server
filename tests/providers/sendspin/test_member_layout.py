@@ -15,6 +15,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackMethod
 from music_assistant.models.player_protocol import PlayableFormat, playable_formats_for
+from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.providers.sendspin.test_playback_quality import ALL_CODECS
@@ -255,25 +256,27 @@ def test_a_silent_client_has_no_say_in_what_is_pulled(monkeypatch: pytest.Monkey
         (("7.1", "display", "7.1"), True, 2),
     ],
 )
-def test_a_session_pulls_an_item_as_its_group_pulls_a_source_of_those_channels(
+async def test_a_session_pulls_an_item_as_its_group_pulls_a_source_of_those_channels(
     monkeypatch: pytest.MonkeyPatch,
     member_layouts: tuple[str, ...],
     continuous: bool,
     source_channels: int,
 ) -> None:
-    """The session asks each item in the channel count the hook of its leader gives the core."""
+    """A session that starts asks each item in the channel count its leader gives the core."""
     if continuous:
         monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.CONTINUOUS)
-    leader = _group(
-        *(
-            _member(
-                ALL_CODECS if layout == "display" else LAYOUT_CLIENT,
-                "stereo" if layout == "display" else layout,
-                player_id=f"{layout}-{index}",
-            )[0]
-            for index, layout in enumerate(member_layouts)
-        )
-    )
+    members = [
+        _member(
+            ALL_CODECS if layout == "display" else LAYOUT_CLIENT,
+            "stereo" if layout == "display" else layout,
+            player_id=f"{layout}-{index}",
+        )[0]
+        for index, layout in enumerate(member_layouts)
+    ]
+    leader = _group(*members)
+    for member in members:
+        # as a start does for every member
+        await member._apply_preferred_format()
     provider = cast("MagicMock", leader.provider)
     provider.is_silent_client.side_effect = lambda client_id: client_id.startswith("display")
     session = SendspinPlaybackSession(leader)
@@ -292,6 +295,7 @@ def test_a_session_pulls_an_item_without_stream_details_in_stereo(
 ) -> None:
     """An item the queue holds no stream details of is asked in stereo."""
     leader = _group(_member(LAYOUT_CLIENT, "5.1")[0])
+    leader.streamed_layout = 6
     session = SendspinPlaybackSession(leader)
     monkeypatch.setattr(session, "_get_item_streamdetails", lambda _media: None)
 
@@ -337,49 +341,136 @@ async def test_a_format_the_client_asks_for_does_not_replace_its_layout() -> Non
     assert role.preferred_format.channels == player.layout_channel_count() == 6
 
 
-@pytest.mark.parametrize(
-    ("output_channels", "playback_quality", "channels", "codec"),
+@pytest.mark.parametrize("requested", [OPUS_48K, FLAC_48K])
+@pytest.mark.parametrize("formats", [SIX_FIRST, [OPUS_48K, _flac(6), FLAC_48K]])
+async def test_a_format_the_client_asks_for_while_it_plays_leaves_its_layout_and_the_pull(
+    formats: list[SupportedAudioFormat], requested: SupportedAudioFormat
+) -> None:
+    """A codec the client asks for itself changes neither its layout nor what its group pulls."""
+    player, role = _member(formats, "5.1")
+    _group(player)
+    await player._apply_preferred_format()
+    # the role tells its player, as it does for a client that is connected
+    role.emit_client_event = lambda event: player.event_cb(player.api, event)  # type: ignore[method-assign]
+    cast("Any", player.api.group).has_active_stream = True
+
+    role.on_client_state(ClientStatePayload(player=PlayerStatePayload(format=requested)))
+
+    assert player.layout_channel_count() == player.streamed_layout == 6
+    assert player.pull_channel_count(6) == 6
+    assert role.preferred_format is not None
+    assert (role.preferred_format.channels, role.preferred_codec) == (6, AudioCodec.FLAC)
+
+
+def _plays(leader: SendspinPlayer, *members: SendspinPlayer) -> SendspinPlaybackSession:
+    """Let the session of a leader send it and its members audio, and return that session."""
+    session = leader.playback_session
+    assert session is not None
+    session._playback_running = True
+    session._members.update(member.protocol_id for member in members)
+    return session
+
+
+_LAYOUT_CHANGES = pytest.mark.parametrize(
+    ("before", "output_channels", "playback_quality", "kept", "at_next_start"),
     [
-        ("stereo", None, 2, AudioCodec.FLAC),
-        ("7.1", None, 8, AudioCodec.FLAC),
+        ("5.1", "stereo", None, (6, AudioCodec.FLAC), (2, AudioCodec.FLAC)),
+        ("5.1", "7.1", None, (6, AudioCodec.FLAC), (8, AudioCodec.FLAC)),
         # Opus has no layout, so the client goes on in stereo
-        ("5.1", "compressed", 2, AudioCodec.OPUS),
+        ("5.1", "5.1", "compressed", (6, AudioCodec.FLAC), (2, AudioCodec.OPUS)),
+        ("stereo", "5.1", None, (2, AudioCodec.FLAC), (6, AudioCodec.FLAC)),
     ],
-    ids=["to stereo", "to 7.1", "to Opus"],
+    ids=["to stereo", "to 7.1", "to Opus", "to 5.1"],
 )
-@pytest.mark.parametrize("plays", [True, False])
-async def test_a_client_whose_layout_changes_has_its_format_set_by_the_session_that_plays_it(
+
+
+@_LAYOUT_CHANGES
+@pytest.mark.parametrize("is_leader", [True, False])
+async def test_a_client_that_is_sent_audio_keeps_its_layout_until_its_stream_starts_again(
+    before: str,
     output_channels: str,
     playback_quality: str | None,
-    channels: int,
-    codec: AudioCodec,
-    plays: bool,
+    kept: tuple[int, AudioCodec],
+    at_next_start: tuple[int, AudioCodec],
+    is_leader: bool,
 ) -> None:
-    """The format of a client that gets another layout waits for the session of its group."""
-    leader, _ = _member(LAYOUT_CLIENT, player_id="client-1")
-    player, role = _member(LAYOUT_CLIENT, "5.1")
+    """A change of layout leaves the format of a client that plays, and asks for a restart."""
+    other, _ = _member(LAYOUT_CLIENT, player_id="client-1")
+    player, role = _member(LAYOUT_CLIENT, before)
     await player._apply_preferred_format()
-    _group(leader, player)
-    moves: list[tuple[str, Any]] = []
-
-    def _move_member(player_id: str, set_format: Any) -> bool:
-        moves.append((player_id, set_format))
-        return plays
-
-    cast("Any", leader.playback_session).move_member = _move_member
-    cast("Any", player.playback_session).move_member = MagicMock(side_effect=AssertionError)
+    leader = _group(*((player, other) if is_leader else (other, player)))
+    session = _plays(leader, other if is_leader else player)
+    streamed_layout = player.streamed_layout
+    call_later = cast("MagicMock", leader.mass.call_later)
 
     cast("Any", player.mass.streams.audio).get_output_channels.return_value = output_channels
     if playback_quality is not None:
         _set_playback_quality(player, playback_quality)
     await player._apply_preferred_format()
 
-    [(player_id, set_format)] = moves
-    assert player_id == player.protocol_id
     assert role.preferred_format is not None
-    assert role.preferred_format.channels == (6 if plays else channels)
-    set_format()
-    assert (role.preferred_format.channels, role.preferred_codec) == (channels, codec)
+    assert (role.preferred_format.channels, role.preferred_codec) == kept
+    assert player.streamed_layout == session._member_layout(player.protocol_id) == streamed_layout
+    assert player.layout_channel_count() != streamed_layout
+    call_later.assert_called_once_with(
+        playback._RESTART_CHECK_DELAY_S,
+        session._restart_when_due,
+        session.playback_task,
+        task_id=f"sendspin_layout_{leader.protocol_id}",
+    )
+
+    # the start that follows sets the formats of the members before it sends them audio
+    session._playback_running = False
+    await player._apply_preferred_format()
+
+    assert (role.preferred_format.channels, role.preferred_codec) == at_next_start
+    assert player.streamed_layout == player.layout_channel_count()
+    call_later.assert_called_once()
+
+
+@_LAYOUT_CHANGES
+async def test_a_client_that_is_sent_no_audio_gets_another_layout_at_once(
+    before: str,
+    output_channels: str,
+    playback_quality: str | None,
+    kept: tuple[int, AudioCodec],
+    at_next_start: tuple[int, AudioCodec],
+) -> None:
+    """Without a stream to keep, a change of layout sets the format of the client."""
+    leader, _ = _member(LAYOUT_CLIENT, player_id="client-1")
+    player, role = _member(LAYOUT_CLIENT, before)
+    await player._apply_preferred_format()
+    _group(leader, player)
+    # the session of the group plays, to its leader only
+    _plays(leader)
+    assert role.preferred_format is not None
+    assert (role.preferred_format.channels, role.preferred_codec) == kept
+
+    cast("Any", player.mass.streams.audio).get_output_channels.return_value = output_channels
+    if playback_quality is not None:
+        _set_playback_quality(player, playback_quality)
+    await player._apply_preferred_format()
+
+    assert (role.preferred_format.channels, role.preferred_codec) == at_next_start
+    assert player.streamed_layout == player.layout_channel_count()
+    cast("MagicMock", leader.mass.call_later).assert_not_called()
+
+
+async def test_a_change_that_keeps_the_layout_sets_the_format_of_a_client_that_plays() -> None:
+    """Another codec or sample rate in the same layout is set while the client is sent audio."""
+    formats = [*LAYOUT_CLIENT, SupportedAudioFormat(AudioCodec.PCM, 6, 48000, 16)]
+    player, role = _member(formats, "5.1")
+    await player._apply_preferred_format()
+    _plays(_group(player))
+
+    _set_playback_quality(player, "lossless_uncompressed")
+    player._session_sample_rate = 48000
+    await player._apply_preferred_format()
+
+    assert role.preferred_format is not None
+    assert (role.preferred_format.channels, role.preferred_codec) == (6, AudioCodec.PCM)
+    assert player.streamed_layout == 6
+    cast("MagicMock", player.mass.call_later).assert_not_called()
 
 
 async def test_a_client_whose_layout_stays_does_not_ask_the_session(

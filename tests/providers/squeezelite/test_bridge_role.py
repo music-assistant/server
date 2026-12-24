@@ -133,12 +133,11 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
         config.get(key, default)
     )
     player._session_sample_rate = None
-    player._streamed_layout = None
+    player.streamed_layout = None
     player._player_role = SendspinPlayer._player_role.fget(player)  # type: ignore[attr-defined]
     for method in (
         "follow_session_sample_rate",
         "_apply_preferred_format",
-        "_set_preferred_format",
         "layout_channel_count",
         "_session_format",
         "_stream_formats",

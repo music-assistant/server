@@ -1492,8 +1492,9 @@ class SendspinPlayer(SendspinBasePlayer):
     _stop_taking_volume_reports: Callable[[], None] | None = None
     # sample rate the Sendspin format follows, set by the item the session sends
     _session_sample_rate: int | None = None
-    # the 5.1 or 7.1 layout of the format last set on the client, None for none
-    _streamed_layout: int | None = None
+    # the 5.1 or 7.1 layout the server gave the client, None for none: the layout its audio
+    # is made in while a session sends it audio
+    streamed_layout: int | None = None
     # bit depth a lossless output of that session has, None when it has no first item: a
     # bridge reads it
     session_bit_depth: int | None = None
@@ -1842,26 +1843,28 @@ class SendspinPlayer(SendspinBasePlayer):
 
     def layout_channel_count(self) -> int | None:
         """
-        Return the channel count of the 5.1 or 7.1 layout this client is streamed in, or None.
+        Return the channel count of the 5.1 or 7.1 layout this client gets at a start, or None.
 
-        That is the layout its output channels setting asks for, when the client lists it in
-        the codec it is streamed in. A speaker of a multi-channel player has no layout.
+        That is the layout its output channels setting asks for, when the client lists it: in
+        the codec of its playback quality setting when that is set, else in any codec. A
+        format the client asks for itself has no say in it. A speaker of a multi-channel
+        player has no layout. A client that is sent audio keeps the layout it has
+        (`streamed_layout`) until its stream starts again.
         """
         player_role = self._player_role
-        if player_role is None or not any(
-            fmt.channels in MULTI_CHANNEL_LAYOUTS
-            for fmt in player_role.get_supported_formats() or []
-        ):
+        formats = (player_role.get_supported_formats() or []) if player_role is not None else []
+        if not any(fmt.channels in MULTI_CHANNEL_LAYOUTS for fmt in formats):
             return None
         provider = cast("SendspinProvider", self.provider)
         if provider.speaker_output(self.protocol_id)[0] != self.protocol_id:
             return None
-        if not (formats := self._codec_formats(player_role)):
-            return None
-        channels = self.mass.streams.audio.requested_channel_count(
-            self, _content_type(formats[0].codec)
-        )
-        return channels if channels in MULTI_CHANNEL_LAYOUTS else None
+        codecs = list(dict.fromkeys(_content_type(fmt.codec) for fmt in formats))
+        level = self.mass.config.get_protocol_value(self.protocol_id, CONF_PLAYBACK_QUALITY)
+        audio = self.mass.streams.audio
+        for codec in [c for c in codecs if PlaybackQuality.from_codec(c) == level] or codecs:
+            if (channels := audio.requested_channel_count(self, codec)) in MULTI_CHANNEL_LAYOUTS:
+                return channels
+        return None
 
     def pull_channel_count(self, source_channels: int | None) -> int | None:
         """
@@ -2908,36 +2911,36 @@ class SendspinPlayer(SendspinBasePlayer):
 
     async def _apply_preferred_format(self) -> None:
         """Set the client's format for the playback quality setting and the session sample rate."""
-        if (
-            # a session that sends this client audio in another layout sets the format itself
-            self.layout_channel_count() != self._streamed_layout
-            and (players := self.session_players())
-            and players[0].playback_session.move_member(
-                self.protocol_id, self._set_preferred_format
-            )
-        ):
-            return
-        self._set_preferred_format()
-
-    def _set_preferred_format(self) -> None:
-        """Set the client's format, as `_apply_preferred_format` does without a session."""
         player_role = self._player_role
         if player_role is None:
             return
-        self._streamed_layout = None
-        if (channels := self.layout_channel_count()) is not None and (
+        layout = self.layout_channel_count()
+        if layout != self.streamed_layout:
+            if (session := self._streaming_session()) is None:
+                self.streamed_layout = layout
+            else:
+                # a stream keeps the layout of a member until it starts again, which it is
+                # asked to
+                layout = self.streamed_layout
+                session.check_restart_later()
+        if layout is not None and (
             # never left to the client: a format it asks for itself must not replace the
             # layout its audio is made in
             layout_format := self._played_session_format(
-                player_role, self._session_sample_rate, channels
+                player_role, self._session_sample_rate, layout
             )
         ):
-            self._streamed_layout = channels
             player_role.set_preferred_format(*layout_format)
             return
         player_role.set_preferred_format(
             *self._session_format(player_role, self._session_sample_rate)
         )
+
+    def _streaming_session(self) -> SendspinPlaybackSession | None:
+        """Return the session that sends this client audio at this moment, None for none."""
+        players = self.session_players()
+        session = players[0].playback_session if players else None
+        return session if session is not None and session.streams(self.protocol_id) else None
 
     def _played_session_format(
         self,
