@@ -385,11 +385,15 @@ def _hourly_host() -> dict[str, Any]:
                     "OPTIONAL": {
                         "section": "Weather",
                         "chance": 1.0,
-                        "guards": {"max_per_60min": 1},
+                        "guards": {"min_gap_minutes": 60},
                     }
                 },
                 {
-                    "OPTIONAL": {"section": "News", "chance": 1.0, "guards": {"max_per_60min": 1}},
+                    "OPTIONAL": {
+                        "section": "News",
+                        "chance": 1.0,
+                        "guards": {"min_gap_minutes": 60},
+                    },
                 },
             ],
         }
@@ -1817,7 +1821,7 @@ async def test_a_probed_duration_behind_the_play_head_moves_no_break(
 
 
 async def test_hourly_host_speaks_again_after_a_clear_and_refill(tmp_path: Path) -> None:
-    """A max_per_60min guard must not keep muting the DJ off the old queue's high-water mark."""
+    """A min_gap_minutes guard must not keep muting the DJ off the old queue's high-water mark."""
     old_items = [_track(index) for index in range(24)]
     dummy = _make_replan_dj(
         tmp_path, list(old_items), current_index=19, index_in_buffer=19, host=_hourly_host()
@@ -2652,7 +2656,7 @@ def _news_dj(tmp_path: Path, items: list[FakeQueueItem], **kwargs: Any) -> Repla
     host = _hourly_host()
     host["section_ids"] = ["News", "Smoother"]
     host["section_order"][0]["flow"] = [
-        {"OPTIONAL": {"section": "News", "chance": 1.0, "guards": {"max_per_60min": 1}}}
+        {"OPTIONAL": {"section": "News", "chance": 1.0, "guards": {"min_gap_minutes": 60}}}
     ]
     dummy = _make_replan_dj(tmp_path, items, host=host, **kwargs)
     for section in _hourly_sections():
@@ -2920,6 +2924,81 @@ async def test_restored_news_keeps_its_hour_after_the_queue_is_replaced(
     await dj._replan_queue("queue-1")
 
     assert queues._items == fresh
+
+
+def _two_hourly_news_dj(tmp_path: Path, items: list[FakeQueueItem], **kwargs: Any) -> ReplanQueueDJ:
+    """Build a replan harness whose host airs the news at most once every 120 minutes."""
+    dummy = _news_dj(tmp_path, items, **kwargs)
+    host = next(iter(dummy._hosts.values()))
+    host["section_order"][0]["flow"][0]["OPTIONAL"]["guards"] = {"min_gap_minutes": 120}
+    return dummy
+
+
+async def test_a_two_hour_gap_holds_after_the_aired_clip_left_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """News that aired 90 minutes ago waits out its 120 minutes in a queue that replaced it."""
+    now = 10_000_000.0
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now - 90 * 60))
+    old = [FakeQueueItem(f"Old {index}", duration=240) for index in range(3)]
+    clip = _aired_news_clip(old[1].queue_item_id, aired_at=0.0)
+    dummy = _two_hourly_news_dj(
+        tmp_path, [old[0], clip, *old[1:]], current_index=1, index_in_buffer=1
+    )
+    queues = dummy.player_queues
+    queues._queue.current_item = clip
+    queues._queue.state = PlaybackState.PLAYING
+    await dummy._on_dj_queue_event(MassEvent(EventType.QUEUE_UPDATED, "queue-1"))
+    await asyncio.gather(*dummy.mass.tasks)
+    assert clip.extra_attributes[ATTR_AIRED_AT] == now - 90 * 60
+
+    # a new queue replaces the old one: track k starts 4 * k minutes from now
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now))
+    fresh = [FakeQueueItem(f"Song {index}", duration=240) for index in range(16)]
+    queues._items = list(fresh)
+    queues._queue.current_index = 0
+    queues._queue.index_in_buffer = 0
+    queues._queue.current_item = fresh[0]
+    await dummy._replan_queue("queue-1")
+
+    announced = [
+        item.extra_attributes[ATTR_GAP_NEXT_ID]
+        for item in queues._items
+        if item.extra_attributes.get(ATTR_QUEUE_DJ)
+    ]
+    # 32 minutes from now is the first gap more than 120 minutes after the news aired
+    assert announced == [fresh[8].queue_item_id]
+
+
+async def test_a_two_hour_gap_holds_after_a_restart_and_the_clip_left_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restored airing older than an hour still holds a 120 minute gap once its clip is gone."""
+    now = 10_000_000.0
+    monkeypatch.setattr(queue_dj, "time", SimpleNamespace(time=lambda: now))
+    old = [FakeQueueItem(f"Old {index}", duration=240) for index in range(5)]
+    news = _aired_news_clip(old[1].queue_item_id, aired_at=now - 90 * 60)
+    dj = _two_hourly_news_dj(tmp_path, [old[0], news, *old[1:]], current_index=2, index_in_buffer=2)
+    queues = dj.player_queues
+    queue = queues._queue
+    queue.state = PlaybackState.PLAYING
+    queue.current_item = old[1]
+    await dj._replan_queue("queue-1")
+    assert queues._items == [old[0], news, *old[1:]]
+
+    # track k of the new queue starts 4 * k minutes from now
+    fresh = [FakeQueueItem(f"Song {index}", duration=240) for index in range(16)]
+    queues._items = list(fresh)
+    queue.current_index = queue.index_in_buffer = 0
+    queue.current_item = fresh[0]
+    await dj._replan_queue("queue-1")
+
+    announced = [
+        item.extra_attributes[ATTR_GAP_NEXT_ID]
+        for item in queues._items
+        if item.extra_attributes.get(ATTR_QUEUE_DJ)
+    ]
+    assert announced == [fresh[8].queue_item_id]
 
 
 async def test_a_long_shows_outro_goes_before_a_song_appended_during_playback(

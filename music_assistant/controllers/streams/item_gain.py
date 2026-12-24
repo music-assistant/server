@@ -3,10 +3,10 @@ The volume normalization gain of an item played with Automatic normalization.
 
 An item without a loudness value of its own starts at one gain, chosen from the best estimate
 before its first sample. It may get one slow correction while it plays, on audio that no
-reader has had yet. The gain is a function of the position in the item, so every stream of
-the item (a seek, a resume, a second reader, the fade into it and its own audio after the
-fade) gets the same gain at the same position. The gain lives as long as the stream details
-of the item.
+reader has had yet; the tracks of an album play at one gain without corrections. The gain is a
+function of the position in the item, so every stream of the item (a seek, a resume, a second
+reader, the fade into it and its own audio after the fade) gets the same gain at the same
+position. The gain lives as long as the stream details of the item.
 """
 
 from __future__ import annotations
@@ -55,13 +55,15 @@ class GainCorrection:
 class ItemGain:
     """The volume normalization gain of an item, as a function of the position in it."""
 
-    def __init__(self, start_gain: float) -> None:
+    def __init__(self, start_gain: float, target_loudness: float | None = None) -> None:
         """
         Initialize the gain of an item.
 
         :param start_gain: Gain in dB from the first sample of the item.
+        :param target_loudness: The target loudness in LUFS the gain was chosen for.
         """
         self.start_gain = start_gain
+        self.target_loudness = target_loudness
         self.correction: GainCorrection | None = None
         # the one correction is installed
         self.corrected = False
@@ -230,7 +232,7 @@ class ItemGains:
         """
         key = id(streamdetails)
         if (gain := self._gains.get(key)) is None:
-            gain = self._gains[key] = ItemGain(start_gain)
+            gain = self._gains[key] = ItemGain(start_gain, streamdetails.target_loudness)
             weakref.finalize(streamdetails, self._gains.pop, key, None)
         return gain
 

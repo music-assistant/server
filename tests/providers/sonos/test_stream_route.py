@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.enums import ContentType, MediaType, PlayerType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.streamdetails import StreamDetails
@@ -23,6 +23,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.models.player import Player
 from music_assistant.models.player_protocol import Delivery
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_cloud_queue import (
@@ -162,6 +163,23 @@ def _set_queue(player: SonosPlayer, *media_types: MediaType) -> None:
         return _media(types[queue_item.queue_item_id], queue_item.queue_item_id)
 
     queues.player_media_from_queue_item = _player_media
+
+
+def _media_of_load(player: SonosPlayer, load: str) -> PlayerMedia:
+    """Return the media of a load of the given kind, with what the speaker needs to play it."""
+    if load == "a live source it plays":
+        return _live_source_media()
+    if load == "the stream of its universal group":
+        _join_group(player)
+        return _group_stream_media()
+    if load == "an announcement":
+        cast("MagicMock", player.mass).streams.get_announcement_duration = AsyncMock(return_value=3)
+        return PlayerMedia(uri=f"{BASE_URL}/announcement/x.flac", media_type=MediaType.ANNOUNCEMENT)
+    if load == "a radio station of the queue":
+        return _media(MediaType.RADIO)
+    if load == "a live source of the queue":
+        return _media(MediaType.AUDIO_SOURCE)
+    return _media(MediaType.TRACK)
 
 
 @pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE])
@@ -631,3 +649,85 @@ async def test_an_episode_that_is_up_next_is_told_as_an_mp3_file_before_its_sour
     assert window.items[1].uri.endswith(f"/pos/1/{player.protocol_id}.mp3")
     assert item["track"]["contentType"] == "audio/mpeg"
     assert item.get("policies") == {"canSeek": True}
+
+
+@pytest.mark.parametrize("quality", ["compressed", "lossless_compressed", "lossless_uncompressed"])
+@pytest.mark.parametrize(
+    ("load", "queue_player", "renderer"),
+    [
+        ("a track of the queue", "its own", QUEUE_ID),
+        ("the queue in flow mode", "its own", QUEUE_ID),
+        ("a radio station of the queue", "its own", QUEUE_ID),
+        ("a live source of the queue", "its own", QUEUE_ID),
+        ("a track of the queue", "a group", QUEUE_ID),
+        ("the queue in flow mode", "a group", QUEUE_ID),
+        ("a track of the queue", "another player", "sonos_player"),
+        ("the queue in flow mode", "another player", "sonos_player"),
+        ("a radio station of the queue", "another player", "sonos_player"),
+        ("a live source of the queue", "another player", "sonos_player"),
+        ("a live source it plays", None, "sonos_player"),
+        ("the stream of its universal group", None, "sonos_player"),
+        ("an announcement", None, None),
+    ],
+)
+async def test_the_items_of_a_cloud_load_are_asked_for_under_the_queue_and_else_the_speaker(
+    monkeypatch: pytest.MonkeyPatch,
+    quality: str,
+    load: str,
+    queue_player: str | None,
+    renderer: str | None,
+) -> None:
+    """
+    Test what a cloud load serves names the queue only for the speaker's own queue or a group's.
+
+    An item of any other player's queue, as a member's queue its group plays through this
+    speaker, names the speaker, and so does what is no queue item. The route probe and a stream
+    over the stream url name the speaker in every case. A queue is read under the path with the
+    speaker's tag, whoever it belongs to.
+    """
+    player, group = _make_speaker(
+        monkeypatch,
+        quality,
+        flow_mode=load == "the queue in flow mode",
+        live_source_quality=quality,
+        radio_quality=quality,
+    )
+    if queue_player is not None:
+        bound = MagicMock(
+            spec=Player,
+            type=PlayerType.GROUP if queue_player == "a group" else PlayerType.PLAYER,
+            active_output_protocol=None,
+        )
+        if queue_player == "its own":
+            player._player = bound
+            bound.own_protocol = player
+        cast("MagicMock", player.mass).players.get_player.side_effect = {QUEUE_ID: bound}.get
+    media = _media_of_load(player, load)
+    streams = cast("MagicMock", player.mass).streams
+    resolve = streams.resolve_stream_url
+    renderers: list[str] = []
+
+    async def _resolve(renderer_id: str, *args: Any, **kwargs: Any) -> str:
+        renderers.append(renderer_id)
+        return cast("str", await resolve(renderer_id, *args, **kwargs))
+
+    streams.resolve_stream_url = _resolve
+
+    await player.play_media(media)
+    if group.play_cloud_queue.await_count:
+        await player.build_cloud_queue_window(None)
+        cloud_queue_url = group.play_cloud_queue.await_args.args[0]
+        assert cloud_queue_url == (
+            f"{BASE_URL}/sonos_queue/{QUEUE_ID}/{player.cloud_queue_path_tag}/v2.3/"
+            if queue_player is not None
+            else f"{BASE_URL}/sonos_queue/sonos_player/v2.3/"
+        )
+
+    if renderer is None:
+        assert renderers == []
+    else:
+        probe, *served = renderers
+        assert probe == player.protocol_id
+        assert set(served) == {
+            renderer if group.play_cloud_queue.await_count else player.protocol_id
+        }

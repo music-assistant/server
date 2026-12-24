@@ -197,6 +197,9 @@ class AirPlayPlayer(PlayerProtocol):
         self._rejoin_group_id: str | None = None
         # set when the device announces itself on the network
         self._announced = asyncio.Event()
+        # the streaming mode in which the device did not answer the PTP clock of its last stream,
+        # so it played silence; None when it answered
+        self.ptp_clock_stalled_mode: str | None = None
         # Set (static) player attributes
         self._attr_name = display_name
         self._attr_available = True
@@ -671,6 +674,7 @@ class AirPlayPlayer(PlayerProtocol):
                 hidden=len(mode_options) < 2,
                 category="protocol_generic",
                 advanced=True,
+                requires_reload=True,
             )
         )
 
@@ -744,8 +748,18 @@ class AirPlayPlayer(PlayerProtocol):
     async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
         """Return the problems the troubleshooter offers for a player playing through AirPlay."""
         problems = [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        if len(self.streaming_mode_options) > 1 and any(
+            # the speakers of a set play with the streaming mode of their set
+            endpoint.ptp_clock_stalled_mode == endpoint.streaming_mode
+            for endpoint in self.endpoints
+        ):
+            # no buffer helps a speaker that does not follow the clock; which other streaming
+            # mode works depends on the device, so the user picks it
+            problems.append(
+                TroubleshootProblem("ptp_clock_stalled", settings={CONF_STREAMING_MODE: None})
+            )
         # the buffer depth applies to the AirPlay 2 route only
-        if (
+        elif (
             self.protocol == StreamingProtocol.AIRPLAY2
             and (deeper_depth := self._deeper_buffer_depth) is not None
         ):
@@ -1035,6 +1049,11 @@ class AirPlayPlayer(PlayerProtocol):
                             await session.remove_client(
                                 endpoint, reason="leader removed from group"
                             )
+                        # the members that play on got no play command for this session,
+                        # so they take its media from the session itself
+                        for member_id in remaining_members:
+                            if member := self.provider.get_protocol(member_id):
+                                member._attr_current_media = session.media
                     elif stream_session:
                         # The whole group is being removed, tear the session down
                         await stream_session.stop()

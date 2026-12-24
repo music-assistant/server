@@ -98,7 +98,7 @@ class PlayerProvider(Provider):
         raise NotImplementedError
 
     async def create_multi_channel_player(
-        self, name: str, speakers: dict[str, SpeakerChannel]
+        self, name: str, speakers: dict[str, tuple[SpeakerChannel, ...]]
     ) -> Player:
         """
         Combine speakers into one new multi-channel player.
@@ -106,22 +106,22 @@ class PlayerProvider(Provider):
         Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
 
         :param name: Name of the new player.
-        :param speakers: The channel each speaker plays, by the id of this provider's
-            protocol of that speaker.
+        :param speakers: The channels each speaker plays, in the order of its stream, by the id
+            of this provider's protocol of that speaker.
         """
         raise NotImplementedError
 
     async def add_multi_channel_speaker(
-        self, protocol_id: str, speaker: str, channel: SpeakerChannel
+        self, protocol_id: str, speaker: str, channels: tuple[SpeakerChannel, ...]
     ) -> None:
         """
-        Add a speaker to a multi-channel player of this provider, on a channel of its own.
+        Add a speaker to a multi-channel player of this provider, on channels of its own.
 
         Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
 
         :param protocol_id: Id of this provider's protocol of the multi-channel player.
         :param speaker: Id of this provider's protocol of the speaker.
-        :param channel: The channel the speaker plays.
+        :param channels: The channels the speaker plays, in the order of its stream.
         """
         raise NotImplementedError
 

@@ -18,10 +18,26 @@ from music_assistant.controllers.streams.smart_fades.planner.candidates import (
     EchoOutGenerator,
     FilterOutGenerator,
 )
+from music_assistant.controllers.streams.smart_fades.planner.context import (
+    SEGUE_MAX_SECONDS,
+    SegueFacts,
+)
 from music_assistant.models.audio_analysis import AudioAnalysisData
 
 if TYPE_CHECKING:
     import pytest
+
+
+def segue_facts(tail: float, head: float = 0.0, *, snapped: bool = False) -> SegueFacts:
+    """Build quiet windows with no gap between measured and grid-aligned edges."""
+    return SegueFacts(
+        measured_tail=tail,
+        measured_head=head,
+        quiet_tail=tail,
+        quiet_head=head,
+        snapped_out=snapped,
+        overlap=min(tail + head, SEGUE_MAX_SECONDS),
+    )
 
 
 def build_test_candidate(  # noqa: PLR0913

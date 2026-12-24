@@ -14,6 +14,16 @@ COMMAND_REFRESH_DELAYS = (1, 5)
 FILE_START_CHECK_INTERVAL = 0.2
 FILE_START_CHECK_TIMEOUT = 5
 
+# the names Linn's UPnP stack (ohNet) gives the playback state variables. Seek mode and volume stay
+# out on purpose: a Linn seeks relative to its position and lists 2147483647 as its maximum volume
+OHNET_STATE_VARIABLES = {
+    "A_ARG_TYPE_GetTransportInfo_CurrentTransportState": "TransportState",
+    "A_ARG_TYPE_GetPositionInfo_TrackDuration": "CurrentTrackDuration",
+    "A_ARG_TYPE_GetPositionInfo_TrackMetaData": "CurrentTrackMetaData",
+    "A_ARG_TYPE_GetPositionInfo_TrackURI": "CurrentTrackURI",
+    "A_ARG_TYPE_GetPositionInfo_RelTime": "RelativeTimePosition",
+}
+
 PLAYER_CONFIG_ENTRIES = [
     create_sample_rates_config_entry(max_sample_rate=192000, max_bit_depth=24),
     # Replace Pause with Stop for legacy audiophile gear that does not support pause on unseekable streams (e.g., radio or chunked HTTP).

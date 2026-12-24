@@ -24,19 +24,21 @@ from music_assistant.constants import (
     DB_TABLE_AUDIOBOOK_ARTISTS,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
-    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_TRACKS,
 )
 from music_assistant.controllers.statistics.base import (
+    OPEN_END_TIMESTAMP,
     _StatisticsBase,
     validate_statistics_limit,
 )
 from music_assistant.controllers.statistics.queries import (
+    LISTENED_ITEMS_CTE,
     LISTENING_EVENTS_QUERY,
-    NORMALIZED_ITEMS_CTE,
     PLAY_EVENTS_QUERY,
     PLAY_HISTORY_EVENT_TYPE_SQL,
+    PLAY_HISTORY_EVENT_TYPES,
+    PLAY_SECONDS,
     TRACK_ARTISTS_CTE,
     TRACK_HISTORY_CTE,
 )
@@ -91,7 +93,11 @@ class TimeSeriesMixin(_StatisticsBase):
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
         return await self._get_time_series(
-            PLAY_EVENTS_QUERY, {"user_ids": user_ids}, period, granularity, timezone
+            PLAY_EVENTS_QUERY,
+            {"user_ids": user_ids, "media_types": PLAY_HISTORY_EVENT_TYPES},
+            period,
+            granularity,
+            timezone,
         )
 
     @api_command("statistics/listening_time_over_time", required_scope=Scope.LIBRARY_READ)
@@ -151,50 +157,9 @@ class TimeSeriesMixin(_StatisticsBase):
             return []
 
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
-
-        if timezone != "UTC":
-            buckets: dict[tuple[int, int], int] = {}
-            async for local_time, count in self._iter_local_totals(
-                PLAY_EVENTS_QUERY,
-                {"user_ids": user_ids, "cutoff_timestamp": cutoff_timestamp},
-                timezone,
-            ):
-                bucket = (local_time.weekday(), local_time.hour)
-                buckets[bucket] = buckets.get(bucket, 0) + count
-            return [
-                HeatmapPoint(hour=hour, weekday=weekday, value=count)
-                for (weekday, hour), count in sorted(buckets.items())
-            ]
-
-        query = f"""
-            SELECT
-                bucket % 24 AS hour,
-                (bucket / 24 + 3) % 7 AS weekday,
-                SUM(play_count) AS play_count
-            FROM (
-                SELECT CAST(timestamp AS INTEGER) / 3600 AS bucket,
-                    COUNT(*) AS play_count
-                FROM {DB_TABLE_PLAY_HISTORY}
-                WHERE userid IN :user_ids
-                    AND timestamp >= :cutoff_timestamp
-                    AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
-                GROUP BY bucket
-            )
-            GROUP BY hour, weekday
-            ORDER BY weekday, hour
-        """
-
-        params = {
-            "user_ids": user_ids,
-            "cutoff_timestamp": cutoff_timestamp,
-        }
-
-        rows = await self.mass.music.database.get_rows_from_query(query, params)
-
-        return [
-            HeatmapPoint(hour=row["hour"], weekday=row["weekday"], value=row["play_count"])
-            for row in rows
-        ]
+        return await self._get_listening_activity(
+            user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, timezone
+        )
 
     @api_command("statistics/listening_time", required_scope=Scope.LIBRARY_READ)
     async def get_listening_time(
@@ -209,13 +174,12 @@ class TimeSeriesMixin(_StatisticsBase):
         """
         Sum the listening time per artist, genre, audiobook, podcast, author or narrator.
 
-        Artist and genre time is estimated from the stored durations of completed plays
-        resolvable to library tracks; plays without a library mapping or known duration are
-        omitted, and genre grouping also requires library genre mappings. Audiobook, podcast,
-        author and narrator time is the measured wall-clock playback through Music Assistant
-        (an episode counts for its podcast); author and narrator time only counts audiobooks
-        in the library. All but genre results carry the item in `item`, so same-named ones
-        stay separate; genre results have no `item`.
+        Artist and genre time is the length of the tracks of completed plays; plays of a track
+        without a known length are omitted, and genre grouping only covers library tracks with
+        a genre. Audiobook, podcast, author and narrator time is the measured wall-clock
+        playback through Music Assistant (an episode counts for its podcast); author and
+        narrator time only counts audiobooks in the library. All but genre results carry the
+        item in `item`, so same-named ones stay separate; genre results have no `item`.
 
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
         :param group_by: Group by 'artist', 'genre', 'audiobook', 'podcast', 'author' or
@@ -243,6 +207,7 @@ class TimeSeriesMixin(_StatisticsBase):
             "user_ids": user_ids,
             "media_type": media_type.value,
             "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": OPEN_END_TIMESTAMP,
         }
 
         if group_by == "artist":
@@ -254,11 +219,10 @@ class TimeSeriesMixin(_StatisticsBase):
                         track_artists.provider AS artist_provider,
                         track_artists.name AS name,
                         track_artists.image AS image,
-                        tracks.duration as duration
+                        {PLAY_SECONDS.format(plays="track_artists")} AS duration
                     FROM track_artists
-                    INNER JOIN {DB_TABLE_TRACKS} as tracks
+                    LEFT JOIN {DB_TABLE_TRACKS} AS tracks
                         ON tracks.item_id = track_artists.track_id
-                    WHERE tracks.duration > 0
                 )
                 SELECT
                     artist_item_id AS item_id,
@@ -273,40 +237,36 @@ class TimeSeriesMixin(_StatisticsBase):
             """
         elif group_by in ("audiobook", "podcast"):
             query = f"""
-                WITH {
-                NORMALIZED_ITEMS_CTE.format(table=DB_TABLE_LISTENING_SESSIONS, total="SUM(seconds)")
-            }
+                WITH {LISTENED_ITEMS_CTE}
                 SELECT
                     item_id,
                     provider,
                     media_type,
                     MAX(name) AS name,
                     MAX(image) AS image,
-                    SUM(total) AS total_seconds
-                FROM normalized_items
+                    SUM(total_seconds) AS total_seconds
+                FROM listened_items
                 GROUP BY item_id, provider, media_type
                 ORDER BY total_seconds DESC, provider, item_id
             """
         elif group_by in ("author", "narrator"):
             params["artist_type"] = ArtistType(group_by).value
             query = f"""
-                WITH {
-                NORMALIZED_ITEMS_CTE.format(table=DB_TABLE_LISTENING_SESSIONS, total="SUM(seconds)")
-            }
+                WITH {LISTENED_ITEMS_CTE}
                 SELECT
                     CAST(artists.item_id AS TEXT) AS item_id,
                     'library' AS provider,
                     '{MediaType.ARTIST.value}' AS media_type,
                     artists.name AS name,
                     json_extract(artists.metadata, '$.images[0]') AS image,
-                    SUM(normalized_items.total) AS total_seconds
-                FROM normalized_items
+                    SUM(listened_items.total_seconds) AS total_seconds
+                FROM listened_items
                 INNER JOIN {DB_TABLE_AUDIOBOOK_ARTISTS} AS audiobook_artists
-                    ON audiobook_artists.audiobook_id = CAST(normalized_items.item_id AS INTEGER)
+                    ON audiobook_artists.audiobook_id = CAST(listened_items.item_id AS INTEGER)
                 INNER JOIN {DB_TABLE_ARTISTS} AS artists
                     ON artists.item_id = audiobook_artists.artist_id
                     AND artists.artist_type = :artist_type
-                WHERE normalized_items.provider = 'library'
+                WHERE listened_items.provider = 'library'
                 GROUP BY artists.item_id
                 ORDER BY total_seconds DESC, artists.item_id
             """
@@ -382,7 +342,11 @@ class TimeSeriesMixin(_StatisticsBase):
             raise InvalidDataError("granularity must be hour, day, week, or month")
         date_format = TIME_SERIES_DATE_FORMATS[granularity]
         zone = get_timezone(timezone)
-        params = {**params, "cutoff_timestamp": cutoff_timestamp}
+        params = {
+            **params,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": OPEN_END_TIMESTAMP,
+        }
         buckets: dict[str, int] = {}
         if timezone != "UTC":
             async for local_time, total in self._iter_local_totals(events_query, params, timezone):
@@ -424,6 +388,72 @@ class TimeSeriesMixin(_StatisticsBase):
             TimeSeriesPoint(timestamp=bucket, value=buckets.get(bucket, 0))
             for bucket in _iter_bucket_keys(first_bucket, last_bucket, granularity, zone)
         ]
+
+    async def _get_listening_activity(
+        self, user_ids: list[str], cutoff_timestamp: float, end_timestamp: float, timezone: str
+    ) -> list[HeatmapPoint]:
+        """Return the plays per local hour and weekday of the given users in [cutoff, end)."""
+        if timezone != "UTC":
+            buckets: dict[tuple[int, int], int] = {}
+            async for local_time, count in self._iter_local_play_counts(
+                user_ids, cutoff_timestamp, end_timestamp, timezone
+            ):
+                bucket = (local_time.weekday(), local_time.hour)
+                buckets[bucket] = buckets.get(bucket, 0) + count
+            return [
+                HeatmapPoint(hour=hour, weekday=weekday, value=count)
+                for (weekday, hour), count in sorted(buckets.items())
+            ]
+
+        query = f"""
+            SELECT
+                bucket % 24 AS hour,
+                (bucket / 24 + 3) % 7 AS weekday,
+                SUM(play_count) AS play_count
+            FROM (
+                SELECT CAST(timestamp AS INTEGER) / 3600 AS bucket,
+                    COUNT(*) AS play_count
+                FROM {DB_TABLE_PLAY_HISTORY}
+                WHERE userid IN :user_ids
+                    AND timestamp >= :cutoff_timestamp
+                    AND timestamp < :end_timestamp
+                    AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
+                GROUP BY bucket
+            )
+            GROUP BY hour, weekday
+            ORDER BY weekday, hour
+        """
+
+        params = {
+            "user_ids": user_ids,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": end_timestamp,
+        }
+
+        rows = await self.mass.music.database.get_rows_from_query(query, params)
+
+        return [
+            HeatmapPoint(hour=row["hour"], weekday=row["weekday"], value=row["play_count"])
+            for row in rows
+        ]
+
+    async def _iter_local_play_counts(
+        self,
+        user_ids: list[str],
+        cutoff_timestamp: float,
+        end_timestamp: float,
+        timezone: str,
+        media_types: tuple[str, ...] = PLAY_HISTORY_EVENT_TYPES,
+    ) -> AsyncGenerator[tuple[datetime, int]]:
+        """Yield completed play counts of the given media types with their local event time."""
+        params = {
+            "user_ids": user_ids,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": end_timestamp,
+            "media_types": media_types,
+        }
+        async for local_time, count in self._iter_local_totals(PLAY_EVENTS_QUERY, params, timezone):
+            yield local_time, count
 
     async def _iter_local_totals(
         self, events_query: str, params: dict[str, Any], timezone: str

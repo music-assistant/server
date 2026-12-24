@@ -170,6 +170,10 @@ _WIRE_SOURCE_MEDIA_TYPES: Final = frozenset(
 # how many times play_index will try to load an item before giving up
 _MAX_LOAD_ATTEMPTS: Final = 5
 
+# how many items after the current one are tried for the next playable item; loading and
+# looking up the next item share it, so a lookup always finds the item a load settled on
+_NEXT_ITEM_LOOKAHEAD: Final = 10
+
 # the listing whose order an album or playlist plays in
 _PLAYBACK_LISTINGS: Final[dict[MediaType, ListingType]] = {
     MediaType.ALBUM: ListingType.ALBUM_TRACKS,
@@ -334,6 +338,8 @@ class PlayerQueuesController(
         self._unsaved_queue_ids: set[str] = set()
         # one move of a player's stored queue to its queue id at a time, by player id
         self._adoption_locks: dict[str, asyncio.Lock] = {}
+        # the queues that follow no report of any player for now (see changing_hands)
+        self._queues_changing_hands: set[str] = set()
         # stateful helper services (own per-queue state + lifecycle), constructed with self
         self._autoplay = Autoplay(self)
         self._smart_shuffle = SmartShuffle(self)
@@ -1758,6 +1764,44 @@ class PlayerQueuesController(
 
     # Interaction with the players controller
 
+    @contextmanager
+    def changing_hands(self, *queue_ids: str) -> Iterator[None]:
+        """
+        Let queues follow no report of any player while their players hand them over.
+
+        Also for a player that plays something else than its queue meanwhile, such as a room
+        correction test signal. At the end of the block, or once it starts playback of its own,
+        each queue follows the player it belongs to then.
+
+        :param queue_ids: The queues that change players, or whose player plays something else.
+        """
+        self._queues_changing_hands.update(queue_ids)
+        try:
+            yield
+        finally:
+            self._queues_changing_hands.difference_update(queue_ids)
+            for queue_id in queue_ids:
+                player = self.mass.players.get_player(self.player_id_for(queue_id))
+                if player is not None:
+                    self.on_player_update(player, {})
+
+    def move_playing_queue(self, source_queue_id: str, target_queue_id: str) -> None:
+        """
+        Move a playing queue to the player of another queue, which already plays its music.
+
+        For a player that takes the playback session of the source's player over. The target
+        player holds the source's queue, which plays on as it played; the source player holds
+        the target's queue, emptied and idle. Each player keeps its queue settings, name and
+        overlay. A sleep timer that waits for a point in the moved queue is cleared, on the queue
+        and on the source player. Checks no permissions. Call it within `changing_hands` of both
+        queues, so neither follows a player report until the session plays on the target.
+
+        :param source_queue_id: The queue that plays.
+        :param target_queue_id: The queue of the player that plays the music on.
+        """
+        self._clear_sleep_timer(source_queue_id)
+        self._swap_queues(source_queue_id, target_queue_id, None)
+
     async def on_player_register(self, player: Player) -> None:
         """
         Register PlayerQueue for given player/queue id.
@@ -1832,6 +1876,8 @@ class PlayerQueuesController(
         :param changed_values: Not used.
         """
         queue_id = self.queue_id_for(player.player_id)
+        if queue_id in self._queues_changing_hands:
+            return
         if (queue := self.get(queue_id)) is None:
             # race condition
             return
@@ -1919,6 +1965,8 @@ class PlayerQueuesController(
     def on_player_elapsed_time_corrected(self, player: Player) -> None:
         """Correct the queue's timing base if the player's real elapsed_time diverged."""
         queue_id = self.queue_id_for(player.player_id)
+        if queue_id in self._queues_changing_hands:
+            return
         if (queue := self.get(queue_id)) is None:
             return
         if player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
@@ -2095,8 +2143,8 @@ class PlayerQueuesController(
             queue_item = self.get_item(queue_id, next_index)
             if queue_item is None:
                 raise QueueEmpty("No more tracks left in the queue.")
-            if idx >= 10:
-                # we only allow 10 retries to prevent infinite loops
+            if idx >= _NEXT_ITEM_LOOKAHEAD:
+                # we only allow so many retries to prevent infinite loops
                 raise QueueEmpty("No more (playable) tracks left in the queue.")
             try:
                 # a repeat plays the item over from the start, not from where it was left off
@@ -2544,7 +2592,7 @@ class PlayerQueuesController(
         else:
             index = cur_index
         # At this point index is guaranteed to be int
-        for skip in range(5):
+        for skip in range(_NEXT_ITEM_LOOKAHEAD):
             if (next_index := self._get_next_index(queue_id, index + skip)) is None:
                 break
             next_item = self.get_item(queue_id, next_index)
@@ -3716,6 +3764,8 @@ class PlayerQueuesController(
         # always update session id when we start a new playback session
         session_id = shortuuid.random(length=8)
         queue_data.session_id = queue_data.started_session_id = session_id
+        # what its player plays from here is its own
+        self._queues_changing_hands.discard(queue_id)
         self.release_unneeded_audio(queue_id)
         # a stream slot that is kept for the queue on a provider it does not go on with
         # from here, as after a replace, is free to everyone again
@@ -4092,27 +4142,34 @@ class PlayerQueuesController(
             ):
                 await self.mass.players.cmd_ungroup(ungroup_target)
 
-    def _swap_queues(self, source_queue_id: str, target_queue_id: str, position: int) -> None:
+    def _swap_queues(
+        self, source_queue_id: str, target_queue_id: str, position: int | None
+    ) -> None:
         """
         Give the player of the target queue the source queue, and the source's player the target's.
 
-        Neither queue plays (a target player may still play another source). The source queue
-        keeps its content and play settings, at the given position; the target queue is emptied
-        and gets the play settings of the source queue. Each player keeps its queue settings and
-        what mirrors the player (`FIELDS_OF_THE_PLAYER`). Clients are signalled only once both
-        queues are complete.
+        The source queue keeps its content and play settings; the target queue is emptied and
+        gets the play settings of the source queue. Each player keeps its queue settings and
+        what mirrors the player (`FIELDS_OF_THE_PLAYER`). With a position, neither queue plays
+        (a target player may still play another source) and the source queue is put at that
+        position. Without one, the source queue plays on at the target player, which plays its
+        music already: it keeps what describes its play and its play state, and the target queue
+        goes idle. Clients are signalled only once both queues are complete.
 
         :param source_queue_id: The queue that holds the music.
         :param target_queue_id: The queue of the player the music moves to.
-        :param position: Where the source queue is in its current item, in seconds.
+        :param position: Where the source queue is in its current item, in seconds; None when it
+            plays on at the target player.
         """
         moved = self._queue_data[source_queue_id]
         emptied = self._queue_data[target_queue_id]
         source_player_id = self.player_id_for(source_queue_id)
         target_player_id = self.player_id_for(target_queue_id)
+        # the play of a queue that plays on goes on at its new player; that of the others ends
+        ending_play = (emptied,) if position is None else (moved, emptied)
         # what is still pending for either queue would play it on the other player, and the work
         # for the content the target queue drops would refill it on the source player
-        for queue_data in (moved, emptied):
+        for queue_data in ending_play:
             self._cancel_pending_playback(queue_data.queue.queue_id)
             if queue_data.session_id is not None:
                 self._end_session(queue_data, queue_data.session_id)
@@ -4124,12 +4181,20 @@ class PlayerQueuesController(
         self._store_queue_id_link(source_player_id, target_queue_id)
         self._store_queue_id_link(target_player_id, source_queue_id)
         self._exchange_queue_settings(source_queue_id, target_queue_id)
-        exchange_fields_of_the_player(moved, emptied)
-        for queue_data in (moved, emptied):
+        exchange_fields_of_the_player(moved, emptied, play_state=position is not None)
+        for queue_data in ending_play:
             reset_fields_of_a_move(queue_data)
-        moved.queue.resume_pos = position
-        moved.queue.elapsed_time = position
-        moved.queue.elapsed_time_last_updated = time.time()
+        if position is None:
+            emptied.queue.state = PlaybackState.IDLE
+            source_player = self.mass.players.get_player(source_player_id)
+            emptied.queue.active = source_player is not None and source_player.active_source in (
+                target_queue_id,
+                None,
+            )
+        else:
+            moved.queue.resume_pos = position
+            moved.queue.elapsed_time = position
+            moved.queue.elapsed_time_last_updated = time.time()
         blank = PlayerQueueData(
             queue=PlayerQueue(
                 queue_id=target_queue_id, active=False, display_name="", available=False, items=0
@@ -4151,6 +4216,9 @@ class PlayerQueuesController(
             queue.smart_fades_active = self.mass.streams.is_smart_fades_active(queue)
             queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
             queue.last_locked_index = self._locked_index(queue.queue_id)
+        if position is None and (target_player := self.mass.players.get_player(target_player_id)):
+            # the target player plays the moved queue now, the way a play sets it
+            target_player.set_active_mass_source(source_queue_id)
         # the first signals, now that both queues are complete
         self._clear(target_queue_id, skip_stop=True)
         self.signal_update(source_queue_id, items_changed=True)
@@ -4158,6 +4226,8 @@ class PlayerQueuesController(
         # a player that plays a live source meanwhile: it forgets the two queues and shows its own
         # queue instead. The two players publish theirs at once
         for player in self.mass.players.iter_players(return_disabled=True):
+            if position is None and player.player_id == target_player_id:
+                continue
             player.forget_active_mass_source(source_queue_id, target_queue_id)
             if player.player_id in (source_player_id, target_player_id):
                 player.update_state()

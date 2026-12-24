@@ -138,6 +138,7 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
         "follow_session_sample_rate",
         "_apply_preferred_format",
         "_session_format",
+        "_stream_formats",
         "_codec_formats",
         "_default_format",
         "_requested_format",
@@ -149,6 +150,7 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
     # the format selection of Music Assistant itself, for whatever the content is
     audio = MagicMock()
     audio._pick_pcm_bit_depth.return_value = (ContentType.PCM_F32LE, 32)
+    audio.stream_channel_count.return_value = 2
     audio._output_format = StreamsAudio._output_format.__get__(audio, StreamsAudio)
     player.mass.streams.audio.select_flow_pcm_format = StreamsAudio.select_flow_pcm_format.__get__(
         audio, StreamsAudio
@@ -280,6 +282,7 @@ async def test_a_session_keeps_its_bit_depth_for_the_bridge(
     audio = player.mass.streams.audio.select_flow_pcm_format.__self__
     audio._pick_pcm_bit_depth = StreamsAudio._pick_pcm_bit_depth.__get__(audio, StreamsAudio)
     audio._resolve_player_dsp_config.return_value.enabled = dsp
+    audio._room_correction_plays.return_value = False
     role.limit_bit_depth(lambda: player.session_bit_depth)
     streamdetails = _track(48000, content_type, bit_depth, media_type)
     streamdetails.volume_normalization_mode = normalization

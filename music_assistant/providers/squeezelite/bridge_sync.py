@@ -64,13 +64,22 @@ _START_SKIP_MS = 200
 _START_AGREE_MS = 5.0
 # a report may put the start this much (ms) before the instant the player was told to start:
 # what the first mapping of its clock and the whole milliseconds of a report can be off
-_START_TOLERANCE_MS = 20
+START_TOLERANCE_MS = 20
 # A WiiM may step its position after its start was measured too: it counts some 200 ms too
 # much until up to 1.1 s after its start instant. A step that first shows within this time
 # (ms) after the start instant, of reports that agree and are this much (ms) off the
 # measured start, is the start error from then on.
 _START_STEP_UNTIL_MS = 1500
 _START_STEP_MIN_MS = 50.0
+# squeezelite reports the time since its start for as long as its output device holds all it
+# played, and what is heard once it played more. Its elapsed time then drops back to next to
+# nothing, once, and only from there on it tells how late the player is. What is left of the
+# elapsed time before the drop is at most this share of it: a WiiM that steps its position
+# keeps a third or more, unless it steps before it counted this much (ms). An output that
+# holds less is measured as any other start. None holds more than the last one (ms).
+_OUTPUT_SHOWN_REST = 1 / 5
+_OUTPUT_MIN_MS = 300
+_OUTPUT_MAX_MS = 5000
 # reports needed before the loop acts on the filtered error
 _MIN_REPORTS = 5
 # a report with the elapsed time of the previous one and this close to it is the same reading
@@ -287,8 +296,12 @@ class SyncLoop:
         self.start_jump_ms = start_jump_ms
         # lowest error a report of this stream can show while nothing is corrected yet
         self._earliest_ms = -inf
+        # error of a report that only shows the time since the player was told to start
+        self._told_ms = 0.0
         if told_us is not None:
-            self._earliest_ms = (told_us - start_us) / 1000 - _START_TOLERANCE_MS
+            self._told_ms = (told_us - start_us) / 1000
+            self._earliest_ms = self._told_ms - START_TOLERANCE_MS
+        self._output_shown = False
         # stream frame p carries source frame p + offset. The ledger holds the offset per
         # stream position, (position, offset from there on), for what is not played yet.
         self._ledger: deque[tuple[int, int]] = deque([(0, 0)])
@@ -355,6 +368,16 @@ class SyncLoop:
         return self._on_timeline
 
     @property
+    def output_shown(self) -> bool:
+        """
+        Return whether the player showed that its output device holds audio.
+
+        From then on the start error is measured again: it is what the device holds that
+        the player was not told earlier.
+        """
+        return self._output_shown
+
+    @property
     def start_reports(self) -> tuple[float, ...]:
         """Return the errors (ms) of the reports the start error is taken from, as far as they are in."""
         return tuple(self._start_reports)
@@ -406,6 +429,8 @@ class SyncLoop:
         previous, self._last_report = self._last_report, (server_us, elapsed_ms)
         if previous is not None and elapsed_ms < previous[1] - self._wrap_ms / 2:
             self._wrapped_ms += self._wrap_ms
+        elif previous is not None:
+            self._watch_output(previous, server_us, elapsed_ms)
         if elapsed_ms <= 0:
             return None
         if (
@@ -424,6 +449,15 @@ class SyncLoop:
             # A player does not start before it is told to: this is no position of this
             # stream. Once the start is measured the bound is gone, as the error without
             # corrections of a player that plays fast falls below it in time.
+            return None
+        if (
+            not self._output_shown
+            and self._told_ms <= -_START_SKIP_MS
+            and raw_ms < self._told_ms / 2
+            and server_us < self._settled_us
+        ):
+            # A player that is told to start this much early is expected to hold that much:
+            # until it played more, it only reports the time since then.
             return None
         if self._start_error_ms is None:
             if elapsed >= _START_SKIP_MS:
@@ -560,6 +594,26 @@ class SyncLoop:
             if _OUTLIER_MIN_KEPT <= len(kept) < count:
                 x_mean, y_mean, slope = _fit(kept, with_slope)
         return y_mean + slope * (seconds - x_mean), slope
+
+    def _watch_output(self, previous: tuple[int, int], server_us: int, elapsed_ms: int) -> None:
+        """Measure the start again from the first report that counts what is heard, not what was played."""
+        previous_us, previous_ms = previous
+        if (
+            previous_ms - elapsed_ms >= _START_STEP_MIN_MS
+            and _OUTPUT_MIN_MS <= previous_ms <= _OUTPUT_MAX_MS
+            # it played on since the report before
+            and elapsed_ms - (server_us - previous_us) / 1000 <= previous_ms * _OUTPUT_SHOWN_REST
+            # the report before it was one of this stream
+            and (previous_us - self._start_us) / 1000 - previous_ms >= self._earliest_ms
+        ):
+            self._output_shown = True
+            self._start_error_ms = None
+            self._start_final = False
+            self._start_reports.clear()
+            self._step_reports.clear()
+            self._points.clear()
+            self._rate_ppm = 0.0
+            self._settled_reports = 0
 
     def _measure_start(self, server_us: int, raw_ms: float) -> None:
         """Take a report for the start error, measured once enough of them agree."""

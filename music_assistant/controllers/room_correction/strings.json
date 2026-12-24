@@ -1,0 +1,28 @@
+{
+  "manifest": {
+    "name": "Room correction",
+    "description": "Measures a room with a phone and corrects how a player sounds in it."
+  },
+  "errors": {
+    "unknown_profile": "This room correction profile does not exist.",
+    "profile_name_missing": "A room correction profile needs a name.",
+    "no_volume_control": "Room correction needs a player whose volume can be set.",
+    "grouped_player": "Ungroup the player first, room correction works on a player that plays alone.",
+    "room_mode": "This version is only offered for a measurement of one seat.",
+    "quick": "This version needs more measured spots.",
+    "phase_unusable": "The measured timing is not reliable enough for this version.",
+    "no_capture": "No microphone is connected to the measurement.",
+    "invalid_state": "The measurement cannot do this right now.",
+    "unknown_session": "This measurement does not exist.",
+    "unknown_variant": "This room correction version is not offered.",
+    "too_few_spots": "Measure at least one spot first.",
+    "session_exists": "This player already has a room correction measurement.",
+    "invalid_calibration": "The microphone calibration file cannot be read.",
+    "no_pair_cancel": "The speaker pair has no bass mode it can cancel.",
+    "not_adjustable": "This room correction profile cannot be changed.",
+    "unsaved_result": "Save or discard the unsaved measurement of this player first.",
+    "listen_longer": "Listen to both sounds a little longer first.",
+    "between_tracks": "The player plays the end of a track and takes no other sound for it. Try again once the next track plays.",
+    "restarting_player": "This player pauses the music to change its sound, so it cannot compare sounds blind."
+  }
+}

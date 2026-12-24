@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
@@ -16,11 +16,16 @@ from typing import TYPE_CHECKING, Final, NoReturn
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
-from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
+from music_assistant_models.helpers import set_global_cache_values
 
-from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
+from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
+    MASS_USER_AGENT,
+    MULTI_CHANNEL_LAYOUTS,
+    VERBOSE_LOG_LEVEL,
+)
 
-from .dsp import ComplexFilter, ComplexFilterInput
+from .dsp import ComplexFilter, ComplexFilterInput, get_resampler_filter
 from .json import json_loads
 from .process import AsyncProcess, check_output
 from .util import close_async_generator
@@ -30,7 +35,6 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger("ffmpeg")
 MINIMAL_FFMPEG_VERSION = 8
-CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
 # Maximum seconds to spend detecting the format of a source before it is decoded.
@@ -57,13 +61,23 @@ _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
 # so every input we open has to bring its own copy.
-_INPUT_READ_ARGS: Final[list[str]] = [
-    "-protocol_whitelist",
-    "file,hls,http,https,tcp,tls,crypto,pipe,data,fd,rtp,udp,concat",
+_STREAM_PROTOCOLS: Final = "hls,http,https,tcp,tls,crypto,data,rtp,udp"
+_PROBE_ARGS: Final[list[str]] = [
     "-probesize",
     "8096",
     "-analyzeduration",
     "500000",  # 0.5 seconds should be enough to detect the format
+]
+_INPUT_READ_ARGS: Final[list[str]] = [
+    "-protocol_whitelist",
+    f"{_STREAM_PROTOCOLS},file,pipe,fd",
+    *_PROBE_ARGS,
+]
+# URL inputs and their playlist entries must not open local files or descriptors.
+_URL_INPUT_READ_ARGS: Final[list[str]] = [
+    "-protocol_whitelist",
+    _STREAM_PROTOCOLS,
+    *_PROBE_ARGS,
 ]
 
 # Regex patterns to extract audio format details from ffmpeg's stderr output.
@@ -77,6 +91,7 @@ _FFMPEG_BIT_RATE_RE: Final = re.compile(r"(\d+) kb/s")
 _FFMPEG_EXPLICIT_BIT_DEPTH_RE: Final = re.compile(r"\((\d+) bit\)")
 _FFMPEG_SAMPLE_FMT_RE: Final = re.compile(r"\b(u8p?|s16p?|s24p?|s32p?|fltp?|dblp?)\b")
 _FFMPEG_DURATION_RE: Final = re.compile(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)")
+_URL_SCHEME_RE: Final = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 
 # Mapping from ffmpeg sample format token to bit depth.
 # Note: planar variants (suffix 'p') describe memory layout only.
@@ -467,7 +482,7 @@ async def probe_audio_stream(
         "-hide_banner",
         "-loglevel",
         "error",
-        *_INPUT_READ_ARGS,
+        *_input_read_args(input_path),
         *extra_input_args,
         *tls_verify_args(input_path, verify_ssl),
         *user_agent_args(input_path, extra_input_args),
@@ -550,7 +565,8 @@ async def get_ffmpeg_stream(
     :param output_format: The format to output the audio in.
     :param filter_params: The ffmpeg filters to apply to the audio.
     :param chunk_size: Read the output in chunks of exactly this many bytes (the last one may
-        be shorter); when omitted, as ffmpeg delivers it.
+        be shorter); when omitted, as ffmpeg delivers it, PCM of more than two channels in
+        whole frames.
     :param extra_input_args: Extra ffmpeg arguments for the input.
     :param extra_output_args: Extra ffmpeg arguments for the output.
     :param pass_fds: Descriptors ffmpeg needs to open its input(s).
@@ -562,8 +578,9 @@ async def get_ffmpeg_stream(
     wave_header = b""
     if output_format.content_type == ContentType.WAV:
         # ffmpeg writes a WAVE_FORMAT_EXTENSIBLE header above 16 bit or 48 kHz, which not
-        # every player accepts (a Sonos reports a corrupt file), so the plain header is
-        # written here and ffmpeg only delivers the samples that follow it
+        # every player accepts (a Sonos reports a corrupt file), so the header is written
+        # here (the plain one up to two channels) and ffmpeg only delivers the samples
+        # that follow it
         from .audio import create_streaming_wave_header  # noqa: PLC0415
 
         wave_header = create_streaming_wave_header(output_format)
@@ -581,7 +598,15 @@ async def get_ffmpeg_stream(
         verify_ssl=verify_ssl,
     ) as ffmpeg_proc:
         # read final chunks from stdout
-        iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
+        iterator: AsyncIterator[bytes]
+        if chunk_size:
+            iterator = ffmpeg_proc.iter_chunked(chunk_size)
+        elif output_format.content_type.is_pcm():
+            from .audio import iter_whole_pcm_frames  # noqa: PLC0415
+
+            iterator = iter_whole_pcm_frames(ffmpeg_proc.iter_any(), output_format)
+        else:
+            iterator = ffmpeg_proc.iter_any()
         async for chunk in iterator:
             if wave_header:
                 # sent with the first audio, so a stream without audio stays empty
@@ -618,15 +643,17 @@ async def get_ffmpeg_overlay_stream(
 
     The overlay is looped for the full duration of the main stream and the mixed
     output has the exact same PCM format and duration as the main input. For a stereo
-    output, a mono overlay mixes in at the same level as an equivalent stereo one. If
-    the overlay input fails mid-stream, the main audio continues unaffected.
+    output, a mono overlay mixes in at the same level as an equivalent stereo one. In a
+    5.1 or 7.1 output the overlay plays on the front pair. If the overlay input fails
+    mid-stream, the main audio continues unaffected.
 
     :param audio_input: The main audio stream (raw PCM in ``pcm_format``).
     :param overlay_input: File path or URL of the overlay audio.
     :param overlay_volume: Overlay loudness relative to the main audio in
         percent (100 = equally loud, max 200).
     :param pcm_format: PCM format of both the main input and the mixed output.
-    :param chunk_size: Optional exact chunk size for the yielded audio.
+    :param chunk_size: Optional exact chunk size for the yielded audio; when omitted, as
+        ffmpeg delivers it, more than two channels in whole frames.
     :param pass_fds: Descriptors ffmpeg needs to open the overlay input.
     :param verify_ssl: Whether the certificate of an https overlay must be verified.
     """
@@ -640,7 +667,13 @@ async def get_ffmpeg_overlay_stream(
         collect_log_history=True,
         pass_fds=pass_fds,
     ) as ffmpeg_proc:
-        iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
+        iterator: AsyncIterator[bytes]
+        if chunk_size:
+            iterator = ffmpeg_proc.iter_chunked(chunk_size)
+        else:
+            from .audio import iter_whole_pcm_frames  # noqa: PLC0415
+
+            iterator = iter_whole_pcm_frames(ffmpeg_proc.iter_any(), pcm_format)
         async for chunk in iterator:
             yield chunk
         # reap the process before trusting returncode: a stream aborted mid-decode (e.g.
@@ -670,10 +703,7 @@ def get_ffmpeg_resample_filter(
         input_format.bit_depth > 16 and output_format.bit_depth == 16
     ):
         return None
-    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
-        resample_filter = "aresample=resampler=soxr:precision=30"
-    else:
-        resample_filter = "aresample=resampler=swr"
+    resample_filter = get_resampler_filter()
     if input_format.sample_rate != output_format.sample_rate:
         resample_filter += f":osr={output_format.sample_rate}"
     if output_format.bit_depth == 16 and input_format.bit_depth > 16:
@@ -709,7 +739,7 @@ def get_ffmpeg_args(  # noqa: PLR0915
     ]
     # collect args for the main input, mirroring how _build_filtergraph_args opens the
     # extra inputs: the read args lead the group so the caller can still override them
-    input_args = [*_INPUT_READ_ARGS, *extra_input_args]
+    input_args = [*_input_read_args(input_path), *extra_input_args]
     input_args += tls_verify_args(input_path, verify_ssl)
     input_args += user_agent_args(input_path, extra_input_args)
     if "-f" not in extra_input_args:
@@ -995,15 +1025,23 @@ def _get_channel_conform_filter(input_channels: int, output_channels: int) -> st
     if input_channels > 2 and output_channels <= 2:
         # a single channel output needs this fold too, otherwise a mono/left/right pan
         # would only see the front channels and silently drop the center and surround.
-        # aformat leaves the rematrix to ffmpeg, which picks the correct coefficients
-        # for whatever layout the input turns out to have (and, for an integer output,
-        # scales them to stay clip-safe). A fixed pan expression, naming channels that
-        # a given layout may not even have, can do neither.
-        return "aformat=channel_layouts=stereo"
+        # The rematrix is left to ffmpeg, which picks the correct coefficients for
+        # whatever layout the input turns out to have. A fixed pan expression, naming
+        # channels that a given layout may not even have, cannot. On its own ffmpeg
+        # scales that mix to stay clip-safe only for an integer output, so
+        # rematrix_maxval=1 asks for it and every output format gets the same level.
+        return "aresample=ochl=stereo:rematrix_maxval=1"
+    layout = MULTI_CHANNEL_LAYOUTS.get(output_channels)
+    # into a 5.1 or 7.1 output a narrower source keeps its own channels (stereo is the
+    # front pair) and a wider one is folded, at the clip-safe level of the fold above
+    to_layout = f"aresample=ochl={layout}:rematrix_maxval=1" if layout else None
     if input_channels == 1 and output_channels > 1:
         # duplicate rather than leaving the widening to ffmpeg, whose rematrix
         # spreads the source at 1/sqrt(2) per channel and so costs 3 dB
-        return "pan=stereo|c0=c0|c1=c0"
+        duplicate = "pan=stereo|c0=c0|c1=c0"
+        return f"{duplicate},{to_layout}" if to_layout else duplicate
+    if input_channels != output_channels:
+        return to_layout
     return None
 
 
@@ -1015,9 +1053,9 @@ def _get_overlay_volume_filter(overlay_volume: int, output_channels: int) -> str
     :param output_channels: Channel count of the mixed output.
     """
     gain = overlay_volume / 100
-    if output_channels != 2:
-        # a mono source widened to more than two channels is routed to the centre at full
-        # level, so only a stereo output loses any. No overlay call site is non-stereo today.
+    if output_channels != 2 and output_channels not in MULTI_CHANNEL_LAYOUTS:
+        # only an overlay that is conformed to stereo, on its way to a 5.1 or 7.1 output
+        # too, loses level when a mono source is widened
         return f"volume={gain}"
     # nb_channels is evaluated where this filter sits, ahead of any layout conversion, so it
     # still reports the source's own count: only a mono source is scaled up, leaving a stereo
@@ -1053,6 +1091,9 @@ def _build_overlay_mixer(
     # an unnameable count is left to FFmpeg's own negotiation
     layout = _get_channel_layout_name(pcm_format.channels)
     conform_filter = f",aformat=channel_layouts={layout}" if layout else ""
+    if wide_layout := MULTI_CHANNEL_LAYOUTS.get(pcm_format.channels):
+        # by way of stereo, so the overlay plays on the front pair, a mono one too
+        conform_filter = f",aformat=channel_layouts=stereo,aformat=channel_layouts={wide_layout}"
     return ComplexFilter(
         # the main audio is amix's first input, so duration=first follows its length;
         # normalize=0 keeps the original levels (no averaging)
@@ -1125,7 +1166,12 @@ def _build_filtergraph_args(
         flush_pending()
         source_labels: list[str] = []
         for extra_input in item.inputs:
-            input_args += [*_INPUT_READ_ARGS, *extra_input.input_args, "-i", extra_input.path]
+            input_args += [
+                *_input_read_args(extra_input.path),
+                *extra_input.input_args,
+                "-i",
+                extra_input.path,
+            ]
             source = f"{next_input}:a"
             next_input += 1
             if extra_input.filters:
@@ -1211,6 +1257,11 @@ def _mask_log_word(match: re.Match[str]) -> str:
     if word[0] in "'\"":
         return f"{word[0]}{_mask_source(word[1:-1])}{word[0]}"
     return _mask_source(word)
+
+
+def _input_read_args(input_path: str) -> list[str]:
+    """Return the read args ffmpeg opens the given input with."""
+    return _URL_INPUT_READ_ARGS if _URL_SCHEME_RE.match(input_path) else _INPUT_READ_ARGS
 
 
 def _sets_user_agent(input_args: Sequence[str]) -> bool:

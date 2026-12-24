@@ -97,7 +97,7 @@ IMPORTANT_NOTES_PATTERN = re.compile(
 )
 CREDIT_PATTERN = re.compile(r"\s+\(by @\S+ in \S+\)$")
 
-CLAUDE_MODEL = "claude-opus-5-5"
+CLAUDE_MODEL = "claude-opus-5-6"
 CLAUDE_MAX_TOKENS = 4000
 CLAUDE_TIMEOUT = 60.0
 # an API key, or Workload Identity Federation from GitHub Actions

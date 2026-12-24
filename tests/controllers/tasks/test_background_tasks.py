@@ -767,11 +767,12 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
         return SimpleNamespace(name="Test playlist", access=None)
 
     async def fake_handle_add_playlist_tracks(
-        db_playlist_id: str | int, uris: list[str], user_id: str | None
+        db_playlist_id: str | int, uris: list[str], user_id: str | None, parent_uri: str | None
     ) -> None:
         assert db_playlist_id == "42"
         assert uris == ["spotify://track/1", "spotify://track/2"]
         assert user_id == "user-123"
+        assert parent_uri == "spotify://playlist/3"
         handler_called.set()
 
     monkeypatch.setattr(playlist_controller, "get_library_item", fake_get_library_item)
@@ -789,6 +790,7 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
     task = await playlist_controller.add_playlist_tracks(
         "42",
         ["spotify://track/1", "spotify://track/2"],
+        "spotify://playlist/3",
     )
 
     await handler_called.wait()
@@ -1076,7 +1078,7 @@ async def test_genre_scan_queues_managed_background_task(
     maintenance_hour, maintenance_minute = local_clock_time_to_utc(4, 0)
     maintenance_schedule = TaskSchedule.daily(hour=maintenance_hour, minute=maintenance_minute)
     genre_controller = GenreController(mass_minimal)
-    mass_minimal.music = cast("Any", SimpleNamespace(active_sync_tasks=[]))
+    mass_minimal.music = cast("Any", SimpleNamespace(active_sync_tasks=[], domain="music"))
     monkeypatch.setattr(genre_controller, "_bulk_scan_unmapped_genres", AsyncMock(return_value=3))
 
     result = await genre_controller.scan_mappings()

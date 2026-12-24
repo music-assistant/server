@@ -342,9 +342,14 @@ def bare_player_controller() -> PlayerController:
 
 
 def bare_queue_controller() -> PlayerQueuesController:
-    """Return a queue controller built without its initializer, with only its id binding set up."""
+    """
+    Return a queue controller built without its initializer.
+
+    Only its id binding is set up, and no queue changes hands (see `changing_hands`).
+    """
     queues = PlayerQueuesController.__new__(PlayerQueuesController)
     use_queue_id_binding(queues)
+    queues._queues_changing_hands = set()
     return queues
 
 
@@ -697,6 +702,13 @@ def as_user(
     finally:
         sendspin_player_id.reset(client_token)
         current_user.reset(token)
+
+
+def pass_live_dsp_through(audio: MagicMock) -> None:
+    """Let a mocked streams audio controller hand a stream on without a live DSP stage."""
+    audio.get_live_dsp_stream = MagicMock(
+        side_effect=lambda stream, plan, *_args, **_kwargs: (stream, plan.filter_params)
+    )
 
 
 def set_music_source_access(

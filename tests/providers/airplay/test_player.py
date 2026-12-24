@@ -24,6 +24,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerMedia
 from zeroconf.asyncio import AsyncServiceInfo
 
 from music_assistant.constants import ATTR_VOLUME_TARGET, CONF_PASSWORD, CONF_SYNC_ADJUST
@@ -1140,6 +1141,7 @@ async def test_session_pcm_format_selects_processing_depth(
     cast("MagicMock", airplay_player.mass.config.get_player_dsp_config).return_value = MagicMock(
         enabled=False
     )
+    cast("MagicMock", airplay_player.mass.room_correction.playing_profile).return_value = None
     cast(
         "MagicMock", airplay_player.mass.streams.get_crossfade_mode
     ).return_value = CrossfadeMode.DISABLED
@@ -2837,6 +2839,63 @@ async def test_a_leader_that_lost_its_own_stream_leaves_the_session_to_its_membe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("leader_stream_running", [True, False], ids=["playing", "lost_stream"])
+async def test_the_members_that_play_on_report_the_media_of_the_session_their_leader_left(
+    leader_stream_running: bool,
+) -> None:
+    """Members without media, or with old media of their own, report what the session plays."""
+    leader = _make_playing_leader()
+    member_b, member_c = _make_idle_player("b"), _make_idle_player("c")
+    member_c._attr_current_media = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK)
+    _players_mock(leader).get_protocol.side_effect = {"b": member_b, "c": member_c}.get
+    leader._attr_group_members = ["leader", "b", "c"]
+    _attach_running_session(leader, [leader, member_b, member_c])
+    stream = cast("MagicMock", leader.stream)
+    stream.running = leader_stream_running
+    stream.session.remove_client = AsyncMock()
+    radio = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    stream.session.media = radio
+    # a leader without a stream can have dropped its own media (a power off report)
+    leader._attr_current_media = radio if leader_stream_running else None
+
+    await leader.set_members(player_ids_to_remove=["leader"])
+
+    stream.session.remove_client.assert_awaited_once_with(
+        leader, reason="leader removed from group"
+    )
+    assert [member_b.current_media, member_c.current_media] == [radio, radio]
+    assert leader.group_members == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("player_ids_to_remove", "with_session"),
+    [(["leader", "b"], True), (["leader"], False)],
+    ids=["whole_group", "no_session"],
+)
+async def test_a_member_keeps_its_media_when_no_session_plays_on_for_it(
+    player_ids_to_remove: list[str], with_session: bool
+) -> None:
+    """A leader that removes its whole group, or that has no session, gives its members no media."""
+    leader = _make_playing_leader()
+    member = _make_idle_player("b")
+    own_media = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK)
+    member._attr_current_media = own_media
+    _players_mock(leader).get_protocol.side_effect = {"b": member}.get
+    leader._attr_group_members = ["leader", "b"]
+    leader._attr_current_media = PlayerMedia(uri="library://radio/1", media_type=MediaType.RADIO)
+    session = MagicMock(sync_clients=[leader, member], remove_client=AsyncMock(), stop=AsyncMock())
+    leader.stream = MagicMock(running=True, session=session) if with_session else None
+
+    await leader.set_members(player_ids_to_remove=player_ids_to_remove)
+
+    assert member.current_media is own_media
+    session.remove_client.assert_not_awaited()
+    assert session.stop.await_count == int(with_session)
+    assert leader.group_members == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("active_output", "warns"),
     [
@@ -3195,6 +3254,88 @@ async def test_troubleshoot_problems_leave_out_the_buffer_on_raop(
     """The buffer depth does not apply to a speaker that streams RAOP, so it is not offered."""
     _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
     _configure_player(airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_RAOP})
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC]
+
+
+@pytest.mark.parametrize("streaming_mode", [STREAMING_MODE_AUTO, STREAMING_MODE_RAOP])
+async def test_troubleshoot_problems_offer_the_streaming_mode_after_a_clock_stall(
+    airplay_player: AirPlayPlayer, streaming_mode: str
+) -> None:
+    """A speaker that did not follow the clock is offered the streaming mode, not the buffer."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(airplay_player, {CONF_STREAMING_MODE: streaming_mode})
+    airplay_player.ptp_clock_stalled_mode = streaming_mode
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
+    assert problems == [
+        TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None}),
+        TroubleshootProblem("ptp_clock_stalled", settings={CONF_STREAMING_MODE: None}),
+    ]
+
+
+async def test_troubleshoot_problems_forget_a_clock_stall_in_another_streaming_mode(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A clock stall in a streaming mode the speaker no longer has offers the buffer again."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(
+        airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AP2_NTP, CONF_BUFFER_DEPTH: 0}
+    )
+    airplay_player.ptp_clock_stalled_mode = STREAMING_MODE_AUTO
+
+    problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC, "silent_while_playing"]
+
+
+async def test_troubleshoot_problems_offer_the_streaming_mode_after_a_clock_stall_of_a_speaker(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A set is offered the streaming mode when one of its speakers did not follow the clock."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AUTO})
+    speaker = MagicMock(
+        ptp_clock_stalled_mode=STREAMING_MODE_AUTO, streaming_mode=STREAMING_MODE_AUTO
+    )
+
+    with patch.object(
+        AirPlayPlayer, "endpoints", new_callable=PropertyMock, return_value=[speaker]
+    ):
+        problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC, "ptp_clock_stalled"]
+
+
+async def test_troubleshoot_problems_leave_out_a_clock_stall_of_an_apple_tv_that_is_not_heard(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """The Apple TV of a home theater set is not heard, so its own clock stall offers nothing."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    _configure_player(
+        airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AUTO, CONF_BUFFER_DEPTH: 0}
+    )
+    airplay_player.ptp_clock_stalled_mode = STREAMING_MODE_AUTO
+    speaker = MagicMock(ptp_clock_stalled_mode=None, streaming_mode=STREAMING_MODE_AUTO)
+
+    with patch.object(
+        AirPlayPlayer, "endpoints", new_callable=PropertyMock, return_value=[speaker]
+    ):
+        problems = await airplay_player.get_troubleshoot_problems()
+
+    assert [problem.id for problem in problems] == [PROBLEM_OUT_OF_SYNC, "silent_while_playing"]
+
+
+async def test_troubleshoot_problems_leave_out_the_streaming_mode_without_another_mode(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A speaker that only speaks RAOP has no other streaming mode to offer after a clock stall."""
+    _set_discovery_info(airplay_player, raop=True, airplay=False)
+    _configure_player(airplay_player, {CONF_STREAMING_MODE: STREAMING_MODE_AUTO})
+    airplay_player.ptp_clock_stalled_mode = STREAMING_MODE_AUTO
 
     problems = await airplay_player.get_troubleshoot_problems()
 

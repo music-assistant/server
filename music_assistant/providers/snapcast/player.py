@@ -20,7 +20,6 @@ from music_assistant.providers.snapcast.constants import (
     SNAPSERVER_CODEC_CONTENT_TYPES,
 )
 from music_assistant.providers.snapcast.ma_stream import SnapcastMAStream
-from music_assistant.providers.sync_group.constants import SGP_PREFIX
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
@@ -336,7 +335,13 @@ class SnapCastPlayer(PlayerProtocol):
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
-        """Handle SET_MEMBERS command on the player."""
+        """
+        Handle SET_MEMBERS command on the player.
+
+        A leader that removes itself goes to a group of its own on the default stream, and so
+        does every other client it removes. The clients that stay keep playing its stream,
+        each in a group of its own, until a member takes them over.
+        """
         # get the group owned by this player (identified by the group name)
         player_group = await self.snap_provider.ensure_player_owned_group(self.protocol_id)
 
@@ -352,32 +357,12 @@ class SnapCastPlayer(PlayerProtocol):
         ]
 
         curr_stream_id = player_group.stream
-        sync_group_members: set[str] | None = None
-        if (
-            (curr_ma_stream := self.snap_provider.get_snap_ma_stream(curr_stream_id))
-            and (media_src_id := curr_ma_stream.media.source_id)
-            and (
-                source_player := self.mass.players.get_player(
-                    self.mass.player_queues.player_id_for(media_src_id)
-                )
-            )
-            and (source_protocol := source_player.own_protocol)
-            and source_protocol.protocol_id.startswith(SGP_PREFIX)
-        ):
-            # the members of a sync group are players, these ids are the protocols of them
-            sync_group_members = {
-                protocol_id
-                for protocol_id in curr_ma_player_ids
-                if (member := self.mass.players.get_player_by_protocol(protocol_id))
-                and member.player_id in source_player.group_members
-            }
-        if sync_group_members is not None and self.protocol_id in (player_ids_to_remove or []):
-            # players in sync_group_members will be rejoined
+        if self.protocol_id in (player_ids_to_remove or []):
             # remove others first
             for id_to_remove in player_ids_to_remove or []:
                 if id_to_remove == self.protocol_id:
                     continue
-                if id_to_remove in curr_ma_player_ids and id_to_remove not in sync_group_members:
+                if id_to_remove in curr_ma_player_ids:
                     await self.snap_provider.isolate_player_to_dedicated_group(
                         id_to_remove, target_stream_id="default"
                     )

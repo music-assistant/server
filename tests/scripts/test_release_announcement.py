@@ -644,7 +644,7 @@ def test_claude_picks_the_beta_highlights(claude: FakeClaude) -> None:
 
     assert claude_text == ClaudeText(highlights=tuple(picked), more_highlights=True)
     (request,) = claude.requests
-    assert request["model"] == "claude-opus-5-5"
+    assert request["model"] == "claude-opus-5-6"
     assert request["betas"] == ["server-side-fallback-2026-07-01"]
     assert request["fallbacks"] == "default"
     assert request["output_config"]["effort"] == "low"

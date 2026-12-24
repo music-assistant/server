@@ -1476,6 +1476,10 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         # Spotify lists its tracks and albums as lossless when it plays them losslessly
         await _store_lossless_spotify_audio_format(mass, database, logger)
 
+    if prev_version <= 76:
+        # the length of each play, so listening time covers tracks outside the library too
+        await _add_play_history_duration(database, logger)
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
@@ -2287,3 +2291,37 @@ async def _store_lossless_spotify_audio_format(
         )
     except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.warning("Could not store the lossless format of Spotify tracks: %s", err)
+
+
+async def _add_play_history_duration(database: DatabaseConnection, logger: logging.Logger) -> None:
+    """
+    Add the length of the played item to the play history.
+
+    Recent plays of tracks outside the library get theirs from the stored progress, which
+    holds the seconds played of a track's last play.
+    """
+    columns = await _table_columns(database, DB_TABLE_PLAY_HISTORY)
+    if not {"userid", "timestamp", "media_type", "provider", "item_id"} <= columns:
+        return
+    if "duration" not in columns:
+        await database.execute(f"ALTER TABLE {DB_TABLE_PLAY_HISTORY} ADD COLUMN duration INTEGER")
+    index_name = f"{DB_TABLE_PLAY_HISTORY}_user_timestamp_cov_idx"
+    await database.execute(f"DROP INDEX IF EXISTS {index_name}")
+    await database.execute(
+        f"CREATE INDEX {index_name} "
+        f"ON {DB_TABLE_PLAY_HISTORY}(userid,timestamp,media_type,provider,item_id,duration)"
+    )
+    try:
+        # a player can report a bogus position, so more than a day is not taken for a length
+        await database.execute(
+            f"UPDATE {DB_TABLE_PLAY_HISTORY} SET duration = ("
+            f"SELECT progress.seconds_played FROM {DB_TABLE_MEDIA_PROGRESS} AS progress "
+            f"WHERE progress.item_id = {DB_TABLE_PLAY_HISTORY}.item_id "
+            f"AND progress.provider = {DB_TABLE_PLAY_HISTORY}.provider "
+            f"AND progress.media_type = {DB_TABLE_PLAY_HISTORY}.media_type "
+            f"AND progress.userid = {DB_TABLE_PLAY_HISTORY}.userid "
+            "AND progress.fully_played = 1 AND progress.seconds_played BETWEEN 1 AND 86400) "
+            "WHERE media_type = 'track' AND provider != 'library' AND duration IS NULL"
+        )
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
+        logger.warning("Could not fill in the length of earlier plays: %s", err)
