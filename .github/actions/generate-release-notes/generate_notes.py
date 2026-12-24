@@ -42,6 +42,14 @@ NEW_FEATURE_LABEL = "new-feature"
 # Stands for the "Other Changes" section, which has no category in the config
 OTHER_CHANGES = "Other Changes"
 
+# The most that GitHub returns per request: of a list, and of the commits in a comparison
+MAX_PER_PAGE = 100
+MAX_COMMITS_PER_PAGE = 1000
+
+# The last few PRs of a release can be far back in the list of closed PRs. Up to this
+# number of PRs, fetching them one by one is quicker than reading on.
+MAX_SINGLE_PR_LOOKUPS = 10
+
 # Match the PR a commit was merged through against its title: GitHub merge commits
 # ("Merge pull request #123 from ...") and squash commits ("Fix thing (#123)").
 MERGE_COMMIT_PR_PATTERN = re.compile(r"Merge pull request #(\d+)")
@@ -95,12 +103,29 @@ def get_pr_number_from_commit_message(message: str) -> int | None:
 def get_released_pr_numbers(repo, merge_base_sha, previous_tag) -> set[int]:
     """Get PR numbers that already shipped on the previous tag's (diverged) branch."""
     released = set()
-    comparison = repo.compare(merge_base_sha, previous_tag)
+    comparison = repo.compare(
+        merge_base_sha, previous_tag, comparison_commits_per_page=MAX_COMMITS_PER_PAGE
+    )
     for commit in comparison.commits:
         pr_number = get_pr_number_from_commit_message(commit.commit.message)
         if pr_number is not None:
             released.add(pr_number)
     return released
+
+
+def list_closed_prs(repo, pr_numbers) -> dict[int, Any]:
+    """
+    Return the given PRs by their number, without fetching each of them.
+
+    Up to MAX_SINGLE_PR_LOOKUPS of them can be missing from the result.
+    """
+    prs: dict[int, Any] = {}
+    for pr in repo.get_pulls(state="closed", sort="created", direction="desc"):
+        if len(pr_numbers) - len(prs) <= MAX_SINGLE_PR_LOOKUPS:
+            break
+        if pr.number in pr_numbers:
+            prs[pr.number] = pr
+    return prs
 
 
 def get_prs_between_tags(repo, previous_tag, head_sha) -> list[Any]:
@@ -115,7 +140,9 @@ def get_prs_between_tags(repo, previous_tag, head_sha) -> list[Any]:
         commits = commits[:100]
     else:
         print(f"Finding PRs between {previous_tag} and {head_sha}")  # noqa: T201
-        comparison = repo.compare(previous_tag, head_sha)
+        comparison = repo.compare(
+            previous_tag, head_sha, comparison_commits_per_page=MAX_COMMITS_PER_PAGE
+        )
         commits = comparison.commits
         print(f"Found {comparison.total_commits} commits")  # noqa: T201
         if comparison.behind_by:
@@ -157,6 +184,7 @@ def get_prs_between_tags(repo, previous_tag, head_sha) -> list[Any]:
     # and PRs that already shipped in patch releases on the previous (stable) branch
     prs = []
     skipped = 0
+    listed_prs = list_closed_prs(repo, pr_numbers - released_pr_numbers)
     for pr_num in sorted(pr_numbers):
         if pr_num in released_pr_numbers:
             skipped += 1
@@ -165,9 +193,10 @@ def get_prs_between_tags(repo, previous_tag, head_sha) -> list[Any]:
             )
             continue
         try:
-            pr = repo.get_pull(pr_num)
-            if pr.merged:
-                if cutoff_date and pr.merged_at and pr.merged_at <= cutoff_date:
+            pr = listed_prs.get(pr_num) or repo.get_pull(pr_num)
+            # A listed PR has no "merged" field: reading that would fetch the PR after all
+            if pr.merged_at:
+                if cutoff_date and pr.merged_at <= cutoff_date:
                     skipped += 1
                     print(  # noqa: T201
                         f"  Skipping PR #{pr_num}: merged at {pr.merged_at}, before cutoff {cutoff_date}"
@@ -626,7 +655,7 @@ def main() -> None:
     print(f"Previous tag: {previous_tag or 'None (first release)'}")  # noqa: T201
 
     # Initialize GitHub API
-    g = Github(github_token)
+    g = Github(github_token, per_page=MAX_PER_PAGE)
     repo = g.get_repo(repo_name)
 
     # Load configuration
