@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
-from libopensonic.media import AlbumID3
+from libopensonic.media import AlbumID3, Child
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import ItemMapping, RecommendationFolder, UniqueList
 
@@ -269,6 +269,36 @@ async def test_recommendation_rows_use_music_folder(
     assert [item.item_id for item in results[1]["subsonic_most_played"]] == ["played-folder-1"]
     assert [item.item_id for item in results[2]["subsonic_most_played"]] == ["played-folder-2"]
 
+    provider._music_folder_id = 1
+    warm_folder_1 = {
+        row_id: await provider.get_recommendation_items(row_id)
+        for row_id in (
+            "subsonic_starred_albums",
+            "subsonic_new_albums",
+            "subsonic_most_played",
+        )
+    }
+    provider._music_folder_id = 2
+    warm_folder_2 = {
+        row_id: await provider.get_recommendation_items(row_id)
+        for row_id in (
+            "subsonic_starred_albums",
+            "subsonic_new_albums",
+            "subsonic_most_played",
+        )
+    }
+
+    assert [item.item_id for item in warm_folder_1["subsonic_starred_albums"]] == [
+        "starred-folder-1"
+    ]
+    assert [item.item_id for item in warm_folder_1["subsonic_new_albums"]] == ["new-folder-1"]
+    assert [item.item_id for item in warm_folder_1["subsonic_most_played"]] == ["played-folder-1"]
+    assert [item.item_id for item in warm_folder_2["subsonic_starred_albums"]] == [
+        "starred-folder-2"
+    ]
+    assert [item.item_id for item in warm_folder_2["subsonic_new_albums"]] == ["new-folder-2"]
+    assert [item.item_id for item in warm_folder_2["subsonic_most_played"]] == ["played-folder-2"]
+
     assert provider.conn.get_starred2.await_args_list == [
         call(music_folder_id="1"),
         call(music_folder_id="2"),
@@ -285,18 +315,44 @@ async def test_recommendation_rows_use_music_folder(
 async def test_search_uses_music_folder_with_shared_cache(
     provider: OpenSonicProvider,
 ) -> None:
-    """The same search for separate folders reaches the server with each folder ID."""
+    """The same search for separate folders remains isolated in the shared cache."""
     store_tasks = _install_dict_backed_cache(provider)
-    answer = Mock(artist=None, album=None, song=None)
+
+    def make_track(item_id: str) -> Child:
+        track = Child.from_json(
+            (FIXTURES_DIR / "tracks" / "spec-child.track.json").read_text(encoding="utf-8")
+        )
+        track.id = item_id
+        track.title = item_id
+        track.replay_gain = None
+        return track
+
+    folder_tracks = {
+        1: make_track("track-folder-1"),
+        2: make_track("track-folder-2"),
+    }
+
+    async def search3(*, music_folder_id: int, **_kwargs: Any) -> Mock:
+        return Mock(artist=None, album=None, song=[folder_tracks[music_folder_id]])
+
     provider.conn = Mock()
-    provider.conn.search3 = AsyncMock(return_value=answer)
+    provider.conn.search3 = AsyncMock(side_effect=search3)
 
     provider._music_folder_id = 1
-    await provider.search("query", [MediaType.TRACK], limit=3)
+    folder_1 = await provider.search("query", [MediaType.TRACK], limit=3)
     provider._music_folder_id = 2
-    await provider.search("query", [MediaType.TRACK], limit=3)
+    folder_2 = await provider.search("query", [MediaType.TRACK], limit=3)
     await asyncio.gather(*store_tasks)
 
+    provider._music_folder_id = 1
+    warm_folder_1 = await provider.search("query", [MediaType.TRACK], limit=3)
+    provider._music_folder_id = 2
+    warm_folder_2 = await provider.search("query", [MediaType.TRACK], limit=3)
+
+    assert [track.item_id for track in folder_1.tracks] == ["track-folder-1"]
+    assert [track.item_id for track in folder_2.tracks] == ["track-folder-2"]
+    assert [track.item_id for track in warm_folder_1.tracks] == ["track-folder-1"]
+    assert [track.item_id for track in warm_folder_2.tracks] == ["track-folder-2"]
     assert provider.conn.search3.await_args_list == [
         call(
             query="query",
