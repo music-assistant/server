@@ -820,6 +820,16 @@ def _related_item_provider(
     return info.provider_domain or item_provider
 
 
+def _artist_provider(info: ArtistInfo, item_provider: str, mass: MusicAssistant) -> str:
+    """Return the provider instance or domain an entry's artist is on."""
+    provider = mass.get_provider(info.provider_instance, return_unavailable=True)
+    if info.provider_domain and getattr(provider, "is_streaming_provider", False):
+        # accounts of a streaming service share its catalog, so an artist has the same uri
+        # in the entries of each of them
+        return info.provider_domain
+    return _related_item_provider(info, item_provider, mass)
+
+
 def _construct_track(
     item: PlaylistItem,
     metadata: dict[str, str],
@@ -834,7 +844,7 @@ def _construct_track(
     """Construct a Track from playlist item data, including artists and album."""
     artists: UniqueList[Artist | ItemMapping] = UniqueList()
     for artist_info in item.artists:
-        artist_provider = _related_item_provider(artist_info, item_provider, mass)
+        artist_provider = _artist_provider(artist_info, item_provider, mass)
         artist_item_id = artist_info.item_id or artist_info.name
         artists.append(
             ItemMapping(

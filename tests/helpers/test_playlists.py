@@ -16,6 +16,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
+    Artist,
     Audiobook,
     AudioFormat,
     AudioMetadata,
@@ -2434,7 +2435,9 @@ def test_referenced_artist_album_and_podcast_keep_their_source(
 
     mass = MagicMock()
     mass.get_provider.side_effect = lambda ref, **_kwargs: (
-        MagicMock(domain="plex", instance_id=ref) if ref in loaded else None
+        MagicMock(domain="plex", instance_id=ref, is_streaming_provider=False)
+        if ref in loaded
+        else None
     )
     mapping = ProviderMapping(item_id="1", provider_domain="plex", provider_instance="plex--2")
     track = Track(
@@ -2468,6 +2471,48 @@ def test_referenced_artist_album_and_podcast_keep_their_source(
         read_track.album.provider,
         read_episode.podcast.provider,
     ] == [expected] * 3
+
+
+@pytest.mark.parametrize("referenced", [False, True], ids=["full artist", "reference"])
+def test_an_artist_is_the_same_on_each_account_of_a_streaming_service(referenced: bool) -> None:
+    """Songs added from two accounts of a service lead to one and the same artist."""
+    mass = MagicMock()
+    mass.get_provider.side_effect = lambda ref, **_kwargs: MagicMock(
+        domain="spotify", instance_id=ref, is_streaming_provider=True
+    )
+    entries = []
+    for number, account in enumerate(("spotify--1", "spotify--2")):
+        artist = Artist(
+            item_id="artist1",
+            provider=account,
+            name="Radiohead",
+            provider_mappings={
+                ProviderMapping(
+                    item_id="artist1", provider_domain="spotify", provider_instance=account
+                )
+            },
+        )
+        track = Track(
+            item_id=f"track{number}",
+            provider=account,
+            name="Song",
+            provider_mappings={
+                ProviderMapping(
+                    item_id=f"track{number}", provider_domain="spotify", provider_instance=account
+                )
+            },
+            artists=UniqueList([ItemMapping.from_item(artist) if referenced else artist]),
+        )
+        entries.append(media_item_to_playlist_item(track))
+
+    tracks = [
+        construct_media_item_from_playlist_item(entry, mass)
+        for entry in parse_m3u(generate_m3u("Mix", entries))
+    ]
+
+    assert [cast("Track", track).artists[0].uri for track in tracks] == [
+        "spotify://artist/artist1"
+    ] * 2
 
 
 def _apply_single_moves(items: list[int], steps: list[tuple[int, int]]) -> list[int]:
