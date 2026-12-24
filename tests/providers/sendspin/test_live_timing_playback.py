@@ -426,3 +426,41 @@ async def test_announcement_after_dropped_audio_is_heard_whole(
     heard = push_stream.heard_clip()
     assert [frames for _, frames in heard] == pytest.approx([_CLIP_FRAMES], abs=10)
     assert heard[0][0] == pytest.approx(start_us + ANNOUNCEMENT_DUCK_LEAD_S * 1_000_000, abs=6_000)
+
+
+async def test_track_skip_during_an_announcement_leaves_it_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The clip plays on over a flush and the silence after it, then the play times apply again."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    overlay = _overlay()
+    next_track_us = _PLAY_US + 1_500_000
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        for i in range(7):
+            timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + i * 100_000_000)
+            yield _CHUNK
+            await push_stream.wait_for_commits(1 + i)
+            if i == 0:
+                assert push_stream.session.mix_announcement(overlay)
+        # the skip comes with the first third of the clip sent and none of it heard
+        sent = [frames for _, frames in push_stream.heard_clip()]
+        assert sent == pytest.approx([_CHUNK_FRAMES - _HELD], abs=10)
+        timing.new_epoch()
+        for _ in range(4):
+            timing.add_silence(7 * _CHUNK_FRAMES, _CHUNK_FRAMES)
+            yield _CHUNK
+        # the silence is committed, or left out
+        for _ in range(50):
+            await asyncio.sleep(0)
+        push_stream.session.end_announcement(overlay)
+        timing.add_audio(_CHUNK_FRAMES, next_track_us * 1000)
+        yield _CHUNK
+
+    push_stream, _ = await _play(monkeypatch, timing, _source)
+
+    assert [frames for _, frames in push_stream.heard_clip()] == pytest.approx(
+        [_CLIP_FRAMES], abs=10
+    )
+    assert push_stream.clears == 0
+    assert push_stream.explicit_starts == [_PLAY_US, *[None] * 10, next_track_us]

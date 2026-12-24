@@ -138,6 +138,14 @@ class LiveTimeline:
         self._adjust = self._clamp(self._skew)
         return Placement(0, round(play_us), self._adjust, self._generation, now_us)
 
+    def append(self, now_us: int) -> Placement:
+        """
+        Place a chunk right after the last one, whenever the source wants it played.
+
+        :param now_us: Current time on the timeline's clock.
+        """
+        return Placement(0, None, self._adjust, self._generation, now_us)
+
     def committed(
         self, placement: Placement, start_us: int, frames_in: int, frames_out: int
     ) -> None:

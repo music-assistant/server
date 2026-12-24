@@ -44,7 +44,7 @@ from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_SAMPLE_RATE,
     BridgePlayerRole,
 )
-from music_assistant.providers.sendspin.live_timeline import DriftResampler, LiveTimeline
+from music_assistant.providers.sendspin.live_timeline import DriftResampler, LiveTimeline, Placement
 
 if TYPE_CHECKING:
     import logging
@@ -2083,18 +2083,19 @@ class SendspinPlaybackSession:
             if now_us - last_timeline_log_us >= _LIVE_TIMING_LOG_INTERVAL_US:
                 self.player.logger.debug("Live source timeline: %s", live_timeline.summary())
                 last_timeline_log_us = now_us
-            if found is None:
-                # inserted silence, or audio the source flushed
-                return await _leave_out(pending.duration_us)
-            offset, play_ns = found
-            # the source times its audio on the raw clock of the host, Sendspin on the
-            # server's timeline, which runs at the rate the server corrects it to
-            play_us = self.player.mass.timeline_clock.from_raw_ns(play_ns) / 1000
-            placement = live_timeline.place(play_us, frames - offset, now_us)
-            if placement is None:
-                return await _leave_out(pending.duration_us)
-            offset += placement.skip_frames
-            if offset == frames:
+            offset = 0
+            placement: Placement | None = None
+            if self._announcement is not None:
+                # the clip is mixed into this audio, so all of it plays, in order
+                placement = live_timeline.append(now_us)
+            elif found is not None:
+                offset, play_ns = found
+                # the source times its audio on the raw clock of the host, Sendspin on the
+                # server's timeline, which runs at the rate the server corrects it to
+                play_us = self.player.mass.timeline_clock.from_raw_ns(play_ns) / 1000
+                placement = live_timeline.place(play_us, frames - offset, now_us)
+            if placement is None or (offset := offset + placement.skip_frames) == frames:
+                # inserted silence, audio the source flushed or repeats, or audio that is late
                 return await _leave_out(pending.duration_us)
             if placement.play_start_us is not None:
                 drift_resampler.reset()
@@ -2140,7 +2141,8 @@ class SendspinPlaybackSession:
             epoch = timing.epoch
             while True:
                 epoch = await timing.wait_for_new_epoch(epoch)
-                if not committed_since_clear:
+                # the clip of an announcement is in the audio that was sent, so that plays out
+                if not committed_since_clear or self._announcement is not None:
                     continue
                 committed_since_clear = False
                 async with self._state_lock:
