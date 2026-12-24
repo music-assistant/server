@@ -1986,6 +1986,10 @@ class LocalFileSystemProvider(MusicProvider):
             book_folder = get_audiobook_folder(item.relative_parent_path)
             if is_image_file(item) and book_folder in files_by_folder:
                 artwork_by_folder.setdefault(book_folder, []).append(item)
+        missing_by_folder: dict[str, list[str]] = {}
+        for path in file_checksums.keys() - {item.relative_path for item in files}:
+            book_folder = get_audiobook_folder(os.path.dirname(path))
+            missing_by_folder.setdefault(book_folder, []).append(path)
         changed_folders: list[AudiobookFolder] = []
         for folder, folder_files in files_by_folder.items():
             await asyncio.sleep(0)
@@ -2054,6 +2058,7 @@ class LocalFileSystemProvider(MusicProvider):
                         files=folder_files,
                         changed=changed,
                         stored=stored,
+                        missing=missing_by_folder.get(folder, []),
                         incomplete=folder in failed_folders,
                     )
                 )
@@ -3244,6 +3249,8 @@ class LocalFileSystemProvider(MusicProvider):
             # we don't want the whole sync to crash on one folder so we catch all exceptions here
             self._report_failed_item(folder.path or ".", err)
         cur_filenames.update(folder.changed)
+        # also those that are gone: a file that could not be read may be what replaced them
+        cur_filenames.update(folder.missing)
         for path, checksum in folder.stored.items():
             if checksum == folder.signature:
                 await self._set_audiobook_checksum(path, None)
@@ -3381,15 +3388,20 @@ class LocalFileSystemProvider(MusicProvider):
         :param path: Relative path of the file.
         :param checksum: The checksum, or None to read the audiobook folder in the next sync.
         """
-        await self.mass.music.database.update(
-            DB_TABLE_PROVIDER_MAPPINGS,
-            {
-                "media_type": MediaType.AUDIOBOOK.value,
-                "provider_instance": self.instance_id,
-                "provider_item_id": path,
-            },
-            {"details": checksum},
+        library_item = await self.mass.music.audiobooks.get_library_item_by_prov_id(
+            path, self.instance_id
         )
+        # the item may be removed from the library while the sync runs
+        if library_item is None:
+            return
+        with contextlib.suppress(MediaNotFoundError):
+            await self.mass.music.update_provider_mapping(
+                MediaType.AUDIOBOOK,
+                library_item.item_id,
+                self.instance_id,
+                path,
+                details=checksum,
+            )
 
     async def _get_loose_chapters(self, folder: str, signature: str) -> list[str]:
         """

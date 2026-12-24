@@ -235,12 +235,12 @@ book of its own and the sync removes a book stored for it before. The album tag 
 without one, a file without a track tag gives its title, and otherwise the book folder its name.
 
 The sync reads a book folder with new or changed files as a whole: every file once, then it finds
-all books in those tags, and only then it stores them. When a file or a disc folder can not be read,
-nothing of that folder is stored or removed and the next sync tries again. A part that was stored as
-a book of its own before the other parts arrived gives its library item to the whole book when both
-have the same name and author; the item gets the length, chapters and path of the whole book and
-keeps its favourite and its copies at other sources. Otherwise the part keeps an item of its own,
-and playing that plays just its file.
+all books in those tags, and only then it stores them. When a file or a disc folder can not be
+read, nothing of that folder is stored or removed and the next sync tries its new and changed files
+again. A part that was stored as a book of its own before the other parts arrived gives its library
+item to the whole book when both have the same name and author; the item gets the length, chapters
+and path of the whole book and keeps its favourite and its copies at other sources. Otherwise the
+part keeps an item of its own, and playing that plays just its file.
 
 A book of several files is stored with the signature of its book folder and disc folders, their
 audio files and artwork, so a change to any of them, on any disc, reads the folder again. The

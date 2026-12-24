@@ -1038,3 +1038,35 @@ async def test_a_file_with_another_book_loses_the_copies_of_the_old_one(
     audiobook = await mass.music.audiobooks.get_library_item(audiobook.item_id)
     assert audiobook.name == "Another Book"
     assert [x.item_id for x in audiobook.provider_mappings] == ["Author/Single.m4b"]
+
+
+async def test_a_replaced_first_part_that_can_not_be_read_yet_keeps_the_book(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A book keeps its library item while the file that replaces its first part is copied."""
+    book = tmp_path / "Tagged Author" / "Book"
+    _write_files(book, "part1.mp3", "part2.mp3")
+    _write_files(tmp_path / "Tagged Author" / "Other", "Single.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+    stored_book = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Tagged Author/Book/part1.mp3", INSTANCE_ID
+    )
+    assert stored_book is not None
+
+    (book / "part1.mp3").rename(book / "part1.m4b")
+    parse_tags = provider._parse_tags
+
+    async def _fail_first_part(item: FileSystemItem) -> AudioTags:
+        if item.filename == "part1.m4b":
+            raise InvalidDataError("still being copied")
+        return await parse_tags(item)
+
+    with patch.object(provider, "_parse_tags", new=_fail_first_part):
+        await _sync(provider)
+    assert "Tagged Author/Book/part1.mp3" in await _library_mappings(mass)
+
+    await _sync(provider)
+    audiobook = await mass.music.audiobooks.get_library_item(stored_book.item_id)
+    assert [x.item_id for x in audiobook.provider_mappings] == ["Tagged Author/Book/part1.m4b"]
+    assert audiobook.duration == 2 * CHAPTER_DURATION
