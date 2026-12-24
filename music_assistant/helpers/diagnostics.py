@@ -111,8 +111,13 @@ _RE_MEDIA_FOLDER = re.compile(
     rf"(?:(?<=['\"])({_MEDIA_ROOTS}){_QUOTED_FOLDER_REST}|"
     rf"(?<![^\s\"'(\[=:,])({_MEDIA_ROOTS}){_FOLDER_REST})"
 )
-# the folders in the summary of a scan, which are relative to the root of the library
-_RE_UNREAD_FOLDERS = re.compile(r"(?<= could not be read \(e\.g\. )[^\r\n]+?(?=\)?$)", re.MULTILINE)
+# the folders a scan could not read, which are relative to the root of the library or a URL
+_RE_UNREAD_FOLDERS = re.compile(
+    r"(?<= could not be read \(e\.g\. )[^\r\n]+?(?=\)?$)|"
+    r"(?<=WebDAV error scanning )[^\r\n]+?(?=: |$)|"
+    r"(?<=WebDAV connection timeout: )\S+",
+    re.MULTILINE,
+)
 # network shares, as a URL or as //server/share
 _RE_SHARE = re.compile(
     r"(?i)\b((?:smb|cifs|nfs|afp|s?ftp|webdavs?)://)[^\s\"',]+|"
@@ -147,7 +152,8 @@ _RE_LOGGED_DEVICE = re.compile(
 )
 # host names of a home network, and any host that serves Home Assistant on its own port
 _RE_LOCAL_HOST = re.compile(
-    r"(?i)(?<![\w./@<-])(?!(?:homeassistant|musicassistant|music-assistant)\.local\b)"
+    r"(?i)(?:(?<=://)|(?<![\w./<-]))"
+    r"(?!(?:homeassistant|musicassistant|music-assistant)\.local\b)"
     r"([a-z0-9](?:[\w-]|\.(?=\w))*?)"
     r"(\.(?:local|lan|home|internal|localdomain|home\.arpa|fritz\.box))(?![\w(\[=-]|\.\w)"
 )
@@ -178,17 +184,22 @@ class PersonalData:
         """
         Initialize the personal data.
 
-        :param names: The names of players, users and servers, each with what replaces it.
-        :param folders: The folders to replace together with everything below them.
+        :param names: The names of players, users and servers, each with what replaces it. They
+            are replaced in whatever case a text has them.
+        :param folders: The folders, as a path or a URL, to replace together with everything
+            below them.
         :param secret_values: The passwords and other values a user entered, each with what
             replaces it.
         """
-        self._names = dict(names or {})
+        self._names = {name.casefold(): value for name, value in (names or {}).items()}
         self._secret_values = dict(secret_values or {})
-        self._names_pattern = _compile_any(self._names, r"(?<!\w)(?:{})(?!\w)")
+        self._names_pattern = _compile_any(names or {}, r"(?i)(?<!\w)(?:{})(?!\w)")
         self._secrets_pattern = _compile_any(self._secret_values, r"(?<!\w)(?:{})(?!\w)")
         self._folders_pattern = _compile_any(
-            folders, rf"(?<![\w/])(?:{{}})(?:{_QUOTED_FOLDER_REST}|{_FOLDER_REST}|(?![\w/]))"
+            folders,
+            rf"(?<![\w/])(?:{{}})(?:{_QUOTED_FOLDER_REST}|{_FOLDER_REST}|(?![\w/]))"
+            # the query of a URL
+            r"(?:\?[^\s\"'<>]*)?",
         )
 
     def redact_secrets(self, text: str) -> str:
@@ -210,7 +221,11 @@ class PersonalData:
         :param text: The text to redact.
         """
         if self._names_pattern:
-            text = self._names_pattern.sub(lambda m: self._names[m.group(0)], text)
+            text = self._names_pattern.sub(
+                # a few letters have another case that casefold() does not know
+                lambda m: self._names.get(m.group(0).casefold(), "<redacted-name>"),
+                text,
+            )
         return text
 
 

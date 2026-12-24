@@ -14,6 +14,7 @@ from music_assistant.constants import (
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
     CONF_PROVIDERS,
+    CONF_STORAGE_SHARES,
 )
 from music_assistant.helpers.diagnostics import PersonalData, get_placeholder
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
@@ -25,20 +26,25 @@ if TYPE_CHECKING:
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
 
-# names that say nothing about a user, and that logged texts are full of
+# names that say nothing about a user, and that logged texts and placeholders are full of
 GENERIC_NAMES: Final = frozenset(
     {
+        "account",
         "admin",
         "administrator",
         "audio",
         "default",
+        "device",
+        "entity",
         "guest",
         "home",
         "hass",
         "home assistant",
         "homeassistant",
+        "host",
         "local",
         "localhost",
+        "mac",
         "mass",
         "media",
         "music",
@@ -47,10 +53,12 @@ GENERIC_NAMES: Final = frozenset(
         "music_assistant",
         "musicassistant",
         "none",
+        "path",
         "player",
         "public",
         "root",
         "server",
+        "share",
         "speaker",
         "supervisor",
         "test",
@@ -99,8 +107,17 @@ async def get_personal_data(mass: MusicAssistant) -> PersonalData:
     for location in mass.storage.get_locations():
         if location.managed:
             folders.add(location.path)
+        if location.share and location.share.startswith("/"):
+            _add_folder(folders, location.share)
+        else:
+            _add_account(names, "share", location.share)
+        _add_account(names, "share", location.share_name)
         _add_account(names, "user", location.username)
-        _add_host(names, location.server)
+        if not _add_host(names, location.server):
+            _add_account(names, "host", location.server)
+    for key, value in _iter_values(mass, mass.config.get(CONF_STORAGE_SHARES, {})):
+        if SECRET_KEY_PATTERN.search(key):
+            _add_secret(secret_values, key, value)
     for user in await mass.webserver.auth.list_users():
         _add_account(names, "user", user.username)
         _add_account(names, "user", user.display_name)
@@ -108,9 +125,12 @@ async def get_personal_data(mass: MusicAssistant) -> PersonalData:
     _add_player_names(mass, names)
     _add_provider_names(mass, names)
     # an account or player named after a provider is not personal, and logs are full of those
-    for manifest in mass.get_provider_manifests():
-        for name in (manifest.domain, manifest.name, manifest.name.lower()):
-            names.pop(name, None)
+    provider_types = {
+        name.casefold()
+        for manifest in mass.get_provider_manifests()
+        for name in (manifest.domain, manifest.name)
+    }
+    names = {name: value for name, value in names.items() if name.casefold() not in provider_types}
     return PersonalData(names, folders, secret_values)
 
 
@@ -180,13 +200,10 @@ def _add_settings(
                     _add_secret(secret_values, key, value)
                     continue
                 if value.startswith("/"):
-                    # a folder right below the root, as "/media", is common to many installs
-                    if value.rstrip("/").count("/") > 1:
-                        folders.add(value.rstrip("/"))
+                    _add_folder(folders, value)
                     continue
-                if "://" in value and urlparse(value).path.strip("/"):
-                    # the path of a private feed is what grants access to it
-                    secret_values[value] = f"<redacted-{key}>"
+                if "://" in value:
+                    _add_url_folder(folders, value)
                 if not _add_host(names, value) and ACCOUNT_KEY_PATTERN.search(key):
                     _add_account(names, "account", value)
 
@@ -195,6 +212,24 @@ def _add_secret(secret_values: dict[str, str], key: str, value: str) -> None:
     """Add a password, token or other secret, also in the form a URL holds it."""
     if len(value) >= MIN_SECRET_LENGTH and not _is_generic(value):
         secret_values[value] = secret_values[quote(value, safe="")] = f"<redacted-{key}>"
+
+
+def _add_folder(folders: set[str], path: str) -> None:
+    """Add a folder, unless it is right below the root, as "/media", which many installs have."""
+    if path.rstrip("/").count("/") > 1:
+        folders.add(path.rstrip("/"))
+
+
+def _add_url_folder(folders: set[str], url: str) -> None:
+    """Add the folder a URL points at, as that of a music server or a private feed."""
+    base_url = url.partition("?")[0].rstrip("/")
+    try:
+        has_path = urlparse(base_url).path != ""
+    except ValueError:
+        # what is no valid URL has no host to take out, so it goes as a whole
+        has_path = True
+    if has_path:
+        folders.add(base_url)
 
 
 def _add_account(names: dict[str, str], kind: str, name: str | None) -> None:
@@ -219,7 +254,7 @@ def _add_host(names: dict[str, str], value: str | None) -> bool:
         if not HOST_NAME_PATTERN.fullmatch(host):
             return False
     if not _is_generic(host) and not _is_ip_address(host):
-        names[host] = names[host.lower()] = get_placeholder("host", host.lower())
+        names[host] = get_placeholder("host", host.lower())
     return True
 
 

@@ -135,6 +135,8 @@ if TYPE_CHECKING:
         ("connect to alices-nas.local:445", ["alices-nas"], ["<host-", ".local:445"]),
         ("connect to nas.alice.lan failed", ["nas.alice"], ["<host-", ".lan failed"]),
         ("wss://ha.alice.example:8123/api", ["alice"], ["wss://<host-", ":8123/api"]),
+        ("http://alices-nas.local:8000/a", ["alices-nas"], ["http://<host-", ".local:8000/a"]),
+        ("http://bob:pw@alices-nas.lan/a", ["bob", "alices-nas"], ["@<host-", ".lan/a"]),
         ("http://homeassistant.local:8123", [], ["http://homeassistant.local:8123"]),
         ("await self.local() in asyncio.home", [], ["self.local()"]),
         # Home Assistant entities
@@ -154,6 +156,12 @@ if TYPE_CHECKING:
             "Skipping: 2 folder(s) could not be read (e.g. Pink Floyd (UK)/Scans, Abba)",
             ["Pink", "Scans", "Abba"],
             ["2 folder(s) could not be read (e.g. <path-"],
+        ),
+        (
+            "WebDAV error scanning Pink Floyd/Live 1977: WebDAV connection timeout: "
+            "http://nas.example/Pink%20Floyd/Live%201977/",
+            ["Pink", "Live", "nas.example"],
+            ["WebDAV error scanning <path-", ": WebDAV connection timeout: <path-"],
         ),
         # timestamps and version numbers must survive
         ("at 12:34:56.789 version 1.2.3 happened", [], ["12:34:56.789", "1.2.3"]),
@@ -192,8 +200,8 @@ def test_sanitize_text_personal_data() -> None:
     """Test that the names, folders and secrets of an install are replaced."""
     personal_data = PersonalData(
         names={"Kitchen": "<player-1>", "Kitchen Left": "<player-2>", "C++ (den)": "<player-3>"},
-        folders=["/data/tunes"],
-        secret_values={"hunter2": "<redacted-password>", "https://feed.example/alice": "<url>"},
+        folders=["/data/tunes", "https://feed.example/alice"],
+        secret_values={"hunter2": "<redacted-password>"},
     )
     for raw, expected in (
         ("Kitchen Left follows Kitchen", "<player-2> follows <player-1>"),
@@ -201,9 +209,17 @@ def test_sanitize_text_personal_data() -> None:
         # a name inside another word is not the name
         ("Kitchens", "Kitchens"),
         ("login with hunter2 failed", "login with <redacted-password> failed"),
-        ("GET https://feed.example/alice failed", "GET <url> failed"),
+        # a log can have a name in another case
+        ("KITCHEN and kitchen went", "<player-1> and <player-1> went"),
     ):
         assert sanitize_text(raw, personal_data) == expected
+    # the Turkish dotless i equals an i to a pattern, but not to casefold()
+    turkish = PersonalData(names={"Mini": "<player-4>"})
+    assert sanitize_text("m\u0131n\u0131 left", turkish) == "<redacted-name> left"
+    for url in ("alice", "alice/", "alice/Pink%20Floyd/", "alice?key=secret", "alice/a?key=secret"):
+        result = sanitize_text(f"GET https://feed.example/{url} failed", personal_data)
+        assert result.startswith("GET <path-")
+        assert result.endswith("> failed")
     folder = sanitize_text("cannot scan /data/tunes/Pink Floyd/The Wall: gone", personal_data)
     assert folder.startswith("cannot scan <path-")
     assert folder.endswith(": gone")

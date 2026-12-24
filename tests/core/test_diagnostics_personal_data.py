@@ -14,8 +14,10 @@ from music_assistant.constants import (
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
     CONF_PROVIDERS,
+    CONF_STORAGE_SHARES,
 )
 from music_assistant.controllers.diagnostics.personal_data import get_personal_data
+from music_assistant.controllers.storage.models import StorageKind, StorageLocation, StorageUsage
 from music_assistant.helpers.diagnostics import get_placeholder, sanitize_text
 from music_assistant.helpers.json import json_dumps
 from tests.common import MockProvider, attach_mock, use_player_registry
@@ -36,11 +38,20 @@ def mass(mass_minimal: MusicAssistant) -> MusicAssistant:
     mass_minimal._provider_manifests["test_music"].name = "Test Music"
     mass_minimal.storage = MagicMock()
     mass_minimal.storage.get_locations.return_value = [
-        MagicMock(
-            managed=True, path="/data/mounts/tunes", username="aliceshare", server="nas.example"
+        _get_location("/data/mounts/tunes", share_name="alices_tunes", username="aliceshare"),
+        _get_location("/data/mounts/nfs", server="nas.example", share="/volume1/alicenfs"),
+        StorageLocation(
+            path="/",
+            name="Data",
+            usage=StorageUsage.DATA,
+            kind=StorageKind.LOCAL_DISK,
+            available=True,
         ),
-        MagicMock(managed=False, path="/", username=None, server=None),
     ]
+    mass_minimal.config.set(
+        f"{CONF_STORAGE_SHARES}/alices_tunes",
+        {"password": mass_minimal.config.encrypt_string("share-secret")},
+    )
     mass_minimal.webserver = MagicMock()
     mass_minimal.webserver.auth.list_users = AsyncMock(
         return_value=[
@@ -49,6 +60,29 @@ def mass(mass_minimal: MusicAssistant) -> MusicAssistant:
         ]
     )
     return mass_minimal
+
+
+def _get_location(
+    path: str,
+    *,
+    share_name: str | None = None,
+    server: str = "alicesnas",
+    share: str = "Alices Music",
+    username: str | None = None,
+) -> StorageLocation:
+    """Return the location of a network share that could not be mounted."""
+    return StorageLocation(
+        path=path,
+        name="Share",
+        usage=StorageUsage.MEDIA,
+        kind=StorageKind.NETWORK_SHARE,
+        available=False,
+        managed=True,
+        share_name=share_name,
+        server=server,
+        share=share,
+        username=username,
+    )
 
 
 async def test_player_names(mass: MusicAssistant) -> None:
@@ -120,6 +154,7 @@ async def test_provider_setup(mass: MusicAssistant) -> None:
                 "server_url": "https://music.bob.example:8096/",
                 "feed_url": "https://feeds.example/private/bob",
                 "quality": "lossless",
+                "other_url": "http://[my-server",
             },
             "setup_data": {
                 "username": "bob99",
@@ -136,6 +171,9 @@ async def test_provider_setup(mass: MusicAssistant) -> None:
         "/data/tunes/Artist",
         "music.bob.example",
         "https://feeds.example/private/bob",
+        "https://feeds.example/private/bob/Artist",
+        "http://[my-server",
+        "BOB99",
         "bob99",
         "open sesame/1",
         "open%20sesame%2F1",
@@ -150,8 +188,23 @@ async def test_users_and_shares(mass: MusicAssistant) -> None:
     """The names of users and the account, server and folder of a network share are replaced."""
     personal_data = await get_personal_data(mass)
 
-    for private in ("alice", "Alice Example", "aliceshare", "nas.example", "/data/mounts/tunes"):
+    for private in (
+        "alice",
+        "Alice Example",
+        "aliceshare",
+        "alices_tunes",
+        "alicesnas",
+        "Alices Music",
+        "nas.example",
+        "/volume1/alicenfs",
+        "/data/mounts/tunes",
+        "share-secret",
+    ):
         assert private not in sanitize_text(f"It said {private} here", personal_data)
+    warning = sanitize_text("Unable to mount network share alices_tunes: no route", personal_data)
+    assert warning == (
+        f"Unable to mount network share {get_placeholder('share', 'alices_tunes')}: no route"
+    )
     # a name that anyone could have says nothing about the user
     assert sanitize_text("admin signed in", personal_data) == "admin signed in"
 
