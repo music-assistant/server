@@ -1,5 +1,18 @@
 {
   "config_entries": {
+    "dlna_title_format": {
+      "label": "DLNA title display",
+      "description": "Choose whether the DLNA title includes the artist and album.",
+      "options": {
+        "title": "Title only",
+        "title-artist-album": "Title - Artist - Album",
+        "title-artist-album-slash": "Title / Artist / Album"
+      }
+    },
+    "dlna_title_utf8": {
+      "label": "Send DLNA metadata as UTF-8",
+      "description": "Send non-ASCII characters directly in title, artist and album metadata for compatible devices."
+    },
     "manual_discovery_ip_addresses": {
       "label": "Manual device addresses (IP or description URL)",
       "description": "If a device is not discovered automatically, add it manually using its IPv4 address (e.g. 192.168.1.50) or, if the device does not respond to that, the full description URL (e.g. http://192.168.1.50:8080/description.xml)."

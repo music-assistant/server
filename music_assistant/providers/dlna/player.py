@@ -2,9 +2,11 @@
 
 import asyncio
 import functools
+import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Concatenate
 from urllib.parse import urljoin, urlparse
@@ -339,6 +341,29 @@ class DLNAPlayer(PlayerProtocol):
         await self.device.async_play()
         self._schedule_state_refresh()
 
+    def _display_metadata(
+        self, media: PlayerMedia, url: str, serves_as_file: bool
+    ) -> tuple[PlayerMedia, str]:
+        """Build DLNA metadata for the selected title format."""
+        title_format = self.get_config_value("dlna_title_format", return_type=str)
+        separators = {"title-artist-album": " - ", "title-artist-album-slash": " / "}
+        if (separator := separators.get(title_format)) and media.title:
+            media = replace(
+                media, title=separator.join(filter(None, (media.title, media.artist, media.album)))
+            )
+        metadata = create_didl_metadata(media, url, serves_as_file)
+        if self.get_config_value("dlna_title_utf8", return_type=bool):
+            metadata = re.sub(
+                r"(<(dc:title|dc:creator|upnp:artist|upnp:album)>)(.*?)(</\2>)",
+                lambda match: (
+                    match.group(1)
+                    + re.sub(r"&#(\d+);", lambda char: chr(int(char.group(1))), match.group(3))
+                    + match.group(4)
+                ),
+                metadata,
+            )
+        return media, metadata
+
     @catch_request_errors
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on given player."""
@@ -354,7 +379,7 @@ class DLNAPlayer(PlayerProtocol):
         await self._clear_next_media()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         serves_as_file = self.mass.streams.stream_url_serves_as_file(url)
-        didl_metadata = create_didl_metadata(media, url, serves_as_file)
+        media, didl_metadata = self._display_metadata(media, url, serves_as_file)
         title = media.title or media.uri
         # optimistically set the state here to help in case of a player
         # that is slow or failing to report state changes.
@@ -388,7 +413,7 @@ class DLNAPlayer(PlayerProtocol):
             # a second handover of the current file must not come after the next track
             await asyncio.wait([check])
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        didl_metadata = create_didl_metadata(
+        media, didl_metadata = self._display_metadata(
             media, url, self.mass.streams.stream_url_serves_as_file(url)
         )
         title = media.title or media.uri

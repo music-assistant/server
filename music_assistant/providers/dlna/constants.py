@@ -1,6 +1,6 @@
 """Constants for DLNA provider."""
 
-from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import create_sample_rates_config_entry
@@ -26,6 +26,21 @@ OHNET_STATE_VARIABLES = {
 
 PLAYER_CONFIG_ENTRIES = [
     create_sample_rates_config_entry(max_sample_rate=192000, max_bit_depth=24),
+    ConfigEntry(
+        key="dlna_title_format",
+        type=ConfigEntryType.STRING,
+        default_value="title",
+        options=[
+            ConfigValueOption("title", title="Title only"),
+            ConfigValueOption("title-artist-album", title="Title - Artist - Album"),
+            ConfigValueOption("title-artist-album-slash", title="Title / Artist / Album"),
+        ],
+    ),
+    ConfigEntry(
+        key="dlna_title_utf8",
+        type=ConfigEntryType.BOOLEAN,
+        default_value=False,
+    ),
     # Replace Pause with Stop for legacy audiophile gear that does not support pause on unseekable streams (e.g., radio or chunked HTTP).
     ConfigEntry(
         key="replace_pause_with_stop",
