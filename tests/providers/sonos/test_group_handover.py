@@ -596,6 +596,13 @@ def _holds_no_lock(home: _Household) -> bool:
     return not any(lock.locked() for lock in home.player_locks._player_command_locks.values())
 
 
+def _both_players_locked(home: _Household) -> bool:
+    """Return whether a command holds the playback locks of Kitchen's and Bathroom's player."""
+    return all(
+        home.player_locks.is_player_locked(f"pl_{speaker}") for speaker in (KITCHEN, BATHROOM)
+    )
+
+
 def _kept(speaker: SonosPlayer) -> dict[str, object]:
     """Return what a speaker keeps for the cloud queue it has loaded."""
     return {
@@ -2241,7 +2248,9 @@ class _RealQueues:
         # the locks find the owner of each player among these players, as the server does
         players._players = home.player_locks._players
         _use_player_locks(players, home.player_locks)
-        # a stop of a player reaches its speaker
+        # a stop of a player reaches its speaker the way the players controller sends it
+        players._get_reachable_player = MethodType(PlayerController._get_reachable_player, players)
+        players._fake_pause_task_id = PlayerController._fake_pause_task_id
         players._handle_cmd_stop = AsyncMock(side_effect=self._stop_player)
         mass.signal_event.side_effect = self._signalled
         self.queues = queues = bare_queue_controller()
@@ -2323,12 +2332,9 @@ class _RealQueues:
         self.queues._queue_data[queue_id] = PlayerQueueData(queue=queue, items=items)
 
     async def _stop_player(self, player_id: str) -> None:
-        """Stop the speaker of a player, and record the queue the player held then."""
+        """Stop a player as the players controller does, and record the queue it held then."""
         self.log.append(("stop", player_id, self.queues.queue_id_for(player_id)))
-        player = self.queues.mass.players.get_player(player_id)
-        assert player is not None
-        assert player.own_protocol is not None
-        await player.own_protocol.stop()
+        await PlayerController._handle_cmd_stop(self.queues.mass.players, player_id)
 
     def _published(self, player: Player, changed_values: dict[str, Any], **_kwargs: object) -> None:
         """Record what a player published, and let its queue follow it as the controller does."""
@@ -2462,17 +2468,17 @@ def _assert_plays_on(real: _RealQueues, *, holder: str, left: str) -> None:
     ("holder", "command"),
     [
         (KITCHEN, "changes nothing"),
-        (KITCHEN, "loads something"),
+        (KITCHEN, "is given something else"),
         (KITCHEN, "stops the queue"),
         (BATHROOM, "changes nothing"),
-        (BATHROOM, "loads something"),
+        (BATHROOM, "is given something else"),
     ],
     ids=[
         "old leader, nothing",
-        "old leader, a load",
+        "old leader, given something else",
         "old leader, a stop",
         "new leader, nothing",
-        "new leader, a load",
+        "new leader, given something else",
     ],
 )
 async def test_an_own_queue_moves_only_once_a_command_on_either_player_is_done(
@@ -2483,8 +2489,8 @@ async def test_an_own_queue_moves_only_once_a_command_on_either_player_is_done(
 
     :param holder: The speaker whose player the command holds when the speakers move.
     :param command: What the command does before it lets go of the player, after the new leader
-        confirmed its role: nothing, a load on that speaker, or a stop of the queue that ends its
-        session.
+        confirmed its role: nothing, the first step of a load on that speaker (which marks it
+        as given something else to play), or a stop of the queue that ends its session.
     """
     monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
     real = _RealQueues(home)
@@ -2512,8 +2518,8 @@ async def test_an_own_queue_moves_only_once_a_command_on_either_player_is_done(
         assert ("move", KITCHEN_OWN, BATHROOM_OWN) not in real.log
         assert queues.queue_id_for(f"pl_{KITCHEN}") == KITCHEN_OWN
         assert queues.queue_id_for(f"pl_{BATHROOM}") == BATHROOM_OWN
-    if command == "loads something":
-        # the speaker plays what it was given, and the other one plays the copy on
+    if command == "is given something else":
+        # the queues stay, and neither speaker is told to stop
         assert queues.queue_data(KITCHEN_OWN).session_id == "session"
         assert all(home.commands(player_id) == [] for player_id in home.speakers)
     elif command == "stops the queue":
@@ -2540,8 +2546,8 @@ async def _start_a_command_that_holds(
     :param home: The household.
     :param real: The players and their queues.
     :param holder: The speaker whose player the command holds.
-    :param command: What the command does before it lets go of the player: nothing, a load on
-        that speaker, or a stop of the own queue of Kitchen.
+    :param command: What the command does before it lets go of the player: nothing, the first
+        step of a load on that speaker, or a stop of the own queue of Kitchen.
     :return: The command, and the event that releases it.
     """
     holding, release = asyncio.Event(), asyncio.Event()
@@ -2561,7 +2567,7 @@ async def _start_a_command_that_holds(
             async with home.mass.players.get_group_and_player_lock(f"pl_{holder}"):
                 holding.set()
                 await release.wait()
-                if command == "loads something":
+                if command == "is given something else":
                     # what play_media does first
                     home.speakers[holder].cloud_queue_item_generation += 1
 
@@ -2593,6 +2599,7 @@ async def test_a_command_on_either_player_runs_once_the_old_leader_reports_for_i
     await asyncio.sleep(0.5)
     # Bathroom still follows Kitchen, so both wait for the player of Kitchen
     assert waits == [f"playback_pl_{KITCHEN}"] * 2
+    assert _both_players_locked(home)
 
     home.asked_too_early[BATHROOM] = 0
     await _until(lambda: ("moved",) in real.log)
@@ -2601,6 +2608,7 @@ async def test_a_command_on_either_player_runs_once_the_old_leader_reports_for_i
     assert home.player_locks._playback_owner_id(f"pl_{BATHROOM}") == f"pl_{BATHROOM}"
     held_back = home.kitchen._stepping_out
     assert [x for x in real.log if x[0] == "stop"] == []
+    assert _both_players_locked(home)
 
     home.asked_too_early[KITCHEN] = 0
     await asyncio.gather(*stops)
@@ -2614,7 +2622,8 @@ async def test_a_command_on_either_player_runs_once_the_old_leader_reports_for_i
     )
     assert queues.queue_id_for(f"pl_{BATHROOM}") == KITCHEN_OWN
     assert queues.queue_data(KITCHEN_OWN).session_id is None
-    assert home.commands(KITCHEN) == STOP
+    # Kitchen stands alone and plays nothing, so its stop has nothing to send it
+    assert home.commands(KITCHEN) == []
     assert home.commands(BATHROOM) == STOP
     assert _holds_no_lock(home)
 
@@ -2717,7 +2726,6 @@ async def test_a_queue_paused_while_the_new_leader_takes_its_role_stays_paused_o
     # how the players controller pauses a player
     for name in (
         "_handle_cmd_pause",
-        "_get_reachable_player",
         "_get_control_target",
         "_stop_player_or_its_queue",
         "get_active_queue",
@@ -2726,7 +2734,6 @@ async def test_a_queue_paused_while_the_new_leader_takes_its_role_stays_paused_o
         "_schedule_fake_pause_end",
     ):
         setattr(players, name, MethodType(getattr(PlayerController, name), players))
-    players._fake_pause_task_id = PlayerController._fake_pause_task_id
     players._get_active_audio_source = MagicMock(return_value=None)
     home.play(KITCHEN_OWN, "own0", group_queue=False)
     await asyncio.sleep(1)
