@@ -419,7 +419,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         the member its devices pick. A queue that plays in a session the new leader can lead on
         (see _session_to_hand_over) moves to it without a stop: the old leader steps out of the
         session. Otherwise a queue with items is moved to a newly selected leader, which
-        resumes it at the saved position when it played (accepting a brief audio gap).
+        resumes it at the saved position when it played and was not paused or stopped since
+        (accepting a brief audio gap).
         An empty queue stays with the old leader, and the new leader keeps its own.
         The other remaining members are regrouped under the new leader.
 
@@ -428,9 +429,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
             that should keep playing under a new leader.
         """
         active_queue = self.get_active_queue(leader)
-        # a queue that was just cleared can still read as playing: it has no music to hand over
-        moved_queue = active_queue if active_queue is not None and active_queue.items else None
-        was_playing = moved_queue is not None and moved_queue.state == PlaybackState.PLAYING
+        # read before the leader steps out, which ends its own playback
+        was_playing = active_queue is not None and active_queue.state == PlaybackState.PLAYING
         # The user's permission was checked on the player they acted on; the new leader
         # is the server's choice, so these steps run as the server.
         with system_auth_context():
@@ -453,6 +453,15 @@ class GroupCommandsMixin(_PlayerControllerBase):
                         leader, session, new_leader_protocol, other_protocol_ids
                     )
                     return
+            # a queue that was just cleared can still read as playing: it has no music to hand over
+            moved_queue = active_queue if active_queue is not None and active_queue.items else None
+            # a queue that a command halted by now (a pause, or a stop its player does not show
+            # yet) does not play on
+            if (
+                moved_queue is None
+                or self.mass.player_queues.queue_data(moved_queue.queue_id).halted_by_command
+            ):
+                was_playing = False
             if moved_queue is not None:
                 # Move the queue to the new leader. transfer_queue frees the new leader from
                 # the old leader's group and stops the old leader; the playback position

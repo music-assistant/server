@@ -1669,7 +1669,9 @@ loaded again either: Kitchen steps out of the group, its speakers pick the membe
 Office or Den, and the queue moves to the player of that member while it plays, at the place it
 reached. That member leads the other; Music Assistant picks no leader and regroups no one, and
 the stop of a power off finds Kitchen with the emptied queue. When the queue stays with Kitchen
-all the same, Office takes it over and plays it again from the place it was.
+all the same, Office takes it over and plays it again from the place it was. A queue that was
+paused while Kitchen stepped out is taken over without playing, and one that was cleared stays
+with Kitchen.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
@@ -1682,6 +1684,8 @@ all the same, Office takes it over and plays it again from the place it was.
   - `test_grouping.py::test_a_playing_leader_that_leaves_steps_out_of_its_session_which_plays_on`
   - `test_grouping.py::test_a_leader_that_hands_its_own_queue_over_leaves_it_to_the_member_its_speakers_pick`
   - `test_grouping.py::test_a_leader_whose_speakers_do_not_move_its_own_queue_has_it_played_again_on_a_member`
+  - `test_grouping.py::test_a_queue_paused_while_its_leader_steps_out_is_taken_over_without_playing`
+  - `test_grouping.py::test_a_queue_cleared_while_its_leader_steps_out_stays_with_that_leader`
   - `test_grouping.py::test_a_client_sees_the_music_play_on_while_its_leader_steps_out`
   - `test_grouping.py::test_a_new_leader_with_dsp_leads_on_where_each_speaker_applies_its_own_dsp`
   - `test_grouping.py::test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader`
@@ -1693,7 +1697,8 @@ all the same, Office takes it over and plays it again from the place it was.
 
 Kitchen leads Office and Den and plays its queue, on a protocol that lets another speaker lead
 the session on. Kitchen leaves the group, and in each case below it stops first: Office takes the
-queue and Den over and plays the queue again where it played. With a paused queue nothing plays.
+queue and Den over and plays the queue again where it played. With a paused or a just stopped
+queue nothing plays.
 
 | Kitchen leaves while | Because |
 |---|---|

@@ -993,11 +993,11 @@ Unless the protocol's devices pick it (below), the new leader is, of the members
 played to, the first that renders audio and can play on the protocol the group plays on, else the
 first that renders audio. It takes a queue with
 items over (a stopped one stays stopped at its position), the other members join it, and it plays
-on when the music was playing. With an empty queue nothing moves: the new leader is released from
-the old leader's group, keeps its own queue, and the other members join it. Without such a member,
-or with an idle queue when the leader leaves in another way (ungrouped, powered off, reporting
-itself off, taken by an external source), the group dissolves and the leader stops. How a sync
-group replaces a leader it loses is in
+on when the music was playing and was not paused or stopped by then. With an empty queue nothing
+moves: the new leader is released from the old leader's group, keeps its own queue, and the other
+members join it. Without such a member, or with an idle queue when the leader leaves in another
+way (ungrouped, powered off, reporting itself off, taken by an external source), the group
+dissolves and the leader stops. How a sync group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
 A playing queue reaches the new leader in one of three ways. On a protocol that moves the leader's
