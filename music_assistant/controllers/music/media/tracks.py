@@ -1286,10 +1286,15 @@ class TracksController(MediaControllerBase[Track]):
             matches = await self._match_provider_by_isrc(
                 base_track, provider, strict, ref_albums, match_remasters
             )
-        for artist in base_track.artists:
+        search_strings = [f"{artist.name} - {base_track.name}" for artist in base_track.artists]
+        if base_track.version and base_track.artists:
+            # a release named after its version can be missing from a search without it
+            search_strings.append(
+                f"{base_track.artists[0].name} - {base_track.name} {base_track.version}"
+            )
+        for search_str in search_strings:
             if matches:
                 break
-            search_str = f"{artist.name} - {base_track.name}"
             search_result = await self.search(search_str, provider.domain, limit=MATCH_SEARCH_LIMIT)
             for search_result_item in search_result:
                 if not search_result_item.available:
@@ -1416,7 +1421,7 @@ class TracksController(MediaControllerBase[Track]):
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
     ) -> list[tuple[int, TrackProviderMatch]]:
         """
-        Return ranked provider candidates from every credited-artist search query.
+        Return ranked provider candidates from the track's search queries.
 
         :param known_dead_mappings: Exact ``(instance_id, item_id)`` pairs already
             confirmed unresolvable.
@@ -1424,11 +1429,18 @@ class TracksController(MediaControllerBase[Track]):
         search_queries = list(
             dict.fromkeys(f"{artist.name} - {base_track.name}" for artist in base_track.artists)
         )
+        version_query = None
+        if base_track.version and base_track.artists:
+            # a release named after its version can be missing from a search without it
+            version_query = f"{base_track.artists[0].name} - {base_track.name} {base_track.version}"
+            search_queries.append(version_query)
         candidates: list[tuple[int, TrackProviderMatch]] = (
             [(0, mapped_match)] if mapped_match else []
         )
         seen_candidates: set[tuple[str, str]] = set()
         for search_query in search_queries:
+            if search_query == version_query and candidates:
+                break
             try:
                 search_results = await self.mass.music.search_provider(
                     search_query,
