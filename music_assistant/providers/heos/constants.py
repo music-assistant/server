@@ -46,6 +46,10 @@ CONNECT_MAX_ATTEMPTS: Final = 3
 CONNECT_INITIAL_RETRY_DELAY: Final = 5
 CONNECT_RETRY_BACKOFF_FACTOR: Final = 1.5
 
+# Seconds a lost controller connection gets to come back before its players go unavailable.
+# pyheos retries after 1, 3 and 7 seconds, or moves on to another HEOS device about every second.
+CONTROLLER_RECONNECT_GRACE: Final = 10
+
 # Gen 1 HEOS hardware (HS1) is limited to 48kHz/16-bit playback. Gen 2 (HS2)
 # and newer Denon/Marantz HEOS-enabled receivers support up to 192kHz/24-bit.
 # The "HS2" suffix is the canonical Gen 2 indicator; models in this allowlist

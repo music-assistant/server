@@ -277,6 +277,7 @@ class HeosPlayer(PlayerProtocol):
             media.uri,
         )
 
+        await cast("HeosPlayerProvider", self.provider).wait_for_reconnect()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         self._cancel_ma_playback_transition()
         self._ma_playback_starting = True
@@ -318,6 +319,7 @@ class HeosPlayer(PlayerProtocol):
         if player_ids_to_add is None and player_ids_to_remove is None:
             return
 
+        await cast("HeosPlayerProvider", self.provider).wait_for_reconnect()
         members: list[str] = copy(self._attr_group_members)
 
         #  Make sure we are always in the group
