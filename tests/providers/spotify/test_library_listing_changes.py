@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
+from music_assistant.providers.spotify import provider as spotify_provider
 from music_assistant.providers.spotify.constants import LIBRARY_FULL_READ_INTERVAL
 from music_assistant.providers.spotify.provider import SpotifyProvider
 from tests.common import use_real_create_task
@@ -41,11 +42,15 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
 
 
 class _Cache:
-    """Stand-in for the cache controller: one entry per key, served only for its checksum."""
+    """
+    Stand-in for the cache controller.
+
+    It holds one entry per key, served only for its checksum and until it expires.
+    """
 
     def __init__(self) -> None:
         """Initialize an empty cache."""
-        self.entries: dict[tuple[str, str], tuple[str | None, Any]] = {}
+        self.entries: dict[tuple[str, str], tuple[str | None, float, Any]] = {}
         self.written: list[str] = []
         self.get = AsyncMock(side_effect=self._get)
         self.set = AsyncMock(side_effect=self._set)
@@ -60,14 +65,21 @@ class _Cache:
         self, key: str, *, provider: str, checksum: str | None = None, **_kwargs: Any
     ) -> Any:
         stored = self.entries.get((key, provider))
-        if stored and (not checksum or stored[0] == checksum):
-            return stored[1]
+        if stored and (not checksum or stored[0] == checksum) and stored[1] >= time.time():
+            return stored[2]
         return None
 
     async def _set(
-        self, key: str, data: Any, *, provider: str, checksum: str | None = None, **_kwargs: Any
+        self,
+        key: str,
+        data: Any,
+        *,
+        provider: str,
+        checksum: str | None = None,
+        expiration: int = 30 * DAY,
+        **_kwargs: Any,
     ) -> None:
-        self.entries[(key, provider)] = (checksum, data)
+        self.entries[(key, provider)] = (checksum, time.time() + expiration, data)
         self.written.append(key)
 
 
@@ -126,7 +138,7 @@ class _Library:
         """Return one page of the listing, with an ETag of its content, as Spotify does."""
         assert endpoint == self.endpoint
         page_ids = self.item_ids[offset : offset + limit]
-        if offset in self.short_page_offsets:
+        if limit == PAGE and offset in self.short_page_offsets:
             self.short_page_offsets.remove(offset)
             page_ids = page_ids[:-2]
         return {
@@ -171,6 +183,15 @@ def _full_read_requests(library: _Library) -> int:
     """Return the number of requests of a full read: the change check and every page."""
     # an empty listing still takes a request for its first page
     return 1 + max(1, math.ceil(len(library.item_ids) / PAGE))
+
+
+async def _pages_read_in_full(library: _Library) -> list[dict[str, Any]]:
+    """Return the entries the pages of the listing give now, short pages included."""
+    entries: list[dict[str, Any]] = []
+    for offset in range(0, len(library.item_ids), PAGE):
+        page = await library.get_page(library.endpoint, limit=PAGE, offset=offset)
+        entries += [item for item in page["items"] if item is not None]
+    return entries
 
 
 async def _change_check(library: _Library) -> dict[str, Any]:
@@ -273,13 +294,12 @@ async def test_first_page_of_a_later_state_than_the_change_check_is_not_reused()
     [
         ("me/albums", lambda item_id, added_at: {"added_at": added_at, "album": {"id": item_id}}),
         ("me/shows", lambda item_id, added_at: {"added_at": added_at, "show": {"id": item_id}}),
-        ("me/audiobooks", lambda item_id, _added_at: {"id": item_id}),
     ],
 )
 async def test_new_items_on_top_of_other_listings(
     endpoint: str, entry: Callable[[str, str], dict[str, Any]]
 ) -> None:
-    """The saved albums, shows and audiobooks take new items on top the same way."""
+    """The saved albums and shows take new items on top the same way."""
     library = _Library(75, endpoint, entry)
     provider, _cache, get_data = _make_provider(library)
     await _read(provider, endpoint)
@@ -478,3 +498,64 @@ async def test_rebuilt_pages_keep_the_time_of_the_full_read(clock: _Clock) -> No
 
     assert await _read(provider) == await _full_read(library)
     assert get_data.await_count == _full_read_requests(library)
+
+
+async def test_audiobooks_with_new_items_are_read_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Saved audiobooks carry no save date, so new ones on top read every page."""
+    library = _Library(75, "me/audiobooks", lambda item_id, _added_at: {"id": item_id})
+    provider, cache, get_data = _make_provider(library)
+    provider._audiobooks_supported = True
+    provider._add_audiobook_chapters = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr(spotify_provider, "parse_audiobook", lambda item, _provider: item["id"])
+    _ = [book async for book in provider.get_library_audiobooks()]
+    library.add(2)
+    get_data.reset_mock()
+
+    books = [book async for book in provider.get_library_audiobooks()]
+
+    assert books == library.item_ids
+    assert get_data.await_count == _full_read_requests(library)
+    assert "me/audiobooks.page_state" not in cache.written
+
+
+async def test_rebuilt_pages_expire_a_week_after_the_full_read(clock: _Clock) -> None:
+    """A week after all pages were read, rebuilt pages are requested again, unchanged or not."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    clock.now += DAY
+    library.add(3)
+    await _read(provider)
+    clock.now += LIBRARY_FULL_READ_INTERVAL - DAY + 1
+    get_data.reset_mock()
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_args_list == [
+        call(TRACKS, limit=1, offset=0),
+        call(TRACKS, limit=PAGE, offset=PAGE),
+        call(TRACKS, limit=PAGE, offset=2 * PAGE),
+    ]
+
+
+async def test_short_held_first_page_is_not_reused() -> None:
+    """A held first page that Spotify answered short is not taken to rebuild the others."""
+    library = _Library(120)
+    library.short_page_offsets.add(0)
+    provider, _cache, _get_data = _make_provider(library)
+    await _read(provider)
+    library.add(3)
+
+    assert await _read(provider) == await _full_read(library)
+
+
+async def test_short_first_page_is_not_used_to_rebuild() -> None:
+    """A first page that Spotify answers short is not used to rebuild the others."""
+    library = _Library(120)
+    provider, _cache, _get_data = _make_provider(library)
+    await _read(provider)
+    library.add(3)
+    library.short_page_offsets.add(0)
+    entries = await _read(provider)
+    library.short_page_offsets.add(0)
+
+    assert [entry for entry in entries if entry] == await _pages_read_in_full(library)

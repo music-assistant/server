@@ -493,7 +493,7 @@ class SpotifyProvider(MusicProvider):
         """Retrieve library audiobooks from spotify."""
         if not self.audiobooks_supported:
             return
-        async for item in self._get_all_items("me/audiobooks", newest_first=True):
+        async for item in self._get_all_items("me/audiobooks"):
             if item and item["id"]:
                 # Parse the basic audiobook
                 audiobook = parse_audiobook(item, self)
@@ -2316,8 +2316,9 @@ class SpotifyProvider(MusicProvider):
         :param use_cache: Serve pages from the page cache, at the cost of one extra request that
             checks the list for changes; when False, every page is requested from the API.
         :param start: Offset of the first item to list.
-        :param newest_first: The list is a library listing that takes new items on top, so after
-            a change that only added items there, the pages are taken from the page cache.
+        :param newest_first: The list is a library listing that takes new items on top and wraps
+            each item with the date it was saved, so after a change that only added items there,
+            the pages are taken from the page cache.
         """
         offset = start
         cache_checksum: str | None = None
@@ -2455,6 +2456,8 @@ class SpotifyProvider(MusicProvider):
             return False
         # the held items moved down new_count places, so a page ends early in the next held one
         pending = held_items[len(first_items) - new_count :]
+        # rebuilt pages are requested again once all pages are due to be read again
+        expiration = int(state["full_read_at"] + LIBRARY_FULL_READ_INTERVAL - time.time())
         rebuilt = False
         for offset in range(limit, total, limit):
             if offset < held_total:
@@ -2472,6 +2475,7 @@ class SpotifyProvider(MusicProvider):
             await self.mass.cache.set(
                 self._page_cache_key(endpoint, limit=limit, offset=offset, **kwargs),
                 {"total": total, "items": pending[:limit]},
+                expiration=expiration,
                 provider=self.instance_id,
                 checksum=checksum,
             )
@@ -2510,10 +2514,10 @@ class SpotifyProvider(MusicProvider):
         if not entry:
             return None
         # saved tracks, albums and shows wrap the item together with the date it was saved
-        item = entry.get("track") or entry.get("album") or entry.get("show") or entry
-        if not (item_id := item.get("id")):
+        item = entry.get("track") or entry.get("album") or entry.get("show")
+        if not (item and item.get("id")):
             return None
-        return f"{item_id}:{entry.get('added_at')}"
+        return f"{item['id']}:{entry.get('added_at')}"
 
     @use_cache(120)  # short cache: the album and its track listing share one request
     async def _get_album_data(self, prov_album_id: str) -> dict[str, Any]:

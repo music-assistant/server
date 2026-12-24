@@ -31,22 +31,24 @@ the pages in the page cache under the ETag of a one-item request for the start o
 which changes with the newest item and the item count. An unchanged listing is served from the
 cache after that one request. The Liked Songs playlist reads the same `me/tracks` pages.
 
-Spotify lists these newest first. Next to the pages, the provider keeps a small state row per
-listing: the ETag the pages belong to, the item count, the first entry and the time all pages
-were last requested from Spotify. After a change it requests the first page and stores the new
-state. The other pages are rebuilt from the held ones under the new ETag, so the change costs two
-requests, only when:
+Spotify lists the saved tracks, albums and shows newest first. Next to their pages, the provider
+keeps a small state row per listing: the ETag the pages belong to, the item count, the first
+entry and the time all pages were last requested from Spotify. After a change it requests the
+first page and stores the new state. The other pages are rebuilt from the held ones under the new
+ETag, so the change costs two requests, only when:
 
 - all pages were requested less than a week ago, as entries beyond the first page are not read
   again otherwise;
-- the held first page has the count and first entry of the held state, and every further held
-  page has that count and a full length;
-- the first page has the item count of the change check and shows only new entries above the
-  start of the held listing, an entry being an item together with the date it was saved, and the
-  item count grew by exactly that many.
+- the held pages have their full length and the count of the held state, and the held first page
+  starts with its first entry;
+- the first page has its full length and the item count of the change check, and shows only new
+  entries above the start of the held listing, an entry being an item together with the date it
+  was saved, and the item count grew by exactly that many.
 
 Any other change requests every page that is not rebuilt. A rebuild keeps the time of the last
-full read, so all pages are requested again at the first change a week after it.
+full read, so all pages are requested again at the first change a week after it, and the rebuilt
+pages expire a week after it, so the next sync requests them again, changed or not. Saved
+audiobooks carry no save date, so their listing is read whole after every change.
 
 ## Podcast episode lists
 
