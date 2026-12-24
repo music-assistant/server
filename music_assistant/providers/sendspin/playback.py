@@ -1177,7 +1177,10 @@ class SendspinPlaybackSession:
                     silence = self._silence_for_duration_us(gap_us, state.input_channels)
                     if silence:
                         await self._enqueue_join_pcm(state, silence)
-                await self._enqueue_join_pcm(state, _member_input(hist_chunk, state.input_channels))
+                await self._enqueue_join_pcm(
+                    state,
+                    hist_chunk.pcm if state.input_channels == 2 else _pulled_audio(hist_chunk),
+                )
                 previous_end_us = hist_chunk.start_time_us + hist_chunk.duration_us
                 async with self._state_lock:
                     current = self._join_catchup.get(player_id)
@@ -1212,7 +1215,7 @@ class SendspinPlaybackSession:
                     (chunk.start_time_us - previous_end_us) * pcm_format.sample_rate / 1_000_000
                 )
                 pcm += bytes(max(0, gap_frames) * frame_size)
-                pcm += _member_input(chunk, input_channels)
+                pcm += chunk.pcm if input_channels == 2 else _pulled_audio(chunk)
                 previous_end_us = chunk.start_time_us + chunk.duration_us
             resampled = b"".join(
                 [
@@ -1489,7 +1492,9 @@ class SendspinPlaybackSession:
                 await self._refresh_member_mappings()
             await pending_chunks.put(pending)
             if (overlay := self._announcement) is not None:
-                self._mix_announcement(overlay, pending, produced_us)
+                pending.pcm = overlay.mix(pending.pcm, produced_us, self._pcm_format)
+                if pending.pulled is not None:
+                    pending.pulled = self._mix_into_pulled(overlay, pending.pulled, produced_us)
             pending_backlog.append(pending)
             pending_duration_us += pending.duration_us
             # A full queue blocks the producer, so it cannot grow any further.
@@ -1653,13 +1658,12 @@ class SendspinPlaybackSession:
                 self._pull_channels = pull_channels
                 self._producer_eof_sent = False
             await self._restart_member_pipelines()
-            if rate_changed and (overlay := self._announcement) is not None:
-                await overlay.convert(pcm_format)
-            self.player.logger.debug(
-                "Sendspin session PCM format: %d Hz / F32, pulled in %d channels",
-                pcm_format.sample_rate,
-                pull_channels,
-            )
+            if rate_changed:
+                if (overlay := self._announcement) is not None:
+                    await overlay.convert(pcm_format)
+                self.player.logger.debug(
+                    "Sendspin session PCM format: %d Hz / F32", pcm_format.sample_rate
+                )
 
         async def _flush_member_pipelines() -> None:
             # the member DSP processes hold back their last chunk until their input ends
@@ -1954,7 +1958,9 @@ class SendspinPlaybackSession:
                         continue
                     push_stream.prepare_audio(
                         transformed_chunk,
-                        self._sendspin_format(pipeline.config.output_channels),
+                        self._sendspin_pcm_format
+                        if pipeline.config.output_channels == 2
+                        else self._layout_sendspin_format(pipeline.config.output_channels),
                         channel_id=pipeline.channel_id,
                     )
                 commit_called_us = push_stream.now_us()
@@ -2235,7 +2241,11 @@ class SendspinPlaybackSession:
                 live_tail_us - first_history_start_us
             )
             # Split the blob into slices so push_stream can yield between encodes.
-            member_format = self._sendspin_format(pipeline.config.output_channels)
+            member_format = (
+                self._sendspin_pcm_format
+                if pipeline.config.output_channels == 2
+                else self._layout_sendspin_format(pipeline.config.output_channels)
+            )
             frame_stride = (member_format.bit_depth // 8) * member_format.channels
             slice_bytes = (
                 int(member_format.sample_rate * _PRODUCER_SLICE_US / 1_000_000) * frame_stride
@@ -2265,7 +2275,9 @@ class SendspinPlaybackSession:
         promotion.
         """
         for item in (pending, *pending_backlog):
-            await self._enqueue_join_pcm(state, _member_input(item, state.input_channels))
+            await self._enqueue_join_pcm(
+                state, item.pcm if state.input_channels == 2 else _pulled_audio(item)
+            )
 
     async def _fanout_history_chunk_to_join_processors(self, hist_chunk: _HistoryChunk) -> None:
         """Feed newly committed history chunk into all active join-catchup processors."""
@@ -2290,7 +2302,10 @@ class SendspinPlaybackSession:
                     silence = self._silence_for_duration_us(gap_us, state.input_channels)
                     if silence:
                         await self._enqueue_join_pcm(state, silence)
-                await self._enqueue_join_pcm(state, _member_input(hist_chunk, state.input_channels))
+                await self._enqueue_join_pcm(
+                    state,
+                    hist_chunk.pcm if state.input_channels == 2 else _pulled_audio(hist_chunk),
+                )
                 # Write updated state back under lock.
                 new_end_us = hist_chunk.start_time_us + hist_chunk.duration_us
                 async with self._state_lock:
@@ -2908,14 +2923,12 @@ class SendspinPlaybackSession:
                     )
         return None
 
-    def _sendspin_format(self, channels: int) -> SendspinAudioFormat:
+    def _layout_sendspin_format(self, channels: int) -> SendspinAudioFormat:
         """
-        Return the format the push stream is handed audio of a channel count in.
+        Return the format the push stream is handed the audio of a 5.1 or 7.1 pipeline in.
 
-        :param channels: The channel count of the audio.
+        :param channels: The channel count of the layout.
         """
-        if channels == self._sendspin_pcm_format.channels:
-            return self._sendspin_pcm_format
         return replace(self._sendspin_pcm_format, channels=channels)
 
     def _get_or_create_preassigned_channel(self, player_id: str) -> UUID:
@@ -3106,32 +3119,28 @@ class SendspinPlaybackSession:
             # all audio that is (again) waiting for commit was produced without the announcement
             offset_us = self._produced_audio_us
             for chunk in pending_backlog:
-                self._mix_announcement(overlay, chunk, offset_us)
+                chunk.pcm = overlay.mix(chunk.pcm, offset_us, self._pcm_format)
+                if chunk.pulled is not None:
+                    chunk.pulled = self._mix_into_pulled(overlay, chunk.pulled, offset_us)
                 offset_us += chunk.duration_us
         elif not requeued:
             # withdrawn while it waited, and nothing was taken back for it
             return
         await self._feed_member_pipelines_again(pending_backlog)
 
-    def _mix_announcement(
-        self, overlay: AnnouncementOverlay, chunk: _PendingChunk, offset_us: int
-    ) -> None:
+    def _mix_into_pulled(
+        self, overlay: AnnouncementOverlay, pulled: bytes, offset_us: int
+    ) -> bytes:
         """
-        Mix an announcement into a chunk that waits for commit.
+        Return the audio of a chunk as it was pulled in a layout, with an announcement mixed in.
 
-        Into its stereo audio and, for an item pulled in a 5.1 or 7.1 layout, into the audio
-        as it was pulled: there the music goes down on every channel and the clip plays on
-        the front pair.
+        The music goes down on every channel and the clip plays on the front pair.
 
         :param overlay: The announcement.
-        :param chunk: The chunk.
+        :param pulled: The audio of the chunk in the 5.1 or 7.1 layout it was pulled in.
         :param offset_us: Where the chunk starts in the session audio.
         """
-        chunk.pcm = overlay.mix(chunk.pcm, offset_us, self._pcm_format)
-        if chunk.pulled is not None:
-            chunk.pulled = overlay.mix(
-                chunk.pulled, offset_us, _with_channels(self._pcm_format, self._pull_channels)
-            )
+        return overlay.mix(pulled, offset_us, _with_channels(self._pcm_format, self._pull_channels))
 
     def _replaceable_audio(self, push_stream: PushStream) -> tuple[int, int, list[_HistoryChunk]]:
         """
@@ -3322,7 +3331,8 @@ class SendspinPlaybackSession:
         results = await asyncio.gather(
             *(
                 self._transform_member_chunk(
-                    pipeline, _member_input(chunk, pipeline.config.input_channels)
+                    pipeline,
+                    chunk.pcm if pipeline.config.input_channels == 2 else _pulled_audio(chunk),
                 )
                 for pipeline in pipelines
             ),
@@ -3779,21 +3789,20 @@ def _session_pcm_formats(sample_rate: int) -> tuple[AudioFormat, SendspinAudioFo
     return pcm_format, sendspin_pcm_format
 
 
-def _member_input(chunk: _PendingChunk | _HistoryChunk, input_channels: int) -> bytes:
+def _pulled_audio(chunk: _PendingChunk | _HistoryChunk) -> bytes:
     """
-    Return the audio of a chunk for a pipeline: as it was pulled, or its stereo mix.
+    Return the audio of a chunk for a pipeline that takes a 5.1 or 7.1 layout.
+
+    That is the audio as it was pulled, or the stereo of a chunk that was pulled in stereo.
 
     :param chunk: The chunk.
-    :param input_channels: The channel count the pipeline takes.
     """
-    if input_channels > 2 and chunk.pulled is not None:
-        return chunk.pulled
-    return chunk.pcm
+    return chunk.pcm if chunk.pulled is None else chunk.pulled
 
 
 def _member_input_format(chunk: _HistoryChunk, input_channels: int) -> AudioFormat:
     """
-    Return the format of the audio `_member_input` gives for a chunk that was sent.
+    Return the format of the audio a pipeline takes of a chunk that was sent.
 
     :param chunk: The chunk.
     :param input_channels: The channel count the pipeline takes.

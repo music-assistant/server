@@ -122,7 +122,9 @@ class AnnouncementOverlay:
         :param pcm_format: The format of the chunk: that of the clip, or the same with more
             channels, of which the first ones (the front pair) then play the clip.
         """
-        if self.start_offset_us is None or not _takes_clip(pcm_format, self.pcm_format):
+        if self.start_offset_us is None or (
+            pcm_format != self.pcm_format and not _has_more_channels(pcm_format, self.pcm_format)
+        ):
             return pcm
         frames = _to_frames(pcm, pcm_format)
         position = round((offset_us - self.start_offset_us) * pcm_format.sample_rate / 1_000_000)
@@ -281,18 +283,18 @@ class AnnouncementOverlay:
         return (1.0 - (1.0 - self._music_gain) * (down - up)).astype(np.float32)
 
 
-def _takes_clip(pcm_format: AudioFormat, clip_format: AudioFormat) -> bool:
+def _has_more_channels(pcm_format: AudioFormat, clip_format: AudioFormat) -> bool:
     """
-    Return whether a chunk in a format can take a clip: the same format, or more channels of it.
+    Return whether a format is that of a clip with more channels.
 
-    :param pcm_format: The format of the chunk.
+    :param pcm_format: The format of a chunk.
     :param clip_format: The format of the clip.
     """
-    return pcm_format == clip_format or (
-        pcm_format.channels > clip_format.channels
-        and (pcm_format.content_type, pcm_format.sample_rate, pcm_format.bit_depth)
-        == (clip_format.content_type, clip_format.sample_rate, clip_format.bit_depth)
-    )
+    return pcm_format.channels > clip_format.channels and (
+        pcm_format.content_type,
+        pcm_format.sample_rate,
+        pcm_format.bit_depth,
+    ) == (clip_format.content_type, clip_format.sample_rate, clip_format.bit_depth)
 
 
 def _to_frames(pcm: bytes, pcm_format: AudioFormat) -> np.ndarray:
