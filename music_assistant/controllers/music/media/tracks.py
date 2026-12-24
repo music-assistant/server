@@ -1429,6 +1429,7 @@ class TracksController(MediaControllerBase[Track]):
         return bool(
             isinstance(search_result.album, Album)
             and search_result.duration
+            and search_result.track_number
             and search_result.metadata.explicit is not None
         )
 

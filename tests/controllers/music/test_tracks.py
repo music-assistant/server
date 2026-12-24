@@ -239,6 +239,7 @@ def _complete_search_track() -> Track:
     """Return a search result that holds everything the strict track compare uses."""
     track = create_track("qobuz_1", "candidate")
     track.album = create_album("qobuz_1", "album")
+    track.track_number = 1
     track.metadata.explicit = False
     return track
 
@@ -250,6 +251,7 @@ def _complete_search_track() -> Track:
         ("album", True),
         ("album_name_only", True),
         ("duration", True),
+        ("track_number", True),
         ("explicit", True),
         ("isrc", True),
     ],
@@ -268,6 +270,8 @@ async def test_match_provider_fetches_only_a_thin_search_result(
         )
     elif thin_field == "duration":
         search_track.duration = 0
+    elif thin_field == "track_number":
+        search_track.track_number = 0
     elif thin_field == "explicit":
         search_track.metadata.explicit = None
     elif thin_field == "isrc":
@@ -292,6 +296,39 @@ async def test_match_provider_fetches_only_a_thin_search_result(
 
     assert mappings == list(search_track.provider_mappings)
     assert get_provider_item.await_count == (1 if expect_fetch else 0)
+
+
+async def test_match_provider_rejects_another_release_found_without_its_position(
+    music: MusicController,
+) -> None:
+    """A search result without a track number is not taken for the same album's other release."""
+    base_track = create_track("library", "base")
+    base_track.external_ids = set()
+    base_track.album = ItemMapping(
+        item_id="1", provider="library", name="Test Album", media_type=MediaType.ALBUM
+    )
+    base_track.track_number = 5
+    ref_album = create_album("library", "1")
+    ref_album.year = 1998
+    # Deezer's search leaves out the position, the release year and the ISRC
+    search_track = _complete_search_track()
+    search_track.track_number = 0
+    search_track.external_ids = set()
+    full_track = _complete_search_track()
+    full_track.track_number = 3
+    full_album = create_album("qobuz_1", "album")
+    full_album.year = 2012
+    full_track.album = full_album
+
+    with (
+        patch.object(music.tracks, "search", AsyncMock(return_value=[search_track])),
+        patch.object(music.tracks, "get_provider_item", AsyncMock(return_value=full_track)),
+    ):
+        mappings = await music.tracks.match_provider(
+            base_track, _streaming_provider("qobuz_1"), ref_albums=[ref_album]
+        )
+
+    assert mappings == []
 
 
 async def test_match_provider_skips_a_complete_search_result_that_fails(
