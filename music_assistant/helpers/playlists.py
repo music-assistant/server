@@ -901,6 +901,18 @@ def _select_provider_mapping(
     )
 
 
+def _provider_domain(full_item: MediaItem, provider: str) -> str:
+    """Return the domain of the provider of a related item, going by the item's own mappings."""
+    return next(
+        (
+            mapping.provider_domain
+            for mapping in full_item.provider_mappings
+            if mapping.provider_instance == provider
+        ),
+        provider,
+    )
+
+
 def collect_artist_infos(
     full_item: MediaItem, preferred_instance: str | None = None
 ) -> list[ArtistInfo]:
@@ -922,7 +934,7 @@ def collect_artist_infos(
             a_item_id = mapping.item_id
             a_instance = mapping.provider_instance
         else:
-            a_domain = artist.provider
+            a_domain = _provider_domain(full_item, artist.provider)
             a_item_id = artist.item_id
             a_instance = artist.provider
         artist_infos.append(
@@ -956,7 +968,7 @@ def collect_album_info(
         al_item_id = mapping.item_id
         al_instance = mapping.provider_instance
     else:
-        al_domain = album.provider
+        al_domain = _provider_domain(full_item, album.provider)
         al_item_id = album.item_id
         al_instance = album.provider
     return AlbumInfo(
@@ -988,7 +1000,7 @@ def collect_podcast_info(
         p_item_id = mapping.item_id
         p_instance = mapping.provider_instance
     else:
-        p_domain = podcast.provider
+        p_domain = _provider_domain(full_item, podcast.provider)
         p_item_id = podcast.item_id
         p_instance = podcast.provider
     return PodcastInfo(

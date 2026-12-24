@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+from copy import deepcopy
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
+    ImageType,
     MediaType,
     ProviderFeature,
     ProviderSharing,
@@ -25,6 +27,7 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import (
     Album,
     ItemMapping,
+    MediaItemImage,
     Playlist,
     ProviderMapping,
     Track,
@@ -32,8 +35,13 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
+from music_assistant.controllers.player_queues.helpers import (
+    build_queue_item,
+    media_item_with_image,
+)
 from music_assistant.helpers.playlists import (
     PlaylistItem,
+    generate_m3u,
     media_item_to_playlist_item,
     parse_m3u,
 )
@@ -48,6 +56,7 @@ if TYPE_CHECKING:
 
     from music_assistant_models.background_task import BackgroundTask
 
+    from music_assistant.constants import PlaylistPlayableItem
     from music_assistant.mass import MusicAssistant
 
 SERVICE = "spotify_1"
@@ -156,6 +165,40 @@ def _track(track_id: str, instance: str = SERVICE) -> Track:
         media_type=MediaType.ALBUM, item_id="a1", provider=instance, name="Album", year=1999
     )
     return track
+
+
+def _track_with_album(track_id: str, image_on: str) -> Track:
+    """
+    Return a track with full details of its artist and album.
+
+    :param track_id: The id of the track.
+    :param image_on: What the image is on, "track" or "album".
+    """
+    track = _track(track_id)
+    track.album = Album(
+        item_id="a1",
+        provider=SERVICE,
+        name="Album",
+        year=1999,
+        provider_mappings={
+            ProviderMapping(item_id="a1", provider_domain="spotify", provider_instance=SERVICE)
+        },
+    )
+    image = MediaItemImage(
+        type=ImageType.THUMB,
+        path=f"https://img.example/{track_id}.jpg",
+        provider=SERVICE,
+        remotely_accessible=True,
+    )
+    owner = track if image_on == "track" else track.album
+    owner.metadata.images = UniqueList([image])
+    return track
+
+
+def _stored(entry: PlaylistItem) -> PlaylistItem:
+    """Return a playlist entry as it is read back from its file."""
+    (stored,) = parse_m3u(generate_m3u("Mine", [entry]))
+    return stored
 
 
 def _service(mass: MusicAssistant, *track_ids: str) -> _Service:
@@ -375,6 +418,51 @@ async def test_an_invalid_parent_uri_is_refused(
         await mass.music.playlists._handle_add_playlist_tracks(
             db_id, _uris("t1", "t2"), None, parent_uri
         )
+
+
+@pytest.mark.parametrize("image_on", ["track", "album"])
+async def test_the_songs_of_a_queue_are_saved_as_a_lookup_would_save_them(
+    mass: MusicAssistant, builtin: BuiltinProvider, image_on: str
+) -> None:
+    """Songs on a queue are not looked up, and their entries miss nothing."""
+    service = _service(mass)
+    # as the service returns it, before the queue drops what it does not need
+    full_track = _track_with_album("t1", image_on)
+    queued = [
+        media_item_with_image(build_queue_item("queue", deepcopy(track), userid=None))
+        for track in (full_track, _track("t2"), full_track)
+    ]
+    db_id, playlist_id = await _target(mass, builtin)
+
+    task = await _finished(
+        mass,
+        await mass.music.playlists.add_playlist_items(
+            db_id, cast("list[PlaylistPlayableItem]", queued)
+        ),
+    )
+
+    assert task.status == TaskStatus.SUCCESS
+    assert service.lookups == []
+    entries = await _entries(builtin, playlist_id)
+    assert await _names(builtin, playlist_id) == ["Song t1", "Song t2"]
+    assert entries[0].images
+    assert entries[0] == _stored(media_item_to_playlist_item(full_track))
+
+
+async def test_a_song_of_a_queue_without_all_its_details_is_looked_up(
+    mass: MusicAssistant, builtin: BuiltinProvider
+) -> None:
+    """A song its service listed without its ISRC is saved with its full details."""
+    service = _service(mass)
+    track = _track("t1")
+    track.external_ids = set()
+    db_id, playlist_id = await _target(mass, builtin)
+
+    await _finished(mass, await mass.music.playlists.add_playlist_items(db_id, [track]))
+
+    assert service.lookups == ["t1"]
+    (entry,) = await _entries(builtin, playlist_id)
+    assert (entry.metadata or {})["isrc"]
 
 
 async def test_a_listed_song_of_the_library_keeps_all_its_sources(

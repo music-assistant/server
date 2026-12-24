@@ -485,27 +485,23 @@ class PlaylistController(MediaControllerBase[Playlist]):
             Saves looking up each of them for a playlist of Music Assistant itself.
         :return: Managed background task for the requested playlist update.
         """
-        playlist_name = (await self._get_editable_library_item(db_playlist_id)).name
-        user = get_current_user()
-        user_id = user.user_id if user else None
-        return self.mass.tasks.run_background_task(
-            name=f"Add items to playlist {playlist_name}",
-            handler=lambda: self._handle_add_playlist_tracks(
-                db_playlist_id, uris, user_id, parent_uri
-            ),
-            translation_key="add_playlist_tracks",
-            translation_owner=self.translation_owner,
-            translation_args=[playlist_name],
-            user_id=user.user_id if user else None,
-            metadata={
-                "task_domain": "playlist_add_tracks",
-                "playlist_id": str(db_playlist_id),
-                "playlist_name": playlist_name,
-                "item_count": len(uris),
-            },
-            allow_retry=True,
-            priority=True,
-        )
+        return await self._queue_adding_items(db_playlist_id, uris, parent_uri=parent_uri)
+
+    async def add_playlist_items(
+        self, db_playlist_id: str | int, items: Sequence[PlaylistPlayableItem]
+    ) -> BackgroundTask:
+        """
+        Queue adding items to a playlist of which the details are already at hand.
+
+        Saves looking up each of them for a playlist of Music Assistant itself.
+
+        :param db_playlist_id: Library playlist id.
+        :param items: The items to add to the playlist.
+        :return: Managed background task for the requested playlist update.
+        """
+        known_items = {item.uri: item for item in items if item.uri}
+        uris = [item.uri for item in items if item.uri]
+        return await self._queue_adding_items(db_playlist_id, uris, known_items=known_items)
 
     async def add_playlist_track(self, db_playlist_id: str | int, track_uri: str) -> None:
         """Add (single) track to playlist."""
@@ -1967,12 +1963,44 @@ class PlaylistController(MediaControllerBase[Playlist]):
         for track, track_metadata in zip(tracks, metadata, strict=True):
             track.audio_metadata = track_metadata
 
+    async def _queue_adding_items(
+        self,
+        db_playlist_id: str | int,
+        uris: list[str],
+        *,
+        parent_uri: str | None = None,
+        known_items: Mapping[str, PlaylistPlayableItem] | None = None,
+    ) -> BackgroundTask:
+        """Queue adding items to a playlist, as the current user."""
+        playlist_name = (await self._get_editable_library_item(db_playlist_id)).name
+        user = get_current_user()
+        user_id = user.user_id if user else None
+        return self.mass.tasks.run_background_task(
+            name=f"Add items to playlist {playlist_name}",
+            handler=lambda: self._handle_add_playlist_tracks(
+                db_playlist_id, uris, user_id, parent_uri, known_items
+            ),
+            translation_key="add_playlist_tracks",
+            translation_owner=self.translation_owner,
+            translation_args=[playlist_name],
+            user_id=user.user_id if user else None,
+            metadata={
+                "task_domain": "playlist_add_tracks",
+                "playlist_id": str(db_playlist_id),
+                "playlist_name": playlist_name,
+                "item_count": len(uris),
+            },
+            allow_retry=True,
+            priority=True,
+        )
+
     async def _handle_add_playlist_tracks(  # noqa: C901, PLR0912
         self,
         db_playlist_id: str | int,
         uris: list[str],
         user_id: str | None,
         parent_uri: str | None = None,
+        known_items: Mapping[str, PlaylistPlayableItem] | None = None,
     ) -> None:
         """Handle adding playlist items inside a managed task."""
         # ruff: noqa: PLR0915
@@ -2028,8 +2056,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 cur_playlist_items[item.uri] = item
             await asyncio.sleep(0)  # yield to eventloop
 
-        # the items as their playlist lists them, by uri
-        listed_items: dict[str, PlaylistPlayableItem] = {}
+        # the items as given, or as their playlist lists them, by uri
+        listed_items: dict[str, PlaylistPlayableItem] = dict(known_items or {})
         # the items that are not added, each with the reason
         left_out: list[tuple[str, str]] = []
 
