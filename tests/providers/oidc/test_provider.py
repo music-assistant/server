@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.auth import AuthProviderType
+from music_assistant_models.auth import AuthProviderType, UserRole
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import EventType, ProviderType
 from music_assistant_models.errors import SetupFailedError
@@ -18,12 +18,14 @@ from music_assistant_models.provider import ProviderManifest
 from yarl import URL
 
 from music_assistant.controllers.webserver.controller import WebserverController
+from music_assistant.controllers.webserver.helpers.auth_providers import AuthResult
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AuthTransport,
     ExternalIdentity,
     LoginFlowError,
 )
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.auth_provider import ProvisioningSettings
 from music_assistant.providers import oidc
 from music_assistant.providers.oidc import OIDCAuthProvider
 from tests.helpers.test_oidc import CLIENT_ID, CLIENT_SECRET
@@ -365,6 +367,158 @@ async def test_google_returns_to_the_https_external_url(
     assert URL(started[0]).query["redirect_uri"] == f"{callback_base}/auth/callback"
 
 
+@pytest.mark.usefixtures("provider")
+async def test_a_sign_in_without_a_user_is_refused_unless_users_are_created(
+    auth_manager: AuthenticationManager, idp: IdentityProvider
+) -> None:
+    """By default a sign-in that no user is linked to signs nobody in and creates nobody."""
+    result = await _sign_in(auth_manager, idp)
+
+    assert not result.success
+    assert result.error == "No Music Assistant account belongs to this sign-in"
+    assert await auth_manager.list_users() == []
+    assert await auth_manager.get_identity(idp.issuer, "subject-1") is None
+
+
+async def test_a_sign_in_creates_a_user_with_the_role_of_its_group(
+    auth_manager: AuthenticationManager, idp: IdentityProvider
+) -> None:
+    """A provider that creates users gives a new identity a user once, by the role mapping."""
+    await _load(
+        auth_manager.mass,
+        issuer=idp.issuer,
+        options={
+            "create_users": True,
+            "role_mapping": ["staff=User", "family = administrator"],
+        },
+    )
+    idp.userinfo_overrides = {"groups": ["family", "friends"]}
+
+    first = await _sign_in(auth_manager, idp)
+    again = await _sign_in(auth_manager, idp)
+
+    assert first.user is not None
+    assert again.user is not None
+    assert first.user.user_id == again.user.user_id
+    assert first.user.username == "listener"
+    assert first.user.display_name == "A Listener"
+    assert first.user.role == UserRole.ADMIN
+    stored = await auth_manager.get_identity(idp.issuer, "subject-1")
+    assert stored is not None
+    assert (stored.user_id, stored.provider_id) == (first.user.user_id, INSTANCE_ID)
+    assert stored.email == "listener@example.com"
+    assert len(await auth_manager.list_users()) == 1
+
+
+async def test_a_verified_email_signs_in_the_user_that_holds_it(
+    auth_manager: AuthenticationManager, idp: IdentityProvider
+) -> None:
+    """An identity whose verified email address a user holds signs that user in."""
+    await _load(auth_manager.mass, issuer=idp.issuer)
+    user = await auth_manager.create_user("somebody")
+    await auth_manager.update_user(user, email="Listener@example.com")
+
+    result = await _sign_in(auth_manager, idp)
+
+    assert result.user is not None
+    assert result.user.user_id == user.user_id
+    idp.userinfo_overrides = {"email_verified": False}
+    other = await auth_manager.create_user("another")
+    await auth_manager.update_user(other, email="other@example.com")
+    idp.claim_overrides = {"sub": "subject-2"}
+    idp.userinfo_subject = "subject-2"
+    idp.userinfo_overrides = {"email": "other@example.com", "email_verified": False}
+    assert not (await _sign_in(auth_manager, idp)).success
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, ProvisioningSettings()),
+        (
+            {
+                "create_users": True,
+                "default_role": "admin",
+                "role_mapping": ["staff=user", "family=Family", "a=b=Administrator", "old=Gone"],
+            },
+            ProvisioningSettings(
+                create_users=True,
+                default_role="admin",
+                role_mapping={"staff": "user", "family": "<family>", "a=b": "admin", "old": "Gone"},
+            ),
+        ),
+    ],
+    ids=["defaults", "roles_by_id_and_name"],
+)
+async def test_provisioning_follows_the_options(
+    auth_manager: AuthenticationManager,
+    idp: IdentityProvider,
+    options: dict[str, Any],
+    expected: ProvisioningSettings,
+) -> None:
+    """
+    The options decide whether users are created, with roles named by their id or name.
+
+    A role that no longer exists stays in the mapping as it was entered, so that its group
+    does not fall back to the default role.
+
+    :param options: The stored options.
+    :param expected: The provisioning of the provider, with <family> for the custom role.
+    """
+    family = await auth_manager.create_role("Family", [])
+    await auth_manager.create_role("Gone", [])
+    provider = await _load(auth_manager.mass, issuer=idp.issuer, options=options)
+    auth_manager._custom_roles = {family.role_id: family}
+
+    provisioning = provider.provisioning
+
+    expected.role_mapping = {
+        group: family.role_id if role == "<family>" else role
+        for group, role in expected.role_mapping.items()
+    }
+    assert provisioning == expected
+
+
+@pytest.mark.parametrize(
+    ("role_mapping", "valid"),
+    [
+        (["family=User", "staff = admin"], True),
+        ([], True),
+        (["family"], False),
+        (["=User"], False),
+        (["family="], False),
+        (["family=Nobody"], False),
+        (["family=Guest"], False),
+        (["family=service"], False),
+    ],
+)
+async def test_the_role_mapping_option_only_takes_roles_a_new_user_can_get(
+    provider: OIDCAuthProvider, role_mapping: list[str], valid: bool
+) -> None:
+    """
+    The role mapping is stored only when each entry gives a group a role sign-ins can get.
+
+    :param role_mapping: The entries of the option.
+    :param valid: Whether the option accepts them.
+    """
+    entry = next(e for e in await provider.get_config_entries() if e.key == "role_mapping")
+    assert entry.validate is not None
+
+    assert entry.validate(role_mapping) is valid
+
+
+async def test_a_role_mapping_that_can_not_be_read_creates_nobody(
+    auth_manager: AuthenticationManager, idp: IdentityProvider
+) -> None:
+    """A mapping that was not stored through the options turns creating users off."""
+    provider = await _load(auth_manager.mass, issuer=idp.issuer, options={"create_users": True})
+    provider.config.values["role_mapping"].value = ["family"]
+
+    assert provider.provisioning == ProvisioningSettings()
+    assert not (await _sign_in(auth_manager, idp)).success
+    assert await auth_manager.list_users() == []
+
+
 async def test_invalid_settings_fail_the_load(auth_manager: AuthenticationManager) -> None:
     """Settings the client refuses fail the load with a clear error."""
     with pytest.raises(SetupFailedError, match="settings are not valid"):
@@ -372,13 +526,18 @@ async def test_invalid_settings_fail_the_load(auth_manager: AuthenticationManage
 
 
 async def _load(
-    mass: MusicAssistant, *, name: str | None = None, **setup_data: Any
+    mass: MusicAssistant,
+    *,
+    name: str | None = None,
+    options: dict[str, Any] | None = None,
+    **setup_data: Any,
 ) -> OIDCAuthProvider:
     """
-    Load the provider with its default options, without looking for the identity provider.
+    Load the provider, without looking for the identity provider.
 
     :param mass: The server to load the provider on.
     :param name: The name the user gave to the instance, if any.
+    :param options: The options that differ from their defaults.
     :param setup_data: The setup data that differs from a confidential generic client.
     """
     manifest = ProviderManifest.from_dict(
@@ -400,7 +559,7 @@ async def _load(
         "verify_ssl": True,
         **setup_data,
     }
-    raw_config = {**config.to_raw(), "setup_data": values}
+    raw_config = {**config.to_raw(), "values": options or {}, "setup_data": values}
     mass.config.set(f"providers/{INSTANCE_ID}", raw_config)
     provider = OIDCAuthProvider(mass, manifest, config)
     provider.config = cast(
@@ -410,6 +569,21 @@ async def _load(
     provider.available = True
     mass._providers[INSTANCE_ID] = provider
     return provider
+
+
+async def _sign_in(auth_manager: AuthenticationManager, idp: IdentityProvider) -> AuthResult:
+    """
+    Sign in at the identity provider and return what core makes of it, with its own lookup.
+
+    :param auth_manager: The authentication manager to sign in with.
+    :param idp: The identity provider.
+    """
+    started = await auth_manager.get_authorization_url(INSTANCE_ID)
+    assert started is not None
+    callback = idp.authorize(started[0])
+    return await auth_manager.handle_oauth_callback(
+        callback["code"], callback["state"], callback.get("iss")
+    )
 
 
 async def _complete(

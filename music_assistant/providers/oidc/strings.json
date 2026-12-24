@@ -36,6 +36,26 @@
     "groups_claim": {
       "label": "Groups claim",
       "description": "The name of the claim that holds the groups of the user. Leave empty to not read any groups."
+    },
+    "create_users": {
+      "label": "Create users",
+      "description": "Give everyone who signs in with this identity provider and has no Music Assistant user yet a new one. When this is off, only a user who linked this sign-in, or whose email address an administrator stored and the identity provider verified, can sign in."
+    },
+    "default_role": {
+      "label": "Role of new users",
+      "description": "The role of a new user whose groups have no role below."
+    },
+    "role_mapping": {
+      "label": "Roles by group",
+      "description": "The role of a new user by its group at the identity provider. Add an entry of the form `group=role` for each group, with the name of the role, for example `admins=Administrator`. The first entry whose group the user is in counts. A role is given when the user is created and not changed afterwards."
+    },
+    "test_sign_in": {
+      "label": "Test the sign-in",
+      "description": "Sign in at your identity provider now, to see whether it works and what Music Assistant receives."
+    },
+    "link_to_my_account": {
+      "label": "Link this sign-in to my account",
+      "description": "From now on, signing in with this account at your identity provider signs you in as the user you are now."
     }
   },
   "setup_flow": {
@@ -53,6 +73,22 @@
     "client": {
       "title": "Connect Music Assistant",
       "description": "Register Music Assistant as an application (client) at your identity provider, with these redirect URIs:\n\n{0}\n\nThen enter the client ID and client secret you get for it."
+    },
+    "provisioning": {
+      "title": "Who can sign in",
+      "description": "A user who linked this sign-in, or whose email address an administrator stored and the identity provider verified, can always sign in. Choose whether everyone else who signs in gets a new user."
+    },
+    "test": {
+      "title": "Test the sign-in",
+      "description": "Music Assistant can sign in at your identity provider now, before the settings are saved. This shows whether the client and its redirect URIs are right."
+    },
+    "test_sign_in": {
+      "title": "Sign in at your identity provider",
+      "description": "Open the sign-in and complete it. This window continues when you are back."
+    },
+    "test_result": {
+      "title": "The sign-in works",
+      "description": "Your identity provider signed you in with these claims:\n\n{0}"
     }
   },
   "errors": {
@@ -67,7 +103,10 @@
     "issuer_no_pkce": "The identity provider does not support PKCE with S256, which Music Assistant needs.",
     "issuer_no_signing_algorithm": "The identity provider signs with an algorithm Music Assistant does not accept. Choose a signing key (RS256 or ES256) for this application at the provider.",
     "issuer_keys_unavailable": "The signing keys of the identity provider could not be read.",
-    "client_auth_unsupported": "The identity provider does not accept a client secret in a way Music Assistant supports."
+    "client_auth_unsupported": "The identity provider does not accept a client secret in a way Music Assistant supports.",
+    "role_mapping_invalid": "Enter each role as `group=role`, for example `admins=Administrator`.",
+    "role_unknown": "A role of an entry does not exist, or can not be given to a new user. Use the name of a role, such as `Administrator` or `User`.",
+    "test_timed_out": "The sign-in was not completed in time. Try again, or continue without a test."
   },
   "manifest": {
     "description": "Sign in to Music Assistant with an OpenID Connect identity provider, such as authentik, Authelia, Keycloak, Pocket ID or Google."
