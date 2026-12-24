@@ -527,7 +527,9 @@ async def _request_json(
             f"{endpoint} could not be reached: {err!r}", OIDCErrorReason.UNREACHABLE
         ) from err
     if status != 200:
-        raise OIDCError(f"{endpoint} returned HTTP {status}{_describe_error(body)}", invalid_reason)
+        # a server error says that the provider is failing, not what it makes of the request
+        reason = OIDCErrorReason.UNREACHABLE if status >= 500 else invalid_reason
+        raise OIDCError(f"{endpoint} returned HTTP {status}{_describe_error(body)}", reason)
     try:
         result = json_loads(bytes(body))
     except ValueError as err:

@@ -623,9 +623,14 @@ async def test_an_unreachable_provider_raises() -> None:
             OIDCErrorReason.USERINFO,
         ),
         (
-            {"missing_claims": {"preferred_username"}, "userinfo_status": 503},
+            {"missing_claims": {"preferred_username"}, "userinfo_status": 403},
             OIDCErrorReason.USERINFO,
         ),
+        (
+            {"missing_claims": {"preferred_username"}, "userinfo_status": 503},
+            OIDCErrorReason.UNREACHABLE,
+        ),
+        ({"token_status": 502, "token_body": b"Bad Gateway"}, OIDCErrorReason.UNREACHABLE),
         (
             {"metadata_overrides": {"token_endpoint_auth_methods_supported": ["private_key_jwt"]}},
             OIDCErrorReason.CLIENT_AUTH_UNSUPPORTED,
@@ -643,6 +648,8 @@ async def test_an_unreachable_provider_raises() -> None:
         "no_key_set",
         "userinfo_of_another_subject",
         "userinfo_refused",
+        "userinfo_failing",
+        "token_endpoint_failing",
         "client_auth_not_supported",
         "discovery_changed",
     ],
