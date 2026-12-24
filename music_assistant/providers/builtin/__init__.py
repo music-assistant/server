@@ -2115,6 +2115,7 @@ class BuiltinProvider(MusicProvider):
                     provider_item_ids=list(item_ids),
                     limit=0,
                 ):
+                    await asyncio.sleep(0)  # yield to eventloop
                     if not has_visible_source(self.mass, library_track.provider_mappings, user):
                         continue
                     for mapping in library_track.provider_mappings:
