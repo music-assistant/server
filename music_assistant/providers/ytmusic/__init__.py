@@ -1331,7 +1331,10 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         if description := album_obj.get("description"):
             album.metadata.description = unquote(description)
         if "isExplicit" in album_obj:
-            album.metadata.explicit = album_obj["isExplicit"]
+            # the page of an explicit album flags only its tracks
+            album.metadata.explicit = album_obj["isExplicit"] or any(
+                track.get("isExplicit") for track in album_obj.get("tracks") or ()
+            )
         if album_artists := album_obj.get("artists"):
             album.artists = UniqueList(
                 [

@@ -20,6 +20,7 @@ from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    MediaItemMetadata,
     ProviderMapping,
     Track,
     UniqueList,
@@ -706,7 +707,10 @@ async def test_match_providers_links_the_digital_edition_after_the_release() -> 
         ]
     )
     match_provider = AsyncMock(return_value=[])
-    db_tracks = [Mock(), Mock()]
+    db_tracks = [
+        Mock(metadata=MediaItemMetadata(explicit=False)),
+        Mock(metadata=MediaItemMetadata(explicit=True)),
+    ]
     with (
         _harness(
             search_results=[], provider_items={}, musicbrainz=musicbrainz, providers=providers
@@ -722,7 +726,7 @@ async def test_match_providers_links_the_digital_edition_after_the_release() -> 
         await harness.ctrl.match_providers(base)
 
     musicbrainz.digital_edition.assert_awaited_once_with(
-        musicbrainz.resolve_release.return_value, 2
+        musicbrainz.resolve_release.return_value, 2, explicit=True
     )
     musicbrainz.aggregate_answer.assert_called_once_with(
         MediaType.ALBUM, musicbrainz.aggregate_evidence.return_value

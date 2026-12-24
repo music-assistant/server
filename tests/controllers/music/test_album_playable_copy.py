@@ -379,7 +379,9 @@ async def test_a_library_album_is_linked_through_its_digital_edition(
         _album_matches({}) as match,
         _musicbrainz_links(music_mass, release, {QOBUZ: _album(QOBUZ, "q-al")}) as musicbrainz,
         patch.object(
-            AlbumsController, "get_library_album_tracks", AsyncMock(return_value=[Mock()] * 4)
+            AlbumsController,
+            "get_library_album_tracks",
+            AsyncMock(return_value=[Mock(metadata=Mock(explicit=False))] * 4),
         ),
     ):
         musicbrainz.digital_edition.return_value = MusicBrainzBarcodeRelease(
@@ -392,7 +394,7 @@ async def test_a_library_album_is_linked_through_its_digital_edition(
         assert await albums.link_playable_copy(library_album, None, [])
 
     match.assert_not_awaited()
-    musicbrainz.digital_edition.assert_awaited_once_with(release, 4)
+    musicbrainz.digital_edition.assert_awaited_once_with(release, 4, explicit=False)
     row = await albums.get_library_item(library_album.item_id)
     assert (QOBUZ, "q-al") in {(m.provider_instance, m.item_id) for m in row.provider_mappings}
 
