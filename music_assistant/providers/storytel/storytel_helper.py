@@ -64,6 +64,7 @@ from .constants import (
     API_HEADER_STORYTEL_MEDIA_ACCEPT,
     API_HEADER_STORYTEL_MEDIA_FORMATS,
     API_RATE_LIMIT,
+    API_RATE_LIMIT_BACKOFF,
     API_RATE_PERIOD,
     URL_BOOKMARK_GET,
     URL_BOOKMARK_SET,
@@ -211,7 +212,10 @@ class StorytelHelper:
         """Raise a provider exception for non-success Storytel responses."""
         if 200 <= resp.status < 300:
             return
-        if retry_after := parse_retry_after(resp.headers.get("Retry-After")):
+        retry_after = parse_retry_after(resp.headers.get("Retry-After"))
+        if resp.status == 429:
+            retry_after = retry_after or API_RATE_LIMIT_BACKOFF
+        if retry_after:
             # the wait holds for every request of this account, not only this one
             self.throttler.set_cooldown(retry_after)
         try:

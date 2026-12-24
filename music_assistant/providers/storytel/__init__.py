@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 from asyncio import Semaphore, Task, TaskGroup
 from collections.abc import AsyncGenerator, Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -38,7 +39,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
 from .constants import (
@@ -527,8 +528,12 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
             consumable_id = str(episode.get("id") or "").strip()
             if not consumable_id:
                 return None
-            # a refresh of the episode list leaves the cached details of its episodes valid
-            async with episode_semaphore, self.mass.cache.handle_refresh(False):
+            # the library sync refreshes the list of a podcast with a new episode count, which
+            # leaves the cached details of its episodes valid
+            keep_details = (
+                self.mass.cache.handle_refresh(False) if SYNC_RUN_STATE.get() else nullcontext()
+            )
+            async with episode_semaphore, keep_details:
                 try:
                     return await self.get_podcast_episode(consumable_id, use_cache=True)
                 except (MediaNotFoundError, ProviderUnavailableError, InvalidDataError) as err:

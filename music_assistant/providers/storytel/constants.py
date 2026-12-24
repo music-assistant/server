@@ -35,6 +35,8 @@ API_HEADER_STORYTEL_MEDIA_FORMATS = "audio/mpeg,audio/mp4;codecs=mp4a.40.2,audio
 # API RATE LIMIT: requests allowed per period (seconds), shared by all Storytel API calls
 API_RATE_LIMIT = 10
 API_RATE_PERIOD = 1
+# seconds to hold requests back when Storytel reports too many of them and names no wait
+API_RATE_LIMIT_BACKOFF = 60
 
 # API RESOURCE VERSION
 # Default resource version for library management requests

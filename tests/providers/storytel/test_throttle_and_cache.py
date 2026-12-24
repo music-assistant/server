@@ -19,6 +19,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.controllers.cache.constants import BYPASS_CACHE
+from music_assistant.models.music_provider import SYNC_RUN_STATE, SyncRunState
 from music_assistant.providers.storytel import Storytel
 from music_assistant.providers.storytel.constants import (
     CACHE_CATEGORY_AUDIOBOOK,
@@ -173,6 +174,23 @@ async def test_wait_asked_by_storytel_holds_back_the_next_requests() -> None:
     assert session.request.call_count == 1
 
 
+@pytest.mark.parametrize(("status", "held_back"), [(429, True), (500, False)])
+async def test_only_too_many_requests_without_a_wait_holds_back_the_next_requests(
+    status: int, held_back: bool
+) -> None:
+    """An answer that names no wait holds requests back when it reports too many of them."""
+    response = MagicMock(status=status, headers={})
+    response.json = AsyncMock(return_value={"message": "failed"})
+    session = MagicMock()
+    session.request.side_effect = lambda *_args, **_kwargs: _response_cm(response)
+    helper = _helper(session)
+
+    with pytest.raises(ProviderUnavailableError):
+        await helper.get_consumable_details("book-1")
+
+    assert (helper.throttler.cooldown_remaining > 0) is held_back
+
+
 def _audiobook_api(chapters: list[MediaItemChapter]) -> MagicMock:
     """Return an API that answers with one audiobook that has the given chapters."""
     audiobook = Audiobook(
@@ -269,10 +287,8 @@ async def test_cached_episode_list_is_reused_until_the_episode_count_changes(
     assert api.get_podcast_episodes.await_count == 2
 
 
-async def test_refreshed_episode_list_keeps_the_cached_episode_details(
-    provider: Storytel, cache: _FakeCache
-) -> None:
-    """A refresh reads the episode list of a podcast again, but not the details of its episodes."""
+def _podcast_with_one_episode(provider: Storytel) -> MagicMock:
+    """Give the provider an API with one podcast of one episode and return that API."""
     podcast = Podcast(
         item_id="podcast-1",
         provider=PROVIDER_ID,
@@ -297,11 +313,37 @@ async def test_refreshed_episode_list_keeps_the_cached_episode_details(
     )
     provider._api = api
     provider.get_podcast = AsyncMock(return_value=podcast)  # type: ignore[method-assign]
+    return api
+
+
+async def test_library_sync_refreshes_the_episode_list_but_keeps_the_episode_details(
+    provider: Storytel, cache: _FakeCache
+) -> None:
+    """A library sync that refreshes a podcast reads its episode list again, not each episode."""
+    api = _podcast_with_one_episode(provider)
     _ = [x async for x in provider.get_podcast_episodes("podcast-1")]
 
-    async with cache.handle_refresh(True):
-        episodes = [x async for x in provider.get_podcast_episodes("podcast-1")]
+    token = SYNC_RUN_STATE.set(SyncRunState())
+    try:
+        async with cache.handle_refresh(True):
+            episodes = [x async for x in provider.get_podcast_episodes("podcast-1")]
+    finally:
+        SYNC_RUN_STATE.reset(token)
 
     assert [episode.item_id for episode in episodes] == ["episode-1"]
     assert api.get_podcast_episodes.await_count == 2
     assert api.get_consumable_details.await_count == 1
+
+
+async def test_refresh_by_the_user_reads_the_episode_details_again(
+    provider: Storytel, cache: _FakeCache
+) -> None:
+    """A refresh outside a library sync reads the episode list and each episode again."""
+    api = _podcast_with_one_episode(provider)
+    _ = [x async for x in provider.get_podcast_episodes("podcast-1")]
+
+    async with cache.handle_refresh(True):
+        _ = [x async for x in provider.get_podcast_episodes("podcast-1")]
+
+    assert api.get_podcast_episodes.await_count == 2
+    assert api.get_consumable_details.await_count == 2
