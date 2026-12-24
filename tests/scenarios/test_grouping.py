@@ -1287,6 +1287,7 @@ async def test_a_leader_that_shows_its_stop_late_is_stopped_again_and_waited_for
 
     assert not power_off.done()
     assert stop.await_count == 2
+    assert _sent(scenario) == [("sonos_kitchen", "set_members")]
     await scenario.report(kitchen, playback_state=PlaybackState.IDLE, current_media=None)
     assert power_off.done()
     await power_off

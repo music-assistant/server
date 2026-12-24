@@ -477,8 +477,8 @@ class PowerMixin(_PlayerControllerBase):
             # transfers to one of them or their group re-forms without it
             await self.cmd_ungroup(player_id)
 
-        # always stop player at power off, by how it plays after the ungroup: a leader that
-        # handed its group on or let it go has stopped by then
+        # always stop player at power off, by how it plays after the ungroup, which may have
+        # stopped a leader already
         if (
             not powered
             and not player_was_sync_child

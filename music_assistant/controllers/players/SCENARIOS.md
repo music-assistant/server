@@ -1727,11 +1727,11 @@ Kitchen leads Office, plays, and has a power control. The user switches Kitchen 
 plays its queue, it hands the group to Office (GROUP-8) and is switched off as soon as Office plays
 on, whether the music plays on in its session or starts again. When Kitchen plays its TV input,
 which is no queue to hand over, it lets Office go, stops and is switched off at once. A Kitchen
-that still shows that it plays after that is told to stop once more, and is switched off as soon
-as it shows that it stopped.
+that still shows that it plays after that is told to stop once more, and is switched off once it
+reports back, or after five seconds.
 
-- End-to-end: **yes**. Switch off the playing leader of a group of two Squeezelite players: the
-  command returns at once.
+- End-to-end: **yes**. Switch off the playing leader of a group of two Squeezelite players: it
+  goes off as soon as the other player plays on, not five seconds later.
 - Proven by:
   - `test_grouping.py::test_a_playing_leader_that_is_powered_off_hands_its_group_over_without_a_wait`
   - `test_grouping.py::test_a_leader_that_plays_an_input_lets_its_group_go_and_is_powered_off_without_a_wait`
