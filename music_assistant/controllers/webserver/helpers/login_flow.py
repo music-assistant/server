@@ -94,7 +94,8 @@ class LoginFlowError(MusicAssistantError):
         Initialize the error.
 
         :param translation_key: The translation key of the reason shown to the user.
-        :param message: Optional message for the log, the translation key if omitted.
+        :param message: The reason in English, which a client without the translation shows
+            to the user; the translation key if omitted. Details belong in the log.
         """
         super().__init__(message or translation_key, translation_key=translation_key)
 
