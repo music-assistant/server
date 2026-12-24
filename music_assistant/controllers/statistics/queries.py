@@ -71,7 +71,8 @@ PLAYED_ITEM_MAPPING_JOIN = f"""
 }
 """
 # Seconds of one play, in a query that joins tracks: the length of the library track, else
-# the length stored with the plays, which is None when neither is known.
+# the longest length stored with any play of the item, as not every play has one. None when
+# neither is known.
 PLAY_SECONDS = "CASE WHEN tracks.duration > 0 THEN tracks.duration ELSE {plays}.duration END"
 TRACK_HISTORY_CTE = f"""
     played_pairs AS (
@@ -134,7 +135,7 @@ TRACK_ARTISTS_CTE = f"""
             artists,
             COUNT(*) AS play_count,
             MIN(timestamp) AS first_played,
-            MAX(duration) AS duration
+            MAX(MAX(duration)) OVER (PARTITION BY provider, item_id) AS duration
         FROM {DB_TABLE_PLAY_HISTORY}
         WHERE artists IS NOT NULL
             AND media_type = '{MediaType.TRACK.value}'

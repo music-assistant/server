@@ -426,8 +426,10 @@ async def test_wrap_listening_time_covers_tracks_outside_the_library(
     await _insert_plays(mass, user, "track-1", january, 20, [ARTIST_A], duration=190)
     await _insert_plays(mass, user, "track-2", january, 10, [ARTIST_A], duration=100)
     await _insert_plays(mass, user, "track-3", january, 10, [ARTIST_C], duration=300)
-    # plays of the same track from before its length was stored
-    await _insert_plays(mass, user, "track-3", "2027-01-14T12:00:00", 5, [ARTIST_C])
+    # plays of the same track from before its length was stored, crediting the artist
+    # with other details
+    old_credit = {**ARTIST_C, "name": "Artist C (old)"}
+    await _insert_plays(mass, user, "track-3", "2027-01-14T12:00:00", 5, [old_credit])
     await _insert_plays(mass, user, "track-4", january, 5, [ARTIST_D])
 
     with _as_user(user), _frozen_now("2027-03-10T12:00:00"):
