@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType, PlaybackState
@@ -102,6 +103,12 @@ def _controller(
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
     ctrl.mass.streams.is_smart_fades_active.return_value = False
+    ctrl.mass.create_task = asyncio.run
+    ctrl.mass.music.mark_item_played = AsyncMock()
+    ctrl.mass.music.database.upsert = AsyncMock()
+    ctrl.mass.webserver.auth.get_user = AsyncMock(
+        side_effect=lambda user_id: None if user_id == "deleted_user" else MagicMock()
+    )
     return ctrl
 
 
@@ -168,6 +175,7 @@ def _play(
             ],
         ),
         (None, ("book_1",), []),
+        ("deleted_user", ("book_1",), []),
         ("user_1", (), []),
     ],
 )

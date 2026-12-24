@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.enums import (
     EventType,
@@ -1044,8 +1044,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 session.last_written_at = now
                 credited_item = session.listened_item
                 self.mass.create_task(
-                    self.mass.music.database.upsert(
-                        DB_TABLE_LISTENING_SESSIONS,
+                    self._store_listening_session(
                         {
                             "item_id": credited_item.item_id,
                             "provider": credited_item.provider,
@@ -1076,6 +1075,11 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 last_seen_at=now,
                 last_written_at=now,
             )
+
+    async def _store_listening_session(self, session_row: dict[str, Any]) -> None:
+        # a queue item outlives the user who added it
+        if await self.mass.webserver.auth.get_user(session_row["userid"]):
+            await self.mass.music.database.upsert(DB_TABLE_LISTENING_SESSIONS, session_row)
 
     def _schedule_end_of_item_advance(self, queue: PlayerQueue, prev_state: CompareState) -> None:
         """
