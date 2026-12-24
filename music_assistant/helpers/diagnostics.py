@@ -204,7 +204,7 @@ class PersonalData:
         :param names: The names of players, users and servers, each with what replaces it. They
             are replaced in whatever case a text has them.
         :param folders: The folders, as a path or a URL, to replace together with everything
-            below them.
+            below them. One right below the root, as "/audiobooks", stays readable itself.
         :param secret_values: The passwords and other values a user entered, each with what
             replaces it.
         """
@@ -214,7 +214,8 @@ class PersonalData:
         self._secrets_pattern = _compile_any(self._secret_values, r"(?<!\w)(?:{})(?!\w)")
         self._folders_pattern = _compile_any(
             folders,
-            rf"(?<![\w/])(?:{{}})(?:{_QUOTED_FOLDER_REST}|{_FOLDER_REST}|(?![\w/]))"
+            rf"(?:(?<=['\"])({{}}){_QUOTED_FOLDER_REST}|"
+            rf"(?<![\w/])({{}})(?:{_FOLDER_REST}|(?![\w/])))"
             # the query of a URL
             rf"(?:{_QUERY})?",
         )
@@ -292,7 +293,7 @@ def sanitize_text(text: str, personal_data: PersonalData | None = None) -> str:
         text = _RE_MEDIA_PATH.sub(_redact_media_path, text)
         text = _RE_RELATIVE_MEDIA_PATH.sub(_redact_media_path, text)
     text = _RE_MEDIA_FOLDER.sub(_redact_media_folder, text)
-    text = _RE_WEBDAV_URL.sub(_redact_known_folder, text)
+    text = _RE_WEBDAV_URL.sub(_redact_webdav_url, text)
     text = _RE_LIBRARY_FOLDER.sub(_redact_library_folder, text)
     text = _RE_EMAIL.sub("<redacted-email>", text)
     text = _RE_MAC_ADDRESS.sub(_redact_mac, text)
@@ -511,7 +512,16 @@ def _redact_media_folder(match: re.Match[str]) -> str:
 
 
 def _redact_known_folder(match: re.Match[str]) -> str:
-    """Replace a matched folder of the user with a stable placeholder."""
+    """Replace what is in a folder of the user, and the folder unless it is below the root."""
+    folder = match.group(1) or match.group(2)
+    placeholder = get_placeholder("path", match.group(0))
+    if folder.rfind("/") > 0:
+        return placeholder
+    return folder if match.group(0).rstrip("/") == folder else f"{folder}/{placeholder}"
+
+
+def _redact_webdav_url(match: re.Match[str]) -> str:
+    """Replace a matched URL of a WebDAV folder with a stable placeholder."""
     return get_placeholder("path", match.group(0))
 
 

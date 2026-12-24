@@ -93,6 +93,7 @@ async def test_player_names(mass: MusicAssistant) -> None:
     mass.config.set(f"{CONF_PLAYERS}/player_3", {"name": "Bobs Den", "default_name": "Den Speaker"})
     mass.config.set(f"{CONF_PLAYER_PROTOCOLS}/proto_1", {"default_name": "Bobs iPad"})
     mass.config.set(f"{CONF_PLAYERS}/player_4", {"name": "Manu"})
+    mass.config.set(f"{CONF_PLAYERS}/player_5", {"name": "Radio"})
 
     personal_data = await get_personal_data(mass)
 
@@ -105,6 +106,8 @@ async def test_player_names(mass: MusicAssistant) -> None:
     for name in ("Bobs Den", "Den Speaker", "Bobs iPad", "Manu"):
         assert sanitize_text(name, personal_data) == get_placeholder("player", name)
     assert sanitize_text("a Test Model", personal_data) == "a Test Model"
+    # a word that logs are full of does not go, whatever it names
+    assert sanitize_text("the radio stopped", personal_data) == "the radio stopped"
 
 
 async def test_player_settings(mass: MusicAssistant) -> None:
@@ -164,6 +167,17 @@ async def test_provider_setup(mass: MusicAssistant) -> None:
         },
     )
     mass.config.set(f"{CONF_CORE}/streams", {"values": {"publish_host": "stream.bob.example"}})
+    # the URI of a media item, a version and a folder right below the root say nothing on their own
+    mass.config.set(
+        f"{CONF_CORE}/player_queues",
+        {
+            "values": {
+                "autoplay_playlist": "library://playlist/1",
+                "model": "gpt-4.1-mini",
+                "books_path": "/audiobooks",
+            }
+        },
+    )
 
     personal_data = await get_personal_data(mass)
 
@@ -181,7 +195,9 @@ async def test_provider_setup(mass: MusicAssistant) -> None:
         "stream.bob.example",
     ):
         assert private not in sanitize_text(f"It said {private} here", personal_data)
-    assert sanitize_text("quality lossless", personal_data) == "quality lossless"
+    for public in ("quality lossless", "a playlist", "gpt-4.1-mini", "/audiobooks"):
+        assert sanitize_text(public, personal_data) == public
+    assert "King" not in sanitize_text("cannot read /audiobooks/Stephen King", personal_data)
 
 
 async def test_users_and_shares(mass: MusicAssistant) -> None:

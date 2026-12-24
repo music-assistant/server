@@ -247,7 +247,7 @@ def test_sanitize_text_personal_data() -> None:
     """Test that the names, folders and secrets of an install are replaced."""
     personal_data = PersonalData(
         names={"Kitchen": "<player-1>", "Kitchen Left": "<player-2>", "C++ (den)": "<player-3>"},
-        folders=["/data/tunes", "https://feed.example/alice"],
+        folders=["/data/tunes", "/audiobooks", "https://feed.example/alice"],
         secret_values={"hunter2": "<redacted-password>"},
     )
     for raw, expected in (
@@ -282,6 +282,21 @@ def test_sanitize_text_personal_data() -> None:
     ):
         assert sanitize_text(raw, personal_data) == expected
     assert "77" not in sanitize_text("https://feed.example/alice?p=hunter2&id=77", personal_data)
+    # the reason between a path and the same path in quotes stays
+    path = get_placeholder("path", "/data/tunes/X")
+    assert sanitize_text(
+        "Unable to scan directory /data/tunes/X: [Errno 13] Permission denied: '/data/tunes/X'",
+        personal_data,
+    ) == (f"Unable to scan directory {path}: [Errno 13] Permission denied: '{path}'")
+    # a folder right below the root stays, without what is in it
+    path = get_placeholder("path", "/audiobooks/Stephen King")
+    assert sanitize_text(
+        "Unable to scan directory /audiobooks/Stephen King: gone: '/audiobooks/Stephen King'",
+        personal_data,
+    ) == (f"Unable to scan directory /audiobooks/{path}: gone: '/audiobooks/{path}'")
+    assert sanitize_text("cannot read /audiobooks: gone", personal_data) == (
+        "cannot read /audiobooks: gone"
+    )
     folder = sanitize_text("cannot scan /data/tunes/Pink Floyd/The Wall: gone", personal_data)
     assert folder.startswith("cannot scan <path-")
     assert folder.endswith(": gone")

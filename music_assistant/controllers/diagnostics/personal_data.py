@@ -32,19 +32,26 @@ GENERIC_NAMES: Final = frozenset(
         "account",
         "admin",
         "administrator",
+        "album",
+        "all",
+        "app",
+        "artist",
         "audio",
         "default",
         "device",
         "entity",
+        "group",
         "guest",
-        "home",
         "hass",
+        "home",
         "home assistant",
         "homeassistant",
         "host",
+        "library",
         "local",
         "localhost",
         "mac",
+        "main",
         "mass",
         "media",
         "music",
@@ -55,15 +62,25 @@ GENERIC_NAMES: Final = frozenset(
         "none",
         "path",
         "player",
+        "playlist",
+        "podcast",
+        "provider",
         "public",
+        "queue",
+        "radio",
         "root",
         "server",
         "share",
         "speaker",
+        "stream",
         "supervisor",
+        "system",
         "test",
+        "track",
+        "tv",
         "unknown",
         "user",
+        "web",
     }
 )
 # the settings whose value is private, by how their key ends: the ones that grant access, and
@@ -81,9 +98,15 @@ ACCOUNT_KEY_PATTERN: Final = re.compile(
 MIN_NAME_LENGTH: Final = 2
 MIN_ACCOUNT_LENGTH: Final = 3
 MIN_SECRET_LENGTH: Final = 4
-# a host name with a dot and a letter in its last part, such as "music.example.net"
+# a host name with a dot, such as "music.example.net"; its last part never starts with a digit,
+# as that of a version does
 HOST_NAME_PATTERN: Final = re.compile(
-    r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z0-9-]*[a-z][a-z0-9-]*", re.IGNORECASE
+    r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*", re.IGNORECASE
+)
+# the URLs that hold a server, unlike the URI of a media item, as in "library://playlist/1"
+NETWORK_URL_PATTERN: Final = re.compile(
+    r"(?:https?|wss?|socks\w*|tcp|udp|rtsp|rtmps?|mqtts?|smb|cifs|nfs|afp|s?ftps?|webdavs?)://",
+    re.IGNORECASE,
 )
 ENTITY_ID_PATTERN: Final = re.compile(r"([a-z_]+)\.([a-z0-9_]+)")
 # the account or server in the default name of a provider, as in "Spotify [account]"
@@ -106,7 +129,7 @@ async def get_personal_data(mass: MusicAssistant) -> PersonalData:
     _add_settings(mass, names, folders, secret_values)
     for location in mass.storage.get_locations():
         if location.managed:
-            folders.add(location.path)
+            _add_folder(folders, location.path)
         if location.share and location.share.startswith("/"):
             _add_folder(folders, location.share)
         else:
@@ -203,6 +226,8 @@ def _add_settings(
                     _add_folder(folders, value)
                     continue
                 if "://" in value:
+                    if not NETWORK_URL_PATTERN.match(value):
+                        continue
                     _add_url_folder(folders, value)
                 if not _add_host(names, value) and ACCOUNT_KEY_PATTERN.search(key):
                     _add_account(names, "account", value)
@@ -215,9 +240,9 @@ def _add_secret(secret_values: dict[str, str], key: str, value: str) -> None:
 
 
 def _add_folder(folders: set[str], path: str) -> None:
-    """Add a folder, unless it is right below the root, as "/media", which many installs have."""
-    if path.rstrip("/").count("/") > 1:
-        folders.add(path.rstrip("/"))
+    """Add a folder, unless it is the root of the filesystem."""
+    if folder := path.rstrip("/"):
+        folders.add(folder)
 
 
 def _add_url_folder(folders: set[str], url: str) -> None:
