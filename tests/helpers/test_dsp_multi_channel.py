@@ -573,3 +573,64 @@ def test_plan_reports_speaker_delays_apart_from_the_filters() -> None:
     assert "adelay=delays=0S|0S|0S|0S|210S|0S" in plan.filter_params
     # on stereo the distances of these speakers delay nothing
     assert _plan([dsp_filter], 2, []).output_details.dsp.speaker_delays_ms == {}
+
+
+def test_mono_item_on_a_one_channel_output_has_no_front_pair() -> None:
+    """A mono item that goes out in one channel plays without the settings of a front speaker."""
+    eq = ParametricEQFilter(
+        enabled=True,
+        preamp=-3.0,
+        per_channel_preamp={AudioChannel.FL: -6.0},
+        bands=[
+            ParametricEQBand(
+                frequency=1000.0,
+                q=1.0,
+                gain=-12.0,
+                type=ParametricEQBandType.PEAK,
+                channel=AudioChannel.FR,
+            )
+        ],
+    )
+    distances = SpeakerDistanceFilter(
+        enabled=True, distances={AudioChannel.FL: 2.5, AudioChannel.FR: 3.0}
+    )
+    plan = _plan([eq, _high_pass(AudioChannel.FL), distances], 1, [])
+    assert plan.filter_params == ["volume=-3.0dB"]
+    assert plan.output_details.dsp.speaker_delays_ms == {}
+
+    pcm, _source_frames = _source(1)
+    input_args, filter_args = _build_filtergraph_args(plan.filter_params)
+    command = [
+        *("ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(RATE), "-ac", "1", "-i", "pipe:0"),
+        *input_args,
+        *filter_args,
+        *("-ac", "1", "-f", "f32le", "pipe:1"),
+    ]
+    result = subprocess.run(command, input=pcm, capture_output=True, check=True)  # noqa: S603
+    output = np.frombuffer(result.stdout, "<f4")
+    assert np.abs(output).max() == pytest.approx(LEVEL * 10 ** (-3 / 20), rel=0.01)
+
+
+def test_mono_item_on_a_stereo_output_keeps_its_front_pair() -> None:
+    """A mono item that goes out in stereo plays with the settings of the front speakers."""
+    eq = ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.FL: -6.0})
+    distances = SpeakerDistanceFilter(
+        enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.FR: 2.5}
+    )
+    mass = MagicMock()
+    mass.players.get_output_protocol.return_value = None
+    mass.config.get_player_dsp_config.return_value = DSPConfig(
+        enabled=True, filters=[eq, distances]
+    )
+    mass.config.get_protocol_value.side_effect = lambda _id, _key, default=None: default
+    mass.config.get_dsp_irs.return_value = []
+    mass.storage_path = "/storage"
+    mass.room_correction.playing_profile.return_value = None
+    plan = StreamsAudio(cast("Any", mass)).get_player_output_plan(
+        "player-1", _format(1), _format(2)
+    )
+    assert plan.filter_params == [
+        f"pan=stereo|FL={10 ** (-6 / 20)}*FL|FR=FR",
+        "adelay=delays=0S|70S",
+    ]
+    assert plan.output_details.dsp.speaker_delays_ms == {AudioChannel.FR: round(70000 / RATE, 2)}

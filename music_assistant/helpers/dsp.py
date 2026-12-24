@@ -343,6 +343,7 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
     *,
     ir_dir: str,
     irs: Mapping[str, Mapping[str, Any]],
+    mono_widened: bool = True,
 ) -> list[str | ComplexFilter]:
     """
     Convert a DSP filter model to FFmpeg filter parameters.
@@ -353,12 +354,14 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         ConvolutionFilter's ir_id to a file path.
     :param irs: The stored impulse response records by id, which give a ConvolutionFilter
         the sample rate of its impulse response.
+    :param mono_widened: Whether a mono stream reaches the filter widened to the front pair,
+        False when it goes out in one channel.
     :return: Ordered chain of FFmpeg filter strings and/or ComplexFilter fragments.
     """
     filter_params: list[str | ComplexFilter] = []
 
     if isinstance(dsp_filter, ParametricEQFilter):
-        speakers = _stream_speakers(input_format.channels)
+        speakers = _stream_speakers(input_format.channels, mono_widened)
         # a trim of a speaker the stream does not have needs no pan
         has_per_channel_preamp = any(
             dsp_filter.per_channel_preamp.get(AudioChannel(name), 0) != 0 for name in speakers
@@ -394,7 +397,7 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 if b.type in (ParametricEQBandType.HIGH_PASS, ParametricEQBandType.LOW_PASS)
                 else _channel_option
             )
-            if (channels := channel_option(b.channel, input_format.channels)) is None:
+            if (channels := channel_option(b.channel, input_format.channels, mono_widened)) is None:
                 continue
             if b.type in COOKBOOK_BAND_TYPES:
                 (b0, b1, b2), (a0, a1, a2) = biquad_coefficients(
@@ -483,7 +486,9 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         order = dsp_filter.slope // 6
         w_0 = 2 * math.pi * dsp_filter.frequency / input_format.sample_rate
         sin_w0 = math.sin(w_0)
-        channels = _high_low_pass_channel_option(dsp_filter.channel, input_format.channels)
+        channels = _high_low_pass_channel_option(
+            dsp_filter.channel, input_format.channels, mono_widened
+        )
         for section in range(order // 2 if channels is not None else 0):
             # Butterworth pole Q for this section
             q = 1 / (2 * math.cos(math.pi * (2 * section + 1) / (2 * order)))
@@ -514,13 +519,14 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
             )
 
     if isinstance(dsp_filter, SpeakerDistanceFilter) and (
-        delays := speaker_delays(dsp_filter, input_format)
+        delays := speaker_delays(dsp_filter, input_format, mono_widened=mono_widened)
     ):
         # one delay per channel, in the order of the channels
         filter_params.append(
             "adelay=delays="
             + "|".join(
-                f"{delays.get(name, 0)}S" for name in _stream_speakers(input_format.channels)
+                f"{delays.get(name, 0)}S"
+                for name in _stream_speakers(input_format.channels, mono_widened)
             )
         )
 
@@ -568,7 +574,9 @@ def convolution_ir_ids(dsp_filter: ConvolutionFilter, channels: int) -> tuple[st
     return (dsp_filter.ir_id,) if dsp_filter.ir_id else ()
 
 
-def speaker_delays(dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat) -> dict[str, int]:
+def speaker_delays(
+    dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat, *, mono_widened: bool = True
+) -> dict[str, int]:
     """
     Return the delay in samples that the speaker distances give the speakers of a stream.
 
@@ -578,10 +586,12 @@ def speaker_delays(dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat)
 
     :param dsp_filter: The speaker distance filter.
     :param input_format: Format of the stream it runs on.
+    :param mono_widened: Whether a mono stream reaches the filter widened to the front pair,
+        False when it goes out in one channel.
     """
     distances = {
         name: distance
-        for name in _stream_speakers(input_format.channels)
+        for name in _stream_speakers(input_format.channels, mono_widened)
         if (distance := dsp_filter.distances.get(AudioChannel(name))) is not None
     }
     if not distances:
@@ -625,35 +635,41 @@ def _pass_biquad_params(*, high_pass: bool, w_0: float, alpha: float, channels: 
     return f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
 
 
-def _channel_option(channel: AudioChannel, stream_channels: int) -> str | None:
+def _channel_option(
+    channel: AudioChannel, stream_channels: int, mono_widened: bool = True
+) -> str | None:
     """
     Return the FFmpeg channel option of a filter set on a channel, None to leave it out.
 
     :param channel: The channel the filter is set on, ALL for every channel.
     :param stream_channels: Channel count of the stream it runs on.
+    :param mono_widened: Whether a mono stream reaches the filter widened to the front pair.
     """
     if channel is AudioChannel.ALL:
         return ""
-    if str(channel) in _stream_speakers(stream_channels):
+    if str(channel) in _stream_speakers(stream_channels, mono_widened):
         return f":c={_ffmpeg_channel(str(channel), stream_channels)}"
     # a speaker the stream does not carry, or a channel name these models do not know
     return None
 
 
-def _high_low_pass_channel_option(channel: AudioChannel, stream_channels: int) -> str | None:
+def _high_low_pass_channel_option(
+    channel: AudioChannel, stream_channels: int, mono_widened: bool = True
+) -> str | None:
     """
     Return the FFmpeg channel option of a high or low pass filter or band, None to leave it out.
 
     :param channel: The channel the pass is set on, ALL for every channel.
     :param stream_channels: Channel count of the stream it runs on.
+    :param mono_widened: Whether a mono stream reaches the filter widened to the front pair.
     """
-    speakers = _stream_speakers(stream_channels)
+    speakers = _stream_speakers(stream_channels, mono_widened)
     # a high or low pass on all channels of a 5.1 or 7.1 stream leaves the LFE alone
     if channel is AudioChannel.ALL and "LFE" in speakers:
         return ":c=" + "+".join(
             _ffmpeg_channel(name, stream_channels) for name in speakers if name != "LFE"
         )
-    return _channel_option(channel, stream_channels)
+    return _channel_option(channel, stream_channels, mono_widened)
 
 
 def _speaker_branches(
@@ -741,14 +757,17 @@ def _speaker_convolution(
     return _speaker_branches(input_format.channels, chains, inputs)
 
 
-def _stream_speakers(channels: int) -> tuple[str, ...]:
+def _stream_speakers(channels: int, mono_widened: bool = True) -> tuple[str, ...]:
     """
     Return the speakers of a stream in the order of its channels.
 
     :param channels: Channel count of the stream.
+    :param mono_widened: Whether a mono stream reaches the DSP widened to the front pair.
     """
-    # a mono stream is widened to the front pair ahead of the DSP
-    return STREAM_SPEAKERS.get(max(channels, 2), ())
+    if channels == 1:
+        # a mono stream that goes out in one channel has no speaker to set apart
+        return STREAM_SPEAKERS[2] if mono_widened else ()
+    return STREAM_SPEAKERS.get(channels, ())
 
 
 def _ffmpeg_channel(speaker: str, channels: int) -> str:

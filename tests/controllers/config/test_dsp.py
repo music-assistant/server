@@ -852,6 +852,28 @@ async def test_save_dsp_preset_rejects_unknown_ir() -> None:
     assert await config.get_dsp_presets() == []
 
 
+async def test_save_rejects_unknown_ir_of_a_speaker() -> None:
+    """A config or preset naming an impulse response of a speaker that is not held is refused."""
+    config = _DSPConfigStore()
+    dsp_config = DSPConfig(
+        enabled=True,
+        filters=[ConvolutionFilter(enabled=True, per_channel_irs={AudioChannel.FC: "gone"})],
+    )
+
+    with pytest.raises(InvalidDataError, match="Unknown impulse response"):
+        await config.save_dsp_config("player-1", dsp_config)
+    with pytest.raises(InvalidDataError, match="Unknown impulse response"):
+        await config.save_dsp_presets(
+            DSPConfigPreset(name="Room", preset_id="room", config=dsp_config)
+        )
+
+    assert config.get_player_dsp_config("player-1").filters == [
+        GainFilter(enabled=True),
+        SafetyLimiterFilter(enabled=True),
+    ]
+    assert await config.get_dsp_presets() == []
+
+
 async def test_save_dsp_config_allows_blank_ir() -> None:
     """A convolution filter with nothing selected yet still saves, as removal leaves it blank."""
     config = _DSPConfigStore()

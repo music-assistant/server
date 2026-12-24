@@ -841,7 +841,7 @@ another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
   speaker, on top of the preamp of the speaker; a trim of a speaker the stream lacks changes
   nothing. For a stereo output a mono item is widened to the front pair ahead of the DSP, so
   it counts as the front pair and takes the filters of those speakers; for a one-channel
-  output it stays mono.
+  output it stays mono and takes none of them, nor a delay of the speaker distances.
 - Speaker distances, on stereo too, delay each speaker by the time its sound reaches the
   listener earlier than that of the farthest speaker, in whole samples at the speed of sound
   (`SPEED_OF_SOUND_M_S`), with one `adelay`. A speaker without a distance is not delayed and

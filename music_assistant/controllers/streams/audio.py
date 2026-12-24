@@ -1679,6 +1679,8 @@ class StreamsAudio:
         if dsp.enabled:
             ir_dir = os.path.join(self.mass.storage_path, DSP_IRS_DIRNAME)
             irs = {record["ir_id"]: record for record in self.mass.config.get_dsp_irs()}
+            # FFmpeg widens a mono stream ahead of these filters, unless it goes out in one channel
+            mono_widened = (handoff_format or output_format).channels > 1
             for dsp_filter in enabled_filters:
                 if isinstance(dsp_filter, LoudnessFilter):
                     # reported apart from the filters, which older models fail to read with it
@@ -1688,12 +1690,20 @@ class StreamsAudio:
                     continue
                 if isinstance(dsp_filter, SpeakerDistanceFilter):
                     # reported apart from the filters, which older models fail to read with it
-                    for name, samples in speaker_delays(dsp_filter, input_format).items():
+                    for name, samples in speaker_delays(
+                        dsp_filter, input_format, mono_widened=mono_widened
+                    ).items():
                         speaker_delays_ms[AudioChannel(name)] = round(
                             samples * 1000 / input_format.sample_rate, 2
                         )
                     filter_params.extend(
-                        filter_to_ffmpeg_params(dsp_filter, input_format, ir_dir=ir_dir, irs=irs)
+                        filter_to_ffmpeg_params(
+                            dsp_filter,
+                            input_format,
+                            ir_dir=ir_dir,
+                            irs=irs,
+                            mono_widened=mono_widened,
+                        )
                     )
                     continue
                 if isinstance(dsp_filter, ConvolutionFilter):
@@ -1712,7 +1722,9 @@ class StreamsAudio:
                             missing[0],
                         )
                         continue
-                params = filter_to_ffmpeg_params(dsp_filter, input_format, ir_dir=ir_dir, irs=irs)
+                params = filter_to_ffmpeg_params(
+                    dsp_filter, input_format, ir_dir=ir_dir, irs=irs, mono_widened=mono_widened
+                )
                 if not params:
                     continue
                 filter_params.extend(params)
