@@ -475,18 +475,24 @@ replaces the layout its audio is made in.
   a layout.
 - **A client that comes back while it is sent audio** may list other formats, and its role
   drops a format of the server that is no longer listed. Once the roles of the new connection
-  are attached, before the client is sent audio again, the provider sets its format again
-  (`SendspinPlayer.on_reconnected()`). A client that still lists the layout it is streamed
-  in gets that layout, at a sample rate it lists now. One that does not is given the stereo
-  audio of the session (the main channel) instead of its own channel, so its role never
-  mixes down 5.1 or 7.1 audio, and the session is asked to start the stream again.
+  are attached, before the client is sent audio again, the provider sets the format again
+  of a client that is streamed in a layout or has one by now
+  (`SendspinPlayer.on_reconnected()`); a stereo client plays what its role picks. A client
+  that still lists the layout it is streamed in gets that layout, at a sample rate it lists
+  now. One that does not is given the stereo audio of the session (the main channel) instead
+  of its own channel, so its role never mixes down 5.1 or 7.1 audio, and the session is
+  asked to start the stream again. The same holds while the last audio of a session plays
+  out, when the pipelines are gone and the channel of the member still holds its audio.
 - **A live input** is one source, so it is pulled as an item of its channels is, also where a
   queue plays as a continuous stream: a 5.1 or 7.1 input in its layout while a member has
   one. It is opened once, and no member that joins starts it again.
 - **A radio station** is a stream of its own on a continuous player too: the session asks the
   streams controller whether an item plays in the flow stream (`plays_as_flow()`), so a
-  station is pulled in its own width and a member that joins starts it again only as it
-  would an item.
+  station is pulled as an item and a member that joins starts it again only as it would an
+  item. No item is pulled in more channels than the streams controller buffers it in for the
+  player (`SendspinPlayer.pull_channel_count(None)`), so a 5.1 or 7.1 station on a continuous
+  player plays in the channels of its continuous stream: the layout its members share, or
+  the stereo mix in a group of members with and without one.
 - **An announcement** is mixed into the stereo audio and, on a 5.1 or 7.1 item, also into the
   pulled audio: the clip on the front pair, the music ducked on every channel.
 - **When a stream starts again.** A member with a layout that joins plays at once, whatever
