@@ -519,14 +519,13 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
             )
 
     if isinstance(dsp_filter, SpeakerDistanceFilter) and (
-        delays := speaker_delays(dsp_filter, input_format, mono_widened=mono_widened)
+        delays := speaker_delays(dsp_filter, input_format)
     ):
         # one delay per channel, in the order of the channels
         filter_params.append(
             "adelay=delays="
             + "|".join(
-                f"{delays.get(name, 0)}S"
-                for name in _stream_speakers(input_format.channels, mono_widened)
+                f"{delays.get(name, 0)}S" for name in _stream_speakers(input_format.channels)
             )
         )
 
@@ -574,24 +573,24 @@ def convolution_ir_ids(dsp_filter: ConvolutionFilter, channels: int) -> tuple[st
     return (dsp_filter.ir_id,) if dsp_filter.ir_id else ()
 
 
-def speaker_delays(
-    dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat, *, mono_widened: bool = True
-) -> dict[str, int]:
+def speaker_delays(dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat) -> dict[str, int]:
     """
     Return the delay in samples that the speaker distances give the speakers of a stream.
 
     The sound of each speaker then reaches the listener at the moment the sound of the
-    farthest one does. Only a speaker of the stream with a distance counts; a speaker
+    farthest one does. The distances play on a 5.1 or 7.1 stream only, a mono or stereo
+    stream gets no delay. Only a speaker of the stream with a distance counts; a speaker
     without one is not delayed and a speaker without delay is left out.
 
     :param dsp_filter: The speaker distance filter.
     :param input_format: Format of the stream it runs on.
-    :param mono_widened: Whether a mono stream reaches the filter widened to the front pair,
-        False when it goes out in one channel.
     """
+    # a room correction measured at the seat already holds the arrival times of a stereo pair
+    if input_format.channels <= 2:
+        return {}
     distances = {
         name: distance
-        for name in _stream_speakers(input_format.channels, mono_widened)
+        for name in _stream_speakers(input_format.channels)
         if (distance := dsp_filter.distances.get(AudioChannel(name))) is not None
     }
     if not distances:
