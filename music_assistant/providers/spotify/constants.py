@@ -86,12 +86,11 @@ GLOBAL_SEARCH_LIMIT = 20
 # a podcast's episode list is kept until the podcast goes unused this long, and kept current
 # from the first page of its listing
 EPISODE_LIST_EXPIRATION = 30 * 24 * 3600
-# seconds an episode list is served without checking Spotify; shorter than the library sync
-# interval, so every sync checks it
-EPISODE_LIST_CHECK_INTERVAL = 6 * 3600
-# seconds after which an episode list is loaded whole again, which updates the played state
-# and details of the episodes past the first page
-EPISODE_LIST_RELOAD_INTERVAL = 7 * 24 * 3600
+# seconds an episode list is served without checking Spotify; as long as the library sync
+# interval, so the background jobs check a list about twice a day
+EPISODE_LIST_CHECK_INTERVAL = 12 * 3600
+# seconds between two requests for the page with the oldest unplayed episode of a list
+EPISODE_PROGRESS_CHECK_INTERVAL = 3600
 # episodes per page of a show's episode listing, the most Spotify returns
 EPISODE_PAGE_SIZE = 50
 

@@ -39,16 +39,17 @@ listing:
   episodes and drops its oldest for each new one, in two requests.
 - Anything else (no held list, more than a page of new episodes, an episode removed from the
   middle) loads the whole listing again.
-- A list that was last loaded whole a week ago is loaded whole again.
 
-The list is served without a check for a few hours, shorter than the library sync interval,
-so each sync checks it once. A refresh, and a sync that sees the episode count change, check it
-right away. Played state and resume points in the list only come from the pages read, so those
-of an older episode can be up to a week behind. Playing a podcast skips the episodes the list
-marks as played and, with podcast progress sync on, requests the live resume point of each one
-it does not, until it finds the one to play. The weekly load, one request per 50 episodes, keeps
-that walk short for episodes finished in the Spotify app. It also corrects a removal hidden by
-an episode added further down the listing, which leaves the count unchanged.
+The list is served without a check for 12 hours, the library sync interval, so the background
+jobs check it about twice a day. A refresh, and a sync that sees the episode count change, check
+it right away. Played state and resume points in the list only come from the pages read.
+Playing a podcast skips the episodes the list marks as played and, with podcast progress sync
+on, requests the live resume point of each one it does not, until it finds the one to play. So
+when a person (not a background job) asks for the list and its oldest unplayed episode lies past
+the first page, the provider also reads the page that ends with that episode, at most once an
+hour, which keeps that walk short for episodes finished in the Spotify app. The played state of
+episodes on neither page stays as it was until the list is loaded whole again, and so does a
+removal hidden by an episode added further down the listing, which leaves the count unchanged.
 
 ## Soloist specifics
 
