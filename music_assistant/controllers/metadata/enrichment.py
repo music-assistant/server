@@ -258,24 +258,18 @@ class MetadataEnrichmentMixin:
             # everything is looked up first, so a failure leaves the album untouched
             if not (link := await self._clean_edition_link(album, release)):
                 return album
-            await self._remove_clean_edition(album, link)
         except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
             self.logger.debug(
                 "Album %s could not be checked for a clean edition right now: %s", album.name, err
             )
-        except Exception as err:
-            self.logger.warning(
-                "Error unlinking Album %s from its clean edition: %s",
-                album.name,
-                err,
-                exc_info=err if self.logger.isEnabledFor(10) else None,
-            )
-        else:
-            self.logger.info(
-                'Album "%s" is explicit and was unlinked from its clean edition %s',
-                album.name,
-                release.id,
-            )
+            return album
+        # an error from here on ends the refresh, which would go on with a half unlinked album
+        await self._remove_clean_edition(album, link)
+        self.logger.info(
+            'Album "%s" is explicit and was unlinked from its clean edition %s',
+            album.name,
+            release.id,
+        )
         return await self.mass.music.albums.get_library_item(album.item_id)
 
     async def _update_artist_metadata(  # noqa: PLR0915

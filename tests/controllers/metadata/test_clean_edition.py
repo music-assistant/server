@@ -501,6 +501,30 @@ async def test_the_tracks_are_rebuilt_without_asking_for_each(rig: _Rig) -> None
         ]
 
 
+async def test_a_refresh_after_an_interrupted_removal_finishes_it(rig: _Rig) -> None:
+    """An error halfway stops the refresh, and the next refresh completes the repair."""
+    album = await rig.add_broken_album()
+    albums = rig.mass.music.albums
+    with (
+        patch.object(albums, "remove_provider_mapping", AsyncMock(side_effect=OSError("disk"))),
+        pytest.raises(OSError, match="disk"),
+    ):
+        await rig.mass.music.refresh_item(album)
+    assert (await albums.get_library_item(album.item_id)).mbid == CLEAN.release_id
+
+    await rig.mass.music.refresh_item(await albums.get_library_item(album.item_id))
+
+    stored = await albums.get_library_item(album.item_id)
+    assert stored.mbid == EXPLICIT.release_id
+    assert {x.item_id for x in stored.provider_mappings} == {YTMUSIC_ALBUM, EXPLICIT.spotify_album}
+    tracks = await albums.get_library_album_tracks(album.item_id)
+    assert {x.item_id for track in tracks for x in track.provider_mappings} == {
+        "yt-1",
+        "yt-2",
+        *EXPLICIT.spotify_tracks,
+    }
+
+
 async def test_unlinking_twice_changes_nothing_more(rig: _Rig) -> None:
     """An album without the clean edition's ids and copies is left as it is."""
     album = await rig.add_broken_album()
