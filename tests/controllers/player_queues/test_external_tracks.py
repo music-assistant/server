@@ -57,6 +57,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_EXTERNAL_IDS
+from music_assistant.controllers.music.listing_cache import Listing
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
@@ -74,7 +75,6 @@ from music_assistant.helpers.external_ids import external_item_id
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.builtin import BuiltinProvider
-from music_assistant.providers.musicbrainz.listenbrainz import TOP_TRACKS_LIMIT
 from music_assistant.providers.musicbrainz.models import (
     MusicBrainzArtist,
     MusicBrainzArtistCredit,
@@ -84,7 +84,6 @@ from music_assistant.providers.musicbrainz.models import (
 )
 from tests.common import set_music_source_access
 from tests.controllers.music.helpers import ISRC, create_album
-from tests.providers.musicbrainz.helpers import RADIOHEAD_MBID, answer_listenbrainz, own_throttler
 
 GET_CURRENT_USER = "music_assistant.controllers.player_queues.queue_loader.get_current_user"
 QUEUE_ID = "q1"
@@ -395,21 +394,21 @@ def _members_private_source(music: MusicController, *tracks: Track) -> MagicMock
     return mine
 
 
-async def _artist_ranked_by_listenbrainz(music: MusicController) -> Artist:
-    """
-    Add an artist without library tracks to the library, that no music provider ranks.
-
-    Playing it plays its top tracks: the fifty recordings ListenBrainz ranks for it, once a
-    music service that can look them up is loaded.
-    """
-    music.artists._listenbrainz.throttler = own_throttler()
-    answer_listenbrainz(music.mass)
+async def _artist_with_external_top_tracks(music: MusicController) -> Artist:
+    """Add an artist without library tracks to the library, whose top tracks are all external."""
+    music.artists.get_library_artist_toptracks = AsyncMock(  # type: ignore[method-assign]
+        return_value=Listing(
+            [
+                _external_track(recording_id, f"Top Track {rank}")
+                for rank, recording_id in enumerate(RECORDING_IDS)
+            ]
+        )
+    )
     return await music.artists.add_item_to_library(
         Artist(
             item_id="radiohead",
             provider="filesystem_local--files",
             name="Radiohead",
-            external_ids={(ExternalID.MB_ARTIST, RADIOHEAD_MBID)},
             provider_mappings={
                 ProviderMapping(
                     item_id="radiohead",
@@ -778,7 +777,7 @@ async def test_playing_an_artist_enqueues_its_top_tracks_as_they_are(
     music: MusicController,
 ) -> None:
     """An artist played by its top tracks puts the ones that are not looked up on the queue."""
-    artist = await _artist_ranked_by_listenbrainz(music)
+    artist = await _artist_with_external_top_tracks(music)
     spotify = _provider("spotify--1")
     musicbrainz = _load_providers(music, spotify)
     ctrl = _controller(music)
@@ -787,7 +786,7 @@ async def test_playing_an_artist_enqueues_its_top_tracks_as_they_are(
     await ctrl.play_media(QUEUE_ID, artist, QueueOption.REPLACE)
 
     queued = _media_items(ctrl)
-    assert len(queued) == TOP_TRACKS_LIMIT
+    assert len(queued) == LIST_LENGTH
     assert {track.provider for track in queued} == {EXTERNAL_ID_PROVIDER}
     musicbrainz.get_recording_details.assert_not_awaited()
     assert _requests(spotify) == 0
@@ -797,7 +796,7 @@ async def test_autoplay_of_a_similar_artist_enqueues_its_top_tracks_as_they_are(
     music: MusicController,
 ) -> None:
     """Autoplay picks a similar artist's tracks the way playing it does, without a lookup."""
-    artist = await _artist_ranked_by_listenbrainz(music)
+    artist = await _artist_with_external_top_tracks(music)
     spotify = _provider("spotify--1")
     musicbrainz = _load_providers(music, spotify)
     ctrl = _controller(music)
@@ -809,7 +808,7 @@ async def test_autoplay_of_a_similar_artist_enqueues_its_top_tracks_as_they_are(
     await ctrl._fill_autoplay_similar_artist(QUEUE_ID)
 
     queue_items = ctrl.load.await_args.args[1]
-    assert len(queue_items) == TOP_TRACKS_LIMIT
+    assert len(queue_items) == LIST_LENGTH
     assert {item.media_item.provider for item in queue_items} == {EXTERNAL_ID_PROVIDER}
     musicbrainz.get_recording_details.assert_not_awaited()
     assert _requests(spotify) == 0
