@@ -537,6 +537,30 @@ class SpotifyProvider(MusicProvider):
                 if item and item["id"] and item["id"] not in listed_ids:
                     yield parse_playlist(item, self)
 
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker of the library listing of the given media type.
+
+        :param media_type: The media type of the library listing.
+        :return: The marker, or None when the listing gives no ETag or count to build it from,
+            or for a media type whose changes do not all show at the start of its listing.
+        """
+        endpoint = {
+            MediaType.TRACK: "me/tracks",
+            MediaType.ALBUM: "me/albums",
+            MediaType.AUDIOBOOK: "me/audiobooks" if self.audiobooks_supported else None,
+        }.get(media_type)
+        # podcasts and playlists are left out: a new episode or a playlist edit changes no listing
+        # followed artists too: their first page shows only part of them, in an undocumented order
+        if endpoint is None:
+            return None
+        # the change check of the listing itself, so a sync right after it reuses the answer
+        meta = await self._get_cached_paginated_meta(endpoint, limit=1, offset=0)
+        # a missing count reads as 0, so an empty listing gives no marker either
+        if not (meta["etag"] and meta["total"]):
+            return None
+        return f"{meta['total']}|{meta['etag']}"
+
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
         Browse Spotify items, including curated sections (new releases, genres & moods, recently played).
