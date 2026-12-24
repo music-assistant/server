@@ -13,7 +13,7 @@ from aiosendspin.models.player import PlayerStatePayload, SupportedAudioFormat
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
-from music_assistant.constants import PlaybackMethod
+from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackMethod
 from music_assistant.models.player_protocol import PlayableFormat, playable_formats_for
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 from music_assistant.providers.sendspin.player import SendspinPlayer
@@ -70,7 +70,19 @@ def _member(
     audio.get_output_channels = MagicMock(return_value=output_channels)
     provider = cast("MagicMock", player.provider)
     provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    player.playback_session = SendspinPlaybackSession(player)
     return player, role
+
+
+def _set_playback_quality(player: SendspinPlayer, playback_quality: str) -> None:
+    """Change the playback quality setting of a player."""
+    values = {CONF_PLAYBACK_QUALITY: playback_quality}
+    cast("MagicMock", player._config).get_value.side_effect = lambda key, default=None: values.get(
+        key, default
+    )
+    cast("Any", player.mass).config.get_protocol_value.side_effect = (
+        lambda _protocol_id, key, default=None: values.get(key, default)
+    )
 
 
 def _group(*members: SendspinPlayer) -> SendspinPlayer:
@@ -325,6 +337,66 @@ async def test_a_format_the_client_asks_for_does_not_replace_its_layout() -> Non
     assert role.preferred_format.channels == player.layout_channel_count() == 6
 
 
+@pytest.mark.parametrize(
+    ("output_channels", "playback_quality", "channels", "codec"),
+    [
+        ("stereo", None, 2, AudioCodec.FLAC),
+        ("7.1", None, 8, AudioCodec.FLAC),
+        # Opus has no layout, so the client goes on in stereo
+        ("5.1", "compressed", 2, AudioCodec.OPUS),
+    ],
+    ids=["to stereo", "to 7.1", "to Opus"],
+)
+@pytest.mark.parametrize("plays", [True, False])
+async def test_a_client_whose_layout_changes_has_its_format_set_by_the_session_that_plays_it(
+    output_channels: str,
+    playback_quality: str | None,
+    channels: int,
+    codec: AudioCodec,
+    plays: bool,
+) -> None:
+    """The format of a client that gets another layout waits for the session of its group."""
+    leader, _ = _member(LAYOUT_CLIENT, player_id="client-1")
+    player, role = _member(LAYOUT_CLIENT, "5.1")
+    await player._apply_preferred_format()
+    _group(leader, player)
+    moves: list[tuple[str, Any]] = []
+
+    def _move_member(player_id: str, set_format: Any) -> bool:
+        moves.append((player_id, set_format))
+        return plays
+
+    cast("Any", leader.playback_session).move_member = _move_member
+    cast("Any", player.playback_session).move_member = MagicMock(side_effect=AssertionError)
+
+    cast("Any", player.mass.streams.audio).get_output_channels.return_value = output_channels
+    if playback_quality is not None:
+        _set_playback_quality(player, playback_quality)
+    await player._apply_preferred_format()
+
+    [(player_id, set_format)] = moves
+    assert player_id == player.protocol_id
+    assert role.preferred_format is not None
+    assert role.preferred_format.channels == (6 if plays else channels)
+    set_format()
+    assert (role.preferred_format.channels, role.preferred_codec) == (channels, codec)
+
+
+async def test_a_client_whose_layout_stays_does_not_ask_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a change of layout takes the group and its session to set a format."""
+    player, role = _member(LAYOUT_CLIENT, "5.1")
+    await player._apply_preferred_format()
+    monkeypatch.setattr(SendspinPlayer, "session_players", MagicMock(side_effect=AssertionError))
+
+    player._session_sample_rate = 96000
+    await player._apply_preferred_format()
+
+    assert role.preferred_format is not None
+    assert (role.preferred_format.channels, role.preferred_format.sample_rate) == (6, 96000)
+
+
 @pytest.mark.parametrize("session_rate", [None, 44100, 48000, 96000])
 @pytest.mark.parametrize("formats", [SIX_FIRST, LAYOUT_CLIENT, ALL_CODECS])
 @pytest.mark.parametrize("output_channels", ["stereo", "left"])
@@ -335,6 +407,8 @@ async def test_a_client_without_a_layout_is_set_as_it_was(
     player, role = _member(formats, output_channels)
     player._session_sample_rate = session_rate
     role.set_preferred_format = MagicMock()  # type: ignore[method-assign]
+    # and takes no look at its group for it
+    cast("Any", player).session_players = MagicMock(side_effect=AssertionError)
 
     await player._apply_preferred_format()
 

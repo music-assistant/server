@@ -591,6 +591,9 @@ class SendspinPlaybackSession:
         self._announcement: AnnouncementOverlay | None = None
         # wakes a commit loop that waits for audio, while a playback runs
         self._wake_commit_loop: Callable[[], None] | None = None
+        # per player the call that sets its client's format, for the commit loop to make
+        # with the pipeline for that format; None while no commit loop runs
+        self._member_moves: dict[str, Callable[[], None]] | None = None
         # Held while the member DSP processes are (re)started or fed: they take the session
         # audio in order, also the audio an announcement has them process again.
         self._dsp_feed_lock = asyncio.Lock()
@@ -960,6 +963,30 @@ class SendspinPlaybackSession:
             await self.remove_member(player_id)
         for player_id in member_ids - current_members:
             await self.add_member(player_id)
+
+    def move_member(self, player_id: str, set_format: Callable[[], None]) -> bool:
+        """
+        Set the format of a player's client together with the pipeline that makes its audio.
+
+        For a player whose config changed while the session sends it audio: when its 5.1
+        or 7.1 layout changes with it, the format is set once no more audio in the layout
+        before is sent to it.
+
+        :param player_id: The member, or the leader, whose config changed.
+        :param set_format: Sets the format its config asks for on its client.
+        :return: False when its layout stays as it is: the caller sets the format itself.
+        """
+        pipeline = self._member_pipelines.get(player_id)
+        if (
+            self._member_moves is None
+            or (wake_commit_loop := self._wake_commit_loop) is None
+            or pipeline is None
+            or pipeline.config.output_channels == (self._member_layout(player_id) or 2)
+        ):
+            return False
+        self._member_moves[player_id] = set_format
+        wake_commit_loop()
+        return True
 
     # -- Helpers ---------------------------------------------------------------
 
@@ -1367,6 +1394,7 @@ class SendspinPlaybackSession:
                 pending_backlog.append(wake_up)
 
         self._wake_commit_loop = _wake_commit_loop
+        self._member_moves = {}
         # Set once the first commit may go out. Live audio has nothing ahead to wait for.
         start_queued = asyncio.Event()
         if self._plays_live_audio(media):
@@ -1860,6 +1888,8 @@ class SendspinPlaybackSession:
                 pending = await pending_chunks.get()
                 if pending is None:
                     break
+                if await self._move_members(pending, pending_chunks, pending_backlog):
+                    continue
                 if await self._start_pending_announcement(
                     pending, push_stream, pending_chunks, pending_backlog
                 ):
@@ -2061,6 +2091,10 @@ class SendspinPlaybackSession:
                 commit_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await commit_task
+            # no more audio is committed, so a format that waits for it is set as it is
+            member_moves, self._member_moves = self._member_moves or {}, None
+            for set_format in member_moves.values():
+                set_format()
             # On clean EOF, wait for clients to finish playing their
             # buffered audio before sending stream/end (which clears
             # client buffers per the Sendspin spec). Skip this when a
@@ -2922,6 +2956,44 @@ class SendspinPlaybackSession:
                 self.player.logger.warning(
                     "Restarting the DSP catch-up of %s failed: %s", player_id, err
                 )
+
+    async def _move_members(
+        self,
+        pending: _PendingChunk,
+        pending_chunks: _PendingQueue,
+        pending_backlog: deque[_PendingChunk],
+    ) -> bool:
+        """
+        Give the players whose format waits for it another pipeline, from the commit loop.
+
+        :param pending: The chunk taken from the queue for commit.
+        :param pending_chunks: The chunks waiting for commit.
+        :param pending_backlog: The mirror of that queue.
+        :return: True when the chunk is not to commit now: it went back to the queue, for
+            the pipelines to take all queued audio again.
+        """
+        if not (member_moves := self._member_moves):
+            return False
+        self._member_moves = {}
+        pending_chunks.requeue([pending])
+        pending_chunks.task_done()
+        released: list[_MemberPipeline] = []
+        async with self._state_lock:
+            for player_id, set_format in member_moves.items():
+                if (pipeline := self._member_pipelines.pop(player_id, None)) is not None:
+                    released.append(pipeline)
+                # a channel keeps its channel count, so the player goes on in another one
+                self._preassigned_channels.pop(player_id, None)
+                self._pipeline_config_cache.pop(player_id, None)
+                # Nothing is awaited between the two, so the client never resumes in its
+                # new format on audio in the layout before.
+                set_format()
+            self._mapping_dirty = True
+        for pipeline in released:
+            if pipeline.processor is not None:
+                await self._close_member_ffmpeg(pipeline.processor)
+        await self._feed_member_pipelines_again(pending_backlog)
+        return True
 
     async def _start_pending_announcement(
         self,

@@ -1492,6 +1492,8 @@ class SendspinPlayer(SendspinBasePlayer):
     _stop_taking_volume_reports: Callable[[], None] | None = None
     # sample rate the Sendspin format follows, set by the item the session sends
     _session_sample_rate: int | None = None
+    # the 5.1 or 7.1 layout of the format last set on the client, None for none
+    _streamed_layout: int | None = None
     # bit depth a lossless output of that session has, None when it has no first item: a
     # bridge reads it
     session_bit_depth: int | None = None
@@ -2906,9 +2908,23 @@ class SendspinPlayer(SendspinBasePlayer):
 
     async def _apply_preferred_format(self) -> None:
         """Set the client's format for the playback quality setting and the session sample rate."""
+        if (
+            # a session that sends this client audio in another layout sets the format itself
+            self.layout_channel_count() != self._streamed_layout
+            and (players := self.session_players())
+            and players[0].playback_session.move_member(
+                self.protocol_id, self._set_preferred_format
+            )
+        ):
+            return
+        self._set_preferred_format()
+
+    def _set_preferred_format(self) -> None:
+        """Set the client's format, as `_apply_preferred_format` does without a session."""
         player_role = self._player_role
         if player_role is None:
             return
+        self._streamed_layout = None
         if (channels := self.layout_channel_count()) is not None and (
             # never left to the client: a format it asks for itself must not replace the
             # layout its audio is made in
@@ -2916,6 +2932,7 @@ class SendspinPlayer(SendspinBasePlayer):
                 player_role, self._session_sample_rate, channels
             )
         ):
+            self._streamed_layout = channels
             player_role.set_preferred_format(*layout_format)
             return
         player_role.set_preferred_format(
