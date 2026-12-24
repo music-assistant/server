@@ -114,17 +114,17 @@ async def test_the_setting_stays_while_a_stored_layout_does(
 
 async def test_a_saved_choice_survives_a_save_of_another_setting(mass: MusicAssistant) -> None:
     """The choice of a player that lists stereo only, with a stored 5.1, stays through a save."""
-    await add_demo_players(mass, 1)
-    protocol = await wait_for_queue(mass, "demo_0")
+    await add_demo_players(mass, 2)
+    protocol = await wait_for_queue(mass, "demo_1")
     assert protocol.player is not None
     player_id = protocol.player.player_id
     assert all(playable.channels == (2,) for playable in protocol.playable_formats)
-    mass.config.set_protocol_value("demo_0", CONF_OUTPUT_CHANNELS, "5.1")
+    mass.config.set_protocol_value("demo_1", CONF_OUTPUT_CHANNELS, "5.1")
     await mass.config.save_player_config(player_id, {CONF_STEREO_SOURCES: "upmix"})
 
     await mass.config.save_player_config(player_id, {"demo_player_setting": "another value"})
 
-    assert (mass.config.get_protocol_record("demo_0") or {})["values"][CONF_STEREO_SOURCES] == (
+    assert (mass.config.get_protocol_record("demo_1") or {})["values"][CONF_STEREO_SOURCES] == (
         "upmix"
     )
     config = await mass.config.get_player_config(player_id)

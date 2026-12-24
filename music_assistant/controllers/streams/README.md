@@ -732,13 +732,38 @@ stream on a player that takes one, and is folded to stereo on every other player
   layout the start plays;
 - the playable formats of that protocol list that channel count for the codec the stream goes
   out in. A layout the codec is not listed in gives stereo, never the next smaller layout;
-- the protocol plays on its own: a group, a protocol that syncs players itself and a player
-  that plays along in a group get stereo.
+- the protocol plays alone at this moment: a group, a player that leads other players right
+  now and a player that plays along with another one or in a group get stereo. Whether the
+  protocol can sync other players plays no part.
+
+**The members of a player** so decide the width of the streams it starts: a player that is
+set to 5.1 or 7.1 gets stereo for a stream that starts while a member plays along, and its
+layout again for one that starts after the last member left. A change of width alone never
+restarts a stream: a stream keeps the width it started with, and the next start (a play, a
+seek, a next or previous track by command, a resume after a stop) takes the width the player
+gets by then. A player with DSP that its protocol cannot keep per device in a group restarts
+playback on a change of members for that reason, and that start has the width the members
+give. One playback session can so hold two widths:
+
+- a flow stream plays on in its width. The audio of an item is read in the width its player
+  gets at that moment, and converted where the stream reads it: after a member joined a 5.1
+  stream, a 5.1 file that follows fills the front pair, folded to stereo. An item the stream
+  already reads ahead for a crossfade keeps the layout it is read in;
+- the stream of a next track that a player takes ahead of time has the width of its own
+  start, which can differ from that of the track before it. Two tracks of different widths
+  play gapless without a crossfade: a crossfade is mixed in one layout, and what follows its
+  overlap is the start of the next stream.
+
+Two limits are accepted. On a protocol whose members share one stream, a member that joins a
+player playing 5.1 or 7.1 gets that stream until the leader's next start: no protocol with a
+shared stream lists 5.1 or 7.1, and a protocol that converts per member is not affected. And a
+player whose last member left plays stereo until its next start.
 
 The buffer, the PCM format of an item, of a flow stream and of a live source, the output
-format and the announcement route all ask it, so a stream has one layout from its source to
-the player. The sample rates of such a stream come from the playable formats that list the
-layout. Every item of the stream plays in the layout, so a mixed queue never changes format:
+format and the announcement route all ask it. What a stream sends to its player has one
+layout from its start to its end, whatever its sources and their buffers hold. The sample
+rates of such a stream come from the playable formats that list the layout. Every item of the
+stream plays in the layout, so a mixed queue never changes format:
 
 | Source | In a 5.1 stream | In a 7.1 stream |
 |---|---|---|
@@ -749,12 +774,14 @@ layout. Every item of the stream plays in the layout, so a mixed queue never cha
 | 7.1 | Folded: its six 5.1 channels play 4.65 dB lower and each side joins its back at -7.66 dB, so the sum can not clip | As it is |
 
 **The buffer** holds the channels of its source: one and two channels as they are, whatever the
-stream, and a wider source in stereo for a stereo stream, in 5.1 up to six channels and in 7.1
-above that, never in more channels than its stream has. FFmpeg folds where the source is
-decoded into the buffer, with `rematrix_maxval=1` so that the fold has the same level in every
-sample format. A buffer that is narrower than its stream is widened where it is read
-(`get_stream()`), mono duplicated to the front pair first. A buffer of a wider source that
-holds another channel count than its stream asks of it now (the setting changed, the player
+stream, and a wider source in stereo for a player that gets stereo when the item is prepared,
+else in 5.1 up to six channels and in 7.1 above that, never in more channels than the player
+gets then. FFmpeg folds where the source is decoded into the buffer, with `rematrix_maxval=1`
+so that the fold has the same level in every sample format. A buffer of another width than
+the stream that reads it is converted where it is read (`get_stream()`): a narrower one is
+widened, mono duplicated to the front pair first, and a wider one (a 5.1 buffer for a stereo
+flow stream that started before the last member left) is folded. A buffer of a wider source
+that holds another channel count than its player gets now (the setting changed, the player
 joined a group) is not valid for any read (`is_valid()`), so every path that reuses a buffer
 makes a new one. A buffer of more than two channels has the byte bound of a DSD buffer.
 
@@ -769,7 +796,7 @@ with its look-ahead of 2048 samples (half its window, at every sample rate) padd
 trimmed off the start, so every sample keeps its position and the item keeps its length. No gain
 makes up for the upmix: next to the source it plays quieter or louder, with the content and the
 layout. A mono source is duplicated to stereo first. A source of more than two channels is never
-placed this way.
+placed this way, also where its buffer holds it folded to stereo.
 The placement is a filter of the read of an item from its buffer (`get_queue_item_stream()`),
 after the volume normalization of the item and in place of FFmpeg's own widening, which would
 run ahead of every other filter. Only there is the channel count of the item known, so a queue

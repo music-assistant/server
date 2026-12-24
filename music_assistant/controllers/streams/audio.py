@@ -1874,9 +1874,9 @@ class StreamsAudio:
         """
         Return the channel count of the stream a player gets in a codec: 2, 6 (5.1) or 8 (7.1).
 
-        More than two only for a player that plays on its own, whose output channels setting
-        asks for that layout and whose playable formats list it for the codec. Every item of
-        such a stream plays in that layout.
+        More than two only for a player that plays alone at this moment, whose output
+        channels setting asks for that layout and whose playable formats list it for the
+        codec. Every item of such a stream plays in that layout.
 
         :param player: The protocol that renders the stream.
         :param codec: The codec the stream goes out in.
@@ -1891,14 +1891,13 @@ class StreamsAudio:
             for playable in player.playable_formats
         ):
             return 2
-        # one stream for several players stays stereo, and so does that of a protocol that
-        # syncs players itself: a member that joins it takes the stream that plays
-        if (
-            player.type == PlayerType.GROUP
-            or PlayerFeature.SET_MEMBERS in player.supported_features
-        ):
+        # one stream for several players stays stereo: that of a group, of a player that
+        # leads others and of one that plays along
+        if player.type == PlayerType.GROUP:
             return 2
-        if (device := player.player) is not None and (device.active_group or device.synced_to):
+        if (device := player.player) is not None and (
+            device.group_members or device.active_group or device.synced_to
+        ):
             return 2
         return channels
 
@@ -2377,7 +2376,9 @@ class StreamsAudio:
             if pcm_format.channels > 2 and (
                 stereo_source_filter := self._stereo_source_filter(
                     self.mass.player_queues.player_id_for(queue_item.queue_id),
-                    audio_buffer.pcm_format.channels,
+                    # of the source: a wider one that its buffer holds folded to
+                    # stereo is no stereo source
+                    arriving_audio_format(streamdetails).channels,
                     pcm_format.channels,
                 )
             ):
@@ -2811,14 +2812,19 @@ class StreamsAudio:
                     crossfade_enabled=True,
                     output_codec=self.mass.streams.queue_item_codec(renderer, next_queue_item),
                 )
-                crossfade_allowed = self.crossfade_allowed(
-                    queue_item,
-                    crossfade_mode=crossfade_mode,
-                    protocol_id=renderer.protocol_id,
-                    flow_mode=False,
-                    next_queue_item=next_queue_item,
-                    sample_rate=pcm_format.sample_rate,
-                    next_sample_rate=next_pcm.sample_rate,
+                # a mix has one layout and its end is the start of the next stream, so two
+                # streams of different widths play gapless instead
+                crossfade_allowed = (
+                    next_pcm.channels == pcm_format.channels
+                    and self.crossfade_allowed(
+                        queue_item,
+                        crossfade_mode=crossfade_mode,
+                        protocol_id=renderer.protocol_id,
+                        flow_mode=False,
+                        next_queue_item=next_queue_item,
+                        sample_rate=pcm_format.sample_rate,
+                        next_sample_rate=next_pcm.sample_rate,
+                    )
                 )
                 if crossfade_allowed:
                     # the incoming track's audio may still be on its way: make sure it is
