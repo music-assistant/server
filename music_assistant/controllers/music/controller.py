@@ -2275,6 +2275,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 params,
                 user_ids,
                 user,
+                duration=getattr(media_item, "duration", None) or None,
                 provider_report=bool(provider_instance_id),
                 timestamp_reported=progress_timestamp is not None,
             )
@@ -4462,6 +4463,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user_ids: list[str],
         user: User | None,
         *,
+        duration: int | None,
         provider_report: bool,
         timestamp_reported: bool,
     ) -> bool:
@@ -4481,7 +4483,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 continue
             entry["timestamp"] = stored_timestamp
             recorded_play = await self._record_completed_play(
-                entry, user_is_resolved=user is not None
+                entry, duration, user_is_resolved=user is not None
             )
             await self._upsert_playlog(entry)
             play_history_written = recorded_play or play_history_written
@@ -4525,7 +4527,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         return timestamp
 
     async def _record_completed_play(
-        self, progress: dict[str, Any], *, user_is_resolved: bool
+        self, progress: dict[str, Any], duration: int | None, *, user_is_resolved: bool
     ) -> bool:
         """Append a completed queue play or a provider's transition to completed."""
         if not user_is_resolved or not progress["fully_played"]:
@@ -4551,10 +4553,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self.database.execute(
             f"INSERT INTO {DB_TABLE_PLAY_HISTORY} "
             "(item_id, provider, media_type, userid, queue_id, timestamp, "
-            "user_initiated, name, image, artists) "
+            "user_initiated, name, image, artists, duration) "
             "VALUES (:item_id, :provider, :media_type, :userid, :queue_id, :timestamp, "
-            ":user_initiated, :name, :image, :artists)",
-            progress,
+            ":user_initiated, :name, :image, :artists, :duration)",
+            {**progress, "duration": duration},
         )
         return True
 

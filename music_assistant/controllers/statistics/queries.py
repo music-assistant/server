@@ -70,9 +70,17 @@ PLAYED_ITEM_MAPPING_JOIN = f"""
     )
 }
 """
+# Seconds of one play, in a query that joins tracks: the length of the library track, else
+# the length stored with the plays, which is None when neither is known.
+PLAY_SECONDS = "CASE WHEN tracks.duration > 0 THEN tracks.duration ELSE {plays}.duration END"
 TRACK_HISTORY_CTE = f"""
     played_pairs AS (
-        SELECT provider, item_id, media_type, COUNT(*) AS play_count
+        SELECT
+            provider,
+            item_id,
+            media_type,
+            COUNT(*) AS play_count,
+            MAX(duration) AS duration
         FROM {DB_TABLE_PLAY_HISTORY}
         WHERE userid IN :user_ids
             AND media_type = :media_type
@@ -125,7 +133,8 @@ TRACK_ARTISTS_CTE = f"""
             media_type,
             artists,
             COUNT(*) AS play_count,
-            MIN(timestamp) AS first_played
+            MIN(timestamp) AS first_played,
+            MAX(duration) AS duration
         FROM {DB_TABLE_PLAY_HISTORY}
         WHERE artists IS NOT NULL
             AND media_type = '{MediaType.TRACK.value}'
@@ -140,6 +149,7 @@ TRACK_ARTISTS_CTE = f"""
             played_groups.artists AS played_artists,
             played_groups.play_count,
             played_groups.first_played,
+            played_groups.duration,
             CASE
                 WHEN played_groups.provider = 'library'
                     THEN CAST(played_groups.item_id AS INTEGER)
@@ -187,6 +197,7 @@ TRACK_ARTISTS_CTE = f"""
             provider,
             MAX(play_count) AS play_count,
             MIN(first_played) AS first_played,
+            MAX(duration) AS duration,
             MAX(name) AS name,
             MAX(image) AS image
         FROM normalized_artist_credits

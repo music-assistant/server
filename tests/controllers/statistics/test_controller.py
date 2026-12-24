@@ -725,6 +725,36 @@ async def test_listening_time_keeps_same_named_artists_separate(mass: MusicAssis
     ]
 
 
+async def test_listening_time_covers_tracks_outside_the_library(mass: MusicAssistant) -> None:
+    """A play of a track outside the library counts for the length stored with it."""
+    user = await mass.webserver.auth.create_user("statistics-streamed")
+    for track_id, artist_id, duration in (
+        ("streamed-1", "artist-a", 180),
+        ("streamed-2", "artist-a", 120),
+        ("untimed", "artist-b", None),
+    ):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": track_id,
+                "provider": "test-provider",
+                "media_type": MediaType.TRACK.value,
+                "userid": user.user_id,
+                "name": track_id,
+                "timestamp": 1_000,
+                "artists": serialize_to_json(
+                    [{"item_id": artist_id, "provider": "test-provider", "name": artist_id}]
+                ),
+                "duration": duration,
+            },
+        )
+
+    with _as_user(user):
+        results = await mass.statistics.get_listening_time(period="all_time")
+
+    assert [(result.name, result.minutes) for result in results] == [("artist-a", 5.0)]
+
+
 async def test_artist_statistics_use_library_artist_image(mass: MusicAssistant) -> None:
     """Artist statistics show the library artist's image, which a recorded play does not store."""
     user = await mass.webserver.auth.create_user("statistics-artist-image")
