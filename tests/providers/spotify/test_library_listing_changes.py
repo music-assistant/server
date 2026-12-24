@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
@@ -10,11 +11,33 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
+from music_assistant.providers.spotify.constants import LIBRARY_FULL_READ_INTERVAL
 from music_assistant.providers.spotify.provider import SpotifyProvider
 from tests.common import use_real_create_task
 
 PAGE = 50
 TRACKS = "me/tracks"
+DAY = 24 * 3600
+
+
+class _Clock:
+    """A clock that only moves when a test moves it."""
+
+    def __init__(self) -> None:
+        """Start the clock at a fixed time."""
+        self.now = 1_000_000.0
+
+    def time(self) -> float:
+        """Return the current time, as time.time does."""
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """Let time.time follow a clock the test moves."""
+    fake_clock = _Clock()
+    monkeypatch.setattr(time, "time", fake_clock.time)
+    return fake_clock
 
 
 class _Cache:
@@ -48,10 +71,10 @@ class _Cache:
         self.written.append(key)
 
 
-def _saved_track(item_id: str) -> dict[str, Any]:
+def _saved_track(item_id: str, added_at: str) -> dict[str, Any]:
     """Return a me/tracks entry accepted by the track parser."""
     return {
-        "added_at": "2026-01-01T00:00:00Z",
+        "added_at": added_at,
         "track": {
             "id": item_id,
             "name": item_id,
@@ -71,20 +94,31 @@ class _Library:
         self,
         count: int,
         endpoint: str = TRACKS,
-        entry: Callable[[str], dict[str, Any]] = _saved_track,
+        entry: Callable[[str, str], dict[str, Any]] = _saved_track,
     ) -> None:
         """Start the listing with items i<count> (newest) to i1 (oldest)."""
         self.endpoint = endpoint
         self.entry = entry
-        self.item_ids: list[str | None] = [f"i{number}" for number in range(count, 0, -1)]
-        self.next_number = count + 1
+        self.saved_at: dict[str, str] = {}
+        self.item_ids: list[str | None] = []
+        self.next_number = 1
+        self.add(count)
         self.short_page_offsets: set[int] = set()
 
     def add(self, count: int = 1) -> None:
         """Save new items, which Spotify lists on top."""
         for _ in range(count):
-            self.item_ids.insert(0, f"i{self.next_number}")
+            self.save(f"i{self.next_number}")
             self.next_number += 1
+
+    def save(self, item_id: str, position: int = 0) -> None:
+        """Save an item, on top or with an earlier date at the given position."""
+        self.saved_at[item_id] = f"2026-01-01T00:00:00.{len(self.saved_at):06d}Z"
+        self.item_ids.insert(position, item_id)
+
+    def remove(self, item_id: str) -> None:
+        """Remove an item from the library."""
+        self.item_ids.remove(item_id)
 
     async def get_page(
         self, endpoint: str, *, limit: int, offset: int, **_kwargs: Any
@@ -98,7 +132,10 @@ class _Library:
         return {
             "etag": f"{endpoint}:{limit}:{offset}:{len(self.item_ids)}:{','.join(map(str, page_ids))}",
             "total": len(self.item_ids),
-            "items": [self.entry(item_id) if item_id else None for item_id in page_ids],
+            "items": [
+                self.entry(item_id, self.saved_at[item_id]) if item_id else None
+                for item_id in page_ids
+            ],
         }
 
 
@@ -132,7 +169,25 @@ async def _full_read(library: _Library) -> list[dict[str, Any]]:
 
 def _full_read_requests(library: _Library) -> int:
     """Return the number of requests of a full read: the change check and every page."""
-    return 1 + math.ceil(len(library.item_ids) / PAGE)
+    # an empty listing still takes a request for its first page
+    return 1 + max(1, math.ceil(len(library.item_ids) / PAGE))
+
+
+async def _change_check(library: _Library) -> dict[str, Any]:
+    """Return what the change check of the listing answers now."""
+    page = await library.get_page(library.endpoint, limit=1, offset=0)
+    return {"etag": page["etag"], "total": page["total"]}
+
+
+async def _read_with_a_stale_change_check(
+    provider: SpotifyProvider, change_check: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Read the listing while the cached change check still serves an earlier answer."""
+    provider._get_cached_paginated_meta = AsyncMock(return_value=change_check)  # type: ignore[method-assign]
+    try:
+        return await _read(provider)
+    finally:
+        del provider._get_cached_paginated_meta
 
 
 async def test_unchanged_listing_takes_one_request() -> None:
@@ -216,16 +271,13 @@ async def test_first_page_of_a_later_state_than_the_change_check_is_not_reused()
 @pytest.mark.parametrize(
     ("endpoint", "entry"),
     [
-        (
-            "me/albums",
-            lambda item_id: {"added_at": "2026-01-01T00:00:00Z", "album": {"id": item_id}},
-        ),
-        ("me/shows", lambda item_id: {"added_at": "2026-01-01T00:00:00Z", "show": {"id": item_id}}),
-        ("me/audiobooks", lambda item_id: {"id": item_id}),
+        ("me/albums", lambda item_id, added_at: {"added_at": added_at, "album": {"id": item_id}}),
+        ("me/shows", lambda item_id, added_at: {"added_at": added_at, "show": {"id": item_id}}),
+        ("me/audiobooks", lambda item_id, _added_at: {"id": item_id}),
     ],
 )
 async def test_new_items_on_top_of_other_listings(
-    endpoint: str, entry: Callable[[str], dict[str, Any]]
+    endpoint: str, entry: Callable[[str, str], dict[str, Any]]
 ) -> None:
     """The saved albums, shows and audiobooks take new items on top the same way."""
     library = _Library(75, endpoint, entry)
@@ -307,13 +359,12 @@ async def test_other_changes_read_every_page(change: Callable[[_Library], None])
 
 
 async def test_first_read_reads_every_page() -> None:
-    """Without a held state, the listing is read whole, even with pages left in the cache."""
+    """Without a held state, the listing is read whole, even with its pages in the cache."""
     library = _Library(120)
     provider, cache, get_data = _make_provider(library)
-    # pages of two other states of the listing, cached without a held state
-    stale = _Library(130)
-    for offset, source in ((0, library), (PAGE, stale)):
-        page = await source.get_page(TRACKS, limit=PAGE, offset=offset)
+    # the pages of an earlier state of the listing, cached without a held state
+    for offset in range(0, 120, PAGE):
+        page = await library.get_page(TRACKS, limit=PAGE, offset=offset)
         await cache.set(
             f"{TRACKS}.limit{PAGE}.offset{offset}", page, provider="spotify--test", checksum="old"
         )
@@ -339,3 +390,91 @@ async def test_short_held_page_is_read_again() -> None:
         call(TRACKS, limit=PAGE, offset=PAGE),
         call(TRACKS, limit=PAGE, offset=2 * PAGE),
     ]
+
+
+async def test_pages_mixed_by_a_stale_change_check_are_not_reused() -> None:
+    """
+    Pages of two states held under one checksum are not taken over after the next change.
+
+    A sync while the cached change check still serves the held state stores the first page of
+    a later state, read by Liked Songs in between, under the checksum of the held state.
+    """
+    library = _Library(120)
+    provider, _cache, _get_data = _make_provider(library)
+    await _read(provider)
+    held_check = await _change_check(library)
+    library.remove("i1")
+    library.add()
+    await provider.get_playlist_tracks(provider._get_liked_songs_playlist_id())
+    mixed = await _read_with_a_stale_change_check(provider, held_check)
+    assert mixed != await _full_read(library)
+    library.add()
+
+    assert await _read(provider) == await _full_read(library)
+
+
+async def test_held_first_page_of_another_count_is_not_reused() -> None:
+    """A held first page with another item count than the held state is not taken over."""
+    library = _Library(120)
+    provider, _cache, _get_data = _make_provider(library)
+    await _read(provider)
+    held_check = await _change_check(library)
+    # the newest item stays, so the held first page keeps the same first entry
+    library.remove("i100")
+    await provider.get_playlist_tracks(provider._get_liked_songs_playlist_id())
+    await _read_with_a_stale_change_check(provider, held_check)
+    library.add()
+    library.save("d1", position=110)
+
+    assert await _read(provider) == await _full_read(library)
+
+
+async def test_item_saved_again_is_not_taken_for_the_held_one() -> None:
+    """An item removed and saved again is a new entry, even where the held one was."""
+    library = _Library(120)
+    provider, _cache, _get_data = _make_provider(library)
+    await _read(provider)
+    library.remove("i120")
+    library.remove("i1")
+    library.add()
+    library.save("i120")
+    library.add(PAGE - 1)
+
+    assert await _read(provider) == await _full_read(library)
+
+
+async def test_week_old_pages_are_read_again(clock: _Clock) -> None:
+    """A week after all pages were read, the next change reads all of them again."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    clock.now += LIBRARY_FULL_READ_INTERVAL
+    library.add(3)
+    get_data.reset_mock()
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_count == _full_read_requests(library)
+
+    library.add(2)
+    get_data.reset_mock()
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_count == 2
+
+
+async def test_rebuilt_pages_keep_the_time_of_the_full_read(clock: _Clock) -> None:
+    """Pages taken from held ones do not count as read, so a week after the full read all are."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    for _ in range(2):
+        clock.now += 3 * DAY
+        library.add()
+        get_data.reset_mock()
+        assert await _read(provider) == await _full_read(library)
+        assert get_data.await_count == 2
+    clock.now += DAY
+    library.add()
+    get_data.reset_mock()
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_count == _full_read_requests(library)

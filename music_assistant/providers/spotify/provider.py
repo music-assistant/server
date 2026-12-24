@@ -113,6 +113,7 @@ from .constants import (
     EPISODE_PROGRESS_CHECK_INTERVAL,
     GLOBAL_SEARCH_LIMIT,
     GLOBAL_SEARCH_TIMEOUT,
+    LIBRARY_FULL_READ_INTERVAL,
     LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX,
     PLAYING_ELSEWHERE_LEAVE_PLAYING,
     PLAYING_ELSEWHERE_TAKE_OVER,
@@ -2382,59 +2383,91 @@ class SpotifyProvider(MusicProvider):
         :param total: Number of items in the current state of the listing.
         :param limit: Number of items per page.
         """
-        state_key = f"{endpoint}.page_checksum"
-        held_checksum = await self.mass.cache.get(
-            state_key, provider=self.instance_id, allow_bypass=False
-        )
-        if not checksum or held_checksum == checksum:
+        state_key = f"{endpoint}.page_state"
+        state = await self.mass.cache.get(state_key, provider=self.instance_id, allow_bypass=False)
+        if not checksum or (state and state["checksum"] == checksum):
             return
-        await self.mass.cache.set(state_key, checksum, provider=self.instance_id)
-        if not held_checksum:
-            return
-
-        async def get_held_page(offset: int) -> dict[str, Any] | None:
-            return cast(
-                "dict[str, Any] | None",
-                await self.mass.cache.get(
-                    self._page_cache_key(endpoint, limit=limit, offset=offset, **kwargs),
-                    provider=self.instance_id,
-                    checksum=held_checksum,
-                    allow_bypass=False,
-                ),
+        held_first_page = None
+        if state and time.time() - state["full_read_at"] < LIBRARY_FULL_READ_INTERVAL:
+            # read before the first page of the current state replaces it under the same key
+            held_first_page = await self._get_held_page(
+                endpoint, state["checksum"], 0, limit, **kwargs
             )
-
-        # read before the first page of the current state replaces it under the same key
-        if not (held_page := await get_held_page(0)):
-            return
-        held_total = int(held_page.get("total", 0))
-        held_items = held_page.get("items") or []
         first_page = await self._get_data_with_caching(
             endpoint, checksum, limit=limit, offset=0, **kwargs
         )
+        rebuilt = held_first_page is not None and await self._rebuild_held_pages(
+            endpoint, checksum, total, limit, state, held_first_page, first_page, **kwargs
+        )
         first_items = first_page.get("items") or []
+        await self.mass.cache.set(
+            state_key,
+            {
+                "checksum": checksum,
+                "total": total,
+                "first_key": self._library_entry_key(first_items[0]) if first_items else None,
+                # the time all pages were last requested from Spotify
+                "full_read_at": state["full_read_at"] if rebuilt else time.time(),
+            },
+            provider=self.instance_id,
+        )
+
+    async def _rebuild_held_pages(
+        self,
+        endpoint: str,
+        checksum: str,
+        total: int,
+        limit: int,
+        state: dict[str, Any],
+        held_first_page: dict[str, Any],
+        first_page: dict[str, Any],
+        **kwargs: Any,
+    ) -> bool:
+        """
+        Store the pages after the first of a library listing that only gained items on top.
+
+        :param endpoint: API endpoint of the library listing.
+        :param checksum: Page cache checksum of the current state of the listing.
+        :param total: Number of items in the current state of the listing.
+        :param limit: Number of items per page.
+        :param state: The held state of the listing.
+        :param held_first_page: The first page held for that state.
+        :param first_page: The first page of the current state.
+        :return: Whether any page was taken from the held pages.
+        """
+        held_total = state["total"]
+        held_items = held_first_page.get("items") or []
+        first_items = first_page.get("items") or []
+        held_first_key = self._library_entry_key(held_items[0]) if held_items else None
         if (
-            first_page.get("total") != total
+            held_first_page.get("total") != held_total
+            or held_first_key != state["first_key"]
+            or first_page.get("total") != total
             or len(held_items) != min(limit, held_total)
             or len(first_items) != min(limit, total)
         ):
-            return
+            return False
         new_count = _count_added_on_top(
-            [self._library_entry_id(item) for item in first_items],
-            [self._library_entry_id(item) for item in held_items],
+            [self._library_entry_key(item) for item in first_items],
+            [self._library_entry_key(item) for item in held_items],
         )
         if new_count is None or total != held_total + new_count:
-            return
+            return False
         # the held items moved down new_count places, so a page ends early in the next held one
         pending = held_items[len(first_items) - new_count :]
+        rebuilt = False
         for offset in range(limit, total, limit):
             if offset < held_total:
-                held_page = await get_held_page(offset) or {}
+                held_page = (
+                    await self._get_held_page(endpoint, state["checksum"], offset, limit, **kwargs)
+                    or {}
+                )
                 held_items = held_page.get("items") or []
                 # a page read after the listing changed belongs to another state of it
                 if held_page.get("total") != held_total or len(held_items) != min(
                     limit, held_total - offset
                 ):
-                    return
+                    return rebuilt
                 pending += held_items
             await self.mass.cache.set(
                 self._page_cache_key(endpoint, limit=limit, offset=offset, **kwargs),
@@ -2442,7 +2475,23 @@ class SpotifyProvider(MusicProvider):
                 provider=self.instance_id,
                 checksum=checksum,
             )
+            rebuilt = True
             pending = pending[limit:]
+        return rebuilt
+
+    async def _get_held_page(
+        self, endpoint: str, checksum: str, offset: int, limit: int, **kwargs: Any
+    ) -> dict[str, Any] | None:
+        """Return a page of a listing from the page cache, None when it holds no such page."""
+        return cast(
+            "dict[str, Any] | None",
+            await self.mass.cache.get(
+                self._page_cache_key(endpoint, limit=limit, offset=offset, **kwargs),
+                provider=self.instance_id,
+                checksum=checksum,
+                allow_bypass=False,
+            ),
+        )
 
     @staticmethod
     def _page_cache_key(endpoint: str, **kwargs: Any) -> str:
@@ -2456,13 +2505,15 @@ class SpotifyProvider(MusicProvider):
         return ".".join(map(str, cache_key_parts))
 
     @staticmethod
-    def _library_entry_id(entry: dict[str, Any] | None) -> str | None:
-        """Return the Spotify ID of an entry of a library listing, None for an empty entry."""
+    def _library_entry_key(entry: dict[str, Any] | None) -> str | None:
+        """Return the Spotify ID and save date of an entry of a library listing, None if empty."""
         if not entry:
             return None
         # saved tracks, albums and shows wrap the item together with the date it was saved
         item = entry.get("track") or entry.get("album") or entry.get("show") or entry
-        return cast("str | None", item.get("id"))
+        if not (item_id := item.get("id")):
+            return None
+        return f"{item_id}:{entry.get('added_at')}"
 
     @use_cache(120)  # short cache: the album and its track listing share one request
     async def _get_album_data(self, prov_album_id: str) -> dict[str, Any]:
@@ -2732,21 +2783,21 @@ def _spotify_uri(streamdetails: StreamDetails) -> str:
 
 
 def _count_added_on_top(
-    listed_ids: Sequence[str | None], held_ids: Sequence[str | None]
+    listed_keys: Sequence[str | None], held_keys: Sequence[str | None]
 ) -> int | None:
     """
     Return how many items a newest-first listing gained on top, judged from its first page.
 
-    :param listed_ids: IDs on the first page of the listing as it is now.
-    :param held_ids: IDs of the listing as held, from its start.
+    :param listed_keys: Keys of the entries on the first page of the listing as it is now.
+    :param held_keys: Keys of the entries of the listing as held, from its start.
     :return: The number of new items, or None when the page does not show only new items
         followed by the start of the held listing.
     """
-    known_ids = set(held_ids)
+    known_keys = set(held_keys)
     new_count = next(
-        (idx for idx, item_id in enumerate(listed_ids) if item_id in known_ids),
+        (idx for idx, key in enumerate(listed_keys) if key in known_keys),
         None,
     )
-    if new_count is None or listed_ids[new_count:] != held_ids[: len(listed_ids) - new_count]:
+    if new_count is None or listed_keys[new_count:] != held_keys[: len(listed_keys) - new_count]:
         return None
     return new_count
