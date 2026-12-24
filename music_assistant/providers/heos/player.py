@@ -80,9 +80,9 @@ class HeosPlayer(PlayerProtocol):
 
     @property
     def trusts_reported_source(self) -> bool:
-        """Return whether a source the device lists counts as a takeover: an input only."""
-        # a local music source can be Music Assistant's own stream, which HEOS reports as one
-        return self._device.now_playing_media.source_id == const.MUSIC_SOURCE_AUX_INPUT
+        """Return whether a listed source can take over the Music Assistant queue."""
+        # HEOS reports Music Assistant's own URL stream as local music.
+        return self._device.now_playing_media.source_id != const.MUSIC_SOURCE_LOCAL_MUSIC
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -211,6 +211,12 @@ class HeosPlayer(PlayerProtocol):
         """
         prov = cast("HeosPlayerProvider", self.provider)
         self._attr_source_list = prov.music_source_list[:]  # copy so we can modify
+        # Spotify Connect can play even when HEOS omits it from its music source list.
+        spotify_id = str(const.MUSIC_SOURCE_SPOTIFY)
+        if not any(source.id == spotify_id for source in self._attr_source_list):
+            self._attr_source_list.append(
+                PlayerSource(id=spotify_id, name="Spotify", passive=True, can_play_pause=True)
+            )
 
         for input_source in self._listed_inputs():
             own = str(input_source.source_id) == self.protocol_id
@@ -259,6 +265,14 @@ class HeosPlayer(PlayerProtocol):
     async def pause(self) -> None:
         """Handle PAUSE command on the player."""
         await self._device.pause()
+
+    async def can_restart_lost_stream(self) -> bool:
+        """Check the device source before restarting an MA URL stream."""
+        # HEOS reports play state and now-playing separately; the player state can lag a takeover.
+        await self._device.refresh_now_playing_media()
+        self._update_player_current_media()
+        self.update_state()
+        return self._device.now_playing_media.source_id == const.MUSIC_SOURCE_LOCAL_MUSIC
 
     async def next_track(self) -> None:
         """Handle NEXT_TRACK command on the player."""
