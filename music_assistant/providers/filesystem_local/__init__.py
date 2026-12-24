@@ -3137,6 +3137,13 @@ class LocalFileSystemProvider(MusicProvider):
                 await self.mass.music.audiobooks.add_item_to_library(
                     audiobook, overwrite_existing=prev_checksum is not None
                 )
+                if cur_filenames is not None and prev_filenames is not None:
+                    # an unchanged file is not read by the sync, although it can have become a
+                    # chapter of this book: leaving it out of the scan result removes the book
+                    # an earlier sync stored for it
+                    cur_filenames.difference_update(
+                        await self._get_chapters_stored_as_book(item, cur_filenames, prev_filenames)
+                    )
                 return True
 
             if item.ext in PLAYLIST_EXTENSIONS and self.media_content_type == "music":
@@ -5023,6 +5030,38 @@ class LocalFileSystemProvider(MusicProvider):
     def _get_chapter_path(self, relative_path: str) -> str:
         """Return absolute path for a chapter file. Override for network storage."""
         return self.get_absolute_path(relative_path)
+
+    async def _get_chapters_stored_as_book(
+        self, book_file_item: FileSystemItem, cur_filenames: set[str], prev_filenames: set[str]
+    ) -> set[str]:
+        """
+        Return the unchanged chapter files of a parsed audiobook that are stored as their own book.
+
+        :param book_file_item: The file that holds the audiobook.
+        :param cur_filenames: The ids/paths present in this scan.
+        :param prev_filenames: The ids/paths the previous scan found.
+        """
+        chapter_files: list[tuple[str, float]] | None = await self.cache.get(
+            key=book_file_item.relative_path,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
+        )
+        stored_chapters: set[str] = set()
+        for path, _ in chapter_files or []:
+            if (
+                path == book_file_item.relative_path
+                or path not in prev_filenames
+                or path not in cur_filenames
+            ):
+                continue
+            # a book can list a file that is a book of its own too (one with embedded chapters
+            # and no title tag), so the file itself decides
+            file_item = await self.resolve(path)
+            try:
+                await self._parse_audiobook(file_item, await self._parse_tags(file_item))
+            except IsChapterFile:
+                stored_chapters.add(path)
+        return stored_chapters
 
     async def _get_chapters_for_audiobook(
         self, audiobook_file_item: FileSystemItem, tags: AudioTags

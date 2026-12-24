@@ -55,6 +55,9 @@ async def _parse(path: str, _size: int | None = None, **_kwargs: Any) -> AudioTa
     """
     Return the tags of a dummy file, derived from its name.
 
+    A file named ``untitled`` has no title tag, and only the files below a ``Tagged Author``
+    folder have an author tag.
+
     An ``.m4b`` file is a book with embedded chapters, a ``partN`` file is chapter N of the
     book named after its folder, any other file is an untagged file of that book. A ``partN``
     file with embedded chapters is an ``.m4b`` named ``partN``. A file in a ``CDn`` folder is
@@ -63,7 +66,11 @@ async def _parse(path: str, _size: int | None = None, **_kwargs: Any) -> AudioTa
     :param path: The absolute path of the file.
     """
     file = Path(path)
-    tags: dict[str, Any] = {"title": file.stem}
+    tags: dict[str, Any] = {}
+    if "Tagged Author" in file.parts:
+        tags["albumartist"] = "Tagged Author"
+    if file.stem != "untitled":
+        tags["title"] = file.stem
     raw: dict[str, Any] = {}
     book_folder = file.parent
     if book_folder.name.startswith("CD"):
@@ -312,6 +319,56 @@ async def test_a_file_that_became_a_chapter_leaves_the_library(
     assert await _library_mappings(mass) == ["Author/Untagged/a.mp3"]
     read, _ = await _sync(provider)
     assert read == []
+
+
+async def test_a_book_that_became_a_chapter_makes_way_for_the_whole_book(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A part stored as a book of its own gives its library item to the book of all parts."""
+    book = tmp_path / "Tagged Author" / "Book"
+    _write_files(book, "part4.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+    stored_book = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Tagged Author/Book/part4.m4b", INSTANCE_ID
+    )
+    assert stored_book is not None
+    assert stored_book.duration == CHAPTER_DURATION
+
+    _write_files(book, "part1.mp3", "part2.mp3", "part3.mp3")
+    # the second sync proves that the book stays as it is
+    for _ in range(2):
+        await _sync(provider)
+        assert len(await mass.music.audiobooks.library_items()) == 1
+        audiobook = await mass.music.audiobooks.get_library_item(stored_book.item_id)
+        assert audiobook.duration == 4 * CHAPTER_DURATION
+        assert [chapter.name for chapter in audiobook.metadata.chapters or []] == [
+            "part1",
+            "part2",
+            "part3",
+            "part4",
+        ]
+        assert [mapping.item_id for mapping in audiobook.provider_mappings] == [
+            "Tagged Author/Book/part1.mp3"
+        ]
+
+    read, _ = await _sync(provider)
+    assert read == []
+
+
+async def test_a_book_of_its_own_stays_when_a_new_book_lists_its_file(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A stored book with embedded chapters stays when loose files next to it become a book."""
+    _write_files(tmp_path / "Author", "untitled.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+
+    _write_files(tmp_path / "Author", "a.mp3", "b.mp3")
+    _, added = await _sync(provider)
+
+    assert added == ["Author/a.mp3"]
+    assert await _library_mappings(mass) == ["Author/a.mp3", "Author/untitled.m4b"]
 
 
 async def test_a_multi_file_book_from_an_earlier_version_is_read_once(
