@@ -207,6 +207,7 @@ Sendspin players support:
 - **Volume control** - Set volume level (0-100) and mute
 - **Synchronized playback** - Sample-accurate sync across grouped players
 - **Per-player DSP** - Individual equalizer settings per device
+- **5.1 and 7.1** - A client that lists such formats plays 5.1 and 7.1 sources in its layout, see [Players with a 5.1 or 7.1 layout](#players-with-a-51-or-71-layout)
 - **Player grouping** - Create multi-room audio groups. A group plays at the sample rate of what it plays, kept within the lowest and highest rate its members play; a member at another rate gets the group audio converted to its own rate. A continuous stream keeps the rate of its first track; played track by track, a later track switches the rate only up, to a higher one
 - **Metadata display** - Track info, artwork, progress
 - **Playback control** - Play, pause, stop, next, previous
@@ -434,6 +435,61 @@ is changed. A stored configuration (including the owner marker) is reused when
 the same owner recreates the same player id; it is deleted on
 `remove_virtual_player` or swept at startup once the owner provider no longer
 exists.
+
+## Players with a 5.1 or 7.1 layout
+
+A client is streamed in 5.1 or 7.1 when its output channels setting asks for that layout and
+it lists a format with six or eight channels in the codec it is streamed in
+(`SendspinPlayer.layout_channel_count()`). Those formats are among its playable formats. The
+format of such a client is always set by the server, so a format the client asks for itself
+never replaces the layout its audio is made in.
+
+- **What a session pulls.** The stereo audio stays the audio of the session: its format, the
+  main channel, the history and the announcements are the ones a group without a layout has.
+  While a member has a layout, an item with more than two channels is pulled in the nearest
+  of 5.1 and 7.1 it has (`pull_channel_count()`), and the stereo audio is the core's mix-down
+  of each chunk. An item of one or two channels is pulled in stereo. A chunk carries both, so
+  the two stay aligned through the queue, the history, a join and an announcement.
+- **What a member plays.** A member with a layout has a pipeline of its own, as a member with
+  DSP has, which always gives its layout. From a stereo item it takes the stereo audio and
+  places it by its "Stereo sources" setting (the front speakers by default). From a 5.1 or
+  7.1 item it takes the pulled audio, converted by the core where the layouts differ: a 7.1
+  item on a 5.1 member is the core's mix-down, a 5.1 item on a 7.1 member leaves the side
+  pair silent. A channel never changes its channel count, and no audio is left to
+  aiosendspin to mix down, which does not scale it. A member without a layout plays the
+  stereo audio as it does in a group without layouts.
+- **Another layout in the next item** is a change of format, as another sample rate is: the
+  queued audio is committed first, every pipeline starts over, and the history, a join that
+  is catching up, the audio an announcement may replace and the warm-up of a filter stop at
+  it. So a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade: the streams
+  controller mixes two items only when both are pulled in the same channel count.
+- **A member whose layout changes while it plays** (another output channels setting, or a
+  playback quality whose codec it lists no such format in) gets its format with the first
+  audio made for it: the commit loop gives it another pipeline in another channel, sets the
+  format and has the pipelines take the queued audio again
+  (`SendspinPlaybackSession.move_member()`).
+- **An announcement** is mixed into the stereo audio and, on a 5.1 or 7.1 item, also into the
+  pulled audio: the clip on the front pair, the music ducked on every channel.
+- **When a stream starts again.** A member with a layout that joins plays at once, whatever
+  plays. A second later the stream starts again only when the item that is heard, or one
+  opened behind it, was pulled in fewer channels than it would be now: a 5.1 item that plays
+  as its stereo mix. Nothing starts again when the last member with a layout leaves: the
+  others play the stereo mix already, and the next item is pulled in stereo.
+
+Limits that are accepted:
+
+- A continuous stream (flow mode) is one stream, so it has a layout only when every member
+  has the same one. A group of members with and without a layout plays it in stereo, and it
+  starts again when a member that joins changes which of the two it is. In a continuous 5.1
+  or 7.1 stream the core places the stereo items, by the "Stereo sources" setting of the
+  player that leads the group.
+- A pipeline in a layout takes no DSP change while it plays: a changed filter chain starts
+  playback again. Loudness on such a member keeps the bass boost of the volume its pipeline
+  started with, and follows the volume when the pipeline starts over: with the next stream,
+  an item in another layout or at another sample rate, or an announcement.
+- A member that joins hears what was sent ahead of an item pulled in another layout than the
+  session pulls now as that audio converted by the core: a stereo stretch on its front pair
+  whatever its "Stereo sources" setting, a 5.1 or 7.1 stretch as its stereo mix.
 
 ## Multi-channel players
 
