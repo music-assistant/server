@@ -24,6 +24,7 @@ from .constants import (
     CONNECT_INITIAL_RETRY_DELAY,
     CONNECT_MAX_ATTEMPTS,
     CONNECT_RETRY_BACKOFF_FACTOR,
+    CONTROLLER_RECONNECT_GRACE,
     DEFAULT_TIMEOUT,
 )
 from .player import HeosPlayer
@@ -58,6 +59,10 @@ class HeosPlayerProvider(PlayerProvider):
         self._input_source_list: list[MediaItem] = []
         # the name HEOS puts in front of the names of the inputs of each device, by device id
         self._input_device_names: dict[int, str] = {}
+        # cleared while a lost controller connection is given time to come back
+        self._no_reconnect_pending = asyncio.Event()
+        self._no_reconnect_pending.set()
+        self._reconnect_grace_timer_id = f"heos_reconnect_grace_{self.instance_id}"
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -120,6 +125,15 @@ class HeosPlayerProvider(PlayerProvider):
     async def unload(self, is_removed: bool = False) -> None:
         """Handle unload/close of the provider."""
         await self._disconnect_controllers()
+
+    async def wait_for_reconnect(self) -> None:
+        """
+        Wait for the controller to come back from a short outage.
+
+        Returns at once when there is no outage, and also when the controller stays away for
+        longer than a short outage: a command then fails as on any lost connection.
+        """
+        await self._no_reconnect_pending.wait()
 
     async def discover_players(self) -> None:
         """Discover players for this provider."""
@@ -297,6 +311,8 @@ class HeosPlayerProvider(PlayerProvider):
             for player in self.protocols:
                 assert isinstance(player, HeosPlayer)  # for type checking
                 await player.build_group_list()
+            # the last event of a reconnect: the players and groups are up to date again
+            self._end_reconnect_grace()
 
         if event == const.EVENT_PLAYERS_CHANGED:
             if result is None:
@@ -341,6 +357,7 @@ class HeosPlayerProvider(PlayerProvider):
 
     async def _disconnect_controllers(self) -> None:
         """Disconnect HEOS controller connections."""
+        self._end_reconnect_grace()
         if self._heos:
             self._heos.dispatcher.disconnect_all()  # Remove all event connections
             with suppress(Exception):
@@ -354,9 +371,25 @@ class HeosPlayerProvider(PlayerProvider):
             self._heos_queue = None
 
     async def _on_heos_disconnected(self) -> None:
-        """Mark all HEOS players unavailable when the controller loses connection."""
-        self.logger.warning("HEOS controller disconnected, marking players unavailable")
+        """Give the controller time to reconnect before its players go unavailable."""
+        self.logger.warning("HEOS controller disconnected, waiting for it to reconnect")
+        self._no_reconnect_pending.clear()
+        self.mass.call_later(
+            CONTROLLER_RECONNECT_GRACE,
+            self._on_reconnect_grace_expired,
+            task_id=self._reconnect_grace_timer_id,
+        )
+
+    def _on_reconnect_grace_expired(self) -> None:
+        """Mark all HEOS players unavailable when the controller stays away."""
+        self.logger.warning("HEOS controller is still disconnected, marking players unavailable")
         for player in self.protocols:
             assert isinstance(player, HeosPlayer)
             player.set_device_info()
             player.update_state()
+        self._end_reconnect_grace()
+
+    def _end_reconnect_grace(self) -> None:
+        """Stop waiting for the controller to reconnect and let the held commands go on."""
+        self.mass.cancel_timer(self._reconnect_grace_timer_id)
+        self._no_reconnect_pending.set()
