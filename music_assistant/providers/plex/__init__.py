@@ -1606,6 +1606,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 by_key = {item.ratingKey: item for item in full_items}
             for item in chunk:
                 yield by_key.get(getattr(item, "ratingKey", None), item)
+                await asyncio.sleep(0)  # yield to eventloop
 
     async def _get_editable_playlist(self, prov_playlist_id: str) -> PlexPlaylist:
         """
@@ -2283,6 +2284,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         episodes: list[PodcastEpisode] = []
         episode_num = 0
         for plex_track in plex_tracks:
+            await asyncio.sleep(0)  # yield to eventloop
             if not plex_track.media or not plex_track.media[0].parts:
                 continue
             episode_num += 1
@@ -2532,7 +2534,16 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             # rather than hub.items() which fetches ALL items if more is True
             # _partialItems is a cached property that's already loaded, so only the details
             # of its items are requested
-            hub_items = await collect_cooperatively(self._load_full_metadata(hub._partialItems))
+            hub_items = hub._partialItems
+            try:
+                hub_items = await collect_cooperatively(self._load_full_metadata(hub_items))
+            except (
+                plexapi.exceptions.PlexApiException,
+                requests.exceptions.RequestException,
+            ) as err:
+                self.logger.debug(
+                    "Could not load the item details of hub '%s': %s", hub.title, str(err)
+                )
             self.logger.debug(
                 "Processing hub '%s' (%s) with %d partial items",
                 hub.title,

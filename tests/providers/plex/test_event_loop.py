@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 
 import plexapi
 import pytest
+import requests
 from music_assistant_models.enums import MediaType, StreamType
 from plexapi.library import MusicSection
 
@@ -300,6 +301,27 @@ async def test_recommendations_keep_items_without_details(
     assert [item.name for item in folders["playlist"].items] == ["playlist 4", "playlist 14"]
     assert [item.name for item in folders["station"].items] == ["Library Radio"]
     assert [item.metadata.genres for item in folders["album"].items] == [{"Rock"}, {"Rock"}]
+
+
+async def test_recommendation_row_without_loaded_details_is_kept(
+    make_provider: Callable[..., Any],
+) -> None:
+    """A row whose details can not be loaded shows its items as listed, next to the other rows."""
+    provider = await make_provider()
+    query = provider._plex_server.query
+
+    def failing_query(key: str, **kwargs: Any) -> ET.Element:
+        if key.startswith("/library/metadata/2,12"):
+            raise requests.exceptions.ReadTimeout
+        element: ET.Element = query(key, **kwargs)
+        return element
+
+    provider._plex_server.query = failing_query
+
+    folders = {folder.name: folder for folder in await provider._fetch_recommendation_payload()}
+
+    assert [item.name for item in folders["album"].items] == ["album 2", "album 12"]
+    assert [item.metadata.genres for item in folders["artist"].items] == [{"Rock"}, {"Rock"}]
 
 
 async def test_single_file_audiobook_is_transcoded(make_provider: Callable[..., Any]) -> None:
