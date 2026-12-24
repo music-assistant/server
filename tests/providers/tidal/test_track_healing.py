@@ -146,6 +146,19 @@ async def test_healed_track_stays_in_library(provider: TidalProvider, heal: Heal
     assert await _library_ids(provider) == [lib_track.item_id]
 
 
+async def test_heal_leaves_the_live_track_as_tidal_lists_it(provider: TidalProvider) -> None:
+    """A heal does not mark the live track it reads, which the track cache stores, as in library."""
+    tracks = provider.mass.music.tracks
+    lib_track = await tracks.add_item_to_library(_track(STALE_ID, in_library=True))
+    live_track = _track(LIVE_ID)
+
+    with patch.object(provider, "get_track", AsyncMock(return_value=live_track)):
+        await provider._heal_track_mapping(lib_track.item_id, STALE_ID, LIVE_ID)
+
+    assert [m.in_library for m in live_track.provider_mappings] == [None]
+    assert await _tidal_mappings(provider, lib_track.item_id) == {LIVE_ID: True}
+
+
 @pytest.mark.parametrize("other_mapping", OTHER_IN_LIBRARY)
 @pytest.mark.parametrize("heal", [_heal_on_playback, _heal_on_replacement])
 async def test_heal_outside_library_leaves_live_mapping_outside(
