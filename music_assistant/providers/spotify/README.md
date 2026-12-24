@@ -24,6 +24,20 @@ parsing, StreamDetails and the audiobook chapter logic, and hands canonical
 `spotify:<type>:<id>` URIs to the backend behind the `SpotifyPlaybackBackend` contract
 (`backends/base.py`).
 
+## Library listings
+
+The library sync reads the saved tracks, albums, shows and audiobooks 50 per request, and keeps
+the pages in the page cache under the ETag of a one-item request for the start of the listing,
+which changes with the newest item and the item count. An unchanged listing is served from the
+cache after that one request. The Liked Songs playlist reads the same `me/tracks` pages.
+
+Spotify lists these newest first. After a change, the provider requests the first page and
+compares it with the first page held for the previous state: when it shows only new items above
+the start of the held listing, and the item count grew by exactly that many, the other pages are
+rebuilt from the held ones and stored under the new ETag, so the change costs two requests.
+Any other change (an item removed or replaced, more new items than the first page holds, or a
+held page that is missing or short) requests the pages that are not rebuilt.
+
 ## Podcast episode lists
 
 Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a

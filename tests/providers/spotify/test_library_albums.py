@@ -13,6 +13,8 @@ def _make_provider(instance_id: str = "spotify--test") -> SpotifyProvider:
     provider.manifest = MagicMock(domain="spotify")
     provider.logger = MagicMock()
     provider.mass = MagicMock()
+    provider.mass.cache = AsyncMock()
+    provider.mass.cache.get.return_value = None
     return provider
 
 

@@ -1,0 +1,298 @@
+"""Tests for the Spotify library listings, read again after a change in the library."""
+
+from __future__ import annotations
+
+import math
+from collections import OrderedDict
+from collections.abc import Callable
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, call
+
+import pytest
+
+from music_assistant.providers.spotify.provider import SpotifyProvider
+from tests.common import use_real_create_task
+
+PAGE = 50
+TRACKS = "me/tracks"
+
+
+class _Cache:
+    """Stand-in for the cache controller: one entry per key, served only for its checksum."""
+
+    def __init__(self) -> None:
+        """Initialize an empty cache."""
+        self.entries: dict[tuple[str, str], tuple[str | None, Any]] = {}
+        self.written: list[str] = []
+        self.get = AsyncMock(side_effect=self._get)
+        self.set = AsyncMock(side_effect=self._set)
+        # @use_cache never gets a hit, so every decorated method runs its body
+        self.get_with_freshness = AsyncMock(return_value=(None, False, False))
+
+    def page_writes(self, endpoint: str) -> list[str]:
+        """Return the keys of the pages of the given listing written so far."""
+        return [key for key in self.written if key.startswith(f"{endpoint}.limit{PAGE}")]
+
+    async def _get(
+        self, key: str, *, provider: str, checksum: str | None = None, **_kwargs: Any
+    ) -> Any:
+        stored = self.entries.get((key, provider))
+        if stored and (not checksum or stored[0] == checksum):
+            return stored[1]
+        return None
+
+    async def _set(
+        self, key: str, data: Any, *, provider: str, checksum: str | None = None, **_kwargs: Any
+    ) -> None:
+        self.entries[(key, provider)] = (checksum, data)
+        self.written.append(key)
+
+
+def _saved_track(item_id: str) -> dict[str, Any]:
+    """Return a me/tracks entry accepted by the track parser."""
+    return {
+        "added_at": "2026-01-01T00:00:00Z",
+        "track": {
+            "id": item_id,
+            "name": item_id,
+            "duration_ms": 180000,
+            "external_urls": {"spotify": f"https://open.spotify.com/track/{item_id}"},
+            "is_local": False,
+            "is_playable": True,
+            "explicit": False,
+        },
+    }
+
+
+class _Library:
+    """A Spotify library listing, newest first, that can change between reads."""
+
+    def __init__(
+        self,
+        count: int,
+        endpoint: str = TRACKS,
+        entry: Callable[[str], dict[str, Any]] = _saved_track,
+    ) -> None:
+        """Start the listing with items i<count> (newest) to i1 (oldest)."""
+        self.endpoint = endpoint
+        self.entry = entry
+        self.item_ids: list[str | None] = [f"i{number}" for number in range(count, 0, -1)]
+        self.next_number = count + 1
+        self.short_page_offsets: set[int] = set()
+
+    def add(self, count: int = 1) -> None:
+        """Save new items, which Spotify lists on top."""
+        for _ in range(count):
+            self.item_ids.insert(0, f"i{self.next_number}")
+            self.next_number += 1
+
+    async def get_page(
+        self, endpoint: str, *, limit: int, offset: int, **_kwargs: Any
+    ) -> dict[str, Any]:
+        """Return one page of the listing, with an ETag of its content, as Spotify does."""
+        assert endpoint == self.endpoint
+        page_ids = self.item_ids[offset : offset + limit]
+        if offset in self.short_page_offsets:
+            self.short_page_offsets.remove(offset)
+            page_ids = page_ids[:-2]
+        return {
+            "etag": f"{endpoint}:{limit}:{offset}:{len(self.item_ids)}:{','.join(map(str, page_ids))}",
+            "total": len(self.item_ids),
+            "items": [self.entry(item_id) if item_id else None for item_id in page_ids],
+        }
+
+
+def _make_provider(library: _Library) -> tuple[SpotifyProvider, _Cache, AsyncMock]:
+    """Return a Spotify provider with an empty cache whose API serves the given library."""
+    provider = object.__new__(SpotifyProvider)
+    provider.config = MagicMock(instance_id="spotify--test")
+    provider.manifest = MagicMock(domain="spotify")
+    provider.logger = MagicMock()
+    provider._playlist_pagination_states = OrderedDict()
+    provider.dev_session_active = True
+    cache = _Cache()
+    provider.mass = MagicMock()
+    provider.mass.cache = cache
+    use_real_create_task(provider.mass)
+    get_data = AsyncMock(side_effect=library.get_page)
+    provider._get_data = get_data  # type: ignore[method-assign]
+    return provider, cache, get_data
+
+
+async def _read(provider: SpotifyProvider, endpoint: str = TRACKS) -> list[dict[str, Any]]:
+    """Return the entries of a library listing as the library sync reads them."""
+    return [item async for item in provider._get_all_items(endpoint, newest_first=True)]
+
+
+async def _full_read(library: _Library) -> list[dict[str, Any]]:
+    """Return the entries of a library listing as read without anything cached."""
+    provider, _cache, _get_data = _make_provider(library)
+    return await _read(provider, library.endpoint)
+
+
+def _full_read_requests(library: _Library) -> int:
+    """Return the number of requests of a full read: the change check and every page."""
+    return 1 + math.ceil(len(library.item_ids) / PAGE)
+
+
+async def test_unchanged_listing_takes_one_request() -> None:
+    """An unchanged listing is served from the page cache after the change check."""
+    library = _Library(120)
+    provider, cache, get_data = _make_provider(library)
+    first = await _read(provider)
+    get_data.reset_mock()
+    cache.written.clear()
+
+    assert await _read(provider) == first
+    assert get_data.await_args_list == [call(TRACKS, limit=1, offset=0)]
+    assert cache.page_writes(TRACKS) == []
+
+
+async def test_new_items_on_top_take_one_page() -> None:
+    """Items saved on top cost the change check and the first page; the rest is held."""
+    library = _Library(120)
+    # an entry Spotify cannot resolve keeps its place in the listing
+    library.item_ids[70] = None
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    library.add(3)
+    get_data.reset_mock()
+
+    tracks = [track.item_id async for track in provider.get_library_tracks()]
+
+    assert get_data.await_args_list == [
+        call(TRACKS, limit=1, offset=0),
+        call(TRACKS, limit=PAGE, offset=0),
+    ]
+    assert tracks == [item_id for item_id in library.item_ids if item_id]
+    get_data.reset_mock()
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_args_list == [call(TRACKS, limit=1, offset=0)]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "entry"),
+    [
+        (
+            "me/albums",
+            lambda item_id: {"added_at": "2026-01-01T00:00:00Z", "album": {"id": item_id}},
+        ),
+        ("me/shows", lambda item_id: {"added_at": "2026-01-01T00:00:00Z", "show": {"id": item_id}}),
+        ("me/audiobooks", lambda item_id: {"id": item_id}),
+    ],
+)
+async def test_new_items_on_top_of_other_listings(
+    endpoint: str, entry: Callable[[str], dict[str, Any]]
+) -> None:
+    """The saved albums, shows and audiobooks take new items on top the same way."""
+    library = _Library(75, endpoint, entry)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider, endpoint)
+    library.add(2)
+    get_data.reset_mock()
+
+    assert await _read(provider, endpoint) == await _full_read(library)
+    assert get_data.await_args_list == [
+        call(endpoint, limit=1, offset=0),
+        call(endpoint, limit=PAGE, offset=0),
+    ]
+
+
+async def test_new_items_twice_in_a_row() -> None:
+    """A listing that took new items from its held pages takes the next ones the same way."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    for count in (3, 30):
+        library.add(count)
+        get_data.reset_mock()
+
+        assert await _read(provider) == await _full_read(library)
+        assert get_data.await_count == 2
+
+
+async def test_liked_songs_share_pages_taken_over() -> None:
+    """The Liked Songs playlist is served the pages the library sync took from its held ones."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    library.add(3)
+    await _read(provider)
+    get_data.reset_mock()
+
+    tracks = await provider.get_playlist_tracks(provider._get_liked_songs_playlist_id(), page=1)
+
+    assert [track.item_id for track in tracks] == library.item_ids[PAGE : 2 * PAGE]
+    assert get_data.await_args_list == [call(TRACKS, limit=1, offset=0, use_global_session=False)]
+
+
+def _remove_deep_item(library: _Library) -> None:
+    """Remove an item further down the listing."""
+    del library.item_ids[80]
+
+
+def _replace_first_item(library: _Library) -> None:
+    """Remove the newest item and save another on top."""
+    del library.item_ids[0]
+    library.add()
+
+
+def _add_and_remove(library: _Library) -> None:
+    """Save two items on top and remove one further down, so the total does not add up."""
+    library.add(2)
+    del library.item_ids[80]
+
+
+def _add_more_than_a_page(library: _Library) -> None:
+    """Save more items than the first page holds."""
+    library.add(PAGE + 1)
+
+
+@pytest.mark.parametrize(
+    "change", [_remove_deep_item, _replace_first_item, _add_and_remove, _add_more_than_a_page]
+)
+async def test_other_changes_read_every_page(change: Callable[[_Library], None]) -> None:
+    """A change the first page cannot explain reads the whole listing, at today's cost."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    change(library)
+    get_data.reset_mock()
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_count == _full_read_requests(library)
+
+
+async def test_first_read_reads_every_page() -> None:
+    """Without a held state, the listing is read whole, even with pages left in the cache."""
+    library = _Library(120)
+    provider, cache, get_data = _make_provider(library)
+    # pages of two other states of the listing, cached without a held state
+    stale = _Library(130)
+    for offset, source in ((0, library), (PAGE, stale)):
+        page = await source.get_page(TRACKS, limit=PAGE, offset=offset)
+        await cache.set(
+            f"{TRACKS}.limit{PAGE}.offset{offset}", page, provider="spotify--test", checksum="old"
+        )
+    library.add(3)
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_count == _full_read_requests(library)
+
+
+async def test_short_held_page_is_read_again() -> None:
+    """A held page that Spotify answered short is requested again, with the pages after it."""
+    library = _Library(120)
+    library.short_page_offsets.add(PAGE)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    library.add(3)
+    get_data.reset_mock()
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_args_list == [
+        call(TRACKS, limit=1, offset=0),
+        call(TRACKS, limit=PAGE, offset=0),
+        call(TRACKS, limit=PAGE, offset=PAGE),
+        call(TRACKS, limit=PAGE, offset=2 * PAGE),
+    ]
