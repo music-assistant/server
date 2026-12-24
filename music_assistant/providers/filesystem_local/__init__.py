@@ -5062,12 +5062,15 @@ class LocalFileSystemProvider(MusicProvider):
         # book the same name: comparing it with the stored names avoids reading every book
         book_names: set[str] = set()
         for item in changed_files:
-            # the sync already reported a file that can not be read
-            with contextlib.suppress(Exception):
+            try:
                 tags = await self._parse_tags(item)
-                if tags.tags.get("track") is not None:
-                    book_name = tags.album or Path(folder).name
-                    book_names.add(create_safe_string(book_name, True, True))
+            except InvalidDataError as err:
+                self.logger.error("Error processing %s - %s", item.relative_path, err)
+                report_current_task_failure(f"Failed to process {item.relative_path}: {err}")
+                continue
+            if tags.tags.get("track") is not None:
+                book_name = tags.album or Path(folder).name
+                book_names.add(create_safe_string(book_name, True, True))
         if not book_names:
             return
         rows = await self.mass.music.database.get_rows_from_query(

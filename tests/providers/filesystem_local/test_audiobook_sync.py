@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import Audiobook, ProviderMapping
 
 from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_PROVIDER_MAPPINGS
@@ -23,6 +24,7 @@ from music_assistant.providers.filesystem_local.constants import (
     CONF_REREAD_ALL_FILES_DUE,
     CONF_STALE_REFS_PRUNE_DONE,
 )
+from music_assistant.providers.filesystem_local.helpers import FileSystemItem
 
 INSTANCE_ID = "filesystem_local--audiobooks"
 PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags"
@@ -403,6 +405,44 @@ async def test_a_book_that_became_a_chapter_is_removed_after_an_incomplete_scan(
     )
     assert audiobook is not None
     assert audiobook.duration == 2 * CHAPTER_DURATION
+
+
+async def test_a_failed_read_of_a_changed_file_is_reported_by_the_recheck(
+    mass: MusicAssistant, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A new file that can not be read during the recheck is reported, the others still count."""
+    book = tmp_path / "Author" / "Book"
+    _write_files(book, "part3.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+    _write_files(book, "part1.mp3", "part2.mp3")
+    recheck, parse_tags = provider._recheck_audiobooks, provider._parse_tags
+    failed: list[str] = []
+
+    async def _fail_once(item: FileSystemItem) -> AudioTags:
+        if item.filename == "part1.mp3" and not failed:
+            failed.append(item.filename)
+            raise InvalidDataError("no result in time")
+        return await parse_tags(item)
+
+    async def _recheck(*args: Any) -> None:
+        with patch.object(provider, "_parse_tags", new=_fail_once):
+            await recheck(*args)
+
+    with (
+        patch.object(provider, "_recheck_audiobooks", new=_recheck),
+        patch(
+            "music_assistant.providers.filesystem_local.report_current_task_failure"
+        ) as report_failure,
+    ):
+        await _sync(provider)
+
+    assert failed == ["part1.mp3"]
+    assert "Error processing Author/Book/part1.mp3 - no result in time" in caplog.text
+    report_failure.assert_called_once_with(
+        "Failed to process Author/Book/part1.mp3: no result in time"
+    )
+    assert await _library_mappings(mass) == ["Author/Book/part1.mp3"]
 
 
 @pytest.mark.parametrize(
