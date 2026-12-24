@@ -23,13 +23,45 @@ is.
 2. The browser returns to `/auth/callback`. Core finds the sign-in by its state and hands the
    parameters to the provider.
 3. The provider checks the `iss` parameter (RFC 9207), exchanges the code and verifies the ID token.
-   Claims the ID token leaves out are read from the UserInfo endpoint.
+   Claims the ID token leaves out are read from the UserInfo endpoint, when the provider has one.
+   The sign-in fails when that request does: an account without its groups or username would be
+   the wrong one.
 4. The claims become an `ExternalIdentity`. A user is identified by issuer and subject, never by
    username or email address.
 
 A sign-in from the remote app returns to the app, which only hands over the code. There is no `iss`
 to check then; state, PKCE, nonce and the issuer in the ID token still are. The remote app is
 offered only when the issuer is on a public address.
+
+PKCE with S256 is sent to every provider. A provider that lists its code challenge methods must
+list S256; one that lists none is used as well.
+
+## Redirect URIs
+
+The browser returns to the address the user opened Music Assistant on when the server knows that
+address, else to the External URL, else to the base URL. The identity provider only accepts an
+address that is registered for the client, so every address a household signs in from has to be
+registered. The setup flow lists the External URL and the base URL (and the remote app for a public
+issuer); another address, such as `http://localhost:8095`, is registered by hand.
+
+Google only accepts an https address. Its preset needs an https External URL to be set up, and a
+sign-in that starts on an http address returns to the first https address of the server: the
+origin of the request, the External URL or the base URL. Without one the sign-in is refused with
+`https_external_url_required`.
+
+## What a failed sign-in says
+
+The user reads one sentence, without addresses or tokens. The log has the cause, at warning level
+("Sign-in with ... refused"), with the `error` and `error_description` the provider answered with.
+
+| Translation key | The step that failed |
+|---|---|
+| `idp_unreachable` | The provider could not be reached, or answered with a server error (5xx) |
+| `idp_misconfigured` | Discovery or the key set no longer fits what was set up: another issuer, a missing endpoint, no usable signing algorithm, the client authentication is no longer supported |
+| `idp_iss_mismatch` | The response names another issuer, or none where the provider says it does |
+| `token_exchange_failed` | The token endpoint refused the code or the client (`invalid_grant`, `invalid_client`) |
+| `id_token_invalid` | A check of the ID token failed: signature, issuer, audience, nonce, time |
+| `userinfo_failed` | UserInfo was refused, or is of another subject than the ID token |
 
 ## Settings
 
@@ -40,7 +72,7 @@ The setup flow stores these, encrypted, and only a reconfigure changes them:
 | `preset` | The chosen identity provider, for the button label, the icon and defaults |
 | `issuer` | Exactly as the discovery document has it, as the ID token must match it |
 | `client_id`, `client_secret` | The registered client; no secret for a public client |
-| `token_endpoint_auth_method` | Picked from what the provider supports: `client_secret_basic`, then `client_secret_post`; `none` without a secret |
+| `token_endpoint_auth_method` | With a secret, picked from what the provider lists: `client_secret_basic`, then `client_secret_post`. Without a secret `none`, whether the provider lists it or not |
 | `verify_ssl` | Whether to check the certificate of the provider (default on) |
 
 These are options, which can be changed at any time:
@@ -57,18 +89,27 @@ changed: a secret is never sent to another provider than the one it was entered 
 
 ## Availability
 
-An identity provider that can not be reached does not fail the load. The sign-in method is then
-listed as unavailable (`idp_unreachable`), and listing the methods tries again at most once every 60
+An identity provider that can not be used does not fail the load. Its sign-in method is then
+unavailable, with `idp_unreachable` for a provider that is down and `idp_misconfigured` for one
+whose discovery document no longer fits. It is left out of `auth/providers`, so the login page
+shows no button for it, and listing the login providers tries again at most once every 60
 seconds. The log has the cause, at warning level when the state changes.
+
+The signing keys are kept for an hour. An unknown key ID fetches them again, at most once every 30
+seconds, and a fetch that fails keeps the keys that are there for another 30 seconds.
 
 ## Troubleshooting
 
-- **The button is greyed out**: look for "is not available to sign in with" in the log. It names the
-  address that failed and why.
+- **There is no button for the provider**: look for "is not available to sign in with" in the log.
+  It names the address that failed and why.
 - **The identity provider refuses the redirect URI**: register the address you open Music Assistant
-  on, with `/auth/callback` behind it. The setup flow lists the ones that are known.
-- **"The answer of the identity provider could not be verified"**: look for "refused" in the log. An
-  HTTP 400 or 401 from the token endpoint means that the client ID, the secret or the way the client
-  authenticates is wrong. A check on `exp` or `iat` that fails means that the clocks differ.
+  on, with `/auth/callback` behind it. See Redirect URIs above.
+- **"The identity provider did not accept the sign-in of Music Assistant"**: look for "refused" in
+  the log. `invalid_client` means that the client ID, the secret or the way the client
+  authenticates is wrong: a client that was set up without its secret is sent as a public client.
+  `invalid_grant` means that the code was used before or has expired, or that the redirect URI
+  differs from the one the code was issued for.
+- **"The answer of the identity provider could not be verified"**: look for "refused" in the log. A
+  check on `exp` or `iat` that fails means that the clocks differ by more than 30 seconds.
 - **The provider signs with HS256**: choose a signing key for the application at the provider.
   Music Assistant only accepts RSA and elliptic curve signatures.

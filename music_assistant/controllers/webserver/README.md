@@ -58,7 +58,9 @@ Handles all authentication and user management:
 
 **Authentication Providers:**
 - **Built-in Provider** - Username/password authentication with PBKDF2-HMAC-SHA256 hashing
-- **Home Assistant OAuth** - OAuth2 flow for Home Assistant users (auto-enabled when HA provider is configured)
+- **Auth providers** - Providers of type `auth` that sign users in elsewhere with a redirect:
+  Home Assistant (`hass_auth`, built in, loaded with the `hass` provider) and OpenID Connect
+  (`oidc`, one instance per identity provider)
 
 **Token Types:**
 - **Short-lived tokens**: Auto-renewing on use, 30-day sliding expiration window capped at 90 days from creation (for user sessions)
@@ -159,7 +161,8 @@ Manages individual WebSocket connections:
 **Providers ([helpers/auth_providers.py](helpers/auth_providers.py)):**
 - Base classes for authentication providers
 - Built-in username/password provider
-- Home Assistant OAuth provider
+- Account lookup and linking for a Home Assistant sign-in (the sign-in itself is the
+  `hass_auth` provider)
 - Rate limiting implementation
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
@@ -209,7 +212,9 @@ Manages individual WebSocket connections:
 1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...` (or the
    `auth/authorization_url` command) starts a pending sign-in and answers with the Home Assistant
    `authorization_url` (the command also returns its `state` and `expires_at`). A start while 100
-   sign-ins are pending is refused (HTTP 429 on the HTTP route)
+   sign-ins are pending is refused (HTTP 429 on the HTTP route). A provider that can not start
+   the sign-in gives its reason: the command answers with `authorization_url` `null`, an `error`
+   and its `translation_key`, the HTTP route with the last two and status 503
 2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. When
    the sign-in returns to the External URL, Home Assistant opens on its external or Cloud URL when
    that is public. The server sends its own PKCE pair to Home Assistant on every sign-in, and uses
@@ -219,7 +224,10 @@ Manages individual WebSocket connections:
    client reached the server on when its host is known (loopback, a published address, or the
    host of the base URL or External URL), else on the External URL when set, else on the base
    URL. Over Remote Access it is on the External URL when set, else the base URL; over Ingress
-   a redirect sign-in is refused (`WebserverController.get_auth_callback_base`)
+   a redirect sign-in is refused (`WebserverController.get_auth_callback_base`). For a provider
+   that only returns to an https address (`AuthProvider.requires_https_callback`) the origin
+   counts only when it is https, and the sign-in is refused (`https_external_url_required`) when
+   neither the External URL nor the base URL is
 4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
    as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
 5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
@@ -600,17 +608,27 @@ Sendspin server directly is bound to nothing.
 
 ### Adding New Authentication Providers
 
-1. Create provider class inheriting from `LoginProvider` in [helpers/auth_providers.py](helpers/auth_providers.py)
-2. Implement the abstract members: the `provider_type` property (its `AuthProviderType`), the
-   `requires_redirect` property and `authenticate(credentials)`, which returns an `AuthResult`
-3. Override the optional members where needed: `build_authorization_url(pending)`,
-   `complete_authorization(pending, params)` and `supports_remote_app()` for a redirect (OAuth)
-   provider, and
-   `allow_self_registration` (default `False`), which the provider checks itself before it
-   creates an account for a user signing in for the first time
-4. Register provider in `AuthenticationManager._setup_login_providers()`, passing its
-   configuration as a `LoginProviderConfig` (subclass it for provider-specific keys, see
-   `HomeAssistantProviderConfig`)
+A sign-in that sends the browser elsewhere is a provider of type `auth` in
+`music_assistant/providers/`, like `hass_auth` and `oidc`:
+
+1. Create the provider with a class that inherits from `AuthProvider`
+   ([models/auth_provider.py](../../models/auth_provider.py))
+2. Implement `build_authorization_url(pending)`, which returns the URL the browser opens, and
+   `complete_authorization(pending, params)`, which turns the parameters of the callback into a
+   verified `ExternalIdentity`. Both raise a `LoginFlowError` with the translation key of the
+   reason when they can not; its message is shown to the user, so details belong in the log
+3. Override the optional members where needed: `sign_in_method_id`, `sign_in_label` and `icon`
+   (the button), `login_provider_type` (the type in `auth/providers`), `uses_nonce`,
+   `sign_in_available` and `unavailable_reason`, `supports_remote_app` and
+   `requires_https_callback`
+4. The provider is not registered anywhere: the authentication manager offers every loaded auth
+   provider whose sign-in is available, and finds the provider of a callback from the state of
+   the sign-in. The provider returns who signed in; core decides which user that is
+   (`AuthenticationManager._get_external_identity_user`), today for a Home Assistant identity
+
+The built-in username/password sign-in is a `LoginProvider` in
+[helpers/auth_providers.py](helpers/auth_providers.py), registered in
+`AuthenticationManager._setup_login_providers()`.
 
 ### Adding New API Endpoints
 
