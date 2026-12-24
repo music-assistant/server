@@ -21,6 +21,7 @@ from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sendspin.announce_overlay import AnnouncementOverlay
+from music_assistant.providers.sendspin.live_timeline import MAX_DEVIATION_US
 from music_assistant.providers.sendspin.playback import (
     _START_LOG_COMMITS,
     SendspinPlaybackSession,
@@ -544,6 +545,52 @@ async def test_track_skip_during_an_announcement_leaves_it_whole(
     )
     assert push_stream.clears == 0
     assert push_stream.explicit_starts == [_PLAY_US, *[None] * 10, next_track_us]
+
+
+@pytest.mark.parametrize("flush", [True, False], ids=["track_skip", "pause"])
+async def test_players_are_in_time_again_after_an_announcement(
+    monkeypatch: pytest.MonkeyPatch, flush: bool
+) -> None:
+    """A break in the source during an announcement leaves no delay, however tight its lead is."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    overlay = _overlay()
+    push_stream = _FakePushStream()
+    # 10 ms less than the source sends ahead
+    push_stream.players_lead_us = 990_000
+    frames = 0
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        nonlocal frames
+        for i in range(5):
+            timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + i * 100_000_000)
+            frames += _CHUNK_FRAMES
+            yield _CHUNK
+            await push_stream.wait_for_commits(1 + i)
+            push_stream._now_us += 100_000
+            if i == 0:
+                assert push_stream.session.mix_announcement(overlay)
+        if flush:
+            timing.new_epoch()
+        # the server fills the break with silence, from 300 ms after the last audio on
+        push_stream._now_us += 300_000
+        for i in range(4):
+            timing.add_silence(frames, _CHUNK_FRAMES)
+            yield _CHUNK
+            await push_stream.wait_for_commits(6 + i)
+            push_stream._now_us += 100_000
+        push_stream.session.end_announcement(overlay)
+        for _ in range(10):
+            timing.add_audio(_CHUNK_FRAMES, (push_stream.now_us() + 1_000_000) * 1000)
+            yield _CHUNK
+            for _ in range(50):
+                await asyncio.sleep(0)
+            push_stream._now_us += 100_000
+
+    await _play(monkeypatch, timing, _source, push_stream=push_stream)
+
+    _, start_us, _ = push_stream.commits[-1]
+    # an offset this small is steered away
+    assert start_us == pytest.approx(push_stream.now_us() + 900_000, abs=MAX_DEVIATION_US)
 
 
 async def test_failing_flush_is_logged(

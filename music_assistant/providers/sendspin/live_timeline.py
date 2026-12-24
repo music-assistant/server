@@ -45,6 +45,8 @@ class Placement:
     generation: int
     # when the chunk was placed, to learn aiosendspin's floor from where it moves a commit to
     placed_at_us: int
+    # placed at a play time, not just after the audio before it
+    timed: bool = True
 
 
 class LiveTimeline:
@@ -155,7 +157,7 @@ class LiveTimeline:
 
         :param now_us: Current time on the timeline's clock.
         """
-        return Placement(0, None, self._adjust, self._generation, now_us)
+        return Placement(0, None, self._adjust, self._generation, now_us, timed=False)
 
     def committed(
         self, placement: Placement, start_us: int, frames_in: int, frames_out: int
@@ -174,9 +176,10 @@ class LiveTimeline:
         if placement.play_start_us is not None:
             self._held_frames = 0.0
         elif self._end_us is not None and (moved_us := start_us - self._end_us) > _REBASE_US:
-            # keep the delay until the source's lead grows: skipping audio to win it back now
-            # would only get it moved again
-            self.latency_us += round(moved_us)
+            if placement.timed:
+                # keep the delay until the source's lead grows: skipping audio to win it back
+                # now would only get it moved again
+                self.latency_us += round(moved_us)
             self.rebases += 1
             # aiosendspin moves a late commit to exactly its floor from now
             self._floor_us = start_us - placement.placed_at_us
