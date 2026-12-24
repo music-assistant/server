@@ -1184,6 +1184,144 @@ async def test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_i
     assert _sent(scenario) == sent
 
 
+@pytest.mark.parametrize(
+    ("flip", "sent"),
+    [
+        pytest.param(
+            None,
+            [("sonos_kitchen", "set_members"), ("sonos_kitchen", "power")],
+            id="hand-over",
+        ),
+        pytest.param(
+            _no_hand_over,
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "stop"),
+                ("sonos_office", "play_media"),
+                ("sonos_kitchen", "power"),
+            ],
+            id="restart",
+        ),
+    ],
+)
+async def test_a_playing_leader_that_is_powered_off_hands_its_group_over_without_a_wait(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    flip: Flip | None,
+    sent: list[tuple[str, str]],
+) -> None:
+    """
+    A playing leader that is powered off is switched off as soon as its member plays on.
+
+    Kitchen hands its group to Office, which plays the queue on, in the session or started
+    again, and Kitchen, idle by then, is switched off at once: the command waits for nothing.
+
+    :param flip: What makes the session one Office can not simply lead on, None when it can.
+    :param sent: The commands the speakers get, in order.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    kitchen = scenario.protocol("sonos_kitchen")
+    await scenario.report(
+        kitchen, supported_features={*GROUPING, PlayerFeature.POWER}, powered=True
+    )
+    if flip is not None:
+        await flip(_Session(scenario, monkeypatch, kitchen_id, office_id))
+    queue = scenario.queue(kitchen_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    uri = queue.current_item.uri
+    scenario.timeline.clear()
+
+    power_off = await scenario.command(scenario.mass.players.cmd_power(kitchen_id, False))
+
+    assert power_off.done()
+    await power_off
+    await scenario.idle()
+    assert _sent(scenario) == sent
+    office_queue = scenario.queue(office_id)
+    assert office_queue is not None
+    assert office_queue.state == PlaybackState.PLAYING
+    assert office_queue.current_item is not None
+    assert office_queue.current_item.uri == uri
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, kitchen_id).powered is False
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+async def _kitchen_plays_its_tv(scenario: Scenario) -> tuple[FakeProtocol, str, str]:
+    """
+    Group Office under Kitchen, which plays its TV input and has a power control of its own.
+
+    :return: Kitchen's protocol, the id of Kitchen and that of Office.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id])
+    await scenario.report(
+        kitchen,
+        supported_features={*GROUPING, PlayerFeature.POWER},
+        powered=True,
+        source_list=[PlayerSource(id="tv", name="TV", is_input=True)],
+        active_source="tv",
+        playback_state=PlaybackState.PLAYING,
+    )
+    await scenario.idle()
+    scenario.timeline.clear()
+    return kitchen, kitchen_id, office_id
+
+
+async def test_a_leader_that_plays_an_input_lets_its_group_go_and_is_powered_off_without_a_wait(
+    scenario: Scenario,
+) -> None:
+    """
+    A leader that plays an input of its own lets its members go at a power off, and stops.
+
+    Kitchen plays its TV input, which is no queue to hand over: Kitchen lets Office go and
+    stops, and is switched off at once: the command waits for nothing.
+    """
+    _, kitchen_id, office_id = await _kitchen_plays_its_tv(scenario)
+
+    power_off = await scenario.command(scenario.mass.players.cmd_power(kitchen_id, False))
+
+    assert power_off.done()
+    await power_off
+    assert _sent(scenario) == [
+        ("sonos_kitchen", "set_members"),
+        ("sonos_kitchen", "stop"),
+        ("sonos_kitchen", "power"),
+    ]
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, kitchen_id).powered is False
+    assert _state(scenario, office_id).synced_to is None
+
+
+async def test_a_leader_that_shows_its_stop_late_is_stopped_again_and_waited_for_at_a_power_off(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader that still plays once it let its group go is stopped, and switched off once idle.
+
+    Kitchen plays its TV input, and its device shows a stop only a while after it got it:
+    Kitchen lets Office go and is told to stop, still plays, is told to stop once more, and is
+    switched off as soon as it shows that it stopped.
+    """
+    kitchen, kitchen_id, office_id = await _kitchen_plays_its_tv(scenario)
+    stop = AsyncMock()
+    monkeypatch.setattr(kitchen, "stop", stop)
+
+    power_off = await scenario.command(scenario.mass.players.cmd_power(kitchen_id, False))
+
+    assert not power_off.done()
+    assert stop.await_count == 2
+    assert _sent(scenario) == [("sonos_kitchen", "set_members")]
+    await scenario.report(kitchen, playback_state=PlaybackState.IDLE, current_media=None)
+    assert power_off.done()
+    await power_off
+    assert _sent(scenario) == [("sonos_kitchen", "set_members"), ("sonos_kitchen", "power")]
+    assert _state(scenario, kitchen_id).powered is False
+    assert _state(scenario, office_id).synced_to is None
+
+
 async def test_a_new_leader_with_dsp_leads_on_where_each_speaker_applies_its_own_dsp(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
