@@ -25,6 +25,9 @@ X_CACHE: Final = "X-Cache"
 # the X-Cache answer the proxy never charges points for; any other may follow a fetch it led,
 # also a stale one, served when that fetch failed
 X_CACHE_HIT: Final = "HIT"
+# the reasons of a ProxyUnavailableError that are a failure rather than a refusal: the proxy
+# may have led the request's fetch, and charged for it, before it failed
+FAILURE_REASONS: Final = frozenset({"proxy_error", "unreachable"})
 # in the body of the proxy's own 503, which did not ask the provider and asks to try again
 NOT_SERVED_MARKER: Final = b"Not served; retry"
 

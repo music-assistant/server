@@ -6,6 +6,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
 import pytest
 
 from music_assistant.controllers.provider_proxy import controller as controller_module
@@ -162,9 +163,8 @@ async def test_share_refusal_starts_no_budget_wait(
     "answer",
     [
         HIT,
-        # the provider fails behind the proxy, or the proxy fails: the request goes directly
-        Answer(502, {"X-Cache": "MISS"}, {"message": "Bad Gateway"}),
-        Answer(504, {}, {"message": "Gateway Timeout"}),
+        # the proxy refuses the request before any fetch: it goes directly
+        Answer(400, {}, {"statusCode": 400, "message": "Bad Request"}),
         Answer(404, {}, {"statusCode": 404, "message": "Unknown provider"}),
     ],
 )
@@ -180,6 +180,38 @@ async def test_answer_without_a_fetch_gives_the_points_back(
             await rig.get_json("/api/get")
     assert await _points_left(rig) == 150
     assert "background_share_limited" not in rig.counters()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        # the provider fails behind the proxy, or the proxy fails after it was asked
+        Answer(502, {"X-Cache": "MISS"}, {"error": "Upstream request failed"}),
+        Answer(504, {}, {"message": "Gateway Timeout"}),
+    ],
+)
+@pytest.mark.usefixtures("clock")
+async def test_failed_request_keeps_the_points(registered: Rig, failure: Answer) -> None:
+    """A request that fails spends the share, also between hits that keep the breaker closed."""
+    rig = registered
+    rig.proxy.answers.extend([failure, HIT, failure, HIT])
+    with request_priority(RequestPriority.LOW):
+        for expected in (DIRECT_BODY, PROXIED_BODY, DIRECT_BODY, PROXIED_BODY):
+            assert await rig.get_json("/api/get") == expected
+    assert await _points_left(rig) == 140
+
+
+@pytest.mark.usefixtures("clock")
+async def test_request_that_times_out_keeps_the_points(
+    registered: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request the proxy does not answer in time spends the share: its fetch may have run."""
+    rig = registered
+    monkeypatch.setattr(controller_module, "PROXY_TIMEOUT", aiohttp.ClientTimeout(total=0.1))
+    rig.proxy.answers.append(Answer(delay=0.5))
+    with request_priority(RequestPriority.LOW):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert await _points_left(rig) == 145
 
 
 @pytest.mark.usefixtures("clock")

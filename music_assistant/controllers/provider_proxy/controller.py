@@ -46,6 +46,7 @@ from .constants import (
     BACKGROUND_POINTS_PER_MINUTE,
     DEFAULT_RETRY_AFTER,
     DOMAIN,
+    FAILURE_REASONS,
     NOT_SERVED_MARKER,
     NOT_SERVED_WAIT,
     PROXY_BASE_URL,
@@ -245,7 +246,8 @@ class ProviderProxyController(CoreController):
             )
             body = await self._read_and_release(AGGREGATE_ROUTE, resp)
         except ProxyUnavailableError as err:
-            self._give_back_background_points(reserved)
+            if err.reason not in FAILURE_REASONS:
+                self._give_back_background_points(reserved)
             self._counters[AGGREGATE_ROUTE.key][f"fallback_{err.reason}"] += 1
             return None
         except ProxyBudgetUsedUpError:
@@ -344,8 +346,12 @@ class ProviderProxyController(CoreController):
                 is_answer=partial(self._is_provider_answer, route),
                 method=req.method,
             )
-        except ProxyUnavailableError, ProxyBudgetUsedUpError:
+        except ProxyBudgetUsedUpError:
             self._give_back_background_points(reserved)
+            raise
+        except ProxyUnavailableError as err:
+            if err.reason not in FAILURE_REASONS:
+                self._give_back_background_points(reserved)
             raise
         if resp.headers[X_CACHE].upper() == X_CACHE_HIT:
             self._give_back_background_points(reserved)

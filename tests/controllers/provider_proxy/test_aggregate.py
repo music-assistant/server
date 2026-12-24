@@ -442,16 +442,24 @@ async def test_background_aggregate_spends_one_point_per_response(registered: Ri
 
 @pytest.mark.usefixtures("clock")
 async def test_background_aggregate_without_answer_spends_nothing(registered: Rig) -> None:
-    """A background aggregate the proxy gives no usable answer to spends none of the share."""
+    """A background aggregate the proxy refuses or answers unreadably spends none of the share."""
     rig = registered
-    rig.proxy.answers.extend(
-        [Answer(500, {}, {}), Answer(200, {}, {"version": 99}), Answer(400, {}, {})]
-    )
+    rig.proxy.answers.extend([Answer(200, {}, {"version": 99}), Answer(400, {}, {})])
     with request_priority(RequestPriority.LOW):
-        for _ in range(3):
+        for _ in range(2):
             assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
-    assert len(rig.proxy.requests) == 3
+    assert len(rig.proxy.requests) == 2
     assert (await rig.controller.get_diagnostics())["background_points_left"] == 150
+
+
+@pytest.mark.usefixtures("clock")
+async def test_background_aggregate_that_fails_keeps_its_points(registered: Rig) -> None:
+    """A background aggregate that fails spends the 12 points it took of the share."""
+    rig = registered
+    rig.proxy.answers.append(Answer(500, {}, {}))
+    with request_priority(RequestPriority.LOW):
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    assert (await rig.controller.get_diagnostics())["background_points_left"] == 138
 
 
 async def test_background_aggregate_leaves_120_points_for_other_lookups(
