@@ -1435,6 +1435,8 @@
   "provider.airplay.setup_flow.streaming_repair_offer.description": "This device is already paired for streaming. Optionally pair again to replace the stored pairing, for example after the device was reset or its password was changed. You can skip this to keep the current pairing.",
   "provider.airplay.setup_flow.streaming_repair_offer.title": "Pair again (optional)",
   "provider.airplay_receiver.config_entries.connected_players.description": "The Music Assistant players to expose via AirPlay. Every selected player is advertised as its own AirPlay receiver; audio streamed to it plays on that player. Leave empty to keep the AirPlay receiver idle.",
+  "provider.airplay_receiver.config_entries.lip_sync_correction.description": "Increase this when you AirPlay a video to this player and the sound comes after the picture. The sound then plays this many milliseconds earlier. A player that lags further behind than the maximum stays a little late. Saving a new value disconnects the device that is playing to this player.",
+  "provider.airplay_receiver.config_entries.lip_sync_correction.label": "Lip sync correction for {0} (ms)",
   "provider.airplay_receiver.config_entries.publish_name_template.description": "How each receiver shown in the AirPlay device list is named, based on the connected player's name.",
   "provider.airplay_receiver.manifest.description": "Receive AirPlay audio streams and use them as a source in Music Assistant.",
   "provider.airplay_receiver.setup_flow.players.description": "Pick the speakers you want to play to from your Apple devices. You can change this later in the AirPlay Receiver settings.",
