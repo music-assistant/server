@@ -88,6 +88,7 @@ from music_assistant.controllers.streams.audio_analysis import AudioAnalysisCont
 from music_assistant.controllers.streams.audio_processing import (
     AudioProcessingManager,
 )
+from music_assistant.controllers.streams.block_stream import BlockStream, asked_block, serve_block
 from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     CONF_BUFFER_SIZE,
@@ -308,6 +309,8 @@ class StreamsController(CoreController):
         # The live HLS streams players fetch: of queue items and the flow stream of a queue,
         # which is kept under the item it starts with
         self._live_hls_streams: KeptStreams[LiveHlsStream] = KeptStreams()
+        # The streams of radio stations that their players read in blocks
+        self._block_streams: KeptStreams[BlockStream] = KeptStreams()
         self._live_sources = LiveSources(self)
         self._item_delivery = ItemDelivery(self)
         self._queue_stream_requests = QueueStreamRequests(self)
@@ -1051,12 +1054,15 @@ class StreamsController(CoreController):
         """
         Release the files, HLS streams and live HLS streams of a queue in past sessions.
 
+        The streams its players read in blocks are released with them.
+
         :param queue_id: The queue whose files, HLS streams and live HLS streams to release.
         :param current_session_id: The session that owns playback now, if any.
         """
         self._file_streams.release(queue_id, current_session_id)
         self._hls_streams.release(queue_id, current_session_id)
         self._live_hls_streams.release(queue_id, current_session_id)
+        self._block_streams.release(queue_id, current_session_id)
 
     def release_live_source_streams(self, player_id: str) -> None:
         """
@@ -1132,6 +1138,11 @@ class StreamsController(CoreController):
                 settles=request.method == "GET",
             ):
                 return await self._serve_file(request, queue, queue_item, player, plan)
+            if (
+                queue_item.media_type == MediaType.RADIO
+                and (part := asked_block(request, player)) is not None
+            ):
+                return await self._serve_item_blocks(request, queue, queue_item, player, plan, part)
 
             resp, hold_until_played_out = await self._stream_item(
                 request, queue, queue_item, player, queue_data, plan
@@ -1768,6 +1779,7 @@ class StreamsController(CoreController):
         queue_item: QueueItem,
         player: PlayerProtocol,
         plan: _ItemStreamPlan,
+        wanted: Callable[[], bool] | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of a queue item as the player gets it, paced for its stream.
@@ -1777,6 +1789,8 @@ class StreamsController(CoreController):
         :param queue_item: The queue item, with its stream details resolved.
         :param player: The protocol that renders the stream for the player that fetches it.
         :param plan: The formats and the mixing the item is streamed with.
+        :param wanted: Reports whether the audio is still wanted, for audio that outlives the
+            request. By default the audio is wanted while the player of the request is connected.
         """
         assert queue_item.streamdetails is not None  # for type checking
         queue_id = request.match_info["queue_id"]
@@ -1805,7 +1819,7 @@ class StreamsController(CoreController):
             plan.mix_overlay,
             session_id,
             player_id,
-            _player_connected,
+            wanted or _player_connected,
         )
         # stream the audio
         pacing = pacing_profile(queue_item.media_type, queue_item.streamdetails.is_realtime)
@@ -3169,6 +3183,99 @@ class StreamsController(CoreController):
                 player.display_name,
                 root_cause(err),
             )
+
+    async def _serve_item_blocks(
+        self,
+        request: web.Request,
+        queue: PlayerQueue,
+        queue_item: QueueItem,
+        player: PlayerProtocol,
+        plan: _ItemStreamPlan,
+        part: range,
+    ) -> web.StreamResponse:
+        """
+        Answer a request for a part of a queue item from a player that reads its stream in blocks.
+
+        The stream starts with a request for its first bytes. Such a request for a stream that
+        ended, or that no longer keeps its first bytes, is another play of the item, which gets
+        a new stream.
+
+        :param request: The request of the player.
+        :param queue: The queue the item plays on.
+        :param queue_item: The queue item, with its stream details resolved.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param plan: The formats, the mixing and the headers of a new stream.
+        :param part: The bytes asked for.
+        """
+        # kept under the id the url names: the protocol that renders it can change in between
+        url_player_id = request.match_info["player_id"]
+        key = _live_item_key(request, queue_item)
+        blocks = self._block_streams.get(url_player_id, key)
+        if part.start == 0 and (blocks is None or not blocks.serves(0)):
+            if blocks is not None:
+                blocks.close()
+            session_id = request.match_info["session_id"]
+            queue_data = self.mass.player_queues.queue_data(queue.queue_id)
+            blocks = BlockStream(
+                calculate_content_length(plan.output_format, DECLARED_STREAM_LENGTH_SECONDS),
+                # a part is cut by its place in the stream, which titles framed in would shift
+                {name: value for name, value in plan.headers.items() if name != "icy-metaint"},
+                lambda: queue_data.session_id == session_id,
+                self.logger,
+            )
+            self._block_streams.add(url_player_id, key, blocks)
+            self.logger.info(
+                "%s reads the stream of %s in blocks: it gets the parts it asks for of one "
+                "stream, which declares %s bytes",
+                player.display_name,
+                queue_item.name,
+                blocks.size,
+            )
+            blocks.start(self._encode_item_blocks(blocks, request, queue, queue_item, player, plan))
+        return await serve_block(request, blocks, part, self.logger)
+
+    async def _encode_item_blocks(
+        self,
+        blocks: BlockStream,
+        request: web.Request,
+        queue: PlayerQueue,
+        queue_item: QueueItem,
+        player: PlayerProtocol,
+        plan: _ItemStreamPlan,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Encode a queue item for a player that reads it in blocks, for as long as the stream runs.
+
+        The stream holds the claim on the item while it runs.
+
+        :param blocks: The stream the player reads in blocks.
+        :param request: The request that started the stream.
+        :param queue: The queue the item plays on.
+        :param queue_item: The queue item, with its stream details resolved.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param plan: The formats and the mixing the item is streamed with.
+        """
+        session_id = request.match_info["session_id"]
+        end_claim = self.audio.claim_item(
+            queue_item, session_id, f"block stream of {player.display_name} for {queue_item.name}"
+        )
+        try:
+            encoded = self._follow_single_item_stream(
+                self._encode_item_stream(
+                    request, queue, queue_item, player, plan, wanted=blocks.wanted
+                ),
+                queue_item,
+                session_id,
+                loads_next=True,
+                faded_in=plan.fade_in_pending,
+            )
+            async with aclosing(self._count_as_output_stream(encoded)) as counted:
+                async for chunk in counted:
+                    yield chunk
+        except AudioError as err:
+            self._log_item_stream_error(queue_item, player, err)
+        finally:
+            end_claim()
 
     def _encode_live(
         self,

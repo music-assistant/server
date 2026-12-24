@@ -1,0 +1,429 @@
+"""
+Tests for the routes when a player reads a stream without a length in blocks.
+
+A Cambridge Audio NP30 reads the stream of a live source as it reads a file: it asks for
+bytes 0-127999, then for 127871-127999, then for 0-127999 again, and goes on in blocks of
+128000 bytes. Such a player gets every part it asks for of one stream. Every other request is
+answered as for any player.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.media_items import AudioFormat
+
+from music_assistant.constants import IcyMetadata
+from music_assistant.controllers.streams.block_stream import IDLE_TIMEOUT
+from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.kept_streams import KeptStreams
+from tests.common import pass_live_dsp_through
+from tests.controllers.streams.route_rig import Download
+from tests.controllers.streams.test_audio_source_route import (
+    CONSUMER_ID,
+    OWNER_ID,
+    _controller,
+    _session,
+)
+from tests.controllers.streams.test_ended_radio_request import (
+    ITEM_ID,
+    PLAYER_ID,
+    QUEUE_ID,
+    SESSION_ID,
+    _radio_controller,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
+
+pytestmark = pytest.mark.usefixtures("virtual_clock")
+
+PCM_FORMAT = AudioFormat(
+    content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=2
+)
+MP3_FORMAT = AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16, channels=2)
+# twelve hours of MP3 at 320 kbps: the length a stream without one declares
+DECLARED_SIZE = 1_728_000_000
+# audio in which every place differs from the places around it
+AUDIO = bytes(place % 251 for place in range(600_000))
+# what the Cambridge Audio NP30 asks of a stream before it plays, and the two blocks after
+NP30_REQUESTS = ("0-127999", "127871-127999", "0-127999", "128000-255999", "256000-383999")
+
+
+class _Encoder:
+    """Stands in for the encoder: it writes the audio at the pace of an MP3 stream."""
+
+    def __init__(self, *, endless: bool) -> None:
+        """
+        Initialize the encoder.
+
+        :param endless: Whether the source goes on after the audio, as a live source does.
+        """
+        self.starts = 0
+        self.closed = 0
+        self._endless = endless
+
+    async def run(self, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        """Yield the audio in chunks of a quarter of a second."""
+        self.starts += 1
+        try:
+            for start in range(0, len(AUDIO), 10_000):
+                yield AUDIO[start : start + 10_000]
+                await asyncio.sleep(0.25)
+            if self._endless:
+                await asyncio.Event().wait()
+        finally:
+            self.closed += 1
+
+
+def _live_source_rig(
+    monkeypatch: pytest.MonkeyPatch, *, endless: bool = True
+) -> tuple[Any, MagicMock, MagicMock, AudioSourceSession, _Encoder]:
+    """
+    Build a streams controller that serves a live source as MP3 to a player.
+
+    :param monkeypatch: The fixture that stands in for the encoder.
+    :param endless: Whether the source goes on after the audio of the test.
+    :return: The controller, the plugin of the source, the protocol of the player, the session
+        of the source and the encoder.
+    """
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, provider, player, _store = _controller(session)
+    player.display_name = "Renderer"
+    player.reads_streams_in_blocks = True
+    player.requires_content_length = False
+    player.live_stream_head_start.return_value = None
+    player.group_members = []
+    ctrl.audio = MagicMock()
+    ctrl.audio.select_pcm_format = AsyncMock(return_value=PCM_FORMAT)
+    ctrl.audio.get_output_format = AsyncMock(return_value=MP3_FORMAT)
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
+    encoder = _Encoder(endless=endless)
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream", encoder.run
+    )
+    return ctrl, provider, player, session, encoder
+
+
+async def _fetch_source(
+    ctrl: Any, session: AudioSourceSession, byte_range: str | None, *, wanted: int | None = None
+) -> tuple[web.StreamResponse, bytes]:
+    """
+    Let the player fetch the stream of a live source, and return the response and its body.
+
+    :param ctrl: The streams controller.
+    :param session: The session of the source.
+    :param byte_range: The value of the Range header, if the request has one.
+    :param wanted: The bytes after which the player hangs up, None for all it gets.
+    """
+    download = Download(wanted)
+    request = make_mocked_request(
+        "GET",
+        f"/source/{session.playback_session_id}/{OWNER_ID}/{CONSUMER_ID}.mp3",
+        headers={"Range": byte_range} if byte_range else None,
+        match_info={
+            "session_id": session.playback_session_id,
+            "source_player_id": OWNER_ID,
+            "player_id": CONSUMER_ID,
+            "fmt": "mp3",
+        },
+        writer=download.writer,
+        protocol=download.protocol,
+        transport=download.transport,
+    )
+    resp = await ctrl.serve_audio_source_stream(request)
+    return resp, bytes(download.body)
+
+
+def _radio_rig(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, MagicMock, _Encoder]:
+    """
+    Build a streams controller that serves a radio station as MP3 to a player.
+
+    :param monkeypatch: The fixture that stands in for the encoder.
+    :return: The controller, the protocol of the player and the encoder.
+    """
+    ctrl = _radio_controller()
+    ctrl._file_streams = KeptStreams()
+    ctrl._hls_streams = KeptStreams()
+    ctrl._live_hls_streams = KeptStreams()
+    ctrl._block_streams = KeptStreams()
+    queue_data = ctrl.mass.player_queues.queue_data.return_value
+    ctrl.mass.player_queues.queue_data_or_none.return_value = queue_data
+    player = ctrl.mass.players.get_output_protocol.return_value
+    player.reads_streams_in_blocks = True
+    encoder = _Encoder(endless=True)
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.controller.get_ffmpeg_stream", encoder.run
+    )
+    return ctrl, player, encoder
+
+
+async def _fetch_station(
+    ctrl: Any, byte_range: str | None, *, wanted: int | None = None
+) -> tuple[web.StreamResponse, bytes]:
+    """
+    Let the player fetch the stream of the radio station, and return the response and its body.
+
+    :param ctrl: The streams controller.
+    :param byte_range: The value of the Range header, if the request has one.
+    :param wanted: The bytes after which the player hangs up, None for all it gets.
+    """
+    download = Download(wanted)
+    request = make_mocked_request(
+        "GET",
+        f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.mp3",
+        # the player asks for the titles of the station in its stream
+        headers={"Icy-MetaData": "1"} | ({"Range": byte_range} if byte_range else {}),
+        match_info={
+            "session_id": SESSION_ID,
+            "queue_id": QUEUE_ID,
+            "queue_item_id": ITEM_ID,
+            "player_id": PLAYER_ID,
+            "fmt": "mp3",
+        },
+        writer=download.writer,
+        protocol=download.protocol,
+        transport=download.transport,
+    )
+    resp = await StreamsController.serve_queue_item_stream(ctrl, request)
+    return resp, bytes(download.body)
+
+
+async def _released(encoder: _Encoder) -> None:
+    """
+    Wait until the encodes of the streams that were released have ended, which takes no time.
+
+    :param encoder: The encoder of the rig.
+    """
+    loop = asyncio.get_running_loop()
+    released_at = loop.time()
+    while encoder.closed < encoder.starts:
+        await asyncio.sleep(0.1)
+    assert loop.time() - released_at < 1
+
+
+def _expected_part(byte_range: str) -> tuple[str, bytes]:
+    """
+    Return the Content-Range and the body a block of the stream is answered with.
+
+    :param byte_range: The bytes the player asks for, as `first-last`.
+    """
+    first, last = (int(end) for end in byte_range.split("-"))
+    return f"bytes {first}-{last}/{DECLARED_SIZE}", AUDIO[first : last + 1]
+
+
+async def test_a_live_source_read_in_blocks_is_one_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The requests of the NP30 are each answered with their part of one stream of the source."""
+    ctrl, provider, _player, session, encoder = _live_source_rig(monkeypatch)
+    bodies = []
+
+    for byte_range in NP30_REQUESTS:
+        content_range, part = _expected_part(byte_range)
+        # the player reads the bytes it asked for, whatever it is answered with
+        resp, body = await _fetch_source(ctrl, session, f"bytes={byte_range}", wanted=len(part))
+        assert resp.status == 206
+        assert resp.headers["Content-Range"] == content_range
+        assert resp.content_length == len(part)
+        assert resp.headers["Content-Type"] == "audio/mpeg"
+        assert body == part
+        bodies.append(body)
+
+    # the source was selected once and its encode runs on, with the stream counted as playing
+    provider.on_source_selected.assert_awaited_once()
+    provider.on_source_unselected.assert_not_awaited()
+    assert encoder.starts == 1
+    assert ctrl._active_output_streams == 1
+    assert bodies[0] + bodies[3] + bodies[4] == AUDIO[:384_000]
+    ctrl.logger.info.assert_called_once()
+    assert ctrl.logger.info.call_args.args[1:] == ("Renderer", "Spotify Connect", DECLARED_SIZE)
+    # one line for every block, with what was asked and what was sent
+    block_lines = [
+        logged.args[1:5]
+        for logged in ctrl.logger.debug.call_args_list
+        if logged.args[0].startswith("Block")
+    ]
+    path = f"/source/{session.playback_session_id}/{OWNER_ID}/{CONSUMER_ID}.mp3"
+    assert block_lines == [
+        (byte_range, path, len(body), len(body))
+        for byte_range, body in zip(NP30_REQUESTS, bodies, strict=True)
+    ]
+
+    ctrl.release_live_source_streams(OWNER_ID)
+    await _released(encoder)
+
+    provider.on_source_unselected.assert_awaited_once()
+    ctrl.mass.players.deselect_source.assert_not_awaited()
+    assert ctrl._active_output_streams == 0
+
+
+async def test_requests_that_come_while_the_source_opens_share_its_one_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that does not wait for the answer to its first request starts one stream."""
+    ctrl, provider, _player, session, encoder = _live_source_rig(monkeypatch)
+
+    async def _select(*_args: Any) -> None:
+        await asyncio.sleep(1)
+
+    provider.on_source_selected.side_effect = _select
+
+    answers = await asyncio.gather(
+        *(_fetch_source(ctrl, session, f"bytes={byte_range}") for byte_range in NP30_REQUESTS[:3])
+    )
+
+    for byte_range, (resp, body) in zip(NP30_REQUESTS, answers, strict=False):
+        assert resp.status == 206
+        assert body == _expected_part(byte_range)[1]
+    provider.on_source_selected.assert_awaited_once()
+    assert encoder.starts == 1
+    ctrl.release_live_source_streams(OWNER_ID)
+    await _released(encoder)
+
+
+async def test_a_live_source_no_longer_read_lets_its_source_go(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that stops asking for blocks releases the source, and a new play selects it."""
+    ctrl, provider, _player, session, encoder = _live_source_rig(monkeypatch)
+    await _fetch_source(ctrl, session, "bytes=0-127999")
+
+    await asyncio.sleep(IDLE_TIMEOUT + 1)
+    assert encoder.closed == 1
+
+    provider.on_source_unselected.assert_awaited_once()
+    assert ctrl._active_output_streams == 0
+    # the stream ends where the player is
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await _fetch_source(ctrl, session, "bytes=128000-255999")
+    assert refusal.value.headers["Content-Range"] == "bytes */128000"
+    assert encoder.starts == 1
+
+    resp, body = await _fetch_source(ctrl, session, "bytes=0-127999")
+
+    assert resp.status == 206
+    assert body == AUDIO[:128_000]
+    assert encoder.starts == 2
+    assert provider.on_source_selected.await_count == 2
+    ctrl.release_live_source_streams(OWNER_ID)
+    await _released(encoder)
+
+
+@pytest.mark.parametrize(
+    ("byte_range", "reads_in_blocks"),
+    [
+        (None, True),
+        # a player that continues a stream it lost, as a Cast receiver does
+        ("bytes=0-", True),
+        ("bytes=128000-", True),
+        # a player of another protocol that names both ends
+        ("bytes=0-127999", False),
+    ],
+    ids=["no_range", "open_from_the_start", "open_from_an_offset", "another_protocol"],
+)
+async def test_any_other_request_for_a_live_source_gets_a_stream_of_its_own(
+    monkeypatch: pytest.MonkeyPatch, byte_range: str | None, reads_in_blocks: bool
+) -> None:
+    """Every such request selects the source and is answered with the stream from its start."""
+    ctrl, provider, player, session, encoder = _live_source_rig(monkeypatch, endless=False)
+    player.reads_streams_in_blocks = reads_in_blocks
+
+    for _ in range(2):
+        resp, body = await _fetch_source(ctrl, session, byte_range)
+        assert resp.status == 200
+        assert "Content-Range" not in resp.headers
+        assert resp.content_length is None
+        assert body == AUDIO
+
+    assert encoder.starts == 2
+    assert provider.on_source_selected.await_count == 2
+    assert provider.on_source_unselected.await_count == 2
+    ctrl.logger.info.assert_not_called()
+
+
+async def test_a_radio_station_read_in_blocks_is_one_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The blocks a player asks for of a station are the parts of one stream of it."""
+    ctrl, player, encoder = _radio_rig(monkeypatch)
+    # titles framed into the stream would shift the place of every byte after them
+    player.icy_metadata = IcyMetadata.BASIC
+    stream_claim = MagicMock()
+    ctrl.audio.claim_item.side_effect = lambda _item, _session, why: (
+        stream_claim if why.startswith("block stream") else MagicMock()
+    )
+    bodies = []
+
+    for byte_range in NP30_REQUESTS:
+        content_range, part = _expected_part(byte_range)
+        # the player reads the bytes it asked for, whatever it is answered with
+        resp, body = await _fetch_station(ctrl, f"bytes={byte_range}", wanted=len(part))
+        assert resp.status == 206
+        assert resp.headers["Content-Range"] == content_range
+        assert resp.content_length == len(part)
+        assert resp.headers["icy-name"] == "Station"
+        assert "icy-metaint" not in resp.headers
+        assert body == part
+        bodies.append(body)
+
+    assert encoder.starts == 1
+    assert bodies[0] + bodies[3] + bodies[4] == AUDIO[:384_000]
+    # the queue heard once that the station is loaded, and no request counts as a lost stream
+    ctrl.mass.player_queues.track_loaded_in_buffer.assert_called_once()
+    ctrl.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+    ctrl.logger.info.assert_called_once()
+    assert ctrl.logger.info.call_args.args[1:] == ("Player", "Station", DECLARED_SIZE)
+    stream_claim.assert_not_called()
+
+    ctrl.release_queue_streams(QUEUE_ID, None)
+    await _released(encoder)
+
+    stream_claim.assert_called_once()
+    assert ctrl._active_output_streams == 0
+    assert not ctrl.served_to_end(QUEUE_ID, SESSION_ID, ITEM_ID)
+
+
+@pytest.mark.parametrize(
+    ("byte_range", "reads_in_blocks", "media_type"),
+    [
+        (None, True, MediaType.RADIO),
+        ("bytes=0-", True, MediaType.RADIO),
+        ("bytes=0-127999", False, MediaType.RADIO),
+        # only the stream of a station is read in blocks, no other item without a length
+        ("bytes=0-127999", True, MediaType.TRACK),
+    ],
+    ids=["no_range", "open_from_the_start", "another_protocol", "no_station"],
+)
+async def test_any_other_request_for_a_queue_item_gets_a_stream_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    byte_range: str | None,
+    reads_in_blocks: bool,
+    media_type: MediaType,
+) -> None:
+    """Every such request starts an encode and is answered with the stream from its start."""
+    ctrl, player, encoder = _radio_rig(monkeypatch)
+    player.reads_streams_in_blocks = reads_in_blocks
+    ctrl.mass.player_queues.get_item.return_value.streamdetails.media_type = media_type
+
+    for _ in range(2):
+        # a station has no end: the player hangs up after the bytes of two blocks
+        resp, body = await _fetch_station(ctrl, byte_range, wanted=256_000)
+        assert resp.status == 200
+        assert "Content-Range" not in resp.headers
+        assert resp.content_length is None
+        assert body == AUDIO[:256_000]
+
+    assert encoder.starts == encoder.closed == 2
+    ctrl.logger.info.assert_not_called()

@@ -143,6 +143,12 @@ class DLNAPlayer(PlayerProtocol):
         return self.device is not None and self.device.can_seek_rel_time
 
     @property
+    def reads_streams_in_blocks(self) -> bool:
+        """Return whether the renderer may read a stream without a length in blocks."""
+        # some renderers read every url as a file, in parts of a fixed size
+        return True
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED

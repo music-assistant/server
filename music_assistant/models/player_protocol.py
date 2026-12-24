@@ -455,6 +455,18 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def reads_streams_in_blocks(self) -> bool:
+        """
+        Return if a player of this protocol may read a stream without a length in blocks.
+
+        Such a player reads a stream as it reads a file: with Range requests that name both
+        ends of a part. For a protocol that sets this, such a request for a live source or a
+        radio station is answered with that part of one stream, which declares a length it
+        never reaches. Every other request is answered as for any player.
+        """
+        return False
+
+    @property
     def reads_wav_header(self) -> bool:
         """
         Return if the player reads the header of a WAV stream.

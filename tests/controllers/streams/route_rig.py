@@ -352,6 +352,7 @@ class SingleItemRig:
         ctrl._queue_stream_requests._requested_item_ids.return_value = set()
         ctrl._queue_stream_requests.release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
+        ctrl._block_streams = KeptStreams()
         ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
         ctrl.mass.player_queues.get.return_value = self.queue_data.queue
         ctrl.mass.player_queues.queue_data.return_value = self.queue_data
@@ -622,6 +623,7 @@ class CrossfadeQueueRig:
         ctrl._queue_stream_requests._requested_item_ids.return_value = set()
         ctrl._queue_stream_requests.release_abandoned_item_sources = AsyncMock()
         ctrl._file_streams = KeptStreams()
+        ctrl._block_streams = KeptStreams()
         ctrl.audio_processing = MagicMock()
         ctrl.get_crossfade_mode.return_value = crossfade_mode
 
@@ -923,6 +925,7 @@ def single_item_handler_stopping_early(
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
     request = MagicMock()
     request.method = "GET"
+    request.headers = {}
     request.match_info = {
         "queue_id": "queue-1",
         "player_id": "player-1",
