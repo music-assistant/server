@@ -624,17 +624,15 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             )
             if not batch:
                 break
-            release_track_ids: dict[str, str] = {}
+            synced_tracks: list[Track] = []
             async for plex_track in self._load_full_metadata(batch):
                 parsed = await self._parse_or_skip(self._parse_track, plex_track, MediaType.TRACK)
                 if parsed is not None:
-                    if syncing and (
-                        release_track_id := parsed.get_external_id(ExternalID.MB_TRACK)
-                    ):
-                        release_track_ids[parsed.item_id] = release_track_id
+                    if syncing:
+                        synced_tracks.append(parsed)
                     yield parsed
-            if release_track_ids:
-                await self._correct_stored_recording_ids(release_track_ids)
+            if synced_tracks:
+                await self.mass.music.tracks.correct_recording_ids(synced_tracks)
             offset += page_size
 
     async def get_library_audiobooks(self) -> AsyncGenerator[Audiobook]:
@@ -1433,37 +1431,6 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             if best is None or plex_track.ratingCount > best.ratingCount:
                 best_per_title[title] = plex_track
         return sorted(best_per_title.values(), key=lambda track: track.ratingCount, reverse=True)
-
-    async def _correct_stored_recording_ids(self, release_track_ids: dict[str, str]) -> None:
-        """
-        Store release track ids as such on library tracks that hold them as recording id.
-
-        Any other recording id of those tracks is kept.
-
-        :param release_track_ids: The MusicBrainz release track ids Plex reports, by item id.
-        """
-        # the sync leaves an unchanged track alone and an update only adds external ids,
-        # so neither takes a wrong recording id away
-        tracks = self.mass.music.tracks
-        stored = await tracks.get_library_items_by_external_id_batch(
-            ExternalID.MB_RECORDING, release_track_ids.values()
-        )
-        for item_id, release_track_id in release_track_ids.items():
-            if (library_track := stored.get(release_track_id)) is None or not any(
-                mapping.provider_instance == self.instance_id and mapping.item_id == item_id
-                for mapping in library_track.provider_mappings
-            ):
-                continue
-            try:
-                # read again, to keep any id added since the lookup
-                library_track = await tracks.get_library_item(library_track.item_id)
-            except MediaNotFoundError:
-                continue  # removed in the meantime
-            await tracks.set_external_ids(
-                library_track.item_id,
-                (library_track.external_ids - {(ExternalID.MB_RECORDING, release_track_id)})
-                | {(ExternalID.MB_TRACK, release_track_id)},
-            )
 
     async def _watch_library_changes(self) -> None:
         """Start a sync whenever Plex reports that the content of this library changed."""
