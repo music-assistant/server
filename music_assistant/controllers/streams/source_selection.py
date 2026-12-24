@@ -347,8 +347,13 @@ class SourceSelection:
                             continue
                         # one failing provider must not end the search on the others
                         try:
+                            # any copy will do unless a better quality is searched for
                             found = await self.mass.music.tracks.match_provider(
-                                media_item, provider, strict=True, ref_albums=ref_albums
+                                media_item,
+                                provider,
+                                strict=True,
+                                ref_albums=ref_albums,
+                                first_match_only=min_tier is None,
                             )
                         except Exception as err:  # noqa: BLE001 - one failing provider must not end the search
                             self.logger.debug(
