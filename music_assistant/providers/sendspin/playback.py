@@ -22,6 +22,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.constants import MULTI_CHANNEL_LAYOUTS, PlaybackMethod
 from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
+from music_assistant.controllers.streams.controller import plays_as_flow
 from music_assistant.helpers.audio import (
     arriving_audio_format,
     decoded_channels,
@@ -2669,7 +2670,7 @@ class SendspinPlaybackSession:
         """
         if (streamdetails := self._get_item_streamdetails(media)) is None:
             return 2
-        return self._pull_channels_for(streamdetails, self.player.flow_mode)
+        return self._pull_channels_for(streamdetails, plays_as_flow(self.player, media.media_type))
 
     def _pull_channels_for(self, streamdetails: StreamDetails, flow_mode: bool) -> int:
         """
@@ -2715,7 +2716,11 @@ class SendspinPlaybackSession:
             if offset_us < playing_offset_us or (pulled := self._item_pulls.get(offset_us)) is None:
                 continue
             wanted = self._item_pull_channels(media)
-            if wanted != pulled if self.player.flow_mode else wanted > pulled:
+            if (
+                wanted != pulled
+                if plays_as_flow(self.player, media.media_type)
+                else wanted > pulled
+            ):
                 return True
         return False
 

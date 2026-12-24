@@ -296,6 +296,50 @@ async def test_a_change_of_members_starts_the_stream_again_only_for_audio_pulled
     assert not rig.timers
 
 
+@pytest.mark.parametrize("source_channels", [2, 6])
+async def test_a_stereo_member_that_joins_a_station_on_a_continuous_player_starts_nothing(
+    monkeypatch: pytest.MonkeyPatch, source_channels: int
+) -> None:
+    """A station is pulled as an item on a continuous player too, so it plays on as an item does."""
+    case = _Case(
+        [_Item(source_channels, None)],
+        {LEADER_ID: 6},
+        {LEADER_ID: 6, MEMBER_ID: None},
+        restarts=0,
+        continuous=True,
+    )
+    rig = _RestartRig(monkeypatch, case)
+    rig.media[0].media_type = MediaType.RADIO
+    await rig.start()
+    # the pull the session keeps of the station when it opens it
+    pulled = rig.session._item_pull_channels(rig.media[0])
+    rig.session._item_pulls = {0: pulled}
+
+    await rig.change_members()
+    await rig.run_timers()
+
+    assert pulled == source_channels
+    assert rig.restarts == 0
+
+
+async def test_a_station_on_a_continuous_player_is_compared_as_an_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station that was pulled in more channels than its members take by now plays on."""
+    before: dict[str, int | None] = {LEADER_ID: None, OTHER_ID: 6}
+    case = _Case([_Item(6, 6)], before, before | {MEMBER_ID: None}, restarts=0, continuous=True)
+    rig = _RestartRig(monkeypatch, case)
+    rig.media[0].media_type = MediaType.RADIO
+    await rig.start()
+
+    await rig.change_members()
+    # the member with the layout leaves before the look is taken
+    await rig.change_members({LEADER_ID: None, MEMBER_ID: None})
+    await rig.run_timers()
+
+    assert rig.restarts == 0
+
+
 async def test_members_that_join_and_leave_in_a_moment_are_one_restart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

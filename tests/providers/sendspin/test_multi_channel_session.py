@@ -319,6 +319,31 @@ async def test_a_live_input_is_opened_in_its_own_layout_for_a_member_that_has_on
     assert rig.session._item_pulls == {}
 
 
+@pytest.mark.parametrize(
+    ("source_channels", "layouts"),
+    [(2, {LEADER_ID: 6}), (6, {LEADER_ID: 6, MEMBER_ID: None})],
+    ids=["stereo", "5.1"],
+)
+async def test_a_station_on_a_continuous_player_is_pulled_as_an_item(
+    monkeypatch: pytest.MonkeyPatch, source_channels: int, layouts: dict[str, int | None]
+) -> None:
+    """A radio station is a stream of its own on a continuous player, pulled in its own width."""
+    rig = _LayoutSession(monkeypatch, {"station": source_channels}, layouts)
+    rig.player.flow_mode = True
+    rig.media[0].media_type = MediaType.RADIO
+    pulls: list[dict[int, int]] = []
+    monkeypatch.setattr(
+        SendspinPlaybackSession,
+        "_wait_for_buffer_drain",
+        AsyncMock(side_effect=lambda: pulls.append(dict(rig.session._item_pulls))),
+    )
+
+    await asyncio.wait_for(rig.play(), timeout=20)
+
+    assert rig.pulled_channels == [source_channels]
+    assert pulls == [{0: source_channels}]
+
+
 async def test_a_member_that_joins_while_a_change_of_format_plays_out_counts_for_the_next_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
