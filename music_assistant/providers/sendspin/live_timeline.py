@@ -27,8 +27,9 @@ _REBASE_US = 1_000
 MIN_LEAD_US = 50_000
 # lead kept beyond aiosendspin's floor, so the source's jitter doesn't get the audio moved again
 _FLOOR_MARGIN_US = 20_000
-# smallest part of the latency won back at once: each win back is an audible cut
-_MIN_WIN_BACK_US = 100_000
+# lead beyond the floor at which the latency is won back: a win back is an audible cut, so a
+# lead that jitters by up to 20 ms must not have the audio moved and won back over and over
+_WIN_BACK_MARGIN_US = 40_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,11 +102,9 @@ class LiveTimeline:
             if self._end_us is None:
                 # nothing committed holds a new anchor back: take only the latency it needs
                 self.latency_us = round(short_us) + _FLOOR_MARGIN_US if short_us > 0 else 0
-            elif self.latency_us and (spare_us := -short_us - _FLOOR_MARGIN_US) >= min(
-                self.latency_us, _MIN_WIN_BACK_US
-            ):
+            elif self.latency_us and -short_us >= _WIN_BACK_MARGIN_US:
                 # the audio that now plays too late is skipped below, in one cut
-                self.latency_us -= min(self.latency_us, round(spare_us))
+                self.latency_us = 0
                 self._winning_back = True
         play_us += self.latency_us
         if self._end_us is not None:

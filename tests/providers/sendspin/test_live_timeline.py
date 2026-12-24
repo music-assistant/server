@@ -226,6 +226,43 @@ def test_lead_that_stays_short_keeps_the_latency() -> None:
 @pytest.mark.parametrize(
     ("lead_us", "latency_us"),
     [
+        pytest.param(650_000, 0, id="just_enough"),
+        # within the jitter the source's lead may have
+        pytest.param(630_000, 300_000, id="too_close_to_the_floor"),
+    ],
+)
+def test_latency_is_won_back_whole_once_the_lead_allows_it(lead_us: int, latency_us: int) -> None:
+    """The players catch up completely with a lead just over their buffer, in one cut."""
+    timeline = LiveTimeline(_RATE)
+    play = [_START_US + i * 100_000 for i in range(60)]
+
+    placements = _run(timeline, play, now_us=_leads(60, 20, 300_000, lead_us), floor_us=600_000)
+
+    assert timeline.rebases == 1
+    assert timeline.latency_us == pytest.approx(latency_us, abs=1_000)
+    skipped = [i for i, p in enumerate(placements) if p.skip_frames]
+    assert all(later - earlier == 1 for earlier, later in pairwise(skipped))
+
+
+@pytest.mark.parametrize("lead_over_floor_us", range(-20_000, 40_000, 10_000))
+def test_jittering_lead_is_not_moved_and_won_back_over_and_over(lead_over_floor_us: int) -> None:
+    """A lead that jitters by 20 ms around the players' buffer soon settles on one latency."""
+    timeline = LiveTimeline(_RATE)
+    play = [_START_US + i * 100_000 for i in range(3000)]
+    jitter = np.random.default_rng(0).uniform(-20_000, 20_000, len(play))
+    now_us = [
+        round(p - 600_000 - lead_over_floor_us - j) for p, j in zip(play, jitter, strict=True)
+    ]
+
+    _run(timeline, play, now_us=now_us, floor_us=600_000)
+
+    assert timeline.rebases <= 3
+    assert timeline.skipped_frames == 0
+
+
+@pytest.mark.parametrize(
+    ("lead_us", "latency_us"),
+    [
         pytest.param(1_200_000, 0, id="enough_lead_drops_the_old_latency"),
         pytest.param(400_000, 220_000, id="short_lead_takes_what_it_needs"),
     ],
@@ -404,9 +441,9 @@ def _pcm_player(clock: ManualClock, min_buffer_ms: int) -> tuple[PushStream, _Co
         pytest.param(1_200_000, 0, 500, 0, 0, 0, id="lead_above_the_players_buffer"),
         # the one move that gives the player its buffer, by the jitter that crossed it
         pytest.param(1_000_000, 0, 1000, 1, 10_000, 0, id="lead_below_the_players_buffer"),
-        # moved by the 200 ms its lead fell short, then won back by skipping that audio,
-        # which leaves the player no gap
-        pytest.param(300_000, 900_000, 500, 1, 0, 200, id="short_lead_that_grows"),
+        # moved by the 200 ms its lead fell short and the 5 ms the resampler holds back, then
+        # won back by skipping that audio, which leaves the player no gap
+        pytest.param(300_000, 900_000, 500, 1, 0, 204, id="short_lead_that_grows"),
     ],
 )
 async def test_player_receives_one_continuous_stream(
