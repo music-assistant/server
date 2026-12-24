@@ -656,6 +656,49 @@ async def test_position_sync_maps_to_seconds() -> None:
     assert events[0].position == 45.999
 
 
+def _position_sync(position_ms: int) -> SoloistEvent:
+    """Wrap a playing position in a decoded position_sync event."""
+    return _event(
+        "position_sync",
+        SoloistPositionSync(
+            position=SoloistPosition(position_ms=position_ms, timestamp_ms=1, speed=1.0)
+        ),
+    )
+
+
+async def test_a_position_the_engine_reports_on_its_own_is_a_correction() -> None:
+    """
+    Only a position_sync announced by a playback_changed can be a seek.
+
+    A Spotify Mix transition starts a track seconds in, reports it at 0 and corrects that
+    later without a playback_changed (support#7611); a seek in the Spotify app comes as
+    playback_changed, playback_state and position_sync.
+    """
+    backend, events = _make_backend()
+    item = SoloistEntity(uri="spotify:track:mix", entity_type="track")
+
+    for event in (
+        _event("track_changed", SoloistTrackChanged(item=item)),
+        _event("playback_state", _session_state("playing")),
+        _position_sync(0),
+        _event("playback_state", _session_state("playing")),
+        _position_sync(21800),
+        _event("playback_changed", _session_state("buffering")),
+        _event("playback_state", _session_state("buffering")),
+        _position_sync(60000),
+        _position_sync(60400),
+    ):
+        await backend._handle_event(event)
+
+    positions = [event for event in events if event.type is BackendEventType.POSITION]
+    assert [(event.position, event.correction) for event in positions] == [
+        (0, True),
+        (21.8, True),
+        (60, False),
+        (60.4, True),
+    ]
+
+
 async def test_queue_changed_maps_entries() -> None:
     """A queue_changed event maps its entries to normalized uid/uri/source/name entries."""
     backend, events = _make_backend()

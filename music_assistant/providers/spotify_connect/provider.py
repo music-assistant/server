@@ -1377,7 +1377,7 @@ class SpotifyConnectProvider(PluginProvider):
         elif event.type is BackendEventType.POSITION and event.position is not None:
             # measured against the last position or track metadata (a track that starts
             # over under the same uri, as a repeated one does, reports its metadata)
-            if not daemon.position_reported_buffering:
+            if not daemon.position_reported_buffering and not event.correction:
                 self._track_position(daemon, event.position)
             daemon.position_reported_buffering = daemon.buffering
             daemon.stream_metadata.elapsed_time = event.position
