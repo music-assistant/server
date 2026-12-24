@@ -92,6 +92,7 @@ from .backends import (
 )
 from .constants import (
     BACKEND_SOLOIST,
+    CACHE_KEY_LIKED_SONG_ORIGINALS,
     CONF_ACCOUNT_COUNTRY,
     CONF_ACCOUNT_ID,
     CONF_ACCOUNT_NAME,
@@ -458,9 +459,22 @@ class SpotifyProvider(MusicProvider):
 
     async def get_library_tracks(self) -> AsyncGenerator[Track]:
         """Retrieve library tracks from the provider."""
+        originals: dict[str, list[str]] = {}
         async for item in self._get_all_items("me/tracks"):
             if item and item["track"] and item["track"]["id"]:
+                # Spotify lists a song that is unavailable in the account's country as a
+                # playable copy under another id
+                if linked_from := item["track"].get("linked_from"):
+                    originals.setdefault(item["track"]["id"], []).append(linked_from["id"])
                 yield parse_track(item["track"], self)
+            await asyncio.sleep(0)  # yield to eventloop
+        await self.mass.cache.set(
+            CACHE_KEY_LIKED_SONG_ORIGINALS,
+            originals,
+            provider=self.instance_id,
+            expiration=86400 * 90,
+            persistent=True,
+        )
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Retrieve library podcasts from spotify."""
@@ -1104,8 +1118,15 @@ class SpotifyProvider(MusicProvider):
         uri_type = uri_type_map.get(media_type)
         if not uri_type:
             return False
-        uri = f"spotify:{uri_type}:{prov_item_id}"
-        await self._delete_data("me/library", uris=uri)
+        item_ids = [prov_item_id]
+        if media_type == MediaType.TRACK:
+            # Spotify silently ignores a removal that names only the copy of a liked song
+            originals = await self.mass.cache.get(
+                CACHE_KEY_LIKED_SONG_ORIGINALS, provider=self.instance_id, default={}
+            )
+            item_ids += originals.get(prov_item_id, [])
+        uris = ",".join(f"spotify:{uri_type}:{item_id}" for item_id in item_ids)
+        await self._delete_data("me/library", uris=uris)
         return True
 
     async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
