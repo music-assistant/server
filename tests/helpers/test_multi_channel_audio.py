@@ -41,6 +41,8 @@ from music_assistant.helpers.ffmpeg import (
 )
 from music_assistant.helpers.process import AsyncProcess
 from tests.controllers.streams.multi_channel_rig import (
+    FOLDED_7_1,
+    FOLDED_7_1_REAR,
     LEVEL,
     OTHER_TONES,
     RATE,
@@ -122,8 +124,8 @@ async def test_a_source_keeps_its_channels_or_is_folded_without_clipping(
 
     A narrower source keeps its level on its own channels, the surround pair of 5.1 on the
     side pair of 7.1. A wider one is folded at the same level in integers and in floats: in a
-    5.1 stream every channel of 7.1 plays 4.65 dB lower and each rear channel joins the
-    surround channel of its side at -7.66 dB.
+    5.1 stream the fronts, centre, LFE and side pair of 7.1 play 4.65 dB lower and each rear
+    channel joins the surround channel of its side at -7.66 dB.
     """
     output_format = _pcm_format(stream_channels, sample_type)
 
@@ -195,7 +197,7 @@ async def _converted(source: str | bytes, source_format: AudioFormat, channels: 
     ("layout", "channels"),
     [("5.1", 6), ("5.1(side)", 6), ("quad", 4), ("quad(side)", 4)],
 )
-async def test_a_surround_pair_plays_on_the_side_pair_of_7_1_whatever_its_file_names_it(
+async def test_the_last_pair_of_a_file_plays_on_the_side_pair_of_7_1_whatever_its_name(
     tmp_path: Path, layout: str, channels: int
 ) -> None:
     """A file of up to six channels plays its surround pair on the side pair of 7.1."""
@@ -219,7 +221,7 @@ async def test_a_quad_file_plays_the_same_in_7_1_from_its_5_1_buffer_as_from_its
     assert_tones(pcm, _pcm_format(8), played_in(4, 8))
 
 
-async def test_a_7_1_file_is_folded_with_its_side_pair_as_the_surround_pair(
+async def test_a_7_1_file_is_folded_to_5_1_with_its_rear_pair_joining_its_side_pair(
     tmp_path: Path,
 ) -> None:
     """In 5.1 the side pair of a 7.1 file is the surround pair, and its rear pair joins it."""
@@ -252,6 +254,49 @@ async def test_eight_channels_in_another_layout_are_folded_by_their_own_position
             {TONES[5]: half},
         ],
     )
+
+
+async def test_eight_channels_from_a_buffer_are_folded_as_7_1(tmp_path: Path) -> None:
+    """Audio that is held in eight channels is 7.1 from there on, whatever layout its file had."""
+    source_format = _write_wav(tmp_path / "file.wav", "7.1(wide)", 8)
+
+    held = await _converted(str(tmp_path / "file.wav"), source_format, 8)
+    pcm = await _converted(held, _pcm_format(8), 6)
+
+    # the only pair of the file is the rear pair of the buffer, whose side pair is silent
+    front = FOLDED_7_1
+    rear = FOLDED_7_1_REAR
+    assert_tones(
+        pcm,
+        _pcm_format(6),
+        [
+            {TONES[0]: front, TONES[6]: front},
+            {TONES[1]: front, TONES[7]: front},
+            {TONES[2]: front},
+            {TONES[3]: front},
+            {TONES[4]: rear},
+            {TONES[5]: rear},
+        ],
+    )
+
+
+@pytest.mark.parametrize(("layout", "channels"), [("4.0", 4), ("4.1", 5)])
+async def test_a_single_back_centre_plays_on_both_side_speakers_of_7_1(
+    tmp_path: Path, layout: str, channels: int
+) -> None:
+    """A back centre plays on the side pair of 7.1, from its 5.1 buffer as from its source."""
+    # FL FR FC, an LFE in 4.1, and the back centre
+    source_format = _write_wav(tmp_path / "file.wav", layout, channels)
+
+    direct = await _converted(str(tmp_path / "file.wav"), source_format, 8)
+    held = await _converted(str(tmp_path / "file.wav"), source_format, 6)
+    pulled = await _converted(held, _pcm_format(6), 8)
+
+    back_centre = {TONES[channels - 1]: LEVEL * 2**-0.5}
+    fronts = [*in_place(channels - 1), *({} for _ in range(5 - channels))]
+    expected = [*fronts, {}, {}, back_centre, back_centre]
+    assert_tones(direct, _pcm_format(8), expected)
+    assert_tones(pulled, _pcm_format(8), expected)
 
 
 @pytest.mark.parametrize("channels", [3, 4, 5, 6, 7, 8])

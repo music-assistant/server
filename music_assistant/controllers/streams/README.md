@@ -785,16 +785,24 @@ item of the stream plays in the layout, so a mixed queue never changes format:
 | Stereo | On front left and right (see stereo sources below) | The same |
 | Four channels (quad) | Its own channels, centre and LFE silent | The same, its second pair on the surround speakers, the rear pair silent too |
 | 5.1 | As it is | Its own channels, the surround pair on the surround speakers, the rear pair silent |
-| 7.1 | Folded: every channel plays 4.65 dB lower and each rear channel joins the surround channel of its side at -7.66 dB, so the sum can not clip | As it is |
+| 7.1 | Folded: its fronts, centre, LFE and side pair play 4.65 dB lower, the side pair as the surround pair, and each rear channel joins the surround channel of its side at -7.66 dB, so the sum can not clip | As it is |
 
 **The surround pair** of a source of up to six channels plays on the surround speakers of 7.1,
 the side pair `SL`/`SR`, whatever name its file gives that pair; the rear pair `BL`/`BR` exists
 in 7.1 only. FFmpeg matches channels by their names, and the pair of a 5.1 stream has the name
-of the rear pair of 7.1, so a conversion between up to six channels and 7.1 passes FFmpeg's
-`5.1(side)` layout, in both directions (`_get_channel_conform_filter()`). That is one rule for
-every place a conversion runs: a four-channel file plays the same on a 7.1 player straight from
-its source as from its 5.1 buffer. FFmpeg folds by the positions a source really has, so eight
-channels in another layout than 7.1 are folded by their own positions.
+of the rear pair of 7.1, so a conversion between up to six channels and more than six passes
+FFmpeg's `5.1(side)` layout, in both directions (`_get_channel_conform_filter()`). That is one
+rule for every place a conversion runs: a four-channel file plays the same on a 7.1 player
+straight from its source as from its 5.1 buffer. The rule goes by the channel count, so it
+holds for the less common layouts too: a single back centre (`4.0`, `4.1`) plays on both
+surround speakers, 3 dB lower on each.
+
+FFmpeg folds a file by the positions its header names: eight channels with wide fronts in
+place of a side pair keep their only pair as the surround pair of 5.1. PCM names no positions,
+so audio that is held in eight channels is 7.1 from there on. Where such audio is folded to
+5.1 (a Sendspin member with a 5.1 layout, which takes it from an eight-channel pull), the only
+pair of a file with wide fronts counts as the rear pair, and the back centre of a 6.1 file as
+a part of it: both play 3 dB lower than straight from the file.
 
 **The buffer** holds the channels of its source: one and two channels as they are, whatever the
 stream, and a wider source in stereo for a player that gets stereo when the item is prepared,

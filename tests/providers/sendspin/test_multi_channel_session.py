@@ -153,6 +153,19 @@ def _in_layout(source: np.ndarray, layout: int) -> np.ndarray:
     return played
 
 
+def _assert_in_layout(played: np.ndarray, source: np.ndarray) -> None:
+    """
+    Check that a member in a 5.1 or 7.1 layout plays a source that fits in it, see `_in_layout`.
+
+    :param played: The frames the member plays.
+    :param source: The frames of the source.
+    """
+    expected = _in_layout(source, played.shape[1])
+    np.testing.assert_allclose(played, expected, atol=1e-6)
+    # a channel the source has nothing for is silent to the last bit
+    assert not played[:, ~expected.any(axis=0)].any()
+
+
 def _source_chunk(item_id: str, index: int, channels: int) -> bytes:
     """Return a chunk of an item whose every sample tells its item, chunk and channel apart."""
     seed = sum(item_id.encode()) * 1000 + index * 10 + channels
@@ -741,9 +754,7 @@ async def test_a_layout_member_plays_each_source_channel_at_its_own_level(
     played = _frames(await _through_pipeline(session, source), layout)
 
     assert len(played) == _CHUNK_FRAMES
-    np.testing.assert_allclose(
-        played, _in_layout(_frames(source, pull_channels), layout), atol=1e-6
-    )
+    _assert_in_layout(played, _frames(source, pull_channels))
 
 
 async def test_a_7_1_source_plays_on_a_5_1_member_as_the_core_mixes_it_down() -> None:
@@ -788,8 +799,8 @@ async def test_every_member_is_sent_audio_in_its_own_channel_count(
         played = slice(index * item_frames, (index + 1) * item_frames)
         source = _frames(rig.source(item_id, channels), channels)
         if channels <= 6:
-            np.testing.assert_allclose(six[played], _in_layout(source, 6), atol=1e-6)
-        np.testing.assert_allclose(eight[played], _in_layout(source, 8), atol=1e-6)
+            _assert_in_layout(six[played], source)
+        _assert_in_layout(eight[played], source)
     # the 7.1 item on the 5.1 member, which keeps the time of every frame
     mixed_down = b"".join(
         [chunk async for chunk in resample_pcm_audio(rig.source("item-3", 8), _pcm(8), _pcm(6))]
