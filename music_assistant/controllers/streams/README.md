@@ -802,7 +802,8 @@ place of a side pair keep their only pair as the surround pair of 5.1. PCM names
 so audio that is held in eight channels is 7.1 from there on. Where such audio is folded to
 5.1 (a Sendspin member with a 5.1 layout, which takes it from an eight-channel pull), the only
 pair of a file with wide fronts counts as the rear pair, and the back centre of a 6.1 file as
-a part of it: both play 3 dB lower than straight from the file.
+a part of it: against the other channels of the file both play 3 dB lower than where the file
+itself is folded to 5.1.
 
 **The buffer** holds the channels of its source: one and two channels as they are, whatever the
 stream, and a wider source in stereo for a player that gets stereo when the item is prepared,
