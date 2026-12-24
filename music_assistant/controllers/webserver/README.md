@@ -49,9 +49,13 @@ The main orchestrator that manages:
 Handles all authentication and user management:
 
 **Database Schema:**
-- `users` - User accounts, each holding the id of a (builtin or custom) role
+- `users` - User accounts, each holding the id of a (builtin or custom) role and an optional
+  email address, which is stored stripped and lower-cased and is unique when set
 - `roles` - Custom user roles (the builtin roles are defined in code and never stored)
-- `user_auth_providers` - Links users to authentication providers (many-to-many)
+- `user_auth_providers` - Links users to the built-in sign-in and to Home Assistant accounts
+  (many-to-many)
+- `user_identities` - The identities at identity providers that sign a user in, each unique by
+  issuer and subject, with the profile the identity provider last gave for it
 - `auth_tokens` - Access tokens with expiration tracking
 - `join_codes` - Short codes (QR code or link sign-in) that are exchanged for an access token
 - `settings` - Schema version and configuration
@@ -166,7 +170,11 @@ Manages individual WebSocket connections:
 - Rate limiting implementation
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
-- Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once
+- Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
+  Each has a purpose: `login`, `link` or `test`
+- What an auth provider returns (`ExternalIdentity`) and what is stored of it (`StoredIdentity`)
+- What a sign-in test needs of an identity provider (`SignInAuthorizer`) and gives to the setup
+  flow that started it (`SignInTest`)
 - How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
 - PKCE S256 verification of client code verifiers
 
@@ -274,6 +282,63 @@ Home Assistant without an External URL. The login token never travels in a URL o
 
 A client that sends no challenge keeps the regular flow, including the External URL callback
 over Remote Access.
+
+### The User of a Sign-in at an Identity Provider
+
+An auth provider verifies who signed in and returns an `ExternalIdentity`: the issuer and subject
+of the account, with the profile the identity provider gave. `AuthProvider.resolve_user` decides
+which user that is. Its default is `AuthenticationManager.resolve_federated_user`, which takes the
+first of these that applies:
+
+1. **Linked identity**: the user that `user_identities` links the issuer and subject to is signed
+   in, and the stored profile of the identity is refreshed. The profile of the user is not
+   rewritten by a sign-in
+2. **Verified email address**: the identity is linked to the user whose email address is the one
+   the identity provider gave as verified (`email_verified`). An address that is not verified, and
+   a username, never link
+3. **New user**: when the provider creates users (`AuthProvider.provisioning`), a user is created
+   and linked. Its username is the one of the identity, else the part of the email address before
+   the `@`, else `user`; a name that is taken gets `-2` to `-9`, then a random suffix. Its role is
+   that of the first group in the role mapping of the provider that the identity is in, else the
+   default role of the provider. The email address is stored when it is verified and no other user
+   holds it. The role mapping counts when the user is created, not at later sign-ins
+4. **Refused**: any other sign-in fails with `login_no_account`
+
+What holds for every step:
+
+- A disabled user is refused (`user_account_disabled`), also when only its email address matches:
+  no second account is created for it
+- A guest and a service account are never linked and never found by their email address, and
+  neither role can be given to a new user. A guest account is shared and signs in with a join
+  code; the service account belongs to the Home Assistant integration
+- A role that does not exist (any more), or is one of those two, creates no user: the sign-in
+  fails with `login_role_unavailable` and the log names the role
+- Looking up, linking and creating run under one lock, so two sign-ins of one new identity create
+  one user
+- An identity whose user was deleted is linked again as if it were new
+
+The email address of a user is set by an administrator (`auth/user/create` and `auth/user/update`
+take `email`, which needs the `users.manage` scope). The `User` model has no email field yet, so
+the API does not return it.
+
+The Home Assistant provider overrides `resolve_user`: it keeps its links in `user_auth_providers`
+and its own rules (see the Home Assistant login flow above).
+
+**Purposes.** A redirect sign-in is started for one of three purposes, which the pending sign-in
+carries to the callback:
+
+- `login` (default) signs the user in
+- `link` adds the identity to a user that is signed in already. That user starts it with
+  `auth/authorization_url(..., purpose="link")` on its authenticated connection; a guest or service
+  account can not. The callback links the identity to the user who started it, hands out no token
+  and answers with a page that closes itself. An identity that another user holds is refused
+  (`login_identity_linked_elsewhere`). Over the remote app, `auth/exchange` completes the link
+  only on a connection of the user who started it, and answers with `{"success": true}`
+- `test` is started by a setup flow (`AuthenticationManager.start_sign_in_test`), before its
+  provider exists. The callback hands the verified identity to the flow that waits for it, or the
+  reason the sign-in failed; nobody is signed in and nothing is stored. The flow ends the test
+  (`end_sign_in_test`) whatever came of it. A test returns to an address a browser reaches the
+  server on itself, also when the flow runs over Ingress or the remote app
 
 ### Ingress Authentication (Home Assistant Add-on)
 
@@ -569,6 +634,14 @@ Sendspin server directly is bound to nothing.
 - **Signed tokens**: HS256 JWTs signed with a random per-server secret, each backed by an `auth_tokens` row so it can be revoked
 - **Password hashing**: PBKDF2-HMAC-SHA256 with user- and server-specific salts
 - **Rate limiting**: Progressive delays on failed login attempts
+- **Identity providers**: A user is found by the issuer and subject of an identity, or once by an
+  email address the identity provider verified. Trusting `email_verified` means trusting the
+  identity provider: one that lets its users set a verified address of their choice lets them
+  sign in as the user who holds that address
+- **Linking a sign-in**: A sign-in to link is bound to the user who started it, not to the browser
+  that completes it. Whoever completes it at the identity provider gets their identity linked to
+  that user, so a link URL is only for the one who started it. An identity that a user holds
+  already is never moved to another user
 - **Token expiration**: Short-lived (30 days sliding, 90 days max), guest (1 day) and long-lived (1 year) tokens supported
 
 ### Authorization
@@ -623,8 +696,12 @@ A sign-in that sends the browser elsewhere is a provider of type `auth` in
    `requires_https_callback`
 4. The provider is not registered anywhere: the authentication manager offers every loaded auth
    provider whose sign-in is available, and finds the provider of a callback from the state of
-   the sign-in. The provider returns who signed in; core decides which user that is
-   (`AuthenticationManager._get_external_identity_user`), today for a Home Assistant identity
+   the sign-in
+5. The provider returns who signed in; `resolve_user` decides which user that is. Its default
+   looks up the linked identity (see The User of a Sign-in at an Identity Provider). Override
+   `provisioning` to let it create users, and `resolve_user` only for a provider that keeps its
+   own account links, as `hass_auth` does. Such an override handles a sign-in with the purpose
+   `link` itself
 
 The built-in username/password sign-in is a `LoginProvider` in
 [helpers/auth_providers.py](helpers/auth_providers.py), registered in
