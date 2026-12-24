@@ -8,11 +8,13 @@ up when it is opened or played. ListenBrainz answers from a recorded answer.
 
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from aiohttp import ContentTypeError
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
@@ -58,6 +60,10 @@ PJ_HARVEY_MBID = "e795e03d-b5d5-4a5f-834d-162cfb308a2c"
 USER = User(user_id="user-a", username="user-a", role=UserRole.USER)
 # the owner of the private music sources
 OWNER_B = User(user_id="user-b", username="user-b", role=UserRole.USER)
+# what reading an HTML page as JSON raises
+HTML_ANSWER = ContentTypeError(
+    Mock(), (), status=200, message="Attempt to decode JSON with unexpected mimetype: text/html"
+)
 # every request a music provider or MusicBrainz could be sent for the listing
 REQUESTS = (
     "get_artist_toptracks",
@@ -290,8 +296,9 @@ async def test_artist_without_musicbrainz_id_goes_to_lastfm(mass: MusicAssistant
         (500, None, None, None, False),
         (429, None, {"X-RateLimit-Reset-In": "9"}, None, False),
         (200, None, None, TimeoutError(), False),
+        (200, None, None, HTML_ANSWER, False),
     ],
-    ids=["empty answer", "401", "server error", "rate limited", "timeout"],
+    ids=["empty answer", "401", "server error", "rate limited", "timeout", "html page"],
 )
 async def test_without_a_list_lastfm_is_asked(
     mass: MusicAssistant,
@@ -316,6 +323,25 @@ async def test_without_a_list_lastfm_is_asked(
     assert listing.complete is complete
     get.assert_called_once()
     providers[LASTFM].get_artist_toptracks.assert_awaited_once()
+
+
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+async def test_failed_source_is_logged_in_one_line(
+    mass: MusicAssistant, caplog: pytest.LogCaptureFixture, level: int
+) -> None:
+    """The warning about a source that failed says why, with the traceback only on debug level."""
+    artist = await _add_artist(mass)
+    _load_providers(mass, _source(FILES))
+    answer_listenbrainz(mass, error=HTML_ANSWER)
+
+    with caplog.at_level(level, logger=mass.music.artists.logger.name):
+        await mass.music.artists.get_library_artist_toptracks(artist.item_id)
+
+    (warning,) = [record for record in caplog.records if "Error fetching" in record.message]
+    assert warning.levelno == logging.WARNING
+    assert "ContentTypeError" in warning.message
+    assert "unexpected mimetype: text/html" in warning.message
+    assert bool(warning.exc_info) is (level == logging.DEBUG)
 
 
 async def test_a_provider_filter_leaves_listenbrainz_out(mass: MusicAssistant) -> None:

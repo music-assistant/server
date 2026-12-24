@@ -94,6 +94,7 @@ from music_assistant.helpers.uri import canonical_mapping_url
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
     MusicProvider,
+    describe_sync_error,
     provider_fetch_log_level,
 )
 from music_assistant.providers.musicbrainz.constants import (
@@ -1350,7 +1351,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         mappings, unanswered = self._provider_mappings_for_feature(
             ref_item, ProviderFeature.ARTIST_TOPALBUMS, allowed
         )
-        fetches = [
+        fetches: list[Awaitable[list[Album]]] = [
             self.get_provider_artist_topalbums(mapping.item_id, mapping.provider_instance)
             for mapping in mappings
         ]
@@ -1362,20 +1363,9 @@ class ArtistsController(MediaControllerBase[Artist]):
             if allowed is not None and prov.instance_id not in allowed:
                 continue
             fetches.append(cast("MusicDiscoveryMixin", prov).get_artist_topalbums(ref_item))
-        per_provider = await asyncio.gather(*fetches, return_exceptions=True)
-        # drop (and log) any provider that failed so one bad provider can't sink the listing
-        listings: list[list[Album]] = []
-        failed = False
-        for listing in per_provider:
-            if isinstance(listing, BaseException):
-                failed = True
-                self.logger.warning(
-                    "Error fetching top albums for artist %s from a provider",
-                    ref_item.name,
-                    exc_info=listing,
-                )
-                continue
-            listings.append(listing)
+        listings, failed = await self._gather_provider_listings(
+            ref_item, ProviderFeature.ARTIST_TOPALBUMS, fetches
+        )
         # interleave the providers' rankings by position (zip), deduplicating with the compare
         # helper (which also matches on version/duration)
         result: list[Album] = []
@@ -1931,10 +1921,11 @@ class ArtistsController(MediaControllerBase[Artist]):
             if isinstance(listing, BaseException):
                 failed = True
                 self.logger.warning(
-                    "Error fetching %s for artist %s from a provider",
+                    "Error fetching %s for artist %s from a provider: %s",
                     feature,
                     ref_item.name,
-                    exc_info=listing,
+                    describe_sync_error(listing),
+                    exc_info=listing if self.logger.isEnabledFor(logging.DEBUG) else None,
                 )
                 continue
             listings.append(listing)
