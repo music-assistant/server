@@ -71,6 +71,7 @@ class _LayoutMixHarness(_MixHarness):
                 filter_params=("volume=1.0",),
                 input_channels=LAYOUT,
                 output_channels=LAYOUT,
+                on_layout=True,
             ),
         )
         # the cache of the leader's channel is what the tests read its audio from
