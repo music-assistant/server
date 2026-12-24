@@ -11,7 +11,7 @@ from uuid import uuid4
 import numpy as np
 import pytest
 from aiosendspin.server.push_stream import MAIN_CHANNEL
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import (
@@ -156,6 +156,34 @@ class _LayoutSession:
         """Play all items to the end."""
         await self.session._run_playback(self.media[0])
 
+    def make_live_input(self) -> list[int]:
+        """
+        Let the only item be a live input, which the streams controller opens for the session.
+
+        :return: The channel counts the input gets asked in, filled as it is asked.
+        """
+        (item_id,) = self.items
+        (media,) = self.media
+        media.media_type = MediaType.AUDIO_SOURCE
+        asked: list[int] = []
+
+        async def _stream(pcm_format: AudioFormat) -> AsyncIterator[bytes]:
+            asked.append(pcm_format.channels)
+            for index in range(_CHUNKS_PER_ITEM):
+                yield _source_chunk(item_id, index, pcm_format.channels)
+
+        self.player.mass.streams.open_audio_source_stream = AsyncMock(
+            return_value=SimpleNamespace(
+                streamdetails=self.session._get_item_streamdetails(media),
+                stream=_stream,
+                aclose=AsyncMock(),
+            )
+        )
+        # a live input is no item of a queue
+        media.queue_item_id = None
+        cast("Any", self.session)._get_item_streamdetails = lambda _media: None
+        return asked
+
     @property
     def pulled_channels(self) -> list[int]:
         """Return the channel count each item was asked from the streams controller in."""
@@ -248,6 +276,47 @@ async def test_a_stereo_source_is_pulled_in_stereo_also_with_a_layout_member(
     assert rig.pulled_channels == [2]
     assert rig.sent() == rig.source("item-1", 2)
     assert all(chunk.pulled is None for chunk in rig.history)
+
+
+@pytest.mark.parametrize(
+    ("source_channels", "layouts", "continuous", "pulled"),
+    [
+        (6, {LEADER_ID: None, MEMBER_ID: 6}, False, 6),
+        (8, {LEADER_ID: None, MEMBER_ID: 8}, False, 8),
+        (8, {LEADER_ID: None, MEMBER_ID: 6}, False, 8),
+        # one source, so it keeps its layout where the items of a queue share a stereo stream
+        (6, {LEADER_ID: None, MEMBER_ID: 6}, True, 6),
+        (2, {LEADER_ID: None, MEMBER_ID: 6}, False, 2),
+        (6, {LEADER_ID: None, MEMBER_ID: None}, False, 2),
+    ],
+)
+async def test_a_live_input_is_opened_in_its_own_layout_for_a_member_that_has_one(
+    monkeypatch: pytest.MonkeyPatch,
+    source_channels: int,
+    layouts: dict[str, int | None],
+    continuous: bool,
+    pulled: int,
+) -> None:
+    """A 5.1 or 7.1 live input reaches a layout member in its own channels, stereo as its mix."""
+    rig = _LayoutSession(monkeypatch, {"input": source_channels}, layouts)
+    rig.player.flow_mode = continuous
+    asked = rig.make_live_input()
+
+    await asyncio.wait_for(rig.play(), timeout=20)
+
+    assert asked == [pulled]
+    source = rig.source("input", pulled)
+    assert rig.sent() == (source if pulled == 2 else fold_pcm_to_stereo(source, _pcm(pulled)))
+    assert rig.sent_channels() == {2}
+    if (layout := layouts[MEMBER_ID]) is not None:
+        played = _frames(rig.sent(rig.channel_of(MEMBER_ID)), layout)
+        if pulled <= layout:
+            np.testing.assert_allclose(played[:, :pulled], _frames(source, pulled), atol=1e-6)
+            assert not played[:, pulled:].any()
+        else:
+            assert played.any()
+    # no member that joins starts a live input again
+    assert rig.session._item_pulls == {}
 
 
 async def test_a_member_that_joins_while_a_change_of_format_plays_out_counts_for_the_next_item(

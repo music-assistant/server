@@ -1361,7 +1361,10 @@ class SendspinPlaybackSession:
             )
             self._pcm_format, self._sendspin_pcm_format = self._select_session_pcm_formats()
             self._pull_channels = (
-                2 if source_stream is not None else self._item_pull_channels(media)
+                # a live input is one source, so it keeps its layout in a continuous stream too
+                self._pull_channels_for(source_stream.streamdetails, flow_mode=False)
+                if source_stream is not None
+                else self._item_pull_channels(media)
             )
             self._item_pulls = {}
             self._queue_id = media.source_id
@@ -1584,7 +1587,7 @@ class SendspinPlaybackSession:
                 if source_stream is None:
                     self._item_pulls[item_offset_us] = pull_format.channels
                 audio_source = (
-                    source_stream.stream(self._pcm_format)
+                    source_stream.stream(pull_format)
                     if source_stream is not None
                     else self.player.mass.streams.get_stream(
                         item_media,
@@ -2666,6 +2669,15 @@ class SendspinPlaybackSession:
         """
         if (streamdetails := self._get_item_streamdetails(media)) is None:
             return 2
+        return self._pull_channels_for(streamdetails, self.player.flow_mode)
+
+    def _pull_channels_for(self, streamdetails: StreamDetails, flow_mode: bool) -> int:
+        """
+        Return the channel count the members of this session have a source pulled in.
+
+        :param streamdetails: The stream details of the source.
+        :param flow_mode: Whether the source is part of one continuous stream of items.
+        """
         provider = cast("SendspinProvider", self.player.provider)
         layouts = {
             self._member_layout(client.client_id)
@@ -2674,9 +2686,7 @@ class SendspinPlaybackSession:
         }
         if layouts <= {None}:
             return 2
-        return pull_channel_count(
-            layouts, self.player.flow_mode, arriving_audio_format(streamdetails).channels
-        )
+        return pull_channel_count(layouts, flow_mode, arriving_audio_format(streamdetails).channels)
 
     def _restart_due(self) -> bool:
         """
