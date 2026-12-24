@@ -254,6 +254,7 @@ async def test_release_of_an_unknown_holder_keeps_the_daemon() -> None:
     with _spawn():
         await daemon.acquire("airplay", daemon.logger)
     await daemon.release("someone else")
+    assert daemon.running
     await daemon.release("airplay")
     await daemon.release("airplay")
 
@@ -358,6 +359,15 @@ async def test_old_binary_without_nqptp_compat() -> None:
     with _spawn(help_text=b"--ptp-daemon") as process_cls:
         await daemon.acquire("airplay_receiver", daemon.logger, nqptp_compat=True)
     assert "--nqptp-compat" not in process_cls.call_args.args[0]
+
+
+async def test_failing_check_for_nqptp_compat_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """The daemon starts without nqptp compatibility, and the log says why."""
+    daemon = _daemon()
+    with _spawn() as process_cls, patch(f"{MODULE}.check_output", side_effect=TimeoutError):
+        await daemon.acquire("airplay_receiver", daemon.logger, nqptp_compat=True)
+    assert "--nqptp-compat" not in process_cls.call_args.args[0]
+    assert "Unable to check cliairplay for nqptp support: TimeoutError()" in caplog.text
 
 
 async def test_new_timeline_rate_keeps_nqptp_compatibility() -> None:

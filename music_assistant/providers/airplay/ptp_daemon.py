@@ -245,7 +245,8 @@ class PtpDaemon:
         if self._supports_compat is None:
             try:
                 _, output = await check_output(await get_cli_binary(), "--help", timeout=10)
-            except RuntimeError, OSError, TimeoutError:
+            except (RuntimeError, OSError, TimeoutError) as err:
+                self.logger.warning("Unable to check cliairplay for nqptp support: %r", err)
                 return False
             self._supports_compat = b"--nqptp-compat" in output
             if not self._supports_compat:
