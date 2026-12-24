@@ -30,13 +30,21 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
-from music_assistant_models.media_items import Album, Track
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    ItemMapping,
+    ProviderMapping,
+    Track,
+    UniqueList,
+)
 
 from music_assistant.constants import EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_EXTERNAL_IDS
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.helpers.external_ids import external_item_id, normalize_external_id
 from music_assistant.mass import MusicAssistant
@@ -1790,6 +1798,59 @@ async def test_listed_form_of_an_external_item_is_kept(music: MusicController) -
     assert await music.albums.get_listed_external_item(RECORDING_ITEM_ID) is None
     musicbrainz.get_recording_details.assert_not_awaited()
     assert _requests(spotify) == 0
+
+
+async def test_listed_form_names_no_library_artist_the_user_may_not_see(
+    music: MusicController,
+) -> None:
+    """
+    A listed form kept for one user names to another only the library artists they may see.
+
+    It is kept once, for everyone, as the user it was listed to could see it.
+    """
+    set_music_source_access(music.mass, {THEIRS: _private(OWNER), MINE: _private(MEMBER)})
+    _load(music, _track_provider(THEIRS), _track_provider(MINE))
+    seen, hidden = [
+        await music.artists.add_item_to_library(
+            Artist(
+                item_id=name,
+                provider=instance_id,
+                name=name,
+                provider_mappings={
+                    ProviderMapping(
+                        item_id=name,
+                        provider_domain=instance_id.split("_", maxsplit=1)[0],
+                        provider_instance=instance_id,
+                        in_library=True,
+                    )
+                },
+            )
+        )
+        for name, instance_id in (("Radiohead", MINE), ("PJ Harvey", THEIRS))
+    ]
+    listed = Track(
+        item_id=RECORDING_ITEM_ID,
+        provider=EXTERNAL_ID_PROVIDER,
+        name="Listed Track",
+        artists=UniqueList([ItemMapping.from_item(seen), ItemMapping.from_item(hidden)]),
+        external_ids={(ExternalID.MB_RECORDING, RECORDING_ID)},
+        provider_mappings=set(),
+    )
+    await music.tracks.store_listed_external_item(listed)
+    queue = PlayerQueuesController.__new__(PlayerQueuesController)
+    queue.mass = music.mass
+
+    with _as_user(None):
+        everything = await music.tracks.get_listed_external_item(RECORDING_ITEM_ID)
+    with _as_user(MEMBER):
+        member_form = await music.tracks.get_listed_external_item(RECORDING_ITEM_ID)
+        enqueued = await queue._item_by_uri(f"external://track/{RECORDING_ITEM_ID}")
+
+    assert everything == listed
+    assert member_form is not None
+    assert [mapping.uri for mapping in member_form.artists] == [seen.uri]
+    assert isinstance(enqueued, Track)
+    assert [mapping.uri for mapping in enqueued.artists] == [seen.uri]
 
 
 async def test_listed_form_is_only_kept_for_a_valid_external_item_id(
