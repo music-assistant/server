@@ -186,6 +186,7 @@ async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whol
             uses_http_streaming=True,
             playable_formats=[],
             playback_quirks={PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if needs_length else set(),
+            layout_channel_count=lambda: None,
         )
         await measure_step(session)
 
@@ -1506,6 +1507,7 @@ async def test_test_signal_has_a_format_the_player_takes(
         uses_http_streaming=not codec.endswith("pushed"),
         playable_formats=[SimpleNamespace(codec=ContentType.try_parse(name)) for name in playable],
         playback_quirks=set(),
+        layout_channel_count=lambda: None,
     )
     formats: list[tuple[int, str, str]] = []
 

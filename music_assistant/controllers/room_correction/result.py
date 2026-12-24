@@ -324,7 +324,7 @@ class Result(Measuring):
             await self.end_preview()
             return
         self._require_state(RESULT_STATES)
-        self._require_alone()
+        self._require_playable()
         overrides = self._overrides(options)
         self._check_choice(variant, replace(self.options, **overrides))
         await self._play(variant, overrides)
@@ -622,7 +622,7 @@ class Result(Measuring):
         """Play the selected version, or off as saved, leaving later music alone when it cannot start."""
         variant = RoomCorrectionVariant.OFF if self._opened_off else self.selected
         try:
-            self._require_alone()
+            self._require_playable()
             self._check_choice(variant, self.options)
         except ActionUnavailable:
             return

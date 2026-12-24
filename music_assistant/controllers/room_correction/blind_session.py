@@ -89,7 +89,7 @@ class BlindCompare(Result):
             design options that differ from the result's.
         """
         self._require_state(RESULT_STATES)
-        self._require_alone()
+        self._require_playable()
         if (
             not isinstance(sounds, list)
             or len(sounds) != len(LABELS)
@@ -128,7 +128,7 @@ class BlindCompare(Result):
                     stages[key] = []
                     for _ in LABELS:
                         stages[key].append(await self._blind_stage(key))
-                self._require_alone()
+                self._require_playable()
                 self._require_unchanged(asked)
                 # both play as loud as the quieter of the two would once saved
                 loudness = min(self._level_db(key) + self.level_match_gain(key) for key in keys)
@@ -220,7 +220,7 @@ class BlindCompare(Result):
         if variant is not None:
             # a preview that is refused leaves the block running
             self._require_state(RESULT_STATES)
-            self._require_alone()
+            self._require_playable()
             self._check_choice(variant, replace(self.options, **self._overrides(options)))
             self._drop_block()
         self._preview_choices += 1

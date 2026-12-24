@@ -985,9 +985,9 @@ another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
   which keeps every other speaker bit for bit and the stream at its length.
 - Room correction and the filters that exist for two channels only (balance, stereo width,
   crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
-  restarts playback. The room correction setting of such a player names the reason in
-  `unavailable_reason`, and a measurement of it is refused (see the room correction
-  controller's README).
+  restarts playback. The room correction setting of a player whose music plays in such a
+  stream names the reason in `unavailable_reason`, and a measurement or comparison of it is
+  refused (see the room correction controller's README).
 
 **Bass management** (`CONF_BASS_MANAGEMENT`, off by default, stored and looked up like the output
 channels) plays the bass of the main speakers of a 5.1 or 7.1 stream on its LFE channel, for a

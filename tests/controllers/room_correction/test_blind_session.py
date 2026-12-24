@@ -626,6 +626,38 @@ async def test_blind_block_does_not_start_on_a_grouped_player(
     assert PLAYER_ID not in mass.streams.audio._room_correction_previews
 
 
+async def test_result_measured_in_stereo_is_not_compared_once_the_output_plays_5_1(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A result left unsaved plays nothing on a 5.1 output, and is compared again on stereo."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    await controller.preview(session.session_id, PARAMETRIC)
+    await controller.preview(session.session_id, None)
+    player.fresh_start_protocol = SimpleNamespace(layout_channel_count=lambda: 6)
+
+    with pytest.raises(ActionUnavailable) as preview_refused:
+        await controller.preview(session.session_id, PARAMETRIC)
+    with pytest.raises(ActionUnavailable) as blind_refused:
+        await controller.start_blind(session.session_id, SOUNDS)
+    blind = controller.get_blind(session.session_id)
+    designed = await controller.design(session.session_id, sound=sound_setting(treble_db=-6.0))
+    ended = await controller.preview(session.session_id, None)
+    previewed_wide = PLAYER_ID in mass.streams.audio._room_correction_previews
+    player.fresh_start_protocol = None
+    stereo = await controller.preview(session.session_id, PARAMETRIC)
+    await controller.discard_session(session.session_id)
+
+    assert preview_refused.value.data == {"code": "multi_channel_output"}
+    assert blind_refused.value.data == {"code": "multi_channel_output"}
+    assert blind is None
+    assert (designed.preview, ended.preview, previewed_wide) == (None, None, False)
+    assert stereo.preview == PARAMETRIC
+    assert controller.sessions == {}
+
+
 def _pause_first_taps(
     session: RoomCorrectionSession, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[asyncio.Event, asyncio.Event]:
