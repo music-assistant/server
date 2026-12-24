@@ -243,6 +243,30 @@ least 2 seconds more than that lead: the source may stall that long, as it does 
 start of its next track, without a gap. A move of the play timeline after the start of a
 stream is logged as a warning, at most once a minute.
 
+## Live sources with play times
+
+A live source can tell when each part of its audio has to be heard (`LiveTiming` in
+`helpers/live_timing.py`): the AirPlay Receiver passes on the times of the sending device. The
+session then plays at those times, so its players are in step with the other speakers that
+device plays to. `LiveTimeline` decides where each chunk goes:
+
+- **Following the source.** The first audio is sent for its play time and the rest follows
+  without a gap. A play time more than 20 ms off (a seek, a pause, a dropout) is a break: the
+  players play a gap up to it, or the audio that repeats is skipped. Silence the server
+  inserted while the source was quiet has no play time and is left out. When the source drops
+  audio it delivered (a track skip), the players are cleared at once.
+- **Clock drift.** The clocks of the source and the server do not run at exactly the same
+  rate. `DriftResampler` makes up for that by resampling, by at most 0.05% (less than one cent
+  of pitch) and steered slowly, so nothing is cut or repeated.
+- **Delay and catching up.** A source that sends its audio with less lead than the players
+  need gets it moved later by the push stream (see [Sending ahead](#sending-ahead)). The
+  session keeps that delay, as skipping audio would only get it moved again. Once the lead is
+  40 ms more than the players need, the audio that is too late is skipped in one cut. The
+  margin keeps a lead that varies a little from causing a delay and a cut over and over.
+- **Announcements.** While one is mixed in, all audio plays in the order it came in, also
+  across a track skip, so the clip is heard whole. After it the play times count again, with
+  one gap or cut to get back to them.
+
 ## Announcements
 
 While a session plays, an announcement is mixed into its audio: the music goes down, the
@@ -326,6 +350,7 @@ clip as a stream.
 | `provider.py` | Main provider class: the Sendspin server lifecycle, its clients and their pairing |
 | `player.py` | Player implementation with playback, grouping, and metadata handling |
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
+| `live_timeline.py` | Places a live source at its play times: breaks, clock drift, and the delay when it sends too late |
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
 | `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
