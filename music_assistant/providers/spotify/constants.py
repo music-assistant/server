@@ -119,5 +119,8 @@ SCOPE = [
 # Other Constants
 LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX = "liked_songs"
 
+# Cache entry with the ids of the liked songs that Spotify lists as a copy, per copy id
+CACHE_KEY_LIKED_SONG_ORIGINALS = "liked_song_originals"
+
 # Item types requested from a playlist, so episodes come back as episode objects
 PLAYLIST_ITEM_TYPES = "track,episode"
