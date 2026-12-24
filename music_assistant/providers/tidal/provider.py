@@ -315,6 +315,17 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         async for item in self.library.get_playlists():
             yield item
 
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker that changes when the library artists, albums or tracks change.
+
+        :param media_type: The media type of the library listing.
+        """
+        if media_type == MediaType.PLAYLIST:
+            # the tracks of a playlist change while the listing stays the same
+            return None
+        return await self.library.get_sync_marker(media_type)
+
     async def library_add(self, item: MediaItemType) -> bool:
         """Add item to library."""
         return await self.library.add_item(item)
