@@ -669,12 +669,15 @@ async def test_match_providers_links_musicbrainz_providers_before_searching() ->
             search_results=[], provider_items={}, musicbrainz=musicbrainz, providers=providers
         ) as harness,
         patch.multiple(
-            harness.ctrl, link_musicbrainz_mappings=link, _match_provider=match_provider
+            harness.ctrl,
+            link_musicbrainz_mappings=link,
+            _match_provider=match_provider,
+            get_library_album_tracks=AsyncMock(return_value=[]),
         ),
     ):
         await harness.ctrl.match_providers(base)
 
-    musicbrainz.resolve_release.assert_awaited_once_with(base)
+    musicbrainz.resolve_release.assert_awaited_once_with(base, explicit=False)
     link.assert_awaited_once_with(base, [SPOTIFY_ALBUM_URL])
     assert [call.args[1].instance_id for call in match_provider.await_args_list] == ["deezer_1"]
 
@@ -725,6 +728,7 @@ async def test_match_providers_links_the_digital_edition_after_the_release() -> 
         cast("Mock", harness.ctrl.mass).provider_proxy.active = True
         await harness.ctrl.match_providers(base)
 
+    musicbrainz.resolve_release.assert_awaited_once_with(base, explicit=True)
     musicbrainz.digital_edition.assert_awaited_once_with(
         musicbrainz.resolve_release.return_value, 2, explicit=True
     )
@@ -739,9 +743,10 @@ async def test_match_providers_links_the_digital_edition_after_the_release() -> 
 
 
 async def test_match_providers_has_no_edition_step_with_the_proxy_off() -> None:
-    """With the proxy off the library tracks are not even read for an edition step."""
+    """With the proxy off only the album's own release is looked up."""
     musicbrainz = _musicbrainz_release(SPOTIFY_ALBUM_URL)
-    library_tracks = AsyncMock(return_value=[])
+    base = _library_album()
+    library_tracks = AsyncMock(return_value=[Mock(metadata=MediaItemMetadata(explicit=True))])
     with (
         _harness(
             search_results=[],
@@ -756,9 +761,9 @@ async def test_match_providers_has_no_edition_step_with_the_proxy_off() -> None:
             get_library_album_tracks=library_tracks,
         ),
     ):
-        await harness.ctrl.match_providers(_library_album())
+        await harness.ctrl.match_providers(base)
 
-    library_tracks.assert_not_awaited()
+    musicbrainz.resolve_release.assert_awaited_once_with(base, explicit=True)
     musicbrainz.digital_edition.assert_not_awaited()
 
 
