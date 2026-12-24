@@ -170,6 +170,49 @@ async def test_new_items_on_top_take_one_page() -> None:
     assert get_data.await_args_list == [call(TRACKS, limit=1, offset=0)]
 
 
+async def test_pages_read_while_the_listing_changed_are_not_reused() -> None:
+    """Held pages that were read across a change of the listing are requested again."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+
+    async def save_during_the_read(endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        page = await library.get_page(endpoint, **kwargs)
+        if kwargs == {"limit": PAGE, "offset": 0}:
+            library.add()
+        return page
+
+    get_data.side_effect = save_during_the_read
+    await _read(provider)
+    get_data.side_effect = library.get_page
+    get_data.reset_mock()
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_args_list == [
+        call(TRACKS, limit=1, offset=0),
+        call(TRACKS, limit=PAGE, offset=0),
+        call(TRACKS, limit=PAGE, offset=PAGE),
+        call(TRACKS, limit=PAGE, offset=2 * PAGE),
+    ]
+
+
+async def test_first_page_of_a_later_state_than_the_change_check_is_not_reused() -> None:
+    """A listing that changes between the change check and its first page is requested again."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    library.add()
+
+    async def remove_after_the_check(endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        page = await library.get_page(endpoint, **kwargs)
+        if kwargs == {"limit": 1, "offset": 0}:
+            del library.item_ids[80]
+        return page
+
+    get_data.side_effect = remove_after_the_check
+
+    assert await _read(provider) == await _full_read(library)
+
+
 @pytest.mark.parametrize(
     ("endpoint", "entry"),
     [

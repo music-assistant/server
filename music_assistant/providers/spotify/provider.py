@@ -2412,7 +2412,11 @@ class SpotifyProvider(MusicProvider):
             endpoint, checksum, limit=limit, offset=0, **kwargs
         )
         first_items = first_page.get("items") or []
-        if len(held_items) != min(limit, held_total) or len(first_items) != min(limit, total):
+        if (
+            first_page.get("total") != total
+            or len(held_items) != min(limit, held_total)
+            or len(first_items) != min(limit, total)
+        ):
             return
         new_count = _count_added_on_top(
             [self._library_entry_id(item) for item in first_items],
@@ -2424,9 +2428,12 @@ class SpotifyProvider(MusicProvider):
         pending = held_items[len(first_items) - new_count :]
         for offset in range(limit, total, limit):
             if offset < held_total:
-                held_page = await get_held_page(offset)
-                held_items = (held_page or {}).get("items") or []
-                if len(held_items) != min(limit, held_total - offset):
+                held_page = await get_held_page(offset) or {}
+                held_items = held_page.get("items") or []
+                # a page read after the listing changed belongs to another state of it
+                if held_page.get("total") != held_total or len(held_items) != min(
+                    limit, held_total - offset
+                ):
                     return
                 pending += held_items
             await self.mass.cache.set(
