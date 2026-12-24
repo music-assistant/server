@@ -659,6 +659,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 # A reconnect within aiosendspin's cleanup delay reuses the player, and this
                 # event fires before the new connection's roles are attached.
                 self.mass.loop.call_soon(self._refresh_player_state, client_id)
+                self.mass.loop.call_soon(self._set_format_again, client_id)
                 self.mass.loop.call_soon(self._hass_auto_pairer.on_client_connected, client_id)
                 self.mass.loop.call_soon(self._local_auto_pairer.on_client_connected, client_id)
                 self.mass.loop.call_soon(
@@ -2301,6 +2302,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if isinstance(player, SendspinBasePlayer):
             player.update_state()
         self._refresh_speaker(client_id)
+
+    def _set_format_again(self, client_id: str) -> None:
+        """Set the format of a client again whose connection came back while it is sent audio."""
+        player = self.get_protocol(client_id)
+        if isinstance(player, SendspinPlayer):
+            player.on_reconnected()
 
     def _refresh_speaker(self, client_id: str) -> None:
         """Let a multi-channel player follow a speaker of it that connected or went away."""

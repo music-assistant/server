@@ -1921,6 +1921,15 @@ class SendspinPlayer(SendspinBasePlayer):
                 abort_existing=True,
             )
 
+    def on_reconnected(self) -> None:
+        """
+        Set the format of the client again when it is sent audio.
+
+        For a client whose connection came back: it may list other formats than before.
+        """
+        if self._streaming_session() is not None:
+            self._set_preferred_format()
+
     async def follow_session_sample_rate(
         self,
         item_streamdetails: StreamDetails | None,
@@ -2910,6 +2919,10 @@ class SendspinPlayer(SendspinBasePlayer):
             pending.cancel()
 
     async def _apply_preferred_format(self) -> None:
+        """Set the client's format for the playback quality setting and the session sample rate."""
+        self._set_preferred_format()
+
+    def _set_preferred_format(self) -> None:
         """
         Set the client's format for the playback quality setting and the session sample rate.
 

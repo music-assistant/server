@@ -3474,6 +3474,15 @@ class SendspinPlaybackSession:
         """Channel resolver callback for per-player routing."""
         pipeline = self._member_pipelines.get(player_id)
         if pipeline is not None:
+            if (
+                pipeline.config.output_channels != 2
+                and (client_format := self._get_member_preferred_format(player_id)) is not None
+                and client_format.channels != pipeline.config.output_channels
+            ):
+                # a client that came back without its layout: it gets the stereo audio
+                # until the stream starts again, never its 5.1 or 7.1 audio folded down
+                # by its role
+                return MAIN_CHANNEL
             return pipeline.channel_id
         # Force a fresh config read for pending/unknown joiners so the very
         # first resolution (triggered by add_client) uses up-to-date DSP settings.
