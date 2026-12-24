@@ -36,8 +36,11 @@ from music_assistant.constants import (
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_QUEUES,
+    CONF_STEREO_SOURCES,
     CONF_VOLUME_NORMALIZATION_TRACKS,
     MULTI_CHANNEL_LAYOUTS,
+    STEREO_SOURCES_ALL_SPEAKERS,
+    STEREO_SOURCES_FRONT_SPEAKERS,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -545,17 +548,28 @@ async def test_a_change_of_members_leaves_the_stream_alone_and_the_next_start_fo
     assert_tones(*await devices.fetch_start(url), in_place(6))
 
 
-@pytest.mark.parametrize("joins", [True, False], ids=["join", "leave"])
+@pytest.mark.parametrize(
+    ("joins", "stereo_sources"),
+    [
+        (True, STEREO_SOURCES_FRONT_SPEAKERS),
+        (True, STEREO_SOURCES_ALL_SPEAKERS),
+        (False, STEREO_SOURCES_FRONT_SPEAKERS),
+    ],
+    ids=["join", "join-all-speakers", "leave"],
+)
 async def test_a_continuous_stream_keeps_its_layout_into_the_next_item(
-    devices: _Devices, tmp_path: Path, joins: bool
+    devices: _Devices, tmp_path: Path, joins: bool, stereo_sources: str
 ) -> None:
     """
     A continuous stream plays its next item in the layout it started with.
 
     :param joins: Whether a member joins a player that plays 5.1; otherwise the last member
         leaves a player that plays stereo.
+    :param stereo_sources: The stereo sources choice of the player, which a 5.1 file
+        that is folded on its way into the stream does not follow.
     """
     leader, member, _ = devices.players
+    devices.mass.config.set_protocol_value("demo_0", CONF_STEREO_SOURCES, stereo_sources)
     before, after = (6, 2) if joins else (2, 6)
     first, let_first_end = _paced_file(tmp_path / "first.flac", 12, held_back=4)
     files = [first, _tone_file(tmp_path / "second.flac", 6, 4, OTHER_TONES)]

@@ -796,7 +796,7 @@ with its look-ahead of 2048 samples (half its window, at every sample rate) padd
 trimmed off the start, so every sample keeps its position and the item keeps its length. No gain
 makes up for the upmix: next to the source it plays quieter or louder, with the content and the
 layout. A mono source is duplicated to stereo first. A source of more than two channels is never
-placed this way.
+placed this way, also where its buffer holds it folded to stereo.
 The placement is a filter of the read of an item from its buffer (`get_queue_item_stream()`),
 after the volume normalization of the item and in place of FFmpeg's own widening, which would
 run ahead of every other filter. Only there is the channel count of the item known, so a queue

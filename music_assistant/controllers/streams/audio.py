@@ -2376,7 +2376,9 @@ class StreamsAudio:
             if pcm_format.channels > 2 and (
                 stereo_source_filter := self._stereo_source_filter(
                     self.mass.player_queues.player_id_for(queue_item.queue_id),
-                    audio_buffer.pcm_format.channels,
+                    # of the source: a wider one that its buffer holds folded to
+                    # stereo is no stereo source
+                    arriving_audio_format(streamdetails).channels,
                     pcm_format.channels,
                 )
             ):
