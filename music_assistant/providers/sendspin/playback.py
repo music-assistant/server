@@ -1095,13 +1095,21 @@ class SendspinPlaybackSession:
         async def _drainer() -> None:
             await processor.drain_forever()
 
-        stale = False
+        stale = outdated_config = False
         try:
             async with self._state_lock:
+                # a member with a layout takes the audio in the channels it is pulled in, which
+                # a config read before a change of layout no longer names
+                outdated_config = (
+                    config.output_channels > 2 and config.input_channels != self._pull_channels
+                )
+                if outdated_config:
+                    self._pipeline_config_cache.pop(player_id, None)
                 # a format switch or a leave while the processor started makes it stale
                 stale = (
                     self._pcm_format != pcm_format
                     or self._pull_channels != pull_channels
+                    or outdated_config
                     or not self._is_member(player_id)
                 )
                 if not stale:
@@ -1148,7 +1156,9 @@ class SendspinPlaybackSession:
             with suppress(Exception):
                 await processor.close()
             if (
-                self._pcm_format != pcm_format or self._pull_channels != pull_channels
+                self._pcm_format != pcm_format
+                or self._pull_channels != pull_channels
+                or outdated_config
             ) and self._is_member(player_id):
                 await self._start_join_catchup(player_id)
 
