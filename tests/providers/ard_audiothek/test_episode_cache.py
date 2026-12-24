@@ -147,16 +147,32 @@ async def test_unchanged_show_is_served_from_the_cache_with_live_progress(
     provider = _provider(cached_mass, api)
     first = [ep async for ep in provider.get_podcast_episodes("show-1")]
     api.requests.clear()
-    # the user listened to part of an episode in the meantime, on another device
-    provider.remote_progress = {"asset-a": PlayHistoryEntry(False, 330.0, None)}
     provider._asset_ids = {}
+
+    def _listened_on_another_device() -> None:
+        provider.remote_progress = {"asset-a": PlayHistoryEntry(False, 330.0, None)}
+
+    provider._update_progress = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_listened_on_another_device
+    )
 
     second = [ep async for ep in provider.get_podcast_episodes("show-1")]
 
-    assert len(api.requests) == 1
+    assert [request["first"] for request in api.requests] == [1]
     assert [ep.item_id for ep in second] == [ep.item_id for ep in first] == ["b", "a"]
     assert [ep.position for ep in second] == [2, 1]
     assert {ep.item_id: ep.resume_position_ms for ep in second} == {"a": 330000, "b": 0}
+
+
+async def test_cached_listing_holds_no_audio_files(cached_mass: MusicAssistant) -> None:
+    """The cached listing of a show holds its episodes without their audio files."""
+    provider = _provider(cached_mass, _FakeApi([_episode("b", 2), _episode("a", 1)]))
+
+    _ = [ep async for ep in provider.get_podcast_episodes("show-1")]
+
+    cached = await cached_mass.cache.get("podcast_episodes.show-1", provider=provider.instance_id)
+    assert [episode["coreId"] for episode in cached] == ["b", "a"]
+    assert not any("audioList" in episode for episode in cached)
 
 
 async def test_new_episode_reads_the_pages_again(cached_mass: MusicAssistant) -> None:

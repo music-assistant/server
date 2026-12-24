@@ -904,7 +904,8 @@ class ARDAudiothek(MusicProvider):
                 result = (await session.execute(show_query))["show"]
                 show_title = result["title"]
                 episodes += [
-                    episode
+                    # the audio files are read again when an episode plays
+                    {key: value for key, value in episode.items() if key != "audioList"}
                     for episode in result["items"]["nodes"]
                     if episode["audioList"] and episode["status"] != "DEPUBLISHED"
                 ]
