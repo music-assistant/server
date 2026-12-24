@@ -279,9 +279,10 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
     # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
     # length fields don't cut the stream off.
     riff_size = data_chunk_size = 0xFFFFFFFF
-     # Temporary #7635 experiment: zero both WAV length fields for open-ended streams.
+    # Temporary #7635 experiment: zero only the data size for open-ended WAV streams.
     if data_size is None:
-        riff_size = data_chunk_size = 0
+        riff_size = 0xFFFFFFFF
+        data_chunk_size = 0
     if data_size is not None:
         # a size these fields can not hold leaves them as they are
         riff_size = min(header_size - 8 + data_size, riff_size)
