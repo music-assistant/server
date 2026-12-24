@@ -502,7 +502,7 @@ async def test_search_provider_cache_hit_avoids_provider_call() -> None:
         ("QUEEN", "queen"),
         (" Bohemian  Rhapsody ", "bohemian rhapsody"),
         ("AC/DC", "ac dc"),
-        ("İstanbul", "istanbul"),
+        ("İstanbul  Trip", "İstanbul Trip"),
     ],
 )
 async def test_provider_is_asked_for_one_spelling_of_a_term(typed: str, asked: str) -> None:
@@ -513,6 +513,18 @@ async def test_provider_is_asked_for_one_spelling_of_a_term(typed: str, asked: s
     await controller._search_provider(typed, "prov_a", [MediaType.TRACK])
 
     assert prov.search.await_args.args[0] == asked
+
+
+@pytest.mark.parametrize("typed", ["/", "''", " / ' "])
+async def test_provider_is_not_asked_for_a_term_without_text(typed: str) -> None:
+    """A term that holds nothing to search for gives no results and no provider search."""
+    prov = _make_search_provider("prov_a")
+    controller = _make_controller([prov])
+
+    result = await controller._search_provider(typed, "prov_a", [MediaType.TRACK])
+
+    assert result == SearchResults()
+    prov.search.assert_not_awaited()
 
 
 async def test_spellings_of_a_term_share_one_cache_entry() -> None:
