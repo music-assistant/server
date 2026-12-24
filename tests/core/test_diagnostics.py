@@ -163,6 +163,53 @@ if TYPE_CHECKING:
             ["Pink", "Live", "nas.example"],
             ["WebDAV error scanning <path-", ": WebDAV connection timeout: <path-"],
         ),
+        (
+            "Error scanning folder Pink Floyd/Live - 1977: no answer: retry",
+            ["Pink", "Live", "1977"],
+            ["Error scanning folder <path-", ": no answer: retry"],
+        ),
+        (
+            "Duplicate name 'Alice's songs' in folder 'Pink Floyd' - ignoring all but the first",
+            ["Alice", "songs", "Pink"],
+            ["Duplicate name '<path-", "' in folder '<path-", "' - ignoring all but the first"],
+        ),
+        (
+            "Error refreshing album Pink Floyd - Live/1977 - Extra - database is locked",
+            ["Pink", "Live", "Extra"],
+            ["Error refreshing album <path-", " - database is locked"],
+        ),
+        (
+            "Error refreshing artist Pink Floyd - database is locked",
+            ["Pink"],
+            ["Error refreshing artist <path-", " - database is locked"],
+        ),
+        (
+            "Skipping deletions for files below unavailable folder(s): Pink Floyd, Abba",
+            ["Pink", "Abba"],
+            ["below unavailable folder(s): <path-"],
+        ),
+        (
+            "Unable to scan directory /media/a: [Errno 13] Permission denied: 'Pink Floyd'",
+            ["Pink"],
+            ["Unable to scan directory /media/<path-", "[Errno 13] Permission denied: '<path-"],
+        ),
+        (
+            "Artist folder Pink Floyd can not be read: [Errno 5]",
+            ["Pink"],
+            ["Artist folder <path-", " can not be read: [Errno 5]"],
+        ),
+        (
+            "Album not found: Pink Floyd/The Wall",
+            ["Pink", "Wall"],
+            ["Album not found: <path-"],
+        ),
+        (
+            "Analysis failed for filesystem_smb--a1://track/Pink Floyd/Live: Is a directory",
+            ["Pink", "Live"],
+            ["for filesystem_smb--a1://track/<path-", ": Is a directory"],
+        ),
+        ("Item not found: https://a.example/v2/albums/1", [], ["https://a.example/v2/albums/1"]),
+        ("Album not found: 1234", [], ["Album not found: 1234"]),
         # timestamps and version numbers must survive
         ("at 12:34:56.789 version 1.2.3 happened", [], ["12:34:56.789", "1.2.3"]),
     ],
@@ -220,6 +267,21 @@ def test_sanitize_text_personal_data() -> None:
         result = sanitize_text(f"GET https://feed.example/{url} failed", personal_data)
         assert result.startswith("GET <path-")
         assert result.endswith("> failed")
+    # a query goes as a whole, also when it holds a password that is replaced on its own
+    for raw, expected in (
+        (
+            "https://a.example/x?p=hunter2&id=77 failed",
+            "https://a.example/x?<redacted-query> failed",
+        ),
+        (
+            "https://a.example/hunter2/x?id=77",
+            "https://a.example/<redacted-password>/x?<redacted-query>",
+        ),
+        ("GET /x?p=hunter2&id=77 failed", "GET /x?<redacted-query> failed"),
+        ("GET /x?hunter2&id=77 failed", "GET /x?<redacted-query> failed"),
+    ):
+        assert sanitize_text(raw, personal_data) == expected
+    assert "77" not in sanitize_text("https://feed.example/alice?p=hunter2&id=77", personal_data)
     folder = sanitize_text("cannot scan /data/tunes/Pink Floyd/The Wall: gone", personal_data)
     assert folder.startswith("cannot scan <path-")
     assert folder.endswith(": gone")

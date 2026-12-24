@@ -376,8 +376,9 @@ class DiagnosticsController(CoreController):
             if result is None:
                 return name, None
             # roundtrip through JSON to normalize (and validate) the data,
-            # then sanitize all string values in the result
-            return name, sanitize_data(json_loads(json_dumps(result)), personal_data)
+            # then sanitize all string values in the result, off-loop as a section can be large
+            data = json_loads(json_dumps(result))
+            return name, await asyncio.to_thread(sanitize_data, data, personal_data)
         except Exception as err:  # noqa: BLE001 - contributor code, a failing section must not fail the report
             return name, {"error": sanitize_text(f"{type(err).__name__}: {err}", personal_data)}
 

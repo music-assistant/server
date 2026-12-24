@@ -54,9 +54,11 @@ _RE_SITE_PACKAGES_PATH = re.compile(r"(?:[A-Za-z]:)?[^\s\"']*[/\\]site-packages[
 _RE_MASS_ROOT_PATH = re.compile(r"(?:[A-Za-z]:)?[^\s\"']*[/\\]music_assistant[/\\]")
 # URL userinfo (user:pass@host) and query strings (tokens/signatures live there)
 _RE_URL_USERINFO = re.compile(r"(\w+://)[^/\s@\"']+@")
-_RE_URL_QUERY = re.compile(r"(\w+://[^\s\"'<>]*?)\?[^\s\"'<>]*")
+# the exact values are replaced before, so a query can hold placeholders
+_QUERY = r"\?(?:[^\s\"'<>]|<redacted-[^\s<>]+>)*"
+_RE_URL_QUERY = re.compile(rf"(\w+://(?:[^\s\"'<>]|<redacted-[^\s<>]+>)*?){_QUERY}")
 # query strings on path-style (relative) request URLs, e.g. OAuth callbacks
-_RE_PATH_QUERY = re.compile(r"(?<!\w)(/[^\s\"'<>?]*)\?[^\s\"'<>]+")
+_RE_PATH_QUERY = re.compile(rf"(?<!\w)(/[^\s\"'<>?]*)(?=\?[^\s\"'>]){_QUERY}")
 # secrets: JWT's, Authorization header schemes, key=value assignments, long token blobs
 _RE_JWT = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*")
 _RE_AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic|digest)\s+[A-Za-z0-9\-._~+/=]{16,}")
@@ -111,13 +113,28 @@ _RE_MEDIA_FOLDER = re.compile(
     rf"(?:(?<=['\"])({_MEDIA_ROOTS}){_QUOTED_FOLDER_REST}|"
     rf"(?<![^\s\"'(\[=:,])({_MEDIA_ROOTS}){_FOLDER_REST})"
 )
-# the folders a scan could not read, which are relative to the root of the library or a URL
-_RE_UNREAD_FOLDERS = re.compile(
-    r"(?<= could not be read \(e\.g\. )[^\r\n]+?(?=\)?$)|"
-    r"(?<=WebDAV error scanning )[^\r\n]+?(?=: |$)|"
-    r"(?<=WebDAV connection timeout: )\S+",
+# folders that are relative to the root of a library, which only the text in front of them tells
+# apart; an absolute path, a placeholder and the template of a message are left alone
+_RELATIVE_FOLDER = r"(?![/<{%])[^\r\n]+?"
+_RE_LIBRARY_FOLDER = re.compile(
+    rf"(\b[Ss]can(?:ning)? (?:folder|directory) |WebDAV error scanning |"
+    rf"\b(?:filesystem_\w+|webdav)(?:--\w+)?://\w+/){_RELATIVE_FOLDER}(?=: |['\"]|$)|"
+    # an album is often in a folder with a dash in its name, so this one goes up to the last dash
+    rf"(\bError refreshing (?:album|artist) )(?![<{{%])[^\r\n]+(?= - )|"
+    rf"( could not be read \(e\.g\. |\bunavailable folder\(s\): |"
+    rf"\b(?:folder|path) does not exist: )"
+    rf"{_RELATIVE_FOLDER}(?=\)?$)|"
+    rf"(\bArtist folder ){_RELATIVE_FOLDER}(?= can not be read)|"
+    rf"((?:\bDuplicate name|\bin folder|\bSkipping(?: directory)?|\bFolder|\bitem|"
+    # the error itself has the bare name of the folder
+    rf"\b[Ss]can(?:ning)? directory [^\r\n]*\[Errno \d+\] [^\r\n:']+:) ')"
+    rf"{_RELATIVE_FOLDER}(?='(?:[\s,:;.]|$))|"
+    # what other sources can not find is a number or a URL
+    rf"(\b(?:Album|Artist|Podcast|Item|folder|Cloud path) not found: )"
+    rf"(?!\w+://)(?=[^\r\n]*/){_RELATIVE_FOLDER}(?=$)",
     re.MULTILINE,
 )
+_RE_WEBDAV_URL = re.compile(r"(?<=WebDAV connection timeout: )\S+")
 # network shares, as a URL or as //server/share
 _RE_SHARE = re.compile(
     r"(?i)\b((?:smb|cifs|nfs|afp|s?ftp|webdavs?)://)[^\s\"',]+|"
@@ -199,7 +216,7 @@ class PersonalData:
             folders,
             rf"(?<![\w/])(?:{{}})(?:{_QUOTED_FOLDER_REST}|{_FOLDER_REST}|(?![\w/]))"
             # the query of a URL
-            r"(?:\?[^\s\"'<>]*)?",
+            rf"(?:{_QUERY})?",
         )
 
     def redact_secrets(self, text: str) -> str:
@@ -275,7 +292,8 @@ def sanitize_text(text: str, personal_data: PersonalData | None = None) -> str:
         text = _RE_MEDIA_PATH.sub(_redact_media_path, text)
         text = _RE_RELATIVE_MEDIA_PATH.sub(_redact_media_path, text)
     text = _RE_MEDIA_FOLDER.sub(_redact_media_folder, text)
-    text = _RE_UNREAD_FOLDERS.sub(_redact_known_folder, text)
+    text = _RE_WEBDAV_URL.sub(_redact_known_folder, text)
+    text = _RE_LIBRARY_FOLDER.sub(_redact_library_folder, text)
     text = _RE_EMAIL.sub("<redacted-email>", text)
     text = _RE_MAC_ADDRESS.sub(_redact_mac, text)
     text = _RE_COMPACT_MAC_ADDRESS.sub(_redact_compact_mac, text)
@@ -495,6 +513,12 @@ def _redact_media_folder(match: re.Match[str]) -> str:
 def _redact_known_folder(match: re.Match[str]) -> str:
     """Replace a matched folder of the user with a stable placeholder."""
     return get_placeholder("path", match.group(0))
+
+
+def _redact_library_folder(match: re.Match[str]) -> str:
+    """Replace a matched folder of a library with a stable placeholder behind its lead-in."""
+    lead_in = match.group(match.lastindex or 0)
+    return lead_in + get_placeholder("path", match.group(0)[len(lead_in) :])
 
 
 def _redact_share(match: re.Match[str]) -> str:
