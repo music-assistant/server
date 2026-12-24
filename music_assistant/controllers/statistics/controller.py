@@ -8,6 +8,7 @@ from music_assistant.constants import DB_TABLE_PLAY_HISTORY
 from music_assistant.controllers.statistics.history import HistoryMixin
 from music_assistant.controllers.statistics.rankings import RankingsMixin
 from music_assistant.controllers.statistics.time_series import TimeSeriesMixin
+from music_assistant.controllers.statistics.wrap import WrapMixin
 from music_assistant.helpers.json import SerializableType
 
 if TYPE_CHECKING:
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
 
 
-class StatisticsController(RankingsMixin, HistoryMixin, TimeSeriesMixin):
+class StatisticsController(WrapMixin, RankingsMixin, HistoryMixin, TimeSeriesMixin):
     """Controller handling playlog statistics and analytics."""
 
     def __init__(self, mass: MusicAssistant) -> None:
