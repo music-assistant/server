@@ -72,37 +72,6 @@ async def test_distribute_chunk_calls_all_providers() -> None:
     p2.process_pcm_chunk.assert_awaited_once_with(session_key, b"\x00" * 1024)
 
 
-@pytest.mark.asyncio
-async def test_a_surround_chunk_is_folded_before_a_provider_sees_it() -> None:
-    """
-    A six-channel chunk reaches the provider as stereo of one third the bytes.
-
-    Four channels sit between stereo and 5.1. The provider is started with the
-    stereo format, which is what AcoustID accepts on the next start.
-    """
-    controller = _make_controller()
-    session_key = "track://provider/surround"
-    source = AudioFormat(sample_rate=48000, bit_depth=16, channels=6)
-    provider = _make_aa_provider("prov-1")
-    provider.start_analysis = AsyncMock(return_value=True)
-    provider.media_types = frozenset(MediaType)
-    controller.mass.get_provider = MagicMock(return_value=provider)  # type: ignore[method-assign]
-    streamdetails = _make_streamdetails(path="/music/surround.flac")
-    accepted = await controller._start_analysis_on_providers(
-        session_key, streamdetails, source, [provider]
-    )
-    assert accepted == {"prov-1"}
-    started = provider.start_analysis.await_args.kwargs["audio_format"]
-    assert started.channels == 2
-    controller._active_sessions[session_key] = accepted
-    wide = b"\x01\x00" * 6 * 8
-    await controller._distribute_chunk(session_key, wide)
-    folded = provider.process_pcm_chunk.await_args.args[1]
-    assert len(folded) == len(wide) // 3
-    controller._finalize_providers(session_key)
-    assert session_key not in controller._session_pcm_format
-
-
 def test_ensure_inference_runtime_configured_is_idempotent() -> None:
     """The inference runtime (torch thread caps) is configured once per controller."""
     controller = _make_controller()
@@ -535,6 +504,41 @@ async def test_background_streaming_sizes_dsd_in_wavpack_as_32_bit(
     assert captured[0].content_type == ContentType.PCM_S32LE
     assert captured[0].bit_depth == 32
     assert captured[0].pcm_sample_size == 352800 * 4 * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source_channels", "expected_channels"), [(6, 2), (2, 2), (1, 1)])
+async def test_background_streaming_measures_a_multi_channel_file_in_stereo(
+    monkeypatch: pytest.MonkeyPatch, source_channels: int, expected_channels: int
+) -> None:
+    """A multi-channel file is decoded to stereo for the providers; mono stays mono."""
+    controller = _make_controller()
+    streamdetails = _make_streamdetails(path="/music/test.flac")
+    streamdetails.audio_format = AudioFormat(
+        content_type=ContentType.FLAC,
+        sample_rate=48000,
+        bit_depth=24,
+        channels=source_channels,
+    )
+    p = _make_aa_provider("p1")
+    p.start_analysis = AsyncMock(return_value=True)
+    p.finalize = AsyncMock(return_value=None)
+    controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
+    decoded: list[AudioFormat] = []
+
+    async def _stream(
+        _streamdetails: object, pcm_format: AudioFormat, **_kwargs: object
+    ) -> AsyncGenerator[bytes]:
+        decoded.append(pcm_format)
+        yield b"\x00" * 6
+
+    controller.mass.streams.audio.get_media_stream = _stream  # type: ignore[method-assign,assignment]
+    monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR", 0.0)
+
+    await controller._run_background_streaming_for_track(streamdetails, [p])
+
+    assert p.start_analysis.await_args.kwargs["audio_format"].channels == expected_channels
+    assert decoded[0].channels == expected_channels
 
 
 def _make_streamdetails(

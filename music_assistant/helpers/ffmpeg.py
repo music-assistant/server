@@ -27,7 +27,6 @@ from music_assistant.constants import (
 from .dsp import ComplexFilter, ComplexFilterInput, get_resampler_filter
 from .json import json_loads
 from .process import AsyncProcess, check_output
-from .surround import conform_filter
 from .util import close_async_generator
 
 if TYPE_CHECKING:
@@ -1004,7 +1003,20 @@ def _get_channel_conform_filter(input_channels: int, output_channels: int) -> st
     :return: The filter to run before any caller supplied ones, or None when the
         source already carries the requested channel count.
     """
-    return conform_filter(input_channels, output_channels)
+    if input_channels > 2 and output_channels <= 2:
+        # a single channel output needs this fold too, otherwise a mono/left/right pan
+        # would only see the front channels and silently drop the center and surround.
+        # The rematrix is left to ffmpeg, which picks the correct coefficients for
+        # whatever layout the input turns out to have. A fixed pan expression, naming
+        # channels that a given layout may not even have, cannot. On its own ffmpeg
+        # scales that mix to stay clip-safe only for an integer output, so
+        # rematrix_maxval=1 asks for it and every output format gets the same level.
+        return "aresample=ochl=stereo:rematrix_maxval=1"
+    if input_channels == 1 and output_channels > 1:
+        # duplicate rather than leaving the widening to ffmpeg, whose rematrix
+        # spreads the source at 1/sqrt(2) per channel and so costs 3 dB
+        return "pan=stereo|c0=c0|c1=c0"
+    return None
 
 
 def _get_overlay_volume_filter(overlay_volume: int, output_channels: int) -> str:
