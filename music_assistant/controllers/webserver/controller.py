@@ -113,6 +113,7 @@ from .helpers.auth_middleware import (
 from .helpers.auth_providers import BuiltinLoginProvider, get_ha_user_role
 from .helpers.login_flow import (
     AuthTransport,
+    LoginFlowError,
     RedirectTarget,
     get_auth_request_context,
     get_request_origin,
@@ -1499,6 +1500,10 @@ class WebserverController(CoreController):
                 )
 
             return web.json_response({"authorization_url": started[0]})
+        except LoginFlowError as err:
+            return web.json_response(
+                {"error": str(err), "translation_key": err.translation_key}, status=503
+            )
         except RateLimited:
             return web.Response(status=429, text="Too many sign-ins are pending, try again later")
         except Exception:

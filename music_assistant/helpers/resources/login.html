@@ -200,7 +200,7 @@
         // Initiate OAuth flow
         async function initiateOAuth(providerId) {
             try {
-                let authorizeUrl = `${API_BASE}/auth/authorize?provider_id=${providerId}`;
+                let authorizeUrl = `${API_BASE}/auth/authorize?provider_id=${encodeURIComponent(providerId)}`;
 
                 // Pass return_url to authorize endpoint if present
                 if (returnUrl) {
@@ -214,7 +214,7 @@
                     // Redirect directly to OAuth provider
                     window.location.href = data.authorization_url;
                 } else {
-                    showError('Failed to initiate OAuth flow');
+                    showError(data.error || 'Failed to initiate OAuth flow');
                 }
             } catch (error) {
                 showError('Network error. Please try again.');

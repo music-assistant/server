@@ -301,6 +301,28 @@ async def test_redirect_sign_in_refuses_an_unknown_method(idp: IdentityAuthProvi
     assert not auth.pending_logins._pending
 
 
+async def test_a_sign_in_that_can_not_start_tells_why(idp: IdentityAuthProvider) -> None:
+    """What keeps a provider from starting a sign-in reaches the client, with its translation key."""
+    auth = idp.mass.webserver.auth
+    refusal = LoginFlowError("idp_unreachable", "The identity provider is not available")
+    request = make_mocked_request("GET", "/auth/authorize?provider_id=idp")
+
+    with patch.object(idp, "build_authorization_url", AsyncMock(side_effect=refusal)):
+        with pytest.raises(LoginFlowError):
+            await auth.get_authorization_url("idp")
+        result = await auth.get_auth_url("idp")
+        response = await idp.mass.webserver._handle_auth_authorize(request)
+
+    expected = {
+        "error": "The identity provider is not available",
+        "translation_key": "idp_unreachable",
+    }
+    assert result == {"authorization_url": None, **expected}
+    assert response.status == 503
+    assert json.loads(response.text or "") == expected
+    assert not auth.pending_logins._pending
+
+
 async def test_redirect_sign_in_dispatches_to_the_auth_provider(
     idp: IdentityAuthProvider,
 ) -> None:

@@ -1190,7 +1190,8 @@ class AuthenticationManager:
             code_challenge and is completed with auth/exchange.
         :return: Dictionary with authorization_url, the state of the sign-in and when it
             expires (ISO 8601), or authorization_url None plus an error when the request is
-            invalid or the provider does not support it.
+            invalid or the provider does not support it. A provider that can not start the
+            sign-in adds the translation_key of its reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
         transport, origin = get_auth_request_context()
@@ -1233,14 +1234,21 @@ class AuthenticationManager:
                     "error": "Provider does not support the remote app",
                 }
 
-        started = await self.get_authorization_url(
-            provider_id,
-            return_url,
-            transport=transport,
-            origin=origin,
-            redirect_target=cast("RedirectTarget", redirect_target),
-            code_challenge=code_challenge,
-        )
+        try:
+            started = await self.get_authorization_url(
+                provider_id,
+                return_url,
+                transport=transport,
+                origin=origin,
+                redirect_target=cast("RedirectTarget", redirect_target),
+                code_challenge=code_challenge,
+            )
+        except LoginFlowError as err:
+            return {
+                "authorization_url": None,
+                "error": str(err),
+                "translation_key": err.translation_key,
+            }
         if not started:
             return {
                 "authorization_url": None,
@@ -1275,8 +1283,8 @@ class AuthenticationManager:
         :param redirect_target: Where the browser returns to; "app" must be validated first.
         :param code_challenge: The client's (validated) PKCE S256 code challenge, if any.
         :return: The authorization URL and the started sign-in, or None when the provider
-            does not exist, needs no redirect, is not reachable or the transport offers no
-            redirect sign-in.
+            does not exist, needs no redirect or the transport offers no redirect sign-in.
+        :raises LoginFlowError: If the provider can not start the sign-in, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
         provider = self._get_auth_provider(provider_id)
@@ -1306,8 +1314,6 @@ class AuthenticationManager:
         auth_url = None
         try:
             auth_url = await provider.build_authorization_url(pending)
-        except LoginFlowError as err:
-            self.logger.debug("Sign-in with %s not started: %s", provider_id, err)
         finally:
             if not auth_url:
                 self.pending_logins.pop(pending.state)
