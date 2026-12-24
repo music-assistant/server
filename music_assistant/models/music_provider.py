@@ -1545,9 +1545,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                 and time.time() - state["full_sync_at"] < LIBRARY_FULL_SYNC_INTERVAL
             ):
                 raise NothingToSync
-        if marker is not None:
-            # the stored marker stands for the last complete run, which this run replaces
-            await self.mass.cache.delete(state_key, provider=self.instance_id)
+        # the stored marker stands for the last complete run, which this run replaces
+        await self.mass.cache.delete(state_key, provider=self.instance_id)
         sync_state = SyncRunState()
         token = SYNC_RUN_STATE.set(sync_state)
         try:

@@ -148,13 +148,23 @@ async def test_old_full_sync_runs_with_unchanged_marker() -> None:
 
 
 @pytest.mark.parametrize(
-    ("stored_marker", "user_id"),
-    [("old", None), (MARKER, "user")],
-    ids=["scheduled-run-after-a-change", "user-run-of-an-unchanged-library"],
+    ("marker", "stored_marker", "user_id"),
+    [
+        (MARKER, "old", None),
+        (MARKER, MARKER, "user"),
+        (RetriesExhausted("throttled"), MARKER, None),
+    ],
+    ids=[
+        "scheduled-run-after-a-change",
+        "user-run-of-an-unchanged-library",
+        "failed-check-of-an-unchanged-library",
+    ],
 )
-async def test_incomplete_sync_leaves_no_marker(stored_marker: str, user_id: str | None) -> None:
+async def test_incomplete_sync_leaves_no_marker(
+    marker: str | Exception, stored_marker: str, user_id: str | None
+) -> None:
     """A run that skipped an item leaves no marker at all, so the next run is not skipped."""
-    provider, cache_set = _provider(MARKER, {"marker": stored_marker, "full_sync_at": time.time()})
+    provider, cache_set = _provider(marker, {"marker": stored_marker, "full_sync_at": time.time()})
 
     async def skip_an_item(media_type: MediaType) -> None:
         # the marker of the last complete run is gone before the run reads anything
