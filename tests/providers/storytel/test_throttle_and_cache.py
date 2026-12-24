@@ -11,7 +11,12 @@ import pytest
 from aiohttp import ClientError
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import ProviderUnavailableError
-from music_assistant_models.media_items import Audiobook, Podcast, PodcastEpisode
+from music_assistant_models.media_items import (
+    Audiobook,
+    MediaItemChapter,
+    Podcast,
+    PodcastEpisode,
+)
 
 from music_assistant.controllers.cache.constants import BYPASS_CACHE
 from music_assistant.providers.storytel import Storytel
@@ -168,22 +173,38 @@ async def test_wait_asked_by_storytel_holds_back_the_next_requests() -> None:
     assert session.request.call_count == 1
 
 
+def _audiobook_api(chapters: list[MediaItemChapter]) -> MagicMock:
+    """Return an API that answers with one audiobook that has the given chapters."""
+    audiobook = Audiobook(
+        item_id="book-1", provider=PROVIDER_ID, name="Book", provider_mappings=set()
+    )
+    audiobook.metadata.chapters = chapters
+    api = MagicMock()
+    api.get_consumable_details = AsyncMock(return_value={"type": "detailedBook"})
+    api.parse_media_item = AsyncMock(return_value=audiobook)
+    return api
+
+
 async def test_audiobook_details_outlive_the_library_sync(
     provider: Storytel, cache: _FakeCache, sync_interval: int
 ) -> None:
     """Cached audiobook details are still valid when the next library sync runs."""
-    api = MagicMock()
-    api.get_consumable_details = AsyncMock(return_value={"type": "detailedBook"})
-    api.parse_media_item = AsyncMock(
-        return_value=Audiobook(
-            item_id="book-1", provider=PROVIDER_ID, name="Book", provider_mappings=set()
-        )
-    )
-    provider._api = api
+    provider._api = _audiobook_api([MediaItemChapter(position=1, name="One", start=0, end=60)])
 
     await provider.get_audiobook("book-1")
 
     assert cache.expiration(CACHE_CATEGORY_AUDIOBOOK, "book-1") > sync_interval
+
+
+async def test_audiobook_without_chapters_is_read_again_at_the_next_library_sync(
+    provider: Storytel, cache: _FakeCache, sync_interval: int
+) -> None:
+    """An audiobook that came without chapters, as after a failed request, is not kept long."""
+    provider._api = _audiobook_api([])
+
+    await provider.get_audiobook("book-1")
+
+    assert cache.expiration(CACHE_CATEGORY_AUDIOBOOK, "book-1") <= sync_interval
 
 
 async def test_podcast_episode_details_outlive_the_library_sync(

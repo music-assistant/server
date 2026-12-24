@@ -48,6 +48,7 @@ from .constants import (
     CACHE_CATEGORY_PODCAST_EPISODE,
     CACHE_CATEGORY_PODCAST_EPISODES,
     CACHE_EXPIRATION_AUDIOBOOK,
+    CACHE_EXPIRATION_AUDIOBOOK_WITHOUT_CHAPTERS,
     CACHE_EXPIRATION_PODCAST,
     CACHE_EXPIRATION_PODCAST_EPISODE,
     CACHE_EXPIRATION_PODCAST_EPISODES,
@@ -348,7 +349,11 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_AUDIOBOOK,
             data=media_item.to_dict(),
-            expiration=CACHE_EXPIRATION_AUDIOBOOK,
+            expiration=(
+                CACHE_EXPIRATION_AUDIOBOOK
+                if media_item.metadata.chapters
+                else CACHE_EXPIRATION_AUDIOBOOK_WITHOUT_CHAPTERS
+            ),
         )
         return cast("Audiobook", media_item)
 

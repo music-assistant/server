@@ -81,6 +81,8 @@ CACHE_CATEGORY_PODCAST_EPISODE = 4
 
 # CACHE EXPIRATION (seconds)
 CACHE_EXPIRATION_AUDIOBOOK = 7 * 24 * 3600
+# a failed chapter request also leaves an audiobook without chapters, so it is read again sooner
+CACHE_EXPIRATION_AUDIOBOOK_WITHOUT_CHAPTERS = 12 * 3600
 # a podcast's episode count tells the library sync about new episodes, keep it fresh
 CACHE_EXPIRATION_PODCAST = 3600
 CACHE_EXPIRATION_PODCAST_EPISODE = 7 * 24 * 3600
