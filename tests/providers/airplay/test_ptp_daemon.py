@@ -84,9 +84,9 @@ def _live_process() -> MagicMock:
     return process
 
 
-def _crash(process: MagicMock) -> None:
+def _crash(process: MagicMock, returncode: int = 1) -> None:
     """Let a process of :func:`_live_process` exit by itself."""
-    process.returncode = 1
+    process.returncode = returncode
     process.exited.set()
 
 
@@ -489,7 +489,7 @@ def test_restart_gets_a_fresh_warning_budget(caplog: pytest.LogCaptureFixture) -
 
 
 async def test_taken_nqptp_port_keeps_ptp_without_compat() -> None:
-    """With a real nqptp on the host, the daemon restarts for the sender only."""
+    """With something else on UDP 9000, the daemon restarts for the sender only."""
     daemon = _daemon()
     daemon._holders = {"airplay_receiver": _Hold(nqptp_compat=True, trace=False)}
     daemon._compat = True
@@ -505,6 +505,35 @@ async def test_taken_nqptp_port_keeps_ptp_without_compat() -> None:
     restart.assert_awaited_once_with(False)
     assert not daemon._wants_compat()
     assert "9000" in logger.warning.call_args.args[0]
+
+
+async def test_reloaded_receiver_tries_a_taken_nqptp_port_again() -> None:
+    """Freeing UDP 9000 and reloading the receiver is enough while the sender plays on."""
+    daemon = _daemon()
+    _eager_tasks(daemon)
+    taken, without_compat = _live_process(), _live_process()
+    with _spawn(taken, without_compat, _live_process()) as process_cls:
+        await daemon.acquire("airplay_receiver", daemon.logger, nqptp_compat=True)
+        await daemon.acquire("airplay", daemon.logger)
+        _crash(taken, PTP_DAEMON_EXIT_NQPTP)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # nobody tries again as long as the receiver holds the daemon
+        await daemon.acquire("other_receiver", daemon.logger, nqptp_compat=True)
+        await daemon.release("other_receiver")
+        await daemon.acquire("other_receiver", daemon.logger, nqptp_compat=True)
+        assert _process_of(daemon) is without_compat
+
+        await daemon.release("other_receiver")
+        await daemon.release("airplay_receiver")
+        await daemon.acquire("airplay_receiver", daemon.logger, nqptp_compat=True)
+
+    assert ["--nqptp-compat" in call.args[0] for call in process_cls.call_args_list] == [
+        True,
+        False,
+        True,
+    ]
+    without_compat.close.assert_awaited_once()
 
 
 async def test_crash_restarts_once_with_the_same_mode() -> None:

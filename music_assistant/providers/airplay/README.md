@@ -723,8 +723,9 @@ network namespace.
 
 A holder can ask the daemon to stand in for nqptp as well (`--nqptp-compat`), so a
 shairport-sync on the same host can receive AirPlay 2 without a second program on
-those ports. When a real nqptp already runs on the host, the daemon does without
-that part and playback to AirPlay speakers keeps its clock.
+those ports. That also takes UDP 9000. When only that port is in use, the daemon does
+without that part and playback to AirPlay speakers keeps its clock. A real nqptp on
+the host holds all three ports, so the daemon cannot bind next to it.
 
 If the daemon cannot bind, the provider logs a warning and native AirPlay 2
 streams fall back to NTP timing. Playback keeps working, but native AirPlay 2

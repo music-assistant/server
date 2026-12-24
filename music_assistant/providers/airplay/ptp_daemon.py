@@ -179,13 +179,17 @@ class PtpDaemon:
         :param holder: The name given to :meth:`acquire`.
         """
         async with self._lock:
-            if self._holders.pop(holder, None) is None or self._holders:
+            if self._holders.pop(holder, None) is None:
+                return
+            if not any(hold.nqptp_compat for hold in self._holders.values()):
+                # the next holder that needs it tries the port again
+                self._compat_blocked = False
+            if self._holders:
                 return
             if self._unsub_timeline_rate is not None:
                 self._unsub_timeline_rate()
                 self._unsub_timeline_rate = None
             await self._stop()
-            self._compat_blocked = False
 
     async def wait_ready(self, timeout: float = PTP_DAEMON_READY_TIMEOUT) -> bool:
         """
@@ -436,8 +440,9 @@ class PtpDaemon:
                 return
             self._process = None
             if self._compat and returncode == PTP_DAEMON_EXIT_NQPTP:
-                # A real nqptp holds UDP 9000: keep PTP for the sender, and let the
-                # receiver fall back to classic AirPlay.
+                # Something holds UDP 9000: keep PTP for the sender (not next to a real
+                # nqptp, which holds 319/320 too), and let the receiver fall back to
+                # classic AirPlay.
                 self._compat_blocked = True
                 self.logger.warning(
                     "UDP port 9000 is taken (is nqptp running on this host?) - "
