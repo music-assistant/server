@@ -124,6 +124,7 @@ async def test_marker_changes_when_item_added(
         _collection(resource, item_type, 3, ITEMS),
         _collection(resource, item_type, 4, added),
     )
+    assert None not in (before, after)
     assert before != after
 
 
@@ -135,14 +136,15 @@ async def test_marker_changes_when_older_item_removed(
     resource: str,
     item_type: str,
 ) -> None:
-    """Removing an item that is not the newest changes the marker through the count."""
+    """Removing an item beyond the first page changes the marker through the count."""
     before, after = await _markers(
         library_manager,
         provider_mock,
         media_type,
-        _collection(resource, item_type, 3, ITEMS),
-        _collection(resource, item_type, 2, ITEMS[:2]),
+        _collection(resource, item_type, 25, ITEMS),
+        _collection(resource, item_type, 24, ITEMS),
     )
+    assert None not in (before, after)
     assert before != after
 
 
@@ -164,6 +166,7 @@ async def test_marker_changes_when_one_removed_and_another_added(
         _collection(resource, item_type, 3, ITEMS),
         _collection(resource, item_type, 3, swapped),
     )
+    assert None not in (before, after)
     assert before != after
 
 
@@ -184,6 +187,7 @@ async def test_marker_changes_when_newest_item_added_again(
         _collection(resource, item_type, 3, ITEMS),
         _collection(resource, item_type, 3, added_again),
     )
+    assert None not in (before, after)
     assert before != after
 
 
@@ -203,6 +207,7 @@ async def test_marker_changes_with_last_modified(
         _collection(resource, item_type, 3, ITEMS, "2026-12-20T10:00:00Z"),
         _collection(resource, item_type, 3, ITEMS, "2026-12-24T09:00:00Z"),
     )
+    assert None not in (before, after)
     assert before != after
 
 
