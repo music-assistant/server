@@ -55,6 +55,13 @@ async def test_french_asks_the_skill_to_start(make_player: Any) -> None:
     alexa_api.run_custom.assert_awaited_once_with("demande à music assistant de démarrer")
 
 
+async def test_spanish_opens_the_skill(make_player: Any) -> None:
+    """In Spanish the command opens the skill, as Alexa refuses the typed request to play audio."""
+    player, alexa_api = make_player("es-ES")
+    await player.play_media(PlayerMedia(uri="x", title="t"))
+    alexa_api.run_custom.assert_awaited_once_with("abre music assistant")
+
+
 async def test_english_command_is_unchanged(make_player: Any) -> None:
     """Other languages keep their command."""
     player, alexa_api = make_player("en-US")

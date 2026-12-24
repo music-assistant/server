@@ -53,7 +53,7 @@ ALEXA_LANGUAGE_COMMANDS = {
     "play_audio_de-DE": "sag music assistant spiele audio",
     "play_audio_en-CA": "ask music assistant to play audio",
     "play_audio_en-US": "ask music assistant to play audio",
-    "play_audio_es-ES": "pídele a music assistant que reproduzca audio",
+    "play_audio_es-ES": "abre music assistant",
     "play_audio_fr-CA": "music assistant",
     "play_audio_fr-FR": "demande à music assistant de démarrer",
     "play_audio_it-IT": "chiedi a music assistant di riprodurre audio",
