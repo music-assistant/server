@@ -60,6 +60,7 @@ class IdentityProvider:
     published_keys: dict[str, Any] | None = None
     token_status: int = 200
     token_body: bytes | None = None
+    userinfo_status: int = 200
     userinfo_subject: str = "subject-1"
     userinfo_overrides: dict[str, Any] = field(default_factory=dict)
     nonce: str = NONCE
@@ -111,23 +112,25 @@ class IdentityProvider:
     async def discovery(self, request: web.Request) -> web.Response:
         """Serve the discovery document."""
         self.discovery_requests += 1
+        metadata = {
+            "issuer": self.issuer,
+            "authorization_endpoint": f"{self.issuer}authorize",
+            "token_endpoint": f"{self.issuer}token",
+            "jwks_uri": f"{self.issuer}jwks",
+            "userinfo_endpoint": f"{self.issuer}userinfo",
+            "response_types_supported": ["code"],
+            "id_token_signing_alg_values_supported": ["RS256", "HS256", "none"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": [
+                "client_secret_basic",
+                "client_secret_post",
+                "none",
+            ],
+            **self.metadata_overrides,
+        }
+        # an override of None leaves the entry out of the document
         return web.json_response(
-            {
-                "issuer": self.issuer,
-                "authorization_endpoint": f"{self.issuer}authorize",
-                "token_endpoint": f"{self.issuer}token",
-                "jwks_uri": f"{self.issuer}jwks",
-                "userinfo_endpoint": f"{self.issuer}userinfo",
-                "response_types_supported": ["code"],
-                "id_token_signing_alg_values_supported": ["RS256", "HS256", "none"],
-                "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": [
-                    "client_secret_basic",
-                    "client_secret_post",
-                    "none",
-                ],
-                **self.metadata_overrides,
-            }
+            {name: value for name, value in metadata.items() if value is not None}
         )
 
     async def keys(self, request: web.Request) -> web.Response:
@@ -175,7 +178,8 @@ class IdentityProvider:
                 "email": "listener@example.com",
                 "email_verified": True,
                 **self.userinfo_overrides,
-            }
+            },
+            status=self.userinfo_status,
         )
 
 
@@ -293,6 +297,17 @@ async def test_registered_client_authentication_methods(idp: IdentityProvider, m
     await authenticate(client)
     assert idp.token_form["client_id"] == CLIENT_ID
     assert ("client_secret" in idp.token_form) == (method == "client_secret_post")
+    assert not idp.token_authorization
+
+
+async def test_a_public_client_signs_in_where_discovery_does_not_list_it(
+    idp: IdentityProvider,
+) -> None:
+    """A provider that accepts clients without a secret does not have to say so."""
+    idp.metadata_overrides = {"token_endpoint_auth_methods_supported": ["client_secret_basic"]}
+    client = OIDCClient(idp.session, idp.issuer, CLIENT_ID, client_auth_method="none")
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert idp.token_form["client_id"] == CLIENT_ID
     assert not idp.token_authorization
 
 
@@ -421,6 +436,22 @@ async def test_unusable_discovery_documents_are_rejected(
     assert idp.token_requests == 0
 
 
+async def test_pkce_is_sent_to_a_provider_that_names_no_challenge_methods(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """Leaving the challenge methods out of discovery does not turn PKCE off."""
+    idp.metadata_overrides = {"code_challenge_methods_supported": None}
+    url = URL(
+        await client.authorization_url(
+            redirect_uri=REDIRECT_URI, state=STATE, nonce=NONCE, code_verifier=CODE_VERIFIER
+        )
+    )
+    assert url.query["code_challenge"] == pkce_challenge(CODE_VERIFIER)
+    assert url.query["code_challenge_method"] == "S256"
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert idp.token_form["code_verifier"] == CODE_VERIFIER
+
+
 async def test_discovery_and_keys_are_cached(client: OIDCClient, idp: IdentityProvider) -> None:
     """Sign-ins reuse the discovery document and key set."""
     await authenticate(client)
@@ -487,6 +518,39 @@ async def test_a_key_set_without_exactly_one_match_is_rejected(
     assert idp.keys_requests == 2
 
 
+async def test_a_key_for_another_kind_of_signature_is_not_a_candidate(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """A token without a key ID finds its key next to one that signs in another way."""
+    rsa_key = jwt.algorithms.RSAAlgorithm.to_jwk(idp.key.public_key(), as_dict=True)
+    ec_key = jwt.algorithms.ECAlgorithm.to_jwk(
+        ec.generate_private_key(ec.SECP256R1()).public_key(), as_dict=True
+    )
+    idp.published_keys = {"keys": [{**rsa_key, "kid": idp.kid}, {**ec_key, "kid": "ec-key"}]}
+    idp.id_token = sign_with(idp, idp.key, omit_kid=True)
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert idp.keys_requests == 1
+
+
+async def test_a_failed_key_refresh_keeps_the_keys_it_has(
+    client: OIDCClient, idp: IdentityProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sign-ins verify with the last key set while the provider can not serve a new one."""
+    monkeypatch.setattr("music_assistant.helpers.oidc.KEYS_TTL", 0)
+    await authenticate(client)
+    idp.published_keys = {"keys": "none"}
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert idp.keys_requests == 2
+
+
+async def test_a_first_sign_in_needs_a_key_set(client: OIDCClient, idp: IdentityProvider) -> None:
+    """Without any key set there is nothing to verify an ID token with."""
+    idp.published_keys = {"keys": "none"}
+    with pytest.raises(OIDCError, match="key set"):
+        await authenticate(client)
+
+
 async def test_userinfo_fills_in_profile_claims_the_id_token_leaves_out(
     client: OIDCClient, idp: IdentityProvider
 ) -> None:
@@ -535,8 +599,84 @@ async def test_an_unreachable_provider_raises() -> None:
     """A provider that cannot be reached is reported as a failed sign-in."""
     async with ClientSession() as session:
         client = OIDCClient(session, "https://127.0.0.1:9/issuer/", CLIENT_ID, CLIENT_SECRET)
-        with pytest.raises(OIDCError, match="could not be reached"):
+        with pytest.raises(OIDCError, match="could not be reached") as err:
             await authenticate(client)
+        assert err.value.reason is OIDCErrorReason.UNREACHABLE
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        (
+            {"token_status": 400, "token_body": b'{"error": "invalid_grant"}'},
+            OIDCErrorReason.TOKEN_EXCHANGE,
+        ),
+        (
+            {"token_body": b'{"access_token": "only-an-access-token", "token_type": "Bearer"}'},
+            OIDCErrorReason.TOKEN_EXCHANGE,
+        ),
+        ({"claim_overrides": {"aud": "another-client"}}, OIDCErrorReason.ID_TOKEN),
+        ({"published_keys": {"keys": []}}, OIDCErrorReason.ID_TOKEN),
+        ({"published_keys": {"keys": "none"}}, OIDCErrorReason.KEYS_UNAVAILABLE),
+        (
+            {"missing_claims": {"preferred_username"}, "userinfo_subject": "someone-else"},
+            OIDCErrorReason.USERINFO,
+        ),
+        (
+            {"missing_claims": {"preferred_username"}, "userinfo_status": 503},
+            OIDCErrorReason.USERINFO,
+        ),
+        (
+            {"metadata_overrides": {"token_endpoint_auth_methods_supported": ["private_key_jwt"]}},
+            OIDCErrorReason.CLIENT_AUTH_UNSUPPORTED,
+        ),
+        (
+            {"metadata_overrides": {"code_challenge_methods_supported": ["plain"]}},
+            OIDCErrorReason.NO_PKCE,
+        ),
+    ],
+    ids=[
+        "code_refused",
+        "no_id_token",
+        "id_token_for_another_client",
+        "no_matching_key",
+        "no_key_set",
+        "userinfo_of_another_subject",
+        "userinfo_refused",
+        "client_auth_not_supported",
+        "discovery_changed",
+    ],
+)
+async def test_a_failed_sign_in_tells_why(
+    client: OIDCClient, idp: IdentityProvider, changes: dict[str, Any], reason: OIDCErrorReason
+) -> None:
+    """
+    Every way a sign-in can fail has a reason to explain it with.
+
+    :param changes: What the identity provider does differently.
+    :param reason: The expected reason.
+    """
+    for name, value in changes.items():
+        setattr(idp, name, value)
+    with pytest.raises(OIDCError) as err:
+        await authenticate(client)
+    assert err.value.reason is reason
+
+
+async def test_a_refusal_carries_the_error_the_provider_gave(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """What the provider refused the code with is in the message, on one line."""
+    idp.token_status = 400
+    idp.token_body = json_dumps(
+        {"error": "invalid_client", "error_description": "Unknown client\nor secret"}
+    ).encode()
+    with pytest.raises(OIDCError) as err:
+        await authenticate(client)
+    message = str(err.value)
+    assert "HTTP 400: 'invalid_client'" in message
+    assert "Unknown client" in message
+    assert "\n" not in message
 
 
 @pytest.mark.parametrize(
@@ -678,9 +818,9 @@ async def test_discover_needs_a_provider_with_readable_keys(idp: IdentityProvide
         (["client_secret_post", "none"], True, "client_secret_post"),
         (["private_key_jwt"], True, None),
         (["client_secret_basic", "none"], False, "none"),
-        (["client_secret_basic"], False, None),
+        (["client_secret_basic"], False, "none"),
         (None, True, "client_secret_basic"),
-        (None, False, None),
+        (None, False, "none"),
     ],
 )
 def test_select_client_auth_method(
@@ -725,5 +865,6 @@ async def test_check_response_issuer(
     if accepted:
         await client.check_response_issuer(issuer)
         return
-    with pytest.raises(OIDCError, match="issuer"):
+    with pytest.raises(OIDCError, match="issuer") as err:
         await client.check_response_issuer(issuer)
+    assert err.value.reason is OIDCErrorReason.RESPONSE_ISSUER

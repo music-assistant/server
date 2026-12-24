@@ -42,14 +42,16 @@ USERINFO_PROFILE_CLAIMS: Final[dict[str, type | tuple[type, ...]]] = {
 METADATA_TTL: Final = 3600
 KEYS_TTL: Final = 3600
 FORCED_KEYS_REFRESH_INTERVAL: Final = 30
+KEYS_RETRY_INTERVAL: Final = 30
 CLOCK_LEEWAY: Final = 30
 REQUEST_TIMEOUT: Final = 15
 MAX_RESPONSE_SIZE: Final = 1024 * 1024
+MAX_ERROR_TEXT_LENGTH: Final = 200
 SCOPE_TOKEN_RE: Final = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
 
 
 class OIDCErrorReason(StrEnum):
-    """Why an OpenID Connect provider can not be used, to explain it to the user."""
+    """Why a provider can not be used or a sign-in failed, to explain it to the user."""
 
     UNREACHABLE = "unreachable"
     INVALID_DOCUMENT = "invalid_document"
@@ -59,17 +61,22 @@ class OIDCErrorReason(StrEnum):
     NO_PKCE = "no_pkce"
     NO_SIGNING_ALGORITHM = "no_signing_algorithm"
     KEYS_UNAVAILABLE = "keys_unavailable"
+    CLIENT_AUTH_UNSUPPORTED = "client_auth_unsupported"
+    RESPONSE_ISSUER = "response_issuer"
+    TOKEN_EXCHANGE = "token_exchange"  # noqa: S105 - a reason, not a secret
+    ID_TOKEN = "id_token"  # noqa: S105 - a reason, not a secret
+    USERINFO = "userinfo"
 
 
 class OIDCError(Exception):
     """Signing in with the OpenID Connect provider failed."""
 
-    def __init__(self, message: str, reason: OIDCErrorReason | None = None) -> None:
+    def __init__(self, message: str, reason: OIDCErrorReason) -> None:
         """
         Initialize the error.
 
         :param message: What went wrong, for the log.
-        :param reason: Why the provider can not be used, None when a single sign-in failed.
+        :param reason: Why the provider can not be used or the sign-in failed.
         """
         super().__init__(message)
         self.reason = reason
@@ -139,9 +146,10 @@ def select_client_auth_method(metadata: dict[str, Any], *, has_secret: bool) -> 
     :param metadata: The discovery document of the provider.
     :param has_secret: Whether the client has a client secret.
     """
-    supported = _get_client_auth_methods(metadata)
     candidates = ("client_secret_basic", "client_secret_post") if has_secret else ("none",)
-    return next((method for method in candidates if method in supported), None)
+    return next(
+        (method for method in candidates if _supports_client_auth_method(metadata, method)), None
+    )
 
 
 class OIDCClient:
@@ -228,9 +236,15 @@ class OIDCClient:
         if response_issuer is None:
             metadata = await self.get_metadata()
             if metadata.get("authorization_response_iss_parameter_supported") is True:
-                raise OIDCError("The authorization response does not name its issuer")
+                raise OIDCError(
+                    "The authorization response does not name its issuer",
+                    OIDCErrorReason.RESPONSE_ISSUER,
+                )
         elif response_issuer != self.issuer:
-            raise OIDCError("The authorization response comes from another issuer")
+            raise OIDCError(
+                "The authorization response comes from another issuer",
+                OIDCErrorReason.RESPONSE_ISSUER,
+            )
 
     async def authenticate(
         self,
@@ -267,7 +281,10 @@ class OIDCClient:
             or str(tokens.get("token_type", "")).lower() != "bearer"
             or "error" in tokens
         ):
-            raise OIDCError("The token response has no bearer access token and ID token")
+            raise OIDCError(
+                "The token response has no bearer access token and ID token",
+                OIDCErrorReason.TOKEN_EXCHANGE,
+            )
         claims = await self._verify_id_token(metadata, id_token, nonce, access_token, code)
         is_incomplete = not claims.get("preferred_username") or any(
             name not in claims for name in extra_claims
@@ -289,8 +306,11 @@ class OIDCClient:
                 return self._metadata
             metadata = await _fetch_metadata(self.session, self.issuer)
             _check_metadata(metadata, self.issuer)
-            if self._client_auth_method not in _get_client_auth_methods(metadata):
-                raise OIDCError(f"The provider does not support {self._client_auth_method}")
+            if not _supports_client_auth_method(metadata, self._client_auth_method):
+                raise OIDCError(
+                    f"The provider does not support {self._client_auth_method}",
+                    OIDCErrorReason.CLIENT_AUTH_UNSUPPORTED,
+                )
             self._metadata = metadata
             self._metadata_expires_at = time.monotonic() + METADATA_TTL
             return metadata
@@ -306,7 +326,15 @@ class OIDCClient:
                     return self._keys
             if force:
                 self._keys_forced_at = now
-            keys = await _fetch_keys(self.session, jwks_uri)
+            try:
+                keys = await _fetch_keys(self.session, jwks_uri)
+            except OIDCError:
+                if self._keys is None:
+                    raise
+                # the keys we have still verify the tokens of a provider that did not rotate
+                # them; the next sign-ins use them too before the key set is asked for again
+                self._keys_expires_at = now + KEYS_RETRY_INTERVAL
+                return self._keys
             self._keys = keys
             self._keys_expires_at = now + KEYS_TTL
             return keys
@@ -331,7 +359,12 @@ class OIDCClient:
             if self._client_auth_method == "client_secret_post":
                 form["client_secret"] = self._client_secret
         return await _request_json(
-            self.session, "POST", metadata["token_endpoint"], form=form, authorization=basic_auth
+            self.session,
+            "POST",
+            metadata["token_endpoint"],
+            invalid_reason=OIDCErrorReason.TOKEN_EXCHANGE,
+            form=form,
+            authorization=basic_auth,
         )
 
     async def _verify_id_token(
@@ -345,7 +378,7 @@ class OIDCClient:
         try:
             header = jwt.get_unverified_header(id_token)
         except jwt.PyJWTError as err:
-            raise OIDCError(f"The ID token is malformed: {err}") from err
+            raise _id_token_error(f"The ID token is malformed: {err}") from err
         algorithm = header.get("alg")
         allowed_algorithms = SIGNING_ALGORITHMS.intersection(
             metadata["id_token_signing_alg_values_supported"]
@@ -355,30 +388,32 @@ class OIDCClient:
             or algorithm not in allowed_algorithms
             or header.get("crit")
         ):
-            raise OIDCError("The ID token uses an unsupported algorithm or critical header")
+            raise _id_token_error("The ID token uses an unsupported algorithm or critical header")
         claims = await self._decode_id_token(metadata, id_token, header, allowed_algorithms)
         for name in ("iat", "exp"):
             value = claims[name]
             if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise OIDCError(f"The ID token has an invalid {name}")
+                raise _id_token_error(f"The ID token has an invalid {name}")
             if not math.isfinite(value):
-                raise OIDCError(f"The ID token has an invalid {name}")
+                raise _id_token_error(f"The ID token has an invalid {name}")
         subject = claims["sub"]
         if not isinstance(subject, str) or not 0 < len(subject) <= 255:
-            raise OIDCError("The ID token has an invalid subject")
+            raise _id_token_error("The ID token has an invalid subject")
         token_nonce = claims["nonce"]
         if not isinstance(token_nonce, str) or not hmac.compare_digest(
             token_nonce.encode(), nonce.encode()
         ):
-            raise OIDCError("The ID token nonce does not match this sign-in")
+            raise _id_token_error("The ID token nonce does not match this sign-in")
         audience = claims["aud"]
         if isinstance(audience, list) and len(audience) > 1 and "azp" not in claims:
-            raise OIDCError("An ID token for several audiences must name its authorized party")
+            raise _id_token_error(
+                "An ID token for several audiences must name its authorized party"
+            )
         if "azp" in claims and claims["azp"] != self.client_id:
-            raise OIDCError("The ID token was issued to another client")
+            raise _id_token_error("The ID token was issued to another client")
         for name, value in (("at_hash", access_token), ("c_hash", code)):
             if name in claims and not _token_hash_matches(claims[name], value, algorithm):
-                raise OIDCError(f"The ID token {name} does not match")
+                raise _id_token_error(f"The ID token {name} does not match")
         return claims
 
     async def _decode_id_token(
@@ -406,15 +441,15 @@ class OIDCClient:
                     )
                 except jwt.InvalidSignatureError as err:
                     if attempt:
-                        raise OIDCError("The ID token signature does not verify") from err
+                        raise _id_token_error("The ID token signature does not verify") from err
                 except jwt.PyJWTError as err:
-                    raise OIDCError(f"The ID token does not verify: {err}") from err
+                    raise _id_token_error(f"The ID token does not verify: {err}") from err
                 else:
                     return claims
             elif attempt:
-                raise OIDCError("The provider has no single key that matches the ID token")
+                raise _id_token_error("The provider has no single key that matches the ID token")
             keys = await self._get_keys(metadata["jwks_uri"], force=True)
-        raise OIDCError("The ID token signature does not verify")
+        raise _id_token_error("The ID token signature does not verify")
 
     async def _add_userinfo_claims(
         self,
@@ -424,10 +459,16 @@ class OIDCClient:
         extra_claims: Collection[str],
     ) -> None:
         userinfo = await _request_json(
-            self.session, "GET", userinfo_endpoint, authorization=f"Bearer {access_token}"
+            self.session,
+            "GET",
+            userinfo_endpoint,
+            invalid_reason=OIDCErrorReason.USERINFO,
+            authorization=f"Bearer {access_token}",
         )
         if userinfo.get("sub") != claims["sub"]:
-            raise OIDCError("The UserInfo subject does not match the ID token")
+            raise OIDCError(
+                "The UserInfo subject does not match the ID token", OIDCErrorReason.USERINFO
+            )
         if "email" not in claims:
             claims.pop("email_verified", None)
         for name, claim_type in USERINFO_PROFILE_CLAIMS.items():
@@ -446,6 +487,7 @@ async def _request_json(
     method: str,
     url: str,
     *,
+    invalid_reason: OIDCErrorReason,
     form: dict[str, str] | None = None,
     authorization: str | None = None,
 ) -> dict[str, Any]:
@@ -455,6 +497,7 @@ async def _request_json(
     :param session: The HTTP session to reach the provider with.
     :param method: The HTTP method.
     :param url: The URL to request; redirects are not followed.
+    :param invalid_reason: The reason to give for an answer that can not be used.
     :param form: The form to send, if any.
     :param authorization: The Authorization header, if any.
     """
@@ -471,32 +514,26 @@ async def _request_json(
             timeout=ClientTimeout(total=REQUEST_TIMEOUT),
             allow_redirects=False,
         ) as response:
-            if response.status != 200:
-                raise OIDCError(
-                    f"{endpoint} returned HTTP {response.status}", OIDCErrorReason.INVALID_DOCUMENT
-                )
+            status = response.status
             body = bytearray()
             async for chunk in response.content.iter_chunked(65536):
                 body.extend(chunk)
                 if len(body) > MAX_RESPONSE_SIZE:
                     raise OIDCError(
-                        f"{endpoint} returned more than {MAX_RESPONSE_SIZE} bytes",
-                        OIDCErrorReason.INVALID_DOCUMENT,
+                        f"{endpoint} returned more than {MAX_RESPONSE_SIZE} bytes", invalid_reason
                     )
     except (ClientError, TimeoutError) as err:
         raise OIDCError(
             f"{endpoint} could not be reached: {err!r}", OIDCErrorReason.UNREACHABLE
         ) from err
+    if status != 200:
+        raise OIDCError(f"{endpoint} returned HTTP {status}{_describe_error(body)}", invalid_reason)
     try:
         result = json_loads(bytes(body))
     except ValueError as err:
-        raise OIDCError(
-            f"{endpoint} did not return JSON", OIDCErrorReason.INVALID_DOCUMENT
-        ) from err
+        raise OIDCError(f"{endpoint} did not return JSON", invalid_reason) from err
     if not isinstance(result, dict):
-        raise OIDCError(
-            f"{endpoint} did not return a JSON object", OIDCErrorReason.INVALID_DOCUMENT
-        )
+        raise OIDCError(f"{endpoint} did not return a JSON object", invalid_reason)
     return result
 
 
@@ -508,7 +545,10 @@ async def _fetch_metadata(session: ClientSession, issuer: str) -> dict[str, Any]
     :param issuer: The issuer identifier of the provider.
     """
     return await _request_json(
-        session, "GET", f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+        session,
+        "GET",
+        f"{issuer.rstrip('/')}/.well-known/openid-configuration",
+        invalid_reason=OIDCErrorReason.INVALID_DOCUMENT,
     )
 
 
@@ -519,9 +559,13 @@ async def _fetch_keys(session: ClientSession, jwks_uri: str) -> dict[str, Any]:
     :param session: The HTTP session to reach the provider with.
     :param jwks_uri: The URL of the key set.
     """
-    keys = await _request_json(session, "GET", jwks_uri)
+    keys = await _request_json(
+        session, "GET", jwks_uri, invalid_reason=OIDCErrorReason.KEYS_UNAVAILABLE
+    )
     if not isinstance(keys.get("keys"), list):
-        raise OIDCError("The provider returned an invalid key set")
+        raise OIDCError(
+            "The provider returned an invalid key set", OIDCErrorReason.KEYS_UNAVAILABLE
+        )
     return keys
 
 
@@ -556,8 +600,11 @@ def _check_metadata(metadata: dict[str, Any], issuer: str) -> None:
             OIDCErrorReason.NO_CODE_FLOW,
         )
     challenge_methods = metadata.get("code_challenge_methods_supported")
-    if not isinstance(challenge_methods, list) or "S256" not in challenge_methods:
-        raise OIDCError("The provider does not advertise PKCE with S256", OIDCErrorReason.NO_PKCE)
+    # a provider that names no methods at all is sent S256 anyway
+    if challenge_methods is not None and (
+        not isinstance(challenge_methods, list) or "S256" not in challenge_methods
+    ):
+        raise OIDCError("The provider does not support PKCE with S256", OIDCErrorReason.NO_PKCE)
     algorithms = metadata.get("id_token_signing_alg_values_supported")
     if (
         not isinstance(algorithms, list)
@@ -570,14 +617,18 @@ def _check_metadata(metadata: dict[str, Any], issuer: str) -> None:
         )
 
 
-def _get_client_auth_methods(metadata: dict[str, Any]) -> list[Any]:
+def _supports_client_auth_method(metadata: dict[str, Any], method: str) -> bool:
     """
-    Return the ways a provider lets clients authenticate at its token endpoint.
+    Return whether a provider lets clients authenticate at its token endpoint in a given way.
 
     :param metadata: The discovery document of the provider.
+    :param method: The client authentication method.
     """
+    # providers that register clients without a secret often leave "none" out of their list
+    if method == "none":
+        return True
     methods = metadata.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])
-    return methods if isinstance(methods, list) else []
+    return isinstance(methods, list) and method in methods
 
 
 def _select_signing_key(keys: dict[str, Any], header: dict[str, Any]) -> jwt.PyJWK | None:
@@ -590,11 +641,12 @@ def _select_signing_key(keys: dict[str, Any], header: dict[str, Any]) -> jwt.PyJ
     :param header: The token's unverified header.
     """
     algorithm = header["alg"]
+    key_type = "EC" if algorithm.startswith("ES") else "RSA"
     candidates = [
         key
         for key in keys["keys"]
         if isinstance(key, dict)
-        and key.get("kty") in ("RSA", "EC")
+        and key.get("kty") == key_type
         and key.get("use", "sig") == "sig"
         and isinstance(key.get("key_ops", ["verify"]), list)
         and "verify" in key.get("key_ops", ["verify"])
@@ -607,6 +659,35 @@ def _select_signing_key(keys: dict[str, Any], header: dict[str, Any]) -> jwt.PyJ
         return jwt.PyJWK(candidates[0], algorithm=algorithm)
     except jwt.PyJWTError:
         return None
+
+
+def _id_token_error(message: str) -> OIDCError:
+    """
+    Return the error for an ID token that does not verify.
+
+    :param message: What is wrong with the ID token, for the log.
+    """
+    return OIDCError(message, OIDCErrorReason.ID_TOKEN)
+
+
+def _describe_error(body: bytes | bytearray) -> str:
+    """
+    Return what a provider refused a request with (RFC 6749 5.2), to add to an error message.
+
+    :param body: The body of the refusal.
+    """
+    try:
+        error = json_loads(bytes(body))
+    except ValueError:
+        return ""
+    if not isinstance(error, dict):
+        return ""
+    texts = [error.get("error"), error.get("error_description")]
+    # repr() keeps line breaks of the provider's text out of the log
+    described = [
+        repr(text[:MAX_ERROR_TEXT_LENGTH]) for text in texts if isinstance(text, str) and text
+    ]
+    return f": {' '.join(described)}" if described else ""
 
 
 def _token_hash_matches(claimed: Any, value: str, algorithm: str) -> bool:
