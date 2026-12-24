@@ -209,19 +209,19 @@ class TimeSeriesMixin(_StatisticsBase):
         all_users: bool = False,
     ) -> list[ListeningTimeItem]:
         """
-        Sum the listening time per artist, genre, audiobook, podcast, author or narrator.
+        Sum the listening time per artist, genre, audiobook, podcast, radio, author or narrator.
 
         Artist and genre time is the length of the tracks of completed plays; plays of a track
         without a known length are omitted, and genre grouping only covers library tracks with
-        a genre. Audiobook, podcast, author and narrator time is the measured wall-clock
+        a genre. Audiobook, podcast, radio, author and narrator time is the measured wall-clock
         playback through Music Assistant (an episode counts for its podcast); author and
         narrator time only counts library audiobooks whose authors and narrators are artists in
         the library, not those with plain names. All but genre results carry the item in `item`,
         so same-named ones stay separate; genre results have no `item`.
 
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
-        :param group_by: Group by 'artist', 'genre', 'audiobook', 'podcast', 'author' or
-            'narrator' (default 'artist').
+        :param group_by: Group by 'artist', 'genre', 'audiobook', 'podcast', 'radio', 'author'
+            or 'narrator' (default 'artist').
         :param limit: Maximum number of items to return (default 10).
         :param timezone: IANA timezone for calendar boundaries; defaults to UTC.
         :param users: User ids or usernames whose plays are combined; defaults to the current user.
@@ -230,12 +230,21 @@ class TimeSeriesMixin(_StatisticsBase):
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
         limit = validate_statistics_limit(limit)
-        if group_by not in ("artist", "genre", "audiobook", "podcast", "author", "narrator"):
+        if group_by not in (
+            "artist",
+            "genre",
+            "audiobook",
+            "podcast",
+            "radio",
+            "author",
+            "narrator",
+        ):
             raise InvalidDataError(
-                "group_by must be 'artist', 'genre', 'audiobook', 'podcast', 'author' or 'narrator'"
+                "group_by must be 'artist', 'genre', 'audiobook', 'podcast', 'radio', 'author' "
+                "or 'narrator'"
             )
         media_type = MediaType.TRACK
-        if group_by in ("audiobook", "podcast"):
+        if group_by in ("audiobook", "podcast", "radio"):
             media_type = MediaType(group_by)
         elif group_by in ("author", "narrator"):
             media_type = MediaType.AUDIOBOOK
@@ -273,7 +282,7 @@ class TimeSeriesMixin(_StatisticsBase):
                 GROUP BY artist_item_id, artist_provider
                 ORDER BY total_seconds DESC, artist_provider, artist_item_id
             """
-        elif group_by in ("audiobook", "podcast"):
+        elif group_by in ("audiobook", "podcast", "radio"):
             query = f"""
                 WITH {LISTENED_ITEMS_CTE}
                 SELECT

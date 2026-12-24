@@ -1904,7 +1904,7 @@ async def test_listening_time_activity_adds_track_lengths_and_sessions(
 
 
 async def test_listening_time_groups_session_seconds_by_item(mass: MusicAssistant) -> None:
-    """Audiobook and podcast listening time sums the sessions per item."""
+    """Audiobook, podcast and radio listening time sums the sessions per item."""
     user = await mass.webserver.auth.create_user("statistics-listening-items")
     await _insert_listening_sessions(
         mass,
@@ -1914,24 +1914,27 @@ async def test_listening_time_groups_session_seconds_by_item(mass: MusicAssistan
             ("library", "book_1", MediaType.AUDIOBOOK, "2026-10-29T10:00:00", 600),
             ("library", "book_2", MediaType.AUDIOBOOK, "2026-10-29T11:00:00", 600),
             ("library", "podcast_1", MediaType.PODCAST, "2026-10-29T12:00:00", 6000),
+            ("library", "radio_1", MediaType.RADIO, "2026-10-29T14:00:00", 300),
         ),
     )
 
     with _as_user(user):
         books = await mass.statistics.get_listening_time(period="all_time", group_by="audiobook")
         podcasts = await mass.statistics.get_listening_time(period="all_time", group_by="podcast")
+        stations = await mass.statistics.get_listening_time(period="all_time", group_by="radio")
         with pytest.raises(InvalidDataError):
             await mass.statistics.get_listening_time(period="all_time", group_by="item")
 
     assert [
         (entry.item.item_id, entry.item.media_type, entry.minutes)
-        for results in (books, podcasts)
+        for results in (books, podcasts, stations)
         for entry in results
         if entry.item
     ] == [
         ("book_1", MediaType.AUDIOBOOK, 30.0),
         ("book_2", MediaType.AUDIOBOOK, 10.0),
         ("podcast_1", MediaType.PODCAST, 100.0),
+        ("radio_1", MediaType.RADIO, 5.0),
     ]
 
 
