@@ -1210,6 +1210,20 @@ class PlayerConfigMixin:
             self.get(f"{conf_key}/values/{key}", self.get(f"{conf_key}/{key}", default)),
         )
 
+    def _get_value_of_protocol(self, protocol: PlayerProtocol, key: str) -> ConfigValueType:
+        """
+        Return the value of a key of the config of a protocol object, None when it has none.
+
+        The stored value, or the one the protocol holds in memory when nothing is stored of it.
+
+        :param protocol: The protocol object.
+        :param key: The key of a value of the protocol.
+        """
+        conf_key = f"{CONF_PLAYER_PROTOCOLS}/{protocol.protocol_id}"
+        if self.get(conf_key) is not None:
+            return self._get_stored_value(conf_key, key, None)
+        return protocol.config.get_value(key)
+
     def _set_stored_value(self, conf_key: str, key: str, value: ConfigValueType) -> None:
         """
         Store the value of a key of a stored config.
@@ -1315,8 +1329,7 @@ class PlayerConfigMixin:
                 # on another one plays the output channels of that protocol
                 default_entries.append(
                     _create_output_channels_config_entry(
-                        player,
-                        self.get_protocol_value(player.protocol_id, CONF_OUTPUT_CHANNELS, "stereo"),
+                        player, self._get_value_of_protocol(player, CONF_OUTPUT_CHANNELS)
                     )
                 )
             if player.playback_quality_codecs:

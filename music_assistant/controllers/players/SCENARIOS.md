@@ -1659,8 +1659,10 @@ speaker is told to stop or to play. A client sees Office playing its queue with 
 Kitchen idle with an empty queue; no update shows the music stopped. This works for music that
 plays as one stream and for a radio station. A sleep timer set on Kitchen to the end of the track
 is cleared, and one that runs for a while stays on Kitchen. Kitchen steps out the same way when
-its provider takes it out of the group, as for a speaker that fails while it leads. Otherwise
-(GROUP-88) Kitchen stops first, and Office plays the queue again from the place it stopped.
+its provider takes it out of the group, as for a speaker that fails while it leads. An Office
+whose output channels are set to 5.1 or 7.1 plays the stream as it is too, as the stream of a
+group is stereo. Otherwise (GROUP-88) Kitchen stops first, and Office plays the queue again from
+the place it stopped.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
@@ -1675,6 +1677,7 @@ its provider takes it out of the group, as for a speaker that fails while it lea
   - `test_grouping.py::test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_is_led_on_by_the_new_leader`
   - `test_grouping.py::test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session`
+  - `test_grouping.py::test_a_member_set_to_5_1_or_7_1_takes_the_playing_session_over`
 
 ### GROUP-88 · A leader steps out of its session only when the member can lead it on as it is
 

@@ -8,17 +8,19 @@ output holds, and from their levels, where every channel of the source went.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import subprocess
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
-from music_assistant_models.enums import ContentType, MediaType, StreamType
+from music_assistant_models.enums import ContentType, MediaType, ProviderTier, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.mass import PROVIDERS_PATH
 from music_assistant.models.media_capabilities import AudioStreamMixin
 
 if TYPE_CHECKING:
@@ -269,6 +271,19 @@ def played_in(source_channels: int, stream_channels: int) -> list[dict[int, floa
     folded = [{TONES[channel]: FOLDED_7_1} for channel in range(6)]
     folded[4][TONES[6]] = folded[5][TONES[7]] = FOLDED_7_1_SIDE
     return folded
+
+
+async def add_demo_players(mass: MusicAssistant, number_of_players: int) -> None:
+    """
+    Set the demo player provider up on a booted server.
+
+    :param mass: The booted server.
+    :param number_of_players: The number of players the provider makes: demo_0, demo_1, ...
+    """
+    domain = "_demo_player_provider"
+    # a server outside dev mode leaves the providers out whose folder starts with an underscore
+    await mass.register_provider_manifest(os.path.join(PROVIDERS_PATH, domain), ProviderTier.CORE)
+    await mass.config._create_provider_instance(domain, {"number_of_players": number_of_players})
 
 
 async def wait_for_queue(mass: MusicAssistant, protocol_id: str) -> PlayerProtocol:

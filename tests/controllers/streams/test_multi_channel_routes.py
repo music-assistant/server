@@ -34,6 +34,7 @@ from tests.controllers.streams.multi_channel_rig import (
     RATE,
     SESSION_ID,
     TONES,
+    add_demo_players,
     assert_tones,
     channel_tones,
     decode,
@@ -75,7 +76,7 @@ async def wide_player(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> 
     :param mass: The booted server the players are of.
     :param monkeypatch: Gives the first player its formats.
     """
-    await mass.config._create_provider_instance("_demo_player_provider", {"number_of_players": 2})
+    await add_demo_players(mass, 2)
     # the level of a file is the level of its stream
     mass.config.set_raw_core_config_value(
         "streams", CONF_VOLUME_NORMALIZATION_TRACKS, VolumeNormalizationMode.DISABLED

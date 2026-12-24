@@ -31,6 +31,7 @@ from music_assistant.constants import (
 from music_assistant.helpers.audio import create_streaming_wave_header
 from music_assistant.helpers.process import AsyncProcess
 from tests.controllers.streams.multi_channel_rig import (
+    add_demo_players,
     fetch_body,
     load_files,
     wait_for_queue,
@@ -62,7 +63,7 @@ LEFT_CHANNEL_DSP = DSPConfig(
 @pytest.fixture
 async def stereo_player(mass: MusicAssistant) -> PlayerProtocol:
     """Return a stereo player of a booted server."""
-    await mass.config._create_provider_instance("_demo_player_provider", {"number_of_players": 1})
+    await add_demo_players(mass, 1)
     return await wait_for_queue(mass, PLAYER_ID)
 
 
