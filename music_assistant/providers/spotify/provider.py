@@ -2386,7 +2386,16 @@ class SpotifyProvider(MusicProvider):
         """
         state_key = f"{endpoint}.page_state"
         state = await self.mass.cache.get(state_key, provider=self.instance_id, allow_bypass=False)
-        if not checksum or (state and state["checksum"] == checksum):
+        if not checksum:
+            return
+        if state and state["checksum"] == checksum:
+            if total > limit and not await self._get_held_page(
+                endpoint, checksum, limit, limit, **kwargs
+            ):
+                # the rebuilt pages have expired, so the listing requests them again
+                await self.mass.cache.set(
+                    state_key, {**state, "full_read_at": time.time()}, provider=self.instance_id
+                )
             return
         held_first_page = None
         if state and time.time() - state["full_read_at"] < LIBRARY_FULL_READ_INTERVAL:
@@ -2407,7 +2416,7 @@ class SpotifyProvider(MusicProvider):
                 "checksum": checksum,
                 "total": total,
                 "first_key": self._library_entry_key(first_items[0]) if first_items else None,
-                # the time all pages were last requested from Spotify
+                # the time the pages after the first were last requested from Spotify
                 "full_read_at": state["full_read_at"] if rebuilt else time.time(),
             },
             provider=self.instance_id,

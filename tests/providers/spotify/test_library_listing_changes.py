@@ -537,6 +537,42 @@ async def test_rebuilt_pages_expire_a_week_after_the_full_read(clock: _Clock) ->
     ]
 
 
+async def test_expired_pages_read_again_count_as_a_full_read(clock: _Clock) -> None:
+    """After a sync requested the expired rebuilt pages again, a new item takes one page."""
+    library = _Library(120)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    clock.now += DAY
+    library.add(3)
+    await _read(provider)
+    clock.now += LIBRARY_FULL_READ_INTERVAL
+    await _read(provider)
+    clock.now += DAY
+    library.add()
+    get_data.reset_mock()
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_count == 2
+
+
+@pytest.mark.parametrize("size", [PAGE, 120], ids=["one-page", "three-pages"])
+async def test_unchanged_listing_served_from_held_pages_is_no_full_read(
+    clock: _Clock, size: int
+) -> None:
+    """A sync that requests no page does not postpone the weekly read of all pages."""
+    library = _Library(size)
+    provider, _cache, get_data = _make_provider(library)
+    await _read(provider)
+    clock.now += LIBRARY_FULL_READ_INTERVAL - DAY
+    await _read(provider)
+    clock.now += 2 * DAY
+    library.add()
+    get_data.reset_mock()
+
+    assert await _read(provider) == await _full_read(library)
+    assert get_data.await_count == _full_read_requests(library)
+
+
 async def test_short_held_first_page_is_not_reused() -> None:
     """A held first page that Spotify answered short is not taken to rebuild the others."""
     library = _Library(120)

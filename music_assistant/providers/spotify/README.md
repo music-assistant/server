@@ -47,8 +47,9 @@ ETag, so the change costs two requests, only when:
 
 Any other change requests every page that is not rebuilt. A rebuild keeps the time of the last
 full read, so all pages are requested again at the first change a week after it, and the rebuilt
-pages expire a week after it, so the next sync requests them again, changed or not. Saved
-audiobooks carry no save date, so their listing is read whole after every change.
+pages expire a week after it, so the next sync requests them again, changed or not, which counts
+as a full read. Saved audiobooks carry no save date, so their listing is read whole after every
+change.
 
 ## Podcast episode lists
 
