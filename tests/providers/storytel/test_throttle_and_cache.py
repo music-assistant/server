@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import ClientError
 from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import ProviderUnavailableError
 from music_assistant_models.media_items import Audiobook, Podcast, PodcastEpisode
 
 from music_assistant.controllers.cache.constants import BYPASS_CACHE
@@ -150,6 +151,21 @@ async def test_stream_info_request_takes_a_slot_of_the_rate_limit() -> None:
         await helper.get_stream_details("book-1", MediaType.AUDIOBOOK)
 
     assert events == ["slot", "request"]
+
+
+async def test_wait_asked_by_storytel_holds_back_the_next_requests() -> None:
+    """After an answer that names a time to wait, no request is sent while that time runs."""
+    response = MagicMock(status=429, headers={"Retry-After": "120"})
+    response.json = AsyncMock(return_value={"message": "slow down"})
+    session = MagicMock()
+    session.request.side_effect = lambda *_args, **_kwargs: _response_cm(response)
+    helper = _helper(session)
+
+    for _ in range(2):
+        with pytest.raises(ProviderUnavailableError):
+            await helper.get_consumable_details("book-1")
+
+    assert session.request.call_count == 1
 
 
 async def test_audiobook_details_outlive_the_library_sync(

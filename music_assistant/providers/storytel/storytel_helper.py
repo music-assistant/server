@@ -30,6 +30,7 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     ProviderUnavailableError,
+    RateLimited,
     UnplayableMediaError,
     UnsupportedFeaturedException,
 )
@@ -50,7 +51,7 @@ from yarl import URL
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.helpers.podcast_parsers import get_publisher_number
-from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
+from music_assistant.helpers.throttle_retry import ThrottlerManager, parse_retry_after
 
 from .constants import (
     API_DEFAULT_RESOURCE_VERSION,
@@ -210,6 +211,9 @@ class StorytelHelper:
         """Raise a provider exception for non-success Storytel responses."""
         if 200 <= resp.status < 300:
             return
+        if retry_after := parse_retry_after(resp.headers.get("Retry-After")):
+            # the wait holds for every request of this account, not only this one
+            self.throttler.set_cooldown(retry_after)
         try:
             resp_json = await resp.json()
             resp_message = resp_json.get("message") or ""
@@ -931,7 +935,6 @@ class StorytelHelper:
             duration=content_duration_seconds,
         )
 
-    @throttle_with_retries
     async def _request_json(
         self,
         method: str,
@@ -950,9 +953,14 @@ class StorytelHelper:
         """
         safe_url = self._redact_url_query(url)
         try:
-            async with self.session.request(method, url, headers=headers, json=json_data) as resp:
+            async with (
+                self.throttler.acquire(),
+                self.session.request(method, url, headers=headers, json=json_data) as resp,
+            ):
                 await self.raise_for_status(resp)
                 return cast("dict[str, Any]", await resp.json())
+        except RateLimited as err:
+            raise ProviderUnavailableError(f"Storytel asked to wait: {err}") from err
         except (ClientError, ConnectionError, TimeoutError) as err:
             self.logger.error("Storytel request %s %s failed: %s", method, safe_url, err)
             raise ProviderUnavailableError(f"Storytel request to {safe_url} failed: {err}") from err
