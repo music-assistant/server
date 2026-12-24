@@ -6,9 +6,11 @@ The proxy's side of the contract is its `docs/INTERFACE.md`.
 
 ## Switch
 
-The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). There is no config entry: the address decides, and a change takes a restart.
+The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). `PROXY_BASE_URL` holds that address, so the proxy is active on every install, and the environment variable names another proxy in its place. There is no config entry: the address decides, and a change takes a restart.
 
-While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started. `PROXY_BASE_URL` is empty, so for now the proxy is active only when a developer names one.
+The address is the proxy's issuer exactly as written, without a trailing slash or a path, because the install signs its token requests for that address.
+
+While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started.
 
 ## Package layout
 
@@ -47,7 +49,7 @@ The routing table `ROUTES` in `routes.py` names these:
 | --- | --- | --- |
 | `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
 | `lastfm` | Last.fm recommendation lookups at `ws.audioscrobbler.com/2.0/` (charts, tag and country lists, similar artists and tracks, an artist's top tracks and tags), without the app's `api_key`, which the proxy replaces by its own | A lookup of a user's own listening data (with a `user` parameter), and the scrobbler, which signs its requests and sends them as `POST` |
-| `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
+| `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client-key`) |
 | `theaudiodb` | Artist, album and track lookups and name searches at `www.theaudiodb.com/api/v2/json/`, without the app's `X-API-KEY`, which the proxy replaces by its own | A name search for a name with a `%`, `/` or `\` in it |
 | `applemusic` | Apple Music catalog requests at `api.music.apple.com/v1/catalog/`, without the app's developer token in `Authorization`, which the proxy replaces by its own | A request with the user's `Music-User-Token`, and everything outside the catalog: the account's library and stations under `/v1/me/`, stream assets, playback, licenses and the check of the developer token |
 | `archive` | Internet Archive searches at `archive.org/advancedsearch.php` and item metadata at `archive.org/metadata/` | The files themselves, audio included, at `/download/` and `/serve/` |

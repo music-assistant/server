@@ -210,7 +210,7 @@ async def _troubleshoot_library(
                 key=CONF_MEDIA_TYPE,
                 type=ConfigEntryType.STRING,
                 required=True,
-                options=[ConfigValueOption(media_type.value) for media_type in media_types],
+                options=[ConfigValueOption(media_type) for media_type in media_types],
                 expanded_options=True,
             )
         ],

@@ -77,6 +77,22 @@ class OutputsMixin(_PlayerControllerBase):
             return player.resolve_output_protocol()
         return protocol
 
+    def get_fresh_start_protocol(self, player: Player) -> PlayerProtocol | None:
+        """
+        Return the protocol a player would play through if it started to play now.
+
+        Unlike `get_playback_protocol` this leaves out what it plays on or played on last, as a
+        player that starts to play selects its output anew. While nothing can be played to, such
+        as while the device is away, that is the last one known.
+
+        :param player: The player.
+        """
+        try:
+            protocol, _ = self._select_best_output_protocol(player)
+        except PlayerCommandFailed:
+            return player.last_output_protocol or player.resolve_output_protocol()
+        return protocol
+
     def _get_transport_protocol(self, player: Player) -> PlayerProtocol:
         """
         Return the protocol that takes the transport commands for what the device plays itself.

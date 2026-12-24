@@ -67,7 +67,7 @@ SEARCHABLE_MEDIA_TYPES = (
 )
 DEFAULT_MEDIA_TYPE = MediaType.PLAYLIST
 MEDIA_TYPE_OPTIONS = [
-    ConfigValueOption(title=media_type.value.lower(), value=media_type.value)
+    ConfigValueOption(title=media_type.value.lower(), value=media_type)
     for media_type in SEARCHABLE_MEDIA_TYPES
 ]
 PRESET_TARGET_OPTIONS = [
@@ -127,8 +127,8 @@ async def build_preset_config_entries(
             type=ConfigEntryType.STRING,
             translation_key="preset_search_media_type",
             required=False,
-            default_value=DEFAULT_MEDIA_TYPE.value,
-            value=media_type.value,
+            default_value=DEFAULT_MEDIA_TYPE,
+            value=media_type,
             options=MEDIA_TYPE_OPTIONS,
             category=SEARCH_CATEGORY,
             immediate_apply=True,

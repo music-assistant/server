@@ -268,7 +268,7 @@ class _Setup:
             self.refresh()
 
         async def _set_members(
-            parent: Player, _to_add: Any = None, player_ids_to_remove: Any = None
+            parent: Player, _to_add: Any = None, player_ids_to_remove: Any = None, **_kwargs: Any
         ) -> None:
             protocol = self.protocol(parent.player_id)
             # a group names its members by player id, the protocol of a sync leader by protocol id

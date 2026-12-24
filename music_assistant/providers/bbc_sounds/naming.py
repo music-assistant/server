@@ -11,7 +11,7 @@ import unicodedata
 from contextlib import suppress
 from datetime import date, datetime
 from enum import Flag, auto
-from typing import Final
+from typing import Any, Final
 
 from auntie_sounds import SCHEDULE_TIMEZONE
 from auntie_sounds.models import (
@@ -159,10 +159,25 @@ def programme_title(item: PlayableItem, parts: TitleParts = TitleParts.LISTING) 
 
 def release_date(item: PlayableItem) -> datetime | None:
     """Return the release date of an item, or when it became available if it has none."""
-    for details, key in ((item.release, "date"), (item.availability, "from")):
-        if details and (value := details.get(key)):
-            with suppress(TypeError, ValueError):
-                return dt.from_iso_string(value)
+    return _parse_date(item.release, "date") or _parse_date(item.availability, "from")
+
+
+def release_order(item: PlayableItem) -> tuple[datetime, datetime] | None:
+    """
+    Return a key sorting items by when they came out, or None if an item has no date.
+
+    A release date has no time, so items out on the same day, like hourly news
+    bulletins, are ordered by when they became available.
+    """
+    if (released := release_date(item)) is None:
+        return None
+    return released, _parse_date(item.availability, "from") or released
+
+
+def _parse_date(details: dict[str, Any] | None, key: str) -> datetime | None:
+    if details and (value := details.get(key)):
+        with suppress(TypeError, ValueError):
+            return dt.from_iso_string(value)
     return None
 
 

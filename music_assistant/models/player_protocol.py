@@ -49,6 +49,7 @@ from propcache import under_cached_property as cached_property
 
 from music_assistant.constants import (
     CONF_CACHED_ARP_MAC,
+    CONF_ENABLE_ICY_METADATA,
     CONF_ENTRY_SAMPLE_RATES,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_PLAYBACK_METHOD,
@@ -56,6 +57,7 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SAMPLE_RATES,
     SAME_AS_PLAYBACK_QUALITY,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -405,15 +407,24 @@ class PlayerProtocol(ABC):
         return True
 
     @property
-    def shows_stream_titles(self) -> bool:
+    def default_icy_metadata(self) -> IcyMetadata | None:
         """
-        Return if the player shows the titles sent inside the stream of a radio station.
+        Return the track info to send inside an endless stream when the user picked none.
 
-        Such a player gets them (as ICY metadata) in the stream of a radio station or of a live
-        source whenever it asks for them. The ICY metadata setting plays no part in that: it
-        only applies to a queue in flow mode.
+        An endless stream is a queue in flow mode, a radio station or a live source. Only a
+        player that asks for ICY metadata gets it. Return None for a player that never asks for
+        it, or has no use for it: the player then gets no setting for it either.
         """
-        return False
+        return IcyMetadata.DISABLED
+
+    @property
+    @final
+    def icy_metadata(self) -> IcyMetadata:
+        """Return the track info to send inside an endless stream, from its setting."""
+        if (default := self.default_icy_metadata) is None:
+            return IcyMetadata.DISABLED
+        conf_value = self._config.get_value(CONF_ENABLE_ICY_METADATA)
+        return IcyMetadata(conf_value) if isinstance(conf_value, str) else default
 
     @property
     def uses_http_streaming(self) -> bool:
@@ -1414,6 +1425,15 @@ class PlayerProtocol(ABC):
         raise NotImplementedError(
             "play_announcement needs to be implemented when PlayerFeature.PLAY_ANNOUNCEMENT is set"
         )
+
+    @asynccontextmanager
+    async def prepare_select_source(self, source: str) -> AsyncIterator[None]:
+        """
+        Scope provider preparation across auto-power and the ensuing source selection.
+
+        :param source: The source(id) that is about to be selected.
+        """
+        yield
 
     async def select_source(self, source: str) -> None:
         """

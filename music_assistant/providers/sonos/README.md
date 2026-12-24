@@ -1,0 +1,69 @@
+# Sonos Player Provider
+
+The Sonos provider plays to speakers on the S2 firmware over their local API (`aiosonos`). A speaker plays a Music Assistant queue out of a cloud queue: it reads its upcoming items from endpoints on our server (`cloud_queue.py`) and fetches the audio of each item on its own schedule. Speakers on the S1 firmware have a provider of their own (`sonos_s1`).
+
+## Routes
+
+`SonosPlayer._route` picks how a speaker gets what it plays (`SonosRoute`):
+
+| Route | Media | Cloud queue path |
+|---|---|---|
+| `CLOUD_QUEUE` | an item of a queue; a radio station or live source queued as an item, when lossless | `/sonos_queue/<queue id>/<tag>/v2.3/` |
+| `FLOW_ITEM` | a queue in flow mode, when lossless: one stream as the only item | `/sonos_queue/<queue id>/<tag>/v2.3/` |
+| `STREAM_ITEM` | a lossless stream that is no queue item: a selected live source, or the stream of a universal group the speaker is a member of | `/sonos_queue/<speaker id>/v2.3/` |
+| `STREAM_URL` | a compressed stream without an end, over the speaker's stream URL | none |
+
+An announcement plays as an audio clip (`play_announcement`). One that comes in through `play_media` instead is a cloud queue of one item under `/sonos_queue/<speaker id>/v2.3/`.
+
+## Addressing
+
+### The cloud queue path
+
+A queue is read under `/sonos_queue/<queue id>/<tag>/v2.3/<endpoint>`. The tag (`cloud_queue_path_tag`) is the address of the cloud queue state a speaker keeps:
+
+* It does not name a speaker: a sync group's hand-over moves that state to another speaker, while the speakers of the group keep reading the path their leader was loaded with.
+* It is not the queue alone: two speakers must never read one state. A speaker that dropped off the network keeps what it loaded, because its stop never reached it. On a path that named only the queue, its reads would reach the speaker that plays the queue now, and it would play that session too.
+
+A speaker mints its tag at its first `CLOUD_QUEUE` or `FLOW_ITEM` load and keeps it through whatever it plays or stops next: a reload, another queue, a stream, a stop, an announcement. A speaker reads the window of what it plays until it accepts its next load, and an empty window served in that gap stops what it plays, so the path it reads keeps answering across a load. The tag goes with the cloud queue state to the speaker a hand-over moves it to. It is retired when another speaker loads a queue this speaker still holds (`_retire_other_holders`): the path of the speaker that missed its stop gets 501 from then on, and that speaker no longer counts as rendering a group's queue, which `can_hand_over_session` and `_sync_group_plays_on` ask before a hand-over. The rest of what it loaded stays as it was.
+
+The queue in the path is the one the speaker was loaded with. Only the tag decides which speaker answers.
+
+A path without a tag, `/sonos_queue/<speaker id>/v2.3/<endpoint>`, names the speaker itself. Announcements and stream items use it: they belong to the speaker and are never handed over.
+
+### Stream URLs
+
+The renderer slot of a stream URL (`/single/<session>/<queue>/…/<renderer>.<fmt>`, `/flow/…`) names the queue in what a cloud load of the speaker's own queue or of a group player's queue serves: the window items and the flow item (`_renderer_id_for`). The queue id stands for the own protocol of the queue's player, whichever output that player has selected, and the stream server resolves it at every request (`PlayerController.get_output_protocol`): for the speaker's own queue the speaker, for a sync group its leader at that moment, also after a change of leader. Everything else names the speaker: a stream over the speaker's stream URL (`STREAM_URL`), which is never handed over; an item of a member's queue that the speaker plays for its group, so it stays with the speaker also once that member left the group; and a selected live source (`/source/…`). The stream of a universal group and an announcement have URLs of their own, without a renderer slot.
+
+## The state of a cloud queue
+
+| Attribute | Holds | At a hand-over |
+|---|---|---|
+| `cloud_queue_id` | the queue the speaker loaded | moves |
+| `cloud_queue_path_tag` | the tag of its path | moves |
+| `_loaded_session_id` | the playback session of the load | moves |
+| `cloud_queue_version` | the version the speaker caches the window by | moves |
+| `cloud_queue_item_generation` | the load generation in the item ids | moves; the sender's goes up |
+| `_window_item_ids`, `_window_open_end` | the window served last | move |
+| `_served_bindings` | what was served for each item id the speaker fetched | move |
+| `_renders_group_queue` | whether, at its load, the queue was a sync group's whose stream the speaker renders as its leader | moves |
+
+`_forget_queue` lets go of the queue (a stop, an eviction, a source of the speaker itself such as TV or line-in, a stream URL, a stream item) and keeps the tag.
+
+## Replies
+
+* A path with a tag is answered by the speaker that holds the tag, from what it holds now. A stream item or an announcement it plays is a window of that one item. One that holds nothing (after a stop, an eviction, a source of the speaker itself such as TV or line-in, or a stream URL) answers with an empty window with both ends flagged, its version, the context `mass:unknown`, and 204 for a report.
+* A path without a tag is answered by the speaker with that id.
+* A path that no speaker answers gets 501: a tag from before a server restart, a retired tag, an id that is no speaker's.
+
+## Load generation
+
+Every load raises `cloud_queue_item_generation`, and the ids of its items go out as `<item id>@<generation>`. A report or read that names an item of an earlier load is told apart from one of the current load, also when the same track is loaded again. The generation is not part of the path, so the path a speaker reads answers until the speaker accepts the next load.
+
+## A sync group's hand-over
+
+A sync group renders through the Sonos speaker that leads it. When that leader leaves the native group, Sonos picks a member that plays on with a copy of what played, and that member asks for the rest of its track at once. The leader hands its cloud queue state over without an await, so that first request is answered.
+
+* **A change of leader in Music Assistant:** the sync group names the new leader, then the old one steps out of the native group (`_step_out_of_group`) and hands its state to the member Sonos picked.
+* **A leader taken out in the Sonos app:** the speaker reports the move (`GroupCoordinatorChanged`), hands its state over, reads the new leader back and tells the sync group, which follows it (`on_session_moved`).
+
+Only a speaker that renders a sync group's queue (`_renders_group_queue`) hands over, and only while the item it holds is served in parts; a move in the Sonos app also needs it to be playing. On any other move the speakers make, a speaker's own queue moves to the player of the new coordinator, and any other queue stops.

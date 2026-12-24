@@ -41,29 +41,38 @@ async def test_the_player_of_a_speaker_that_goes_up_in_a_set_is_removed_for_good
     """
     living, patio, patio_airplay = await _living_and_patio(scenario)
     patio_id = scenario.single_player(patio, patio_airplay).player_id
+    queue_id = scenario.mass.player_queues.queue_id_for(patio_id)
     plug = await scenario.add_power_control("switch.patio_plug", "Patio plug", powered=True)
     await scenario.configure_player(patio_id, power_control=plug.control_id)
     await scenario.configure_player(patio_id, power_control_cuts_power=True)
     await scenario.mass.config.save_dsp_config(patio_id, DSPConfig(enabled=True))
-    await _change_a_queue_setting(scenario, patio_id)
+    await _change_a_queue_setting(scenario, queue_id)
     await scenario.play(patio_id)
     await scenario.idle()
     assert all(
-        scenario.mass.config.get(f"{key}/{patio_id}") is not None
-        for key in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES)
+        scenario.mass.config.get(key) is not None
+        for key in (
+            f"{CONF_PLAYERS}/{patio_id}",
+            f"{CONF_PLAYER_DSP}/{patio_id}",
+            f"{CONF_PLAYER_QUEUES}/{queue_id}",
+        )
     )
-    assert await scenario.saved_queue(patio_id) == [TEST_TRACK_URI]
+    assert await scenario.saved_queue(queue_id) == [TEST_TRACK_URI]
     switched = len(plug.commands)
     scenario.clear_events()
 
     await _report_set(scenario, living, patio)
 
     assert scenario.removals() == [(patio_id, None)]
-    for key in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES):
-        assert scenario.mass.config.get(f"{key}/{patio_id}") is None
+    for key in (
+        f"{CONF_PLAYERS}/{patio_id}",
+        f"{CONF_PLAYER_DSP}/{patio_id}",
+        f"{CONF_PLAYER_QUEUES}/{queue_id}",
+    ):
+        assert scenario.mass.config.get(key) is None
     for protocol in (patio, patio_airplay):
         assert scenario.mass.config.get_protocol_record(protocol.protocol_id) is None
-    assert await scenario.saved_queue(patio_id) is None
+    assert await scenario.saved_queue(queue_id) is None
     assert (plug.commands[switched:], plug.powered) == ([], True)
 
 

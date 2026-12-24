@@ -21,6 +21,9 @@ VOICE_OVER_DUCK_DEPTH = 0.6
 # Ceiling of a mix that sums two streams at full level (a voice over music, an echo out's
 # taps over the next track): full-scale material would clip.
 MIX_CEILING_DB = -0.5
+# Keep the unstretched start clear of the tempo filter's lookahead.
+_STRETCH_WARMUP_S = 0.1
+_MIN_UNITY_LEAD_S = 0.5
 
 
 class Filter(ABC):
@@ -61,12 +64,28 @@ class GradualTimeStretchFilter(Filter):
         cmd_string = "; ".join(cmd_parts)
         initial_ratio = self.tempo_steps[0][1]
 
-        return [
-            f"{input_fadeout_label} asendcmd=c='{cmd_string}',"
+        stretch = (
+            f"asendcmd=c='{cmd_string}',"
             f"rubberband@rb=tempo={initial_ratio:.6f}"
-            f":transients=crisp:detector=compound:pitchq=quality"
-            f" [{self.output_fadeout_label}]",
-            f"{input_fadein_label} acopy [{self.output_fadein_label}]",
+            ":transients=crisp:detector=compound:pitchq=quality"
+        )
+        incoming = f"{input_fadein_label} acopy [{self.output_fadein_label}]"
+        if (
+            initial_ratio != 1.0
+            or len(self.tempo_steps) == 1
+            or self.tempo_steps[1][0] < _MIN_UNITY_LEAD_S
+        ):
+            return [f"{input_fadeout_label} {stretch} [{self.output_fadeout_label}]", incoming]
+
+        # Rubber Band starts from silence even at unity. Play the original
+        # samples while it warms up on the same input so its commands stay
+        # on the original timeline.
+        return [
+            f"{input_fadeout_label}asplit=2[direct][ramp]",
+            f"[direct]atrim=end={_STRETCH_WARMUP_S}[start]",
+            f"[ramp]{stretch},atrim=start={_STRETCH_WARMUP_S},asetpts=PTS-STARTPTS[rest]",
+            f"[start][rest]concat=n=2:v=0:a=1[{self.output_fadeout_label}]",
+            incoming,
         ]
 
     def __repr__(self) -> str:
@@ -403,6 +422,7 @@ class StreamingCrossfadeFilter(Filter):
         fadeout_curve: str = "qsin",
         fadein_curve: str = "qsin",
         limit_db: float | None = None,
+        limit_ramp_samples: int = 0,
     ):
         """
         Initialize streaming crossfade filter.
@@ -413,12 +433,14 @@ class StreamingCrossfadeFilter(Filter):
         :param fadeout_curve: afade curve applied to the outgoing stream.
         :param fadein_curve: afade curve applied to the incoming stream.
         :param limit_db: Peak ceiling in dB the mix is limited to; None leaves it unlimited.
+        :param limit_ramp_samples: Ease from full scale to the mix ceiling and back.
         """
         self.crossfade_samples = crossfade_samples
         self.pre_crossfade_samples = pre_crossfade_samples
         self.fadeout_curve = fadeout_curve
         self.fadein_curve = fadein_curve
         self.limit_db = limit_db
+        self.limit_ramp_samples = limit_ramp_samples
         super().__init__(logger)
 
     def apply(self, input_fadein_label: str, input_fadeout_label: str) -> list[str]:
@@ -432,7 +454,7 @@ class StreamingCrossfadeFilter(Filter):
             fadein_chain += f",adelay={pre}S:all=1"
         mix = "[xfade_out][xfade_in]amix=inputs=2:normalize=0"
         if self.limit_db is not None:
-            mix += f",alimiter=limit={self.limit_db}dB:level=false:latency=true"
+            mix += self._limit_mix(self.limit_db)
         # equal-power qsin curves; the default tri/tri dips ~3dB mid-fade on uncorrelated
         # material. The final output stays unlabeled: this filter ends the chain and an
         # unconnected named output fails the whole graph.
@@ -449,6 +471,29 @@ class StreamingCrossfadeFilter(Filter):
                 f"StreamingCrossfade(pre={self.pre_crossfade_samples}, ns={self.crossfade_samples})"
             )
         return f"StreamingCrossfade(ns={self.crossfade_samples})"
+
+    def _limit_mix(self, ceiling_db: float) -> str:
+        """Limit the sum without turning down the solo audio at either end."""
+        limiter = f",alimiter=limit={ceiling_db}dB:level=false:latency=true"
+        ramp = min(self.limit_ramp_samples, self.crossfade_samples // 2)
+        if not ramp:
+            return limiter
+        # Switching the ceiling on a loud beat clicks. Ramp the gain into
+        # a fixed limiter instead. The opposite ramps after it cancel the
+        # gain change to within 0.01 dB for our -0.5 dB ceiling. Away from
+        # the ramps two fades are at their floor, so restore that gain.
+        floor = 10 ** (ceiling_db / 20)
+        first = max(0, self.pre_crossfade_samples - ramp // 2)
+        last = self.pre_crossfade_samples + self.crossfade_samples - ramp
+        enter = f"start_sample={first}:nb_samples={ramp}:silence={floor}"
+        leave = f"start_sample={last}:nb_samples={ramp}:silence={floor}"
+        # amix can lose timestamps as the first input ends mid-frame. Count
+        # the mixed samples so the final ramp stays put across chunk sizes.
+        return (
+            f",asetpts=N,afade=t=in:{enter},afade=t=out:{leave}"
+            f"{limiter},afade=t=out:{enter},afade=t=in:{leave}"
+            f",volume={-2 * ceiling_db}dB:precision=double"
+        )
 
 
 class VoiceOverMixFilter(Filter):
