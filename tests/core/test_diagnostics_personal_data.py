@@ -40,6 +40,7 @@ def mass(mass_minimal: MusicAssistant) -> MusicAssistant:
     mass_minimal.storage.get_locations.return_value = [
         _get_location("/data/mounts/tunes", share_name="alices_tunes", username="aliceshare"),
         _get_location("/data/mounts/nfs", server="nas.example", share="/volume1/alicenfs"),
+        _get_location("/data/mounts/our", server="homenas", share="our tunes"),
         StorageLocation(
             path="/",
             name="Data",
@@ -226,6 +227,11 @@ async def test_users_and_shares(mass: MusicAssistant) -> None:
     warning = sanitize_text("Unable to mount network share alices_tunes: no route", personal_data)
     assert warning == (
         f"Unable to mount network share {get_placeholder('share', 'alices_tunes')}: no route"
+    )
+    # the path of a share goes as a whole, also when its name has a space and no capitals
+    warning = sanitize_text("special device //homenas/our tunes does not exist", personal_data)
+    assert warning == (
+        f"special device {get_placeholder('path', '//homenas/our tunes')} does not exist"
     )
     # a name that anyone could have says nothing about the user
     assert sanitize_text("admin signed in", personal_data) == "admin signed in"

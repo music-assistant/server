@@ -134,6 +134,8 @@ async def get_personal_data(mass: MusicAssistant) -> PersonalData:
             _add_folder(folders, location.share)
         else:
             _add_account(names, "share", location.share)
+            if location.share and location.server:
+                _add_folder(folders, f"//{location.server}/{location.share}")
         _add_account(names, "share", location.share_name)
         _add_account(names, "user", location.username)
         if not _add_host(names, location.server):

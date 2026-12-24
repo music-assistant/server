@@ -115,11 +115,11 @@ _QUOTED_REST = (
     rf"[^\r\n]*?(?=(?<!\\){_QUOTE_END}"
     rf"(?!(?:(?!(?P=quote))[^\r\n]|(?<=\w)(?P=quote)(?=\w))*(?<![\s(\[{{=:,]){_QUOTE_END}))"
 )
-# what follows the root of a folder without quotes: up to the colon in front of an error, or else
-# up to the first space that has no further path separator behind it and no word that is written
-# like a title
+# what follows the root of a folder without quotes: up to the colon in front of an error or the
+# folder it is mounted on, or else up to the first space that has no further path separator behind
+# it and no word that is written like a title
 _FOLDER_REST = (
-    r"/(?:[^\r\n]*?(?=: )|(?:[^\s:,\"']|(?<=\w)'(?=\w)| (?=[^:,\"'\r\n]*/|[&-] |[^\Wa-z_]))*)"
+    r"/(?:[^\r\n]*?(?=: | on /)|(?:[^\s:,\"']|(?<=\w)'(?=\w)| (?=[^:,\"'\r\n]*/|[&-] |[^\Wa-z_]))*)"
 )
 _RE_MEDIA_FOLDER = re.compile(
     rf"(?:(?<={_OPENING_QUOTE})({_MEDIA_ROOTS})(?=/){_QUOTED_REST}|"
@@ -151,8 +151,19 @@ _RE_QUOTED_LIBRARY_FOLDER = re.compile(
 _RE_WEBDAV_URL = re.compile(r"(?<=WebDAV connection timeout: )\S+")
 # network shares, as a URL or as //server/share
 _RE_SHARE = re.compile(
-    r"(?i)\b((?:smb|cifs|nfs|afp|s?ftp|webdavs?)://)[^\s\"',]+|"
-    r"(?<![\w:/])(//)[\w.-]+/[^\s:,\"']+"
+    rf"\b((?i:smb|cifs|nfs|afp|s?ftp|webdavs?)://)[^\s\"',/]+(?:{_FOLDER_REST})?|"
+    rf"(?<![\w:/])(//)(?:[^\s\"'/@]+@)?[\w.-]+{_FOLDER_REST}"
+)
+# the name of a network share and its server as a failed mount reports them, also of a share that
+# is not saved because it did not mount
+_RE_SHARE_NAME = re.compile(
+    r"(\b(?:(?:Unable|Not allowed) to mount|Not mounting|Mounting|Mount|[Nn]etwork share) )"
+    r"([a-z0-9_]+)(?=: | on | did not | is not | was | can not | with )|"
+    r"(\bdenied by server while mounting )([^\r\n]+)"
+)
+_RE_SHARE_SERVER = re.compile(
+    r"(?:(?<=\bUnable to resolve )|(?<=\bcould not resolve address for )|"
+    r"(?<=\bFailed to resolve server ))[^\s:,]+(?=, make sure|:)"
 )
 _RE_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
 # MAC addresses (also common as/inside player ids), colon, dash or underscore separated
@@ -306,6 +317,8 @@ def sanitize_text(text: str, personal_data: PersonalData | None = None) -> str:
     text = _RE_LOGGED_DEVICE.sub(_redact_logged_device, text)
     text = _RE_LONG_TOKEN.sub("<redacted-token>", text)
     text = _RE_SHARE.sub(_redact_share, text)
+    text = _RE_SHARE_NAME.sub(_redact_share_name, text)
+    text = _RE_SHARE_SERVER.sub(_redact_host, text)
     if _RE_MEDIA_EXTENSION.search(text):
         text = _RE_MEDIA_PATH.sub(_redact_media_path, text)
         text = _RE_RELATIVE_MEDIA_PATH.sub(_redact_media_path, text)
@@ -552,6 +565,12 @@ def _redact_library_folder(match: re.Match[str]) -> str:
 def _redact_share(match: re.Match[str]) -> str:
     """Replace a matched network share with a stable placeholder behind its scheme."""
     return f"{match.group(1) or match.group(2)}{get_placeholder('share', match.group(0))}"
+
+
+def _redact_share_name(match: re.Match[str]) -> str:
+    """Replace the matched name of a network share with a stable placeholder."""
+    lead_in, name = match.group(1) or match.group(3), match.group(2) or match.group(4)
+    return lead_in + get_placeholder("share", name)
 
 
 def _redact_mac(match: re.Match[str]) -> str:

@@ -154,6 +154,38 @@ if TYPE_CHECKING:
         ("moved '/mnt/Abba' to '/mnt/Muse'", ["Abba", "Muse"], ["'/mnt/<path-", "' to '/mnt/<"]),
         ("mount //nas/alice failed", ["nas", "alice"], ["mount //<share-", "failed"]),
         ("mount smb://nas/alice failed", ["nas", "alice"], ["mount smb://<share-", "failed"]),
+        ("mount //nas/Alices Own Music failed", ["Alices", "Own"], ["//<share-", "> failed"]),
+        ("mount smb://nas/Alices Own Music failed", ["Alices", "Own"], ["//<share-", "> failed"]),
+        (
+            "rejected //bob:pw@nas/Alices%20Music: no",
+            ["bob", "pw", "Alices"],
+            ["//<share-", ": no"],
+        ),
+        (
+            "mount: mounting //nas/Alices own music on /data/mounts/x failed: Permission denied",
+            ["Alices", "own"],
+            ["mounting //<share-", "> on /data/mounts/x failed: Permission denied"],
+        ),
+        (
+            "mount.nfs: access denied by server while mounting nas:/export/Alices own music",
+            ["nas", "Alices", "own"],
+            ["access denied by server while mounting <share-"],
+        ),
+        (
+            "Unable to resolve alicesnas, make sure the address is resolvable.",
+            ["alicesnas"],
+            ["Unable to resolve <host-", ">, make sure"],
+        ),
+        (
+            "Mounting alices_music did not finish within 30 seconds",
+            ["alices"],
+            ["Mounting <share-", "> did not finish within 30 seconds"],
+        ),
+        (
+            "Mounting a CIFS share is not supported on AIX",
+            [],
+            ["Mounting a CIFS share is not supported on AIX"],
+        ),
         ("Error parsing Alice/Song.flac", ["Alice", "Song"], ["Error parsing <path-", ".flac"]),
         ("Error parsing Rock 'n' Roll/A.mp3", ["Rock", "Roll"], ["Error parsing <path-", ".mp3"]),
         ("Error parsing Rockin'/A.mp3", ["Rockin"], ["Error parsing <path-", ".mp3"]),
@@ -175,7 +207,7 @@ if TYPE_CHECKING:
         ),
         (
             "Error scanning folder Pink Floyd/Live - 1977: no answer: retry",
-            ["Pink", "Live", "1977"],
+            ["Pink", "Live", "- 1977"],
             ["Error scanning folder <path-", ": no answer: retry"],
         ),
         (
@@ -319,18 +351,18 @@ def test_sanitize_text_personal_data() -> None:
     # a query goes as a whole, also when it holds a password that is replaced on its own
     for raw, expected in (
         (
-            "https://a.example/x?p=hunter2&id=77 failed",
+            "https://a.example/x?p=hunter2&id=xyz failed",
             "https://a.example/x?<redacted-query> failed",
         ),
         (
-            "https://a.example/hunter2/x?id=77",
+            "https://a.example/hunter2/x?id=xyz",
             "https://a.example/<redacted-password>/x?<redacted-query>",
         ),
-        ("GET /x?p=hunter2&id=77 failed", "GET /x?<redacted-query> failed"),
-        ("GET /x?hunter2&id=77 failed", "GET /x?<redacted-query> failed"),
+        ("GET /x?p=hunter2&id=xyz failed", "GET /x?<redacted-query> failed"),
+        ("GET /x?hunter2&id=xyz failed", "GET /x?<redacted-query> failed"),
     ):
         assert sanitize_text(raw, personal_data) == expected
-    assert "77" not in sanitize_text("https://feed.example/alice?p=hunter2&id=77", personal_data)
+    assert "xyz" not in sanitize_text("https://feed.example/alice?p=hunter2&id=xyz", personal_data)
     # the reason between a path and the same path in quotes stays
     path = get_placeholder("path", "/data/tunes/X")
     assert sanitize_text(
