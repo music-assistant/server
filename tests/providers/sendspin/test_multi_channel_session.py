@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -12,13 +14,23 @@ from aiosendspin.server.push_stream import MAIN_CHANNEL
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
-from music_assistant.helpers.audio import fold_pcm_to_stereo
+from music_assistant.constants import (
+    STEREO_SOURCES_ALL_SPEAKERS,
+    STEREO_SOURCES_FRONT_SPEAKERS,
+    STEREO_SOURCES_UPMIX,
+)
+from music_assistant.controllers.streams.audio import LiveDspAnswer
+from music_assistant.helpers.audio import fold_pcm_to_stereo, resample_pcm_audio
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stereo_source_filter
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
+    _BufferedFfmpegProcessor,
     _HistoryChunk,
+    _MemberPipeline,
     _PipelineConfig,
 )
+from tests.providers.sendspin.test_dsp_channel_alignment import _FifoFFMpeg
 from tests.providers.sendspin.test_per_track_playback import (
     _CHUNK_DURATION_US,
     _SAMPLE_RATE,
@@ -50,6 +62,20 @@ def _pcm(channels: int) -> AudioFormat:
         bit_depth=32,
         channels=channels,
     )
+
+
+def _output_plan(*filter_params: str) -> SimpleNamespace:
+    """Return the output plan of a player without DSP, or with the given filters."""
+    return SimpleNamespace(
+        filter_params=list(filter_params),
+        dsp_config_id="dsp-config",
+        output_details=SimpleNamespace(dsp=SimpleNamespace(loudness_bass_db=None)),
+    )
+
+
+def _frames(pcm: bytes, channels: int) -> np.ndarray:
+    """Return float PCM as an array with one row per frame."""
+    return np.frombuffer(pcm, dtype="<f4").reshape(-1, channels)
 
 
 def _source_chunk(item_id: str, index: int, channels: int) -> bytes:
@@ -99,6 +125,10 @@ class _LayoutSession:
         monkeypatch.setattr(playback, "_START_QUEUE_US", start_queue_us)
         monkeypatch.setattr(SendspinPlaybackSession, "_wait_for_buffer_drain", AsyncMock())
         monkeypatch.setattr(session, "_member_layout", layouts.get)
+        session._members.update(layouts.keys() - {LEADER_ID})
+        audio = player.mass.streams.audio
+        audio.get_stereo_sources.return_value = STEREO_SOURCES_FRONT_SPEAKERS
+        audio.get_player_output_plan.return_value = _output_plan()
         monkeypatch.setattr(
             session,
             "_get_item_streamdetails",
@@ -123,8 +153,6 @@ class _LayoutSession:
 
     async def play(self) -> None:
         """Play all items to the end."""
-        for media in self.media[1:]:
-            assert self.session.set_next_media(media)
         await self.session._run_playback(self.media[0])
 
     @property
@@ -141,6 +169,10 @@ class _LayoutSession:
         """Return the channel counts of the formats a channel was sent in."""
         return {channels for _, channels in self.audio.get(channel_id, [])}
 
+    def channel_of(self, player_id: str) -> UUID:
+        """Return the channel a member with a pipeline of its own gets its audio on."""
+        return self.session._preassigned_channels[player_id]
+
     def source(self, item_id: str, channels: int) -> bytes:
         """Return all audio of an item as its source gives it in a number of channels."""
         return b"".join(
@@ -155,6 +187,11 @@ class _LayoutSession:
     async def _source(
         self, media: Any, pcm_format: AudioFormat, *_args: object
     ) -> AsyncIterator[bytes]:
+        # the queue hands over the next item once this one plays
+        self.player._attr_current_media = media
+        following = self.media.index(media) + 1
+        if following < len(self.media):
+            assert self.session.set_next_media(self.media[following])
         for index in range(_CHUNKS_PER_ITEM):
             yield _source_chunk(media.queue_item_id, index, pcm_format.channels)
 
@@ -316,3 +353,270 @@ def test_an_announcement_replaces_sent_audio_of_the_layout_that_plays_only() -> 
     _, _, resend = session._replaceable_audio(push_stream)
 
     assert [chunk.pcm for chunk in resend] == [bytes([2]), bytes([3])]
+
+
+def _layout_member_session(
+    pull_channels: int, layout: int | None, stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
+) -> SendspinPlaybackSession:
+    """
+    Return a session whose members all have a layout, or none, while an item is pulled.
+
+    :param pull_channels: The channel count the item is pulled in.
+    :param layout: The channel count of the members' layout, None for stereo members.
+    :param stereo_sources: The members' stereo sources setting.
+    """
+    player = _player()
+    audio = player.mass.streams.audio
+    audio.get_stereo_sources.return_value = stereo_sources
+    audio.get_player_output_plan.return_value = _output_plan("volume=0.5")
+    session = SendspinPlaybackSession(player)
+    session._pcm_format, session._sendspin_pcm_format = playback._session_pcm_formats(_SAMPLE_RATE)
+    session._pull_channels = pull_channels
+    cast("Any", session)._member_layout = lambda _player_id: layout
+    return session
+
+
+@pytest.mark.parametrize(
+    ("pull_channels", "layout", "stereo_sources"),
+    [
+        (2, 6, STEREO_SOURCES_FRONT_SPEAKERS),
+        (2, 8, STEREO_SOURCES_ALL_SPEAKERS),
+        (2, 6, STEREO_SOURCES_UPMIX),
+        (6, 6, STEREO_SOURCES_ALL_SPEAKERS),
+        (8, 6, STEREO_SOURCES_UPMIX),
+        (6, 8, STEREO_SOURCES_FRONT_SPEAKERS),
+    ],
+)
+def test_a_layout_member_has_a_pipeline_that_gives_its_layout(
+    pull_channels: int, layout: int, stereo_sources: str
+) -> None:
+    """A member with a layout always plays through a chain of its own, which ends in its layout."""
+    session = _layout_member_session(pull_channels, layout, stereo_sources)
+
+    config = session._read_pipeline_config(MEMBER_ID)
+
+    placement = (
+        get_ffmpeg_stereo_source_filter(stereo_sources, 2, layout) if pull_channels == 2 else None
+    )
+    assert config.requires_transform
+    assert (config.input_channels, config.output_channels) == (pull_channels, layout)
+    assert config.filter_params == ((placement, "volume=0.5") if placement else ("volume=0.5",))
+    assert config.channel_conform is (placement is None)
+    assert not config.follows_volume
+    # its own filters run on its layout
+    plan_call = cast("MagicMock", session.player.mass.streams.audio.get_player_output_plan)
+    assert plan_call.call_args.args[1] == _pcm(layout)
+    assert plan_call.call_args.kwargs["handoff_format"] == _pcm(layout)
+
+
+@pytest.mark.parametrize("pull_channels", [2, 6, 8])
+def test_a_member_without_a_layout_keeps_its_pipeline(pull_channels: int) -> None:
+    """A stereo member plays the session audio as before, whatever the item is pulled in."""
+    session = _layout_member_session(pull_channels, None)
+
+    config = session._read_pipeline_config(MEMBER_ID)
+
+    assert (config.input_channels, config.output_channels) == (2, 2)
+    assert config.filter_params == ("volume=0.5",)
+    assert config.signature == (True, ("volume=0.5",), 2, 2)
+    plan_call = cast("MagicMock", session.player.mass.streams.audio.get_player_output_plan)
+    assert plan_call.call_args.args[1] is session._pcm_format
+    assert plan_call.call_args.kwargs["handoff_format"] is session._pcm_format
+    cast("MagicMock", session.player.mass.streams.audio.get_stereo_sources).assert_not_called()
+
+
+def test_a_pipeline_is_another_one_when_it_takes_or_gives_other_channels() -> None:
+    """The same filters on another layout make another pipeline."""
+    signatures = {
+        _PipelineConfig(True, (), input_channels=pull, output_channels=layout).signature
+        for pull, layout in [(2, 2), (2, 6), (6, 6), (8, 6), (8, 8)]
+    }
+
+    assert len(signatures) == 5
+
+
+@pytest.mark.parametrize(
+    ("pull_channels", "stereo_sources"),
+    [(2, STEREO_SOURCES_FRONT_SPEAKERS), (2, STEREO_SOURCES_ALL_SPEAKERS), (8, "")],
+)
+def test_the_process_of_a_layout_member_takes_the_pulled_audio_and_gives_its_layout(
+    monkeypatch: pytest.MonkeyPatch, pull_channels: int, stereo_sources: str
+) -> None:
+    """The filter process is started for the two layouts, and leaves a placement to its filter."""
+    session = _layout_member_session(pull_channels, 6, stereo_sources)
+    config = session._read_pipeline_config(MEMBER_ID)
+    ffmpeg = MagicMock()
+    monkeypatch.setattr(playback, "FFMpeg", ffmpeg)
+
+    session._create_member_ffmpeg(config)
+
+    ffmpeg.assert_called_once_with(
+        audio_input="-",
+        input_format=_pcm(pull_channels),
+        output_format=_pcm(6),
+        filter_params=list(config.filter_params),
+        channel_conform=stereo_sources != STEREO_SOURCES_ALL_SPEAKERS,
+    )
+
+
+async def _through_pipeline(session: SendspinPlaybackSession, source: bytes) -> bytes:
+    """Return what the pipeline of a member of a session makes of audio, with a real FFmpeg."""
+    ffmpeg = session._create_member_ffmpeg(session._read_pipeline_config(MEMBER_ID))
+    await ffmpeg.start()
+    try:
+        await ffmpeg.write(source)
+        await ffmpeg.write_eof()
+        output = b""
+        while chunk := await ffmpeg.read(65536):
+            output += chunk
+        return output
+    finally:
+        await ffmpeg.close()
+
+
+@pytest.mark.parametrize(("pull_channels", "layout"), [(2, 6), (2, 8), (6, 6), (8, 8), (6, 8)])
+async def test_a_layout_member_plays_each_source_channel_at_its_own_level(
+    pull_channels: int, layout: int
+) -> None:
+    """A source keeps the level of each channel it has on a member whose layout holds them."""
+    session = _layout_member_session(pull_channels, layout)
+    cast(
+        "MagicMock", session.player.mass.streams.audio.get_player_output_plan
+    ).return_value = _output_plan()
+    source = _source_chunk("item", 0, pull_channels)
+
+    played = _frames(await _through_pipeline(session, source), layout)
+
+    assert len(played) == _CHUNK_FRAMES
+    np.testing.assert_allclose(played[:, :pull_channels], _frames(source, pull_channels), atol=1e-6)
+    assert not played[:, pull_channels:].any()
+
+
+async def test_a_7_1_source_plays_on_a_5_1_member_as_the_core_mixes_it_down() -> None:
+    """A 7.1 item is brought to the 5.1 of a member by the channel conversion of the core."""
+    session = _layout_member_session(8, 6)
+    cast(
+        "MagicMock", session.player.mass.streams.audio.get_player_output_plan
+    ).return_value = _output_plan()
+    source = _source_chunk("item", 0, 8)
+
+    played = await _through_pipeline(session, source)
+
+    expected = b"".join([chunk async for chunk in resample_pcm_audio(source, _pcm(8), _pcm(6))])
+    np.testing.assert_allclose(_frames(played, 6), _frames(expected, 6), atol=1e-6)
+    assert np.abs(_frames(played, 6)).max() <= 0.1
+
+
+async def test_every_member_is_sent_audio_in_its_own_channel_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through items of every width each member gets its own format, chunk by chunk in step."""
+    items = {"item-1": 2, "item-2": 6, "item-3": 8, "item-4": 2}
+    rig = _LayoutSession(monkeypatch, items, {LEADER_ID: None, "six": 6, "eight": 8})
+
+    await rig.play()
+
+    assert rig.pulled_channels == [2, 6, 8, 2]
+    stereo = rig.audio[MAIN_CHANNEL]
+    assert len(stereo) == len(items) * _CHUNKS_PER_ITEM
+    for player_id, layout in (("six", 6), ("eight", 8)):
+        sent = rig.audio[rig.channel_of(player_id)]
+        assert {channels for _, channels in sent} == {layout}
+        # the audio really has that many channels, and every chunk the length of the stereo one
+        assert [len(pcm) // (4 * layout) for pcm, _ in sent] == [
+            len(pcm) // (4 * 2) for pcm, _ in stereo
+        ]
+    assert rig.sent_channels() == {2}
+    six = _frames(rig.sent(rig.channel_of("six")), 6)
+    eight = _frames(rig.sent(rig.channel_of("eight")), 8)
+    item_frames = _CHUNKS_PER_ITEM * _CHUNK_FRAMES
+    for index, (item_id, channels) in enumerate(items.items()):
+        played = slice(index * item_frames, (index + 1) * item_frames)
+        source = _frames(rig.source(item_id, channels), channels)
+        if channels <= 6:
+            np.testing.assert_allclose(six[played, :channels], source, atol=1e-6)
+            assert not six[played, channels:].any()
+        np.testing.assert_allclose(eight[played, :channels], source, atol=1e-6)
+        assert not eight[played, channels:].any()
+    # the 7.1 item on the 5.1 member, which keeps the time of every frame
+    mixed_down = b"".join(
+        [chunk async for chunk in resample_pcm_audio(rig.source("item-3", 8), _pcm(8), _pcm(6))]
+    )
+    np.testing.assert_allclose(
+        six[2 * item_frames : 3 * item_frames], _frames(mixed_down, 6), atol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "items",
+    [{"item-1": 2, "item-2": 6, "item-3": 2}, {"item-1": 8, "item-2": 2, "item-3": 8}],
+)
+async def test_filters_that_hold_audio_back_lose_nothing_at_a_change_of_layout(
+    monkeypatch: pytest.MonkeyPatch, items: dict[str, int]
+) -> None:
+    """Chains that give their last audio only once more follows play every item whole, in step."""
+    held_back = ("pan=stereo|c0=c0|c1=c0", "alimiter=limit=-2dB:level=false:asc=true:latency=true")
+    rig = _LayoutSession(monkeypatch, items, {LEADER_ID: None, MEMBER_ID: 8})
+    audio = rig.player.mass.streams.audio
+    audio.get_stereo_sources.return_value = STEREO_SOURCES_UPMIX
+    audio.get_player_output_plan.side_effect = lambda protocol_id, *_args, **_kwargs: (
+        _output_plan(*held_back) if protocol_id == LEADER_ID else _output_plan()
+    )
+
+    await asyncio.wait_for(rig.play(), timeout=20)
+
+    item_frames = _CHUNKS_PER_ITEM * _CHUNK_FRAMES
+    stereo = _frames(rig.sent(), 2)
+    leader = _frames(rig.sent(rig.channel_of(LEADER_ID)), 2)
+    member = _frames(rig.sent(rig.channel_of(MEMBER_ID)), 8)
+    assert len(stereo) == len(leader) == len(member) == len(items) * item_frames
+    # the stereo member with DSP plays the left channel of the session audio on both sides
+    np.testing.assert_allclose(leader, np.repeat(stereo[:, :1], 2, axis=1), atol=1e-4)
+    upmix = _layout_member_session(2, 8, STEREO_SOURCES_UPMIX)
+    cast(
+        "MagicMock", upmix.player.mass.streams.audio.get_player_output_plan
+    ).return_value = _output_plan()
+    for index, (item_id, channels) in enumerate(items.items()):
+        played = member[index * item_frames : (index + 1) * item_frames]
+        source = rig.source(item_id, channels)
+        if channels == 2:
+            expected = _frames(await _through_pipeline(upmix, source), 8)
+        else:
+            expected = np.zeros_like(played)
+            expected[:, :channels] = _frames(source, channels)
+        np.testing.assert_allclose(played, expected, atol=1e-4)
+
+
+def _playing_layout_pipeline(session: SendspinPlaybackSession) -> _MemberPipeline:
+    """Give a session a member that plays through a 5.1 pipeline, and return that pipeline."""
+    config = _PipelineConfig(True, ("volume=0.5",), "dsp-config", output_channels=6)
+    processor = _BufferedFfmpegProcessor(
+        cast("Any", _FifoFFMpeg(None, yielding_writes=False)), _pcm(6)
+    )
+    pipeline = _MemberPipeline(MEMBER_ID, uuid4(), config, processor)
+    session._member_pipelines[MEMBER_ID] = pipeline
+    return pipeline
+
+
+async def test_a_layout_pipeline_leaves_a_dsp_change_to_a_restart() -> None:
+    """A changed chain is not taken by a pipeline in a 5.1 or 7.1 layout, without a warning."""
+    session = _layout_member_session(6, 6)
+    _playing_layout_pipeline(session)
+    session._short_buffer = True
+
+    answer = await session._hand_over_dsp("dsp-config", heard_late=True)
+
+    assert answer == LiveDspAnswer(taken=False)
+    assert not session._takes_dsp_changes("dsp-config")
+    cast("MagicMock", session.player.logger.warning).assert_not_called()
+
+
+async def test_a_layout_pipeline_that_plays_the_chain_already_has_nothing_to_restart_for() -> None:
+    """A DSP change that leaves the chain of a layout pipeline as it is counts as taken."""
+    session = _layout_member_session(6, 6)
+    pipeline = _playing_layout_pipeline(session)
+    pipeline.config = session._read_pipeline_config(MEMBER_ID)
+
+    answer = await session._hand_over_dsp("dsp-config", heard_late=True)
+
+    assert answer == LiveDspAnswer(taken=True)
