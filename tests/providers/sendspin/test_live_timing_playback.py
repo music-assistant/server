@@ -429,6 +429,25 @@ async def test_announcement_after_dropped_audio_is_heard_whole(
     assert heard[0][0] == pytest.approx(start_us + ANNOUNCEMENT_DUCK_LEAD_S * 1_000_000, abs=6_000)
 
 
+async def test_announcement_is_planned_after_the_audio_that_was_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The start offered to a group is the one the session makes: timed audio plays out."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    offered: list[int | None] = []
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        for i in range(8):
+            timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + i * 100_000_000)
+            yield _CHUNK
+            await push_stream.wait_for_commits(1 + i)
+        offered.append(push_stream.session.earliest_announcement_us())
+
+    await _play(monkeypatch, timing, _source)
+
+    assert offered == [pytest.approx(_PLAY_US + 800_000, abs=6_000)]
+
+
 async def test_track_skip_during_an_announcement_leaves_it_whole(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -3316,15 +3316,9 @@ class SendspinPlaybackSession:
         # the last chunk that starts before the announcement does is the first sent again
         resend = resend[max(0, sum(chunk.start_time_us <= not_before_us for chunk in resend) - 1) :]
         requeued: list[_PendingChunk] = []
-        # Audio played at a live source's play times is placed by its position in the
-        # source, which audio that is sent again no longer has: it plays out instead.
-        if (
-            overlay.pcm_format == self._pcm_format
-            and not self._timed_live_audio
-            and (
-                resend := await self._cut_sent_audio(
-                    push_stream, resend, max(earliest_us, not_before_us) + _ANNOUNCEMENT_MAX_WAIT_US
-                )
+        if overlay.pcm_format == self._pcm_format and (
+            resend := await self._cut_sent_audio(
+                push_stream, resend, max(earliest_us, not_before_us) + _ANNOUNCEMENT_MAX_WAIT_US
             )
         ):
             cut_us = resend[0].start_time_us
@@ -3400,6 +3394,9 @@ class SendspinPlaybackSession:
             if self._history
             else earliest_us
         )
+        if self._timed_live_audio:
+            # placed by its position in the source, which audio that is sent again no longer has
+            return earliest_us, sent_until_us, []
         pcm_format = self._pcm_format
         resend: list[_HistoryChunk] = []
         for chunk in reversed(self._history):
