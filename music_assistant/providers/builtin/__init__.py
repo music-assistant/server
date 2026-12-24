@@ -2106,8 +2106,8 @@ class BuiltinProvider(MusicProvider):
             _, provider_instance_id_or_domain, item_id = await parse_uri(uri)
             if provider_instance_id_or_domain in ("library", EXTERNAL_ID_PROVIDER):
                 continue
-            # a track of an account that is not this user's is looked up on one that is
-            if hidden_sources.issuperset(m.provider_instance for m in track.provider_mappings):
+            # a track that is also on a source this user may not see is looked up on one they may
+            if not hidden_sources.isdisjoint(m.provider_instance for m in track.provider_mappings):
                 continue
             usable[uri] = track
             uri_by_id[provider_instance_id_or_domain][item_id] = uri

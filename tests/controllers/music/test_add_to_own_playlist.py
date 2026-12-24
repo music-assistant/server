@@ -768,10 +768,11 @@ async def test_a_listed_song_of_a_hidden_source_stays_out(
             await builtin.remove_playlist_tracks(playlist_id, (1,))
 
 
+@pytest.mark.parametrize("also_on_mine", [False, True], ids=["only theirs", "also mine"])
 async def test_a_queued_song_of_a_hidden_account_is_looked_up(
-    mass: MusicAssistant, builtin: BuiltinProvider
+    mass: MusicAssistant, builtin: BuiltinProvider, also_on_mine: bool
 ) -> None:
-    """A song another user queued from their own account is saved from an account of the user."""
+    """A song on another user's own account is saved from the account of the user alone."""
     service = _service(mass)
     set_music_source_access(
         mass,
@@ -786,6 +787,8 @@ async def test_a_queued_song_of_a_hidden_account_is_looked_up(
     # some services name themselves in their items and not the account
     track.provider = "spotify"
     track.uri = "spotify://track/t1"
+    if also_on_mine:
+        track.provider_mappings |= _track("t1").provider_mappings
     db_id, playlist_id = await _target(mass, builtin)
 
     with patch.object(mass.webserver.auth, "get_user", AsyncMock(return_value=MEMBER)):
