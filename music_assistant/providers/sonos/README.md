@@ -55,6 +55,12 @@ The renderer slot of a stream URL (`/single/<session>/<queue>/…/<renderer>.<fm
 * A path without a tag is answered by the speaker with that id.
 * A path that no speaker answers gets 501: a tag from before a server restart, a retired tag, an id that is no speaker's.
 
+## A URL another controller loaded
+
+A UPnP controller (Home Assistant's Sonos integration, SoCo) plays a bare URL with `SetAVTransportURI`. The websocket api then reports the group as playing with a container that names nothing: no type, name, id or service, and no current item. Every load of ours names a container (`service.id == "mass"`), so a playing or paused group with such a container and no session or queue of ours is that case, and `update_attributes` gives it the source `external` (`SOURCE_EXTERNAL`).
+
+The websocket api says nothing else about it, so what is playing is read over UPnP: `GetPositionInfo` of AVTransport gives the URL, the title (the file name when the file has no tag), the duration and the art the speaker serves itself. It is read once for each `itemId` the playback status names, by the coordinator, and the members of the group show the result. A speaker that does not answer leaves the source without media. A pause keeps the source; going idle ends it. An answer that arrives after the source ended or the URL changed is dropped and the speaker is asked again.
+
 ## Load generation
 
 Every load raises `cloud_queue_item_generation`, and the ids of its items go out as `<item id>@<generation>`. A report or read that names an item of an earlier load is told apart from one of the current load, also when the same track is loaded again. The generation is not part of the path, so the path a speaker reads answers until the speaker accepts the next load.

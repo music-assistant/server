@@ -34,6 +34,9 @@ SOURCE_LINE_IN_OF = f"{SOURCE_LINE_IN}@"
 SOURCE_AIRPLAY = "airplay"
 SOURCE_SPOTIFY = "spotify"
 SOURCE_UNKNOWN = "unknown"
+# a URL that something else than Music Assistant or the Sonos services loaded, such as a
+# UPnP controller (Home Assistant's Sonos integration, SoCo): the speaker names no source for it
+SOURCE_EXTERNAL = "external"
 SOURCE_TV = "tv"
 SOURCE_RADIO = "radio"
 # a Music Assistant session this server did not start, such as another server's
@@ -80,6 +83,15 @@ PLAYER_SOURCE_MAP = {
         passive=True,
         can_play_pause=True,
         can_next_previous=True,
+        can_seek=True,
+    ),
+    SOURCE_EXTERNAL: PlayerSource(
+        id=SOURCE_EXTERNAL,
+        name="External",
+        passive=True,
+        can_play_pause=True,
+        # a single URL: there is nothing to skip to
+        can_next_previous=False,
         can_seek=True,
     ),
     SOURCE_MUSIC_ASSISTANT: PlayerSource(
@@ -135,6 +147,7 @@ RENDERING_CONTROL_SERVICE = "urn:schemas-upnp-org:service:RenderingControl:1"
 DEVICE_PROPERTIES_SERVICE = "urn:schemas-upnp-org:service:DeviceProperties:1"
 HT_CONTROL_SERVICE = "urn:schemas-upnp-org:service:HTControl:1"
 AUDIO_IN_SERVICE = "urn:schemas-upnp-org:service:AudioIn:1"
+AV_TRANSPORT_SERVICE = "urn:schemas-upnp-org:service:AVTransport:1"
 
 
 class EqType(StrEnum):

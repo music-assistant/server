@@ -112,6 +112,7 @@ from music_assistant.providers.sonos.const import (
     PREVIOUS_ITEMS,
     RENDERING_CONTROL_SERVICE,
     SOURCE_AIRPLAY,
+    SOURCE_EXTERNAL,
     SOURCE_LINE_IN,
     SOURCE_LINE_IN_OF,
     SOURCE_MUSIC_ASSISTANT,
@@ -129,7 +130,7 @@ from music_assistant.providers.sonos.options import (
     SonosOption,
     read_player_options,
 )
-from music_assistant.providers.sonos.upnp import UPNP_ERRORS, SonosSpeakerUpnp
+from music_assistant.providers.sonos.upnp import UPNP_ERRORS, ExternalTrack, SonosSpeakerUpnp
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable
@@ -320,6 +321,11 @@ class SonosPlayer(PlayerProtocol):
         # the playback session and the items in it the speaker ran out of audio on
         self._ran_dry: tuple[str | None, set[str]] = (None, set())
         self._announcement_media: PlayerMedia | None = None
+        # what the speaker told over UPnP about a URL that something else loaded on it, the
+        # playback item it was read for, and the read in flight
+        self._external_track: ExternalTrack | None = None
+        self._external_track_key: str | None = None
+        self._reading_external_track = False
         # the queue a session eviction released, and when (time.monotonic)
         self._evicted_cloud_queue: tuple[str, float] | None = None
         # the MA queue the speaker plays as one compressed stream over its stream url (flow
@@ -1770,10 +1776,15 @@ class SonosPlayer(PlayerProtocol):
         active_service = self._active_service(active_group)
         container = active_group.playback_metadata.get("container")
         # a Music Assistant session we did not start, such as another server's, is not our queue
-        foreign_session = active_service == MusicService.MUSIC_ASSISTANT and not (
-            group_parent or self
-        )._plays_own_session(active_group)
+        plays_own_session = (group_parent or self)._plays_own_session(active_group)
+        foreign_session = active_service == MusicService.MUSIC_ASSISTANT and not plays_own_session
         playing = self._attr_playback_state == PlaybackState.PLAYING
+        # a URL that something else loaded: every load of ours names a container, and the
+        # speaker names none for a bare URL
+        plays_external_url = not plays_own_session and self._attr_playback_state in (
+            PlaybackState.PLAYING,
+            PlaybackState.PAUSED,
+        )
         if container_type != ContainerType.AIRPLAY:
             self._own_airplay_session = False
         elif self._airplay_output() is not None:
@@ -1819,11 +1830,21 @@ class SonosPlayer(PlayerProtocol):
             self._attr_active_source = active_service
         elif container_type:
             self._attr_active_source = container_type
+        elif plays_external_url:
+            self._attr_active_source = SOURCE_EXTERNAL
+            if SOURCE_EXTERNAL not in [x.id for x in self._attr_source_list]:
+                self._attr_source_list.append(PLAYER_SOURCE_MAP[SOURCE_EXTERNAL])
         else:
             # the player has nothing loaded at all (empty queue and no service active)
             self._attr_active_source = None
 
         self._reflect_source_play_modes(active_group)
+        if self._attr_active_source == SOURCE_EXTERNAL:
+            (group_parent or self)._read_external_track(active_group.playback_item_id)
+        if group_parent is not None or self._attr_active_source != SOURCE_EXTERNAL:
+            # only the coordinator of a group that plays it keeps the track
+            self._external_track = None
+            self._external_track_key = None
 
         # special case: Sonos reports PAUSED state when MA stopped playback, and only
         # plays on by itself from a pause in a stream that waits for it
@@ -1878,6 +1899,8 @@ class SonosPlayer(PlayerProtocol):
                 album=container["name"],
                 image_url=image_url,
             )
+        if current_media is None and self._attr_active_source == SOURCE_EXTERNAL:
+            current_media = (group_parent or self)._external_media()
         # generic info from container (also when MA is playing!)
         if container and container.get("name") and container.get("id"):
             if not current_media:
@@ -4100,6 +4123,69 @@ class SonosPlayer(PlayerProtocol):
         household_id = self.discovery_info.get("householdId")
         protocols = cast("list[SonosPlayer]", self.provider.protocols)
         return [x for x in protocols if x.discovery_info.get("householdId") == household_id]
+
+    def _read_external_track(self, item_id: str | None) -> None:
+        """
+        Read what the speaker plays from a URL, once for each item the playback status names.
+
+        :param item_id: The playback item the playback status names.
+        """
+        key = item_id or ""
+        if key == self._external_track_key or self._reading_external_track:
+            return
+        self._external_track_key = key
+        self._reading_external_track = True
+        self.mass.create_task(self._fetch_external_track(key))
+
+    async def _fetch_external_track(self, key: str) -> None:
+        """
+        Read the track over UPnP and show it, on this speaker and the members of its group.
+
+        :param key: The playback item the track is read for.
+        """
+        try:
+            track = await self.upnp.read_external_track()
+        except UPNP_ERRORS as err:
+            self.logger.debug(
+                "Reading the track of %s over UPnP failed: %r", self.upnp.location, err
+            )
+            track = None
+        finally:
+            self._reading_external_track = False
+        if self._attr_active_source != SOURCE_EXTERNAL:
+            self._external_track_key = None
+            return
+        if self._external_track_key != key:
+            # the source ended and another URL began while the speaker was asked: read again
+            self.on_player_event(None)
+            return
+        self._external_track = track
+        # the members of the group show what their coordinator plays
+        members = (
+            self.provider.get_protocol(member_id)
+            for member_id in self.client.player.group_members
+            if member_id != self.protocol_id
+        )
+        for speaker in (self, *members):
+            if speaker is not None:
+                cast("SonosPlayer", speaker).on_player_event(None)
+
+    def _external_media(self) -> PlayerMedia | None:
+        """Return the URL the speaker plays that something else loaded, as media."""
+        if (track := self._external_track) is None:
+            return None
+        image_url = track.art_path
+        if image_url and image_url.startswith("/"):
+            image_url = f"http://{self.upnp.player_ip}:{self._upnp_port}{image_url}"
+        return PlayerMedia(
+            uri=track.uri,
+            media_type=MediaType.TRACK,
+            title=track.title,
+            artist=track.artist,
+            album=track.album,
+            duration=track.duration,
+            image_url=image_url,
+        )
 
     def _proxied_artwork_url(self, url: str) -> str:
         """Return the artwork URL a client outside the LAN can load."""

@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urlsplit
 
 import aiohttp
 import defusedxml.ElementTree as DefusedET
@@ -26,6 +27,7 @@ from async_upnp_client.event_handler import UpnpEventHandler, UpnpNotifyServer
 from async_upnp_client.exceptions import UpnpError
 
 from .const import (
+    AV_TRANSPORT_SERVICE,
     EVENT_SUBSCRIPTION_TIMEOUT,
     EVENTS_PATH,
     RENDERING_CONTROL_SERVICE,
@@ -158,6 +160,15 @@ class SonosSpeakerUpnp:
         """
         return await self.call(RENDERING_CONTROL_SERVICE, action, InstanceID=0, **arguments)
 
+    async def read_external_track(self) -> ExternalTrack | None:
+        """
+        Read what the speaker plays from a URL that was loaded over UPnP.
+
+        Raises one of UPNP_ERRORS when the speaker does not answer.
+        """
+        info = await self.call(AV_TRANSPORT_SERVICE, "GetPositionInfo", InstanceID=0)
+        return parse_external_track(info)
+
     async def follow(self, on_change: ChangeCallback, service_types: Sequence[str]) -> None:
         """
         Subscribe to the events of services of the speaker, or renew the subscriptions when due.
@@ -285,6 +296,73 @@ class SonosSpeakerUpnp:
                 changes[variable.name] = variable.upnp_value
         if changes:
             on_change(changes)
+
+
+@dataclass(frozen=True)
+class ExternalTrack:
+    """What a speaker reports over UPnP about a URL it plays."""
+
+    uri: str
+    title: str
+    artist: str | None = None
+    album: str | None = None
+    duration: int | None = None
+    # the path on the speaker itself, e.g. /getaa?u=...
+    art_path: str | None = None
+
+
+def parse_external_track(position_info: Mapping[str, Any]) -> ExternalTrack | None:
+    """
+    Parse the output of an AVTransport GetPositionInfo into the track it describes.
+
+    The title falls back to the file name of the URL. Malformed metadata is ignored.
+    None when the speaker reports no URL.
+
+    :param position_info: The output arguments of GetPositionInfo.
+    """
+    uri = str(position_info.get("TrackURI") or "").strip()
+    if not uri:
+        return None
+    fields: dict[str, str] = {}
+    res_duration: str | None = None
+    didl = position_info.get("TrackMetaData")
+    if isinstance(didl, str) and didl.strip() and didl.strip() != "NOT_IMPLEMENTED":
+        try:
+            root = DefusedET.fromstring(didl)
+        except DefusedET.ParseError, ValueError:
+            root = None
+        if root is not None:
+            for element in root.iter():
+                name = element.tag.rsplit("}", 1)[-1]
+                if name == "res":
+                    res_duration = element.get("duration")
+                elif element.text and element.text.strip():
+                    fields.setdefault(name, element.text.strip())
+    title = fields.get("title") or unquote(urlsplit(uri).path.rsplit("/", 1)[-1]) or uri
+    return ExternalTrack(
+        uri=uri,
+        title=title,
+        artist=fields.get("creator"),
+        album=fields.get("album"),
+        duration=_parse_upnp_duration(position_info.get("TrackDuration"))
+        or _parse_upnp_duration(res_duration),
+        art_path=fields.get("albumArtURI"),
+    )
+
+
+def _parse_upnp_duration(value: object) -> int | None:
+    """Return a UPnP H:MM:SS duration in seconds, None when it is absent or zero."""
+    if not isinstance(value, str):
+        return None
+    parts = value.split(".")[0].split(":")
+    try:
+        numbers = [int(part) for part in parts]
+    except ValueError:
+        return None
+    if len(numbers) != 3:
+        return None
+    hours, minutes, seconds = numbers
+    return (hours * 3600 + minutes * 60 + seconds) or None
 
 
 def parse_last_change(last_change_xml: str | None) -> dict[str, str]:
