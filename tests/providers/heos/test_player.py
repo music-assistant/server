@@ -118,6 +118,30 @@ def test_external_source_now_playing_still_updates_media() -> None:
     assert protocol._attr_current_media.title == "External Track"
 
 
+@pytest.mark.parametrize(
+    ("source_id", "can_restart"),
+    [
+        (heos_const.MUSIC_SOURCE_SPOTIFY, False),
+        (heos_const.MUSIC_SOURCE_LOCAL_MUSIC, True),
+    ],
+    ids=["spotify", "local_stream"],
+)
+async def test_lost_stream_recovery_reads_the_current_heos_source(
+    source_id: int, can_restart: bool
+) -> None:
+    """A fresh source reply overrides the local stream cached before a Spotify takeover."""
+    device_media = _url_stream_now_playing()
+    protocol = _make_player(device_media)
+    device = cast("MagicMock", protocol._device)
+
+    async def refresh_now_playing_media() -> None:
+        device_media.source_id = source_id
+
+    device.refresh_now_playing_media = AsyncMock(side_effect=refresh_now_playing_media)
+
+    assert await protocol.can_restart_lost_stream() is can_restart
+
+
 def test_external_source_is_ignored_during_ma_playback_transition() -> None:
     """Suppress external-source media updates while MA playback is starting."""
     protocol = _make_player(_external_now_playing(None))
@@ -514,6 +538,7 @@ async def test_inputs_of_the_device_are_marked_as_inputs() -> None:
 
     assert {x.name: x.is_input for x in protocol._attr_source_list} == {
         "Pandora": False,
+        "Spotify": False,
         "Line In 1": True,
         "Optical In 1": True,
         "Tuner": False,
@@ -581,6 +606,7 @@ async def test_the_inputs_of_the_other_devices_are_listed_as_their_inputs() -> N
     await protocol.build_source_list()
 
     assert [(x.id, x.name, x.is_input, x.owner_player_id) for x in protocol._attr_source_list] == [
+        (str(heos_const.MUSIC_SOURCE_SPOTIFY), "Spotify", False, None),
         (KITCHEN_LINE_IN, "Line In 1", True, None),
         (DEN_LINE_IN, "Line In 1", True, "2"),
         (f"{heos_const.INPUT_OPTICAL_IN_1}@2", "Optical In 1", True, "2"),
@@ -671,6 +697,41 @@ def _attached_to_a_player(protocol: HeosPlayer) -> Player:
     protocol.set_player(player)
     player.set_active_mass_source(player.player_id)
     return player
+
+
+@pytest.mark.parametrize("spotify_listed", [False, True], ids=["unlisted", "listed"])
+async def test_lost_stream_recovery_publishes_spotify_takeover(spotify_listed: bool) -> None:
+    """A Spotify takeover replaces the published MA queue and its media."""
+    protocol = _kitchen_with_den()
+    spotify = str(heos_const.MUSIC_SOURCE_SPOTIFY)
+    cast("Any", protocol.provider).music_source_list = (
+        [PlayerSource(id=spotify, name="Spotify", passive=True)] if spotify_listed else []
+    )
+    await protocol.build_source_list()
+    assert sum(source.id == spotify for source in protocol._attr_source_list) == 1
+    player = _attached_to_a_player(protocol)
+    protocol._attr_active_source = protocol.protocol_id
+    protocol._ma_controls_playback = True
+    protocol._attr_current_media = PlayerMedia(
+        uri="http://ma/stream/foo", media_type=MediaType.TRACK, title="MA Track"
+    )
+    protocol._update_player_state()
+    protocol.update_state()
+
+    device = cast("MagicMock", protocol._device)
+
+    async def refresh_now_playing_media() -> None:
+        now_playing = _external_now_playing(None)
+        now_playing.source_id = heos_const.MUSIC_SOURCE_SPOTIFY
+        now_playing.song = "Spotify Track"
+        device.now_playing_media = now_playing
+
+    device.refresh_now_playing_media = AsyncMock(side_effect=refresh_now_playing_media)
+
+    assert await protocol.can_restart_lost_stream() is False
+    assert player.active_source == spotify
+    assert player.current_media is not None
+    assert player.current_media.title == "Spotify Track"
 
 
 @pytest.mark.parametrize(
