@@ -293,6 +293,9 @@ class SonosPlayer(PlayerProtocol):
         # its leader
         self._renders_group_queue = False
         self._loaded_session_id: str | None = None
+        # whether the speaker played since the last load: until then, its report that it has
+        # nothing to play is about that load, not about a play command it was given
+        self._played_since_load = True
         self.cloud_queue_version: float = time.time()
         # advanced on every play_media: item ids are served suffixed with it, so a
         # reload of the item the speaker is already playing gets a fresh identity.
@@ -970,6 +973,7 @@ class SonosPlayer(PlayerProtocol):
                 translation_args=[self.display_name],
             )
         self._evicted_cloud_queue = None
+        self._played_since_load = False
         # what is playing stays described until its replacement is loaded below: there are
         # awaits in between, and an empty window served in that gap stops the current queue
         self._announcement_media = None
@@ -1758,6 +1762,8 @@ class SonosPlayer(PlayerProtocol):
         # map playback state
         was_playing = self._attr_playback_state == PlaybackState.PLAYING
         self._attr_playback_state = PLAYBACK_STATE_MAP[active_group.playback_state]
+        if active_group.playback_state == SonosPlayBackState.PLAYBACK_STATE_PLAYING:
+            self._played_since_load = True
 
         # figure out the active source based on the container
         container_type = active_group.container_type
@@ -2122,10 +2128,12 @@ class SonosPlayer(PlayerProtocol):
         if (
             error["errorCode"] == NO_CONTENT_ERROR
             and not error.get("itemId")
+            and self._played_since_load
             and (queue := self._resumable_queue()) is not None
         ):
             # told to play while it holds nothing, as after a stop: resume the player's queue,
-            # as play in Music Assistant does
+            # as play in Music Assistant does. A speaker that can not reach the stream server
+            # reports the same for each load, so a load that never played is not repeated
             self.mass.create_task(
                 self._resume_stopped_queue(queue.queue_id),
                 task_id=f"sonos_resume_stopped_queue_{self.protocol_id}",
