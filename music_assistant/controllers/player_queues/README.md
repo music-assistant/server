@@ -869,7 +869,7 @@ for audiobooks and podcast episodes; a finished one starts over from the beginni
 
 Listening time is wall-clock time, kept only for audiobooks, podcasts and radio
 (`listening_session`). A session runs while the queue plays one book, one station, or episodes of
-one podcast, for one user, and starts only on an item whose audio reached the player. A session
+one podcast, for one user, and counts only items whose audio reached the player. A session
 ends at every full UTC hour, so the statistics count its time in the hour it played in. It is
 written to `listening_sessions` every report interval and when it ends, once it holds a second of
 playing. A gap between two player updates counts for at most the report interval plus 5 seconds,

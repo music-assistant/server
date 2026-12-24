@@ -365,6 +365,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if queue.state != PlaybackState.IDLE:
             queue_data.played_session_id = queue_data.started_session_id
 
+        # a player that goes offline changes none of the keys
+        self._update_listening_session(queue)
+
         # return early if nothing changed
         if len(changed_keys) == 0:
             return
@@ -373,7 +376,6 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             queue_id, queue, prev_state, new_state, changed_keys, output_player_ids
         )
         self._refresh_stream_metadata(queue)
-        self._update_listening_session(queue)
 
         # handle sending a playback progress report
         # we do this every 30 seconds or when the state changes
@@ -1014,6 +1016,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         playing_item = (
             queue.current_item if queue.state == PlaybackState.PLAYING and queue.available else None
         )
+        # a player can name an item it never received audio for
+        if playing_item and playing_item.queue_item_id not in queue_data.served_item_ids:
+            playing_item = None
         media_item = playing_item.media_item if playing_item else None
         listened_item: Audiobook | Podcast | Radio | ItemMapping | None = None
         if isinstance(media_item, Audiobook | Radio):
@@ -1063,8 +1068,6 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             and playing_item
             and listened_item
             and playing_item.userid
-            # a player can name an item it never received audio for
-            and playing_item.queue_item_id in queue_data.served_item_ids
         ):
             queue_data.listening_session = ListeningSession(
                 listened_item=listened_item,

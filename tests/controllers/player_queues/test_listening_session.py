@@ -74,7 +74,7 @@ MEDIA_ITEMS: dict[str, Audiobook | PodcastEpisode | Radio | Track] = {
 
 
 def _controller(
-    userid: str | None, served: bool, episode_2_userid: str | None = None
+    userid: str | None, served_item_ids: tuple[str, ...], episode_2_userid: str | None = None
 ) -> PlayerQueuesController:
     items = [
         QueueItem(
@@ -96,7 +96,7 @@ def _controller(
         QUEUE_ID: PlayerQueueData(
             queue=queue,
             items=items,
-            served_item_ids=dict.fromkeys(MEDIA_ITEMS) if served else {},
+            served_item_ids=dict.fromkeys(served_item_ids),
         )
     }
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
@@ -115,10 +115,13 @@ def _play(
     Returns the written sessions as (item_id, media_type, userid, start offset, seconds).
     """
     start = HOUR_START
+    position = 0
     clock = Mock(return_value=start)
     with patch("music_assistant.controllers.player_queues.playback_tracker.time.time", clock):
-        for elapsed, (offset, state, queue_item_id, available) in enumerate(reports):
+        for offset, state, queue_item_id, available in reports:
             clock.return_value = start + offset
+            # an offline player keeps reporting its last position
+            position += available
             player = SimpleNamespace(
                 player_id=QUEUE_ID,
                 resolve_output_protocol=lambda queue_item_id=queue_item_id: SimpleNamespace(
@@ -129,8 +132,7 @@ def _play(
                 name="Queue",
                 available=available,
                 playback_state=state,
-                # changes with every report, like a playing player's position does
-                corrected_elapsed_time=elapsed,
+                corrected_elapsed_time=position,
                 group_members=[],
                 fake_paused=False,
             )
@@ -149,11 +151,11 @@ def _play(
 
 
 @pytest.mark.parametrize(
-    ("userid", "served", "expected"),
+    ("userid", "served_item_ids", "expected"),
     [
         (
             "user_1",
-            True,
+            ("book_1",),
             [
                 (0, 31),
                 (0, 45),
@@ -165,17 +167,17 @@ def _play(
                 (7200, 15),
             ],
         ),
-        (None, True, []),
-        ("user_1", False, []),
+        (None, ("book_1",), []),
+        ("user_1", (), []),
     ],
 )
 def test_audiobook_playing_time_is_written_per_session(
-    userid: str | None, served: bool, expected: list[tuple[int, int]]
+    userid: str | None, served_item_ids: tuple[str, ...], expected: list[tuple[int, int]]
 ) -> None:
     """Only played and reported time counts, split per hour; a clock set back takes none off."""
     playing, paused = PlaybackState.PLAYING, PlaybackState.PAUSED
     sessions = _play(
-        _controller(userid, served),
+        _controller(userid, served_item_ids),
         (
             (0, playing, "book_1", True),
             (10, playing, "book_1", True),
@@ -210,14 +212,18 @@ def test_audiobook_playing_time_is_written_per_session(
 
 
 @pytest.mark.parametrize(
-    ("episode_2_userid", "expected"),
+    ("episode_2_userid", "served_item_ids", "expected"),
     [
         (
             "user_1",
+            tuple(MEDIA_ITEMS),
             [("podcast_1", "podcast", "user_1", 0, 40), ("radio_1", "radio", "user_1", 100, 25)],
         ),
+        # the player names the second episode without having received its audio
+        ("user_1", ("episode_1", "track_1"), [("podcast_1", "podcast", "user_1", 0, 20)]),
         (
             "user_2",
+            tuple(MEDIA_ITEMS),
             [
                 ("podcast_1", "podcast", "user_1", 0, 20),
                 ("podcast_1", "podcast", "user_2", 20, 20),
@@ -227,12 +233,14 @@ def test_audiobook_playing_time_is_written_per_session(
     ],
 )
 def test_episodes_count_for_their_podcast_radio_for_itself_and_tracks_not_at_all(
-    episode_2_userid: str, expected: list[tuple[str, str, str, int, int]]
+    episode_2_userid: str,
+    served_item_ids: tuple[str, ...],
+    expected: list[tuple[str, str, str, int, int]],
 ) -> None:
     """Episodes of one podcast played in a row form one session per user who added them."""
     playing = PlaybackState.PLAYING
     sessions = _play(
-        _controller("user_1", served=True, episode_2_userid=episode_2_userid),
+        _controller("user_1", served_item_ids, episode_2_userid=episode_2_userid),
         (
             (0, playing, "episode_1", True),
             (20, playing, "episode_2", True),
