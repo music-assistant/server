@@ -301,6 +301,13 @@ async def test_a_live_input_is_opened_in_its_own_layout_for_a_member_that_has_on
     rig = _LayoutSession(monkeypatch, {"input": source_channels}, layouts)
     rig.player.flow_mode = continuous
     asked = rig.make_live_input()
+    # the pulls the session keeps while the input is open
+    pulls: list[dict[int, int]] = []
+    monkeypatch.setattr(
+        SendspinPlaybackSession,
+        "_wait_for_buffer_drain",
+        AsyncMock(side_effect=lambda: pulls.append(dict(rig.session._item_pulls))),
+    )
 
     await asyncio.wait_for(rig.play(), timeout=20)
 
@@ -316,7 +323,7 @@ async def test_a_live_input_is_opened_in_its_own_layout_for_a_member_that_has_on
         else:
             assert played.any()
     # no member that joins starts a live input again
-    assert rig.session._item_pulls == {}
+    assert pulls == [{}]
 
 
 @pytest.mark.parametrize(
