@@ -72,6 +72,7 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_OUTPUT_CHANNELS,
+    CONF_STEREO_SOURCES,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
     CONF_VALUE_DISABLED,
@@ -92,6 +93,7 @@ from music_assistant.constants import (
     MASS_LOGGER_NAME,
     MIN_CROSSFADE_DURATION,
     MULTI_CHANNEL_LAYOUTS,
+    STEREO_SOURCES_FRONT_SPEAKERS,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
@@ -200,6 +202,7 @@ from music_assistant.helpers.ffmpeg import (
     FFMpeg,
     add_input_fflag,
     get_ffmpeg_overlay_stream,
+    get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -1421,6 +1424,7 @@ class StreamsAudio:
         chunk_seconds: float = 1.0,
         source_wait_timeout: float | None = STREAM_SLOT_WAIT_TIMEOUT,
         slot_holder: AudioBuffer | None = None,
+        channel_conform: bool = True,
     ) -> AsyncGenerator[bytes]:
         """
         Get audio stream for given media details as raw PCM.
@@ -1442,13 +1446,15 @@ class StreamsAudio:
         :param slot_holder: The audio buffer this stream fills, which the provider lists as
             the holder of its slot. A buffer that is no longer needed once the slot is there
             gets no audio: its source is not opened.
+        :param channel_conform: Widen or fold the channel count before the filters.
+            False when those filters already place the channels.
         :raises ProviderStreamLimitError: If the provider has no free slot within the timeout.
         """
         media_args = (streamdetails, pcm_format, seek_position, filter_params, chunk_seconds)
         media_stream = (
             self._get_restarting_radio_media_stream(*media_args)
             if streamdetails.media_type == MediaType.RADIO
-            else self._get_media_stream(*media_args, slot_holder)
+            else self._get_media_stream(*media_args, slot_holder, channel_conform)
         )
         # resolve the exact owning instance (even when flagged unavailable) so the
         # slot is charged to the account that issued the streamdetails
@@ -1847,16 +1853,22 @@ class StreamsAudio:
         :param player: The protocol that renders the audio, if it is attached.
         :param protocol_id: The id of the protocol that renders the audio.
         """
-        own = player.player.own_protocol if player and player.player else None
-        fallback = (
-            self.mass.config.get_protocol_value(own.protocol_id, CONF_OUTPUT_CHANNELS, "stereo")
-            if own
-            else "stereo"
+        return self._get_rendering_protocol_value(
+            player, protocol_id, CONF_OUTPUT_CHANNELS, "stereo"
         )
-        source_id = protocol_id
-        if player:
-            source_id = player.underlying_protocol_id or player.protocol_id
-        return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
+
+    def get_stereo_sources(self, player: PlayerProtocol) -> str:
+        """
+        Return how a stereo or mono source plays in the 5.1 or 7.1 stream of a protocol.
+
+        Front speakers only, all speakers or upmix, stored where the output channels of that
+        protocol are (see `get_output_channels`).
+
+        :param player: The protocol that renders the audio.
+        """
+        return self._get_rendering_protocol_value(
+            player, player.protocol_id, CONF_STEREO_SOURCES, STEREO_SOURCES_FRONT_SPEAKERS
+        )
 
     def stream_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
         """
@@ -1896,12 +1908,9 @@ class StreamsAudio:
 
         :param queue_item: The queue item, which plays on the player of its queue.
         """
-        player = self.mass.players.get_player(
+        protocol = self._get_next_play_protocol(
             self.mass.player_queues.player_id_for(queue_item.queue_id)
         )
-        # the output a play request picks, so that audio prepared ahead of a start is in the
-        # layout the start plays
-        protocol = self.mass.players.get_next_play_protocol(player) if player is not None else None
         if protocol is None:
             return 2
         return self.stream_channel_count(
@@ -2127,7 +2136,13 @@ class StreamsAudio:
             else None
         )
         try:
-            async with aclosing(self._iter_audio_source_pcm(streamdetails, pcm_format)) as pcm:
+            async with aclosing(
+                self._iter_audio_source_pcm(
+                    streamdetails,
+                    pcm_format,
+                    source_session.player_id if source_session is not None else None,
+                )
+            ) as pcm:
                 async for chunk in pcm:
                     bytes_received += len(chunk)
                     if analysis_tap is not None:
@@ -2358,12 +2373,25 @@ class StreamsAudio:
                 )
             # read from buffer with filters applied (volume normalization, speed, fade-in, etc.)
             # if no processing needed, this yields directly from the buffer
+            channel_conform = True
+            if pcm_format.channels > 2 and (
+                stereo_source_filter := self._stereo_source_filter(
+                    self.mass.player_queues.player_id_for(queue_item.queue_id),
+                    audio_buffer.pcm_format.channels,
+                    pcm_format.channels,
+                )
+            ):
+                # after the volume normalization of the item, in place of the widening onto
+                # the front pair, which FFmpeg would run ahead of every filter
+                filter_params.append(stereo_source_filter)
+                channel_conform = False
             media_stream_gen = audio_buffer.get_stream(
                 output_format=pcm_format,
                 seek_position_ms=seek_position_ms,
                 filter_params=filter_params or None,
                 exact_seek=exact_seek,
                 gain_stage=gain_stage,
+                channel_conform=channel_conform,
             )
 
             first_chunk_received = False
@@ -5169,6 +5197,7 @@ class StreamsAudio:
         filter_params: list[str] | None,
         chunk_seconds: float,
         audio_buffer: AudioBuffer | None = None,
+        channel_conform: bool = True,
     ) -> AsyncGenerator[bytes]:
         """
         Stream one provider source as raw PCM.
@@ -5255,6 +5284,7 @@ class StreamsAudio:
             loglevel=ffmpeg_loglevel,
             pass_fds=pass_fds,
             verify_ssl=streamdetails.verify_ssl,
+            channel_conform=channel_conform,
         )
 
         try:
@@ -5917,8 +5947,16 @@ class StreamsAudio:
         self,
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
+        player_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
-        """Yield PCM for an AudioSource, bypassing ffmpeg when formats match."""
+        """
+        Yield PCM for an AudioSource, bypassing ffmpeg when formats match.
+
+        :param streamdetails: The stream details of the source.
+        :param pcm_format: Output PCM format the consumer wants.
+        :param player_id: The player the source plays on, whose stereo sources setting
+            places a stereo source in a 5.1 or 7.1 stream.
+        """
         # deliberately the advertised format: an AudioSource provider states the
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
@@ -5928,12 +5966,20 @@ class StreamsAudio:
                     yield chunk
             return
         # format mismatch → fall back to ffmpeg for resampling (still small chunks)
+        stereo_source_filter = (
+            self._stereo_source_filter(
+                player_id, streamdetails.audio_format.channels, pcm_format.channels
+            )
+            if pcm_format.channels > 2
+            else None
+        )
         async with aclosing(
             self.get_media_stream(
                 streamdetails=streamdetails,
                 pcm_format=pcm_format,
-                filter_params=None,
+                filter_params=[stereo_source_filter] if stereo_source_filter else None,
                 chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
+                channel_conform=stereo_source_filter is None,
             )
         ) as media_stream:
             async for chunk in media_stream:
@@ -6005,6 +6051,55 @@ class StreamsAudio:
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
         return dsp
+
+    def _stereo_source_filter(
+        self, player_id: str | None, input_channels: int, output_channels: int
+    ) -> str | None:
+        """
+        Return the filter that places a mono or stereo source in the stream of a player, or None.
+
+        :param player_id: The player the audio plays on.
+        :param input_channels: Channel count of the audio being read.
+        :param output_channels: Channel count of the stream being opened.
+        """
+        if input_channels > 2 or output_channels <= 2:
+            return None
+        if (protocol := self._get_next_play_protocol(player_id)) is None:
+            return None
+        return get_ffmpeg_stereo_source_filter(
+            self.get_stereo_sources(protocol), input_channels, output_channels
+        )
+
+    def _get_next_play_protocol(self, player_id: str | None) -> PlayerProtocol | None:
+        """
+        Return the protocol a player renders through when it plays now, or None.
+
+        :param player_id: The player of the queue or the source.
+        """
+        player = self.mass.players.get_player(player_id) if player_id else None
+        # the output a play request picks, so that audio prepared ahead of a start is in the
+        # layout the start plays
+        return self.mass.players.get_next_play_protocol(player) if player is not None else None
+
+    def _get_rendering_protocol_value(
+        self, player: PlayerProtocol | None, protocol_id: str, key: str, default: str
+    ) -> str:
+        """
+        Return an audio setting of the protocol that renders the audio (see `get_output_channels`).
+
+        :param player: The protocol that renders the audio, if it is attached.
+        :param protocol_id: The id of the protocol that renders the audio.
+        :param key: The key of the setting.
+        :param default: The value when no protocol stores one.
+        """
+        own = player.player.own_protocol if player and player.player else None
+        fallback = (
+            self.mass.config.get_protocol_value(own.protocol_id, key, default) if own else default
+        )
+        source_id = protocol_id
+        if player:
+            source_id = player.underlying_protocol_id or player.protocol_id
+        return self.mass.config.get_protocol_value(source_id, key, fallback)
 
     def _is_dsp_active_for_queue(self, queue_id: str | None) -> bool:
         """

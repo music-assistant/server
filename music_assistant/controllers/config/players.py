@@ -51,6 +51,7 @@ from music_assistant.constants import (
     CONF_ENTRY_POWER_CONTROL_CUTS_POWER,
     CONF_ENTRY_POWER_ON_STARTUP_TIME,
     CONF_ENTRY_SAMPLE_RATES,
+    CONF_ENTRY_STEREO_SOURCES,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_EXPOSE_PLAYER_TO_HA,
     CONF_HIDE_IN_UI,
@@ -1327,11 +1328,18 @@ class PlayerConfigMixin:
             if not player.underlying_protocol_id:
                 # output channel is configurable per player(protocol), a protocol that rides
                 # on another one plays the output channels of that protocol
-                default_entries.append(
-                    _create_output_channels_config_entry(
-                        player, self._get_value_of_protocol(player, CONF_OUTPUT_CHANNELS)
-                    )
+                output_channels = _create_output_channels_config_entry(
+                    player, self._get_value_of_protocol(player, CONF_OUTPUT_CHANNELS)
                 )
+                default_entries.append(output_channels)
+                # how stereo sources play matters only where 5.1 or 7.1 is a choice
+                if any(
+                    option.value in MULTI_CHANNEL_LAYOUTS.values()
+                    for option in output_channels.options
+                ):
+                    default_entries.append(
+                        replace(CONF_ENTRY_STEREO_SOURCES, advanced=output_channels.advanced)
+                    )
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
             default_entries.append(_create_playback_method_config_entry(player))

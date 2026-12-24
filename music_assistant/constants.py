@@ -188,6 +188,11 @@ MULTI_CHANNEL_LAYOUTS: Final[dict[int, str]] = {
     6: ChannelLayout.LAYOUT_5_1.value,
     8: ChannelLayout.LAYOUT_7_1.value,
 }
+# How a stereo or mono source plays in a 5.1 or 7.1 stream.
+CONF_STEREO_SOURCES: Final[str] = "stereo_sources"
+STEREO_SOURCES_FRONT_SPEAKERS: Final[str] = "front_speakers"
+STEREO_SOURCES_ALL_SPEAKERS: Final[str] = "all_speakers"
+STEREO_SOURCES_UPMIX: Final[str] = "upmix"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
@@ -592,6 +597,22 @@ CONF_ENTRY_OUTPUT_CHANNELS = ConfigEntry(
     default_value="stereo",
     category="protocol_generic",
     advanced=True,
+    requires_reload=True,
+)
+
+CONF_ENTRY_STEREO_SOURCES = ConfigEntry(
+    key=CONF_STEREO_SOURCES,
+    type=ConfigEntryType.STRING,
+    options=[
+        ConfigValueOption(STEREO_SOURCES_FRONT_SPEAKERS),
+        ConfigValueOption(STEREO_SOURCES_ALL_SPEAKERS),
+        ConfigValueOption(STEREO_SOURCES_UPMIX),
+    ],
+    default_value=STEREO_SOURCES_FRONT_SPEAKERS,
+    category="protocol_generic",
+    # one value only can be named: left, right and mono enable it too, where it does nothing
+    depends_on=CONF_OUTPUT_CHANNELS,
+    depends_on_value_not="stereo",
     requires_reload=True,
 )
 

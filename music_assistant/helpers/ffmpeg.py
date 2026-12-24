@@ -22,6 +22,8 @@ from music_assistant.constants import (
     CACHE_ATTR_LIBSOXR_PRESENT,
     MASS_USER_AGENT,
     MULTI_CHANNEL_LAYOUTS,
+    STEREO_SOURCES_ALL_SPEAKERS,
+    STEREO_SOURCES_UPMIX,
     VERBOSE_LOG_LEVEL,
 )
 
@@ -58,6 +60,16 @@ _CREDENTIAL_HEADER_PATTERN: Final = re.compile(r"\b(authorization|cookie):[^\n]*
 # restores its original level. _get_channel_conform_filter avoids the same loss on the
 # main decode path by duplicating the channel instead.
 _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
+
+# Each side of a stereo source on every speaker of that side, centre and LFE silent.
+_ALL_SPEAKERS_PANS: Final[dict[int, str]] = {
+    6: "pan=5.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR",
+    8: "pan=7.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR|SL=FL|SR=FR",
+}
+# The surround filter puts out its audio half a window (4096 samples by default) late, at
+# every sample rate. Padding the end and trimming that much off the start lines the upmix up
+# with its source to the sample and keeps its length.
+_UPMIX_DELAY_SAMPLES: Final[int] = 2048
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
 # so every input we open has to bring its own copy.
@@ -143,6 +155,7 @@ class FFMpeg(AsyncProcess):
         verify_ssl: bool = True,
         log_line_handler: Callable[[str], bool] | None = None,
         buffer_stdin: bool = True,
+        channel_conform: bool = True,
     ) -> None:
         """Initialize AsyncProcess."""
         ffmpeg_args = get_ffmpeg_args(
@@ -155,6 +168,7 @@ class FFMpeg(AsyncProcess):
             extra_output_args=extra_output_args or [],
             loglevel=loglevel,
             verify_ssl=verify_ssl,
+            channel_conform=channel_conform,
         )
         self.audio_input = audio_input
         self.input_format = input_format
@@ -553,6 +567,7 @@ async def get_ffmpeg_stream(
     extra_output_args: list[str] | None = None,
     pass_fds: tuple[int, ...] = (),
     verify_ssl: bool = True,
+    channel_conform: bool = True,
 ) -> AsyncGenerator[bytes]:
     """
     Get the ffmpeg audio stream as async generator.
@@ -571,6 +586,8 @@ async def get_ffmpeg_stream(
     :param extra_output_args: Extra ffmpeg arguments for the output.
     :param pass_fds: Descriptors ffmpeg needs to open its input(s).
     :param verify_ssl: Whether the certificate of an https source must be verified.
+    :param channel_conform: Widen or fold the channel count before the caller's filters.
+        False when those filters already place the channels, as a stereo upmix does.
     :raises ProviderStreamLimitError: When the source had no free stream slot.
     :raises AudioSourceRefusedError: When the live source refused the consumer.
     :raises AudioError: When ffmpeg exits uncleanly or feeding it the input audio fails.
@@ -596,6 +613,7 @@ async def get_ffmpeg_stream(
         collect_log_history=True,
         pass_fds=pass_fds,
         verify_ssl=verify_ssl,
+        channel_conform=channel_conform,
     ) as ffmpeg_proc:
         # read final chunks from stdout
         iterator: AsyncIterator[bytes]
@@ -711,6 +729,39 @@ def get_ffmpeg_resample_filter(
     return resample_filter
 
 
+def get_ffmpeg_stereo_source_filter(
+    stereo_sources: str, input_channels: int, output_channels: int
+) -> str | None:
+    """
+    Return the filter that places a mono or stereo source in a 5.1 or 7.1 stream.
+
+    The filter puts out the full layout, so it takes the place of the widening onto the front
+    pair: pass ``channel_conform=False`` with it. None means the source plays on the front
+    pair as it does without the filter: for front speakers only, for a source of more than
+    two channels and for a stream that is not 5.1 or 7.1.
+
+    :param stereo_sources: How stereo sources play (the stereo sources setting).
+    :param input_channels: Channel count of the source.
+    :param output_channels: Channel count of the stream.
+    """
+    layout = MULTI_CHANNEL_LAYOUTS.get(output_channels)
+    if layout is None or input_channels > 2:
+        return None
+    if stereo_sources == STEREO_SOURCES_ALL_SPEAKERS:
+        placement = _ALL_SPEAKERS_PANS[output_channels]
+    elif stereo_sources == STEREO_SOURCES_UPMIX:
+        placement = (
+            f"apad=pad_len={_UPMIX_DELAY_SAMPLES},"
+            f"surround=chl_out={layout}:lfe=0,"
+            f"atrim=start_sample={_UPMIX_DELAY_SAMPLES}"
+        )
+    else:
+        return None
+    if input_channels == 1:
+        return f"pan=stereo|c0=c0|c1=c0,{placement}"
+    return placement
+
+
 def get_ffmpeg_args(  # noqa: PLR0915
     input_format: AudioFormat,
     output_format: AudioFormat,
@@ -721,6 +772,7 @@ def get_ffmpeg_args(  # noqa: PLR0915
     extra_output_args: list[str] | None = None,
     loglevel: str = "error",
     verify_ssl: bool = True,
+    channel_conform: bool = True,
 ) -> list[str]:
     """Collect all args to send to the ffmpeg process."""
     filter_params = list(filter_params)
@@ -881,7 +933,9 @@ def get_ffmpeg_args(  # noqa: PLR0915
 
     # runs ahead of the caller's own filters, so channel-aware ones such as the
     # per-channel preamp see the conformed layout instead of the source layout
-    if channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels):
+    if channel_conform and (
+        channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels)
+    ):
         filter_params = [channel_filter, *filter_params]
 
     if resample_filter := get_ffmpeg_resample_filter(input_format, output_format):
