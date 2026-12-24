@@ -182,7 +182,7 @@ async def _scheduled_marker(
 
 @pytest.mark.parametrize("media_type", list(LISTINGS))
 async def test_marker_follows_the_listing(media_type: MediaType, clock: _Clock) -> None:
-    """The marker stays the same for an unchanged listing and changes with every change."""
+    """The marker of an unchanged listing stays the same; an added or removed item changes it."""
     account = _Account(40)
     provider, _get_data = _make_provider(account)
 
