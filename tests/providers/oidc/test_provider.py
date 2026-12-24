@@ -162,6 +162,79 @@ async def test_app_sign_in_names_no_issuer(
         )
 
 
+@pytest.mark.parametrize(
+    ("changes", "dropped", "translation_key"),
+    [
+        (
+            {"metadata_overrides": {"authorization_response_iss_parameter_supported": True}},
+            "iss",
+            "idp_iss_mismatch",
+        ),
+        (
+            {"token_status": 400, "token_body": b'{"error": "invalid_client"}'},
+            None,
+            "token_exchange_failed",
+        ),
+        ({"token_status": 503, "token_body": b"Service Unavailable"}, None, "idp_unreachable"),
+        ({"claim_overrides": {"aud": "another-client"}}, None, "id_token_invalid"),
+        (
+            {"missing_claims": {"preferred_username"}, "userinfo_subject": "someone-else"},
+            None,
+            "userinfo_failed",
+        ),
+        ({"published_keys": {"keys": "none"}}, None, "idp_misconfigured"),
+    ],
+    ids=[
+        "response_without_issuer",
+        "client_refused",
+        "token_endpoint_failing",
+        "id_token_for_another_client",
+        "userinfo_of_another_subject",
+        "no_key_set",
+    ],
+)
+async def test_a_refused_sign_in_tells_which_step_failed(
+    auth_manager: AuthenticationManager,
+    provider: OIDCAuthProvider,
+    idp: IdentityProvider,
+    changes: dict[str, Any],
+    dropped: str | None,
+    translation_key: str,
+) -> None:
+    """
+    A sign-in that fails names the step that failed, and keeps the details for the log.
+
+    :param changes: What the identity provider does differently.
+    :param dropped: The callback parameter that does not arrive, if any.
+    :param translation_key: The expected translation key.
+    """
+    for name, value in changes.items():
+        setattr(idp, name, value)
+    started = await auth_manager.get_authorization_url(INSTANCE_ID)
+    assert started is not None
+    url, pending = started
+    callback = idp.authorize(url)
+    if dropped:
+        del callback[dropped]
+
+    with pytest.raises(LoginFlowError) as err:
+        await provider.complete_authorization(pending, callback)
+
+    assert err.value.translation_key == translation_key
+    assert idp.issuer not in str(err.value)
+
+
+async def test_an_identity_provider_that_is_down_is_not_available(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A provider that can not be reached is told apart from one that changed its setup."""
+    provider = await _load(auth_manager.mass, issuer="https://127.0.0.1:1/")
+
+    await provider._check_availability()
+
+    assert provider.get_sign_in_method().unavailable_reason == "idp_unreachable"
+
+
 async def test_unavailable_identity_provider(
     auth_manager: AuthenticationManager, provider: OIDCAuthProvider, idp: IdentityProvider
 ) -> None:
@@ -175,7 +248,7 @@ async def test_unavailable_identity_provider(
 
     method = provider.get_sign_in_method()
     assert not method.available
-    assert method.unavailable_reason == "idp_unreachable"
+    assert method.unavailable_reason == "idp_misconfigured"
     assert await auth_manager.get_authorization_url(INSTANCE_ID) is None
     await asyncio.sleep(0)  # subscribers are called in the next round of the event loop
     assert events == [EventType.AUTH_SIGNIN_METHODS_UPDATED]

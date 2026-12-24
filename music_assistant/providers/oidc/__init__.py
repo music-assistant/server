@@ -12,7 +12,12 @@ from yarl import URL
 
 from music_assistant.constants import CONF_VERIFY_SSL
 from music_assistant.controllers.webserver.helpers.login_flow import LoginFlowError
-from music_assistant.helpers.oidc import OIDCClient, OIDCError, is_valid_oidc_scopes
+from music_assistant.helpers.oidc import (
+    OIDCClient,
+    OIDCError,
+    OIDCErrorReason,
+    is_valid_oidc_scopes,
+)
 from music_assistant.helpers.util import is_public_url
 from music_assistant.models.auth_provider import AuthProvider
 
@@ -49,6 +54,34 @@ if TYPE_CHECKING:
 
 IDP_UNREACHABLE: Final = "idp_unreachable"
 SIGN_IN_FAILED: Final = "authentication_failed"
+# The translation key and the text that tell a user why the identity provider could not sign in
+SIGN_IN_ERRORS: Final = {
+    OIDCErrorReason.UNREACHABLE: (
+        IDP_UNREACHABLE,
+        "The identity provider is not available right now",
+    ),
+    OIDCErrorReason.RESPONSE_ISSUER: (
+        "idp_iss_mismatch",
+        "The sign-in came back from another identity provider than it was started with",
+    ),
+    OIDCErrorReason.TOKEN_EXCHANGE: (
+        "token_exchange_failed",
+        "The identity provider did not accept the sign-in of Music Assistant",
+    ),
+    OIDCErrorReason.ID_TOKEN: (
+        "id_token_invalid",
+        "The answer of the identity provider could not be verified",
+    ),
+    OIDCErrorReason.USERINFO: (
+        "userinfo_failed",
+        "The identity provider did not give the profile of the user",
+    ),
+}
+# Every other reason is a provider that changed since it was set up
+IDP_MISCONFIGURED: Final = (
+    "idp_misconfigured",
+    "The identity provider can no longer be used the way it is set up",
+)
 # Seconds between two attempts to reach an identity provider that is not available
 AVAILABILITY_RETRY: Final = 60
 
@@ -188,7 +221,7 @@ class OIDCAuthProvider(AuthProvider):
             )
         except OIDCError as err:
             self._set_unavailable(err)
-            raise LoginFlowError(IDP_UNREACHABLE, str(err)) from err
+            raise _get_login_flow_error(err) from err
         self._set_available()
         return url
 
@@ -221,9 +254,7 @@ class OIDCAuthProvider(AuthProvider):
             )
         except OIDCError as err:
             self.logger.warning("Sign-in with %s refused: %s", self.sign_in_label, err)
-            raise LoginFlowError(
-                SIGN_IN_FAILED, "The answer of the identity provider could not be verified"
-            ) from err
+            raise _get_login_flow_error(err) from err
         return build_identity(
             self._client.issuer,
             claims,
@@ -292,9 +323,20 @@ class OIDCAuthProvider(AuthProvider):
         :param err: Why the identity provider can not be used.
         """
         self._next_check_at = time.monotonic() + AVAILABILITY_RETRY
-        if self._unavailable_reason is not None:
+        reason = _get_login_flow_error(err).translation_key
+        if self._unavailable_reason == reason:
             self.logger.debug("%s is still not available: %s", self.sign_in_label, err)
             return
-        self._unavailable_reason = IDP_UNREACHABLE
+        self._unavailable_reason = reason
         self.logger.warning("%s is not available to sign in with: %s", self.sign_in_label, err)
         self.mass.signal_event(EventType.AUTH_SIGNIN_METHODS_UPDATED)
+
+
+def _get_login_flow_error(err: OIDCError) -> LoginFlowError:
+    """
+    Return the error that tells a user why the identity provider could not sign in.
+
+    :param err: What went wrong; its message is for the log only.
+    """
+    translation_key, message = SIGN_IN_ERRORS.get(err.reason, IDP_MISCONFIGURED)
+    return LoginFlowError(translation_key, message)
