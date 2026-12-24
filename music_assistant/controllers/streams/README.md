@@ -766,8 +766,12 @@ for the most channels it pulls any source in. The core asks it in two places onl
 has to know the width of a pull before the pull is made: `queue_item_channel_count()`, so the
 buffer of an item holds what the pull reads, and the width check ahead of a crossfade in a
 stream that is pulled, so two items are mixed only when both are pulled in the same count and
-play gapless otherwise. `stream_channel_count()` and the selection of formats and sample rates
-never ask it: the players of such a protocol keep the formats they have without it.
+play gapless otherwise. Sendspin is such a protocol: while a member of a group has a 5.1 or
+7.1 layout, its session pulls a 5.1 or 7.1 source in that source's layout and a stereo source
+in stereo, so there a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade (see
+the Sendspin provider README). `stream_channel_count()` and the selection of formats and
+sample rates never ask it: the players of such a protocol keep the formats they have
+without it.
 
 The buffer, the PCM format of an item, of a flow stream and of a live source, the output
 format and the announcement route all ask `stream_channel_count()`. What a stream sends to its

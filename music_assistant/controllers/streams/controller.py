@@ -802,7 +802,7 @@ class StreamsController(CoreController):
             return media.uri
         # Determine flow_mode from the playback method setting of the protocol that plays it.
         # This is done here (just-in-time) because the player's protocol determines this
-        flow_mode = _plays_as_flow(protocol_player, media.media_type)
+        flow_mode = plays_as_flow(protocol_player, media.media_type)
         if protocol_player is not None:
             # the flow stream is not the stream of the item it starts with. A position-based
             # url plays whatever the queue holds there once it is fetched, so it is not tied
@@ -950,7 +950,7 @@ class StreamsController(CoreController):
         :param player: The protocol that renders the stream.
         :param queue_item: The queue item the stream carries.
         """
-        source_is_lossy = not _plays_as_flow(
+        source_is_lossy = not plays_as_flow(
             player, queue_item.media_type
         ) and self._item_delivery.source_is_lossy(
             queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
@@ -1339,7 +1339,7 @@ class StreamsController(CoreController):
             protocol_player = (
                 self.mass.players.get_output_protocol(player_id) if player_id else None
             )
-            if _plays_as_flow(protocol_player, media.media_type):
+            if plays_as_flow(protocol_player, media.media_type):
                 return self._queue_flow_pcm(
                     media.source_id, media.queue_item_id, media.queue_session_id, pcm_format
                 )
@@ -4140,7 +4140,7 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     return None
 
 
-def _plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
+def plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
     """
     Return whether a queue plays as one continuous (flow) stream rather than one per item.
 
