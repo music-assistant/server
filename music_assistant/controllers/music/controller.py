@@ -27,6 +27,7 @@ from music_assistant_models.enums import (
     ProviderType,
     SortDirection,
     SortField,
+    TaskScheduleType,
     TaskStatus,
 )
 from music_assistant_models.errors import (
@@ -69,6 +70,7 @@ from music_assistant_models.playlog_update import PlaylogUpdate
 
 from music_assistant.constants import (
     CONF_ENTRY_LIBRARY_SYNC_BACK,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_PROVIDERS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
@@ -2972,6 +2974,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             if not self.library_supported(provider, media_type):
                 continue
             await self._schedule_provider_mediatype_sync(provider, media_type, True)
+        # TODO: remove after 2.13 release
+        self._migrate_library_sync_schedule(provider)
 
     async def unschedule_provider_sync(
         self, provider_instance_id: str, clear_persisted_state: bool = True
@@ -4328,6 +4332,31 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             metadata=self._get_sync_task_metadata(provider, media_type),
             allow_retry=True,
         )
+
+    def _migrate_library_sync_schedule(self, provider: MusicProvider) -> None:
+        """
+        Move the sync tasks of a marked streaming provider from the former 12 hour default to 24.
+
+        Acts once on the marker the config migration set on existing provider instances, so a
+        12 hour schedule the user picks afterwards is kept.
+
+        :param provider: The loaded music provider whose sync tasks are scheduled.
+        """
+        pending_key = (
+            f"{CONF_PROVIDERS}/{provider.instance_id}/values/{CONF_LIBRARY_SYNC_SCHEDULE_PENDING}"
+        )
+        if not self.mass.config.get(pending_key):
+            return
+        if provider.is_streaming_provider:
+            for media_type in MediaType:
+                try:
+                    task = self.mass.tasks.get_task(self._get_sync_task_id(provider, media_type))
+                except InvalidDataError:
+                    continue
+                schedule = task.schedule
+                if schedule and schedule.type == TaskScheduleType.HOURLY and schedule.every == 12:
+                    self.mass.tasks.update_task_schedule(task.id, TaskSchedule.hourly(every=24))
+        self.mass.config.remove(pending_key)
 
     async def _get_user_for_provider(
         self, provider_mappings_or_instance_id: Iterable[ProviderMapping] | str

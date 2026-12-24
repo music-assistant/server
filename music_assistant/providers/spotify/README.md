@@ -41,9 +41,9 @@ listing:
   middle, or a first page that does not continue with the start of the held list) loads the
   whole listing again.
 
-The list is served without a check for 12 hours, the library sync interval, so the background
-jobs check it about twice a day. A refresh, and a sync that sees the episode count change, check
-it right away. Played state and resume points in the list only come from the pages read.
+The list is served without a check for 12 hours, so the background jobs check it at most about
+twice a day. A refresh, and a sync that sees the episode count change, check it right away.
+Played state and resume points in the list only come from the pages read.
 Playing a podcast skips the episodes the list marks as played and, with podcast progress sync
 on, requests the live resume point of each one it does not, until it finds the one to play. So
 when a person (not a background job) asks for the list and its oldest unplayed episode lies past
