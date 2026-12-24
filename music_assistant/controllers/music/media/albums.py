@@ -67,6 +67,7 @@ from music_assistant.helpers.compare import (
     compare_album_evidence,
     compare_artists,
     compare_strings,
+    is_explicit_album,
     loose_compare_strings,
     strip_album_retail_suffix,
 )
@@ -1477,9 +1478,11 @@ class AlbumsController(MediaControllerBase[Album]):
         :return: The provider domains linked, for the search to skip.
         """
         resolved: list[MusicBrainzRelease] = []
+        db_tracks = await self.get_library_album_tracks(db_album.item_id)
+        explicit = is_explicit_album(db_album, db_tracks)
 
         async def resolve_release() -> MusicBrainzRelease | None:
-            if release := await musicbrainz.resolve_release(db_album):
+            if release := await musicbrainz.resolve_release(db_album, explicit=explicit):
                 resolved.append(release)
             return release
 
@@ -1487,13 +1490,15 @@ class AlbumsController(MediaControllerBase[Album]):
             MediaType.ALBUM, musicbrainz.aggregate_evidence(db_album)
         ):
             linked = await self._link_musicbrainz_entity(db_album, resolve_release)
-            if (
-                resolved
-                and self.mass.provider_proxy.active
-                and (db_tracks := await self.get_library_album_tracks(db_album.item_id))
-            ):
+            if resolved and self.mass.provider_proxy.active and db_tracks:
                 linked |= await self._link_musicbrainz_entity(
-                    db_album, partial(musicbrainz.digital_edition, resolved[0], len(db_tracks))
+                    db_album,
+                    partial(
+                        musicbrainz.digital_edition,
+                        resolved[0],
+                        len(db_tracks),
+                        explicit=explicit,
+                    ),
                 )
         return linked
 
@@ -1565,15 +1570,22 @@ class AlbumsController(MediaControllerBase[Album]):
         :param musicbrainz: The MusicBrainz provider.
         """
         edition: MusicBrainzBarcodeRelease | None = None
+        db_tracks: Sequence[Track] = ()
+        if album.provider == "library":
+            db_tracks = await self.get_library_album_tracks(album.item_id)
+        explicit = is_explicit_album(album, db_tracks)
         async with musicbrainz.aggregate_answer(
             MediaType.ALBUM, musicbrainz.aggregate_evidence(album), aggregate_only=True
         ):
-            if not (release := await musicbrainz.resolve_release(album, aggregate_only=True)):
+            release = await musicbrainz.resolve_release(
+                album, explicit=explicit, aggregate_only=True
+            )
+            if release is None:
                 return []
-            if album.provider == "library" and (
-                db_tracks := await self.get_library_album_tracks(album.item_id)
-            ):
-                edition = await musicbrainz.digital_edition(release, len(db_tracks))
+            if db_tracks:
+                edition = await musicbrainz.digital_edition(
+                    release, len(db_tracks), explicit=explicit
+                )
         linked = await provider_mappings_from_urls(
             self.mass, relation_urls(release.relations), MediaType.ALBUM, exclude_domains=set()
         )
@@ -2283,6 +2295,10 @@ def _matching_provider_track(db_track: Track, provider_tracks: Sequence[Track]) 
     # a digital release stores its single disc as disc 0 or 1
     position = (db_track.disc_number or 1, db_track.track_number)
     for provider_track in provider_tracks:
+        if db_track.metadata.explicit and provider_track.metadata.explicit is False:
+            # the same song on the clean edition; the other way around the services
+            # disagree too often on what is explicit to tell the editions apart
+            continue
         if (
             (provider_track.disc_number or 1, provider_track.track_number) == position
             and compare_strings(provider_track.name, db_track.name, strict=False)

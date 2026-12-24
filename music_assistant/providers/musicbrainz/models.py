@@ -275,6 +275,7 @@ class MusicBrainzBarcodeRelease(DataClassDictMixin):
     status: str | None = None
     country: str | None = None
     date: str | None = None
+    disambiguation: str | None = None
     barcode: str | None = None
     artist_credit: list[MusicBrainzArtistCredit] | None = None
     media: list[MusicBrainzMedia] = field(default_factory=list)

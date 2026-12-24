@@ -1189,6 +1189,17 @@ def compare_explicit(base: MediaItemMetadata, compare: MediaItemMetadata) -> boo
     return None
 
 
+def is_explicit_album(album: Album, tracks: Iterable[Track] = ()) -> bool:
+    """
+    Return whether an album is known to be explicit, by its own flag or by one of its tracks.
+
+    :param album: The album.
+    :param tracks: The tracks of the album, as far as they are at hand.
+    """
+    # not every music service flags the album itself, so its flag alone never rules it out
+    return bool(album.metadata.explicit) or any(track.metadata.explicit for track in tracks)
+
+
 @lru_cache(maxsize=1024)
 def _normalize_version_tokens(value: str) -> tuple[str, ...]:
     """Return meaningful, deduplicated version tokens in stable order."""

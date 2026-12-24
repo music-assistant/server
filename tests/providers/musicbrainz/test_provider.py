@@ -43,6 +43,7 @@ from music_assistant.providers.musicbrainz.provider import (
     TrackToMatch,
     _edition_rank,
     _length_matches,
+    is_clean_release,
     pair_release_tracks,
     relation_urls,
 )
@@ -1811,6 +1812,84 @@ async def test_resolve_release_by_name_looks_up_two_editions_at_most() -> None:
 
     assert await provider.resolve_release(_album_item(), library_track_count=10) is None
     assert _requested(get_data) == ["release?query", "release/rel-0", "release/rel-1"]
+
+
+@pytest.mark.parametrize("flagged_by", ["tracks", "album", None])
+async def test_resolve_release_by_name_skips_the_clean_editions_of_an_explicit_album(
+    flagged_by: str | None,
+) -> None:
+    """An explicit album is not taken for a clean edition, however likely that one ranks."""
+    candidates = {
+        "count": 3,
+        "releases": [
+            _edition("rel-clean", date="2003") | {"disambiguation": "clean"},
+            _edition("rel-clean-lyrics", date="2004") | {"disambiguation": "deluxe, Clean lyrics"},
+            _edition("rel-explicit", country="US") | {"disambiguation": "explicit"},
+        ],
+    }
+    provider, _ = _routed_provider(
+        {
+            "release?query": candidates,
+            "release/rel-clean": _release_lookup("rel-clean"),
+            "release/rel-explicit": _release_lookup("rel-explicit"),
+        }
+    )
+    album = _album_item()
+    album.metadata.explicit = flagged_by == "album"
+
+    release = await provider.resolve_release(
+        album, library_track_count=10, explicit=flagged_by == "tracks"
+    )
+
+    assert release is not None
+    assert release.id == ("rel-explicit" if flagged_by else "rel-clean")
+
+
+async def test_resolve_release_by_release_group_skips_the_clean_edition() -> None:
+    """The one digital edition left without the clean one identifies an explicit album."""
+    listing = {
+        "release-count": 2,
+        "release-offset": 0,
+        "releases": [
+            _edition("rel-clean") | {"disambiguation": "clean"},
+            _edition("rel-explicit") | {"disambiguation": "explicit"},
+        ],
+    }
+    provider, _ = _routed_provider(
+        {
+            "release?release-group": listing,
+            "release/rel-explicit": _release_lookup("rel-explicit"),
+        }
+    )
+    album = _album_item(external_ids={(ExternalID.MB_RELEASEGROUP, "rg-in-rainbows")})
+
+    assert await provider.resolve_release(album, library_track_count=10) is None
+    release = await provider.resolve_release(album, library_track_count=10, explicit=True)
+
+    assert release is not None
+    assert release.id == "rel-explicit"
+
+
+@pytest.mark.parametrize(
+    ("disambiguation", "clean"),
+    [
+        ("clean", True),
+        ("Clean lyrics", True),
+        ("Dolby Atmos mix, clean", True),
+        ("clean/edited version", True),
+        ("explicit", False),
+        ("censored artwork", False),
+        ("edited tracklist", False),
+        ("cleaned up master", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_is_clean_release(disambiguation: str | None, clean: bool) -> None:
+    """Only a label that names the clean edition counts, not one about the artwork or tracks."""
+    release = MusicBrainzRelease(id="rel", title="In Rainbows", disambiguation=disambiguation)
+
+    assert is_clean_release(release) is clean
 
 
 async def test_resolve_release_by_name_needs_an_artist() -> None:

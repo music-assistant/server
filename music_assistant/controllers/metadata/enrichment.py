@@ -49,7 +49,7 @@ from music_assistant.controllers.music.helpers import (
     provider_mappings_from_urls,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
-from music_assistant.helpers.compare import compare_strings
+from music_assistant.helpers.compare import compare_strings, is_explicit_album
 from music_assistant.helpers.external_ids import is_valid_barcode, is_valid_isrc
 from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.models.music_provider import MusicProvider
@@ -1006,6 +1006,7 @@ class MetadataEnrichmentMixin:
             return False
         try:
             db_tracks = await self.mass.music.albums.get_library_album_tracks(album.item_id)
+            explicit = is_explicit_album(album, db_tracks)
             edition: MusicBrainzBarcodeRelease | None = None
             async with musicbrainz.aggregate_answer(
                 MediaType.ALBUM, musicbrainz.aggregate_evidence(album)
@@ -1013,10 +1014,12 @@ class MetadataEnrichmentMixin:
                 # a forced refresh asks MusicBrainz again, rather than reading a cached result
                 async with self.mass.cache.handle_refresh(force_refresh):
                     release = await musicbrainz.resolve_release(
-                        album, library_track_count=len(db_tracks) or None
+                        album, library_track_count=len(db_tracks) or None, explicit=explicit
                     )
                     if release is not None and db_tracks:
-                        edition = await musicbrainz.digital_edition(release, len(db_tracks))
+                        edition = await musicbrainz.digital_edition(
+                            release, len(db_tracks), explicit=explicit
+                        )
                 if (
                     release is not None
                     and album.mbid
