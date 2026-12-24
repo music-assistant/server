@@ -499,8 +499,13 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :param items: The items to add to the playlist.
         :return: Managed background task for the requested playlist update.
         """
-        known_items = {item.uri: item for item in items if item.uri}
-        uris = [item.uri for item in items if item.uri]
+        known_items: dict[str, PlaylistPlayableItem] = {}
+        uris: list[str] = []
+        for item in items:
+            await asyncio.sleep(0)  # yield to eventloop
+            if item.uri:
+                known_items[item.uri] = item
+                uris.append(item.uri)
         return await self._queue_adding_items(db_playlist_id, uris, known_items=known_items)
 
     async def add_playlist_track(self, db_playlist_id: str | int, track_uri: str) -> None:
@@ -1969,17 +1974,24 @@ class PlaylistController(MediaControllerBase[Playlist]):
         uris: list[str],
         *,
         parent_uri: str | None = None,
-        known_items: Mapping[str, PlaylistPlayableItem] | None = None,
+        known_items: dict[str, PlaylistPlayableItem] | None = None,
     ) -> BackgroundTask:
         """Queue adding items to a playlist, as the current user."""
         playlist_name = (await self._get_editable_library_item(db_playlist_id)).name
         user = get_current_user()
         user_id = user.user_id if user else None
+
+        async def _add_items() -> None:
+            await self._handle_add_playlist_tracks(
+                db_playlist_id, uris, user_id, parent_uri, known_items
+            )
+            if known_items:
+                # a finished task stays in the history and only needs its items for a retry
+                known_items.clear()
+
         return self.mass.tasks.run_background_task(
             name=f"Add items to playlist {playlist_name}",
-            handler=lambda: self._handle_add_playlist_tracks(
-                db_playlist_id, uris, user_id, parent_uri, known_items
-            ),
+            handler=_add_items,
             translation_key="add_playlist_tracks",
             translation_owner=self.translation_owner,
             translation_args=[playlist_name],

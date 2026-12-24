@@ -1258,7 +1258,7 @@ class PlayerQueuesController(
         :return: Managed background task for the playlist update.
         """
         queue_id = self._resolve_queue_id(queue_id)
-        items = self._playlist_items(queue_id)
+        items = await self._playlist_items(queue_id)
         return await self.mass.music.playlists.add_playlist_items(db_playlist_id, items)
 
     @api_command(
@@ -1275,7 +1275,7 @@ class PlayerQueuesController(
         :return: Managed background task that fills the new playlist.
         """
         queue_id = self._resolve_queue_id(queue_id)
-        items = self._playlist_items(queue_id)
+        items = await self._playlist_items(queue_id)
         playlist = await self.mass.music.playlists.create_playlist(name)
         return await self.mass.music.playlists.add_playlist_items(playlist.item_id, items)
 
@@ -3935,7 +3935,7 @@ class PlayerQueuesController(
             return queue_id
         return self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
 
-    def _playlist_items(self, queue_id: str) -> list[PlaylistPlayableItem]:
+    async def _playlist_items(self, queue_id: str) -> list[PlaylistPlayableItem]:
         """Return the queue's playlist-compatible items, checking player access."""
         self._check_player_permission(queue_id)
         if not (queue := self.get(queue_id)):
@@ -3948,11 +3948,12 @@ class PlayerQueuesController(
                 translation_owner=self.translation_owner,
                 translation_args=[queue.display_name],
             )
-        items = [
-            cast("PlaylistPlayableItem", media_item_with_image(item))
-            for item in queue_items
-            if item.media_item and item.media_type in PLAYLIST_MEDIA_TYPES
-        ]
+        items: list[PlaylistPlayableItem] = []
+        # the queue can change while the loop is suspended
+        for item in list(queue_items):
+            await asyncio.sleep(0)  # yield to eventloop
+            if item.media_item and item.media_type in PLAYLIST_MEDIA_TYPES:
+                items.append(cast("PlaylistPlayableItem", media_item_with_image(item)))
         if not items:
             raise InvalidDataError("No valid items in queue to save as playlist.")
         return items

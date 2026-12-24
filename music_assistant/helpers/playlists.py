@@ -577,7 +577,7 @@ def construct_media_item_from_playlist_item(
     elif media_type == MediaType.PODCAST_EPISODE:
         if not item.podcast:
             return None
-        p_provider = item.podcast.provider_domain or item_provider
+        p_provider = _related_item_provider(item.podcast, item_provider, mass)
         p_item_id = item.podcast.item_id or item.podcast.name
         podcast_mapping = ItemMapping(
             item_id=p_item_id,
@@ -806,6 +806,20 @@ def _collect_external_ids(metadata: dict[str, str]) -> set[tuple[ExternalID, str
     return external_ids
 
 
+def _related_item_provider(
+    info: ArtistInfo | AlbumInfo | PodcastInfo, item_provider: str, mass: MusicAssistant
+) -> str:
+    """Return the provider instance or domain an entry's artist, album or podcast is on."""
+    # Prefer the captured instance when it exists locally; otherwise fall back to
+    # the domain so sibling instances can be tried later.
+    if info.provider_instance and (
+        not info.provider_domain
+        or mass.get_provider(info.provider_instance, return_unavailable=True)
+    ):
+        return info.provider_instance
+    return info.provider_domain or item_provider
+
+
 def _construct_track(
     item: PlaylistItem,
     metadata: dict[str, str],
@@ -820,7 +834,7 @@ def _construct_track(
     """Construct a Track from playlist item data, including artists and album."""
     artists: UniqueList[Artist | ItemMapping] = UniqueList()
     for artist_info in item.artists:
-        artist_provider = artist_info.provider_domain or item_provider
+        artist_provider = _related_item_provider(artist_info, item_provider, mass)
         artist_item_id = artist_info.item_id or artist_info.name
         artists.append(
             ItemMapping(
@@ -832,15 +846,7 @@ def _construct_track(
         )
     album_mapping: ItemMapping | None = None
     if item.album:
-        # Prefer the captured instance when it exists locally; otherwise fall back to
-        # the domain so sibling instances can be tried later.
-        album_provider = item.album.provider_instance or item.album.provider_domain or item_provider
-        if (
-            item.album.provider_instance
-            and item.album.provider_domain
-            and not mass.get_provider(item.album.provider_instance, return_unavailable=True)
-        ):
-            album_provider = item.album.provider_domain
+        album_provider = _related_item_provider(item.album, item_provider, mass)
         album_item_id = item.album.item_id or item.album.name
         album_year = metadata.get("album_year", "")
         album_mapping = ItemMapping(
@@ -901,16 +907,20 @@ def _select_provider_mapping(
     )
 
 
-def _provider_domain(full_item: MediaItem, provider: str) -> str:
-    """Return the domain of the provider of a related item, going by the item's own mappings."""
-    return next(
-        (
-            mapping.provider_domain
+def _reference_provider(
+    full_item: MediaItem, provider: str, preferred_instance: str | None
+) -> tuple[str, str]:
+    """Return the domain and instance of the provider a reference to a related item names."""
+    # a reference has no mappings of its own, the item that holds it is on the same provider
+    mapping = _select_provider_mapping(
+        {
+            mapping
             for mapping in full_item.provider_mappings
-            if mapping.provider_instance == provider
-        ),
-        provider,
+            if provider in (mapping.provider_instance, mapping.provider_domain)
+        },
+        preferred_instance,
     )
+    return (mapping.provider_domain, mapping.provider_instance) if mapping else (provider, provider)
 
 
 def collect_artist_infos(
@@ -934,9 +944,10 @@ def collect_artist_infos(
             a_item_id = mapping.item_id
             a_instance = mapping.provider_instance
         else:
-            a_domain = _provider_domain(full_item, artist.provider)
+            a_domain, a_instance = _reference_provider(
+                full_item, artist.provider, preferred_instance
+            )
             a_item_id = artist.item_id
-            a_instance = artist.provider
         artist_infos.append(
             ArtistInfo(
                 name=artist.name,
@@ -968,9 +979,8 @@ def collect_album_info(
         al_item_id = mapping.item_id
         al_instance = mapping.provider_instance
     else:
-        al_domain = _provider_domain(full_item, album.provider)
+        al_domain, al_instance = _reference_provider(full_item, album.provider, preferred_instance)
         al_item_id = album.item_id
-        al_instance = album.provider
     return AlbumInfo(
         name=album.name,
         provider_domain=al_domain,
@@ -1000,9 +1010,8 @@ def collect_podcast_info(
         p_item_id = mapping.item_id
         p_instance = mapping.provider_instance
     else:
-        p_domain = _provider_domain(full_item, podcast.provider)
+        p_domain, p_instance = _reference_provider(full_item, podcast.provider, preferred_instance)
         p_item_id = podcast.item_id
-        p_instance = podcast.provider
     return PodcastInfo(
         name=podcast.name,
         provider_domain=p_domain,

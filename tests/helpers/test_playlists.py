@@ -22,6 +22,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemImage,
     MediaItemMetadata,
+    PodcastEpisode,
     ProviderMapping,
     Radio,
     SoundEffect,
@@ -2413,6 +2414,60 @@ def test_media_item_to_playlist_item_track_round_trip_preserves_own_image() -> N
 
     assert reconstructed is not None
     assert reconstructed.metadata.images == UniqueList([image])
+
+
+@pytest.mark.parametrize("named_by", ["plex--2", "plex"], ids=["instance", "domain"])
+@pytest.mark.parametrize(
+    ("loaded", "expected"),
+    [(("plex--1", "plex--2"), "plex--2"), (("plex--1",), "plex")],
+    ids=["own source loaded", "own source gone"],
+)
+def test_referenced_artist_album_and_podcast_keep_their_source(
+    named_by: str, loaded: tuple[str, ...], expected: str
+) -> None:
+    """A track or episode that only refers to them leads back to its own source."""
+
+    def _reference(media_type: MediaType) -> ItemMapping:
+        return ItemMapping(
+            media_type=media_type, item_id=f"{media_type}1", provider=named_by, name="Name"
+        )
+
+    mass = MagicMock()
+    mass.get_provider.side_effect = lambda ref, **_kwargs: (
+        MagicMock(domain="plex", instance_id=ref) if ref in loaded else None
+    )
+    mapping = ProviderMapping(item_id="1", provider_domain="plex", provider_instance="plex--2")
+    track = Track(
+        item_id="1",
+        provider="plex--2",
+        name="Song",
+        provider_mappings={mapping},
+        artists=UniqueList([_reference(MediaType.ARTIST)]),
+        album=_reference(MediaType.ALBUM),
+    )
+    episode = PodcastEpisode(
+        item_id="1",
+        provider="plex--2",
+        name="Episode",
+        position=1,
+        provider_mappings={mapping},
+        podcast=_reference(MediaType.PODCAST),
+    )
+    entries = [media_item_to_playlist_item(item) for item in (track, episode)]
+
+    read_track, read_episode = (
+        construct_media_item_from_playlist_item(entry, mass)
+        for entry in parse_m3u(generate_m3u("Mix", entries))
+    )
+
+    assert isinstance(read_track, Track)
+    assert read_track.album is not None
+    assert isinstance(read_episode, PodcastEpisode)
+    assert [
+        read_track.artists[0].provider,
+        read_track.album.provider,
+        read_episode.podcast.provider,
+    ] == [expected] * 3
 
 
 def _apply_single_moves(items: list[int], steps: list[tuple[int, int]]) -> list[int]:

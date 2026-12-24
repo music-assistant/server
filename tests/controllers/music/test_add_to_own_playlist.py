@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -447,6 +449,23 @@ async def test_the_songs_of_a_queue_are_saved_as_a_lookup_would_save_them(
     assert await _names(builtin, playlist_id) == ["Song t1", "Song t2"]
     assert entries[0].images
     assert entries[0] == _stored(media_item_to_playlist_item(full_track))
+
+
+async def test_a_finished_add_does_not_hold_on_to_its_songs(
+    mass: MusicAssistant, builtin: BuiltinProvider
+) -> None:
+    """The songs handed over are let go once they are added, though the task stays listed."""
+    _service(mass)
+    track = _track("t1")
+    song = weakref.ref(track)
+    db_id, _ = await _target(mass, builtin)
+
+    task = await _finished(mass, await mass.music.playlists.add_playlist_items(db_id, [track]))
+    del track
+    gc.collect()
+
+    assert mass.tasks.get_task(task.id).status == TaskStatus.SUCCESS
+    assert song() is None
 
 
 async def test_a_song_of_a_queue_without_all_its_details_is_looked_up(

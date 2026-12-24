@@ -250,7 +250,7 @@ async def test_a_lookup_in_a_task_is_traced_to_where_the_task_was_made() -> None
     queues.mass.music = MagicMock(
         playlists=MagicMock(add_playlist_items=AsyncMock(side_effect=lambda *_: added.set()))
     )
-    queues._playlist_items = MagicMock(return_value=[])  # type: ignore[method-assign]
+    queues._playlist_items = AsyncMock(return_value=[])  # type: ignore[method-assign]
     server = MusicAssistant.__new__(MusicAssistant)
     server.loop = asyncio.get_running_loop()
     server.loop_thread_id = threading.get_ident()
