@@ -958,6 +958,34 @@ async def test_receiver_config_hands_the_mdns_service_over(tmp_path: Path) -> No
     assert not re.search(r"\{[A-Z_]+\}", config)
 
 
+async def test_receiver_config_receives_classic_airplay_as_the_provider_reads_it(
+    tmp_path: Path,
+) -> None:
+    """A shairport-sync built for AirPlay 2 gets told what it does not do by itself."""
+    prov = AirPlayReceiverProvider.__new__(AirPlayReceiverProvider)
+    prov.mass = MagicMock()
+    prov.mass.players.get_player.return_value = None
+    daemon = MagicMock(
+        player_id="pl0123456789ab",
+        airplay_name="Player A",
+        lip_sync_correction_ms=0,
+        port=7000,
+        config_file=str(tmp_path / "shairport.conf"),
+    )
+    daemon.metadata_pipe.path = str(tmp_path / "metadata")
+    daemon.audio_pipe.path = str(tmp_path / "audio")
+
+    await prov._create_config_file(daemon)
+
+    config = (tmp_path / "shairport.conf").read_text(encoding="utf-8")
+    general_section = config.split("metadata =", 1)[0]
+    assert 'service_type = "classic";' in general_section
+    pipe_section = config.split("\npipe =", 1)[1].split("};", 1)[0]
+    assert 'output_format = "S16_LE";' in pipe_section
+    assert "output_rate = 44100;" in pipe_section
+    assert "output_channels = 2;" in pipe_section
+
+
 # --- mDNS publishing -------------------------------------------------------------
 
 _PROVIDER = "music_assistant.providers.airplay_receiver.provider"
