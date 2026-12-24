@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections import defaultdict
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote, urlparse
 
@@ -111,9 +113,18 @@ NETWORK_URL_PATTERN: Final = re.compile(
 ENTITY_ID_PATTERN: Final = re.compile(r"([a-z_]+)\.([a-z0-9_]+)")
 # the account or server in the default name of a provider, as in "Spotify [account]"
 PROVIDER_ACCOUNT_PATTERN: Final = re.compile(r".*\[(.+)\]")
+# the players, the entities that control them and the users that come and go in a log; a rotated
+# log can hold the removal of one without its arrival
+LOGGED_NAME_PATTERN: Final = re.compile(
+    r"\] (?:(?:(?:Player \(type \w+\) added|PlayerControl registered): [^/\r\n]+/|"
+    r"Player(?:Control)? removed: )(?P<player>[^\r\n]+?)(?: \((?P<entity>\w+\.\w+)\))?|"
+    r"(?:WebSocket client authenticated as|Ingress user authenticated:) (?P<user>[^\r\n]+)|"
+    r"User (?P<display_name>[^\r\n]+) requested playback\.)$",
+    re.MULTILINE,
+)
 
 
-async def get_personal_data(mass: MusicAssistant, player_names: Iterable[str] = ()) -> PersonalData:
+async def get_personal_data(mass: MusicAssistant, log: str = "") -> PersonalData:
     """
     Return the names, folders and secrets of this install.
 
@@ -121,12 +132,18 @@ async def get_personal_data(mass: MusicAssistant, player_names: Iterable[str] = 
     the passwords, tokens and accounts the providers were set up with.
 
     :param mass: The MusicAssistant instance.
-    :param player_names: The names of players that this install may no longer know.
+    :param log: A log of this install, to also return the names it holds of players and users
+        that are gone since.
     """
+    logged_names: dict[str, set[str]] = defaultdict(set)
+    for match in LOGGED_NAME_PATTERN.finditer(log):
+        for kind, name in match.groupdict().items():
+            if name:
+                logged_names[kind].add(name)
     names: dict[str, str] = {}
     folders: set[str] = set()
     secret_values: dict[str, str] = {}
-    _add_entities(mass, names)
+    _add_entities(mass, names, logged_names["entity"])
     _add_settings(mass, names, folders, secret_values)
     for location in mass.storage.get_locations():
         if location.managed:
@@ -147,8 +164,10 @@ async def get_personal_data(mass: MusicAssistant, player_names: Iterable[str] = 
     for user in await mass.webserver.auth.list_users():
         _add_account(names, "user", user.username)
         _add_account(names, "user", user.display_name)
+    for name in logged_names["user"] | logged_names["display_name"]:
+        _add_account(names, "user", name)
     # the names last, as the name of a player or provider says more than that of an account
-    _add_player_names(mass, names, player_names)
+    _add_player_names(mass, names, logged_names["player"])
     _add_provider_names(mass, names)
     # an account or player named after a provider is not personal, and logs are full of those
     provider_types = {
@@ -201,9 +220,12 @@ def _add_provider_names(mass: MusicAssistant, names: dict[str, str]) -> None:
                 _add_account(names, "account", account.group(1))
 
 
-def _add_entities(mass: MusicAssistant, names: dict[str, str]) -> None:
+def _add_entities(
+    mass: MusicAssistant, names: dict[str, str], other_entity_ids: Iterable[str]
+) -> None:
     """Add the Home Assistant entities that the players are controlled with."""
-    for _, value in _iter_settings(mass, CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+    settings = _iter_settings(mass, CONF_PLAYERS, CONF_PLAYER_PROTOCOLS)
+    for value in chain((value for _, value in settings), other_entity_ids):
         if entity_id := ENTITY_ID_PATTERN.fullmatch(value):
             domain, name = entity_id.groups()
             names[value] = f"{domain}.{get_placeholder('entity', name)}"

@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import platform
-import re
 import resource
 import shutil
 import sys
@@ -59,15 +58,6 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 10
 # maximum time one section contributor may take before it is dropped from the report
 SECTION_TIMEOUT = 2.0
-
-# the name of a player, or of the entity that controls one, in the log record of its arrival
-# or removal, as a rotated log may only hold the last one
-_RE_LOGGED_PLAYER_NAME = re.compile(
-    r"\] (?:(?:Player \(type \w+\) added|PlayerControl registered): [^/\r\n]+/|"
-    r"Player(?:Control)? removed: )"
-    r"([^\r\n]+?)(?: \(\w+\.\w+\))?$",
-    re.MULTILINE,
-)
 
 # core controller attributes on MusicAssistant that may implement get_diagnostics
 CORE_CONTROLLER_ATTRS = (
@@ -160,9 +150,7 @@ class DiagnosticsController(CoreController):
     async def get_log(self) -> str:
         """Return the (sanitized) content of the current log file."""
         log = await self.mass.get_application_log()
-        # a player that is gone, such as that of a web browser, only has its name in the log
-        player_names = set(_RE_LOGGED_PLAYER_NAME.findall(log))
-        personal_data = await get_personal_data(self.mass, player_names)
+        personal_data = await get_personal_data(self.mass, log)
         return await asyncio.to_thread(sanitize_log, log, personal_data)
 
     async def get_personal_data(self) -> PersonalData:

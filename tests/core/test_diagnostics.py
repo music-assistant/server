@@ -682,7 +682,7 @@ async def test_get_log(
     mass.config.set(f"{CONF_PLAYERS}/gone", {"name": "Bobs Phone"})
     provider = MockProvider("test_controls")
     control = PlayerControl(
-        id="switch.amp", provider=provider.instance_id, name="Carols Amp (switch.amp)"
+        id="switch.hifi", provider=provider.instance_id, name="Carols Amp (switch.hifi)"
     )
     with patch.object(mass, "get_provider", return_value=provider):
         await mass.players._publish_player(mass.players._create_player("gone"))
@@ -693,6 +693,9 @@ async def test_get_log(
         mass.players.remove_player_control(control.id)
     logger = logging.getLogger("music_assistant.test")
     logger.info("Alices Bedroom and Bobs Phone play, Carols Amp is on")
+    logger.info("WebSocket client authenticated as dave")
+    logger.info("User Dave Jones requested playback.")
+    logger.info("Password changed for user dave, switch.hifi is off, Dave Jones left")
     formatter = logging.Formatter(
         "%(asctime)s.%(msecs)03d %(levelname)s (%(threadName)s) [%(name)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
@@ -706,7 +709,10 @@ async def test_get_log(
     names = ("Alices Bedroom", "Bobs Phone", "Carols Amp")
     alice, bob, carol = (get_placeholder("player", name) for name in names)
     assert f"{alice} and {bob} play, {carol} is on" in log
-    assert not [name for name in names if name in log]
+    amp = f"switch.{get_placeholder('entity', 'hifi')}"
+    dave, dave_jones = (get_placeholder("user", name) for name in ("dave", "Dave Jones"))
+    assert f"Password changed for user {dave}, {amp} is off, {dave_jones} left" in log
+    assert not [name for name in (*names, "hifi", "dave", "Dave Jones") if name in log]
 
 
 async def _seed_library_track(mass: MusicAssistant) -> None:
