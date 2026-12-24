@@ -36,8 +36,10 @@ from .aggregate import (
 from .breaker import CircuitBreaker
 from .client import ProxyClient, ProxyUnavailableError
 from .constants import (
+    AGGREGATE_MAX_COST,
     AGGREGATE_REFUSALS_TO_STOP,
     AGGREGATE_TIMEOUT,
+    BACKGROUND_POINTS_PER_MINUTE,
     DEFAULT_RETRY_AFTER,
     DOMAIN,
     NOT_SERVED_MARKER,
@@ -46,6 +48,7 @@ from .constants import (
     PROXY_TIMEOUT,
     PROXY_URL_ENV,
     X_CACHE,
+    X_CACHE_FETCHED,
 )
 
 if TYPE_CHECKING:
@@ -82,7 +85,11 @@ class ProxyBudgetUsedUpError(ResourceTemporarilyUnavailable):
 # provider request matches as it is not in the routing table; the direct call it falls back
 # to is MA's own request to the MusicBrainz mirror, which spends no shared key
 AGGREGATE_ROUTE: Final = routes.Route(
-    key="aggregate", hosts=frozenset(), path_prefixes=(), direct_spends_shared_key=False
+    key="aggregate",
+    hosts=frozenset(),
+    path_prefixes=(),
+    miss_cost=AGGREGATE_MAX_COST,
+    direct_spends_shared_key=False,
 )
 
 
@@ -109,6 +116,9 @@ class ProviderProxyController(CoreController):
         self._route_breakers: defaultdict[str, CircuitBreaker] = defaultdict(CircuitBreaker)
         # monotonic time until which the proxy budget of this install is used up
         self._budget_wait_until = 0.0
+        # the points background work may still spend, and the monotonic time they were counted at
+        self._background_points: float = BACKGROUND_POINTS_PER_MINUTE
+        self._background_points_at = 0.0
         # by route key: until when the proxy does not serve it, and whether the proxy refused it
         self._not_served_until: dict[str, float] = {}
         self._refused_routes: set[str] = set()
@@ -159,6 +169,7 @@ class ProviderProxyController(CoreController):
             "token_valid": self._client.token_valid,
             "breaker_open_s": self._breaker.seconds_left if self._breaker.is_open else None,
             "budget_wait_s": max(0, math.ceil(self._budget_wait_until - monotonic())),
+            "background_points_left": math.floor(self._refill_background_points()),
             "routes": {route.key: self._route_diagnostics(route) for route in routes.ROUTES},
             "aggregate": self._route_diagnostics(AGGREGATE_ROUTE),
         }
@@ -190,8 +201,10 @@ class ProviderProxyController(CoreController):
             query.append(("refresh", "1"))
         url = URL(f"{self._base_url}/v1/aggregate/{kind.value}").with_query(query)
         started = monotonic()
+        reserved = 0
         try:
             self._check_usable(AGGREGATE_ROUTE)
+            reserved = self._reserve_background_points(AGGREGATE_ROUTE)
             resp = await self._send_with_token(
                 AGGREGATE_ROUTE,
                 url,
@@ -201,16 +214,19 @@ class ProviderProxyController(CoreController):
             )
             body = await self._read_and_release(AGGREGATE_ROUTE, resp)
         except ProxyUnavailableError as err:
+            self._give_back_background_points(reserved)
             self._counters[AGGREGATE_ROUTE.key][f"fallback_{err.reason}"] += 1
             return None
         except ProxyBudgetUsedUpError:
-            # counted as budget_limited
+            # counted as budget_limited or background_share_limited
+            self._give_back_background_points(reserved)
             return None
         self._record_success(AGGREGATE_ROUTE)
         self._aggregate_refusals_in_a_row = 0
         try:
             answer = parse_aggregate_answer(kind, json_loads(body))
         except (InvalidAggregateError, ValueError) as err:
+            self._give_back_background_points(reserved)
             self._counters[AGGREGATE_ROUTE.key]["fallback_invalid"] += 1
             # a bug on one side, which would otherwise be logged for every item
             self.logger.log(
@@ -220,6 +236,8 @@ class ProviderProxyController(CoreController):
             )
             self._invalid_aggregate_logged = True
             return None
+        # what it spent at most: the answer does not tell its hits from its fetches
+        self._give_back_background_points(reserved - min(len(answer.responses), reserved))
         if answer.retry_after:
             self._extend_budget_wait(answer.retry_after)
         self._counters[AGGREGATE_ROUTE.key]["complete" if answer.complete else "incomplete"] += 1
@@ -285,15 +303,22 @@ class ProviderProxyController(CoreController):
         :raises ProxyBudgetUsedUpError: The proxy budget is used up and the request has to wait.
         """
         self._check_usable(route)
+        reserved = self._reserve_background_points(route)
         started = monotonic()
-        resp = await self._send_with_token(
-            route,
-            routes.proxied_url(self._base_url, route, req.url),
-            partial(routes.proxied_headers, req.headers),
-            PROXY_TIMEOUT,
-            is_answer=partial(self._is_provider_answer, route),
-            method=req.method,
-        )
+        try:
+            resp = await self._send_with_token(
+                route,
+                routes.proxied_url(self._base_url, route, req.url),
+                partial(routes.proxied_headers, req.headers),
+                PROXY_TIMEOUT,
+                is_answer=partial(self._is_provider_answer, route),
+                method=req.method,
+            )
+        except ProxyUnavailableError, ProxyBudgetUsedUpError:
+            self._give_back_background_points(reserved)
+            raise
+        if resp.headers[X_CACHE].upper() not in X_CACHE_FETCHED:
+            self._give_back_background_points(reserved)
         self._record_success(route)
         if self._route_breakers[route.key].record_success():
             self.logger.info("The provider proxy serves %s again", route.key)
@@ -364,6 +389,49 @@ class ProviderProxyController(CoreController):
             raise ProxyUnavailableError("not_served")
         if not self._breaker.allows() or not self._route_breakers[route.key].allows():
             raise ProxyUnavailableError("breaker_open")
+
+    def _reserve_background_points(self, route: routes.Route) -> int:
+        """
+        Take the miss cost of a background request from the share of the budget it may spend.
+
+        Give back what the request did not spend with _give_back_background_points; a request
+        that is cancelled keeps its points, as the proxy may have led its fetch.
+
+        :param route: The route of the request.
+        :returns: The points taken: the miss cost for background work, 0 for a user request.
+        :raises ProxyBudgetUsedUpError: Background work has spent its share for now.
+        """
+        if current_priority() is not RequestPriority.LOW:
+            return 0
+        if (missing := route.miss_cost - self._refill_background_points()) > 0:
+            wait = missing * 60 / BACKGROUND_POINTS_PER_MINUTE
+            self.logger.debug(
+                "%s request held back %.1f seconds, background work spent its share of the "
+                "provider proxy budget",
+                route.key,
+                wait,
+            )
+            raise self._budget_limited(route, wait, counter="background_share_limited")
+        self._background_points -= route.miss_cost
+        return route.miss_cost
+
+    def _give_back_background_points(self, points: int) -> None:
+        """Give back reserved points that a background request did not spend."""
+        if points:
+            self._background_points = min(
+                self._refill_background_points() + points, BACKGROUND_POINTS_PER_MINUTE
+            )
+
+    def _refill_background_points(self) -> float:
+        """Add what the share of background work refilled with since, and return its points."""
+        now = monotonic()
+        self._background_points = min(
+            self._background_points
+            + (now - self._background_points_at) * BACKGROUND_POINTS_PER_MINUTE / 60,
+            BACKGROUND_POINTS_PER_MINUTE,
+        )
+        self._background_points_at = now
+        return self._background_points
 
     async def _get_token(self, route: routes.Route, rejected_token: str | None) -> str:
         """Return a proxy token; an unreachable proxy counts as a failure of the proxy."""
@@ -531,9 +599,17 @@ class ProviderProxyController(CoreController):
             "counters": dict(self._counters[route.key]),
         }
 
-    def _budget_limited(self, route: routes.Route, wait: float) -> ProxyBudgetUsedUpError:
-        """Count a request the used-up proxy budget holds back, and return the error for it."""
-        self._counters[route.key]["budget_limited"] += 1
+    def _budget_limited(
+        self, route: routes.Route, wait: float, *, counter: str = "budget_limited"
+    ) -> ProxyBudgetUsedUpError:
+        """
+        Count a request the proxy budget holds back, and return the error for it.
+
+        :param route: The route of the request.
+        :param wait: Seconds until the request may be sent.
+        :param counter: The route's counter the request counts under.
+        """
+        self._counters[route.key][counter] += 1
         translation_key, translation_args = rate_limit_translation(wait)
         return ProxyBudgetUsedUpError(
             "The provider proxy budget is used up",

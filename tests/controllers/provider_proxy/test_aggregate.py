@@ -428,6 +428,52 @@ async def test_a_429_is_waited_out_by_background_work(registered: Rig) -> None:
     }
 
 
+@pytest.mark.usefixtures("clock")
+async def test_background_aggregate_spends_one_point_per_response(registered: Rig) -> None:
+    """A background aggregate takes 12 points of the share and keeps one per response."""
+    rig = registered
+    rig.proxy.answers.append(_answer("album-release-group.json"))
+    with request_priority(RequestPriority.LOW):
+        answer = await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE)
+    assert answer is not None
+    assert len(answer.responses) == 2
+    assert (await rig.controller.get_diagnostics())["background_points_left"] == 28
+
+
+@pytest.mark.usefixtures("clock")
+async def test_background_aggregate_without_answer_spends_nothing(registered: Rig) -> None:
+    """A background aggregate the proxy gives no usable answer to spends none of the share."""
+    rig = registered
+    rig.proxy.answers.extend(
+        [Answer(500, {}, {}), Answer(200, {}, {"version": 99}), Answer(400, {}, {})]
+    )
+    with request_priority(RequestPriority.LOW):
+        for _ in range(3):
+            assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    assert len(rig.proxy.requests) == 3
+    assert (await rig.controller.get_diagnostics())["background_points_left"] == 30
+
+
+@pytest.mark.usefixtures("clock")
+async def test_background_aggregate_needs_12_points_of_the_share(registered: Rig) -> None:
+    """Background work looks an item up itself, without a request, once the share is short of 12."""
+    rig = registered
+    rig.proxy.default_answer = _answer("album-release-group.json")
+    with request_priority(RequestPriority.LOW):
+        # 2 points each: 30, 28, ... 12 is the last that starts with 12 points left
+        for _ in range(10):
+            assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    # a user's aggregate still goes ahead
+    assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
+    assert len(rig.proxy.requests) == 11
+    assert dict(rig.controller._counters["aggregate"]) == {
+        "complete": 11,
+        "background_share_limited": 1,
+    }
+    assert (await rig.controller.get_diagnostics())["budget_wait_s"] == 0
+
+
 async def test_retry_after_extends_the_budget_wait(registered: Rig, clock: ManualClock) -> None:
     """An answer with retry_after starts the budget wait, which holds back background work."""
     rig = registered

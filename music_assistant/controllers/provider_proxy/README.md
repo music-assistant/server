@@ -14,13 +14,13 @@ While inactive, the shared http sessions get no middleware, no key is made, noth
 
 ## Package layout
 
-- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
-- `routes.py`: the routing table, the match of a request against it, and the rewrite of a request to the proxy.
+- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the share of the budget background work may spend, the counters and the diagnostics.
+- `routes.py`: the routing table with the proxy's miss cost of each route, the match of a request against it, and the rewrite of a request to the proxy.
 - `aggregate.py`: the aggregate's evidence, the query built from it, and the answer read from the proxy.
 - `client.py`: the install's account with the proxy: the stored key, its registration and the tokens.
 - `identity.py`: the key itself and the assertions signed with it.
 - `breaker.py`: the circuit breaker.
-- `constants.py`: the switch, timeouts, waits and breaker settings.
+- `constants.py`: the switch, timeouts, waits, the budget share of background work and breaker settings.
 
 ## How a request goes through the proxy
 
@@ -88,6 +88,8 @@ A used-up budget is respected, not bypassed: going directly with a key all insta
 
 The wait holds back only the requests the proxy would serve. `ProxyBudgetUsedUpError` is a `ResourceTemporarilyUnavailable` with the wait as its `backoff_time` and the message of a rate limit, which names a wait of more than a minute, but not a `RateLimited`: `throttle_with_retries` backs off or gives up on that one call and sets no cooldown, so the provider's throttler does not hold back its other calls.
 
+Background work may spend only half of the budget's sustained 60 points a minute (`BACKGROUND_POINTS_PER_MINUTE`), so it never uses up what user requests need. The controller keeps that share in memory as a bucket of 30 points that refills with 30 points a minute. Only a request that leads a fetch from the provider costs points (`X-Cache` `MISS` or `BYPASS`), at the proxy's price for its route (`miss_cost` in the routing table). A background request takes that price from the bucket before it is sent, and gets it back when the proxy answered it without a fetch or gave no provider answer (it went directly, failed or was refused). A background aggregate takes 12 points, the most one costs, and keeps one per answer it holds, as it does not say which of them it fetched; one the share holds back is no answer, as during the budget wait. When the bucket holds too little, the request is refused without asking the proxy, with `ProxyBudgetUsedUpError` and a wait until the bucket holds enough, at most 24 seconds, which `throttle_with_retries` sits out before it tries again; this starts no budget wait. User requests are never held back or counted by the share.
+
 Two kinds of circuit breaker stop asking the proxy while it fails, so no request pays a timeout first: one for the proxy as a whole and one per route. Each opens after three failures in a row, then lets one request try after a pause of a minute, which doubles with each failed try up to 15 minutes. A success closes it. Each request counts once, after its answer is known; requests that waited for the same failed token request count as one failure. Real requests drive them: the proxy's health endpoints are not public.
 
 ## Requests only the proxy may answer
@@ -139,4 +141,4 @@ The controller logs neither the key, the token nor the proxy's address, and the 
 
 ## Diagnostics
 
-The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the breakers and the budget wait, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, and `fallback_<reason>` for each request that went directly. The `aggregate` section shows the same for the aggregate, counting `complete` and `incomplete` answers instead of `X-Cache` answers. The counters start over at each restart.
+The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the breakers, the budget wait and the points left of the share of background work, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, `background_share_limited` for each background request the share held back, and `fallback_<reason>` for each request that went directly. The `aggregate` section shows the same for the aggregate, counting `complete` and `incomplete` answers instead of `X-Cache` answers. The counters start over at each restart.

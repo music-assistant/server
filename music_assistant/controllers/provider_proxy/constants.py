@@ -22,6 +22,9 @@ REGISTRATION_TASK_ID: Final = "provider_proxy_register"
 # set on every answer that comes from the provider; of the proxy's own answers only its 502
 # and 503 carry it
 X_CACHE: Final = "X-Cache"
+# the X-Cache answers of a request that led a fetch from the provider, the only ones the proxy
+# charges points for
+X_CACHE_FETCHED: Final = frozenset({"MISS", "BYPASS"})
 # in the body of the proxy's own 503, which did not ask the provider and asks to try again
 NOT_SERVED_MARKER: Final = b"Not served; retry"
 
@@ -38,6 +41,14 @@ ASSERTION_LIFETIME: Final = 60
 TOKEN_REFUSED_WAIT: Final = 900
 # the wait when the proxy asks to wait without saying how long
 DEFAULT_RETRY_AFTER: Final = 60
+
+# the points per minute the proxy budget of an install refills with
+PROXY_POINTS_PER_MINUTE: Final = 60
+# the points per minute background work may spend of it, so user requests always find points
+# left; also the most it may spend at once
+BACKGROUND_POINTS_PER_MINUTE: Final = PROXY_POINTS_PER_MINUTE // 2
+# the most points one aggregate costs, one per mirror request it fetched
+AGGREGATE_MAX_COST: Final = 12
 
 # one refused aggregate query is an item with a value the proxy does not take; this many in a
 # row are a bug on one side
