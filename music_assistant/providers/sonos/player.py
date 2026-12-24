@@ -3537,7 +3537,12 @@ class SonosPlayer(PlayerProtocol):
                 # the queue moves once that speaker leads: never to the player of a member
                 await self._poll_groups((new_coordinator,), lambda: leads.is_coordinator, deadline)
                 queue_data = queues.queue_data(queue_id)
-                same_session = queue_data.session_id == session_id and bool(queue_data.items)
+                # the queue plays on in its session: not stopped, paused, cleared or started anew
+                plays_in_its_session = (
+                    queue_data.session_id == session_id
+                    and bool(queue_data.items)
+                    and not queue_data.halted_by_command
+                )
                 if not leads.is_coordinator:
                     self.logger.debug(
                         "%s did not take over the group of %s in time, leaving its queue here",
@@ -3547,12 +3552,12 @@ class SonosPlayer(PlayerProtocol):
                 elif (
                     self.cloud_queue_item_generation != generation
                     or not _plays_the_copy()
-                    or not same_session
+                    or not plays_in_its_session
                     or queue_data.transitioning
                 ):
                     # one of them was given something (else) to play in the meantime, the queue
-                    # was stopped, or a step within it (next, previous) has yet to play its item,
-                    # which it does on the player that holds the queue when it runs
+                    # was stopped or paused, or a step within it (next, previous) has yet to
+                    # play its item, which it does on the player that holds the queue when it runs
                     self.logger.debug(
                         "%s, %s or the queue was asked something else by now, leaving the queue "
                         "of %s here",
@@ -3560,7 +3565,7 @@ class SonosPlayer(PlayerProtocol):
                         new_coordinator.display_name,
                         self.display_name,
                     )
-                    if _plays_the_copy() and not same_session:
+                    if _plays_the_copy() and not plays_in_its_session:
                         # no queue drives what the group still plays, which that speaker
                         # reads a moment after it reports to lead the group
                         await self._poll_groups(

@@ -181,6 +181,8 @@ class _Queues(UnlinkedQueueIds):
         self.move_playing_queue = MagicMock(side_effect=self._swap_players)
         # the queues that change hands, while they do
         self.changing: set[str] = set()
+        # the queues a pause or stop command halted
+        self.halted: set[str] = set()
         # the playback session of each queue that plays in one
         self.sessions: dict[str, str] = {}
         # the links a move swaps; no queue has an id of its own before that
@@ -222,6 +224,7 @@ class _Queues(UnlinkedQueueIds):
         queue_data = queues.queue_data(queue_id) if queues is not None else MagicMock()
         # no step within the queue is about to start an item
         queue_data.transitioning = False
+        queue_data.halted_by_command = queue_id in self.halted
         queue_data.session_id = self.sessions.get(queue_id)
         queue_data.items = queues.items if queues is not None else []
         return queue_data
@@ -1386,7 +1389,7 @@ async def test_a_group_whose_own_queue_was_stopped_before_it_moved_is_stopped_to
 
 
 @pytest.mark.parametrize("meanwhile", ["nothing", "given something else", "plays another"])
-async def test_a_stopped_own_queue_stops_the_group_once_the_new_leader_read_what_it_plays(
+async def test_a_paused_own_queue_stops_the_group_once_the_new_leader_read_what_it_plays(
     home: _Household, monkeypatch: pytest.MonkeyPatch, meanwhile: str
 ) -> None:
     """
@@ -1404,7 +1407,8 @@ async def test_a_stopped_own_queue_stops_the_group_once_the_new_leader_read_what
     await home.leave()
     # the hand-over waits for the role by now
     await _until(lambda: home.asked_too_early[BATHROOM] < 1000)
-    del home.queues.sessions[KITCHEN_QUEUE]
+    # a pause of the queue, which takes no lock
+    home.queues.halted.add(KITCHEN_QUEUE)
     # Bathroom reads what its group plays a moment after it reports to lead it
     read = asyncio.Event()
     read_metadata = home.apis[BATHROOM].playback_metadata.get_metadata_status
@@ -2702,10 +2706,10 @@ async def test_a_step_asked_for_during_the_move_runs_on_the_queue_left_with_the_
     assert _holds_no_lock(home)
 
 
-async def test_a_pause_while_the_new_leader_takes_its_role_reaches_only_the_old_leader(
+async def test_a_queue_paused_while_the_new_leader_takes_its_role_stays_paused_on_the_old_leader(
     home: _Household, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test a pause of the queue while the new leader takes its role, which the queue plays through."""
+    """Test a pause while the new leader takes its role keeps the queue, paused, where it was."""
     monkeypatch.setattr(player_module, "GROUPS_POLL_INTERVAL", 0.01, raising=False)
     real = _RealQueues(home)
     queues = real.queues
@@ -2731,6 +2735,7 @@ async def test_a_pause_while_the_new_leader_takes_its_role_reaches_only_the_old_
     home.asked_too_early[BATHROOM] = 1000
     await home.leave()
     await _until(lambda: home.asked_too_early[BATHROOM] < 1000)
+    paused_at = queues.queue_data(KITCHEN_OWN).queue.corrected_elapsed_time
 
     pause = asyncio.ensure_future(queues.pause(KITCHEN_OWN))
     await asyncio.sleep(0.5)
@@ -2741,29 +2746,40 @@ async def test_a_pause_while_the_new_leader_takes_its_role_reaches_only_the_old_
     await asyncio.gather(pause, *home.tasks)
     await asyncio.sleep(1)
 
-    # the queue plays on at the player of Bathroom, still marked as told to pause
-    assert queues.queue_id_for(f"pl_{BATHROOM}") == KITCHEN_OWN
-    moved = queues.queue_data(KITCHEN_OWN)
-    assert (moved.queue.state, moved.session_id, moved.halted_by_command) == (
-        PlaybackState.PLAYING,
-        "session",
-        True,
-    )
-    assert home.commands(BATHROOM) == []
-    # the pause reached the player of Kitchen and the queue it holds by then
-    kitchen = real.players[KITCHEN]
-    assert (kitchen.fake_paused, kitchen.playback_state) == (True, PlaybackState.PAUSED)
-    assert queues.get(BATHROOM_OWN) is not None
-    assert queues.get(BATHROOM_OWN).state == PlaybackState.PAUSED  # type: ignore[union-attr]
+    assert ("move", KITCHEN_OWN, BATHROOM_OWN) not in real.log
+    assert queues.queue_id_for(f"pl_{KITCHEN}") == KITCHEN_OWN
+    assert queues.queue_id_for(f"pl_{BATHROOM}") == BATHROOM_OWN
+    # no queue drives what Bathroom still played
+    assert home.commands(BATHROOM) == STOP
+    # the stop that stands in for the pause of Kitchen, which can not pause what it plays
     assert home.commands(KITCHEN) == STOP
-
-    real.log.clear()
-    home.bathroom.group_controller._playback_status_data = cast(
-        "Any", {**PLAYING, "positionMillis": 30000}
+    paused = queues.queue_data(KITCHEN_OWN)
+    assert (paused.queue.state, paused.halted_by_command, paused.session_id) == (
+        PlaybackState.PAUSED,
+        True,
+        None,
     )
+    assert paused.queue.resume_pos == pytest.approx(paused_at, abs=1)
+    assert [item.queue_item_id for item in paused.items] == ["own0", "own1"]
+    assert paused.queue.current_index == 0
+    kitchen = real.players[KITCHEN]
+    assert (kitchen.fake_paused, kitchen.playback_state, kitchen.active_source) == (
+        True,
+        PlaybackState.PAUSED,
+        KITCHEN_OWN,
+    )
+    assert home.kitchen.client.player.group_members == [KITCHEN]
+    assert home.kitchen._stepping_out is False
+    assert queues._queues_changing_hands == set()
+    assert _holds_no_lock(home)
+
+    # Bathroom reports that it stopped
+    home.bathroom.group_controller._playback_status_data = cast("Any", IDLE)
     home.bathroom.on_player_event(None)
     await asyncio.sleep(1)
 
-    assert real.queue_states(KITCHEN_OWN) == [("queue", KITCHEN_OWN, "playing", "own0")]
-    assert queues.queue_data(KITCHEN_OWN).halted_by_command
-    assert _holds_no_lock(home)
+    assert queues.queue_data(BATHROOM_OWN).queue.state == PlaybackState.IDLE
+    assert queues.queue_data(KITCHEN_OWN).queue.state == PlaybackState.PAUSED
+    for queue_id in (KITCHEN_OWN, BATHROOM_OWN):
+        data = queues.queue_data(queue_id)
+        assert data.queue.state != PlaybackState.PLAYING or not data.halted_by_command
