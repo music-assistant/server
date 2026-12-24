@@ -450,11 +450,11 @@ class BlindCompare(Result):
         self.mass.call_later(listened_at - now, self._notify_blind, task_id=task_id)
 
     def _on_player_event(self, event: MassEvent) -> None:
-        """Follow the player for the blind block: when a label is heard, grouping, playback."""
+        """Follow the player for the blind block: a heard label, what it can play, playback."""
         applied = event.event == EventType.PLAYER_DSP_APPLIED
         heard = applied and self._switch_pending
         was_playing = self._was_playing
-        if not applied and self.grouped and not self._grouped:
+        if not applied and self._unplayable is None and self.unplayable_reason is not None:
             self._drop_block()
         super()._on_player_event(event)
         if heard:

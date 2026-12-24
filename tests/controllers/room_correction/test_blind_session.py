@@ -658,6 +658,39 @@ async def test_result_measured_in_stereo_is_not_compared_once_the_output_plays_5
     assert controller.sessions == {}
 
 
+@pytest.mark.parametrize("blind", [False, True])
+async def test_output_going_to_5_1_ends_what_plays_and_keeps_the_result(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    blind: bool,
+) -> None:
+    """A preview or blind block ends on a 5.1 output, which says why until it is stereo again."""
+    session, _ = await _blind_result(mass, controller, monkeypatch)
+    if blind:
+        await controller.start_blind(session.session_id, SOUNDS)
+    else:
+        await controller.preview(session.session_id, PARAMETRIC)
+
+    player.fresh_start_protocol = SimpleNamespace(layout_channel_count=lambda: 6)
+    ended = next_event(mass, lambda data: data.preview is None)
+    mass.signal_event(EventType.PLAYER_CONFIG_UPDATED, object_id=PLAYER_ID)
+    wide = await asyncio.wait_for(ended, 1)
+    block = controller.get_blind(session.session_id)
+    previewed_wide = PLAYER_ID in mass.streams.audio._room_correction_previews
+    player.fresh_start_protocol = None
+    cleared = next_event(mass, lambda data: data.error is None)
+    mass.signal_event(EventType.PLAYER_CONFIG_UPDATED, object_id=PLAYER_ID)
+    stereo = await asyncio.wait_for(cleared, 1)
+
+    assert (wide.state, wide.error) == ("result", ErrorCode.MULTI_CHANNEL_OUTPUT)
+    assert wide.result is not None
+    assert (block, previewed_wide) == (None, False)
+    assert (stereo.state, stereo.preview) == ("result", None)
+    assert stereo.result is not None
+
+
 def _pause_first_taps(
     session: RoomCorrectionSession, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[asyncio.Event, asyncio.Event]:
