@@ -59,10 +59,10 @@ from music_assistant.helpers.util import (
     get_ip_pton,
     get_publish_ip_candidates,
     interface_name_for_ip,
+    load_provider_module,
 )
 from music_assistant.models.media_capabilities import SourceControlValue
 from music_assistant.models.plugin import PluginProvider
-from music_assistant.providers.airplay.ptp_daemon import PtpDaemon
 from music_assistant.providers.airplay_receiver.helpers import (
     get_shairport_sync_binary,
     get_shairport_sync_capabilities,
@@ -78,6 +78,7 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
+    from music_assistant.providers.airplay.ptp_daemon import PtpDaemon
 
 SUPPORTED_FEATURES = {ProviderFeature.AUDIO_SOURCE}
 
@@ -90,6 +91,9 @@ MAX_LIP_SYNC_CORRECTION_MS = 700
 
 # seconds the silence nudge waits for the audio pipe's consumer to reattach
 AUDIO_PIPE_READER_TIMEOUT = 1.0
+# milliseconds to wait for a device on the network that already uses a name
+MDNS_NAME_LOOKUP_TIMEOUT = 1000
+
 # seconds a flush of the AirPlay client must last to count as a pause (a seek resumes at once)
 FLUSH_PAUSE_DELAY = 2.0
 # seconds after a resume in which a flush still belongs to that same start: shairport-sync
@@ -193,6 +197,8 @@ class _ReceiverDaemon:
     # the mDNS services published on behalf of the running shairport-sync process, by
     # service type: an AirPlay 2 build hands over _airplay._tcp next to _raop._tcp
     mdns_infos: dict[str, AsyncServiceInfo] = field(default_factory=dict)
+    # the names it publishes them under, also while shairport-sync restarts
+    mdns_names: dict[str, str] = field(default_factory=dict)
     mdns_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # AirPlay 2 only: the clock interface name and device id (both stable across renames)
     smi_name: str = ""
@@ -971,10 +977,6 @@ class AirPlayReceiverProvider(PluginProvider):
             # the process may have exited, and withdrawn its service, in the meantime
             if proc is None or proc is not daemon.shairport_proc or proc.closed:
                 return
-            service_type = f"{service.service_type}.local."
-            # the instance name is a single DNS label of at most 63 bytes, and zeroconf
-            # splits names at every dot: a one dot leader looks the same as a dot
-            name = service.name.replace(".", "\u2024").encode()[:63].decode("utf-8", "ignore")
             # senders only learn the address Music Assistant is reached on, not those of
             # unrelated interfaces (e.g. Docker or VPN), unless no interface of this host
             # holds that address (e.g. a port-forwarded publish IP)
@@ -988,19 +990,20 @@ class AirPlayReceiverProvider(PluginProvider):
                 ips = tuple(address for address in ips if ":" not in address) or ips
             aiozc = self.mass.discovery.aiozc
             try:
+                addresses = [await get_ip_pton(address) for address in ips]
                 info = AsyncServiceInfo(
-                    service_type,
-                    f"{name}.{service_type}",
+                    f"{service.service_type}.local.",
+                    await self._get_mdns_service_name(daemon, service),
                     port=service.port,
                     properties=service.txt,
-                    addresses=[await get_ip_pton(address) for address in ips],
+                    addresses=addresses,
                     # a host name of our own: other mDNS responders on this host also
                     # answer for its host name, with addresses senders may not reach
                     server=airplay_receiver_mdns_host(self.mass.server_id),
                 )
                 if service.service_type not in daemon.mdns_infos:
-                    # no probing: the name derives from this host's MAC address, and a
-                    # restart would otherwise trip over the previous process's goodbye
+                    # no probing: the name is free, and a restart would otherwise trip over
+                    # the previous process's goodbye
                     announcing = await aiozc.async_register_service(
                         info, cooperating_responders=True
                     )
@@ -1016,6 +1019,39 @@ class AirPlayReceiverProvider(PluginProvider):
                     daemon.airplay_name,
                     err,
                 )
+
+    async def _get_mdns_service_name(self, daemon: _ReceiverDaemon, service: MdnsService) -> str:
+        """
+        Return the name a receiver publishes a service under, numbered if the plain one is taken.
+
+        :param daemon: The receiver the service belongs to.
+        :param service: The service shairport-sync handed over.
+        """
+        if full_name := daemon.mdns_names.get(service.service_type):
+            return full_name
+        service_type = f"{service.service_type}.local."
+        # the instance name is a single DNS label of at most 63 bytes, and zeroconf
+        # splits names at every dot: a one dot leader looks the same as a dot
+        name = service.name.replace(".", "\u2024").encode()
+        number = 0
+        while True:
+            number += 1
+            suffix = f" ({number})" if number > 1 else ""
+            label = name[: 63 - len(suffix)].decode("utf-8", "ignore") + suffix
+            full_name = f"{label}.{service_type}"
+            # a classic AirPlay service has the receiver's own device id in its name, an
+            # AirPlay 2 one only the name of the player, which another server may offer too
+            if service.service_type == "_airplay._tcp":
+                found = await self.mass.discovery.aiozc.async_get_service_info(
+                    service_type, full_name, MDNS_NAME_LOOKUP_TIMEOUT
+                )
+                # not what this server itself announced before a restart
+                if found and found.server != airplay_receiver_mdns_host(self.mass.server_id):
+                    continue
+            if any(full_name in other.mdns_names.values() for other in self._daemons.values()):
+                continue
+            daemon.mdns_names[service.service_type] = full_name
+            return full_name
 
     async def _unpublish_mdns_service(self, daemon: _ReceiverDaemon) -> None:
         """Withdraw the mDNS services published for a receiver, if any."""
@@ -1416,6 +1452,13 @@ class AirPlayReceiverProvider(PluginProvider):
                 "This shairport-sync cannot receive AirPlay 2 for Music Assistant "
                 "(needs AirPlay 2 and the metadata mDNS backend)"
             )
+            return False
+        try:
+            # only loaded here: classic AirPlay needs nothing of the AirPlay provider
+            await load_provider_module(self.mass.get_provider_manifest("airplay"))
+            from music_assistant.providers.airplay.ptp_daemon import PtpDaemon  # noqa: PLC0415
+        except (ImportError, RuntimeError) as err:
+            self.logger.warning("Receiving AirPlay 2 needs the AirPlay provider: %s", err)
             return False
         # The shared PTP daemon owns UDP 319/320 and stands in for nqptp.
         ptp_daemon = PtpDaemon.get(self.mass)

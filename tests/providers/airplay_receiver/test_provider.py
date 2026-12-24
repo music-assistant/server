@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import subprocess
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1036,6 +1038,7 @@ def mdns_receiver() -> Iterator[tuple[AirPlayReceiverProvider, MagicMock, MagicM
     for method in ("async_register_service", "async_update_service", "async_unregister_service"):
         # zeroconf hands back the broadcast of the announcements (or goodbyes) to await
         setattr(aiozc, method, AsyncMock(side_effect=lambda *_args, **_kwargs: asyncio.sleep(0)))
+    aiozc.async_get_service_info = AsyncMock(return_value=None)
     proc = MagicMock(closed=False)
     prov._daemons["p1"].shairport_proc = proc
     with patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=_HOST_ADAPTERS):
@@ -1134,6 +1137,64 @@ async def test_an_airplay_2_build_gets_both_of_its_services_published(
     withdrawn = {call.args[0].type for call in aiozc.async_unregister_service.await_args_list}
     assert withdrawn == {"_raop._tcp.local.", "_airplay._tcp.local."}
     assert not daemon.mdns_infos
+
+
+@pytest.mark.parametrize(
+    ("taken_by", "expected"),
+    [
+        pytest.param("another server", "Kitchen (2)", id="another-server"),
+        pytest.param("this server", "Kitchen", id="itself-before-a-restart"),
+    ],
+)
+async def test_an_airplay_2_service_gets_a_name_of_its_own(
+    mdns_receiver: tuple[AirPlayReceiverProvider, MagicMock, MagicMock],
+    taken_by: str,
+    expected: str,
+) -> None:
+    """A receiver steps aside for one of another server with the same name."""
+    prov, proc, aiozc = mdns_receiver
+    daemon = prov._daemons["p1"]
+    service = replace(_SERVICE, service_type="_airplay._tcp", name="Kitchen")
+    taken = "Kitchen._airplay._tcp.local."
+    host = "01234567" if taken_by == "this server" else "89abcdef"
+    in_use = MagicMock(server=f"ma-airplay-receiver-{host}.local.")
+    aiozc.async_get_service_info.side_effect = lambda _type, name, _timeout: (
+        in_use if name == taken else None
+    )
+
+    await prov._publish_mdns_service(daemon, proc, service)
+    # shairport-sync hands the service over again when its TXT records change
+    await prov._publish_mdns_service(daemon, proc, service)
+
+    names = [
+        call.await_args.args[0].name
+        for call in (aiozc.async_register_service, aiozc.async_update_service)
+    ]
+    assert names == [f"{expected}._airplay._tcp.local."] * 2
+
+
+async def test_players_with_the_same_name_get_an_airplay_2_service_each(
+    mdns_receiver: tuple[AirPlayReceiverProvider, MagicMock, MagicMock],
+) -> None:
+    """Receivers of one server that start at the same moment do not pick the same name."""
+    prov, proc, aiozc = mdns_receiver
+    first = prov._daemons["p1"]
+    second = prov._daemons["p2"] = replace(
+        first, player_id="p2", mdns_infos={}, mdns_names={}, mdns_lock=asyncio.Lock()
+    )
+
+    async def _nothing_found(*_args: object) -> None:
+        await asyncio.sleep(0)
+
+    aiozc.async_get_service_info.side_effect = _nothing_found
+    service = replace(_SERVICE, service_type="_airplay._tcp", name="Kitchen")
+
+    await asyncio.gather(
+        *(prov._publish_mdns_service(daemon, proc, service) for daemon in (first, second))
+    )
+
+    names = [call.args[0].name for call in aiozc.async_register_service.await_args_list]
+    assert names == ["Kitchen._airplay._tcp.local.", "Kitchen (2)._airplay._tcp.local."]
 
 
 @pytest.mark.parametrize("ended", ["exited", "replaced"])
@@ -1450,12 +1511,19 @@ def _enable_provider(*, ready: bool, nqptp: bool) -> tuple[AirPlayReceiverProvid
 
 
 async def _enable(
-    capabilities: ShairportSyncCapabilities, *, ready: bool = True, nqptp: bool = True
+    capabilities: ShairportSyncCapabilities,
+    *,
+    ready: bool = True,
+    nqptp: bool = True,
+    load_error: Exception | None = None,
 ) -> tuple[bool, AirPlayReceiverProvider, MagicMock]:
     prov, ptp_daemon = _enable_provider(ready=ready, nqptp=nqptp)
     with (
         patch(f"{MODULE}.get_shairport_sync_capabilities", AsyncMock(return_value=capabilities)),
-        patch(f"{MODULE}.PtpDaemon.get", return_value=ptp_daemon),
+        patch(f"{MODULE}.load_provider_module", AsyncMock(side_effect=load_error)),
+        patch(
+            "music_assistant.providers.airplay.ptp_daemon.PtpDaemon.get", return_value=ptp_daemon
+        ),
     ):
         enabled = await prov._enable_airplay2()
     return enabled, prov, ptp_daemon
@@ -1479,6 +1547,25 @@ async def test_airplay2_falls_back_without_a_capable_binary() -> None:
         assert not enabled
         assert prov._ptp_daemon is None
         ptp_daemon.acquire.assert_not_awaited()
+
+
+async def test_airplay2_falls_back_when_the_airplay_provider_does_not_load() -> None:
+    """The clock comes from the AirPlay provider; without it the receivers stay AirPlay 1."""
+    enabled, prov, ptp_daemon = await _enable(
+        ShairportSyncCapabilities(True, True), load_error=ImportError("No module named 'pyatv'")
+    )
+    assert not enabled
+    assert prov._ptp_daemon is None
+    ptp_daemon.acquire.assert_not_awaited()
+
+
+def test_the_receiver_loads_without_the_airplay_provider() -> None:
+    """Classic AirPlay needs nothing of the AirPlay provider, or of what that installs."""
+    code = (
+        "import sys, music_assistant.providers.airplay_receiver;"
+        "sys.exit('music_assistant.providers.airplay' in sys.modules)"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)  # noqa: S603
 
 
 async def test_airplay2_falls_back_without_nqptp_compat() -> None:

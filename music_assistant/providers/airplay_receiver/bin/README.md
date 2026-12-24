@@ -2,8 +2,20 @@
 
 The AirPlay Receiver runs [shairport-sync](https://github.com/mikebrady/shairport-sync) 5.6.3
 or newer, built with the pipe backend and metadata support, and finds it on the system `PATH`.
-The Docker image builds it for AirPlay 2, but the configuration runs it as classic AirPlay.
 `shairport-sync.conf` in this directory is the configuration template for each receiver.
+
+## AirPlay 2
+
+The receivers run as classic AirPlay unless the "Receive AirPlay 2" setting is on. That needs:
+
+- a shairport-sync built with `--with-airplay-2` and `--with-metadata`, as the Docker image has.
+  `shairport-sync -V` then lists `AirPlay2` and `smi11`, the version of the clock interface Music
+  Assistant serves, and `shairport-sync -h` lists `metadata` as an mDNS backend.
+- a `cliairplay` that knows `--nqptp-compat`. The PTP clock daemon of the AirPlay provider
+  stands in for nqptp, which must not run on the same host: only one of them can use UDP
+  ports 319, 320 and 9000.
+
+When one of these is missing, the log says which one and the receivers stay classic AirPlay.
 
 ## Docker
 
