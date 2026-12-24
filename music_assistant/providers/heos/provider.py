@@ -239,7 +239,6 @@ class HeosPlayerProvider(PlayerProvider):
         try:
             self._heos.add_on_controller_event(self._handle_controller_event)
             self._heos.add_on_disconnected(self._on_heos_disconnected)
-            self._heos.add_on_connected(self._on_heos_connected)
             # pyheos only refreshes loaded groups after a reconnect and then sends GROUPS_CHANGED
             await self._heos.get_groups()
             await self._populate_sources()
@@ -312,6 +311,8 @@ class HeosPlayerProvider(PlayerProvider):
             for player in self.protocols:
                 assert isinstance(player, HeosPlayer)  # for type checking
                 await player.build_group_list()
+            # the last event of a reconnect: the players and groups are up to date again
+            self._end_reconnect_grace()
 
         if event == const.EVENT_PLAYERS_CHANGED:
             if result is None:
@@ -378,11 +379,6 @@ class HeosPlayerProvider(PlayerProvider):
             self._on_reconnect_grace_expired,
             task_id=self._reconnect_grace_timer_id,
         )
-
-    async def _on_heos_connected(self) -> None:
-        """Let held commands go on now that the controller is connected again."""
-        self.logger.info("HEOS controller reconnected")
-        self._end_reconnect_grace()
 
     def _on_reconnect_grace_expired(self) -> None:
         """Mark all HEOS players unavailable when the controller stays away."""

@@ -326,11 +326,18 @@ class HeosPlayer(PlayerProtocol):
         if self.protocol_id not in members:
             members = [self.protocol_id, *members]
 
+        current_members = copy(members)
         for added_player_id in player_ids_to_add or []:
-            members.append(added_player_id)
+            if added_player_id not in members:
+                members.append(added_player_id)
 
         for removed_player_id in player_ids_to_remove or []:
-            members.remove(removed_player_id)
+            if removed_player_id in members:
+                members.remove(removed_player_id)
+
+        if members == current_members:
+            # the speakers made this change themselves during a controller outage
+            return
 
         if len(members) <= 1:
             await self._heos.remove_group(self._device.player_id)

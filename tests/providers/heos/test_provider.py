@@ -288,6 +288,30 @@ async def test_a_join_during_a_short_outage_is_made_after_the_reconnect(
     assert running.system.commands[-1] == "group/set_group"
 
 
+@pytest.mark.parametrize("regrouped", [False, True], ids=["ungroup", "group"])
+async def test_a_group_change_during_an_outage_follows_what_the_speakers_did(
+    running: _RunningProvider, regrouped: bool
+) -> None:
+    """A group change that the speakers already made during the outage sends nothing."""
+    running.system.group = [LEADER_ID, MEMBER_ID] if not regrouped else []
+    await running.lose_connection()
+    await running.reconnect()
+    await running.lose_connection()
+    member = [str(MEMBER_ID)]
+    change = asyncio.create_task(
+        running.protocols[0].set_members(
+            player_ids_to_add=member if regrouped else None,
+            player_ids_to_remove=None if regrouped else member,
+        )
+    )
+    await asyncio.sleep(0)
+    running.system.group = [LEADER_ID, MEMBER_ID] if regrouped else []
+    await running.reconnect()
+    await asyncio.wait_for(change, 1)
+
+    assert "group/set_group" not in running.system.commands
+
+
 async def test_a_play_fails_when_the_controller_stays_away(running: _RunningProvider) -> None:
     """A play waits no longer than the grace for the controller, then fails."""
     await running.lose_connection()
