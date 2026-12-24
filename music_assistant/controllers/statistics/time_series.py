@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +34,7 @@ from music_assistant.controllers.statistics.base import (
 )
 from music_assistant.controllers.statistics.queries import (
     LISTENED_ITEMS_CTE,
+    LISTENING_ACTIVITY_QUERY,
     LISTENING_EVENTS_QUERY,
     PLAY_EVENTS_QUERY,
     PLAY_HISTORY_EVENT_TYPE_SQL,
@@ -60,7 +61,7 @@ HOUR_BUCKET_SCAN_STEP = timedelta(minutes=15)
 # Longer than any daylight-saving shift (Antarctica/Troll moves two hours), taken off in UTC
 # so the hour scan starts before the first bucket even when its local start is in a gap.
 HOUR_BUCKET_SCAN_MARGIN = timedelta(hours=3)
-# the media types whose wall-clock listening time is recorded; an episode counts for its podcast
+# the media types of the listening time over time; an episode counts for its podcast
 LISTENED_MEDIA_TYPES = (MediaType.AUDIOBOOK, MediaType.PODCAST)
 
 
@@ -131,7 +132,10 @@ class TimeSeriesMixin(_StatisticsBase):
             return []
         return await self._get_time_series(
             LISTENING_EVENTS_QUERY,
-            {"user_ids": user_ids, "media_type": media_type.value if media_type else None},
+            {
+                "user_ids": user_ids,
+                "media_types": (media_type,) if media_type else LISTENED_MEDIA_TYPES,
+            },
             period,
             granularity,
             timezone,
@@ -159,6 +163,38 @@ class TimeSeriesMixin(_StatisticsBase):
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
         return await self._get_listening_activity(
             user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, timezone
+        )
+
+    @api_command("statistics/listening_time_activity", required_scope=Scope.LIBRARY_READ)
+    async def get_listening_time_activity(
+        self,
+        period: str = "week",
+        timezone: str = "UTC",
+        users: list[str] | None = None,
+        all_users: bool = False,
+    ) -> list[HeatmapPoint]:
+        """
+        Get the seconds spent listening by hour of day and weekday.
+
+        Music counts with the length of its completed tracks, audiobooks, podcasts and radio with
+        their measured wall-clock playback; tracks without a known length are omitted.
+
+        :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
+        :param timezone: IANA timezone for calendar buckets and boundaries; defaults to UTC.
+        :param users: User ids or usernames whose listening is combined; defaults to the
+            current user.
+        :param all_users: Combine the listening of every user, instead of the given users.
+        """
+        if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
+            return []
+        params = {
+            "user_ids": user_ids,
+            "cutoff_timestamp": self._get_period_cutoff(period, timezone),
+            "end_timestamp": OPEN_END_TIMESTAMP,
+            "media_types": (*LISTENED_MEDIA_TYPES, MediaType.RADIO),
+        }
+        return await _sum_by_weekday_and_hour(
+            self._iter_local_totals(LISTENING_ACTIVITY_QUERY, params, timezone)
         )
 
     @api_command("statistics/listening_time", required_scope=Scope.LIBRARY_READ)
@@ -394,16 +430,9 @@ class TimeSeriesMixin(_StatisticsBase):
     ) -> list[HeatmapPoint]:
         """Return the plays per local hour and weekday of the given users in [cutoff, end)."""
         if timezone != "UTC":
-            buckets: dict[tuple[int, int], int] = {}
-            async for local_time, count in self._iter_local_play_counts(
-                user_ids, cutoff_timestamp, end_timestamp, timezone
-            ):
-                bucket = (local_time.weekday(), local_time.hour)
-                buckets[bucket] = buckets.get(bucket, 0) + count
-            return [
-                HeatmapPoint(hour=hour, weekday=weekday, value=count)
-                for (weekday, hour), count in sorted(buckets.items())
-            ]
+            return await _sum_by_weekday_and_hour(
+                self._iter_local_play_counts(user_ids, cutoff_timestamp, end_timestamp, timezone)
+            )
 
         query = f"""
             SELECT
@@ -472,6 +501,20 @@ class TimeSeriesMixin(_StatisticsBase):
                 datetime.fromtimestamp(row["bucket"] * 900, UTC).astimezone(zone),
                 row["total"],
             )
+
+
+async def _sum_by_weekday_and_hour(
+    local_totals: AsyncIterator[tuple[datetime, int]],
+) -> list[HeatmapPoint]:
+    """Sum timed values per local weekday and hour."""
+    buckets: dict[tuple[int, int], int] = {}
+    async for local_time, total in local_totals:
+        bucket = (local_time.weekday(), local_time.hour)
+        buckets[bucket] = buckets.get(bucket, 0) + total
+    return [
+        HeatmapPoint(hour=hour, weekday=weekday, value=total)
+        for (weekday, hour), total in sorted(buckets.items())
+    ]
 
 
 def _bucket_key(local_time: datetime, granularity: str) -> str:

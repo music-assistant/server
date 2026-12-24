@@ -92,6 +92,7 @@ async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) ->
         "statistics/genre_distribution": ("period", "limit", "timezone", "users", "all_users"),
         "statistics/plays_over_time": ("period", "granularity", "timezone", "users", "all_users"),
         "statistics/listening_activity": ("period", "timezone", "users", "all_users"),
+        "statistics/listening_time_activity": ("period", "timezone", "users", "all_users"),
         "statistics/listening_time": (
             "period",
             "group_by",
@@ -1433,6 +1434,7 @@ async def test_statistics_reject_invalid_timezones(mass: MusicAssistant, timezon
             lambda: mass.statistics.get_top_items(MediaType.ARTIST, timezone=timezone),
             lambda: mass.statistics.get_plays_over_time(timezone=timezone),
             lambda: mass.statistics.get_listening_activity(timezone=timezone),
+            lambda: mass.statistics.get_listening_time_activity(timezone=timezone),
             lambda: mass.statistics.get_listening_time(timezone=timezone),
             lambda: mass.statistics.get_decade_distribution(timezone=timezone),
         )
@@ -1811,6 +1813,8 @@ async def test_listening_time_over_time_sums_session_seconds(
             ("library", "book_1", MediaType.AUDIOBOOK, "2026-10-28T23:30:00", 1800),
             ("library", "book_1", MediaType.AUDIOBOOK, "2026-10-29T10:00:00", 600),
             ("library", "podcast_1", MediaType.PODCAST, "2026-10-29T11:00:00", 200),
+            # not part of the audiobook and podcast statistics
+            ("library", "radio_1", MediaType.RADIO, "2026-10-29T11:30:00", 900),
         ),
     )
 
@@ -1826,6 +1830,77 @@ async def test_listening_time_over_time_sums_session_seconds(
 
     assert [(point.timestamp, point.value) for point in books] == expected_books
     assert [(point.timestamp, point.value) for point in everything] == expected_all
+
+
+@pytest.mark.parametrize(
+    ("timezone", "expected"),
+    [
+        ("UTC", [(2, 23, 1800), (3, 10, 1090)]),
+        ("Europe/Berlin", [(3, 0, 1800), (3, 11, 1090)]),
+    ],
+)
+async def test_listening_time_activity_adds_track_lengths_and_sessions(
+    mass: MusicAssistant, timezone: str, expected: list[tuple[int, int, int]]
+) -> None:
+    """Tracks count with their length, everything else with its sessions, each only once."""
+    user = await mass.webserver.auth.create_user("statistics-listening-activity")
+    library_track = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="track_1",
+            provider="test-provider",
+            name="Track",
+            duration=200,
+            artists=UniqueList(
+                [
+                    Artist(
+                        item_id="artist_1",
+                        provider="test-provider",
+                        name="Artist",
+                        provider_mappings={_provider_mapping("artist_1")},
+                    )
+                ]
+            ),
+            provider_mappings={_provider_mapping("track_1")},
+        )
+    )
+    # 200 + 200 for the library track, 90 + 90 for the other one, nothing for the finished book
+    # and the track without a known length
+    for provider, item_id, media_type, duration in (
+        ("library", library_track.item_id, MediaType.TRACK, None),
+        ("test-provider", "track_1", MediaType.TRACK, 999),
+        ("test-provider", "track_2", MediaType.TRACK, 90),
+        ("test-provider", "track_2", MediaType.TRACK, None),
+        ("test-provider", "track_3", MediaType.TRACK, None),
+        ("library", "book_1", MediaType.AUDIOBOOK, 36000),
+    ):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": item_id,
+                "provider": provider,
+                "media_type": media_type.value,
+                "userid": user.user_id,
+                "name": item_id,
+                "timestamp": datetime(2026, 10, 29, 10, 20, tzinfo=UTC).timestamp(),
+                "duration": duration,
+            },
+        )
+    await _insert_listening_sessions(
+        mass,
+        user,
+        (
+            ("library", "book_1", MediaType.AUDIOBOOK, "2026-10-28T23:30:00", 1800),
+            ("library", "podcast_1", MediaType.PODCAST, "2026-10-29T10:00:00", 300),
+            ("library", "radio_1", MediaType.RADIO, "2026-10-29T10:30:00", 210),
+        ),
+    )
+
+    with _as_user(user):
+        activity = await mass.statistics.get_listening_time_activity(
+            period="all_time", timezone=timezone
+        )
+
+    assert [(point.weekday, point.hour, point.value) for point in activity] == expected
 
 
 async def test_listening_time_groups_session_seconds_by_item(mass: MusicAssistant) -> None:

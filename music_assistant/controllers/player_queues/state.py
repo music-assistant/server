@@ -22,6 +22,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemType,
     Podcast,
+    Radio,
     media_from_dict,
 )
 from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
@@ -73,9 +74,9 @@ class RunningPlay(NamedTuple):
 
 @dataclass(slots=True)
 class ListeningSession:
-    """Uninterrupted playback of one audiobook or podcast, credited to the user who added it."""
+    """Uninterrupted play of one audiobook, podcast or radio, credited to the user who added it."""
 
-    listened_item: Audiobook | Podcast | ItemMapping
+    listened_item: Audiobook | Podcast | Radio | ItemMapping
     userid: str
     started_at: float
     last_seen_at: float
