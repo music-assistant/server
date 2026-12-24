@@ -255,6 +255,8 @@ class SoloistBackend(SpotifyConnectBackend):
         self._device_active: bool | None = None
         # the device became active and no snapshot has reported the session's position since
         self._session_position_pending: bool = False
+        # a playback_changed announced the next position_sync
+        self._position_announced: bool = False
         # the activation play() runs, shared by a play() made while it is still under way
         self._activation: asyncio.Task[SoloistPlaybackState | None] | None = None
         # resolved with the first session state reported after play() activated this device
@@ -1103,13 +1105,20 @@ class SoloistBackend(SpotifyConnectBackend):
         if isinstance(data, SoloistPlaybackState):
             # covers both the playback_state snapshot and the playback_changed delta
             self._cache_uris(track=data.item, context=data.context)
+            if event.type == "playback_changed":
+                self._position_announced = True
             return self._make_event(_STATUS_EVENTS.get(data.status, BackendEventType.OTHER))
         if isinstance(data, SoloistTrackChanged) and data.item is not None:
             self._cache_uris(track=data.item)
             return self._make_event(BackendEventType.METADATA, metadata=_entity_metadata(data.item))
         if isinstance(data, SoloistPositionSync):
+            # a seek changes the playback state first; a position sent on its own corrects an
+            # earlier one, such as a track a Spotify Mix transition started seconds in
+            announced, self._position_announced = self._position_announced, False
             return self._make_event(
-                BackendEventType.POSITION, position=data.position.position_ms / 1000
+                BackendEventType.POSITION,
+                position=data.position.position_ms / 1000,
+                correction=not announced,
             )
         if isinstance(data, SoloistErrorMessage):
             return self._make_event(BackendEventType.ERROR, error=data.message)
