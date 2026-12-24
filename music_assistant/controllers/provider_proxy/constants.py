@@ -42,11 +42,19 @@ TOKEN_REFUSED_WAIT: Final = 900
 # the wait when the proxy asks to wait without saying how long
 DEFAULT_RETRY_AFTER: Final = 60
 
-# the points per minute the proxy budget of an install refills with
+# the points per minute the proxy budget of an install refills with, and the reserve it holds on
+# top of them
 PROXY_POINTS_PER_MINUTE: Final = 60
-# the points per minute background work may spend of it, so user requests always find points
-# left; also the most it may spend at once
+PROXY_RESERVE_POINTS: Final = 300
+# the points per minute background work may spend, and the most it may save up for a burst:
+# half of each, so user requests always find points left
 BACKGROUND_POINTS_PER_MINUTE: Final = PROXY_POINTS_PER_MINUTE // 2
+BACKGROUND_MAX_SAVED_POINTS: Final = PROXY_RESERVE_POINTS // 2
+# the points a background aggregate leaves for the other background lookups: one minute's refill
+# short of all that may be saved up, as a refused aggregate costs nothing and a refused lookup fails
+BACKGROUND_POINTS_KEPT_FROM_AGGREGATES: Final = (
+    BACKGROUND_MAX_SAVED_POINTS - BACKGROUND_POINTS_PER_MINUTE
+)
 # the most points one aggregate costs, one per mirror request it fetched
 AGGREGATE_MAX_COST: Final = 12
 

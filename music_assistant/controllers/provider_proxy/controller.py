@@ -39,6 +39,8 @@ from .constants import (
     AGGREGATE_MAX_COST,
     AGGREGATE_REFUSALS_TO_STOP,
     AGGREGATE_TIMEOUT,
+    BACKGROUND_MAX_SAVED_POINTS,
+    BACKGROUND_POINTS_KEPT_FROM_AGGREGATES,
     BACKGROUND_POINTS_PER_MINUTE,
     DEFAULT_RETRY_AFTER,
     DOMAIN,
@@ -117,7 +119,7 @@ class ProviderProxyController(CoreController):
         # monotonic time until which the proxy budget of this install is used up
         self._budget_wait_until = 0.0
         # the points background work may still spend, and the monotonic time they were counted at
-        self._background_points: float = BACKGROUND_POINTS_PER_MINUTE
+        self._background_points: float = BACKGROUND_MAX_SAVED_POINTS
         self._background_points_at = 0.0
         # by route key: until when the proxy does not serve it, and whether the proxy refused it
         self._not_served_until: dict[str, float] = {}
@@ -403,7 +405,10 @@ class ProviderProxyController(CoreController):
         """
         if current_priority() is not RequestPriority.LOW:
             return 0
-        if (missing := route.miss_cost - self._refill_background_points()) > 0:
+        # an aggregate leaves points for the other lookups: refused, it costs nothing, as MA then
+        # looks the item up itself
+        kept = BACKGROUND_POINTS_KEPT_FROM_AGGREGATES if route is AGGREGATE_ROUTE else 0
+        if (missing := route.miss_cost + kept - self._refill_background_points()) > 0:
             wait = missing * 60 / BACKGROUND_POINTS_PER_MINUTE
             self.logger.debug(
                 "%s request held back %.1f seconds, background work spent its share of the "
@@ -419,7 +424,7 @@ class ProviderProxyController(CoreController):
         """Give back reserved points that a background request did not spend."""
         if points:
             self._background_points = min(
-                self._refill_background_points() + points, BACKGROUND_POINTS_PER_MINUTE
+                self._refill_background_points() + points, BACKGROUND_MAX_SAVED_POINTS
             )
 
     def _refill_background_points(self) -> float:
@@ -428,7 +433,7 @@ class ProviderProxyController(CoreController):
         self._background_points = min(
             self._background_points
             + (now - self._background_points_at) * BACKGROUND_POINTS_PER_MINUTE / 60,
-            BACKGROUND_POINTS_PER_MINUTE,
+            BACKGROUND_MAX_SAVED_POINTS,
         )
         self._background_points_at = now
         return self._background_points

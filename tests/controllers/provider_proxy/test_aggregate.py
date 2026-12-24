@@ -437,7 +437,7 @@ async def test_background_aggregate_spends_one_point_per_response(registered: Ri
         answer = await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE)
     assert answer is not None
     assert len(answer.responses) == 2
-    assert (await rig.controller.get_diagnostics())["background_points_left"] == 28
+    assert (await rig.controller.get_diagnostics())["background_points_left"] == 148
 
 
 @pytest.mark.usefixtures("clock")
@@ -451,26 +451,37 @@ async def test_background_aggregate_without_answer_spends_nothing(registered: Ri
         for _ in range(3):
             assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
     assert len(rig.proxy.requests) == 3
-    assert (await rig.controller.get_diagnostics())["background_points_left"] == 30
+    assert (await rig.controller.get_diagnostics())["background_points_left"] == 150
 
 
-@pytest.mark.usefixtures("clock")
-async def test_background_aggregate_needs_12_points_of_the_share(registered: Rig) -> None:
-    """Background work looks an item up itself, without a request, once the share is short of 12."""
+async def test_background_aggregate_leaves_120_points_for_other_lookups(
+    registered: Rig, clock: ManualClock
+) -> None:
+    """A background aggregate is no answer once taking 12 points would leave less than 120."""
     rig = registered
-    rig.proxy.default_answer = _answer("album-release-group.json")
     with request_priority(RequestPriority.LOW):
-        # 2 points each: 30, 28, ... 12 is the last that starts with 12 points left
+        # 2 points each, from 150: 132 is the last that leaves 120 after taking 12
         for _ in range(10):
+            rig.proxy.answers.append(_answer("album-release-group.json"))
             assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
         assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
-    # a user's aggregate still goes ahead
+        # another lookup still goes ahead: 130 points left, 129 after it
+        assert await rig.get_json("/api/get") == PROXIED_BODY
+        # 3 points short, refilled in 6 seconds
+        clock.now += 4
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+        clock.now += 2
+        rig.proxy.answers.append(_answer("album-release-group.json"))
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
+    # a user's aggregate goes ahead whatever is left
+    rig.proxy.answers.append(_answer("album-release-group.json"))
     assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
-    assert len(rig.proxy.requests) == 11
+    assert len(rig.proxy.requests) == 13
     assert dict(rig.controller._counters["aggregate"]) == {
-        "complete": 11,
-        "background_share_limited": 1,
+        "complete": 12,
+        "background_share_limited": 2,
     }
+    assert rig.counters() == {"miss": 1}
     assert (await rig.controller.get_diagnostics())["budget_wait_s"] == 0
 
 

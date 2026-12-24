@@ -48,6 +48,13 @@ async def registered(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
     return rig
 
 
+async def _spend_the_share(rig: Rig) -> None:
+    """Spend the 150 points of a full share with background misses of 5 points."""
+    with request_priority(RequestPriority.LOW):
+        for _ in range(30):
+            assert await rig.get_json("/api/get") == PROXIED_BODY
+
+
 async def _points_left(rig: Rig) -> Any:
     """Return the points left of the share, as the diagnostics show them."""
     return (await rig.controller.get_diagnostics())["background_points_left"]
@@ -56,11 +63,10 @@ async def _points_left(rig: Rig) -> Any:
 async def test_background_spends_its_share_then_waits_for_the_refill(
     registered: Rig, clock: ManualClock
 ) -> None:
-    """Background work spends 30 points, then is held back until the share refilled enough."""
+    """Background work spends 150 points, then is held back until the share refilled enough."""
     rig = registered
+    await _spend_the_share(rig)
     with request_priority(RequestPriority.LOW):
-        for _ in range(6):
-            assert await rig.get_json("/api/get") == PROXIED_BODY
         with pytest.raises(ProxyBudgetUsedUpError) as err:
             await rig.get_json("/api/get")
         # 5 points at 30 points a minute
@@ -71,23 +77,35 @@ async def test_background_spends_its_share_then_waits_for_the_refill(
         assert err.value.backoff_time == 6
         clock.now += 6
         assert await rig.get_json("/api/get") == PROXIED_BODY
-    assert len(rig.proxy.requests) == 7
+    assert len(rig.proxy.requests) == 31
     assert rig.provider.requests == []
-    assert rig.counters() == {"miss": 7, "background_share_limited": 2}
+    assert rig.counters() == {"miss": 31, "background_share_limited": 2}
 
 
-async def test_share_refills_up_to_30_points(registered: Rig, clock: ManualClock) -> None:
-    """A share left unused refills to 30 points, no more."""
+@pytest.mark.usefixtures("clock")
+async def test_a_burst_of_25_lastfm_lookups_passes_on_a_full_share(registered: Rig) -> None:
+    """A full share takes a burst such as 25 lookups at Last.fm's miss cost of 5."""
     rig = registered
     with request_priority(RequestPriority.LOW):
-        assert await rig.get_json("/api/get") == PROXIED_BODY
-        assert await _points_left(rig) == 25
-        clock.now += 3600
-        assert await _points_left(rig) == 30
-        for _ in range(6):
-            await rig.get_json("/api/get")
-        with pytest.raises(ProxyBudgetUsedUpError):
-            await rig.get_json("/api/get")
+        for _ in range(25):
+            assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert await _points_left(rig) == 25
+    assert "background_share_limited" not in rig.counters()
+
+
+async def test_share_refills_30_points_a_minute_up_to_150(
+    registered: Rig, clock: ManualClock
+) -> None:
+    """The share refills with 30 points a minute, and saves up no more than 150."""
+    rig = registered
+    await _spend_the_share(rig)
+    clock.now += 60
+    assert await _points_left(rig) == 30
+    clock.now += 3600
+    assert await _points_left(rig) == 150
+    await _spend_the_share(rig)
+    with request_priority(RequestPriority.LOW), pytest.raises(ProxyBudgetUsedUpError):
+        await rig.get_json("/api/get")
 
 
 @pytest.mark.usefixtures("clock")
@@ -96,19 +114,17 @@ async def test_share_refusal_starts_no_budget_wait(
 ) -> None:
     """A request the share holds back asks no wait of anything else and logs no warning."""
     rig = registered
-    with request_priority(RequestPriority.LOW):
-        for _ in range(6):
-            await rig.get_json("/api/get")
-        caplog.clear()
-        with pytest.raises(ProxyBudgetUsedUpError):
-            await rig.get_json("/api/get")
+    await _spend_the_share(rig)
+    caplog.clear()
+    with request_priority(RequestPriority.LOW), pytest.raises(ProxyBudgetUsedUpError):
+        await rig.get_json("/api/get")
     assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
     diagnostics = await rig.controller.get_diagnostics()
     assert diagnostics["budget_wait_s"] == 0
     assert diagnostics["background_points_left"] == 0
     # a user request still goes to the proxy
     assert await rig.get_json("/api/get") == PROXIED_BODY
-    assert len(rig.proxy.requests) == 7
+    assert len(rig.proxy.requests) == 31
 
 
 @pytest.mark.parametrize(
@@ -130,9 +146,9 @@ async def test_answer_without_a_fetch_gives_the_points_back(
     rig = registered
     rig.proxy.default_answer = answer
     with request_priority(RequestPriority.LOW):
-        for _ in range(7):
+        for _ in range(31):
             await rig.get_json("/api/get")
-    assert await _points_left(rig) == 30
+    assert await _points_left(rig) == 150
     assert "background_share_limited" not in rig.counters()
 
 
@@ -143,7 +159,7 @@ async def test_budget_refusal_gives_the_points_back(registered: Rig) -> None:
     rig.proxy.answers.append(BUDGET_429)
     with request_priority(RequestPriority.LOW), pytest.raises(ProxyBudgetUsedUpError):
         await rig.get_json("/api/get")
-    assert await _points_left(rig) == 30
+    assert await _points_left(rig) == 150
 
 
 @pytest.mark.usefixtures("clock")
@@ -154,7 +170,7 @@ async def test_retry_with_a_new_token_is_paid_once(registered: Rig) -> None:
     with request_priority(RequestPriority.LOW):
         assert await rig.get_json("/api/get") == PROXIED_BODY
     assert len(rig.proxy.requests) == 2
-    assert await _points_left(rig) == 25
+    assert await _points_left(rig) == 145
 
 
 @pytest.mark.usefixtures("clock")
@@ -164,7 +180,7 @@ async def test_failed_retry_with_a_new_token_gives_the_points_back(registered: R
     rig.proxy.answers.extend([Answer(401, {}, {}), Answer(401, {}, {})])
     with request_priority(RequestPriority.LOW):
         assert await rig.get_json("/api/get") == DIRECT_BODY
-    assert await _points_left(rig) == 30
+    assert await _points_left(rig) == 150
 
 
 @pytest.mark.usefixtures("clock")
@@ -173,15 +189,13 @@ async def test_user_requests_are_neither_held_back_nor_counted(registered: Rig) 
     rig = registered
     for _ in range(10):
         assert await rig.get_json("/api/get") == PROXIED_BODY
-    assert await _points_left(rig) == 30
-    with request_priority(RequestPriority.LOW):
-        for _ in range(6):
-            await rig.get_json("/api/get")
+    assert await _points_left(rig) == 150
+    await _spend_the_share(rig)
     for priority in (RequestPriority.NORMAL, RequestPriority.HIGH):
         with request_priority(priority):
             assert await rig.get_json("/api/get") == PROXIED_BODY
     assert await _points_left(rig) == 0
-    assert rig.counters() == {"miss": 18}
+    assert rig.counters() == {"miss": 42}
 
 
 async def test_throttled_background_call_sits_out_the_refill(
@@ -189,13 +203,12 @@ async def test_throttled_background_call_sits_out_the_refill(
 ) -> None:
     """A background call through throttle_with_retries waits for the share and goes ahead."""
     rig = registered
+    await _spend_the_share(rig)
     # a miss cost of 1, so the refill takes 2 seconds
     rig.route = make_route(rig.provider_server, miss_cost=1)
     monkeypatch.setattr(routes, "ROUTES", (rig.route,))
     provider = ThrottledProvider(rig)
     with request_priority(RequestPriority.LOW):
-        for _ in range(30):
-            await rig.get_json("/api/get")
         assert await provider.get_json("/api/get") == PROXIED_BODY
     assert rig.counters() == {"miss": 31, "background_share_limited": 1}
     assert provider.throttler.cooldown_remaining == 0
