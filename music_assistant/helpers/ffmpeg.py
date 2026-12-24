@@ -568,6 +568,8 @@ async def get_ffmpeg_stream(
     pass_fds: tuple[int, ...] = (),
     verify_ssl: bool = True,
     channel_conform: bool = True,
+    *,
+    zero_wav_data_size: bool = False,
 ) -> AsyncGenerator[bytes]:
     """
     Get the ffmpeg audio stream as async generator.
@@ -588,6 +590,7 @@ async def get_ffmpeg_stream(
     :param verify_ssl: Whether the certificate of an https source must be verified.
     :param channel_conform: Widen or fold the channel count before the caller's filters.
         False when those filters already place the channels, as a stereo upmix does.
+    :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
     :raises ProviderStreamLimitError: When the source had no free stream slot.
     :raises AudioSourceRefusedError: When the live source refused the consumer.
     :raises AudioError: When ffmpeg exits uncleanly or feeding it the input audio fails.
@@ -600,7 +603,9 @@ async def get_ffmpeg_stream(
         # that follow it
         from .audio import create_streaming_wave_header  # noqa: PLC0415
 
-        wave_header = create_streaming_wave_header(output_format)
+        wave_header = create_streaming_wave_header(
+            output_format, zero_wav_data_size=zero_wav_data_size
+        )
         output_format = copy(output_format)
         output_format.content_type = ContentType.from_bit_depth(output_format.bit_depth)
     async with FFMpeg(
