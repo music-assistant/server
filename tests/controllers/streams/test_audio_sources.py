@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from music_assistant_models.enums import (
@@ -1163,6 +1163,51 @@ class TestAudioSourceSilenceKeepalive:
         assert [chunk async for chunk in source] == [b"audio"]
         assert wrapped == [_audio_format()]
         assert paced == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
+    async def test_inserted_silence_is_reported_to_the_plugin(self) -> None:
+        """A plugin hears where in its stream each piece of silence went, and how long it is."""
+        decoded_format = AudioFormat(
+            content_type=ContentType.PCM_S24LE, sample_rate=48000, bit_depth=24, channels=2
+        )
+        frame_size = 6
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            yield b"\x01" * 1000 * frame_size
+            await asyncio.sleep(0.45)
+            yield b"\x02" * 500 * frame_size
+            await asyncio.sleep(0.35)
+            yield b"\x03" * frame_size
+
+        provider_stream = _inner()
+        provider = MagicMock(spec=PluginProvider)
+        provider.available = True
+        provider.get_audio_stream.return_value = provider_stream
+        mass = MagicMock()
+        mass.get_provider.return_value = provider
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=AudioFormat(content_type=ContentType.ALAC),
+            decoded_audio_format=decoded_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.CUSTOM,
+        )
+
+        plugin_frames = 0
+        silence: list[tuple[int, int]] = []
+        async for chunk in StreamsAudio(mass)._open_audio_source_generator(streamdetails):
+            frames = len(chunk) // frame_size
+            if any(chunk):
+                plugin_frames += frames
+            else:
+                silence.append((plugin_frames, frames))
+
+        assert {position for position, _ in silence} == {1000, 1500}
+        assert provider.on_audio_source_silence.call_args_list == [
+            call(streamdetails, provider_stream, position, frames) for position, frames in silence
+        ]
 
     @pytest.mark.asyncio
     async def test_source_read_without_ffmpeg_is_not_paced_without_needs_pacing(
