@@ -189,6 +189,12 @@ class OIDCAuthProvider(AuthProvider):
         return preset if preset in PRESETS and preset != GENERIC_PRESET else super().icon
 
     @property
+    def requires_https_callback(self) -> bool:
+        """Return whether the identity provider only returns the browser to an https address."""
+        preset = PRESETS.get(self._get_setup_text(CONF_PRESET))
+        return preset is not None and preset.requires_https_callback
+
+    @property
     def sign_in_available(self) -> bool:
         """Return whether the identity provider could be reached, and try again when not."""
         if self._unavailable_reason and time.monotonic() >= self._next_check_at:

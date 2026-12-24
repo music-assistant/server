@@ -53,6 +53,11 @@ class AuthProvider(Provider):
         return True
 
     @property
+    def requires_https_callback(self) -> bool:
+        """Return whether the identity provider only returns the browser to an https address."""
+        return False
+
+    @property
     def uses_pkce(self) -> bool:
         """Return whether a PKCE S256 code challenge is sent to the identity provider."""
         return True

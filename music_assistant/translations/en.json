@@ -371,6 +371,7 @@
   "common.errors.guest_account_disabled": "Guest access is unavailable because the {0} account is disabled.",
   "common.errors.home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
   "common.errors.host_unresolvable": "Unable to resolve {0}, make sure the address is resolvable.",
+  "common.errors.https_external_url_required": "This sign-in only returns to an https address. An administrator has to set an External URL that starts with https in the web server settings.",
   "common.errors.id_token_invalid": "The answer of the identity provider could not be verified. An administrator finds the reason in the Music Assistant log.",
   "common.errors.idp_iss_mismatch": "The sign-in came back from another identity provider than it was started with. Please sign in again.",
   "common.errors.idp_misconfigured": "The identity provider can no longer be used the way it is set up. An administrator finds the reason in the Music Assistant log.",

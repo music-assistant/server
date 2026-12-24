@@ -76,6 +76,7 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AuthTransport,
     ExternalIdentity,
+    LoginFlowError,
     PendingLogin,
     set_auth_request_context,
 )
@@ -1698,6 +1699,7 @@ def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
         unloading=False,
         sign_in_available=True,
         requires_redirect=True,
+        requires_https_callback=False,
         supports_remote_app=True,
     )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")
@@ -1825,6 +1827,49 @@ async def test_get_authorization_url_picks_callback_base(
     pending = _started_login(oauth_provider)
     assert pending.redirect_uri == f"{expected_callback_base}/auth/callback"
     assert pending.return_url == return_url
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected_callback_base"),
+    [
+        ("http://192.168.1.10:8095", "https://ma.example.com"),
+        ("https://ma.example.com", "https://ma.example.com"),
+        ("https://localhost:8095", "https://localhost:8095"),
+        (None, "https://ma.example.com"),
+    ],
+    ids=["lan_http", "external_url", "known_https_origin", "no_origin"],
+)
+async def test_a_provider_that_needs_https_is_never_sent_an_http_callback(
+    auth_manager: AuthenticationManager,
+    oauth_provider: MagicMock,
+    origin: str | None,
+    expected_callback_base: str,
+) -> None:
+    """
+    A sign-in from an http address returns to the External URL when the provider needs https.
+
+    :param origin: The origin the client says it used.
+    :param expected_callback_base: The server URL the callback is expected on.
+    """
+    oauth_provider.requires_https_callback = True
+    with _webserver_urls("https://ma.example.com"):
+        await auth_manager.get_authorization_url("oauth", origin=origin)
+
+    pending = _started_login(oauth_provider)
+    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback"
+
+
+async def test_a_provider_that_needs_https_is_not_started_without_an_https_address(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock
+) -> None:
+    """Without an https address of the server the sign-in tells what is missing."""
+    oauth_provider.requires_https_callback = True
+    with _webserver_urls(None), pytest.raises(LoginFlowError) as err:
+        await auth_manager.get_authorization_url("oauth", origin="http://192.168.1.10:8095")
+
+    assert err.value.translation_key == "https_external_url_required"
+    oauth_provider.build_authorization_url.assert_not_awaited()
+    assert not auth_manager.pending_logins._pending
 
 
 @pytest.mark.parametrize("origin", [None, "http://192.168.1.10:8095"])

@@ -337,6 +337,34 @@ async def test_remote_app_needs_a_public_identity_provider(
     assert provider.get_sign_in_method().supports_remote_app is supported
 
 
+@pytest.mark.parametrize(
+    ("preset", "callback_base"),
+    [("google", "https://music.example"), ("generic", "http://127.0.0.1:8095")],
+)
+async def test_google_returns_to_the_https_external_url(
+    auth_manager: AuthenticationManager, idp: IdentityProvider, preset: str, callback_base: str
+) -> None:
+    """
+    A sign-in from an http address returns to an address Google accepts.
+
+    :param preset: The preset that was chosen.
+    :param callback_base: The address of the server the browser is expected to return to.
+    """
+    await _load(auth_manager.mass, issuer=idp.issuer, preset=preset)
+    with patch.object(
+        WebserverController,
+        "external_url",
+        new_callable=PropertyMock,
+        return_value="https://music.example",
+    ):
+        started = await auth_manager.get_authorization_url(
+            INSTANCE_ID, origin="http://127.0.0.1:8095"
+        )
+
+    assert started is not None
+    assert URL(started[0]).query["redirect_uri"] == f"{callback_base}/auth/callback"
+
+
 async def test_invalid_settings_fail_the_load(auth_manager: AuthenticationManager) -> None:
     """Settings the client refuses fail the load with a clear error."""
     with pytest.raises(SetupFailedError, match="settings are not valid"):

@@ -1292,10 +1292,18 @@ class AuthenticationManager:
             return None
 
         callback_base_url = self.webserver.get_auth_callback_base(
-            transport, redirect_target=redirect_target, origin=origin
+            transport,
+            redirect_target=redirect_target,
+            origin=origin,
+            https_only=provider.requires_https_callback,
         )
         if callback_base_url is None:
-            return None
+            if transport is AuthTransport.INGRESS:
+                return None
+            raise LoginFlowError(
+                "https_external_url_required",
+                "This sign-in needs an External URL that starts with https",
+            )
         # the provider is found from the state, so one callback URL serves every provider
         if transport is AuthTransport.REMOTE and redirect_target == "app":
             redirect_uri = f"{callback_base_url}/auth/callback/"

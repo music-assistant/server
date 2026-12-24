@@ -116,6 +116,7 @@ from .helpers.login_flow import (
     LoginFlowError,
     RedirectTarget,
     get_auth_request_context,
+    get_callback_bases,
     get_request_origin,
     set_auth_request_context,
 )
@@ -312,6 +313,7 @@ class WebserverController(CoreController):
         *,
         redirect_target: RedirectTarget = "server",
         origin: str | None = None,
+        https_only: bool = False,
     ) -> str | None:
         """
         Return the URL (without the callback path) a redirect sign-in returns the browser to.
@@ -321,16 +323,22 @@ class WebserverController(CoreController):
             only honoured over Remote Access.
         :param origin: The origin (scheme and host) the client says it used to reach the
             server; only used when its host is one this server is known by.
-        :return: The callback base, or None over Ingress, which offers no redirect sign-in.
+        :param https_only: Whether the identity provider only returns to an https address.
+        :return: The callback base, or None over Ingress, which offers no redirect sign-in,
+            and when the server has no https address for a provider that needs one.
         """
         if transport is AuthTransport.INGRESS:
             return None
         if transport is AuthTransport.REMOTE and redirect_target == "app":
             return APP_MA_HOST
         if transport is AuthTransport.DIRECT and origin:
-            if known_origin := self._get_known_auth_origin(origin):
+            known_origin = self._get_known_auth_origin(origin)
+            if known_origin and (not https_only or known_origin.startswith("https://")):
                 return known_origin
-        return self.external_url or self.base_url
+        if not https_only:
+            return self.external_url or self.base_url
+        https_bases = get_callback_bases(self.external_url, self.base_url, https_only=True)
+        return https_bases[0] if https_bases else None
 
     @property
     def internal_sendspin_url(self) -> str | None:

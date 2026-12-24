@@ -235,6 +235,22 @@ def get_origin_host(origin: str | None) -> str | None:
         return None
 
 
+def get_callback_bases(
+    external_url: str | None, base_url: str, *, https_only: bool = False
+) -> list[str]:
+    """
+    Return the addresses of the server a redirect sign-in returns to, the preferred one first.
+
+    :param external_url: The External URL of the server, if it has one.
+    :param base_url: The base URL of the server.
+    :param https_only: Whether to leave out the addresses that are not https.
+    """
+    bases = list(dict.fromkeys(url for url in (external_url, base_url) if url))
+    if https_only:
+        return [url for url in bases if url.startswith("https://")]
+    return bases
+
+
 def verify_pkce(code_verifier: str, code_challenge: str) -> bool:
     """
     Return whether a code verifier matches a PKCE S256 code challenge.

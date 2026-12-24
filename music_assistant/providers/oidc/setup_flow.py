@@ -9,6 +9,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import APP_MA_HOST, CONF_VERIFY_SSL, MASS_LOGGER_NAME
+from music_assistant.controllers.webserver.helpers.login_flow import get_callback_bases
 from music_assistant.helpers.oidc import (
     OIDCError,
     discover,
@@ -202,12 +203,14 @@ def _get_redirect_uris(mass: MusicAssistant, preset: Preset, issuer: str) -> lis
     :param preset: The defaults of the identity provider.
     :param issuer: The issuer of the identity provider.
     """
-    server_urls = dict.fromkeys((mass.webserver.external_url, mass.webserver.base_url))
-    redirect_uris = [f"{url}/auth/callback" for url in server_urls if url]
+    bases = get_callback_bases(
+        mass.webserver.external_url,
+        mass.webserver.base_url,
+        https_only=preset.requires_https_callback,
+    )
+    redirect_uris = [f"{base}/auth/callback" for base in bases]
     if is_public_url(issuer):
         redirect_uris.append(f"{APP_MA_HOST}/auth/callback/")
-    if preset.requires_https_callback:
-        return [uri for uri in redirect_uris if uri.startswith("https://")]
     return redirect_uris
 
 
