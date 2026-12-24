@@ -1136,8 +1136,15 @@ class SpotifyProvider(MusicProvider):
         track_uris = []
         for pos in positions_to_remove:
             uri = f"playlists/{prov_playlist_id}/items"
+            # With a market Spotify replaces a track that is unavailable there by a playable
+            # copy, and silently ignores a removal that names the copy.
             spotify_result = await self._get_data(
-                uri, limit=1, offset=pos - 1, additional_types=PLAYLIST_ITEM_TYPES
+                uri,
+                limit=1,
+                offset=pos - 1,
+                additional_types=PLAYLIST_ITEM_TYPES,
+                market=None,
+                country=None,
             )
             for item in spotify_result["items"]:
                 item_data = item and (item.get("item") or item.get("track"))
