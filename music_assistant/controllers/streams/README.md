@@ -770,10 +770,10 @@ play gapless otherwise. `stream_channel_count()` and the selection of formats an
 never ask it: the players of such a protocol keep the formats they have without it.
 
 The buffer, the PCM format of an item, of a flow stream and of a live source, the output
-format and the announcement route all ask it. What a stream sends to its player has one
-layout from its start to its end, whatever its sources and their buffers hold. The sample
-rates of such a stream come from the playable formats that list the layout. Every item of the
-stream plays in the layout, so a mixed queue never changes format:
+format and the announcement route all ask `stream_channel_count()`. What a stream sends to its
+player has one layout from its start to its end, whatever its sources and their buffers hold.
+The sample rates of such a stream come from the playable formats that list the layout. Every
+item of the stream plays in the layout, so a mixed queue never changes format:
 
 | Source | In a 5.1 stream | In a 7.1 stream |
 |---|---|---|
