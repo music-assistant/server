@@ -60,6 +60,7 @@ class IdentityProvider:
     published_keys: dict[str, Any] | None = None
     token_status: int = 200
     token_body: bytes | None = None
+    userinfo_status: int = 200
     userinfo_subject: str = "subject-1"
     userinfo_overrides: dict[str, Any] = field(default_factory=dict)
     nonce: str = NONCE
@@ -177,7 +178,8 @@ class IdentityProvider:
                 "email": "listener@example.com",
                 "email_verified": True,
                 **self.userinfo_overrides,
-            }
+            },
+            status=self.userinfo_status,
         )
 
 
@@ -597,8 +599,84 @@ async def test_an_unreachable_provider_raises() -> None:
     """A provider that cannot be reached is reported as a failed sign-in."""
     async with ClientSession() as session:
         client = OIDCClient(session, "https://127.0.0.1:9/issuer/", CLIENT_ID, CLIENT_SECRET)
-        with pytest.raises(OIDCError, match="could not be reached"):
+        with pytest.raises(OIDCError, match="could not be reached") as err:
             await authenticate(client)
+        assert err.value.reason is OIDCErrorReason.UNREACHABLE
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        (
+            {"token_status": 400, "token_body": b'{"error": "invalid_grant"}'},
+            OIDCErrorReason.TOKEN_EXCHANGE,
+        ),
+        (
+            {"token_body": b'{"access_token": "only-an-access-token", "token_type": "Bearer"}'},
+            OIDCErrorReason.TOKEN_EXCHANGE,
+        ),
+        ({"claim_overrides": {"aud": "another-client"}}, OIDCErrorReason.ID_TOKEN),
+        ({"published_keys": {"keys": []}}, OIDCErrorReason.ID_TOKEN),
+        ({"published_keys": {"keys": "none"}}, OIDCErrorReason.KEYS_UNAVAILABLE),
+        (
+            {"missing_claims": {"preferred_username"}, "userinfo_subject": "someone-else"},
+            OIDCErrorReason.USERINFO,
+        ),
+        (
+            {"missing_claims": {"preferred_username"}, "userinfo_status": 503},
+            OIDCErrorReason.USERINFO,
+        ),
+        (
+            {"metadata_overrides": {"token_endpoint_auth_methods_supported": ["private_key_jwt"]}},
+            OIDCErrorReason.CLIENT_AUTH_UNSUPPORTED,
+        ),
+        (
+            {"metadata_overrides": {"code_challenge_methods_supported": ["plain"]}},
+            OIDCErrorReason.NO_PKCE,
+        ),
+    ],
+    ids=[
+        "code_refused",
+        "no_id_token",
+        "id_token_for_another_client",
+        "no_matching_key",
+        "no_key_set",
+        "userinfo_of_another_subject",
+        "userinfo_refused",
+        "client_auth_not_supported",
+        "discovery_changed",
+    ],
+)
+async def test_a_failed_sign_in_tells_why(
+    client: OIDCClient, idp: IdentityProvider, changes: dict[str, Any], reason: OIDCErrorReason
+) -> None:
+    """
+    Every way a sign-in can fail has a reason to explain it with.
+
+    :param changes: What the identity provider does differently.
+    :param reason: The expected reason.
+    """
+    for name, value in changes.items():
+        setattr(idp, name, value)
+    with pytest.raises(OIDCError) as err:
+        await authenticate(client)
+    assert err.value.reason is reason
+
+
+async def test_a_refusal_carries_the_error_the_provider_gave(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """What the provider refused the code with is in the message, on one line."""
+    idp.token_status = 400
+    idp.token_body = json_dumps(
+        {"error": "invalid_client", "error_description": "Unknown client\nor secret"}
+    ).encode()
+    with pytest.raises(OIDCError) as err:
+        await authenticate(client)
+    message = str(err.value)
+    assert "HTTP 400: 'invalid_client'" in message
+    assert "Unknown client" in message
+    assert "\n" not in message
 
 
 @pytest.mark.parametrize(
@@ -787,5 +865,6 @@ async def test_check_response_issuer(
     if accepted:
         await client.check_response_issuer(issuer)
         return
-    with pytest.raises(OIDCError, match="issuer"):
+    with pytest.raises(OIDCError, match="issuer") as err:
         await client.check_response_issuer(issuer)
+    assert err.value.reason is OIDCErrorReason.RESPONSE_ISSUER
