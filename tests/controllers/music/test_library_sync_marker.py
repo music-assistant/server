@@ -147,16 +147,21 @@ async def test_old_full_sync_runs_with_unchanged_marker() -> None:
     run_sync.assert_awaited_once_with(MediaType.TRACK)
 
 
-async def test_incomplete_sync_leaves_no_marker() -> None:
+@pytest.mark.parametrize(
+    ("stored_marker", "user_id"),
+    [("old", None), (MARKER, "user")],
+    ids=["scheduled-run-after-a-change", "user-run-of-an-unchanged-library"],
+)
+async def test_incomplete_sync_leaves_no_marker(stored_marker: str, user_id: str | None) -> None:
     """A run that skipped an item leaves no marker at all, so the next run is not skipped."""
-    provider, cache_set = _provider(MARKER, {"marker": "old", "full_sync_at": time.time()})
+    provider, cache_set = _provider(MARKER, {"marker": stored_marker, "full_sync_at": time.time()})
 
     async def skip_an_item(media_type: MediaType) -> None:
         # the marker of the last complete run is gone before the run reads anything
         _cache_delete(provider).assert_awaited_once_with(STATE_KEY, provider="test--1")
         provider.report_skipped_sync_item(media_type, "track_1", InvalidDataError("bad item"))
 
-    with _patched(run=skip_an_item) as run_sync:
+    with _patched(user_id=user_id, run=skip_an_item) as run_sync:
         await provider.sync_library(MediaType.TRACK)
     run_sync.assert_awaited_once_with(MediaType.TRACK)
     cache_set.assert_not_awaited()
