@@ -73,6 +73,7 @@ from music_assistant.providers.sendspin import multi_channel
 from music_assistant.providers.sendspin import provider as provider_module
 from music_assistant.providers.sendspin.bridge_role import BRIDGE_ROLE_ID, BridgePlayerRole
 from music_assistant.providers.sendspin.constants import (
+    BUILTIN_CLIENT_ROLE,
     CONF_MULTI_CHANNEL_GROUP_ID,
     CONF_RELEASED_SPEAKERS,
     MULTI_CHANNEL_ID_PREFIX,
@@ -292,7 +293,7 @@ async def _add_speaker(  # noqa: PLR0913
     name: str,
     *,
     volume: int = 40,
-    manufacturer: str = "Acme",
+    builtin_client: bool = False,
     mac_address: str | None = None,
     as_player: bool = True,
     stores_group: bool = False,
@@ -306,7 +307,7 @@ async def _add_speaker(  # noqa: PLR0913
     :param client_id: The client id of the speaker.
     :param name: The name it reports.
     :param volume: The volume it is at.
-    :param manufacturer: The manufacturer it reports.
+    :param builtin_client: It announces itself as a built-in client.
     :param mac_address: The MAC address it reports.
     :param as_player: Wait until it is a player of its own.
     :param stores_group: It lets a server store its group.
@@ -319,9 +320,9 @@ async def _add_speaker(  # noqa: PLR0913
         client_id=client_id,
         name=name,
         version=1,
-        supported_roles=[BRIDGE_ROLE_ID],
+        supported_roles=[BRIDGE_ROLE_ID, *([BUILTIN_CLIENT_ROLE] if builtin_client else [])],
         device_info=SendspinDeviceInfo(
-            product_name="Speaker", manufacturer=manufacturer, mac_address=mac_address
+            product_name="Speaker", manufacturer="Acme", mac_address=mac_address
         ),
         player_support=ClientHelloPlayerSupport(supported_formats=formats, buffer_capacity=1_000),
     )
@@ -848,7 +849,7 @@ async def test_speakers_that_can_not_be_combined_are_left_as_they_are(
         sendspin,
         RIGHT,
         "Kitchen right",
-        manufacturer="Music Assistant" if refusal == "a web player" else "Acme",
+        builtin_client=refusal == "a web player",
     )
     left_player_id, right_player_id = _player_id(sendspin, LEFT), _player_id(sendspin, RIGHT)
     members: dict[str, SpeakerChannel | list[SpeakerChannel]] = {
@@ -2033,7 +2034,7 @@ async def test_only_speakers_that_can_go_up_in_a_set_are_candidates(
     sendspin = _sendspin(mass)
     player, _, _ = await _compose(mass, sendspin)
     await _add_speaker(sendspin, DEN, "Den")
-    await _add_speaker(sendspin, WEB, "Browser", manufacturer="Music Assistant")
+    await _add_speaker(sendspin, WEB, "Browser", builtin_client=True)
     airplay = await _add_airplay_output(mass, SPEAKER_MAC)
     sendspin.register_bridge_underlying_protocol(BRIDGE, airplay.protocol_id)
     await _add_speaker(sendspin, BRIDGE, "Kitchen left", as_player=False)

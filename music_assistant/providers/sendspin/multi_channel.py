@@ -613,7 +613,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
     ) -> None:
         """Refresh the player from its silent client, as the player of a device."""
         super()._refresh_client_info(sendspin_client, hello_payload=hello_payload)
-        self.is_web_player = False
+        self.is_builtin_client = False
         self._attr_expose_to_ha_by_default = True
         self._attr_hidden_by_default = False
         self._attr_private = False

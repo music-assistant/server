@@ -1108,7 +1108,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             player._attr_supported_features.discard(PlayerFeature.VOLUME_MUTE)
         # Expose the claimed player as a protocol bridge, not a standalone web
         # player. A JS Cast receiver advertises product_name="Web Browser" and
-        # would otherwise be classified as is_web_player (a hidden player of its
+        # would otherwise be classified as is_builtin_client (a hidden player of its
         # own). As a bridge it is an output of the player of its Cast device.
         player.ride_on(underlying_protocol_id)
         player._attr_role = ProtocolRole.AUDIO
@@ -1673,8 +1673,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 translation_owner=self.translation_owner,
             ) from err
         player = await self._await_connected_client(client_id)
-        if not player.is_web_player:
-            raise InvalidCommand(f"Client {client_id} is not a built-in web player")
+        if not player.is_builtin_client:
+            raise InvalidCommand(f"Client {client_id} is not a built-in client")
         security = player.api.connection_security
         # An unencrypted client cannot hold a pairing, same as the setup flow refuses it
         if security is None:

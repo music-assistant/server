@@ -123,6 +123,7 @@ from .bridge_manager import bridge_returns_to_group, evaluate_bridge_of, hand_st
 from .bridge_role import BridgePlayerRole
 from .constants import (
     BRIDGE_PREFIX,
+    BUILTIN_CLIENT_ROLE,
     CONF_ACTION_SOURCE_INPUT_DISABLE,
     CONF_ACTION_SOURCE_INPUT_ENABLE,
     CONF_ACTION_UNPAIR,
@@ -369,7 +370,7 @@ class SendspinBasePlayer(PlayerProtocol):
     api: SendspinClient
     unsub_event_cb: Callable[[], None] | None = None
     unsub_group_event_cb: Callable[[], None] | None = None
-    is_web_player: bool = False
+    is_builtin_client: bool = False
     # transient alert produced by the most recent security action, surfaced on the next
     # config-entries render (the settings page re-renders after invoking an action)
     _pending_security_alert: AlertText | None = None
@@ -495,7 +496,7 @@ class SendspinBasePlayer(PlayerProtocol):
         :param underlying_protocol_id: Id of the protocol the bridge rides on.
         """
         self._attr_underlying_protocol_id = underlying_protocol_id
-        self.is_web_player = False
+        self.is_builtin_client = False
         self._attr_hidden_by_default = False
         self._attr_private = False
         self._attr_expose_to_ha_by_default = True
@@ -550,7 +551,7 @@ class SendspinBasePlayer(PlayerProtocol):
         playing through guest access can play as-is. A device another server holds reports
         it while this server has neither paired nor approved it.
         """
-        if self._is_bridge_or_web_player:
+        if self._is_bridge_or_builtin_client:
             return False
 
         # Deliberately no is_connected gate: between a (re)connect's hello and its first
@@ -581,7 +582,7 @@ class SendspinBasePlayer(PlayerProtocol):
     def setup_flow_available(self) -> bool:
         """Whether the flow would do anything but abort: pair, decide, or explain a dead end."""
         security = self.api.connection_security
-        if self._is_bridge_or_web_player:
+        if self._is_bridge_or_builtin_client:
             return False
         provider = cast("SendspinProvider", self.provider)
         if security is None:
@@ -664,7 +665,7 @@ class SendspinBasePlayer(PlayerProtocol):
         """
         security = self.api.connection_security
         provider = cast("SendspinProvider", self.provider)
-        if self._is_bridge_or_web_player:
+        if self._is_bridge_or_builtin_client:
             raise AbortFlow("nothing_to_configure")
         held = security is None
         if held and not provider.is_held_unpaired(self.protocol_id):
@@ -766,9 +767,9 @@ class SendspinBasePlayer(PlayerProtocol):
         return bool(features and features.line_sense)
 
     @property
-    def _is_bridge_or_web_player(self) -> bool:
-        """Whether this is a protocol bridge or built-in web/app player (skips pairing setup)."""
-        return self.protocol_id.startswith(BRIDGE_PREFIX) or self.is_web_player
+    def _is_bridge_or_builtin_client(self) -> bool:
+        """Whether this is a protocol bridge or built-in client (skips pairing setup)."""
+        return self.protocol_id.startswith(BRIDGE_PREFIX) or self.is_builtin_client
 
     @property
     def _offers_unpaired_consent(self) -> bool:
@@ -1086,7 +1087,7 @@ class SendspinBasePlayer(PlayerProtocol):
 
     async def _get_security_config_entries(self) -> list[ConfigEntry]:
         """Build the pairing/security section entries."""
-        if self._is_bridge_or_web_player:
+        if self._is_bridge_or_builtin_client:
             return []
         provider = cast("SendspinProvider", self.provider)
         # surface (and clear) any alert produced by the most recent action
@@ -2428,22 +2429,14 @@ class SendspinPlayer(SendspinBasePlayer):
         """Refresh player attributes from a Sendspin client hello/info payload."""
         super()._refresh_client_info(sendspin_client, hello_payload=hello_payload)
         client_info = hello_payload or sendspin_client.info
-        if device_info := client_info.device_info:
-            # determine if this is a web/app player based on product name or manufacturer
-            # TODO: make this part of the spec and let clients explicitly report if they
-            # are a web/app player instead of relying on heuristics
-            self.is_web_player = (
-                device_info.product_name
-                in (
-                    "Web Browser",
-                    "Web Player",
-                    "Mobile Application",
-                    "PWA",
-                )
-                or device_info.manufacturer == "Music Assistant"
-            )
-        else:
-            self.is_web_player = False
+        device_info = client_info.device_info
+        # The product names are for built-in clients that do not announce the role yet, and
+        # are to be removed. "Web Browser" is the product name of the Sendspin Cast receiver,
+        # which stays standalone until the Cast bridge claims it, and goes with the Cast bridge.
+        self.is_builtin_client = BUILTIN_CLIENT_ROLE in client_info.supported_roles or (
+            device_info is not None
+            and device_info.product_name in ("Web Player", "Mobile Application", "Web Browser")
+        )
         if client_info.player_support:
             for role in sendspin_client.roles_by_family("player"):
                 volume = role.get_player_volume()
@@ -2455,9 +2448,9 @@ class SendspinPlayer(SendspinBasePlayer):
                 if volume is not None or muted is not None:
                     break
         # virtual players are server-owned anchors that follow the same
-        # hidden/standalone semantics as web players, without relying on the
-        # device-info heuristics above
-        is_standalone = self.is_web_player or cast(
+        # hidden/standalone semantics as built-in clients, without relying on the
+        # client detection above
+        is_standalone = self.is_builtin_client or cast(
             "SendspinProvider", self.provider
         ).is_virtual_player(self.protocol_id)
         # the migration of the split stores the same for a kept player of an older version
