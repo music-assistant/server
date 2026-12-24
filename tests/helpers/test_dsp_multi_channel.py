@@ -1,0 +1,462 @@
+"""
+DSP filters on a single speaker of a 5.1 or 7.1 stream.
+
+The tone tests play one tone per channel through FFmpeg and check each channel of the
+output: the speaker a filter is set on changes, every other speaker passes bit for bit.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import wave
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+from music_assistant_models.dsp import (
+    AudioChannel,
+    ConvolutionFilter,
+    DSPConfig,
+    DSPFilter,
+    HighLowPassFilter,
+    HighLowPassMode,
+    HighLowPassSlope,
+    ParametricEQBand,
+    ParametricEQBandType,
+    ParametricEQFilter,
+    SpeakerDistanceFilter,
+)
+from music_assistant_models.enums import ContentType
+from music_assistant_models.media_items.audio_format import AudioFormat
+
+from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.helpers.dsp import (
+    SPEED_OF_SOUND_M_S,
+    STREAM_SPEAKERS,
+    ComplexFilter,
+    convolution_ir_ids,
+    filter_to_ffmpeg_params,
+    speaker_delays,
+)
+from music_assistant.helpers.ffmpeg import _build_filtergraph_args, get_ffmpeg_channel_args
+from tests.controllers.streams.multi_channel_rig import LEVEL, RATE, TONES, channel_tones, tone_pcm
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+IR_ID = "a" * 32
+OTHER_IR_ID = "b" * 32
+
+
+def _format(channels: int, sample_rate: int = RATE) -> AudioFormat:
+    return AudioFormat(
+        content_type=ContentType.PCM_F32LE,
+        sample_rate=sample_rate,
+        bit_depth=32,
+        channels=channels,
+    )
+
+
+def _params(
+    dsp_filter: DSPFilter, channels: int, ir_dir: str = "/irs", irs: dict[str, Any] | None = None
+) -> list[str | ComplexFilter]:
+    return filter_to_ffmpeg_params(dsp_filter, _format(channels), ir_dir=ir_dir, irs=irs or {})
+
+
+def _render(params: list[str | ComplexFilter], channels: int, pcm: bytes) -> np.ndarray[Any, Any]:
+    """Run float PCM through the filters and return the output frames."""
+    input_args, filter_args = _build_filtergraph_args(params)
+    command = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(RATE),
+        *get_ffmpeg_channel_args(_format(channels)),
+        "-i",
+        "pipe:0",
+        *input_args,
+        *filter_args,
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    result = subprocess.run(command, input=pcm, capture_output=True, check=False)  # noqa: S603
+    assert result.returncode == 0, result.stderr.decode()[-2000:]
+    out_channels = channels if channels > 1 else 2
+    return np.frombuffer(result.stdout, "<f4").reshape(-1, out_channels)
+
+
+def _source(channels: int, seconds: float = 1.0) -> tuple[bytes, np.ndarray[Any, Any]]:
+    pcm = tone_pcm(channels, seconds)
+    return pcm, np.frombuffer(pcm, "<f4").reshape(-1, channels)
+
+
+def _levels(frames: np.ndarray[Any, Any]) -> list[float]:
+    """Return the level of the own tone of each channel."""
+    found = channel_tones(frames.astype("<f4").tobytes(), _format(frames.shape[1]))
+    return [found[index].get(TONES[index], 0.0) for index in range(frames.shape[1])]
+
+
+def _assert_others_untouched(
+    source: np.ndarray[Any, Any], output: np.ndarray[Any, Any], changed: set[str]
+) -> None:
+    assert output.shape == source.shape
+    for index, name in enumerate(STREAM_SPEAKERS[source.shape[1]]):
+        if name not in changed:
+            assert np.array_equal(output[:, index], source[:, index]), name
+
+
+def _write_ir(path: Path, taps: list[list[float]], sample_rate: int = RATE) -> None:
+    """Write an impulse response with one list of taps per channel."""
+    frames = np.array(taps, dtype=np.float64).T
+    with wave.open(str(path), "w") as wav:
+        wav.setnchannels(frames.shape[1])
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes((frames * 32767).astype("<i2").tobytes())
+
+
+def _impulse(length: int, at: int, value: float = 0.5) -> list[float]:
+    taps = [0.0] * length
+    taps[at] = value
+    return taps
+
+
+def _band(
+    channel: AudioChannel, frequency: float, gain: float = -12.0, preamp: float = 0.0
+) -> ParametricEQFilter:
+    return ParametricEQFilter(
+        enabled=True,
+        preamp=preamp,
+        bands=[
+            ParametricEQBand(
+                frequency=frequency,
+                q=1.0,
+                gain=gain,
+                type=ParametricEQBandType.PEAK,
+                channel=channel,
+            )
+        ],
+    )
+
+
+def _high_pass(channel: AudioChannel, frequency: float = 1000.0) -> HighLowPassFilter:
+    return HighLowPassFilter(
+        enabled=True,
+        mode=HighLowPassMode.HIGH_PASS,
+        frequency=frequency,
+        slope=HighLowPassSlope.DB24,
+        channel=channel,
+    )
+
+
+def _plan(filters: list[DSPFilter], channels: int, irs: list[dict[str, Any]]) -> Any:
+    mass = MagicMock()
+    mass.players.get_output_protocol.return_value = None
+    mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=True, filters=filters)
+    mass.config.get_protocol_value.side_effect = lambda _id, _key, default=None: default
+    mass.config.get_dsp_irs.return_value = irs
+    mass.storage_path = "/storage"
+    mass.room_correction.playing_profile.return_value = None
+    audio = StreamsAudio(cast("Any", mass))
+    return audio.get_player_output_plan("player-1", _format(channels), _format(channels))
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+@pytest.mark.parametrize("speaker", ["FC", "LFE", "BR", "FL"])
+def test_band_changes_only_its_speaker(channels: int, speaker: str) -> None:
+    """A band set on one speaker cuts its tone and leaves the other speakers bit for bit."""
+    index = STREAM_SPEAKERS[channels].index(speaker)
+    pcm, source = _source(channels)
+    params = _params(_band(AudioChannel(speaker), TONES[index]), channels)
+    output = _render(params, channels, pcm)
+    _assert_others_untouched(source, output, {speaker})
+    assert _levels(output)[index] == pytest.approx(LEVEL * 10 ** (-12 / 20), rel=0.02)
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_high_pass_changes_only_its_speaker(channels: int) -> None:
+    """A high pass set on one speaker removes its tone and leaves the others bit for bit."""
+    pcm, source = _source(channels)
+    output = _render(_params(_high_pass(AudioChannel.BL, 4000.0), channels), channels, pcm)
+    _assert_others_untouched(source, output, {"BL"})
+    assert _levels(output)[4] < LEVEL * 0.01
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_preamp_changes_only_its_speaker(channels: int) -> None:
+    """A preamp set on one speaker sets its level and leaves the others bit for bit."""
+    pcm, source = _source(channels)
+    dsp_filter = ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.FC: -6.0})
+    output = _render(_params(dsp_filter, channels), channels, pcm)
+    _assert_others_untouched(source, output, {"FC"})
+    assert _levels(output)[2] == pytest.approx(LEVEL * 10 ** (-6 / 20), rel=0.02)
+
+
+def test_overall_preamp_reaches_every_speaker_next_to_a_speaker_preamp() -> None:
+    """The preamp of the filter plays on every speaker, on top of a speaker's own preamp."""
+    pcm, _source_frames = _source(6)
+    dsp_filter = ParametricEQFilter(
+        enabled=True, preamp=-6.0, per_channel_preamp={AudioChannel.LFE: -6.0}
+    )
+    levels = _levels(_render(_params(dsp_filter, 6), 6, pcm))
+    expected = [LEVEL * 10 ** (-6 / 20)] * 6
+    expected[3] = LEVEL * 10 ** (-12 / 20)
+    assert levels == pytest.approx(expected, rel=0.02)
+
+
+def test_preamp_per_channel_on_a_mono_item_plays_at_its_level() -> None:
+    """A mono item plays on the front pair, each at the preamp of its speaker."""
+    pcm, _source_frames = _source(1)
+    dsp_filter = ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.FL: -6.0})
+    output = _render(_params(dsp_filter, 1), 1, pcm)
+    found = channel_tones(output.astype("<f4").tobytes(), _format(2))
+    assert found == [
+        pytest.approx({TONES[0]: LEVEL * 10 ** (-6 / 20)}, rel=0.02),
+        pytest.approx({TONES[0]: LEVEL}, rel=0.02),
+    ]
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_all_channel_high_pass_leaves_the_lfe_alone(channels: int) -> None:
+    """A high pass on all channels filters every speaker but the LFE, which stays bit for bit."""
+    pcm, source = _source(channels)
+    output = _render(_params(_high_pass(AudioChannel.ALL, 4000.0), channels), channels, pcm)
+    assert np.array_equal(output[:, 3], source[:, 3])
+    levels = _levels(output)
+    assert all(levels[index] < LEVEL * 0.1 for index in range(channels) if index != 3)
+
+
+def test_high_pass_set_on_the_lfe_filters_the_lfe() -> None:
+    """A high pass set on the LFE itself removes the LFE tone."""
+    pcm, source = _source(6)
+    output = _render(_params(_high_pass(AudioChannel.LFE, 4000.0), 6), 6, pcm)
+    _assert_others_untouched(source, output, {"LFE"})
+    assert _levels(output)[3] < LEVEL * 0.01
+
+
+def test_all_channel_band_reaches_the_lfe() -> None:
+    """A band on all channels also plays on the LFE."""
+    pcm, _source_frames = _source(6)
+    output = _render(_params(_band(AudioChannel.ALL, TONES[3]), 6), 6, pcm)
+    assert _levels(output)[3] == pytest.approx(LEVEL * 10 ** (-12 / 20), rel=0.02)
+
+
+def test_filter_on_the_front_pair_plays_on_a_mono_stream() -> None:
+    """A mono item plays on the front pair, so a band set on FL reaches it."""
+    params = _params(_band(AudioChannel.FL, 1000.0), 1)
+    assert len(params) == 1
+    assert isinstance(params[0], str)
+    assert params[0].endswith(":c=FL")
+
+
+def test_all_channel_high_pass_on_stereo_names_no_channel() -> None:
+    """A high pass on all channels of a stereo stream runs on the whole stream."""
+    params = _params(_high_pass(AudioChannel.ALL), 2)
+    assert params
+    assert all(isinstance(param, str) and ":c=" not in param for param in params)
+
+
+@pytest.mark.parametrize(
+    ("dsp_filter", "channels"),
+    [
+        (_band(AudioChannel.FC, 1000.0), 2),
+        (_band(AudioChannel.SL, 1000.0), 6),
+        (_band(AudioChannel.UNKNOWN, 1000.0), 6),
+        (_high_pass(AudioChannel.SR), 6),
+        (_high_pass(AudioChannel.FC), 1),
+        (SpeakerDistanceFilter(enabled=True, distances={AudioChannel.FC: 3.0}), 2),
+    ],
+)
+def test_filter_on_a_speaker_the_stream_lacks_is_skipped(
+    dsp_filter: DSPFilter, channels: int
+) -> None:
+    """A filter set on a speaker the stream does not carry plays nowhere and raises nothing."""
+    assert _params(dsp_filter, channels) == []
+
+
+def test_speaker_delays_follow_the_farthest_speaker() -> None:
+    """Each speaker waits for the farthest one; a speaker without a distance is not delayed."""
+    dsp_filter = SpeakerDistanceFilter(
+        enabled=True,
+        distances={
+            AudioChannel.FL: 3.0,
+            AudioChannel.FR: 3.0,
+            AudioChannel.FC: 2.5,
+            AudioChannel.BL: 1.5,
+            AudioChannel.SL: 9.0,
+        },
+    )
+    assert speaker_delays(dsp_filter, _format(6)) == {
+        "FC": round(0.5 / SPEED_OF_SOUND_M_S * RATE),
+        "BL": round(1.5 / SPEED_OF_SOUND_M_S * RATE),
+    }
+    # on 7.1 the side speaker is the farthest
+    assert speaker_delays(dsp_filter, _format(8)) == {
+        "FL": round(6.0 / SPEED_OF_SOUND_M_S * RATE),
+        "FR": round(6.0 / SPEED_OF_SOUND_M_S * RATE),
+        "FC": round(6.5 / SPEED_OF_SOUND_M_S * RATE),
+        "BL": round(7.5 / SPEED_OF_SOUND_M_S * RATE),
+    }
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_speaker_distances_delay_by_whole_samples(channels: int) -> None:
+    """Each delayed speaker plays its own samples later and the stream keeps its length."""
+    dsp_filter = SpeakerDistanceFilter(
+        enabled=True,
+        distances={AudioChannel.FL: 3.0, AudioChannel.FC: 2.5, AudioChannel.BL: 1.5},
+    )
+    delays = speaker_delays(dsp_filter, _format(channels))
+    assert delays == {"FC": 70, "BL": 210}
+    pcm, source = _source(channels)
+    output = _render(_params(dsp_filter, channels), channels, pcm)
+    _assert_others_untouched(source, output, set(delays))
+    for name, samples in delays.items():
+        index = STREAM_SPEAKERS[channels].index(name)
+        assert not output[:samples, index].any()
+        assert np.array_equal(output[samples:, index], source[:-samples, index])
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_convolution_changes_only_its_speaker(tmp_path: Path, channels: int) -> None:
+    """An impulse response on one speaker convolves that speaker and no other."""
+    _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(64, 48)])
+    dsp_filter = ConvolutionFilter(enabled=True, per_channel_irs={AudioChannel.BR: IR_ID})
+    irs = {IR_ID: {"sample_rate": RATE, "channels": 1}}
+    pcm, source = _source(channels)
+    output = _render(_params(dsp_filter, channels, str(tmp_path), irs), channels, pcm)
+    _assert_others_untouched(source, output, {"BR"})
+    # irnorm plays the impulse at unity gain, so the speaker plays its own audio 48 samples later
+    np.testing.assert_allclose(output[48:, 5], source[:-48, 5], atol=1e-6)
+
+
+def test_convolution_at_the_rate_of_the_impulse_response(tmp_path: Path) -> None:
+    """An impulse response at another rate keeps the level of its speaker."""
+    _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(128, 96)], sample_rate=96000)
+    dsp_filter = ConvolutionFilter(enabled=True, per_channel_irs={AudioChannel.FC: IR_ID})
+    irs = {IR_ID: {"sample_rate": 96000, "channels": 1}}
+    pcm, source = _source(6)
+    output = _render(_params(dsp_filter, 6, str(tmp_path), irs), 6, pcm)
+    _assert_others_untouched(source, output, {"FC"})
+    assert _levels(output)[2] == pytest.approx(LEVEL, rel=0.01)
+
+
+def test_stereo_impulse_response_on_a_speaker(tmp_path: Path) -> None:
+    """A stereo file gives a left speaker its left, a right speaker its right, the centre both."""
+    _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(64, 0), _impulse(64, 24)])
+    dsp_filter = ConvolutionFilter(
+        enabled=True,
+        per_channel_irs={
+            AudioChannel.BL: IR_ID,
+            AudioChannel.BR: IR_ID,
+            AudioChannel.FC: IR_ID,
+        },
+    )
+    irs = {IR_ID: {"sample_rate": RATE, "channels": 2}}
+    pcm, source = _source(6)
+    output = _render(_params(dsp_filter, 6, str(tmp_path), irs), 6, pcm)
+    _assert_others_untouched(source, output, {"BL", "BR", "FC"})
+    np.testing.assert_allclose(output[:, 4], source[:, 4], atol=1e-6)
+    np.testing.assert_allclose(output[24:, 5], source[:-24, 5], atol=1e-6)
+    # the mix of two impulses 24 samples apart, the centre is not silenced
+    centre = abs(np.cos(np.pi * TONES[2] * 24 / RATE))
+    assert _levels(output)[2] == pytest.approx(LEVEL * centre, rel=0.02)
+
+
+def test_filters_that_sum_stay_within_full_scale(tmp_path: Path) -> None:
+    """A speaker filtered on its own branch adds nothing to the level of the stream."""
+    _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(64, 10)])
+    irs = {IR_ID: {"sample_rate": RATE, "channels": 1}}
+    loud = (np.frombuffer(tone_pcm(8), "<f4") * (0.99 / LEVEL)).astype("<f4")
+    params = [
+        *_params(
+            SpeakerDistanceFilter(
+                enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.SR: 1.0}
+            ),
+            8,
+        ),
+        *_params(
+            ConvolutionFilter(
+                enabled=True, per_channel_irs={AudioChannel.SR: IR_ID, AudioChannel.FC: IR_ID}
+            ),
+            8,
+            str(tmp_path),
+            irs,
+        ),
+    ]
+    output = _render(params, 8, loud.tobytes())
+    assert np.abs(output).max() <= 0.99 + 1e-6
+
+
+def test_stereo_ir_id_plays_on_stereo_and_is_skipped_on_multi_channel() -> None:
+    """The impulse response of a stereo stream plays on stereo only."""
+    dsp_filter = ConvolutionFilter(enabled=True, ir_id=IR_ID)
+    irs = {IR_ID: {"sample_rate": RATE, "channels": 2}}
+    params = _params(dsp_filter, 2, irs=irs)
+    assert len(params) == 1
+    assert isinstance(params[0], ComplexFilter)
+    assert params[0].body == "afir=irnorm=1"
+    assert _params(dsp_filter, 6, irs=irs) == []
+    assert _params(dsp_filter, 8, irs=irs) == []
+
+
+def test_convolution_ir_ids_follow_the_stream() -> None:
+    """A 5.1 stream opens the files of its own speakers, a stereo stream the stereo file."""
+    dsp_filter = ConvolutionFilter(
+        enabled=True,
+        ir_id=OTHER_IR_ID,
+        per_channel_irs={AudioChannel.FC: IR_ID, AudioChannel.SL: "c" * 32},
+    )
+    assert convolution_ir_ids(dsp_filter, 6) == (IR_ID,)
+    assert convolution_ir_ids(dsp_filter, 8) == (IR_ID, "c" * 32)
+    assert convolution_ir_ids(dsp_filter, 2) == (OTHER_IR_ID,)
+
+
+def test_plan_keeps_speaker_convolution_when_the_stereo_file_is_gone() -> None:
+    """A missing stereo impulse response does not drop the impulse response of a speaker."""
+    plan = _plan(
+        [
+            ConvolutionFilter(
+                enabled=True, ir_id=OTHER_IR_ID, per_channel_irs={AudioChannel.FC: IR_ID}
+            )
+        ],
+        6,
+        [{"ir_id": IR_ID, "sample_rate": RATE, "channels": 1}],
+    )
+    assert any(isinstance(param, ComplexFilter) for param in plan.filter_params)
+
+
+def test_plan_keeps_stereo_convolution_when_a_speaker_file_is_gone() -> None:
+    """A missing impulse response of a speaker does not drop the stereo one on a stereo stream."""
+    plan = _plan(
+        [
+            ConvolutionFilter(
+                enabled=True, ir_id=IR_ID, per_channel_irs={AudioChannel.FC: OTHER_IR_ID}
+            )
+        ],
+        2,
+        [{"ir_id": IR_ID, "sample_rate": RATE, "channels": 2}],
+    )
+    assert any(
+        isinstance(param, ComplexFilter) and param.body == "afir=irnorm=1"
+        for param in plan.filter_params
+    )
+
+
+def test_plan_reports_speaker_delays_apart_from_the_filters() -> None:
+    """The delays of the speaker distances are reported in milliseconds, not as a filter."""
+    dsp_filter = SpeakerDistanceFilter(
+        enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.BL: 1.5}
+    )
+    plan = _plan([dsp_filter], 6, [])
+    dsp = plan.output_details.dsp
+    assert dsp.filters == []
+    assert dsp.speaker_delays_ms == {AudioChannel.BL: round(210 * 1000 / RATE, 2)}
+    assert any(isinstance(param, ComplexFilter) for param in plan.filter_params)
+    # on stereo the distances of these speakers delay nothing
+    assert _plan([dsp_filter], 2, []).output_details.dsp.speaker_delays_ms == {}

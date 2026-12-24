@@ -539,11 +539,9 @@ class DSPConfigMixin:
         """
         stored: dict[str, dict[str, Any]] = self.get(CONF_PLAYER_DSP_IRS, {})
         for dsp_filter in config.filters:
-            # an empty id is the "none selected yet" value, which stays allowed
             if not isinstance(dsp_filter, ConvolutionFilter):
                 continue
-            ir_ids = [dsp_filter.ir_id, *dsp_filter.per_channel_irs.values()]
-            for ir_id in ir_ids:
+            for ir_id in (dsp_filter.ir_id, *dsp_filter.per_channel_irs.values()):
                 # an empty id is the "none selected yet" value, which stays allowed
                 if ir_id and ir_id not in stored:
                     raise InvalidDataError(f"Unknown impulse response: {ir_id!r}")

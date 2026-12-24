@@ -32,7 +32,6 @@ from music_assistant_models.audio_processing import (
 )
 from music_assistant_models.dsp import (
     AudioChannel,
-    BassManagementFilter,
     ConvolutionFilter,
     DSPConfig,
     DSPFilter,
@@ -42,6 +41,7 @@ from music_assistant_models.dsp import (
     HighLowPassSlope,
     LoudnessFilter,
     SafetyLimiterFilter,
+    SpeakerDistanceFilter,
 )
 from music_assistant_models.enums import (
     ContentType,
@@ -198,6 +198,7 @@ from music_assistant.helpers.dsp import (
     filter_to_ffmpeg_params,
     has_subwoofer,
     room_correction_params,
+    speaker_delays,
 )
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
 from music_assistant.helpers.ffmpeg import (
@@ -1669,6 +1670,7 @@ class StreamsAudio:
         # it so it is not reported as an active, non-bit-perfect stage
         effective_filters: list[DSPFilter] = []
         loudness_bass: float | None = None
+        speaker_delays_ms: dict[AudioChannel, float] = {}
         if correction and not dsp.enabled:
             # a correction pushes loud audio over full scale, and no filter of the user follows it
             limiter = SafetyLimiterFilter(enabled=True)
@@ -1684,8 +1686,15 @@ class StreamsAudio:
                     if loudness_bass is not None:
                         filter_params.extend(loudness_params(loudness_bass))
                     continue
-                if isinstance(dsp_filter, BassManagementFilter) and splits_bass:
-                    # a combined set already splits bass on the speaker path
+                if isinstance(dsp_filter, SpeakerDistanceFilter):
+                    # reported apart from the filters, which older models fail to read with it
+                    for name, samples in speaker_delays(dsp_filter, input_format).items():
+                        speaker_delays_ms[AudioChannel(name)] = round(
+                            samples * 1000 / input_format.sample_rate, 2
+                        )
+                    filter_params.extend(
+                        filter_to_ffmpeg_params(dsp_filter, input_format, ir_dir=ir_dir, irs=irs)
+                    )
                     continue
                 if isinstance(dsp_filter, ConvolutionFilter):
                     missing = [
@@ -1772,6 +1781,7 @@ class StreamsAudio:
                 filters=effective_filters,
                 preset_id=dsp.preset_id,
                 loudness_bass_db=loudness_bass,
+                speaker_delays_ms=speaker_delays_ms,
                 room_correction_name=room_correction.name if room_correction else None,
             ),
             # together the speakers of a multi-channel player play every channel, so of a

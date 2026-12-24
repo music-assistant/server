@@ -824,12 +824,32 @@ source in a 5.1 buffer, four channels in a 5.1 buffer) is not analysed: its ster
 the one a stereo play of the item measures. Only the count is compared, so six channels in
 another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
 
-**DSP** on a stream of more than two channels: the filters that take any channel count
-(equalizer bands, tone controls, gain, compressor, limiter) run on every channel. The preamp
-per channel of the equalizer sets the front pair and passes the other channels on as they are.
-Room correction, convolution and the filters that exist for two channels only (balance, stereo
-width, crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
-restarts playback.
+**DSP** on a stream of more than two channels (`helpers/dsp.py`, `STREAM_SPEAKERS`):
+
+- A filter set on all channels (equalizer bands, tone controls, gain, compressor, limiter)
+  runs on every channel. A high or low pass set on all channels leaves the LFE alone, so it
+  never cuts the bass the LFE carries; one set on the LFE itself runs on the LFE.
+- An equalizer band, a high or low pass and the preamp per channel can be set on one speaker
+  and run on that speaker only. On a stream without that speaker (a stereo stream, a 5.1
+  stream for a side speaker) the filter is left out. The overall preamp plays on every
+  speaker, on top of the preamp of the speaker. A mono stream plays on the front pair and
+  takes the filters set on those speakers; its preamp per channel widens it to that pair.
+- Speaker distances delay each speaker by the time its sound reaches the listener earlier
+  than that of the farthest speaker, in whole samples at the speed of sound
+  (`SPEED_OF_SOUND_M_S`). A speaker without a distance is not delayed and does not count as
+  the farthest. The delays are reported apart from the filters, in milliseconds per speaker
+  (`speaker_delays_ms` of the DSP details), as a client on an older models version fails to
+  read a filter list that holds the filter; such an output is never reported bit perfect.
+- Convolution uses the impulse response set per speaker (`per_channel_irs`) and leaves the
+  stereo one (`ir_id`) out. Each speaker is convolved alone at the rate of its impulse
+  response, as resampling the impulse response changes its level. Of a stereo file a left
+  speaker takes the left channel, a right speaker the right channel and the centre and the
+  LFE the mix of both.
+- A delay and a convolution run each speaker on a branch of its own that is added back to the
+  stream, which keeps every other speaker bit for bit and the stream at its length.
+- Room correction and the filters that exist for two channels only (balance, stereo width,
+  crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
+  restarts playback.
 
 ## Changing the DSP while a stream plays
 
