@@ -405,19 +405,59 @@ async def test_a_book_that_became_a_chapter_is_removed_after_an_incomplete_scan(
     assert audiobook.duration == 2 * CHAPTER_DURATION
 
 
-async def test_a_book_of_its_own_stays_when_a_new_book_lists_its_file(
-    mass: MusicAssistant, tmp_path: Path
+@pytest.mark.parametrize(
+    ("stored_file", "new_files"),
+    [
+        # listed as a chapter of the new book, but a book of its own by its own tags
+        ("untitled.m4b", ["a.mp3", "b.mp3"]),
+        # has the name of the new book, but one part does not make a book of several files
+        ("Author.m4b", ["part1.mp3"]),
+    ],
+)
+async def test_a_book_of_its_own_stays_next_to_a_new_book(
+    mass: MusicAssistant, tmp_path: Path, stored_file: str, new_files: list[str]
 ) -> None:
     """A stored book with embedded chapters stays when loose files next to it become a book."""
-    _write_files(tmp_path / "Author", "untitled.m4b")
+    _write_files(tmp_path / "Author", stored_file)
     provider = await _load_provider(mass, tmp_path)
     await _sync(provider)
 
-    _write_files(tmp_path / "Author", "a.mp3", "b.mp3")
+    _write_files(tmp_path / "Author", *new_files)
     _, added = await _sync(provider)
 
-    assert added == ["Author/a.mp3"]
-    assert await _library_mappings(mass) == ["Author/a.mp3", "Author/untitled.m4b"]
+    assert added == [f"Author/{new_files[0]}"]
+    assert await _library_mappings(mass) == sorted(
+        [f"Author/{stored_file}", f"Author/{new_files[0]}"]
+    )
+
+
+@pytest.mark.parametrize("track", [None, "1"])
+async def test_a_new_book_reads_the_books_next_to_it_at_most_once(
+    mass: MusicAssistant, tmp_path: Path, track: str | None
+) -> None:
+    """A new book in a folder of single-file books makes the sync read no other book twice."""
+    folder = tmp_path / "Books"
+    stored_books = [f"Book {number}.m4b" for number in range(30)]
+    _write_files(folder, *stored_books)
+    provider = await _load_provider(mass, tmp_path)
+
+    async def _parse_with_track(path: str, size: int | None = None, **kwargs: Any) -> AudioTags:
+        tags = await _parse(path, size, **kwargs)
+        if track:
+            tags.tags["track"] = track
+        return tags
+
+    with patch(PARSE_TAGS_TARGET, new=AsyncMock(side_effect=_parse_with_track)) as parse_tags:
+        await provider.sync_library(MediaType.AUDIOBOOK)
+        parse_tags.reset_mock()
+        _write_files(folder, "New Book.m4b")
+        await provider.sync_library(MediaType.AUDIOBOOK)
+
+    read = [Path(call.args[0]).name for call in parse_tags.await_args_list]
+    assert "New Book.m4b" in read
+    # reading the new book looks for its chapter files once, the other books add nothing to that
+    assert len([name for name in read if name != "New Book.m4b"]) <= len(stored_books)
+    assert len(await _library_mappings(mass)) == len(stored_books) + 1
 
 
 async def test_a_multi_file_book_from_an_earlier_version_is_read_once(

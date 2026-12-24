@@ -74,6 +74,7 @@ from music_assistant.constants import (
     DB_TABLE_ALBUMS,
     DB_TABLE_ARTISTS,
     DB_TABLE_AUDIOBOOK_ARTISTS,
+    DB_TABLE_AUDIOBOOKS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_TRACK_ARTISTS,
     DB_TABLE_TRACKS,
@@ -761,9 +762,8 @@ class LocalFileSystemProvider(MusicProvider):
         force_refresh_tracks: set[str] = set()
         # signature of every audiobook folder, stored with the books read from their whole folder
         folder_signatures: dict[str, str] = {}
-        # per audiobook folder: the unchanged books, the new and changed files next to them and
-        # the signature of the folder
-        books_to_recheck: list[tuple[list[FileSystemItem], list[FileSystemItem], str]] = []
+        # per audiobook folder: the unchanged books and the new and changed files next to them
+        books_to_recheck: dict[str, tuple[list[FileSystemItem], list[FileSystemItem]]] = {}
         # collects the errors raised while walking the tree; any error means the
         # scan is incomplete, a fatal one means the provider is unreachable
         scan_errors = ScanErrors()
@@ -925,8 +925,10 @@ class LocalFileSystemProvider(MusicProvider):
                 async with TaskManager(self.mass, concurrency) as tm:
                     for item, prev_checksum in items_to_process:
                         await tm.create_task_with_limit(_process(item, prev_checksum))
-                for books, changed_files, folder_signature in books_to_recheck:
-                    await self._recheck_audiobooks(books, changed_files, folder_signature)
+                for folder, (books, changed_files) in books_to_recheck.items():
+                    await self._recheck_audiobooks(
+                        folder, books, changed_files, folder_signatures[folder]
+                    )
                 # an album without album artist tags follows the files it has now: its other
                 # files are read again as changed (a first sync, and one that read all files,
                 # only read again the files of an album whose release changed)
@@ -1929,7 +1931,7 @@ class LocalFileSystemProvider(MusicProvider):
         files: list[FileSystemItem],
         metadata_files: list[FileSystemItem],
         file_checksums: dict[str, str],
-        books_to_recheck: list[tuple[list[FileSystemItem], list[FileSystemItem], str]],
+        books_to_recheck: dict[str, tuple[list[FileSystemItem], list[FileSystemItem]]],
         cur_filenames: set[str],
         folder_signatures: dict[str, str],
     ) -> list[tuple[FileSystemItem, str | None]]:
@@ -1945,8 +1947,8 @@ class LocalFileSystemProvider(MusicProvider):
         :param metadata_files: The local metadata files (NFO/images) found by the scan.
         :param file_checksums: Previously stored checksum per provider item id.
         :param books_to_recheck: Receives, per folder with new or changed files, its unchanged
-            files stored as a book of their own (which can be part of a larger book now), the new
-            and changed files, and the signature of the folder.
+            files stored as a book of their own (which can be part of a larger book now) and the
+            new and changed files.
         :param cur_filenames: Receives the unchanged files.
         :param folder_signatures: Receives the signature of every audiobook folder holding one
             of the files.
@@ -2012,7 +2014,7 @@ class LocalFileSystemProvider(MusicProvider):
                     changed.append((item, prev_checksum))
                     changed_files.append(item)
             if own_books and changed_files:
-                books_to_recheck.append((own_books, changed_files, signature))
+                books_to_recheck[folder] = (own_books, changed_files)
         return changed
 
     @staticmethod
@@ -5043,6 +5045,7 @@ class LocalFileSystemProvider(MusicProvider):
 
     async def _recheck_audiobooks(
         self,
+        folder: str,
         books: list[FileSystemItem],
         changed_files: list[FileSystemItem],
         folder_signature: str,
@@ -5050,28 +5053,41 @@ class LocalFileSystemProvider(MusicProvider):
         """
         Update the library for the unchanged books of a folder that are now part of a larger book.
 
+        :param folder: The audiobook folder.
         :param books: The unchanged files of the folder that are stored as a book of their own.
         :param changed_files: The new and changed audiobook files of the folder.
         :param folder_signature: The signature of the folder.
         """
-        changed_tags: list[AudioTags] = []
+        # only a file with a track tag can make a larger book of a stored one, and both give that
+        # book the same name: comparing it with the stored names avoids reading every book
+        book_names: set[str] = set()
         for item in changed_files:
             # the sync already reported a file that can not be read
             with contextlib.suppress(Exception):
-                changed_tags.append(await self._parse_tags(item))
-        for item in books:
-            try:
                 tags = await self._parse_tags(item)
-                if not any(
-                    tags.album == other.album
-                    or tags.tags.get("title") is None
-                    or other.tags.get("title") is None
-                    for other in changed_tags
-                ):
-                    # only files of other books changed
-                    continue
+                if tags.tags.get("track") is not None:
+                    book_name = tags.album or Path(folder).name
+                    book_names.add(create_safe_string(book_name, True, True))
+        if not book_names:
+            return
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT provider_item_id FROM {DB_TABLE_AUDIOBOOKS} "
+            f"JOIN {DB_TABLE_PROVIDER_MAPPINGS} "
+            f"ON {DB_TABLE_PROVIDER_MAPPINGS}.item_id = {DB_TABLE_AUDIOBOOKS}.item_id "
+            "AND media_type = 'audiobook' AND provider_instance = :provider_instance "
+            f"WHERE {DB_TABLE_AUDIOBOOKS}.search_name IN :book_names",
+            {"provider_instance": self.instance_id, "book_names": list(book_names)},
+            limit=0,
+        )
+        paths = {row["provider_item_id"] for row in rows}
+        for item in books:
+            if item.relative_path not in paths:
+                continue
+            try:
                 try:
-                    audiobook = await self._parse_audiobook(item, tags, folder_signature)
+                    audiobook = await self._parse_audiobook(
+                        item, await self._parse_tags(item), folder_signature
+                    )
                 except IsChapterFile:
                     # the file itself tells that it is no book anymore, so its book can be
                     # removed even when the scan is incomplete
