@@ -12,6 +12,7 @@ from music_assistant_models.enums import (
     CrossfadeMode,
     MediaType,
     PlayerFeature,
+    PlayerType,
     VolumeNormalizationMode,
 )
 from music_assistant_models.media_items import AudioFormat, UniqueList
@@ -82,6 +83,16 @@ class _PullingProtocol(_Protocol):
         return self.pulls(source_channels)
 
 
+class _LedProtocol(_Protocol):
+    """A group whose leader renders its streams."""
+
+    leader: PlayerProtocol
+
+    def resolve_output_protocol(self) -> PlayerProtocol:
+        """Return the leader the test gave."""
+        return self.leader
+
+
 @pytest.fixture
 def rig() -> _Rig:
     """Return a rig without players."""
@@ -145,6 +156,19 @@ def test_the_audio_of_an_item_is_kept_in_the_width_its_protocol_pulls(
 
     assert rig.audio.queue_item_channel_count(rig.queue_item(protocol, MediaType.TRACK)) == answer
     assert protocol.asked == [None]
+
+
+def test_the_audio_of_an_item_of_a_group_is_kept_in_the_width_its_leader_pulls(
+    rig: _Rig,
+) -> None:
+    """The stream a queue item of a group is prepared for has the channels its leader pulls."""
+    leader = _pulling(rig, WIDE, lambda _source: 6, "5.1", leads_others=True)
+    group = rig.protocol("group", STEREO, player_type=PlayerType.GROUP, protocol_class=_LedProtocol)
+    assert isinstance(group, _LedProtocol)
+    group.leader = leader
+
+    assert rig.audio.queue_item_channel_count(rig.queue_item(group, MediaType.TRACK)) == 6
+    assert leader.asked == [None]
 
 
 def test_a_protocol_without_an_answer_gets_the_stream_of_every_other_one(rig: _Rig) -> None:

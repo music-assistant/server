@@ -1930,7 +1930,8 @@ class StreamsAudio:
         )
         if protocol is None:
             return 2
-        if (pulled := protocol.pull_channel_count(None)) is not None:
+        # the stream of a group is pulled by the protocol of its leader
+        if (pulled := protocol.resolve_output_protocol().pull_channel_count(None)) is not None:
             return pulled
         return self.stream_channel_count(
             protocol, self.mass.streams.queue_item_codec(protocol, queue_item)
