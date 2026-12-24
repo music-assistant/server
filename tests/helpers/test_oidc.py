@@ -111,23 +111,25 @@ class IdentityProvider:
     async def discovery(self, request: web.Request) -> web.Response:
         """Serve the discovery document."""
         self.discovery_requests += 1
+        metadata = {
+            "issuer": self.issuer,
+            "authorization_endpoint": f"{self.issuer}authorize",
+            "token_endpoint": f"{self.issuer}token",
+            "jwks_uri": f"{self.issuer}jwks",
+            "userinfo_endpoint": f"{self.issuer}userinfo",
+            "response_types_supported": ["code"],
+            "id_token_signing_alg_values_supported": ["RS256", "HS256", "none"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": [
+                "client_secret_basic",
+                "client_secret_post",
+                "none",
+            ],
+            **self.metadata_overrides,
+        }
+        # an override of None leaves the entry out of the document
         return web.json_response(
-            {
-                "issuer": self.issuer,
-                "authorization_endpoint": f"{self.issuer}authorize",
-                "token_endpoint": f"{self.issuer}token",
-                "jwks_uri": f"{self.issuer}jwks",
-                "userinfo_endpoint": f"{self.issuer}userinfo",
-                "response_types_supported": ["code"],
-                "id_token_signing_alg_values_supported": ["RS256", "HS256", "none"],
-                "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": [
-                    "client_secret_basic",
-                    "client_secret_post",
-                    "none",
-                ],
-                **self.metadata_overrides,
-            }
+            {name: value for name, value in metadata.items() if value is not None}
         )
 
     async def keys(self, request: web.Request) -> web.Response:
@@ -296,6 +298,17 @@ async def test_registered_client_authentication_methods(idp: IdentityProvider, m
     assert not idp.token_authorization
 
 
+async def test_a_public_client_signs_in_where_discovery_does_not_list_it(
+    idp: IdentityProvider,
+) -> None:
+    """A provider that accepts clients without a secret does not have to say so."""
+    idp.metadata_overrides = {"token_endpoint_auth_methods_supported": ["client_secret_basic"]}
+    client = OIDCClient(idp.session, idp.issuer, CLIENT_ID, client_auth_method="none")
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert idp.token_form["client_id"] == CLIENT_ID
+    assert not idp.token_authorization
+
+
 @pytest.mark.parametrize(
     ("claim", "value"),
     [
@@ -419,6 +432,22 @@ async def test_unusable_discovery_documents_are_rejected(
     with pytest.raises(OIDCError):
         await authenticate(client)
     assert idp.token_requests == 0
+
+
+async def test_pkce_is_sent_to_a_provider_that_names_no_challenge_methods(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """Leaving the challenge methods out of discovery does not turn PKCE off."""
+    idp.metadata_overrides = {"code_challenge_methods_supported": None}
+    url = URL(
+        await client.authorization_url(
+            redirect_uri=REDIRECT_URI, state=STATE, nonce=NONCE, code_verifier=CODE_VERIFIER
+        )
+    )
+    assert url.query["code_challenge"] == pkce_challenge(CODE_VERIFIER)
+    assert url.query["code_challenge_method"] == "S256"
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert idp.token_form["code_verifier"] == CODE_VERIFIER
 
 
 async def test_discovery_and_keys_are_cached(client: OIDCClient, idp: IdentityProvider) -> None:
@@ -678,9 +707,9 @@ async def test_discover_needs_a_provider_with_readable_keys(idp: IdentityProvide
         (["client_secret_post", "none"], True, "client_secret_post"),
         (["private_key_jwt"], True, None),
         (["client_secret_basic", "none"], False, "none"),
-        (["client_secret_basic"], False, None),
+        (["client_secret_basic"], False, "none"),
         (None, True, "client_secret_basic"),
-        (None, False, None),
+        (None, False, "none"),
     ],
 )
 def test_select_client_auth_method(

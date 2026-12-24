@@ -139,9 +139,10 @@ def select_client_auth_method(metadata: dict[str, Any], *, has_secret: bool) -> 
     :param metadata: The discovery document of the provider.
     :param has_secret: Whether the client has a client secret.
     """
-    supported = _get_client_auth_methods(metadata)
     candidates = ("client_secret_basic", "client_secret_post") if has_secret else ("none",)
-    return next((method for method in candidates if method in supported), None)
+    return next(
+        (method for method in candidates if _supports_client_auth_method(metadata, method)), None
+    )
 
 
 class OIDCClient:
@@ -289,7 +290,7 @@ class OIDCClient:
                 return self._metadata
             metadata = await _fetch_metadata(self.session, self.issuer)
             _check_metadata(metadata, self.issuer)
-            if self._client_auth_method not in _get_client_auth_methods(metadata):
+            if not _supports_client_auth_method(metadata, self._client_auth_method):
                 raise OIDCError(f"The provider does not support {self._client_auth_method}")
             self._metadata = metadata
             self._metadata_expires_at = time.monotonic() + METADATA_TTL
@@ -556,8 +557,11 @@ def _check_metadata(metadata: dict[str, Any], issuer: str) -> None:
             OIDCErrorReason.NO_CODE_FLOW,
         )
     challenge_methods = metadata.get("code_challenge_methods_supported")
-    if not isinstance(challenge_methods, list) or "S256" not in challenge_methods:
-        raise OIDCError("The provider does not advertise PKCE with S256", OIDCErrorReason.NO_PKCE)
+    # a provider that names no methods at all is sent S256 anyway
+    if challenge_methods is not None and (
+        not isinstance(challenge_methods, list) or "S256" not in challenge_methods
+    ):
+        raise OIDCError("The provider does not support PKCE with S256", OIDCErrorReason.NO_PKCE)
     algorithms = metadata.get("id_token_signing_alg_values_supported")
     if (
         not isinstance(algorithms, list)
@@ -570,14 +574,18 @@ def _check_metadata(metadata: dict[str, Any], issuer: str) -> None:
         )
 
 
-def _get_client_auth_methods(metadata: dict[str, Any]) -> list[Any]:
+def _supports_client_auth_method(metadata: dict[str, Any], method: str) -> bool:
     """
-    Return the ways a provider lets clients authenticate at its token endpoint.
+    Return whether a provider lets clients authenticate at its token endpoint in a given way.
 
     :param metadata: The discovery document of the provider.
+    :param method: The client authentication method.
     """
+    # providers that register clients without a secret often leave "none" out of their list
+    if method == "none":
+        return True
     methods = metadata.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])
-    return methods if isinstance(methods, list) else []
+    return isinstance(methods, list) and method in methods
 
 
 def _select_signing_key(keys: dict[str, Any], header: dict[str, Any]) -> jwt.PyJWK | None:
