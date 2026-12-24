@@ -58,6 +58,7 @@ def _make_player(now_playing: MagicMock) -> HeosPlayer:
     """Build a HeosPlayer backed by a mocked device/controller."""
     provider = MagicMock()
     provider._heos_queue = MagicMock()
+    provider.wait_for_reconnect = AsyncMock()
     device = MagicMock()
     device.player_id = "1"
     device.name = "Kitchen"
