@@ -1503,7 +1503,7 @@ async def test_a_leader_that_hands_its_own_queue_over_leaves_it_to_the_member_it
     Kitchen steps out, and its speakers pick the member that leads on: Office, which Music
     Assistant would pick as well, or Den. That member plays Kitchen's queue on at the place it
     reached, in the same session, and leads the other. No speaker is told to stop, to play or to
-    regroup, also not by the stop of a power off, which finds Kitchen with the emptied queue.
+    regroup, and a power off stops no queue: it finds Kitchen idle with the emptied queue.
     Kitchen stands alone, idle, with the queue the member had.
 
     :param picked: The member the speakers pick to lead on.
@@ -1530,7 +1530,7 @@ async def test_a_leader_that_hands_its_own_queue_over_leaves_it_to_the_member_it
     assert [entry for entry in scenario.timeline if entry[1][0] != "power"] == [
         ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"]))
     ]
-    assert stopped == ([leader_queue_id] if action == "power_off" else [])
+    assert stopped == []
     assert (queues.queue_id_for(leader_id), queues.queue_id_for(kitchen_id)) == (
         kitchen_queue_id,
         leader_queue_id,

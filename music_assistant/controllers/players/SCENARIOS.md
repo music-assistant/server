@@ -1668,10 +1668,10 @@ When their protocol moves the leader's own queue itself (Sonos), the queue is no
 loaded again either: Kitchen steps out of the group, its speakers pick the member that leads on,
 Office or Den, and the queue moves to the player of that member while it plays, at the place it
 reached. That member leads the other; Music Assistant picks no leader and regroups no one, and
-the stop of a power off finds Kitchen with the emptied queue. When the queue stays with Kitchen
-all the same, Office takes it over and plays it again from the place it was. A queue that was
-paused while Kitchen stepped out is taken over without playing, and one that was cleared stays
-with Kitchen.
+a power off stops nothing: it finds Kitchen idle with the emptied queue. When the queue stays
+with Kitchen all the same, Office takes it over and plays it again from the place it was. A
+queue that was paused while Kitchen stepped out is taken over without playing, and one that
+was cleared stays with Kitchen.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
