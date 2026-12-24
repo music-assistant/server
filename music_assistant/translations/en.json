@@ -183,7 +183,7 @@
   "common.config_entries.output_channels.options.mono": "Mono (both channels)",
   "common.config_entries.output_channels.options.right": "Right channel only",
   "common.config_entries.output_channels.options.stereo": "Stereo (both channels)",
-  "common.config_entries.output_channels_multi_channel.description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. With 5.1 or 7.1, music in surround plays on all speakers of this player, and stereo music on its front left and right speakers.",
+  "common.config_entries.output_channels_multi_channel.description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. With 5.1 or 7.1, music in surround plays on all speakers of this player, and stereo music as set in \"Stereo sources\".",
   "common.config_entries.output_channels_multi_channel.options.5.1": "5.1 surround",
   "common.config_entries.output_channels_multi_channel.options.7.1": "7.1 surround",
   "common.config_entries.password.description": "The password to authenticate to the remote server.",
