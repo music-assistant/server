@@ -2745,7 +2745,9 @@ subwoofer, while Den plays the full range as it does on its own.
 In these scenarios the output channels of Kitchen are set to 5.1, which its protocol lists, and
 Office plays stereo. A stream that Kitchen starts is 5.1 while it plays alone, and stereo while
 it leads another speaker or plays along with one. A stream that plays keeps the layout it
-started with.
+started with. DSP is off on every speaker: a speaker with DSP that can not apply it to a group
+restarts its playback when its first member joins or its last one leaves, and that start has
+the layout the speakers give by then.
 
 ### GROUP-92 · A speaker that plays alone gets its 5.1 or 7.1 stream
 
@@ -2788,14 +2790,16 @@ Office plays a stereo stream, and that stays stereo into the next track after Of
 
 Kitchen takes its next track ahead of time and plays a 5.1 track when Office joins. The track
 plays to its end in 5.1 and the next one starts as a stereo stream. After Office left a Kitchen
-that played stereo, the next track starts in 5.1. With a crossfade the end of the first track
-and the start of the next one are mixed in the layout of the first track, and the next track
-plays on in its own.
+that played stereo, the next track starts in 5.1. The two tracks play gapless, also in a queue
+that crossfades: the end of the first one and the start of the next one are not mixed. Two
+tracks in one layout crossfade: both in 5.1 while Kitchen plays alone, both in stereo while it
+leads Office.
 
 - End-to-end: **possible with** a player whose protocol lists 5.1 and takes its next track
   ahead of time, a second player it groups with, and the channels checked in the captured audio.
 - Proven by:
-  `tests/integration/test_multi_channel_members.py::test_a_next_track_taken_ahead_of_time_starts_in_the_layout_the_members_give`
+  - `tests/integration/test_multi_channel_members.py::test_a_next_track_taken_ahead_of_time_starts_in_the_layout_the_members_give`
+  - `tests/integration/test_multi_channel_members.py::test_two_tracks_of_the_same_width_crossfade`
 
 ### GROUP-96 · A speaker that plays stereo only is not affected by its members
 

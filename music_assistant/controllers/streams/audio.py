@@ -2810,14 +2810,19 @@ class StreamsAudio:
                     crossfade_enabled=True,
                     output_codec=self.mass.streams.queue_item_codec(renderer, next_queue_item),
                 )
-                crossfade_allowed = self.crossfade_allowed(
-                    queue_item,
-                    crossfade_mode=crossfade_mode,
-                    protocol_id=renderer.protocol_id,
-                    flow_mode=False,
-                    next_queue_item=next_queue_item,
-                    sample_rate=pcm_format.sample_rate,
-                    next_sample_rate=next_pcm.sample_rate,
+                # a mix has one layout and its end is the start of the next stream, so two
+                # streams of different widths play gapless instead
+                crossfade_allowed = (
+                    next_pcm.channels == pcm_format.channels
+                    and self.crossfade_allowed(
+                        queue_item,
+                        crossfade_mode=crossfade_mode,
+                        protocol_id=renderer.protocol_id,
+                        flow_mode=False,
+                        next_queue_item=next_queue_item,
+                        sample_rate=pcm_format.sample_rate,
+                        next_sample_rate=next_pcm.sample_rate,
+                    )
                 )
                 if crossfade_allowed:
                     # the incoming track's audio may still be on its way: make sure it is

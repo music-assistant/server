@@ -138,8 +138,9 @@ class DemoPlayer(PlayerProtocol):
         # when the codec it goes out in lists it, in the order FL FR FC LFE BL BR, in 7.1
         # followed by SL SR, with a stereo source on the front pair. A stream that starts
         # while the player leads other players or plays along with one is stereo. A change
-        # of its members leaves the stream that plays as it is: the next play_media or next
-        # track has the layout the members give by then.
+        # of its members leaves the stream that plays as it is, also where that stream goes
+        # on into a next track: the next stream that is opened for the player has the layout
+        # the members give by then.
         formats = super().playable_formats
         # the first demo player is the surround example: a lossless codec lists
         # stereo, 5.1 and 7.1. The other demo players stay stereo.

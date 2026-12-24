@@ -12,9 +12,9 @@ import asyncio
 import os
 import subprocess
 import threading
-import time
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -41,6 +41,7 @@ from music_assistant.constants import (
     PlaybackMethod,
     PlaybackQuality,
 )
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from tests.controllers.streams.multi_channel_rig import (
     LAYOUTS,
     OTHER_TONES,
@@ -61,8 +62,7 @@ from tests.controllers.streams.multi_channel_rig import (
 from .conftest import demo_players, wait_for
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-    from pathlib import Path
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from music_assistant_models.player import PlayerMedia
 
@@ -78,11 +78,12 @@ SECOND_PART = 25.0
 POSITION = 8
 # the time a reaction to a change of members would take to reach a device
 SETTLE = 1.0
-# the crossfade of the queues that crossfade, in seconds
+# the standard crossfade of the queues that crossfade, in seconds
 CROSSFADE = 5
 
 type Command = tuple[str, str, Any]
 type File = tuple[Path, AudioFormat, float]
+type Audio = tuple[bytes, AudioFormat]
 
 
 @dataclass
@@ -95,11 +96,14 @@ class _Devices:
     :param commands: The protocol, the name and the detail of each command, in order: the
         stream URL of a play_media and of an enqueue_next_media, the added and the removed
         members of a set_members.
+    :param buffers_read: The file and the channel count of each audio buffer a stream read,
+        in order.
     """
 
     mass: MusicAssistant
     players: list[Player]
     commands: list[Command] = field(default_factory=list)
+    buffers_read: list[tuple[str, int]] = field(default_factory=list)
 
     def protocol(self, player: Player) -> PlayerProtocol:
         """Return the protocol of a demo player."""
@@ -195,25 +199,33 @@ class _Devices:
         )
         protocol.update_state()
 
-    def crossfades(self, player: Player) -> None:
-        """Let the queue of a player crossfade its tracks."""
+    def crossfades(
+        self, player: Player, mode: CrossfadeMode = CrossfadeMode.STANDARD_CROSSFADE
+    ) -> None:
+        """
+        Let the queue of a player crossfade its tracks.
+
+        :param player: The player.
+        :param mode: The crossfade mode of the queue.
+        """
         config = self.mass.config
         config.set_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, CROSSFADE)
-        config.set_raw_core_config_value(
-            CONF_PLAYER_QUEUES, CONF_CROSSFADE_MODE, CrossfadeMode.STANDARD_CROSSFADE
-        )
+        config.set_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_CROSSFADE_MODE, mode)
         self.mass.player_queues.set_crossfade(self.queue_id(player), True)
+        queue = self.mass.player_queues.get(self.queue_id(player))
+        assert queue is not None
+        assert self.mass.streams.get_crossfade_mode(queue) == mode
 
     async def fetch(
         self, url: str, after_start: Callable[[], Awaitable[None]] | None = None
-    ) -> tuple[bytes, AudioFormat]:
+    ) -> Audio:
         """
         Fetch a whole stream as a player does and return it as PCM.
 
         :param url: The URL a player was given.
         :param after_start: What happens once the player has the start of the stream.
         """
-        body = b""
+        body = bytearray()
         async with asyncio.timeout(60), self.mass.http_session.get(url) as response:
             assert response.status == 200, await response.text()
             async for chunk in response.content.iter_any():
@@ -221,27 +233,52 @@ class _Devices:
                 if after_start is not None and len(body) > 300_000:
                     await after_start()
                     after_start = None
-        return _as_pcm(body)
+        assert after_start is None, (
+            f"the stream ended after {len(body)} bytes, before what follows its start"
+        )
+        return _as_pcm(bytes(body))
 
-    async def fetch_start(self, url: str) -> tuple[bytes, AudioFormat]:
+    async def fetch_start(self, url: str) -> Audio:
         """
         Fetch the start of a stream as a player does and return it as PCM.
 
         :param url: The URL a player was given.
         """
-        body = b""
+        body = bytearray()
         async with asyncio.timeout(30), self.mass.http_session.get(url) as response:
             assert response.status == 200, await response.text()
-            started = time.monotonic()
             async for chunk in response.content.iter_any():
                 body += chunk
                 # over a second of audio in every format of these tests
-                if len(body) > 1_600_000 or time.monotonic() - started > 3:
+                if len(body) > 1_600_000:
                     break
-        return _as_pcm(body)
+        return _as_pcm(bytes(body))
+
+    async def fetch_two_tracks(
+        self, player: Player, url: str, before_first_ends: Callable[[], Awaitable[None]]
+    ) -> tuple[Audio, Audio]:
+        """
+        Fetch the stream of a track and that of the next track its device took ahead of time.
+
+        :param player: The player.
+        :param url: The URL of the first track.
+        :param before_first_ends: What happens while the first track plays, once the audio of
+            the second one is ready, as it is for a queue that plays in real time.
+        """
+
+        async def while_first_plays() -> None:
+            # within the time a stream waits for the audio of its source
+            assert await wait_for(lambda: self.is_buffered(player, "second.flac"), 15), (
+                "the audio of the second track is not ready"
+            )
+            await before_first_ends()
+
+        first = await self.fetch(url, after_start=while_first_plays)
+        # the queue hands the next track over once the device fetched the first one
+        return first, await self.fetch(await self.started("enqueue_next_media"))
 
 
-def _as_pcm(audio: bytes) -> tuple[bytes, AudioFormat]:
+def _as_pcm(audio: bytes) -> Audio:
     """
     Decode a WAV stream, or the start of one, to PCM in the channel count it states.
 
@@ -306,8 +343,9 @@ def _paced_file(path: Path, seconds: int, held_back: int) -> tuple[File, Callabl
         with suppress(OSError), path.open("wb") as pipe:
             pipe.write(audio[:start])
             pipe.flush()
-            end_may_follow.wait(60)
-            pipe.write(audio[start:])
+            # a file of which the end is never asked for ends here, and its stream with it
+            if end_may_follow.wait(60):
+                pipe.write(audio[start:])
 
     threading.Thread(target=feed, daemon=True).start()
     return (path, audio_format, seconds), end_may_follow.set
@@ -429,6 +467,15 @@ async def devices(e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> 
 
     # a device that takes its next track ahead of time resolves the URL of that track
     monkeypatch.setattr(protocol_type, "enqueue_next_media", enqueue_next_media)
+    get_stream = AudioBuffer.get_stream
+
+    def read_buffer(self: AudioBuffer, *args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+        rig.buffers_read.append((Path(self.source_name).name, self.pcm_format.channels))
+        return get_stream(self, *args, **kwargs)
+
+    monkeypatch.setattr(AudioBuffer, "get_stream", read_buffer)
+    # smart fades can be chosen, as on a server that has the provider for it
+    monkeypatch.setattr(type(mass.streams.audio_analysis), "smart_fades_provider_available", True)
     for protocol_id in ("demo_0", "demo_1", "demo_2"):
         # WAV, of which the start of a stream decodes as it is
         mass.config.set_protocol_value(
@@ -509,7 +556,7 @@ async def test_a_continuous_stream_keeps_its_layout_into_the_next_item(
         leaves a player that plays stereo.
     """
     leader, member, _ = devices.players
-    before = 6 if joins else 2
+    before, after = (6, 2) if joins else (2, 6)
     first, let_first_end = _paced_file(tmp_path / "first.flac", 12, held_back=4)
     files = [first, _tone_file(tmp_path / "second.flac", 6, 4, OTHER_TONES)]
     if not joins:
@@ -525,7 +572,10 @@ async def test_a_continuous_stream_keeps_its_layout_into_the_next_item(
     assert pcm_format.channels == before
     assert _seconds(pcm, pcm_format) == pytest.approx(16, abs=0.1)
     assert_tones(pcm, pcm_format, _played(before))
-    # the second file is read in stereo for both, and fills the front pair of a 5.1 stream
+    # the buffer of the second file has the width the members give by then, and the stream
+    # reads it in its own: a stereo buffer fills the front pair of a 5.1 stream, and a 5.1
+    # buffer is folded for a stereo one
+    assert devices.buffers_read == [("first.flac", before), ("second.flac", after)]
     assert_tones(pcm, pcm_format, _folded(before, OTHER_TONES), start=13)
 
 
@@ -535,67 +585,95 @@ async def test_a_next_track_taken_ahead_of_time_starts_in_the_layout_the_members
     devices: _Devices, tmp_path: Path, joins: bool, crossfade: bool
 ) -> None:
     """
-    The stream of a next track has the layout of its own start, also behind a crossfade.
+    The stream of a next track has the layout of its own start, and no crossfade leads into it.
 
     :param joins: Whether a member joins a player that plays 5.1; otherwise the last member
         leaves a player that plays stereo.
-    :param crossfade: Whether the queue crossfades the two tracks.
+    :param crossfade: Whether the queue crossfades its tracks, with smart fades.
     """
     leader, member, _ = devices.players
     before, after = (6, 2) if joins else (2, 6)
     devices.takes_next_track_ahead(leader)
     if crossfade:
-        devices.crossfades(leader)
-    # a queue that crossfades starts once it has eight seconds of its first track, and fades
-    # out of the last five
-    length, held_back = (20, 6) if crossfade else (12, 4)
+        devices.crossfades(leader, CrossfadeMode.SMART_CROSSFADE)
+    # smart fades hold back half of a short track to fade out of, and read as much of the
+    # next one as that, up to half of it: more than the fade without an analysis mixes
+    length, held_back, next_length = (20, 6, 20) if crossfade else (12, 4, 10)
     first_file, let_first_end = _paced_file(tmp_path / "first.flac", length, held_back)
-    files = [first_file, _tone_file(tmp_path / "second.flac", 6, 10, OTHER_TONES)]
+    files = [first_file, _tone_file(tmp_path / "second.flac", 6, next_length, OTHER_TONES)]
     if not joins:
         await devices.set_member(leader, member, plays_along=True)
     url = await devices.play(leader, files)
 
     async def change_members() -> None:
-        # the audio of the second track is ready by then, as it is for a queue that plays
-        # in real time
-        assert await wait_for(lambda: devices.is_buffered(leader, "second.flac"))
         await devices.set_member(leader, member, plays_along=joins)
         let_first_end()
 
-    first, first_format = await devices.fetch(url, after_start=change_members)
-    # the queue hands the next track over once the device fetched the first one
-    next_url = await devices.started("enqueue_next_media")
-    second, second_format = await devices.fetch(next_url)
+    (first, first_format), (second, second_format) = await devices.fetch_two_tracks(
+        leader, url, change_members
+    )
 
     assert (first_format.channels, second_format.channels) == (before, after)
+    # both tracks play their whole length, and the end of the first one holds nothing else
+    assert _seconds(first, first_format) == pytest.approx(length, abs=0.05)
+    assert _seconds(second, second_format) == pytest.approx(next_length, abs=0.05)
     assert_tones(first, first_format, _played(before))
-    if not crossfade:
-        assert _seconds(first, first_format) == pytest.approx(length, abs=0.05)
-        assert _seconds(second, second_format) == pytest.approx(10, abs=0.05)
-        assert_tones(first, first_format, _played(before), start=length - 1)
-        assert_tones(second, second_format, _played(after, OTHER_TONES))
-        return
-    # the mix holds the first track as it played and the second one folded to stereo
-    fading_out, fading_in = _played(before), _folded(before, OTHER_TONES)
-    assert _tone_sets(first, first_format, _seconds(first, first_format) - 2.5) == [
-        sorted({*fading_out[channel], *fading_in[channel]}) for channel in range(before)
-    ]
-    # the stream of the second track starts with the end of the mix, in its own layout
-    assert _tone_sets(second, second_format, 0) == [
-        sorted(tones) for tones in _folded(after, OTHER_TONES)
-    ]
-    assert_tones(second, second_format, _played(after, OTHER_TONES), start=0.5)
+    assert_tones(first, first_format, _played(before), start=length - 1)
+    # the second one has its level and its channels from its first samples on
+    for start in (0, 3):
+        assert_tones(second, second_format, _played(after, OTHER_TONES), start)
 
 
+@pytest.mark.parametrize("leads", [False, True], ids=["alone", "leading"])
+async def test_two_tracks_of_the_same_width_crossfade(
+    devices: _Devices, tmp_path: Path, leads: bool
+) -> None:
+    """
+    A player that keeps its members crossfades into the next track it took ahead of time.
+
+    :param leads: Whether the player leads a member and plays stereo; it plays 5.1 alone
+        otherwise.
+    """
+    leader, member, _ = devices.players
+    channels = 2 if leads else 6
+    devices.takes_next_track_ahead(leader)
+    devices.crossfades(leader)
+    # a queue that crossfades starts once it has eight seconds of its first track
+    first_file, let_first_end = _paced_file(tmp_path / "first.flac", 20, held_back=6)
+    files = [first_file, _tone_file(tmp_path / "second.flac", 6, 10, OTHER_TONES)]
+    if leads:
+        await devices.set_member(leader, member, plays_along=True)
+    url = await devices.play(leader, files)
+
+    async def end_first() -> None:
+        let_first_end()
+
+    (first, first_format), (second, second_format) = await devices.fetch_two_tracks(
+        leader, url, end_first
+    )
+
+    assert (first_format.channels, second_format.channels) == (channels, channels)
+    # the end of the first track holds the start of the second one
+    fading_out, fading_in = _played(channels), _played(channels, OTHER_TONES)
+    assert _tone_sets(first, first_format, 20 - 2.5) == [
+        sorted({*fading_out[channel], *fading_in[channel]}) for channel in range(channels)
+    ]
+    # which the stream of the second track leaves out
+    assert _seconds(second, second_format) == pytest.approx(10 - CROSSFADE, abs=0.75)
+    assert_tones(second, second_format, _played(channels, OTHER_TONES), start=0.5)
+
+
+@pytest.mark.parametrize("command", ["seek", "next"])
 @pytest.mark.parametrize("joins", [True, False], ids=["join", "leave"])
 async def test_a_seek_and_a_next_by_command_start_in_the_layout_the_members_give(
-    devices: _Devices, tmp_path: Path, joins: bool
+    devices: _Devices, tmp_path: Path, joins: bool, command: str
 ) -> None:
     """
     A seek and a next track by command start a stream in the layout the members give then.
 
     :param joins: Whether a member joined a player that plays 5.1; otherwise the last member
         left a player that plays stereo.
+    :param command: The first command after the change of members.
     """
     mass = devices.mass
     leader, member, _ = devices.players
@@ -609,17 +687,16 @@ async def test_a_seek_and_a_next_by_command_start_in_the_layout_the_members_give
     await devices.set_member(leader, member, plays_along=joins)
     devices.commands.clear()
 
-    await mass.player_queues.seek(queue_id, POSITION)
+    if command == "seek":
+        await mass.player_queues.seek(queue_id, POSITION)
+    else:
+        await mass.player_queues.next(queue_id)
 
     url = await devices.started()
-    assert_tones(*await devices.fetch_start(url), _played(after, OTHER_TONES))
-    devices.commands.clear()
-
-    await mass.player_queues.next(queue_id)
-
-    url = await devices.started()
-    assert "second.flac" in url
-    assert_tones(*await devices.fetch_start(url), _played(after))
+    # a seek stays in the first file, in its second part
+    file, tones = ("first.flac", OTHER_TONES) if command == "seek" else ("second.flac", TONES)
+    assert file in url
+    assert_tones(*await devices.fetch_start(url), _played(after, tones))
 
 
 async def test_a_player_that_lists_no_wide_format_plays_stereo_whatever_its_members(
