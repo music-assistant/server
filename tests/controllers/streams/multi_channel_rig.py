@@ -68,15 +68,20 @@ def tone_pcm(channels: int, seconds: float = 1.0, tones: tuple[int, ...] = TONES
 
 
 def write_tones(
-    path: Path, channels: int, seconds: float = 1.0, tones: tuple[int, ...] = TONES
+    path: Path,
+    channels: int,
+    seconds: float = 1.0,
+    tones: tuple[int, ...] = TONES,
+    bit_depth: int = 16,
 ) -> AudioFormat:
     """
-    Write a 16 bit FLAC file with one tone per channel and return its format.
+    Write a FLAC file with one tone per channel and return its format.
 
     :param path: The file to write.
     :param channels: The channel count of the file.
     :param seconds: Length of the file.
     :param tones: The tone of each channel.
+    :param bit_depth: The bit depth of the file: 16 or 24.
     """
     subprocess.run(  # noqa: S603
         [  # noqa: S607
@@ -94,8 +99,11 @@ def write_tones(
             "-",
             "-c:a",
             "flac",
-            "-sample_fmt",
-            "s16",
+            *(
+                ["-sample_fmt", "s16"]
+                if bit_depth == 16
+                else ["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+            ),
             str(path),
         ],
         input=tone_pcm(channels, seconds, tones),
@@ -103,7 +111,7 @@ def write_tones(
         capture_output=True,
     )
     return AudioFormat(
-        content_type=ContentType.FLAC, sample_rate=RATE, bit_depth=16, channels=channels
+        content_type=ContentType.FLAC, sample_rate=RATE, bit_depth=bit_depth, channels=channels
     )
 
 

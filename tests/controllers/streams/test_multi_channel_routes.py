@@ -221,6 +221,33 @@ async def test_every_source_plays_in_the_layout_of_its_player(
     assert_tones(pcm, pcm_format, played_in(source_channels, stream_channels))
 
 
+@pytest.mark.parametrize("stream_channels", [6, 8])
+async def test_a_queue_of_every_source_plays_as_one_stream_in_the_layout_of_its_player(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    stream_channels: int,
+    codec: ContentType,
+) -> None:
+    """Files of every channel count play after each other in one stream of one layout."""
+    _play_in(mass, wide_player, stream_channels, codec)
+    queued = [2, 6, 1, 8, 4]
+    files = []
+    for source_channels in queued:
+        path = tmp_path / f"{source_channels}.flac"
+        files.append((path, write_tones(path, source_channels, 2), 2.0))
+    items = await load_files(mass, wide_player, files)
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, stream_channels)
+
+    # every frame of every file, and each file heard where its turn is
+    assert len(pcm) == len(queued) * 2 * pcm_format.pcm_sample_size
+    for index, source_channels in enumerate(queued):
+        assert_tones(
+            pcm, pcm_format, played_in(source_channels, stream_channels), start=2 * index + 0.25
+        )
+
+
 @pytest.mark.parametrize("flow", [False, True])
 @pytest.mark.parametrize("channels", [6, 8])
 async def test_a_player_that_pulls_pcm_gets_its_layout(

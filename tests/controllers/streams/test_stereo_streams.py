@@ -1,8 +1,8 @@
 """
 Stereo and mono files through the stream routes of a booted server, to a stereo player.
 
-The FFmpeg commands such a stream runs are kept as a snapshot, and a stream that gets no
-processing delivers the audio of its file.
+The FFmpeg commands such a stream runs are kept as a snapshot with the level of the audio
+they deliver, and a stream that gets no processing delivers the audio of its file.
 """
 
 from __future__ import annotations
@@ -31,9 +31,14 @@ from music_assistant.constants import (
 from music_assistant.helpers.audio import create_streaming_wave_header
 from music_assistant.helpers.process import AsyncProcess
 from tests.controllers.streams.multi_channel_rig import (
+    LEVEL,
+    TONES,
     add_demo_players,
+    assert_tones,
+    decode,
     fetch_body,
     load_files,
+    played_in,
     wait_for_queue,
     write_tones,
 )
@@ -58,6 +63,9 @@ LEFT_CHANNEL_DSP = DSPConfig(
         )
     ],
 )
+# what it does to the tone of the left channel: the preamp and the 2.81 dB the band takes
+# off 300 Hz
+LEFT_CHANNEL_DSP_GAIN = 10 ** ((-3.0 - 2.81) / 20)
 
 
 @pytest.fixture
@@ -134,7 +142,11 @@ async def test_the_ffmpeg_commands_of_a_stereo_stream(
     dsp: bool,
     route: str,
 ) -> None:
-    """A stereo or mono file plays through the same FFmpeg commands, with and without DSP."""
+    """
+    A stereo or mono file plays through the same FFmpeg commands, with and without DSP.
+
+    The stream holds the tones of the file at their level, the left one as the DSP leaves it.
+    """
     assert stereo_player.player is not None
     if dsp:
         await mass.config.save_dsp_config(stereo_player.player.player_id, LEFT_CHANNEL_DSP)
@@ -144,8 +156,49 @@ async def test_the_ffmpeg_commands_of_a_stereo_stream(
 
     body, _ = await fetch_body(mass, route, item, stereo_player)
 
-    assert body
     assert sorted(commands) == snapshot
+    # the audio those commands deliver: the file's tones, the left one turned down by the DSP
+    pcm, pcm_format = decode(body, 2)
+    left = LEVEL * (LEFT_CHANNEL_DSP_GAIN if dsp else 1)
+    assert_tones(pcm, pcm_format, [{TONES[0]: left}, {TONES[channels - 1]: LEVEL}])
+
+
+@pytest.mark.parametrize("route", ["single", "flow"])
+@pytest.mark.parametrize(
+    ("channels", "bit_depth", "quality"),
+    [
+        (6, 16, PlaybackQuality.LOSSLESS_UNCOMPRESSED),
+        (2, 24, PlaybackQuality.LOSSLESS_UNCOMPRESSED),
+        (2, 16, PlaybackQuality.LOSSLESS_COMPRESSED),
+    ],
+    ids=["5.1-file", "24-bit-file", "flac-stream"],
+)
+async def test_the_ffmpeg_commands_of_other_stereo_streams(
+    mass: MusicAssistant,
+    stereo_player: PlayerProtocol,
+    commands: list[str],
+    tmp_path: Path,
+    snapshot: SnapshotAssertion,
+    channels: int,
+    bit_depth: int,
+    quality: PlaybackQuality,
+    route: str,
+) -> None:
+    """
+    A 5.1 file, a 24 bit file and a stream in FLAC play through the same FFmpeg commands.
+
+    The stream holds the tones of the file, those of a 5.1 file folded to stereo.
+    """
+    mass.config.set_protocol_value(stereo_player.protocol_id, CONF_PLAYBACK_QUALITY, quality)
+    audio_format = write_tones(tmp_path / "file.flac", channels, 2, bit_depth=bit_depth)
+    (item,) = await load_files(mass, stereo_player, [(tmp_path / "file.flac", audio_format, 2)])
+    commands.clear()
+
+    body, _ = await fetch_body(mass, route, item, stereo_player)
+
+    assert sorted(commands) == snapshot
+    pcm, pcm_format = decode(body, 2)
+    assert_tones(pcm, pcm_format, played_in(channels, 2))
 
 
 @pytest.mark.parametrize("route", ["single", "flow"])
