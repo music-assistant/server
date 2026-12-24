@@ -93,6 +93,9 @@ EPISODE_LIST_CHECK_INTERVAL = 12 * 3600
 EPISODE_PROGRESS_CHECK_INTERVAL = 3600
 # episodes per page of a show's episode listing, the most Spotify returns
 EPISODE_PAGE_SIZE = 50
+# seconds after which a change of a library listing has all its pages read again, as its
+# entries beyond the first page are otherwise never read again
+LIBRARY_FULL_READ_INTERVAL = 7 * 24 * 3600
 
 # OAuth Settings
 SCOPE = [
