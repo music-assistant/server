@@ -2161,15 +2161,25 @@ class StreamsController(CoreController):
         player_id = request.match_info["player_id"]
         session_id = request.match_info["session_id"]
         bytes_sent = 0
+        next_gib = 1
 
         async def write(data: bytes) -> None:
-            nonlocal bytes_sent
+            nonlocal bytes_sent, next_gib
             # counted before the write, so a player never holds more than recorded
             bytes_sent += len(data)
             self._queue_stream_requests.record_stream_bytes_sent(
                 player_id, request.path, bytes_sent
             )
             await resp.write(data)
+            # Temporary #7635 diagnostic: count each uninterrupted flow response separately.
+            while bytes_sent >= next_gib * 1024**3:
+                self.logger.info(
+                    "Flow stream to %s reached %d GiB (%d bytes written)",
+                    player.display_name,
+                    next_gib,
+                    bytes_sent,
+                )
+                next_gib += 1
 
         cut_off = False
         # same registry as the single-item route: a seek moves a flow stream to a new
