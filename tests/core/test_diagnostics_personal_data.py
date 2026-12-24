@@ -111,15 +111,20 @@ async def test_player_names(mass: MusicAssistant) -> None:
 
 
 async def test_player_settings(mass: MusicAssistant) -> None:
-    """The entity that controls a player and its password are replaced."""
+    """The entity that controls a player and the passwords in its setup are replaced."""
     mass.config.set(
         f"{CONF_PLAYERS}/player_1",
         {
             "values": {
                 "power_control": "switch.bobs_plug",
                 "password": mass.config.encrypt_string("s3same!"),
-            }
+            },
+            "setup_data": {"password": mass.config.encrypt_string("0pen-up")},
         },
+    )
+    mass.config.set(
+        f"{CONF_PLAYER_PROTOCOLS}/proto_1",
+        {"setup_data": {"airplay_credentials": mass.config.encrypt_string("a1b2:c3d4")}},
     )
 
     personal_data = await get_personal_data(mass)
@@ -127,7 +132,8 @@ async def test_player_settings(mass: MusicAssistant) -> None:
     assert sanitize_text("switch.bobs_plug is off", personal_data) == (
         f"switch.{get_placeholder('entity', 'bobs_plug')} is off"
     )
-    assert "s3same!" not in sanitize_text("rejected s3same!", personal_data)
+    for secret in ("s3same!", "0pen-up", "a1b2:c3d4"):
+        assert secret not in sanitize_text(f"rejected {secret} here", personal_data)
 
 
 async def test_provider_names(mass: MusicAssistant) -> None:

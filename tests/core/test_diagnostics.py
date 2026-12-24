@@ -141,12 +141,22 @@ if TYPE_CHECKING:
         ("await self.local() in asyncio.home", [], ["self.local()"]),
         # Home Assistant entities
         ("media_player.alices_room is gone", ["alices_room"], ["media_player.<entity-"]),
+        (
+            "GET /api/media_player_proxy/media_player.alices_room failed",
+            ["alices_room"],
+            ["GET /api/media_player_proxy/media_player.<entity-", "> failed"],
+        ),
+        ('File "models/media_player.py", line 1', [], ['File "models/media_player.py", line 1']),
         # folders of the library, and network shares
         ("cannot scan /media/Alice Music/Pink Floyd", ["Alice", "Floyd"], ["/media/<path-"]),
         ("cannot scan '/mnt/Alice's Music'", ["Alice", "Music"], ["'/mnt/<path-"]),
+        ("{'path': '/mnt/Abba'} is: gone", ["Abba"], ["{'path': '/mnt/<path-", ">'} is: gone"]),
+        ("moved '/mnt/Abba' to '/mnt/Muse'", ["Abba", "Muse"], ["'/mnt/<path-", "' to '/mnt/<"]),
         ("mount //nas/alice failed", ["nas", "alice"], ["mount //<share-", "failed"]),
         ("mount smb://nas/alice failed", ["nas", "alice"], ["mount smb://<share-", "failed"]),
         ("Error parsing Alice/Song.flac", ["Alice", "Song"], ["Error parsing <path-", ".flac"]),
+        ("Error parsing Rock 'n' Roll/A.mp3", ["Rock", "Roll"], ["Error parsing <path-", ".mp3"]),
+        ("Error parsing Rockin'/A.mp3", ["Rockin"], ["Error parsing <path-", ".mp3"]),
         (
             "Error processing Pink Floyd/The Wall/02 - Pink Floyd - Hey You.mp3 - No access",
             ["Pink", "Wall", "Hey"],
@@ -227,6 +237,45 @@ def test_sanitize_text(raw: str, must_not_contain: list[str], must_contain: list
         assert fragment not in result, f"{fragment!r} leaked into {result!r}"
     for fragment in must_contain:
         assert fragment in result, f"{fragment!r} missing from {result!r}"
+
+
+@pytest.mark.parametrize(
+    "folder",
+    ["Guns N' Roses", "Guns N' Roses/Live", "Earth, Wind & Fire", "Rock 'n' Roll", "Tyler, the X"],
+)
+def test_sanitize_text_folder_punctuation(folder: str) -> None:
+    """
+    Test that an apostrophe or a comma in the name of a folder does not end it.
+
+    :param folder: The folder, relative to the root of the library.
+    """
+    personal_data = PersonalData(folders=["/data/tunes"])
+    relative = get_placeholder("path", folder)
+    known = get_placeholder("path", f"/data/tunes/{folder}")
+    mounted = "/media/" + get_placeholder("path", f"/media/{folder}")
+    for raw, expected in (
+        (
+            f"Error scanning folder {folder}: no answer",
+            f"Error scanning folder {relative}: no answer",
+        ),
+        (f"Skipping '{folder}' - bad name", f"Skipping '{relative}' - bad name"),
+        (
+            f"Duplicate name '{folder}' in folder 'A'",
+            f"Duplicate name '{relative}' in folder '<path-",
+        ),
+        (f"cannot scan /media/{folder}: gone", f"cannot scan {mounted}: gone"),
+        (f"cannot scan '/media/{folder}' - gone", f"cannot scan '{mounted}' - gone"),
+        (f'cannot scan "/media/{folder}"', f'cannot scan "{mounted}"'),
+        (f"cannot scan /data/tunes/{folder}: gone", f"cannot scan {known}: gone"),
+        (f"cannot scan '/data/tunes/{folder}' - gone", f"cannot scan '{known}' - gone"),
+    ):
+        assert sanitize_text(raw, personal_data).startswith(expected)
+    # the error itself has the name in the quotes that Python picks for it
+    warning = f"Unable to scan directory /media/{folder}: [Errno 13] Permission denied: {folder!r}"
+    assert sanitize_text(warning, personal_data) == (
+        f"Unable to scan directory {mounted}: [Errno 13] Permission denied: "
+        + repr(folder).replace(folder, relative)
+    )
 
 
 def test_placeholders_correlate() -> None:

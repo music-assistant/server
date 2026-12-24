@@ -85,11 +85,12 @@ _RE_LONG_TOKEN = re.compile(
 _MEDIA_EXTENSION = rf"\.(?:{_MEDIA_FILE_EXTENSIONS})\b(?![\w.-]*[/\\])"
 _RE_MEDIA_EXTENSION = re.compile(_MEDIA_EXTENSION, re.IGNORECASE)
 _RE_MEDIA_PATH = re.compile(
-    rf"(?<![^\s\"'(\[=:,>])(?:[A-Za-z]:)?(?:[/\\][^/\\\r\n]*?)+{_MEDIA_EXTENSION}",
+    # the quote in front of one is not the apostrophe at the end of a word
+    rf"(?<![^\s\"'(\[=:,>])(?<!\w\w')(?:[A-Za-z]:)?(?:[/\\][^/\\\r\n]*?)+{_MEDIA_EXTENSION}",
     re.IGNORECASE,
 )
 _RE_RELATIVE_MEDIA_PATH = re.compile(
-    r"(?<![\w/\\.])[^\s/\\:\"'<>|(](?:[^:\"'<>|\r\n]|(?<=[^\s:(\[=,])')*?"
+    r"(?<![\w/\\.])[^\s/\\:\"'<>|(](?:[^:\"'<>|\r\n]|(?<=[^\s:(\[=,])'|'(?=n' ))*?"
     rf"{_MEDIA_EXTENSION}",
     re.IGNORECASE,
 )
@@ -105,12 +106,23 @@ _MEDIA_ROOTS = (
     r"/(?:media|mnt|music|nas|share|shares|srv|storage|volume\d+|Volumes)|"
     r"/tmp/filesystem_[\w-]+"
 )
-# what follows the root of a folder: up to the closing quote, or else up to the first space
-# that has no further path separator behind it and no word that is written like a title
-_QUOTED_FOLDER_REST = r"(?=/)[^\r\n]*?(?=['\"](?:[\s,:;.)\]]|\Z))"
-_FOLDER_REST = r"/(?:[^\s:,\"']| (?=[^:,\"'\r\n]*/|[&-] |[^\Wa-z_]))*"
+# the quote that opens a folder, and what is in it up to the quote that closes it: the same one,
+# in front of a space or a punctuation mark, unless another one behind it closes the folder, as
+# in 'Guns N' Roses'
+_OPENING_QUOTE = r"(?P<quote>['\"])"
+_QUOTE_END = r"(?P=quote)(?:[\s,:;.)\]}]|\Z)"
+_QUOTED_REST = (
+    rf"[^\r\n]*?(?=(?<!\\){_QUOTE_END}"
+    rf"(?!(?:(?!(?P=quote))[^\r\n]|(?<=\w)(?P=quote)(?=\w))*(?<![\s(\[{{=:,]){_QUOTE_END}))"
+)
+# what follows the root of a folder without quotes: up to the colon in front of an error, or else
+# up to the first space that has no further path separator behind it and no word that is written
+# like a title
+_FOLDER_REST = (
+    r"/(?:[^\r\n]*?(?=: )|(?:[^\s:,\"']|(?<=\w)'(?=\w)| (?=[^:,\"'\r\n]*/|[&-] |[^\Wa-z_]))*)"
+)
 _RE_MEDIA_FOLDER = re.compile(
-    rf"(?:(?<=['\"])({_MEDIA_ROOTS}){_QUOTED_FOLDER_REST}|"
+    rf"(?:(?<={_OPENING_QUOTE})({_MEDIA_ROOTS})(?=/){_QUOTED_REST}|"
     rf"(?<![^\s\"'(\[=:,])({_MEDIA_ROOTS}){_FOLDER_REST})"
 )
 # folders that are relative to the root of a library, which only the text in front of them tells
@@ -118,21 +130,23 @@ _RE_MEDIA_FOLDER = re.compile(
 _RELATIVE_FOLDER = r"(?![/<{%])[^\r\n]+?"
 _RE_LIBRARY_FOLDER = re.compile(
     rf"(\b[Ss]can(?:ning)? (?:folder|directory) |WebDAV error scanning |"
-    rf"\b(?:filesystem_\w+|webdav)(?:--\w+)?://\w+/){_RELATIVE_FOLDER}(?=: |['\"]|$)|"
+    rf"\b(?:filesystem_\w+|webdav)(?:--\w+)?://\w+/){_RELATIVE_FOLDER}(?=: |$)|"
     # an album is often in a folder with a dash in its name, so this one goes up to the last dash
     rf"(\bError refreshing (?:album|artist) )(?![<{{%])[^\r\n]+(?= - )|"
     rf"( could not be read \(e\.g\. |\bunavailable folder\(s\): |"
     rf"\b(?:folder|path) does not exist: )"
     rf"{_RELATIVE_FOLDER}(?=\)?$)|"
     rf"(\bArtist folder ){_RELATIVE_FOLDER}(?= can not be read)|"
-    rf"((?:\bDuplicate name|\bin folder|\bSkipping(?: directory)?|\bFolder|\bitem|"
-    # the error itself has the bare name of the folder
-    rf"\b[Ss]can(?:ning)? directory [^\r\n]*\[Errno \d+\] [^\r\n:']+:) ')"
-    rf"{_RELATIVE_FOLDER}(?='(?:[\s,:;.]|$))|"
     # what other sources can not find is a number or a URL
     rf"(\b(?:Album|Artist|Podcast|Item|folder|Cloud path) not found: )"
     rf"(?!\w+://)(?=[^\r\n]*/){_RELATIVE_FOLDER}(?=$)",
     re.MULTILINE,
+)
+_RE_QUOTED_LIBRARY_FOLDER = re.compile(
+    r"((?:\bDuplicate name|\bin folder|\bSkipping(?: directory)?|\bFolder|\bitem|"
+    # the error itself has the bare name of the folder
+    r"\b[Ss]can(?:ning)? directory [^\r\n]*\[Errno \d+\] [^\r\n:'\"]+:) "
+    rf"{_OPENING_QUOTE})(?![/<{{%]){_QUOTED_REST}"
 )
 _RE_WEBDAV_URL = re.compile(r"(?<=WebDAV connection timeout: )\S+")
 # network shares, as a URL or as //server/share
@@ -178,7 +192,10 @@ _RE_HOME_ASSISTANT_HOST = re.compile(
     r"(?i)(?<![\w.<-])(?!homeassistant\.local)[a-z][\w-]*(?:\.[\w-]+)+(?=:8123\b)"
 )
 # Home Assistant entities, whose id is made of the name of a device or a person
-_RE_ENTITY_ID = re.compile(r"(?<![\w./])(media_player|person|device_tracker)\.(\w+)(?![\w(])")
+_RE_ENTITY_ID = re.compile(
+    # behind a slash it can be the name of a source file
+    r"(?<![\w.])(media_player|person|device_tracker)\.(?!py[ci]?\b)(\w+)(?![\w(])"
+)
 # IPv6 first (so IPv4-mapped addresses are redacted as a whole), candidates are
 # verified with the ipaddress module to avoid eating timestamps and MAC addresses
 _RE_IPV6_CANDIDATE = re.compile(
@@ -214,7 +231,7 @@ class PersonalData:
         self._secrets_pattern = _compile_any(self._secret_values, r"(?<!\w)(?:{})(?!\w)")
         self._folders_pattern = _compile_any(
             folders,
-            rf"(?:(?<=['\"])({{}}){_QUOTED_FOLDER_REST}|"
+            rf"(?:(?<={_OPENING_QUOTE})({{}})(?=/){_QUOTED_REST}|"
             rf"(?<![\w/])({{}})(?:{_FOLDER_REST}|(?![\w/])))"
             # the query of a URL
             rf"(?:{_QUERY})?",
@@ -295,6 +312,7 @@ def sanitize_text(text: str, personal_data: PersonalData | None = None) -> str:
     text = _RE_MEDIA_FOLDER.sub(_redact_media_folder, text)
     text = _RE_WEBDAV_URL.sub(_redact_webdav_url, text)
     text = _RE_LIBRARY_FOLDER.sub(_redact_library_folder, text)
+    text = _RE_QUOTED_LIBRARY_FOLDER.sub(_redact_library_folder, text)
     text = _RE_EMAIL.sub("<redacted-email>", text)
     text = _RE_MAC_ADDRESS.sub(_redact_mac, text)
     text = _RE_COMPACT_MAC_ADDRESS.sub(_redact_compact_mac, text)
@@ -508,12 +526,12 @@ def _redact_media_path(match: re.Match[str]) -> str:
 
 def _redact_media_folder(match: re.Match[str]) -> str:
     """Replace a matched folder with a stable placeholder below its (common) root."""
-    return f"{match.group(1) or match.group(2)}/{get_placeholder('path', match.group(0))}"
+    return f"{match.group(2) or match.group(3)}/{get_placeholder('path', match.group(0))}"
 
 
 def _redact_known_folder(match: re.Match[str]) -> str:
     """Replace what is in a folder of the user, and the folder unless it is below the root."""
-    folder = match.group(1) or match.group(2)
+    folder = match.group(2) or match.group(3)
     placeholder = get_placeholder("path", match.group(0))
     if folder.rfind("/") > 0:
         return placeholder

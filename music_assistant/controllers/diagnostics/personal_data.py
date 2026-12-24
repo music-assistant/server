@@ -198,11 +198,10 @@ def _add_provider_names(mass: MusicAssistant, names: dict[str, str]) -> None:
 
 def _add_entities(mass: MusicAssistant, names: dict[str, str]) -> None:
     """Add the Home Assistant entities that the players are controlled with."""
-    for raw_conf in _iter_raw_configs(mass, CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
-        for _, value in _iter_values(mass, raw_conf.get("values")):
-            if entity_id := ENTITY_ID_PATTERN.fullmatch(value):
-                domain, name = entity_id.groups()
-                names[value] = f"{domain}.{get_placeholder('entity', name)}"
+    for _, value in _iter_settings(mass, CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        if entity_id := ENTITY_ID_PATTERN.fullmatch(value):
+            domain, name = entity_id.groups()
+            names[value] = f"{domain}.{get_placeholder('entity', name)}"
 
 
 def _add_settings(
@@ -212,25 +211,22 @@ def _add_settings(
     secret_values: dict[str, str],
 ) -> None:
     """Add what the settings and the setup of the core modules, providers and players hold."""
-    for raw_conf in _iter_raw_configs(mass, CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
-        for key, value in _iter_values(mass, raw_conf.get("values")):
-            if SECRET_KEY_PATTERN.search(key):
-                _add_secret(secret_values, key, value)
-    for raw_conf in _iter_raw_configs(mass, CONF_CORE, CONF_PROVIDERS):
-        for part in ("values", "setup_data"):
-            for key, value in _iter_values(mass, raw_conf.get(part)):
-                if SECRET_KEY_PATTERN.search(key):
-                    _add_secret(secret_values, key, value)
-                    continue
-                if value.startswith("/"):
-                    _add_folder(folders, value)
-                    continue
-                if "://" in value:
-                    if not NETWORK_URL_PATTERN.match(value):
-                        continue
-                    _add_url_folder(folders, value)
-                if not _add_host(names, value) and ACCOUNT_KEY_PATTERN.search(key):
-                    _add_account(names, "account", value)
+    for key, value in _iter_settings(mass, CONF_PLAYERS, CONF_PLAYER_PROTOCOLS):
+        if SECRET_KEY_PATTERN.search(key):
+            _add_secret(secret_values, key, value)
+    for key, value in _iter_settings(mass, CONF_CORE, CONF_PROVIDERS):
+        if SECRET_KEY_PATTERN.search(key):
+            _add_secret(secret_values, key, value)
+            continue
+        if value.startswith("/"):
+            _add_folder(folders, value)
+            continue
+        if "://" in value:
+            if not NETWORK_URL_PATTERN.match(value):
+                continue
+            _add_url_folder(folders, value)
+        if not _add_host(names, value) and ACCOUNT_KEY_PATTERN.search(key):
+            _add_account(names, "account", value)
 
 
 def _add_secret(secret_values: dict[str, str], key: str, value: str) -> None:
@@ -289,6 +285,13 @@ def _iter_raw_configs(mass: MusicAssistant, *sections: str) -> Iterator[dict[str
         for raw_conf in mass.config.get(section, {}).values():
             if isinstance(raw_conf, dict):
                 yield raw_conf
+
+
+def _iter_settings(mass: MusicAssistant, *sections: str) -> Iterator[tuple[str, str]]:
+    """Iterate over the texts in the settings and the setup of all configs in the sections."""
+    for raw_conf in _iter_raw_configs(mass, *sections):
+        for part in ("values", "setup_data"):
+            yield from _iter_values(mass, raw_conf.get(part))
 
 
 def _iter_values(mass: MusicAssistant, data: Any, key: str = "") -> Iterator[tuple[str, str]]:
