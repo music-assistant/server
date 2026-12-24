@@ -2089,7 +2089,11 @@ class SpotifyProvider(MusicProvider):
                 (idx for idx, episode in enumerate(page_episodes) if episode["id"] in known_ids),
                 None,
             )
-            if new_count is not None:
+            # new episodes come on top of the listing; an unknown episode below them means
+            # a held one was replaced, which the first page alone cannot resolve
+            if new_count is not None and all(
+                episode["id"] in known_ids for episode in page_episodes[new_count:]
+            ):
                 page_ids = {episode["id"] for episode in page_episodes}
                 episodes = page_episodes + [
                     episode for episode in stored["episodes"] if episode["id"] not in page_ids
@@ -2151,11 +2155,14 @@ class SpotifyProvider(MusicProvider):
             expiration=EPISODE_PROGRESS_CHECK_INTERVAL,
             provider=self.instance_id,
         )
+        # Spotify counts the entries it cannot resolve, which the list leaves out, so the
+        # episode can be that many places further down the listing
+        missing = min(max(entry["total"] - len(episodes), 0), EPISODE_PAGE_SIZE - 1)
         try:
             page = await self._get_data(
                 f"shows/{prov_podcast_id}/episodes",
                 limit=EPISODE_PAGE_SIZE,
-                offset=oldest_unplayed - EPISODE_PAGE_SIZE + 1,
+                offset=oldest_unplayed + missing - EPISODE_PAGE_SIZE + 1,
             )
         except (
             MediaNotFoundError,

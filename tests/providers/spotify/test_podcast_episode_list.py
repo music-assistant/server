@@ -45,6 +45,7 @@ class _Show:
         self.episode_ids = [f"e{number}" for number in range(count, 0, -1)]
         self.next_number = count + 1
         self.played: set[str] = set()
+        self.unresolved: set[str] = set()
 
     def publish(self, count: int = 1) -> None:
         """Add new episodes on top of the listing."""
@@ -59,12 +60,17 @@ class _Show:
         return {
             "total": len(self.episode_ids),
             "items": [
-                {"id": item_id, "resume_point": {"fully_played": True}}
-                if item_id in self.played
-                else {"id": item_id}
-                for item_id in self.episode_ids[offset : offset + limit]
+                self._entry(item_id) for item_id in self.episode_ids[offset : offset + limit]
             ],
         }
+
+    def _entry(self, item_id: str) -> dict[str, Any] | None:
+        """Return the listing entry of an episode, None when Spotify cannot resolve it."""
+        if item_id in self.unresolved:
+            return None
+        if item_id in self.played:
+            return {"id": item_id, "resume_point": {"fully_played": True}}
+        return {"id": item_id}
 
 
 def _make_provider(
@@ -242,7 +248,7 @@ async def test_a_feed_that_drops_its_oldest_episode_takes_two_requests() -> None
 
 @pytest.mark.parametrize(
     "change",
-    ["removed_from_the_middle", "more_than_a_page_of_new_episodes"],
+    ["removed_from_the_middle", "replaced_on_the_first_page", "more_than_a_page_of_new_episodes"],
 )
 async def test_an_unexplained_change_lists_the_show_again(change: str) -> None:
     """A change the first and last page do not explain lists the whole show again."""
@@ -254,6 +260,8 @@ async def test_an_unexplained_change_lists_the_show_again(change: str) -> None:
 
     if change == "removed_from_the_middle":
         show.episode_ids.remove("e60")
+    elif change == "replaced_on_the_first_page":
+        show.episode_ids[show.episode_ids.index("e100")] = "e100b"
     else:
         show.publish(51)
 
@@ -322,6 +330,22 @@ async def test_a_persons_request_reads_the_page_of_the_oldest_unplayed_episode()
     assert _offsets(get_data) == [0, 70]
     assert _played_ids(episodes) == show.played
     assert [episode["id"] for episode in episodes] == show.episode_ids
+
+
+async def test_the_progress_page_allows_for_entries_spotify_cannot_resolve() -> None:
+    """An entry the list leaves out still counts in the listing, so the page starts lower."""
+    show = _Show(120)
+    show.unresolved = {"e60"}
+    provider, get_data, store, _ = _make_provider(show, progress_sync=True)
+    await _load_in_background(provider)
+    get_data.reset_mock()
+    _expire_check(store)
+    show.played = {f"e{number}" for number in range(1, 31)}
+
+    episodes = await provider._get_podcast_episodes_data("show1")
+
+    assert _offsets(get_data) == [0, 70]
+    assert _played_ids(episodes) == show.played
 
 
 async def test_no_progress_page_with_progress_sync_off() -> None:
