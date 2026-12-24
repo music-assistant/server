@@ -1874,9 +1874,9 @@ class StreamsAudio:
         """
         Return the channel count of the stream a player gets in a codec: 2, 6 (5.1) or 8 (7.1).
 
-        More than two only for a player that plays on its own, whose output channels setting
-        asks for that layout and whose playable formats list it for the codec. Every item of
-        such a stream plays in that layout.
+        More than two only for a player that plays alone at this moment, whose output
+        channels setting asks for that layout and whose playable formats list it for the
+        codec. Every item of such a stream plays in that layout.
 
         :param player: The protocol that renders the stream.
         :param codec: The codec the stream goes out in.
@@ -1891,14 +1891,13 @@ class StreamsAudio:
             for playable in player.playable_formats
         ):
             return 2
-        # one stream for several players stays stereo, and so does that of a protocol that
-        # syncs players itself: a member that joins it takes the stream that plays
-        if (
-            player.type == PlayerType.GROUP
-            or PlayerFeature.SET_MEMBERS in player.supported_features
-        ):
+        # one stream for several players stays stereo: that of a group, of a player that
+        # leads others and of one that plays along
+        if player.type == PlayerType.GROUP:
             return 2
-        if (device := player.player) is not None and (device.active_group or device.synced_to):
+        if (device := player.player) is not None and (
+            device.group_members or device.active_group or device.synced_to
+        ):
             return 2
         return channels
 

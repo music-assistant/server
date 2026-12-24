@@ -21,7 +21,7 @@ from music_assistant_models.enums import (
     StreamType,
     VolumeNormalizationMode,
 )
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import AudioFormat, UniqueList
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
@@ -216,14 +216,21 @@ def test_the_stream_follows_the_setting_and_the_formats_of_its_codec(
     assert rig.audio.stream_channel_count(player, codec) == expected
 
 
-def test_a_protocol_that_syncs_players_gets_stereo(rig: _Rig) -> None:
-    """A protocol that syncs other players itself plays stereo, alone as well."""
-    player = rig.protocol("player", WIDE, "5.1")
-    assert rig.audio.stream_channel_count(player, ContentType.FLAC) == 6
+def test_a_protocol_that_can_sync_players_gets_stereo_only_while_it_leads(rig: _Rig) -> None:
+    """A protocol that syncs other players itself plays 5.1 alone, and stereo with members."""
+    protocol = rig.protocol("player", WIDE, "5.1")
+    protocol.supported_features.add(PlayerFeature.SET_MEMBERS)
+    assert protocol.player is not None
+    assert rig.audio.stream_channel_count(protocol, ContentType.FLAC) == 6
 
-    player.supported_features.add(PlayerFeature.SET_MEMBERS)
+    alone = protocol.player._state
+    protocol.player._state = replace(alone, group_members=UniqueList(["player", "member"]))
 
-    assert rig.audio.stream_channel_count(player, ContentType.FLAC) == 2
+    assert rig.audio.stream_channel_count(protocol, ContentType.FLAC) == 2
+
+    protocol.player._state = alone
+
+    assert rig.audio.stream_channel_count(protocol, ContentType.FLAC) == 6
 
 
 def test_a_group_gets_stereo(rig: _Rig) -> None:

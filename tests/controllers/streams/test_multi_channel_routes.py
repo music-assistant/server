@@ -96,8 +96,6 @@ async def wide_player(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> 
         "declares_supported_sample_rates",
         property(lambda self: self is player or declares.fget(self)),  # type: ignore[attr-defined]
     )
-    # a player that syncs others itself plays stereo
-    player.supported_features.discard(PlayerFeature.SET_MEMBERS)
     # it takes its next item ahead of time and plays gapless, so its item streams crossfade
     player.supported_features.update({PlayerFeature.ENQUEUE, PlayerFeature.GAPLESS_PLAYBACK})
     return player
@@ -430,11 +428,12 @@ async def test_a_player_that_lists_no_wide_format_stays_stereo(
     assert_tones(pcm, pcm_format, played_in(6, 2))
 
 
-async def test_a_player_that_syncs_others_stays_stereo(
+async def test_a_player_that_leads_others_stays_stereo(
     mass: MusicAssistant, wide_player: PlayerProtocol, tmp_path: Path
 ) -> None:
-    """A player that syncs other players itself gets stereo, alone as well."""
-    wide_player.supported_features.add(PlayerFeature.SET_MEMBERS)
+    """A player that leads another player gets stereo."""
+    wide_player._attr_group_members = [PLAYER_ID, STEREO_PLAYER_ID]
+    wide_player.update_state()
     _play_in(mass, wide_player, 6)
     audio_format = write_tones(tmp_path / "wide.flac", 6, 2)
     (item,) = await load_files(mass, wide_player, [(tmp_path / "wide.flac", audio_format, 2)])
