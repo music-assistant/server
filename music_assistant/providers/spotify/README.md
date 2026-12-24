@@ -47,9 +47,20 @@ ETag, so the change costs two requests, only when:
 
 Any other change requests every page that is not rebuilt. A rebuild keeps the time of the last
 full read, so all pages are requested again at the first change a week after it, and the rebuilt
-pages expire a week after it, so the next sync requests them again, changed or not, which counts
-as a full read. Saved audiobooks carry no save date, so their listing is read whole after every
-change.
+pages expire a week after it, so the next sync that runs requests them again, changed or not,
+which counts as a full read. Saved audiobooks carry no save date, so their listing is read whole
+after every change.
+
+A scheduled library sync is skipped when the listing's sync marker equals the one of the last
+complete sync (`get_library_sync_marker`). A sync a user starts and one scheduled sync a week
+always run in full, which catches what the marker cannot see. For saved tracks, albums and
+audiobooks the marker is the item count and the ETag of the one-item change check, which a sync
+right after it takes from the short cache, so the marker costs no request of its own. A skipped
+sync reads nothing: expired pages are requested by the next sync that runs. For audiobooks, which
+carry no save date, that ETag covers only the first one, as it does for the page cache. A listing
+without an ETag or a count gives no marker. Saved shows and playlists have none, as a new episode
+or a playlist edit leaves their listing unchanged, and neither do the followed artists, as the
+start of that listing shows only part of them, in an order Spotify does not document.
 
 ## Podcast episode lists
 
