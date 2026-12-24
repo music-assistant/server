@@ -1501,6 +1501,10 @@ class PlayerProtocol(ABC):
         """
         raise NotImplementedError("poll needs to be implemented when needs_poll is True")
 
+    async def can_restart_lost_stream(self) -> bool:
+        """Check for a source change at the device before recovering a lost stream."""
+        return True
+
     async def refresh_volume(self) -> None:  # noqa: B027
         """
         Read the level and mute of the device afresh, before another protocol acts on them.
