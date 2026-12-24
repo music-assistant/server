@@ -20,7 +20,7 @@ FAVORITE_MEDIA_TYPES = [
 
 
 class FakeFavorites:
-    """The favourites listing of one media type, newest first, as Qobuz serves it."""
+    """The favourites listing of one media type, newest first."""
 
     def __init__(self, favorite_type: str, count: int) -> None:
         """Hold count favourites, the newest with the highest id and date."""
@@ -143,6 +143,8 @@ async def test_marker_follows_listing_changes(
         {"tracks": {"total": 0, "items": []}},
         {"tracks": {"total": 3}},
         {"tracks": {"total": 3, "items": [{"favorited_at": 1003}]}},
+        {"tracks": {"total": 3, "items": [{"id": 3}]}},
+        {"tracks": {"total": 3, "items": [{"id": 3, "favorited_at": None}]}},
     ],
     ids=[
         "no_answer",
@@ -152,23 +154,17 @@ async def test_marker_follows_listing_changes(
         "no_favourites",
         "no_items",
         "no_id",
+        "no_date",
+        "null_date",
     ],
 )
 async def test_marker_without_total_or_newest_is_none(
     provider: QobuzProvider, answer: dict[str, Any] | None
 ) -> None:
-    """An answer without the total or an identifiable newest favourite gives no marker."""
+    """An answer without the total or the newest favourite with its date gives no marker."""
     provider._get_data = AsyncMock(return_value=answer)  # type: ignore[method-assign]
 
     assert await provider.get_library_sync_marker(MediaType.TRACK) is None
-
-
-async def test_marker_without_favourite_date(provider: QobuzProvider) -> None:
-    """A newest favourite without its date still identifies the listing by total and id."""
-    answer = {"tracks": {"total": 3, "items": [{"id": 3}]}}
-    provider._get_data = AsyncMock(return_value=answer)  # type: ignore[method-assign]
-
-    assert await provider.get_library_sync_marker(MediaType.TRACK) == "3|3|"
 
 
 async def test_playlists_have_no_marker(provider: QobuzProvider) -> None:

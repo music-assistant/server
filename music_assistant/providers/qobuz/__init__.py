@@ -118,7 +118,6 @@ PARSED_ITEM_CACHE_CHECKSUM = "instance_id_provider_v2"
 
 CONF_QUALITY = "quality"
 
-# the favourites listing type of each media type with a library sync marker
 FAVORITE_TYPES = {MediaType.ARTIST: "artists", MediaType.ALBUM: "albums", MediaType.TRACK: "tracks"}
 
 
@@ -305,7 +304,7 @@ class QobuzProvider(MusicProvider):
 
         :param media_type: The media type of the library listing.
         :return: The marker, or None for playlists and when Qobuz leaves out the total or the
-            newest favourite.
+            newest favourite with its date.
         """
         # playlists get no marker: their tracks change while the listing stays the same
         if (favorite_type := FAVORITE_TYPES.get(media_type)) is None:
@@ -316,9 +315,9 @@ class QobuzProvider(MusicProvider):
         listing = (result or {}).get(favorite_type) or {}
         # Qobuz lists the newest favourite first
         newest = (listing.get("items") or [{}])[0]
-        if listing.get("total") is None or not newest.get("id"):
+        if listing.get("total") is None or not newest.get("id") or not newest.get("favorited_at"):
             return None
-        return f"{listing['total']}|{newest['id']}|{newest.get('favorited_at', '')}"
+        return f"{listing['total']}|{newest['id']}|{newest['favorited_at']}"
 
     @use_cache(3600 * 24 * 30, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)  # Cache for 30 days
     async def get_artist(self, prov_artist_id: str) -> Artist:
