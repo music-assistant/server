@@ -79,6 +79,11 @@ async def test_a_player_that_is_handed_its_own_queue_again_plays_on(
 
     assert "stop" not in _names(speaker)
     assert _holds_its_queue(scenario, player_id, queue_id)
+    # a client sees the queue as the source the player plays, by the id of the player
+    sent = scenario.player_as_sent(player_id)
+    assert sent is not None
+    assert sent.active_source == player_id
+    assert [source.id for source in sent.source_list] == ["hdmi", player_id]
 
 
 @pytest.mark.parametrize("source", ["player_id", None], ids=["by_the_player_id", "by_default"])

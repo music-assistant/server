@@ -178,6 +178,62 @@ class TestFinalizeEqSelfConsistency:
         assert new_plan.eq_plan.low_in.steps == pytest.approx(reference_plan.eq_plan.low_in.steps)
 
 
+class TestBassHandover:
+    """Keep the incoming pulse audible when the outgoing drums finish before the swap."""
+
+    def test_only_incoming_bass_opens_at_the_last_stretched_kick(self) -> None:
+        """Kick runs use outgoing buffer time and incoming track time, before the trim."""
+        ctx = _ctx(*_bands_pair(0.45, 0.45, 123.0))
+        candidate = _first_fitting_candidate(ctx, CandidateFactory(ctx, LOGGER))
+        candidate = replace(candidate, plan=replace(candidate.plan, fadein_trim_start=2.0))
+        normal = PlanAssembler(ctx, LOGGER).finalize(candidate).eq_plan
+        # The overlap starts at 27 s. Stretching 4.1 input seconds takes 4 s,
+        # where the incoming deck has played from its 2 s cue to 6 s.
+        early = replace(ctx, kick_out=((0.0, 31.1),), kick_in=((5.4, 12.0),))
+        plan = PlanAssembler(early, LOGGER).finalize(candidate)
+        assert plan.style is TransitionStyle.BASS_BLEND
+        handover = plan.eq_plan
+        assert normal.low_in is not None
+        assert handover.low_in is not None
+        assert normal.low_in.gain_at(4.0) < -20
+        assert handover.low_in.steps[-1] == pytest.approx((4.0, 0.0))
+        assert handover.low_in.gain_at(0.0) == normal.low_in.gain_at(0.0)
+        assert replace(handover, low_in=normal.low_in) == normal
+
+    def test_move_before_swap_by_a_beat_and_keep_ramp_width(self) -> None:
+        """Move the existing eight-second release, keeping its initial hold separate."""
+        ctx = _ctx(*_bands_pair(0.45, 0.45))
+        candidate = _first_fitting_candidate(ctx, CandidateFactory(ctx, LOGGER))
+        early = replace(ctx, kick_out=((0.0, 36.5), (43.0, 45.0)))
+        eq = PlanAssembler(early, LOGGER).finalize(candidate).eq_plan
+        assert eq.swap_at == 10.0
+        assert eq.low_in is not None
+        assert eq.low_in.steps[1][0] == 1.5
+        assert eq.low_in.steps[-1][0] == 9.5
+
+    @pytest.mark.parametrize(
+        ("outgoing", "incoming"),
+        [
+            (((0.0, 31.0),), None),
+            (((0.0, 31.0),), ((0.0, 5.0), (7.0, 12.0))),
+            (((0.0, 31.0), (36.0, 42.0)), ((0.0, 12.0),)),
+            (((0.0, 27.5),), ((0.0, 12.0),)),
+            (((0.0, 36.6),), ((0.0, 12.0),)),
+        ],
+    )
+    def test_preserve_swap_without_a_clear_handover(
+        self,
+        outgoing: tuple[tuple[float, float], ...],
+        incoming: tuple[tuple[float, float], ...] | None,
+    ) -> None:
+        """Require room for the ramp and continuous support until the planned swap."""
+        ctx = _ctx(*_bands_pair(0.45, 0.45))
+        candidate = _first_fitting_candidate(ctx, CandidateFactory(ctx, LOGGER))
+        normal = PlanAssembler(ctx, LOGGER).finalize(candidate)
+        partial = replace(ctx, kick_out=outgoing, kick_in=incoming)
+        assert PlanAssembler(partial, LOGGER).finalize(candidate).eq_plan == normal.eq_plan
+
+
 class TestFinalizeCarriesMetrics:
     """The finalized plan exposes the winning candidate's metrics, not defaults."""
 

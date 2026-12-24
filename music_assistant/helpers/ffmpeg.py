@@ -16,11 +16,15 @@ from typing import TYPE_CHECKING, Final, NoReturn
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
-from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
+from music_assistant_models.helpers import set_global_cache_values
 
-from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
+from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
+    MASS_USER_AGENT,
+    VERBOSE_LOG_LEVEL,
+)
 
-from .dsp import ComplexFilter, ComplexFilterInput
+from .dsp import ComplexFilter, ComplexFilterInput, get_resampler_filter
 from .json import json_loads
 from .process import AsyncProcess, check_output
 from .util import close_async_generator
@@ -30,7 +34,6 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger("ffmpeg")
 MINIMAL_FFMPEG_VERSION = 8
-CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
 # Maximum seconds to spend detecting the format of a source before it is decoded.
@@ -57,13 +60,23 @@ _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
 # so every input we open has to bring its own copy.
-_INPUT_READ_ARGS: Final[list[str]] = [
-    "-protocol_whitelist",
-    "file,hls,http,https,tcp,tls,crypto,pipe,data,fd,rtp,udp,concat",
+_STREAM_PROTOCOLS: Final = "hls,http,https,tcp,tls,crypto,data,rtp,udp"
+_PROBE_ARGS: Final[list[str]] = [
     "-probesize",
     "8096",
     "-analyzeduration",
     "500000",  # 0.5 seconds should be enough to detect the format
+]
+_INPUT_READ_ARGS: Final[list[str]] = [
+    "-protocol_whitelist",
+    f"{_STREAM_PROTOCOLS},file,pipe,fd",
+    *_PROBE_ARGS,
+]
+# URL inputs and their playlist entries must not open local files or descriptors.
+_URL_INPUT_READ_ARGS: Final[list[str]] = [
+    "-protocol_whitelist",
+    _STREAM_PROTOCOLS,
+    *_PROBE_ARGS,
 ]
 
 # Regex patterns to extract audio format details from ffmpeg's stderr output.
@@ -77,6 +90,7 @@ _FFMPEG_BIT_RATE_RE: Final = re.compile(r"(\d+) kb/s")
 _FFMPEG_EXPLICIT_BIT_DEPTH_RE: Final = re.compile(r"\((\d+) bit\)")
 _FFMPEG_SAMPLE_FMT_RE: Final = re.compile(r"\b(u8p?|s16p?|s24p?|s32p?|fltp?|dblp?)\b")
 _FFMPEG_DURATION_RE: Final = re.compile(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)")
+_URL_SCHEME_RE: Final = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 
 # Mapping from ffmpeg sample format token to bit depth.
 # Note: planar variants (suffix 'p') describe memory layout only.
@@ -149,6 +163,8 @@ class FFMpeg(AsyncProcess):
         self._log_line_handler = log_line_handler
         self.concat_error = False  # switch to True if concat demuxer fails on MultiPartFiles
         self._uses_concat_demuxer = "concat" in (extra_input_args or [])
+        # a looping input reports the length of one pass, not the length of the stream
+        self._loops_input = "-stream_loop" in (extra_input_args or [])
         # Audio format details for the input and output stream as detected from ffmpeg's
         # own stderr probe output. input_stream_info is also mirrored onto self.input_format
         # so callers that share the AudioFormat (e.g. streamdetails) pick up the corrected
@@ -156,7 +172,7 @@ class FFMpeg(AsyncProcess):
         self.input_stream_info: FFMpegStreamInfo | None = None
         self.output_stream_info: FFMpegStreamInfo | None = None
         # Source duration in seconds as detected from the ffmpeg input log line,
-        # or None if not yet parsed / not reported (e.g. live radio streams).
+        # or None if not yet parsed / not reported (e.g. live radio streams) or the input loops.
         self.parsed_duration: float | None = None
         # ffmpeg only guessed the duration from the bitrate, as it does without a header
         self.duration_estimated = False
@@ -279,9 +295,9 @@ class FFMpeg(AsyncProcess):
 
             # Source duration is reported separately from the stream info. Useful when
             # the provider didn't supply one (some podcast feeds report total_time=0).
-            if "Estimating duration from bitrate" in line:
+            if "Estimating duration from bitrate" in line and not self._loops_input:
                 self.duration_estimated = True
-            if self.parsed_duration is None:
+            if self.parsed_duration is None and not self._loops_input:
                 duration = parse_ffmpeg_duration(line)
                 if duration is not None:
                     self.parsed_duration = duration
@@ -465,7 +481,7 @@ async def probe_audio_stream(
         "-hide_banner",
         "-loglevel",
         "error",
-        *_INPUT_READ_ARGS,
+        *_input_read_args(input_path),
         *extra_input_args,
         *tls_verify_args(input_path, verify_ssl),
         *user_agent_args(input_path, extra_input_args),
@@ -668,10 +684,7 @@ def get_ffmpeg_resample_filter(
         input_format.bit_depth > 16 and output_format.bit_depth == 16
     ):
         return None
-    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
-        resample_filter = "aresample=resampler=soxr:precision=30"
-    else:
-        resample_filter = "aresample=resampler=swr"
+    resample_filter = get_resampler_filter()
     if input_format.sample_rate != output_format.sample_rate:
         resample_filter += f":osr={output_format.sample_rate}"
     if output_format.bit_depth == 16 and input_format.bit_depth > 16:
@@ -707,7 +720,7 @@ def get_ffmpeg_args(  # noqa: PLR0915
     ]
     # collect args for the main input, mirroring how _build_filtergraph_args opens the
     # extra inputs: the read args lead the group so the caller can still override them
-    input_args = [*_INPUT_READ_ARGS, *extra_input_args]
+    input_args = [*_input_read_args(input_path), *extra_input_args]
     input_args += tls_verify_args(input_path, verify_ssl)
     input_args += user_agent_args(input_path, extra_input_args)
     if "-f" not in extra_input_args:
@@ -993,11 +1006,12 @@ def _get_channel_conform_filter(input_channels: int, output_channels: int) -> st
     if input_channels > 2 and output_channels <= 2:
         # a single channel output needs this fold too, otherwise a mono/left/right pan
         # would only see the front channels and silently drop the center and surround.
-        # aformat leaves the rematrix to ffmpeg, which picks the correct coefficients
-        # for whatever layout the input turns out to have (and, for an integer output,
-        # scales them to stay clip-safe). A fixed pan expression, naming channels that
-        # a given layout may not even have, can do neither.
-        return "aformat=channel_layouts=stereo"
+        # The rematrix is left to ffmpeg, which picks the correct coefficients for
+        # whatever layout the input turns out to have. A fixed pan expression, naming
+        # channels that a given layout may not even have, cannot. On its own ffmpeg
+        # scales that mix to stay clip-safe only for an integer output, so
+        # rematrix_maxval=1 asks for it and every output format gets the same level.
+        return "aresample=ochl=stereo:rematrix_maxval=1"
     if input_channels == 1 and output_channels > 1:
         # duplicate rather than leaving the widening to ffmpeg, whose rematrix
         # spreads the source at 1/sqrt(2) per channel and so costs 3 dB
@@ -1123,7 +1137,12 @@ def _build_filtergraph_args(
         flush_pending()
         source_labels: list[str] = []
         for extra_input in item.inputs:
-            input_args += [*_INPUT_READ_ARGS, *extra_input.input_args, "-i", extra_input.path]
+            input_args += [
+                *_input_read_args(extra_input.path),
+                *extra_input.input_args,
+                "-i",
+                extra_input.path,
+            ]
             source = f"{next_input}:a"
             next_input += 1
             if extra_input.filters:
@@ -1209,6 +1228,11 @@ def _mask_log_word(match: re.Match[str]) -> str:
     if word[0] in "'\"":
         return f"{word[0]}{_mask_source(word[1:-1])}{word[0]}"
     return _mask_source(word)
+
+
+def _input_read_args(input_path: str) -> list[str]:
+    """Return the read args ffmpeg opens the given input with."""
+    return _URL_INPUT_READ_ARGS if _URL_SCHEME_RE.match(input_path) else _INPUT_READ_ARGS
 
 
 def _sets_user_agent(input_args: Sequence[str]) -> bool:

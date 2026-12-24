@@ -273,7 +273,7 @@ class MusicDatabaseSetupMixin:
         # create indexes and triggers if needed
         await self.__create_database_indexes()
         await self.__create_database_triggers()
-        if prev_version == 0:
+        if prev_version == 0 and not self.mass.music.use_genre_tags_as_is:
             # fresh install - populate default genres
             await self.genres.restore_default_genres()
         # compact db - skip the full rebuild unless a meaningful share is reclaimable

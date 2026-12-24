@@ -101,6 +101,7 @@ async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) ->
         "statistics/decade_distribution": ("period", "limit", "timezone", "users", "all_users"),
         "statistics/play_history": ("limit", "media_types", "played_after_timestamp", "offset"),
         "statistics/play_count": ("item_id", "provider", "media_type", "users", "all_users"),
+        "statistics/seasonal_wrap": ("timezone",),
     }
     commands = {
         command: handler

@@ -121,6 +121,14 @@ LIVE_SOURCE_CANCEL_TIMEOUT_SECONDS = 5.0
 # candidate query runs; filled in batches of this size.
 _CANDIDATE_TRACKS_TABLE = "candidate_tracks"
 _CANDIDATE_KEYS_BATCH_SIZE = 5000
+# Candidate query filter: the loudness provider does not measure a track with a loudness value
+# from its source, so that track never needs a measurement. {domain} is the AA domain to check.
+_SKIP_PROVIDER_LOUDNESS_FILTER = (
+    "NOT ({domain} = :loudness_domain AND EXISTS ("
+    f"SELECT 1 FROM {AA_TABLE_ANALYSIS} pl "
+    "WHERE pl.item_id = pm.provider_item_id AND pl.provider = pm.provider_instance "
+    "AND pl.aa_provider_domain = :provider_loudness_domain AND pl.media_type = :media_type))"
+)
 # Item ids per audio-metadata lookup query, well below SQLite's bound-variable limit.
 _AUDIO_METADATA_BATCH_SIZE = 500
 # Items a provider or media type estimate of the loudness needs in its sample.
@@ -1785,6 +1793,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             streamdetails.audio_format,
             content_type=ContentType.from_bit_depth(source_bit_depth),
             bit_depth=pcm_container_bit_depth(source_bit_depth),
+            # a surround file is measured on the same stereo mix as during its playback
+            channels=min(streamdetails.audio_format.channels, 2),
         )
 
         accepted = await self._start_analysis_on_providers(
@@ -1836,9 +1846,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         that domain, when its stored row predates the provider's current analysis_version (a
         NULL stored version, from pre-versioning rows, is also treated as stale), and when no
         blocking failure row exists (a failure at the current-or-newer analysis_version whose
-        retry is NULL or still in the future). The version check mirrors the per-track gate in
-        AudioAnalysisProvider.start_analysis so a provider bumping its analysis_version triggers
-        a background re-scan.
+        retry is NULL or still in the future). A track with loudness from its source is no
+        loudness_analysis candidate, as that provider does not measure it. The version check
+        mirrors the per-track gate in AudioAnalysisProvider.start_analysis so a provider bumping
+        its analysis_version triggers a background re-scan.
 
         :param aa_provider_versions: Mapping of AA provider domain to the provider's current
             analysis_version.
@@ -1865,6 +1876,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         params: dict[str, Any] = {
             "media_type": MediaType.TRACK.value,
             "now": int(utc_timestamp()),
+            "loudness_domain": LOUDNESS_ANALYSIS_DOMAIN,
+            "provider_loudness_domain": PROVIDER_LOUDNESS_DOMAIN,
             **{f"aa_{i}": d for i, d in enumerate(aa_domains)},
             **{f"ver_{i}": aa_provider_versions[d] for i, d in enumerate(aa_domains)},
         }
@@ -1895,6 +1908,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             f"      AND f.analysis_version >= possible.current_version "
             f"      AND (f.next_retry IS NULL OR f.next_retry > :now)"
             f"  ) "
+            f"  AND {_SKIP_PROVIDER_LOUDNESS_FILTER.format(domain='possible.aa_provider_domain')} "
             f"GROUP BY pm.provider_item_id, pm.provider_instance "
             f"ORDER BY pm.unknown_artist DESC, pm.provider_item_id, pm.provider_instance"
         )
@@ -1938,7 +1952,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             f"      AND f.media_type = :media_type "
             f"      AND f.analysis_version >= :current_version "
             f"      AND (f.next_retry IS NULL OR f.next_retry > :now)"
-            f"  )"
+            f"  ) "
+            f"  AND {_SKIP_PROVIDER_LOUDNESS_FILTER.format(domain=':aa_domain')}"
         )
         async with self._filesystem_track_keys(filesystem_domains):
             return await self.database.get_count_from_query(
@@ -1948,6 +1963,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     "aa_domain": aa_domain,
                     "current_version": current_version,
                     "now": int(utc_timestamp()),
+                    "loudness_domain": LOUDNESS_ANALYSIS_DOMAIN,
+                    "provider_loudness_domain": PROVIDER_LOUDNESS_DOMAIN,
                 },
             )
 

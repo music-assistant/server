@@ -85,10 +85,12 @@ from music_assistant.controllers.music.constants import (
     CACHE_CATEGORY_SEARCH_RESULTS,
     CONF_BOUND_ACCOUNT_ID,
     CONF_DELETED_PROVIDERS,
+    CONF_GENRE_REBUILD_DUE,
     CONF_KEEP_REMASTERS_APART,
     CONF_RESET_DB,
     CONF_TRACK_RECONCILIATION_CURSOR,
     CONF_TRACK_RECONCILIATION_RESCAN_DUE,
+    CONF_USE_GENRE_TAGS_AS_IS,
     DATABASE_CLEANUP_TASK_ID,
     DB_SCHEMA_VERSION,
     INITIAL_SYNC_DELAY,
@@ -427,6 +429,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
     # where the duplicate track walk stands; restored from config on startup
     _track_reconciliation_cursor: tuple[int, int] | None = (0, 0)
     _track_reconciliation_rescan_due: bool = False
+    # genre tags become genres as tagged, without the alias catalog
+    use_genre_tags_as_is: bool = False
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
@@ -472,14 +476,28 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 immediate_apply=True,
             ),
             ConfigEntry(
+                key=CONF_USE_GENRE_TAGS_AS_IS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                category="generic",
+                advanced=True,
+            ),
+            ConfigEntry(
                 key=CONF_RESET_DB,
                 type=ConfigEntryType.ACTION,
                 category="generic",
                 advanced=True,
                 destructive=True,
             ),
-            # the three entries below hold state kept across restarts; they are declared so a
+            # the four entries below hold state kept across restarts; they are declared so a
             # config save carries them over
+            ConfigEntry(
+                key=CONF_GENRE_REBUILD_DUE,
+                type=ConfigEntryType.BOOLEAN,
+                required=False,
+                default_value=False,
+                hidden=True,
+            ),
             ConfigEntry(
                 key=CONF_DELETED_PROVIDERS,
                 type=ConfigEntryType.STRING,
@@ -520,6 +538,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """Async initialize of module."""
         self.config = config
         set_keep_remasters_apart(bool(config.get_value(CONF_KEEP_REMASTERS_APART)))
+        self.use_genre_tags_as_is = bool(config.get_value(CONF_USE_GENRE_TAGS_AS_IS))
         # setup library database
         await self._setup_database()
 
@@ -537,6 +556,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self._register_track_reconciliation_task()
         self._register_unavailable_mapping_check_task()
         self.genres.register_scheduled_scan_task()
+        self.genres.resume_pending_rebuild()
 
     async def close(self) -> None:
         """Cleanup on exit."""
@@ -547,6 +567,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """Handle logic when the config is updated."""
         await super().update_config(config, changed_keys)
         set_keep_remasters_apart(bool(config.get_value(CONF_KEEP_REMASTERS_APART)))
+        self.use_genre_tags_as_is = bool(config.get_value(CONF_USE_GENRE_TAGS_AS_IS))
+        if f"values/{CONF_USE_GENRE_TAGS_AS_IS}" in changed_keys:
+            await self.genres.rebuild_genre_library()
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:
         """Return diagnostics info for this controller to include in diagnostics reports."""
@@ -1768,7 +1791,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return None
         return item
 
-    @api_command("music/favorites/set_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/set_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def set_item_favorite(
         self,
         item: str | MediaItemType | ItemMapping,
@@ -1853,7 +1878,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     provider.set_favorite(prov_mapping.item_id, full_item.media_type, favorite)
                 )
 
-    @api_command("music/favorites/add_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/add_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def add_item_to_favorites(
         self,
         item: str | MediaItemType | ItemMapping,
@@ -1861,7 +1888,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """Add an item to the favorites."""
         await self.set_item_favorite(item, True)
 
-    @api_command("music/favorites/remove_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/remove_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def remove_item_from_favorites(
         self,
         media_type: MediaType,
@@ -2009,7 +2038,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self._link_genres_if_unmapped(library_item)
         return library_item
 
-    @api_command("music/refresh_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command("music/refresh_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True)
     async def refresh_item(  # noqa: C901, PLR0912, PLR0915
         self,
         media_item: str | MediaItemType,

@@ -45,13 +45,13 @@ if TYPE_CHECKING:
     from .harness import FakeProtocol, Scenario
 
 
-def _watch_queue_states(scenario: Scenario, queue_id: str) -> Callable[[], list[PlaybackState]]:
+def _watch_queue_states(scenario: Scenario, player_id: str) -> Callable[[], list[PlaybackState]]:
     """
-    Record the states of a queue that clients are told from now on.
+    Record the states of the queue of a player that clients are told from now on.
 
     Return a function that returns them, each once it changed.
 
-    :param queue_id: The queue to watch.
+    :param player_id: The player whose queue to watch.
     """
     states: list[PlaybackState] = []
 
@@ -59,6 +59,7 @@ def _watch_queue_states(scenario: Scenario, queue_id: str) -> Callable[[], list[
         if not states or states[-1] != event.data.state:
             states.append(event.data.state)
 
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     unsubscribe = scenario.mass.subscribe(_record, EventType.QUEUE_UPDATED, queue_id)
 
     def _states() -> list[PlaybackState]:
@@ -409,7 +410,7 @@ async def test_play_next_on_a_paused_queue_plays_right_after_the_paused_track(
     await queues.play_media(player_id, [OTHER_TRACK_URI, THIRD_TRACK_URI], option=QueueOption.ADD)
     items = queues.items(player_id)
     # the speaker fetched the track that follows
-    queues.track_loaded_in_buffer(player_id, items[1].queue_item_id)
+    queues.track_loaded_in_buffer(queues.queue_id_for(player_id), items[1].queue_item_id)
     await scenario.advance(PLAYED_SECONDS)
     await _pause_by_stop(scenario, speaker, player_id)
 

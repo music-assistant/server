@@ -194,7 +194,7 @@ jobs:
 
     steps:
       # git must be present before checkout, or it degrades to a REST tarball download;
-      # build-essential is needed to build aiolibdatachannel from its git source;
+      # build-essential is needed to build yappi from source;
       # curl, gpg and gpg-agent are needed by the codecov action
       - name: Install build tools
         run: apt-get update && apt-get install -y --no-install-recommends git build-essential curl gpg gpg-agent
@@ -249,9 +249,6 @@ jobs:
           COV_PATHS: ${{ needs.changes.outputs.cov_paths }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
-          # aiolibdatachannel's _native.so doesn't link libstdc++ itself; the production
-          # image resolves it via its jemalloc LD_PRELOAD, here we preload it directly
-          LD_PRELOAD: libstdc++.so.6
         run: |
           if [ "$MODE" = "partial" ]; then
             targets="$TEST_PATHS"

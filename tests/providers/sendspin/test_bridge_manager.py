@@ -14,6 +14,7 @@ from music_assistant.providers.sendspin.bridge_manager import (
     SendspinBridgeManagerBase,
     evaluate_bridge_of,
 )
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.common import use_real_bridge_holders
 
 BASE_ID = "base_1"
@@ -283,6 +284,22 @@ async def test_evaluating_a_protocol_that_is_not_attached_does_nothing() -> None
     await evaluate_bridge_of(env.mass, "unknown")
 
     assert env.manager.get_bridge(BASE_ID) is None
+
+
+@pytest.mark.parametrize("underlying_id", [BASE_ID, "gone", None])
+async def test_a_sendspin_output_rejoins_a_group_its_bridge_returns_to(
+    underlying_id: str | None,
+) -> None:
+    """The return of a bridge counts as that of the Sendspin output that rides on it."""
+    env = _Environment()
+    output = MagicMock(spec=SendspinPlayer, mass=env.mass, underlying_protocol_id=underlying_id)
+    assert not SendspinPlayer.rejoins_group(output, "group_player")
+
+    with patch.object(env.manager, "returns_to_group", return_value=True) as returns:
+        assert SendspinPlayer.rejoins_group(output, "group_player") is (underlying_id == BASE_ID)
+
+    if underlying_id == BASE_ID:
+        returns.assert_called_once_with(BASE_ID, "group_player")
 
 
 async def test_policy_denial_removes_the_bridge_and_its_client() -> None:

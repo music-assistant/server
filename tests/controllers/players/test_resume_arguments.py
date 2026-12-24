@@ -15,7 +15,7 @@ from music_assistant_models.enums import MediaType
 
 from music_assistant.controllers.players import PlayerController
 from music_assistant.models.player import PlayerMedia
-from tests.common import use_queue_id_binding
+from tests.common import bind_queue_id, use_queue_id_binding
 
 PLAYER_ID = "player_1"
 SOURCE_URI = "spotify_connect--abc://audio_source/main"
@@ -38,7 +38,7 @@ def _controller() -> tuple[Any, str]:
     player.synced_to = None
     player.active_group = None
     controller._players[PLAYER_ID] = player
-    queue_id = queues.queue_id_for(PLAYER_ID)
+    queue_id = bind_queue_id(queues, PLAYER_ID)
     queues.get = MagicMock(
         side_effect=lambda id_: MagicMock(queue_id=id_) if id_ == queue_id else None
     )

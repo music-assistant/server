@@ -44,6 +44,32 @@ PROVIDER_MAPPING_JOIN = f"""
         )
     )
 """
+# A played pair counts as its library item when it is one or maps to one, else as the
+# played item; use with PLAYED_ITEM_MAPPING_JOIN.
+PLAYED_ITEM_KEY_COLUMNS = """
+    CASE
+        WHEN played_pairs.provider = 'library' THEN played_pairs.item_id
+        WHEN provider_mappings.item_id IS NOT NULL
+            THEN CAST(provider_mappings.item_id AS TEXT)
+        ELSE played_pairs.item_id
+    END AS item_id,
+    CASE
+        WHEN played_pairs.provider = 'library'
+            OR provider_mappings.item_id IS NOT NULL THEN 'library'
+        ELSE played_pairs.provider
+    END AS provider
+"""
+PLAYED_ITEM_MAPPING_JOIN = f"""
+    LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS provider_mappings
+        ON {
+    PROVIDER_MAPPING_JOIN.format(
+        mapping="provider_mappings",
+        media_type="played_pairs.media_type",
+        item_id="played_pairs.item_id",
+        provider="played_pairs.provider",
+    )
+}
+"""
 TRACK_HISTORY_CTE = f"""
     played_pairs AS (
         SELECT provider, item_id, media_type, COUNT(*) AS play_count
@@ -51,6 +77,7 @@ TRACK_HISTORY_CTE = f"""
         WHERE userid IN :user_ids
             AND media_type = :media_type
             AND timestamp >= :cutoff_timestamp
+            AND timestamp < :end_timestamp
         GROUP BY provider, item_id, media_type
     ), history_tracks AS (
         SELECT provider_mappings.item_id AS track_id,
@@ -92,12 +119,19 @@ TRACK_ALBUMS_CTE = f"""
 # Aliases with different display metadata still represent one artist credit per play.
 TRACK_ARTISTS_CTE = f"""
     played_groups AS (
-        SELECT provider, item_id, media_type, artists, COUNT(*) AS play_count
+        SELECT
+            provider,
+            item_id,
+            media_type,
+            artists,
+            COUNT(*) AS play_count,
+            MIN(timestamp) AS first_played
         FROM {DB_TABLE_PLAY_HISTORY}
         WHERE artists IS NOT NULL
             AND media_type = '{MediaType.TRACK.value}'
             AND userid IN :user_ids
             AND timestamp >= :cutoff_timestamp
+            AND timestamp < :end_timestamp
         GROUP BY provider, item_id, media_type, artists
     ), normalized_artist_credits AS (
         SELECT
@@ -105,6 +139,7 @@ TRACK_ARTISTS_CTE = f"""
             played_groups.item_id AS played_item_id,
             played_groups.artists AS played_artists,
             played_groups.play_count,
+            played_groups.first_played,
             CASE
                 WHEN played_groups.provider = 'library'
                     THEN CAST(played_groups.item_id AS INTEGER)
@@ -123,7 +158,8 @@ TRACK_ARTISTS_CTE = f"""
                 ELSE json_extract(artist_data.value, '$.provider')
             END AS provider,
             json_extract(artist_data.value, '$.name') AS name,
-            json_extract(artist_data.value, '$.image') AS image
+            json_extract(artist_data.value, '$.image') AS image,
+            artist_data.key AS credit_index
         FROM played_groups
         CROSS JOIN json_each(played_groups.artists) AS artist_data
         LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS track_mappings
@@ -150,6 +186,7 @@ TRACK_ARTISTS_CTE = f"""
             item_id,
             provider,
             MAX(play_count) AS play_count,
+            MIN(first_played) AS first_played,
             MAX(name) AS name,
             MAX(image) AS image
         FROM normalized_artist_credits

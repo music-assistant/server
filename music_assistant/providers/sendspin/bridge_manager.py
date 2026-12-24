@@ -228,6 +228,22 @@ def store_static_delay(
     return True
 
 
+def bridge_returns_to_group(mass: MusicAssistant, protocol_id: str, group_id: str) -> bool:
+    """
+    Return whether the Sendspin bridge on a protocol brings itself back to a group player.
+
+    :param mass: The Music Assistant instance.
+    :param protocol_id: Id of the protocol the bridge rides on.
+    :param group_id: Id of the group player.
+    """
+    if (protocol := mass.players.get_protocol(protocol_id)) is None:
+        return False
+    manager = getattr(protocol.provider, "bridge_manager", None)
+    return isinstance(manager, SendspinBridgeManagerBase) and manager.returns_to_group(
+        protocol_id, group_id
+    )
+
+
 async def evaluate_bridge_of(mass: MusicAssistant, protocol_id: str) -> None:
     """
     Bring the Sendspin bridges of the player of a protocol in line with what is wanted.
@@ -420,6 +436,15 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
         :param protocol_id: The id of the bridged protocol.
         """
         return self._bridges.get(protocol_id)
+
+    def returns_to_group(self, protocol_id: str, group_id: str) -> bool:
+        """
+        Return whether the bridge of a protocol brings itself back to a group player.
+
+        :param protocol_id: The id of the bridged protocol.
+        :param group_id: Id of the group player.
+        """
+        return False
 
     def bridge_client_id(self, protocol: PlayerProtocol) -> str | None:
         """

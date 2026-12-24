@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 import types
 from datetime import UTC, datetime
@@ -18,6 +19,24 @@ SCRIPT_PATH = (
     / "generate-release-notes"
     / "generate_notes.py"
 )
+
+FEATURES = "🚀 Features and enhancements"
+BUGFIXES = "🐛 Bugfixes"
+OTHER = "Other Changes"
+MAINTENANCE = "🧰 Maintenance and dependency bumps"
+CONFIG = {
+    "categories": [
+        {"title": FEATURES, "labels": ["enhancement", "new-feature"]},
+        {"title": BUGFIXES, "labels": ["bugfix"]},
+        {
+            "title": MAINTENANCE,
+            "labels": ["maintenance"],
+            "after-other": True,
+            "collapse-after": 3,
+        },
+    ],
+}
+MERGED_AT = datetime(2026, 12, 1, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -126,6 +145,46 @@ class FakeRepo:
             if commit.sha == sha:
                 return commit
         raise KeyError(sha)
+
+
+class FakeGithub:
+    """Mimics the PyGithub calls that look up the labels of the frontend PRs."""
+
+    def __init__(self, labels: dict[int, tuple[str, ...]], error: Exception | None = None) -> None:
+        """Initialize fake client with the labels of the frontend PRs by their number."""
+        self.labels = labels
+        self.error = error
+
+    def get_repo(self, name: str) -> FakeGithub:
+        """Return the fake frontend repository."""
+        assert name == "music-assistant/frontend"
+        return self
+
+    def get_issues(self, state: str, labels: list[str]) -> list[types.SimpleNamespace]:
+        """Return the closed issues and PRs that have all of the given labels."""
+        assert state == "closed"
+        if self.error:
+            raise self.error
+        return [
+            types.SimpleNamespace(
+                number=number, labels=[types.SimpleNamespace(name=name) for name in names]
+            )
+            for number, names in self.labels.items()
+            if set(labels) <= set(names)
+        ]
+
+
+def _frontend_line(number: int, title: str = "Improve the frontend") -> str:
+    """Return a change the way the frontend's own release notes list it."""
+    url = f"https://github.com/music-assistant/frontend/pull/{number}"
+    return f"- {title} (by @someone in [#{number}]({url}))"
+
+
+def _frontend_bump(number: int, sections: dict[str, list[str]]) -> FakePR:
+    """Return a frontend bump PR that lists the given lines by section title."""
+    body = "\n\n".join(f"## {title}\n\n" + "\n".join(lines) for title, lines in sections.items())
+    title = f"⬆️ Update music-assistant-frontend to 2.17.{number}"
+    return FakePR(number, MERGED_AT, title, labels=("dependencies",), body=body)
 
 
 def test_linear_release_filters_prs_merged_before_previous_tag(
@@ -365,11 +424,10 @@ def test_categorize_prs_excludes_title_prefixes(generate_notes: types.ModuleType
     assert [pr.number for pr in uncategorized] == [5]
 
 
-def test_extract_frontend_changes_skips_lokalise_bullets(
-    generate_notes: types.ModuleType,
-) -> None:
-    """Lokalise translation-sync bullets in frontend PR bodies are skipped."""
+def test_extract_frontend_changes_skips_noise(generate_notes: types.ModuleType) -> None:
+    """Translation syncs and dependency bumps in frontend PR bodies are skipped."""
     merged_at = datetime(2026, 6, 1, tzinfo=UTC)
+    dependabot = "@[dependabot[bot]](https://github.com/apps/dependabot)"
     prs = [
         FakePR(
             1,
@@ -380,11 +438,191 @@ def test_extract_frontend_changes_skips_lokalise_bullets(
                 "- Fix the player card layout (by @someone in #100)\n"
                 "- Lokalise translations update (by @github-actions[bot] in #101)\n"
                 "- Lokalise: Translations update (by @marcelveldt in #102)\n"
+                f"- Bump @types/node from 24.1.0 to 24.2.0 (by {dependabot} in #103)\n"
+                "- Drop the @vueuse/core wrapper (by @someone-else in #104)\n"
             ),
         ),
     ]
 
-    changes, contributors = generate_notes.extract_frontend_changes(prs)
+    changes, contributors = generate_notes.extract_frontend_changes(prs, CONFIG)
 
-    assert changes == ["- Fix the player card layout (by @someone in #100)"]
-    assert contributors == {"someone"}
+    assert [change.line for change in changes[OTHER]] == [
+        "- Fix the player card layout (by @someone in #100)",
+        "- Drop the @vueuse/core wrapper (by @someone-else in #104)",
+    ]
+    assert contributors == {"someone", "someone-else"}
+
+
+def test_extract_frontend_changes_takes_every_change_once(
+    generate_notes: types.ModuleType,
+) -> None:
+    """Every bump PR adds all its changes, except those an earlier one already listed."""
+    first = [_frontend_line(number) for number in range(1, 31)]
+    second = [_frontend_line(number) for number in range(31, 61)]
+    prs = [
+        _frontend_bump(1000, {FEATURES: first}),
+        _frontend_bump(1001, {FEATURES: first + second, MAINTENANCE: [_frontend_line(61)]}),
+        _frontend_bump(1002, {BUGFIXES: [_frontend_line(62, "Fix #5 in the player bar")]}),
+    ]
+
+    changes, _ = generate_notes.extract_frontend_changes(prs, CONFIG)
+
+    assert {title: [change.number for change in found] for title, found in changes.items()} == {
+        FEATURES: list(range(1, 61)),
+        MAINTENANCE: [61],
+        BUGFIXES: [62],
+    }
+
+
+def test_noteworthy_changes_come_first(
+    generate_notes: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Noteworthy changes lead their section, followed by the new features."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "music-assistant/server")
+    prs = [
+        FakePR(1, MERGED_AT, "Enhancement", labels=("enhancement",)),
+        FakePR(2, MERGED_AT, "New feature", labels=("new-feature",)),
+        FakePR(3, MERGED_AT, "Noteworthy", labels=("enhancement", "noteworthy-change")),
+        FakePR(4, MERGED_AT, "Unlabelled"),
+        FakePR(5, MERGED_AT, "Noteworthy unlabelled", labels=("noteworthy-change",)),
+        _frontend_bump(
+            6,
+            {
+                FEATURES: [_frontend_line(11), _frontend_line(12)],
+                BUGFIXES: [_frontend_line(13), _frontend_line(14)],
+            },
+        ),
+    ]
+    github = FakeGithub(
+        {12: ("new-feature",), 14: ("bugfix", "noteworthy-change"), 99: ("noteworthy-change",)}
+    )
+
+    categories, uncategorized = generate_notes.categorize_prs(prs[:-1], CONFIG)
+    frontend_changes, _ = generate_notes.extract_frontend_changes(prs, CONFIG)
+    generate_notes.prioritize_frontend_changes(github, frontend_changes)
+    notes = generate_notes.generate_release_notes(
+        CONFIG, categories, uncategorized, [], "2.11.0", frontend_changes
+    )
+
+    listed = [
+        line if line.startswith("#") else int(re.findall(r"#(\d+)", line)[0])
+        for line in notes.splitlines()
+        if line.startswith(("### ", "- "))
+    ]
+    assert listed == [
+        f"### {FEATURES}",
+        *(3, 2, 1),
+        "### 🎨 Frontend Changes",
+        *(14, 12, 11, 13),
+        f"### {OTHER}",
+        *(5, 4),
+    ]
+
+
+def test_frontend_changes_stay_without_their_labels(generate_notes: types.ModuleType) -> None:
+    """A failing label lookup leaves the frontend changes in their own order."""
+    changes, _ = generate_notes.extract_frontend_changes(
+        [_frontend_bump(1, {FEATURES: [_frontend_line(11), _frontend_line(12)]})], CONFIG
+    )
+    github = FakeGithub({12: ("new-feature",)}, error=generate_notes.GithubException())
+
+    generate_notes.prioritize_frontend_changes(github, changes)
+
+    assert [change.number for change in changes[FEATURES]] == [11, 12]
+
+
+def test_header_links_to_all_commits(
+    generate_notes: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The notes link to the comparison with the previous release."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "music-assistant/server")
+
+    notes = generate_notes.generate_release_notes(CONFIG, {}, [], [], "2.11.0", version="2.11.1")
+
+    assert (
+        "_Changes since [2.11.0](https://github.com/music-assistant/server/releases/tag/2.11.0)"
+        " · [See all commits]"
+        "(https://github.com/music-assistant/server/compare/2.11.0...2.11.1)_"
+    ) in notes.splitlines()
+
+
+def test_big_release_keeps_the_most_important_changes(
+    generate_notes: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release the size of 2.11.0 fits, and loses its least important changes."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "music-assistant/server")
+    title = "Describe in a few words what this change means for a user"
+    noteworthy = "noteworthy-change"
+    # The noteworthy changes come last, where they would be the first to go
+    prs = [
+        *(FakePR(n, MERGED_AT, title, labels=("enhancement",)) for n in range(1000, 1519)),
+        *(FakePR(n, MERGED_AT, title, labels=("bugfix",)) for n in range(2000, 2497)),
+        *(FakePR(n, MERGED_AT, title, labels=("maintenance",)) for n in range(3000, 3835)),
+        FakePR(2999, MERGED_AT, title, labels=("bugfix", noteworthy)),
+        FakePR(3999, MERGED_AT, title, labels=("maintenance", noteworthy)),
+    ]
+    bump = _frontend_bump(
+        4000,
+        {
+            FEATURES: [_frontend_line(n, title) for n in range(5000, 5346)],
+            BUGFIXES: [_frontend_line(n, title) for n in range(6000, 6223)],
+            MAINTENANCE: [_frontend_line(n, title) for n in range(7000, 7217)],
+        },
+    )
+    github = FakeGithub({6222: ("bugfix", noteworthy), 7216: ("maintenance", noteworthy)})
+    categories, uncategorized = generate_notes.categorize_prs(prs, CONFIG)
+    frontend_changes, _ = generate_notes.extract_frontend_changes([bump], CONFIG)
+    generate_notes.prioritize_frontend_changes(github, frontend_changes)
+
+    def render() -> str:
+        return cast(
+            "str",
+            generate_notes.generate_release_notes(
+                CONFIG, categories, uncategorized, [], "2.10.16", frontend_changes, None, "2.11.0"
+            ),
+        )
+
+    assert len(render()) > generate_notes.MAX_BODY_CHARS
+    notes = generate_notes.shrink_notes_to_limit(
+        render, CONFIG, categories, uncategorized, "2.10.16", "2.11.0", frontend_changes
+    )
+
+    # The limit is used in full, give or take the last dropped line
+    limit = generate_notes.MAX_BODY_CHARS
+    assert limit - 200 < len(notes) <= limit
+    for number in (2999, 3999):
+        assert f"#{number})" in notes
+    for number in (6222, 7216):
+        assert f"[#{number}]" in notes
+    assert len(categories[MAINTENANCE]) == len(frontend_changes[MAINTENANCE]) == 1
+    assert len(categories[FEATURES]) == 519
+    assert len(frontend_changes[FEATURES]) == 346
+    # Both repos lose the same share of their bugfixes
+    server_share = len(categories[BUGFIXES]) / 498
+    frontend_share = len(frontend_changes[BUGFIXES]) / 223
+    assert 0 < server_share < 1
+    assert server_share == pytest.approx(frontend_share, abs=0.01)
+
+
+def test_enhancements_are_dropped_before_new_features(generate_notes: types.ModuleType) -> None:
+    """The drop order runs from maintenance up to new features, then the noteworthy changes."""
+    prs = [
+        *(FakePR(number, MERGED_AT, labels=("new-feature",)) for number in (1, 2, 3)),
+        FakePR(4, MERGED_AT, labels=("enhancement",)),
+        FakePR(5, MERGED_AT, labels=("bugfix",)),
+        FakePR(6, MERGED_AT),
+        FakePR(7, MERGED_AT, labels=("maintenance",)),
+        FakePR(8, MERGED_AT, labels=("maintenance", "noteworthy-change")),
+    ]
+    bump = _frontend_bump(9, {FEATURES: [_frontend_line(number) for number in (11, 12, 13, 14)]})
+    categories, uncategorized = generate_notes.categorize_prs(prs, CONFIG)
+    frontend_changes, _ = generate_notes.extract_frontend_changes([bump], CONFIG)
+    generate_notes.prioritize_frontend_changes(FakeGithub({14: ("new-feature",)}), frontend_changes)
+
+    order = generate_notes.get_drop_order(CONFIG, categories, uncategorized, frontend_changes)
+
+    dropped = [changes.pop().number for changes in order]
+    assert dropped[:3] == [7, 6, 5]
+    assert set(dropped[3:7]) == {4, 11, 12, 13}
+    assert set(dropped[7:11]) == {1, 2, 3, 14}
+    assert dropped[11:] == [8]

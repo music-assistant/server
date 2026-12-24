@@ -390,6 +390,38 @@ class TestPodcastEpisodePositions:
             ("oldest_pid", 1),
         ]
 
+    async def test_episode_numbers_win_over_release_dates(
+        self, provider: BBCSoundsProvider
+    ) -> None:
+        """Test a repeated first episode, released after the rest, is still positioned first."""
+        _mock(provider.client.content).get_podcast.return_value = Podcast(
+            id="brand_pid",
+            titles=Titles(primary="Oliver Twist"),
+            sub_items=[
+                SoundsPodcastEpisode(
+                    id=pid,
+                    pid=pid,
+                    titles=Titles(primary="Oliver Twist", tertiary=pid),
+                    episode_number=number,
+                    release={"date": released},
+                    container=Podcast(id="brand_pid", titles=Titles(primary="Oliver Twist")),
+                )
+                for pid, number, released in [
+                    ("first_pid", 1, "2015-01-16T00:00:00Z"),
+                    ("second_pid", 2, "2013-01-25T00:00:00Z"),
+                    ("third_pid", 3, "2013-02-01T00:00:00Z"),
+                ]
+            ],
+        )
+
+        episodes = [episode async for episode in provider.get_podcast_episodes("brand_pid")]
+
+        assert [(episode.item_id, episode.position) for episode in episodes] == [
+            ("first_pid", 1),
+            ("second_pid", 2),
+            ("third_pid", 3),
+        ]
+
 
 @pytest.mark.usefixtures("cache_tasks")
 class TestLookupErrors:

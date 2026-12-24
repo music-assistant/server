@@ -55,6 +55,7 @@ def _create_provider(
     provider._sync_tracks = sync_tracks
     provider._sync_playlists = sync_playlists
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.mass = MagicMock()
     provider.logger = MagicMock()
 

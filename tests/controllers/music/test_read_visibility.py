@@ -852,4 +852,79 @@ async def test_visible_items_keep_a_library_item_only_on_its_own_accounts(
         library_track,
         provider_track,
     ]
-    assert visible_items(music.mass, [library_track, provider_track], MEMBER) == [provider_track]
+    (visible,) = visible_items(music.mass, [library_track, provider_track], MEMBER)
+    assert visible.uri == "spotify_mine://track/t2"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [_artist(THEIRS, "a1"), create_album(THEIRS, "al1"), create_track(THEIRS, "t1")],
+    ids=lambda item: item.media_type.value,
+)
+async def test_visible_items_address_an_item_on_the_users_own_account(
+    music: MusicController, item: Artist | Album | Track
+) -> None:
+    """An item another member's private account listed is handed out on the user's own one."""
+    next(iter(item.provider_mappings)).in_library = True
+    before = item.to_dict()
+    _add_shared_spotify(music)
+    _add_my_spotify(music)
+    assert not music.is_item_playable_for_user(item, MEMBER)
+
+    (visible,) = visible_items(music.mass, [item], MEMBER)
+
+    assert music.is_item_playable_for_user(visible, MEMBER)
+    assert visible.provider == MY_SPOTIFY
+    assert visible.uri == f"{MY_SPOTIFY}://{item.media_type.value}/{item.item_id}"
+    (mapping,) = visible.provider_mappings
+    assert (mapping.provider_instance, mapping.item_id) == (MY_SPOTIFY, item.item_id)
+    # it says nothing about the library of the user's own account
+    assert mapping.in_library is None
+    # the listing is shared by all users, so the item in it stays what it is
+    assert item.to_dict() == before
+    assert visible_items(music.mass, [item], OWNER)[0] is item
+
+
+async def test_visible_items_address_an_item_on_a_shared_account(music: MusicController) -> None:
+    """A shared account serves a user who has none of their own."""
+    track = create_track(THEIRS, "t1")
+    assert visible_items(music.mass, [track], MEMBER) == []
+    _add_shared_spotify(music)
+
+    (visible,) = visible_items(music.mass, [track], MEMBER)
+
+    assert visible.provider == SHARED_SPOTIFY
+    assert music.is_item_playable_for_user(visible, MEMBER)
+
+
+async def test_visible_items_leave_other_items_as_they_are(music: MusicController) -> None:
+    """A library item, a playlist and an item on a source of the user are handed out untouched."""
+    track = create_track(THEIRS, "t1")
+    track.provider_mappings.add(_mapping(MINE, "t1-mine"))
+    library_track = await music.tracks.add_item_to_library(track)
+    playlist = Playlist(
+        item_id="p1", provider=THEIRS, name="Mix", provider_mappings={_mapping(THEIRS, "p1")}
+    )
+    own_track = create_track(MINE, "t2")
+    _add_my_spotify(music)
+    items = [library_track, playlist, own_track]
+
+    visible = visible_items(music.mass, items, MEMBER)
+
+    assert [id(item) for item in visible] == [id(item) for item in items]
+
+
+async def test_a_nested_item_of_a_hidden_account_opens_on_the_users_own_account(
+    music: MusicController,
+) -> None:
+    """The artist of a listed track, still named on the hidden account, opens for the user."""
+    _add_my_spotify(music).get_artist = AsyncMock(
+        side_effect=lambda item_id: _artist(MY_SPOTIFY, item_id)
+    )
+    (track,) = visible_items(music.mass, [create_track(THEIRS, "t1")], MEMBER)
+
+    with _as_user(MEMBER):
+        artist = await music.artists.get(track.artists[0].item_id, track.artists[0].provider)
+
+    assert artist.provider == MY_SPOTIFY
+    assert music.is_item_playable_for_user(artist, MEMBER)

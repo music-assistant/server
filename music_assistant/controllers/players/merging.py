@@ -220,9 +220,9 @@ class PlayerMergingMixin(_PlayerControllerBase):
         """
         Move what is stored about a player to the player it is merged into.
 
-        Its protocols, its group memberships and its ids follow; its name, its values and
-        its DSP and queue settings where the kept player has none. Its own config is
-        deleted last.
+        Its protocols, its group memberships, its ids and its room correction profiles follow;
+        its name, its values and its DSP and queue settings where the kept player has none. Its
+        own config is deleted last.
 
         :param keep_id: Id of the player that stays.
         :param absorb_id: Id of the player that goes.
@@ -275,6 +275,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
         absorbed_dsp = config.get(f"{CONF_PLAYER_DSP}/{absorb_id}")
         if absorbed_dsp and not config.get(f"{CONF_PLAYER_DSP}/{keep_id}"):
             config.set(f"{CONF_PLAYER_DSP}/{keep_id}", deepcopy(absorbed_dsp))
+        self.mass.room_correction.move_player_profiles(absorb_id, keep_id)
         absorbed_queue_id = self.mass.player_queues.queue_id_for(absorb_id)
         kept_queue_id = self.mass.player_queues.queue_id_for(keep_id)
         absorbed_queue = config.get(f"{CONF_PLAYER_QUEUES}/{absorbed_queue_id}")
@@ -615,7 +616,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
 
         A player is used once it has any of:
         - a custom name, or a value the user set on it or on one of its protocols;
-        - DSP that is switched on, or settings of its queue;
+        - DSP that is switched on, a room correction profile, or settings of its queue;
         - items in its queue (restored from the saved queue, if any), or playback right now,
           which a plugin source starts without queue items;
         - a place in the member list of a group, a sync leader or members synced to it, or
@@ -641,6 +642,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
                 for key in stored.get("values") or {}
             )
             or (isinstance(dsp, dict) and dsp.get("enabled"))
+            or self.mass.room_correction.profiles.player_profiles(player_id)
             or config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is not None
             or self.mass.player_queues.items(queue_id, limit=1)
             or state.playback_state != PlaybackState.IDLE

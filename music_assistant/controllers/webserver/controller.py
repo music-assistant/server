@@ -119,7 +119,7 @@ from .helpers.login_flow import (
     set_auth_request_context,
 )
 from .provider_pages import PROVIDER_PAGE_ROUTE, ProviderPageManager
-from .remote_access import RemoteAccessManager
+from .remote_access import RESERVED_CHANNEL_LABELS, RemoteAccessManager
 from .sendspin_proxy import SendspinProxyHandler
 from .websocket_client import WebsocketClientHandler
 
@@ -627,12 +627,12 @@ class WebserverController(CoreController):
         :param handler: The request handler.
         :param method: The HTTP method to serve, or ``*`` for all methods.
         :param webrtc_channel: Name under which remote access clients may open this WebSocket
-            route, with data channel label ``ws:<name>:<unique id>``. The route then must serve
+            route with the label ``<name>`` or ``ws:<name>:<unique id>``. The route must serve
             GET on a fixed path, and the name must be unique and must not contain a colon.
         """
         if webrtc_channel is None:
             return self._server.register_dynamic_route(path, handler, method)
-        if not webrtc_channel or ":" in webrtc_channel:
+        if not webrtc_channel or ":" in webrtc_channel or webrtc_channel in RESERVED_CHANNEL_LABELS:
             msg = f"Invalid WebRTC channel name {webrtc_channel!r}"
             raise ValueError(msg)
         if method != "GET" or path.endswith("*"):
@@ -646,8 +646,8 @@ class WebserverController(CoreController):
         self._webrtc_channel_routes[webrtc_channel] = route
 
         def _remove() -> None:
-            remove_route()
-            if self._webrtc_channel_routes.get(webrtc_channel) == route:
+            if self._webrtc_channel_routes.get(webrtc_channel) is route:
+                remove_route()
                 del self._webrtc_channel_routes[webrtc_channel]
 
         return _remove
@@ -669,13 +669,15 @@ class WebserverController(CoreController):
         Return the local path of the WebSocket route a WebRTC session may open under a name.
 
         :param session_id: The WebRTC gateway session opening the channel.
-        :param name: The channel name from a ``ws:<name>:<unique id>`` data channel label.
-        :return: The path, or None when no route is registered under that name or the
-            session's API channel has not signed in.
+        :param name: The registered name, with any ``ws:`` prefix and unique ID removed.
+        :return: The path, or None when no route is registered under that name.
+        :raises InsufficientPermissions: If the route exists but the session has not signed in.
         """
         route = self._webrtc_channel_routes.get(name)
-        if route is None or self._webrtc_session_user(session_id) is None:
+        if route is None:
             return None
+        if self._webrtc_session_user(session_id) is None:
+            raise InsufficientPermissions("Sign in before opening a WebRTC route")
         return route[0]
 
     def register_websocket_client(self, client: WebsocketClientHandler) -> None:

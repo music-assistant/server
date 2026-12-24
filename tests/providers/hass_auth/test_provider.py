@@ -51,6 +51,8 @@ if TYPE_CHECKING:
 HA_URL = "http://ha.local:8123"
 INTERNAL_HA_URL = "http://192.168.1.5:8123"
 EXTERNAL_HA_URL = "https://ha.example.com"
+BASE_MA_URL = "http://192.168.1.10:8095"
+EXTERNAL_MA_URL = "https://music.example.com"
 
 
 @pytest.fixture
@@ -524,6 +526,63 @@ async def test_ha_login_for_the_remote_app_needs_a_public_home_assistant_url(
     digest = hashlib.sha256(b"ha_verifier").digest()
     assert query["code_challenge"] == [base64.urlsafe_b64encode(digest).rstrip(b"=").decode()]
     assert query["code_challenge_method"] == ["S256"]
+
+
+@pytest.mark.parametrize(
+    ("callback_base", "network_urls", "expected_ha_url"),
+    [
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL},
+            EXTERNAL_HA_URL,
+        ),
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "cloud": "https://cloud.example.com"},
+            "https://cloud.example.com",
+        ),
+        (EXTERNAL_MA_URL, {"internal": INTERNAL_HA_URL, "external": "https://ha.lan"}, HA_URL),
+        (EXTERNAL_MA_URL, None, HA_URL),
+        (BASE_MA_URL, {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL}, HA_URL),
+    ],
+    ids=[
+        "external_url",
+        "cloud_url",
+        "no_public_ha_url",
+        "home_assistant_unreachable",
+        "base_url_callback",
+    ],
+)
+async def test_ha_login_returning_to_the_external_url_opens_a_public_home_assistant_url(
+    auth_manager: AuthenticationManager,
+    provider: HomeAssistantAuthProvider,
+    callback_base: str,
+    network_urls: dict[str, str | None] | None,
+    expected_ha_url: str,
+) -> None:
+    """
+    A HA login that returns to the External URL opens Home Assistant on a public URL, if any.
+
+    Without one, and for a login that returns to the base URL, the browser opens the URL the
+    hass provider is configured with.
+
+    :param callback_base: The URL of this server the sign-in returns to.
+    :param network_urls: What Home Assistant reports as its URLs, None when not connected.
+    :param expected_ha_url: The Home Assistant URL the browser is sent to.
+    """
+    _set_hass_provider(auth_manager.mass, network_urls=network_urls)
+    redirect_uri = f"{callback_base}/auth/callback"
+    pending = auth_manager.pending_logins.start(
+        provider.instance_id, AuthTransport.DIRECT, redirect_uri, idp_code_verifier="ha_verifier"
+    )
+
+    with _webserver_urls(BASE_MA_URL, EXTERNAL_MA_URL):
+        auth_url = await provider.build_authorization_url(pending)
+
+    assert auth_url.startswith(f"{expected_ha_url}/auth/authorize?")
+    query = parse_qs(urlparse(auth_url).query)
+    assert query["client_id"] == [callback_base]
+    assert query["redirect_uri"] == [redirect_uri]
 
 
 async def test_remote_app_support_reuses_the_ha_urls_between_sign_in_listings(

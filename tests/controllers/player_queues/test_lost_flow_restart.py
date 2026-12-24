@@ -40,6 +40,7 @@ def _fake_controller() -> Any:
         PlayerQueuesController._lost_flow_stream_restartable, fake
     )
     fake._player_plays_queue = partial(PlayerQueuesController._player_plays_queue, fake)
+    fake.mass.streams.served_to_end.return_value = False
     player = fake.mass.players.get_player.return_value
     player.offline_by_power_control = False
     player.available = True
@@ -138,6 +139,7 @@ def test_restarts_stop_at_the_limit_until_the_window_passed(
         "no_player",
         "pending_step",
         "another_item",
+        "item_ended",
     ],
 )
 def test_no_restart(condition: str) -> None:
@@ -160,6 +162,10 @@ def test_no_restart(condition: str) -> None:
     elif condition == "another_item":
         # the lost stream of a single item, while the queue moved on to another item
         queue_data.queue.current_item.queue_item_id = "item-2"
+    elif condition == "item_ended":
+        # all of the item's audio went out to the player: its source ended, nothing was lost
+        ended = (QUEUE_ID, "session-1", "item-1")
+        fake.mass.streams.served_to_end.side_effect = lambda *args: args == ended
     else:
         fake.mass.players.get_player.return_value = None
 

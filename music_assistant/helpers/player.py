@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -58,6 +59,9 @@ _DEFAULT_ICON_MATCHES = (
     ("car", ("carplay",)),
 )
 
+# a position this many seconds behind where the count had got to is a count that started anew
+_POSITION_RESTART_JUMP = 5
+
 
 # asked for at every state update of a player, with the few values its device reports
 @lru_cache(maxsize=512)
@@ -109,7 +113,8 @@ def served_duration(media: PlayerMedia, stream_url: str) -> int | None:
     duration = media.duration
     if "/flow/" not in stream_url:
         duration = media.stream_duration or duration
-    return None if duration is None else round(duration)
+    # a media item without a length (an endless sound effect) carries 0
+    return round(duration) if duration else None
 
 
 def get_available_player(mass: MusicAssistant, player_id: str) -> Player | None:
@@ -232,3 +237,52 @@ class PlayerAvailabilityTracker:
             return False
         self._available.add(player_id)
         return True
+
+
+class StreamPositionCounter:
+    """
+    Count on the position in a stream while its player starts its own count anew.
+
+    A Sonos speaker starts its count at 0 again at every new title in a stream without an end.
+    The counter returns each position as reported until it is started for such a stream.
+    """
+
+    def __init__(self) -> None:
+        """Initialize the counter, stopped."""
+        # the seconds played before the player's count last started anew, None while stopped
+        self._offset: float | None = None
+        # the position last reported while the player played on, with the time it was read at
+        self._last_position: tuple[float, float] | None = None
+
+    def start(self) -> None:
+        """Count on from the start of a stream the player just loaded."""
+        self._offset, self._last_position = 0.0, None
+
+    def stop(self) -> None:
+        """Return each position as reported from now on."""
+        self._offset = None
+
+    def interrupt(self) -> None:
+        """Take note that the player does not play on, such as in a load, a pause or a stall."""
+        self._last_position = None
+
+    def count_on(self, position: float, *, is_playing: bool) -> float:
+        """
+        Return the position in the stream for the position its player reports now.
+
+        :param position: The position the player reports, in seconds.
+        :param is_playing: Whether the player reports that it plays.
+        """
+        if self._offset is None:
+            return position
+        if not is_playing:
+            self.interrupt()
+            return position + self._offset
+        now = time.time()
+        # only a jump back while the player plays on is a restart of its count
+        if (last := self._last_position) is not None:
+            counted_to = last[0] + now - last[1]
+            if position < counted_to - _POSITION_RESTART_JUMP:
+                self._offset += counted_to - position
+        self._last_position = (position, now)
+        return position + self._offset

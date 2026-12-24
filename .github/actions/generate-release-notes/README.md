@@ -48,6 +48,23 @@ The script:
 4. **Extracts contributors** excluding bots
 5. **Formats notes** using templates from config
 
+### Order and length
+
+The changes that matter most come first, and stay when a release is too big for the 125,000
+characters GitHub allows:
+
+- Changes labelled `noteworthy-change` are the first of their section. They are the last to be left
+  out, whatever section they are in.
+- New features (`new-feature`) come before the other changes of their section.
+- Notes that are too long lose maintenance first, then other changes, bugfixes, enhancements and new
+  features. The server and the frontend lose the same share. A line at the end of the notes then
+  links to the full list of commits.
+
+The frontend changes come from the text of the frontend update PRs, which holds the frontend's own
+section titles but no labels. The labels are looked up in the frontend repository when the notes are
+generated, so a label added after the merge still counts. Several update PRs can list the same
+change; it appears once.
+
 ### 3. Workflow Integration
 
 The release workflow is now incredibly simple:
@@ -103,7 +120,7 @@ template: |
 ```markdown
 ## 📦 Nightly Release
 
-_Changes since [2.7.0.dev20251022](https://github.com/music-assistant/server/releases/tag/2.7.0.dev20251022)_
+_Changes since [2.7.0.dev20251022](https://github.com/music-assistant/server/releases/tag/2.7.0.dev20251022) · [See all commits](https://github.com/music-assistant/server/compare/2.7.0.dev20251022...2.7.0.dev20251023)_
 
 ### 🚀 Features and enhancements
 

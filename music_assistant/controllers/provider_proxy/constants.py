@@ -11,7 +11,7 @@ from music_assistant.constants import CONF_CORE
 DOMAIN: Final = "provider_proxy"
 
 # the address of the hosted provider proxy; empty keeps the proxy switched off
-PROXY_BASE_URL: Final = ""
+PROXY_BASE_URL: Final = "https://proxy.music-assistant.io"
 # a developer's own proxy, which also switches the proxy on
 PROXY_URL_ENV: Final = "MASS_PROVIDER_PROXY_URL"
 

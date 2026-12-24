@@ -97,6 +97,7 @@ from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.provider_proxy import ProviderProxyController
+from music_assistant.controllers.room_correction import RoomCorrectionController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.streams import StreamsController
@@ -304,6 +305,7 @@ class MusicAssistant:
     community_catalog: CommunityCatalogController
     ai: AIController
     provider_proxy: ProviderProxyController
+    room_correction: RoomCorrectionController
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -420,6 +422,7 @@ class MusicAssistant:
             tg.create_task(setup_controller(self.community_catalog))
             tg.create_task(setup_controller(self.ai))
             tg.create_task(setup_controller(self.provider_proxy))
+            tg.create_task(setup_controller(self.room_correction))
 
         for controller_name in (
             "cache",
@@ -441,7 +444,7 @@ class MusicAssistant:
         # one-off: drop the retired local_audio provider on installs that never played
         # through it. Needs the databases, so it cannot run with the settings migrations,
         # and must precede the provider load so its tombstone never flashes a banner.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
         await cleanup_retired_local_audio(self)
         # turn the SMB and NFS music sources into Local files sources on a storage location. Runs
         # at every start and only does something when such a source exists. Needs the library
@@ -453,7 +456,7 @@ class MusicAssistant:
         # the access records that now live on the sources. Needs the users from the auth
         # database, so it cannot run with the settings migrations, and must precede the
         # provider load so no provider is served a record that is still to be written.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.10 and earlier are unsupported
         await migrate_provider_access(self)
         # one-off: store the continuous stream as playback method of the players that played one
         # for crossfade or the audio overlay. Needs the cached queues, so it cannot run with the
@@ -473,7 +476,7 @@ class MusicAssistant:
         # those never resolve, so the frontend cannot render them and the user cannot remove
         # them. Reads the provider config, so it must not wait for the providers to load.
         # Only needed for installs broken before provider removal started cleaning up.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.10 and earlier are unsupported
         await self.music.cleanup_stale_provider_shortcuts()
         # the providers schedule audio on the timeline clock, so it gets its rate first
         TimelineRateKeeper(self).start()
@@ -499,6 +502,12 @@ class MusicAssistant:
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
         self._loop_watchdog.stop()
+        # room correction puts each player's volume back, which needs the player providers
+        if (room_correction := getattr(self, "room_correction", None)) is not None:
+            try:
+                await room_correction.close()
+            except Exception:
+                LOGGER.exception("Error while closing the room_correction controller")
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates
@@ -1580,6 +1589,7 @@ class MusicAssistant:
             self.storage,
             self.community_catalog,
             self.ai,
+            self.room_correction,
         ):
             for attr_name in dir(cls):
                 if attr_name.startswith("__"):
@@ -1622,6 +1632,7 @@ class MusicAssistant:
         self.storage = StorageController(self)
         self.community_catalog = CommunityCatalogController(self)
         self.ai = AIController(self)
+        self.room_correction = RoomCorrectionController(self)
         # add manifests for core controllers
         for controller_name in CONFIGURABLE_CORE_CONTROLLERS:
             controller: CoreController = getattr(self, controller_name)

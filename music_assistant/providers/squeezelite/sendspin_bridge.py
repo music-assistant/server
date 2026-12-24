@@ -65,7 +65,7 @@ from music_assistant.providers.sendspin.helpers import (
 
 from .bridge_flac import BLOCK_FRAMES, FlacEncoder
 from .bridge_role import SLIMPROTO_BRIDGE_ROLE_ID, SlimprotoBridgeRole
-from .bridge_sync import MAX_START_JUMP_MS, START_JUMP_MS, PlayerClock, SyncLoop
+from .bridge_sync import MAX_START_JUMP_MS, START_JUMP_MS, START_TOLERANCE_MS, PlayerClock, SyncLoop
 from .player import is_bridge_tool
 
 if TYPE_CHECKING:
@@ -113,6 +113,10 @@ PREROLL_US: int = 250_000
 # the lead below and the reports the start error is taken from, about 0.6 s together, and
 # twice what the player starts later than that offset.
 LEAD_IN_US: int = 1_450_000
+# What the output device of a player can hold for its start to be corrected while it plays.
+# One that holds more was sent all of its lead-in by the time it shows where it plays. And
+# what it holds is gone from the start lead: a jump over as much leaves the player without.
+LONG_OUTPUT_US: int = LEAD_IN_US // 2
 # Silence the stream is at least kept ahead of what the player can have taken from it
 # until its start is corrected, which is all of it since the instant it was told to
 # start: a player reports what is heard, and its output holds more. What a late player
@@ -151,6 +155,12 @@ START_TIMEOUT_SECONDS: float = 10.0
 # is filled from what a buffered source delivers beyond it.
 BRIDGE_REQUIRED_LEAD_MS: int = 2000
 BRIDGE_MIN_BUFFER_MS: int = 2000
+# Both are longer by what a player starts later than this (ms), as its output device takes
+# its audio that much before it is heard. A change of less than the step (ms) is left out:
+# starts differ by tens of milliseconds, and while a live source plays a longer buffer is a
+# gap at every player of the group.
+BRIDGE_START_OFFSET_MS: int = 250
+BRIDGE_TIMING_STEP_MS: int = 100
 
 # The player is asked for its status this often (seconds) during a session. Faster while
 # its clock is not mapped yet, so the first start does not have to wait for it, and from
@@ -217,9 +227,10 @@ MAX_QUICK_FAILURES: int = 3
 # give-up took it out of. A bridge that gives up again before a stream played that much
 # since it was put back stays out, until its player is taken out of a group or put into one.
 REJOIN_ATTEMPT_DELAYS: tuple[int, ...] = (5, 30)
-# The same for the bridge of a player that connected again: it only has to wait for its
-# Sendspin protocol to be attached.
-RECONNECT_REJOIN_DELAYS: tuple[int, ...] = (1, 5, 30)
+# The same for the bridge of a player that connected again, once its Sendspin protocol is
+# attached. A WiiM throws away a stream it is sent in the first seconds after it connected,
+# and may send a pause of its own 5 seconds after it, which would pause the whole group.
+RECONNECT_REJOIN_DELAYS: tuple[int, ...] = (8, 30)
 # How long (seconds) the group of a bridge is remembered after its player disconnected.
 RECONNECT_REJOIN_WINDOW: float = 60.0
 
@@ -481,8 +492,8 @@ class BridgeSession:
             return
         self._sent.append(chunk)
         self._sent_us += chunk.duration_us
-        # the stream is never further ahead of what the player plays than its lead, and
-        # what the player can not decode of it yet
+        # the stream is never further ahead of what the output of the player took than its
+        # lead, and what the player can not decode of it yet
         lead_us = STREAM_LEAD_US + self.frames_held * 1_000_000 // self.sample_rate
         while (
             self._sent_us - self._sent[0].duration_us >= lead_us
@@ -663,10 +674,7 @@ class SendspinSqueezeliteBridge:
             self._bridge_role.limit_bit_depth(self._bit_depth_limit)
             # its default format, until Sendspin prefers another one for a session
             self._bridge_role.set_preferred_format(None)
-            self._bridge_role.set_timing(
-                required_lead_time_ms=BRIDGE_REQUIRED_LEAD_MS,
-                min_buffer_ms=BRIDGE_MIN_BUFFER_MS,
-            )
+            self._set_timing(self._bridge_role)
         self.protocol.sendspin_bridge = self
 
         self.logger.info(
@@ -719,6 +727,21 @@ class SendspinSqueezeliteBridge:
         :param group: The Sendspin group to return to.
         """
         self._schedule_rejoin(group, RECONNECT_REJOIN_DELAYS)
+
+    def returns_to_group(self, group_id: str) -> bool:
+        """
+        Return whether the bridge is to return to the Sendspin group of a group player.
+
+        :param group_id: Id of the group player.
+        """
+        if (group := self._rejoin_group) is None:
+            return False
+        return any(
+            (protocol := self.mass.players.get_protocol(client.client_id)) is not None
+            and protocol.player is not None
+            and protocol.player.active_group == group_id
+            for client in group.clients
+        )
 
     def update_name(self) -> None:
         """
@@ -1143,8 +1166,9 @@ class SendspinSqueezeliteBridge:
         # the player starts a little later than it is told to, which was learned before
         session.command_us = start_us - offset_us
         # audio that is due by the start leaves no silence to correct the start in: it
-        # goes out from the first write, and the start is corrected in it
-        session.aligning = session.first_audible_us > start_us
+        # goes out from the first write, and the start is corrected in it. So does that of
+        # a player that shows too late where it plays.
+        session.aligning = session.first_audible_us > start_us and offset_us <= LONG_OUTPUT_US
         session.loop = SyncLoop(
             session.sample_rate,
             session.frame_size,
@@ -1171,9 +1195,9 @@ class SendspinSqueezeliteBridge:
             silence = self._align(session, loop, now_us)
             # once its start is corrected, its audio follows at once
             return silence if session.aligning else silence + self._next_block(session)
-        # negative until the start
-        since_start_us = now_us - session.start_us
-        played = session.frames(max(0, since_start_us))
+        # the player takes the stream from the instant it is told to start: negative until then
+        since_told_us = now_us - session.command_us
+        played = session.frames(max(0, since_told_us))
         cursor = loop.frames_consumed
         # the stream is as far ahead as the player can decode it
         decodable = cursor - session.frames_held
@@ -1191,8 +1215,8 @@ class SendspinSqueezeliteBridge:
             # all that went out: audio for what follows it can arrive until it is this
             # close to being played, or until what the player can decode of it is that close.
             starved_until = max(
-                session.frames(since_start_us + STARVED_LEAD_US),
-                session.frames(since_start_us + STARVED_DECODE_LEAD_US) + session.frames_held,
+                session.frames(since_told_us + STARVED_LEAD_US),
+                session.frames(since_told_us + STARVED_DECODE_LEAD_US) + session.frames_held,
             )
             if (frames := min(starved_until - cursor, max_frames)) <= 0:
                 return b""
@@ -1398,7 +1422,7 @@ class SendspinSqueezeliteBridge:
         report_ms = loop.on_report(
             server_us, status.elapsed_milliseconds, self._player_clock.generation
         )
-        if measured_ms is not None and loop.start_error_ms != measured_ms:
+        if measured_ms is not None and loop.start_error_ms not in (None, measured_ms):
             self.logger.debug(
                 "%s moved its start from %+.1f ms to %+.1f ms off its timeline: corrected in place",
                 self.protocol.display_name,
@@ -1431,31 +1455,96 @@ class SendspinSqueezeliteBridge:
                 loop.drift_ppm,
                 self._player_clock.drift_ppm,
             )
+        if self._take_start(session, loop):
+            return
         if report_ms is not None:
+            # a correction goes through the output before it is heard
+            max_off_us = MAX_OFF_TIMELINE_US + session.start_us - session.command_us
             if abs(report_ms) <= MAX_TIMELINE_ERROR_MS:
                 session.off_timeline_since_us = None
             elif session.off_timeline_since_us is None:
                 session.off_timeline_since_us = server_us
-            elif server_us - session.off_timeline_since_us > MAX_OFF_TIMELINE_US:
-                self._recover(session, f"it stays {report_ms:.0f} ms off its timeline")
-                return
-        if session.start_error_taken or (start_error_ms := loop.start_error_ms) is None:
-            return
-        if abs(start_error_ms) > MAX_START_JUMP_MS:
-            self._recover(session, f"it started {start_error_ms:.0f} ms off its timeline")
-            return
-        # a start that may still step is not learned from yet
-        if not loop.start_final:
-            return
-        session.start_error_taken = True
-        offset_us = self.provider.bridge_manager.learn_start_offset(
-            self.protocol.protocol_id, start_error_ms
+            elif server_us - session.off_timeline_since_us > max_off_us:
+                # what its output holds shows in every report, also when these differ too
+                # much to measure the start from
+                held = loop.output_shown and loop.start_error_ms is None
+                if held:
+                    self._learn_start(session, report_ms, held=True)
+                self._recover(
+                    session, f"it stays {report_ms:.0f} ms off its timeline", keep_format=held
+                )
+
+    def _take_start(self, session: BridgeSession, loop: SyncLoop) -> bool:
+        """
+        Learn from the start of a session, and restart one that is too far off to correct.
+
+        :param session: The session of the start.
+        :param loop: The sync loop that measures the start.
+        :return: Whether the session was restarted.
+        """
+        if (start_error_ms := loop.start_error_ms) is None:
+            # not measured yet, or measured again
+            session.start_error_taken = False
+            return False
+        if session.start_error_taken:
+            return False
+        held = loop.output_shown
+        too_far = abs(start_error_ms) > MAX_START_JUMP_MS or (
+            held and start_error_ms > LONG_OUTPUT_US / 1000
         )
+        # a start that may still step is not learned from yet
+        if not too_far and not loop.start_final:
+            return False
+        session.start_error_taken = True
+        # a start this far off says nothing about the next one, unless it is what the output
+        # of the player holds, or no longer holds of what the player was told earlier
+        told_ms = (session.command_us - session.start_us) / 1000
+        learned = not too_far or held or told_ms - START_TOLERANCE_MS <= start_error_ms < 0
+        if learned:
+            self._learn_start(session, start_error_ms, held=held)
+        if too_far:
+            reason = f"it started {start_error_ms:.0f} ms off its timeline"
+            self._recover(session, reason, keep_format=learned)
+        return too_far
+
+    def _learn_start(self, session: BridgeSession, start_error_ms: float, *, held: bool) -> None:
+        """
+        Learn from the start of a session how much earlier to tell the player its next one.
+
+        :param session: The session of the start.
+        :param start_error_ms: How far off its timeline it started, positive when late.
+        :param held: The error is what the output of the player holds, at its next start too.
+        """
+        manager = self.provider.bridge_manager
+        protocol_id = self.protocol.protocol_id
+        if held:
+            told_early_us = session.start_us - session.command_us
+            offset_us = told_early_us + round(start_error_ms * 1000)
+            offset_us = manager.set_start_offset(protocol_id, offset_us)
+        else:
+            offset_us = manager.learn_start_offset(protocol_id, start_error_ms)
         self.logger.debug(
             "%s started %+.1f ms off its timeline, its next start is told %.0f ms earlier",
             self.protocol.display_name,
             start_error_ms,
             offset_us / 1000,
+        )
+        if (role := self._bridge_role) is not None:
+            told_buffer_ms = role.get_min_buffer_us() // 1000
+            if abs(self._min_buffer_ms() - told_buffer_ms) >= BRIDGE_TIMING_STEP_MS:
+                self._set_timing(role)
+
+    def _min_buffer_ms(self) -> int:
+        """Return how long before it is heard the player needs its audio at least."""
+        offset_us = self.provider.bridge_manager.get_start_offset_us(self.protocol.protocol_id)
+        return BRIDGE_MIN_BUFFER_MS + max(0, offset_us // 1000 - BRIDGE_START_OFFSET_MS)
+
+    def _set_timing(self, role: SlimprotoBridgeRole) -> None:
+        """Tell Sendspin how long before it is heard the player needs its audio."""
+        min_buffer_ms = self._min_buffer_ms()
+        role.set_timing(
+            required_lead_time_ms=BRIDGE_REQUIRED_LEAD_MS - BRIDGE_MIN_BUFFER_MS + min_buffer_ms,
+            min_buffer_ms=min_buffer_ms,
         )
 
     def _follow_player(self, session: BridgeSession) -> None:
@@ -1484,7 +1573,7 @@ class SendspinSqueezeliteBridge:
                 "Failed to handle the pause of %s: %s", self.protocol.display_name, err
             )
 
-    def _recover(self, session: BridgeSession, reason: str) -> None:
+    def _recover(self, session: BridgeSession, reason: str, *, keep_format: bool = False) -> None:
         """
         Restart a session that failed, unless the player keeps failing before it plays.
 
@@ -1492,6 +1581,7 @@ class SendspinSqueezeliteBridge:
 
         :param session: The session that failed.
         :param reason: What the player did, for the log.
+        :param keep_format: The format of the stream has no part in it: it stays FLAC.
         """
         if session is not self._session or session.ended:
             return
@@ -1501,7 +1591,7 @@ class SendspinSqueezeliteBridge:
         played_s = played_us / 1_000_000
         min_played_s = MIN_PLAYED_US / 1_000_000
         audio_format = session.audio_format
-        if quick and audio_format.content_type == ContentType.FLAC:
+        if quick and not keep_format and audio_format.content_type == ContentType.FLAC:
             # the decoder of the player may be what kept it from playing: PCM needs none
             self._flac_failed = True
             audio_format = replace(
@@ -1730,6 +1820,16 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         self._groups_to_return_to.clear()
         await super().close()
 
+    def returns_to_group(self, protocol_id: str, group_id: str) -> bool:
+        """
+        Return whether the bridge of a protocol brings itself back to a group player.
+
+        :param protocol_id: The id of the squeezelite protocol.
+        :param group_id: Id of the group player.
+        """
+        bridge = self._bridges.get(protocol_id)
+        return bridge is not None and bridge.returns_to_group(group_id)
+
     def get_transport_command_target(self, protocol_id: str) -> str | None:
         """
         Return the player whose Sendspin session controls a squeezelite player.
@@ -1780,8 +1880,20 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         # The offset is the shortest the player takes to start: a start that was early
         # is taken whole, a late one for an eighth. A start now and then takes hundreds
         # of milliseconds longer, and following those would start the next ones early.
-        # A player does not start before it is told to.
-        offset_us = max(0, offset_us + (error_us if error_us < 0 else error_us // 8))
+        return self.set_start_offset(
+            protocol_id, offset_us + (error_us if error_us < 0 else error_us // 8)
+        )
+
+    def set_start_offset(self, protocol_id: str, offset_us: int) -> int:
+        """
+        Set how much later than told a player starts its stream, and remember it.
+
+        :param protocol_id: The id of the squeezelite protocol.
+        :param offset_us: The start offset in microseconds.
+        :return: The start offset of the player from now on, in microseconds.
+        """
+        # a player does not start before it is told to
+        offset_us = max(0, offset_us)
         if offset_us != self._start_offsets_us.get(protocol_id):
             self._start_offsets_us[protocol_id] = offset_us
             self.mass.create_task(

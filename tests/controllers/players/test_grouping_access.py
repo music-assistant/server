@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.auth import UserRole
@@ -111,7 +111,7 @@ def _assert_changed(
 ) -> None:
     """Assert that exactly the given member change was made."""
     controller._handle_set_members.assert_awaited_once_with(  # type: ignore[attr-defined]
-        controller._players[parent_id], add, remove
+        controller._players[parent_id], add, remove, on_request=ANY
     )
 
 
