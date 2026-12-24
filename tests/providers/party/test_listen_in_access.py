@@ -8,6 +8,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.auth import UserRole
 from music_assistant_models.enums import PlayerFeature
 from music_assistant_models.errors import InsufficientPermissions
 
@@ -76,19 +77,49 @@ async def test_listen_in_with_another_player_is_refused(plugin: PartyPlugin) -> 
     assert not plugin._session._guest_listeners
 
 
+async def test_guest_without_player_filter_can_not_listen_in_with_another_player(
+    plugin: PartyPlugin,
+) -> None:
+    """A guest with access to every player can still only join their own device to the party audio."""
+    with (
+        as_user([], role=UserRole.GUEST, client_player_id="w"),
+        pytest.raises(InsufficientPermissions),
+    ):
+        await _api(plugin, "party/listen_in")("b")
+
+    _set_members(plugin).assert_not_awaited()
+    assert plugin._session is not None
+    assert not plugin._session._guest_listeners
+
+
 async def test_listen_in_with_own_client_player_is_permitted(plugin: PartyPlugin) -> None:
     """A guest may join the client player they are connected on to the party audio."""
     with as_user(["a"], client_player_id="w"):
         await _api(plugin, "party/listen_in")("pl_w")
 
     players = plugin.mass.players
-    _set_members(plugin).assert_awaited_once_with(players._players["v"], ["pl_w"], None)
+    _set_members(plugin).assert_awaited_once_with(
+        players._players["v"], ["pl_w"], None, on_request=False
+    )
 
 
 async def test_stop_listen_in_with_another_player_is_refused(plugin: PartyPlugin) -> None:
     """A guest can not take a player outside their players out of the party audio."""
     with as_user(["a"], client_player_id="w"), pytest.raises(InsufficientPermissions):
         await _api(plugin, "party/stop_listen_in")("b")
+
+    _set_members(plugin).assert_not_awaited()
+
+
+async def test_guest_without_player_filter_can_not_stop_listen_in_with_another_player(
+    plugin: PartyPlugin,
+) -> None:
+    """A guest with access to every player can still only take their own device out of the party audio."""
+    with (
+        as_user([], role=UserRole.GUEST, client_player_id="w"),
+        pytest.raises(InsufficientPermissions),
+    ):
+        await _api(plugin, "party/stop_listen_in")("a")
 
     _set_members(plugin).assert_not_awaited()
 
@@ -104,4 +135,6 @@ async def test_stop_listen_in_with_permitted_player_detaches_it(plugin: PartyPlu
     with as_user(["a"], client_player_id="w"):
         await _api(plugin, "party/stop_listen_in")("a")
 
-    _set_members(plugin).assert_awaited_once_with(players._players["v"], None, ["a"])
+    _set_members(plugin).assert_awaited_once_with(
+        players._players["v"], None, ["a"], on_request=False
+    )

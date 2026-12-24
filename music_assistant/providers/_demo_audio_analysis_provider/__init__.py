@@ -32,7 +32,8 @@ IMPORTANT NOTE:
 We strongly recommend developing on either macOS or Linux and start your development
 environment by running the setup.sh script in the scripts folder of the repository.
 This will create a virtual environment and install all dependencies needed for development.
-See also our general DEVELOPMENT.md guide in the repository for more information.
+See also our guide for more information:
+https://contributors.music-assistant.io/providers/other-providers/#audio-analysis-providers
 """
 
 from __future__ import annotations
@@ -77,15 +78,35 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
       self._sessions[session_id]. Access it in process_pcm_chunk and _finalize.
     - Increment analysis_version when your algorithm changes significantly.
       The base class uses this to skip re-analysis of already-analyzed tracks.
+    - media_types declares the media types the provider is offered. This template does
+      not set it, so it keeps the default: tracks only. The comment below
+      analysis_version explains it.
     - If you have other conditions that determine whether to skip an analysis,
       implement them in _start_analysis and return False to reject the session.
     - Return AudioAnalysisData from _finalize; the base class persists it.
+    - To report what plays in a live source or on a radio station (for example a recognised
+      song), call self.report_stream_metadata(session_id, StreamMetadata(...)). Players show
+      it while the source or station reports nothing itself, a station's report once the
+      listener reaches the audio it was recognised in, until replaced or the session ends;
+      it is never stored. On a False return stop recognising for that session: the stream
+      has metadata of its own, or the session is gone.
+    - A recogniser must return quickly from process_pcm_chunk: copy the audio into a small
+      ring buffer and run the recognition in a task of its own, throttled (for example one
+      sample every 30 to 60 seconds, none after a False). Declare MediaType.RADIO (and
+      AUDIO_SOURCE if wanted) and return None from _finalize, so nothing is stored.
     """
 
     # Increment this when your analysis algorithm changes significantly.
     # The controller compares this against the stored version to decide
     # whether to re-analyze a track.
     analysis_version: int = 1
+
+    # The media types this provider is offered, as a frozenset of MediaType (for example
+    # frozenset({MediaType.TRACK, MediaType.PODCAST_EPISODE})). Without it the provider gets
+    # tracks only. Declare MediaType.AUDIO_SOURCE to follow a live source, such as a line-in or
+    # turntable, while it plays: it is offered only a source that allows analysis
+    # (AudioSource.allow_audio_analysis), gets its audio in realtime with no finalize, and
+    # nothing of such a session is stored.
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """
@@ -108,6 +129,54 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         the full MA instance to be available.
         """
         self.logger.debug("Demo Audio Analysis Provider loaded in Music Assistant")
+
+    async def process_pcm_chunk(
+        self,
+        session_id: str,
+        pcm_chunk: bytes,
+    ) -> None:
+        """
+        Process a PCM audio chunk.
+
+        Called for each 1-second chunk of raw PCM audio during streaming.
+        A real provider would feed this data into its analysis algorithm
+        (e.g. beat tracker, key detector, loudness analyzer).
+
+        The audio format is available via self._sessions[session_id].audio_format.
+
+        :param session_id: The analysis session ID.
+        :param pcm_chunk: Raw PCM audio data (1 second of audio).
+        """
+        self.logger.debug(
+            "Processing chunk for session %s (%d bytes)",
+            session_id,
+            len(pcm_chunk),
+        )
+
+    async def cancel(self, session_id: str) -> None:
+        """
+        Cancel an in-progress analysis session.
+
+        Called when the stream is interrupted (e.g. user skips the track,
+        buffer is cleared). A real provider should discard any partial state
+        for this session. The base class removes the session from self._sessions.
+
+        :param session_id: The analysis session ID.
+        """
+        self.logger.debug("Cancelling analysis session %s", session_id)
+        await super().cancel(session_id)
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """
+        Handle unload/removal of the provider.
+
+        Called when the provider is being unloaded or removed. The base class
+        cancels all active sessions automatically.
+
+        :param is_removed: Whether the provider is being permanently removed.
+        """
+        self.logger.debug("Unloading Demo Audio Analysis Provider (removed=%s)", is_removed)
+        await super().unload(is_removed)
 
     async def _start_analysis(
         self,
@@ -135,29 +204,6 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         )
         return True
 
-    async def process_pcm_chunk(
-        self,
-        session_id: str,
-        pcm_chunk: bytes,
-    ) -> None:
-        """
-        Process a PCM audio chunk.
-
-        Called for each 1-second chunk of raw PCM audio during streaming.
-        A real provider would feed this data into its analysis algorithm
-        (e.g. beat tracker, key detector, loudness analyzer).
-
-        The audio format is available via self._sessions[session_id].audio_format.
-
-        :param session_id: The analysis session ID.
-        :param pcm_chunk: Raw PCM audio data (1 second of audio).
-        """
-        self.logger.debug(
-            "Processing chunk for session %s (%d bytes)",
-            session_id,
-            len(pcm_chunk),
-        )
-
     async def _finalize(self, session_id: str) -> None:
         """
         Finalize analysis and return the result.
@@ -180,28 +226,3 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         :param session_id: The analysis session ID.
         """
         self.logger.debug("Finalizing analysis session %s", session_id)
-
-    async def cancel(self, session_id: str) -> None:
-        """
-        Cancel an in-progress analysis session.
-
-        Called when the stream is interrupted (e.g. user skips the track,
-        buffer is cleared). A real provider should discard any partial state
-        for this session. The base class removes the session from self._sessions.
-
-        :param session_id: The analysis session ID.
-        """
-        self.logger.debug("Cancelling analysis session %s", session_id)
-        await super().cancel(session_id)
-
-    async def unload(self, is_removed: bool = False) -> None:
-        """
-        Handle unload/removal of the provider.
-
-        Called when the provider is being unloaded or removed. The base class
-        cancels all active sessions automatically.
-
-        :param is_removed: Whether the provider is being permanently removed.
-        """
-        self.logger.debug("Unloading Demo Audio Analysis Provider (removed=%s)", is_removed)
-        await super().unload(is_removed)

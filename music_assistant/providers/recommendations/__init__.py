@@ -11,14 +11,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.background_task import TaskSchedule
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
-from music_assistant_models.enums import (
-    ConfigEntryType,
-    MediaType,
-    ProviderFeature,
-    SortDirection,
-    SortField,
-)
+from music_assistant_models.enums import MediaType, ProviderFeature, SortDirection, SortField
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import PodcastEpisode, RecommendationFolder, UniqueList
 
@@ -28,13 +21,18 @@ from music_assistant.controllers.tasks.context import (
 )
 from music_assistant.helpers.audio import get_probed_duration
 from music_assistant.helpers.provider_access import exact_provider
+from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
+    from music_assistant_models.config_entries import (
+        ConfigEntry,
+        ConfigValueType,
+        ProviderConfig,
+    )
     from music_assistant_models.media_items import BrowseFolder, ItemMapping, MediaItemType
     from music_assistant_models.provider import ProviderManifest
 
@@ -47,7 +45,6 @@ SUPPORTED_FEATURES: set[ProviderFeature] = {
 
 LATEST_EPISODES_TASK_ID: Final[str] = "recommendations_refresh_latest_episodes"
 LATEST_EPISODES_CACHE_KEY: Final[str] = "latest_episodes_by_podcast"
-CONF_CONTINUE_COLLECTION: Final[str] = "continue_collection"
 
 
 class LibraryRowID(StrEnum):
@@ -70,15 +67,6 @@ class LibraryRowID(StrEnum):
     MOST_PLAYED_TRACKS = "most_played_tracks"
     NEVER_PLAYED_TRACKS = "never_played_tracks"
     LATEST_EPISODES = "latest_episodes"
-    CONTINUE_COLLECTION = "continue_collection"
-
-
-class ContinueCollection(StrEnum):
-    """Where the next audiobook of a collection the user can continue is shown."""
-
-    OFF = "off"
-    OWN_ROW = "own_row"
-    IN_PROGRESS_ROW = "in_progress_row"
 
 
 async def setup(
@@ -126,36 +114,16 @@ class LibraryRecommendationsProvider(PluginProvider):
             LATEST_EPISODES_TASK_ID, clear_persisted_state=is_removed
         )
 
-    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Return the config entries to configure this provider."""
-        return (
-            ConfigEntry(
-                key=CONF_CONTINUE_COLLECTION,
-                type=ConfigEntryType.STRING,
-                options=[ConfigValueOption(x.value) for x in ContinueCollection],
-                default_value=ContinueCollection.OFF.value,
-            ),
-        )
-
     async def get_recommendations(self) -> list[RecommendationFolder]:
         """Get all library recommendation rows, without items."""
-        continue_collection_rows = (
-            [
-                _folder(
-                    LibraryRowID.CONTINUE_COLLECTION,
-                    "Continue collection",
-                    "continue_collection",
-                    "mdi-book-arrow-right",
-                )
-            ]
-            if self._continue_collection == ContinueCollection.OWN_ROW
-            else []
-        )
         return [
             _folder(
-                LibraryRowID.IN_PROGRESS, "In progress", "in_progress_items", "mdi-motion-play"
+                LibraryRowID.IN_PROGRESS,
+                "In progress",
+                "in_progress_items",
+                "mdi-motion-play",
+                supports_include_next_in_collection=True,
             ),
-            *continue_collection_rows,
             _folder(
                 LibraryRowID.RECENTLY_PLAYED,
                 "Recently played",
@@ -180,6 +148,7 @@ class LibraryRecommendationsProvider(PluginProvider):
                 "Latest podcast episodes",
                 "latest_episodes",
                 "mdi-podcast",
+                supports_hide_played=True,
             ),
             _folder(
                 LibraryRowID.RANDOM_ARTISTS,
@@ -264,7 +233,12 @@ class LibraryRecommendationsProvider(PluginProvider):
         ]
 
     async def get_recommendation_items(
-        self, item_id: str, providers: list[str] | None = None
+        self,
+        item_id: str,
+        providers: list[str] | None = None,
+        limit: int = 10,
+        random_seed: int | None = None,
+        include_next_in_collection: bool = False,
     ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
         """
         Get the items for a single library recommendation row.
@@ -273,6 +247,10 @@ class LibraryRecommendationsProvider(PluginProvider):
         :param providers: Restrict items to those reachable through one of these provider
             instance ids (OR semantics). An explicit empty list returns no items; None
             applies no filter.
+        :param limit: The maximum number of items to return.
+        :param random_seed: Keep the order of a random row stable across pages.
+        :param include_next_in_collection: Also list the next audiobook of each collection the
+            user can continue, on the in progress row.
         """
         if providers is not None and not providers:
             return UniqueList()
@@ -280,21 +258,13 @@ class LibraryRecommendationsProvider(PluginProvider):
         match item_id:
             case LibraryRowID.IN_PROGRESS:
                 items = await self.mass.music.in_progress_items(
-                    limit=10,
+                    limit=limit,
                     providers=providers,
-                    include_next_in_collection=(
-                        self._continue_collection == ContinueCollection.IN_PROGRESS_ROW
-                    ),
-                )
-            case LibraryRowID.CONTINUE_COLLECTION if (
-                self._continue_collection == ContinueCollection.OWN_ROW
-            ):
-                items = await self.mass.music.next_in_collection_items(
-                    limit=10, providers=providers
+                    include_next_in_collection=include_next_in_collection,
                 )
             case LibraryRowID.RECENTLY_PLAYED:
                 items = await self.mass.music.recently_played(
-                    limit=10,
+                    limit=limit,
                     media_types=[
                         MediaType.ALBUM,
                         MediaType.TRACK,
@@ -308,63 +278,73 @@ class LibraryRecommendationsProvider(PluginProvider):
                 )
             case LibraryRowID.RECENTLY_ADDED_TRACKS:
                 items = await self.mass.music.tracks.library_items(
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.TIMESTAMP_ADDED,
                     sort_direction=SortDirection.DESC,
                     reachable_via=providers,
                 )
             case LibraryRowID.RECENTLY_ADDED_ALBUMS:
                 items = await self.mass.music.albums.library_items(
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.TIMESTAMP_ADDED,
                     sort_direction=SortDirection.DESC,
                     reachable_via=providers,
                 )
             case LibraryRowID.RANDOM_ARTISTS:
                 items = await self.mass.music.artists.library_items(
-                    limit=10, sort_field=SortField.RANDOM_PLAY_COUNT, reachable_via=providers
+                    limit=limit,
+                    sort_field=SortField.RANDOM_PLAY_COUNT,
+                    reachable_via=providers,
+                    random_seed=random_seed,
                 )
             case LibraryRowID.RANDOM_ALBUMS:
                 items = await self.mass.music.albums.library_items(
-                    limit=10, sort_field=SortField.RANDOM_PLAY_COUNT, reachable_via=providers
+                    limit=limit,
+                    sort_field=SortField.RANDOM_PLAY_COUNT,
+                    reachable_via=providers,
+                    random_seed=random_seed,
                 )
             case LibraryRowID.RECENT_FAVORITE_TRACKS:
                 items = await self.mass.music.tracks.library_items(
                     favorite=True,
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.FAVORITE_TIMESTAMP,
                     sort_direction=SortDirection.DESC,
                     reachable_via=providers,
                 )
             case LibraryRowID.FAVORITE_PLAYLISTS:
                 items = await self.mass.music.playlists.library_items(
-                    favorite=True, limit=10, sort_field=SortField.RANDOM, reachable_via=providers
+                    favorite=True,
+                    limit=limit,
+                    sort_field=SortField.RANDOM,
+                    reachable_via=providers,
+                    random_seed=random_seed,
                 )
             case LibraryRowID.FAVORITE_RADIO:
                 items = await self.mass.music.radio.library_items(
                     favorite=True,
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.PLAY_COUNT,
                     sort_direction=SortDirection.DESC,
                     reachable_via=providers,
                 )
             case LibraryRowID.RECENT_ARTISTS:
                 items = await self.mass.music.recently_played(
-                    limit=10,
+                    limit=limit,
                     media_types=[MediaType.ARTIST],
                     user_initiated_only=False,
                     providers=providers,
                 )
             case LibraryRowID.RECENT_TRACKS:
                 items = await self.mass.music.recently_played(
-                    limit=10,
+                    limit=limit,
                     media_types=[MediaType.TRACK],
                     user_initiated_only=False,
                     providers=providers,
                 )
             case LibraryRowID.FORGOTTEN_TRACKS:
                 items = await self.mass.music.tracks.library_items(
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.LAST_PLAYED,
                     sort_direction=SortDirection.ASC,
                     played_only=True,
@@ -372,7 +352,7 @@ class LibraryRecommendationsProvider(PluginProvider):
                 )
             case LibraryRowID.FORGOTTEN_ALBUMS:
                 items = await self.mass.music.albums.library_items(
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.LAST_PLAYED,
                     sort_direction=SortDirection.ASC,
                     played_only=True,
@@ -380,7 +360,7 @@ class LibraryRecommendationsProvider(PluginProvider):
                 )
             case LibraryRowID.FORGOTTEN_ARTISTS:
                 items = await self.mass.music.artists.library_items(
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.LAST_PLAYED,
                     sort_direction=SortDirection.ASC,
                     played_only=True,
@@ -388,14 +368,14 @@ class LibraryRecommendationsProvider(PluginProvider):
                 )
             case LibraryRowID.MOST_PLAYED_TRACKS:
                 items = await self.mass.music.tracks.library_items(
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.PLAY_COUNT,
                     sort_direction=SortDirection.DESC,
                     reachable_via=providers,
                 )
             case LibraryRowID.NEVER_PLAYED_TRACKS:
                 items = await self.mass.music.tracks.library_items(
-                    limit=10,
+                    limit=limit,
                     sort_field=SortField.PLAY_COUNT,
                     sort_direction=SortDirection.ASC,
                     reachable_via=providers,
@@ -405,12 +385,6 @@ class LibraryRecommendationsProvider(PluginProvider):
             case _:
                 items = []
         return UniqueList(items)
-
-    @property
-    def _continue_collection(self) -> ContinueCollection:
-        return ContinueCollection(
-            str(self.config.get_value(CONF_CONTINUE_COLLECTION, ContinueCollection.OFF.value))
-        )
 
     async def _get_latest_episodes(self, providers: list[str] | None) -> list[PodcastEpisode]:
         """Return the stored latest episodes, with the current user's played state."""
@@ -471,7 +445,7 @@ class LibraryRecommendationsProvider(PluginProvider):
         """Return the newest episode of a podcast on one provider, None when it has none."""
         # read straight from the provider so only its own played state is kept,
         # never the playlog of whichever user the controller would fall back to
-        episodes = [x async for x in prov.get_podcast_episodes(prov_podcast_id)]
+        episodes = await collect_cooperatively(prov.get_podcast_episodes(prov_podcast_id))
         latest = max(episodes, key=lambda x: x.position, default=None)
         if latest is None:
             return None
@@ -491,6 +465,8 @@ def _folder(
     translation_key: str,
     icon: str,
     enabled_by_default: bool = True,
+    supports_hide_played: bool = False,
+    supports_include_next_in_collection: bool = False,
 ) -> RecommendationFolder:
     """Create a recommendation folder metadata object."""
     return RecommendationFolder(
@@ -502,6 +478,8 @@ def _folder(
         enabled_by_default=enabled_by_default,
         uri=f"library://folder/{item_id.value}",
         supports_provider_filter=True,
+        supports_hide_played=supports_hide_played,
+        supports_include_next_in_collection=supports_include_next_in_collection,
     )
 
 

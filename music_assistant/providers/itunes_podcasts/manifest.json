@@ -5,7 +5,8 @@
   "name": "iTunes Podcast Search",
   "description": "Search and play podcasts indexed via Apple’s iTunes feed / podcast directory.",
   "codeowners": ["@fmunkes"],
+  "provides": ["podcast"],
   "icon": "podcast",
-  "documentation": "https://music-assistant.io/music-providers/itunes-podcasts/",
+  "documentation": "https://music-assistant.io/music-providers/itunes-podcast/",
   "multi_instance": false
 }

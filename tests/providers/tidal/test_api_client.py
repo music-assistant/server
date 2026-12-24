@@ -190,17 +190,19 @@ async def test_get_401_refreshes_token_and_retries(
 
 
 async def test_get_404_error(api_client: TidalAPIClient, provider_mock: Mock) -> None:
-    """Test GET request with 404 error."""
+    """Test GET request with 404 error, named by its endpoint rather than the answer's URL."""
     response = AsyncMock(spec=ClientResponse)
     response.status = 404
-    response.url = "http://test/endpoint"
+    # the address of the provider proxy, when the proxy relayed the answer
+    response.url = "http://proxy.example/v1/tidal/v2/albums/1?countryCode=US"
 
     request_ctx = AsyncMock()
     request_ctx.__aenter__.return_value = response
     provider_mock.mass.http_session.request = MagicMock(return_value=request_ctx)
 
-    with pytest.raises(MediaNotFoundError):
-        await api_client.get("test/endpoint")
+    with pytest.raises(MediaNotFoundError) as err:
+        await api_client.get_jsonapi("albums/1")
+    assert str(err.value) == "Item not found: albums/1"
 
 
 async def test_get_429_error(api_client: TidalAPIClient, provider_mock: Mock) -> None:

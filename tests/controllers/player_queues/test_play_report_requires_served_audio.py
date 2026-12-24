@@ -14,6 +14,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "sonos-1"
 PROVIDER = "spotify--1"
@@ -42,7 +43,7 @@ def _track(item_id: str) -> QueueItem:
 
 def _controller(items: list[QueueItem]) -> PlayerQueuesController:
     """Build a bare controller holding the tracks, with everything beyond the tracker stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Sonos", available=True, items=len(items)
@@ -50,7 +51,6 @@ def _controller(items: list[QueueItem]) -> PlayerQueuesController:
     ctrl._queue_data = {QUEUE_ID: PlayerQueueData(queue=queue, items=items)}
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl._preload_next_item = Mock()  # type: ignore[method-assign]
-    ctrl._cleanup_stale_queue_buffers = Mock()  # type: ignore[method-assign]
     ctrl._load_item = AsyncMock()  # type: ignore[method-assign]
     ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
     ctrl._set_transitioning = Mock()  # type: ignore[method-assign]
@@ -75,6 +75,7 @@ def _player_reports(
         name="Sonos",
         available=True,
         playback_state=state,
+        fake_paused=False,
         corrected_elapsed_time=elapsed,
         group_members=[],
     )
@@ -140,7 +141,7 @@ async def test_a_new_load_keeps_the_playing_item_eligible() -> None:
     await ctrl.play_index(QUEUE_ID, 2)
 
     # only the track the player is still playing survives the new load
-    assert ctrl._queue_data[QUEUE_ID].served_item_ids == {"a"}
+    assert ctrl._queue_data[QUEUE_ID].served_item_ids == {"a": None}
     ctrl.track_loaded_in_buffer(QUEUE_ID, "c")
     _player_reports(ctrl, PlaybackState.PLAYING, "c", 0)
     assert _reported(ctrl) == [("a", True)]
@@ -202,4 +203,4 @@ async def test_replaying_a_finished_queue_does_not_credit_a_load_that_never_serv
     _player_reports(ctrl, PlaybackState.IDLE, "a", 196)
 
     assert _reported(ctrl) == [("a", True)]
-    assert ctrl._queue_data[QUEUE_ID].served_item_ids == set()
+    assert ctrl._queue_data[QUEUE_ID].served_item_ids == {}

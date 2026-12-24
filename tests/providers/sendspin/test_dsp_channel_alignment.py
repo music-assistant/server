@@ -26,10 +26,10 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
-    _PRODUCER_BUFFER_LIMIT_US,
     SendspinPlaybackSession,
     _PipelineConfig,
 )
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -129,10 +129,13 @@ class _SessionHarness:
         )
         monkeypatch.setattr(self.push_stream, "sleep_to_limit_buffer", self._sleep_to_limit_buffer)
         self.commit_permits = asyncio.Semaphore(0)
+        self.buffer_limits_us: list[int] = []
         self.released = 0
         self.entered = 0
         self.returned = 0
         self._source_limit: int | None = None
+        # How often the producer asked the source for a slice.
+        self.source_reads = 0
         self.source_ended = False
         self._source_wakeup = asyncio.Event()
         self.start_hooks: deque[Callable[[], Awaitable[None]] | None] = deque()
@@ -140,11 +143,14 @@ class _SessionHarness:
         self._yielding_writes = yielding_writes
 
         player = MagicMock(protocol_id=LEADER_ID)
+        # a bare MagicMock would report the DSP of every client as live
+        player.mass.streams.audio.is_dsp_live.return_value = False
         player.mass.streams.get_stream = MagicMock(side_effect=lambda *_a, **_k: self._source())
+        use_queue_id_binding(player.mass.player_queues)
         self.session = SendspinPlaybackSession(player)
         session = self.session
         monkeypatch.setattr(playback, "import_module_in_thread", AsyncMock())
-        monkeypatch.setattr(session, "_get_start_streamdetails", MagicMock(return_value=None))
+        monkeypatch.setattr(session, "_get_item_streamdetails", MagicMock(return_value=None))
         monkeypatch.setattr(session, "_follow_session_sample_rate", AsyncMock())
         monkeypatch.setattr(
             session,
@@ -261,6 +267,7 @@ class _SessionHarness:
     async def _source(self) -> AsyncIterator[bytes]:
         index = 0
         while True:
+            self.source_reads += 1
             while self._source_limit is not None and index >= self._source_limit:
                 if self.source_ended:
                     return
@@ -270,17 +277,19 @@ class _SessionHarness:
             index += 1
 
     async def _sleep_to_limit_buffer(self, max_buffer_us: int) -> None:
-        assert max_buffer_us == _PRODUCER_BUFFER_LIMIT_US
+        self.buffer_limits_us.append(max_buffer_us)
         self.entered += 1
         await self.commit_permits.acquire()
         self.returned += 1
 
     async def _until(self, condition: Callable[[], bool]) -> None:
-        for _ in range(20_000):
-            if condition():
-                return
+        # bounded in time, not in loop turns: the first commit loads av on a worker thread
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while not condition():
+            if loop.time() > deadline:
+                raise AssertionError("playback loop stalled")
             await asyncio.sleep(0)
-        raise AssertionError("playback loop stalled")
 
     def _parked(self) -> bool:
         return self.returned == self.released and self.entered == self.released + 1

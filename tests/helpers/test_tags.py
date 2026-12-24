@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
+from io import BytesIO
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,10 +19,12 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.errors import InvalidDataError
+from mutagen._vorbis import VCommentDict
 from mutagen.apev2 import APEv2
+from mutagen.asf import ASF, ASFTags
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TXXX, UFID
-from mutagen.mp4 import MP4, MP4FreeForm
+from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TSST, TXXX, UFID
+from mutagen.mp4 import MP4, AtomDataType, MP4Cover, MP4FreeForm
 from PIL import Image
 
 from music_assistant.constants import MASS_USER_AGENT, UNKNOWN_ARTIST
@@ -29,6 +32,7 @@ from music_assistant.helpers import tags
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.tags import (
     _parse_apev2_tags,
+    _parse_asf_tags,
     _parse_id3_tags,
     _parse_mp4_tags,
     _parse_vorbis_tags,
@@ -36,6 +40,8 @@ from music_assistant.helpers.tags import (
     get_embedded_image,
     parse_tags_mutagen,
     split_artists,
+    split_items,
+    write_identifier_tags,
     write_replaygain_track_gain,
 )
 
@@ -428,6 +434,42 @@ async def test_parse_metadata_from_filename() -> None:
     assert _tags.musicbrainz_recordingid is None
 
 
+@pytest.mark.parametrize(
+    ("filename", "title", "artists", "track"),
+    [
+        ("/music/Mr. Brightside.mp3", "Mr. Brightside", (UNKNOWN_ARTIST,), None),
+        ("/music/Dr. Dre - Still D.R.E..flac", "Still D.R.E.", ("Dr. Dre",), None),
+        ("/music/01 - Title (feat. X).mp3", "Title (feat. X)", ("01",), 1),
+        ("/music/My.Song.v2.mp3", "My.Song.v2", (UNKNOWN_ARTIST,), None),
+        # a stream: its query is no part of the name
+        ("https://example.com/files/Song.mp3?token=a.b.c", "Song", (UNKNOWN_ARTIST,), None),
+        ("https://example.com/live/", "live", (UNKNOWN_ARTIST,), None),
+        # no path to name it by
+        ("http://radio.example.com", "", (UNKNOWN_ARTIST,), None),
+    ],
+)
+def test_the_file_name_fallback_reads_the_whole_name(
+    filename: str, title: str, artists: tuple[str, ...], track: int | None
+) -> None:
+    """Without tags, the name of the file is read up to its extension, not its first dot."""
+    audio_tags = tags.AudioTags(
+        raw={},
+        sample_rate=44100,
+        channels=2,
+        bits_per_sample=16,
+        format="mp3",
+        bit_rate=None,
+        duration=180.0,
+        tags={},
+        has_cover_image=False,
+        filename=filename,
+    )
+
+    assert audio_tags.title == title
+    assert audio_tags.artists == artists
+    assert audio_tags.track == track
+
+
 async def test_parse_metadata_from_invalid_filename() -> None:
     """Test parsing of parsing metadata from (invalid) filename."""
     filename = str(RESOURCES_DIR.joinpath("test.mp3"))
@@ -818,6 +860,129 @@ def test_parse_apev2_tags_single_artist() -> None:
     # Plural keys should not be set
     assert "artists" not in result
     assert "albumartists" not in result
+
+
+def test_parse_apev2_tags_explicit_albumartists_beats_single_album_artist() -> None:
+    """An explicit ALBUMARTISTS tag (Picard 3.0+) is read alongside a single Album Artist."""
+    mock_tags = _create_mock_apev2_tags(
+        {"Album Artist": "Artist A & Artist B", "ALBUMARTISTS": "Artist A\x00Artist B"}
+    )
+
+    result = _parse_apev2_tags(mock_tags)
+
+    assert result.get("albumartist") == "Artist A & Artist B"
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+
+
+def test_parse_apev2_tags_explicit_albumartists_beats_multi_value_album_artist() -> None:
+    """An explicit ALBUMARTISTS tag overwrites a null-separated Album Artist field."""
+    mock_tags = _create_mock_apev2_tags(
+        {"Album Artist": "Wrong A\x00Wrong B", "ALBUMARTISTS": "Artist A\x00Artist B"}
+    )
+
+    result = _parse_apev2_tags(mock_tags)
+
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+    assert "albumartist" not in result
+
+
+def test_parse_apev2_tags_albumartists_key_is_case_insensitive() -> None:
+    """APEv2 keys are case-insensitive, so any spelling of ALBUMARTISTS is read."""
+    ape = APEv2()  # type: ignore[no-untyped-call]
+    ape["AlbumArtists"] = "Artist A\x00Artist B"
+
+    result = _parse_apev2_tags(ape)
+
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+
+
+def _create_id3_tags(
+    albumartist: list[str],
+    albumartists_desc: str | None = None,
+    albumartists: list[str] | None = None,
+) -> ID3:
+    """
+    Create in-memory ID3 tags with a TPE2 frame and an optional explicit album artists frame.
+
+    :param albumartist: Values for the TPE2 (album artist) frame.
+    :param albumartists_desc: TXXX description of the explicit album artists frame.
+    :param albumartists: Values for the explicit frame, defaults to ["Artist A", "Artist B"].
+    """
+    id3 = ID3()  # type: ignore[no-untyped-call]
+    id3.add(TPE2(encoding=3, text=albumartist))  # type: ignore[no-untyped-call]
+    if albumartists_desc:
+        id3.add(
+            TXXX(  # type: ignore[no-untyped-call]
+                encoding=3,
+                desc=albumartists_desc,
+                text=albumartists or ["Artist A", "Artist B"],
+            )
+        )
+    return id3
+
+
+@pytest.mark.parametrize("desc", ["ALBUMARTISTS", "Album Artists"])
+def test_parse_id3_explicit_albumartists_beats_single_tpe2(desc: str) -> None:
+    """An explicit TXXX album artists frame is read alongside a single TPE2 value."""
+    result = _parse_id3_tags(_create_id3_tags(["Artist A & Artist B"], desc))
+
+    assert result.get("albumartist") == "Artist A & Artist B"
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+
+
+def test_parse_id3_explicit_albumartists_beats_multi_value_tpe2() -> None:
+    """TXXX:ALBUMARTISTS overwrites an ID3v2.4 null-separated TPE2."""
+    result = _parse_id3_tags(_create_id3_tags(["Wrong A", "Wrong B"], "ALBUMARTISTS"))
+
+    assert result.get("albumartists") == ["Artist A", "Artist B"]
+    assert "albumartist" not in result
+
+
+def test_parse_id3_without_explicit_albumartists() -> None:
+    """Without an explicit frame, a single TPE2 stays the singular album artist."""
+    result = _parse_id3_tags(_create_id3_tags(["Artist A & Artist B"]))
+
+    assert result.get("albumartist") == "Artist A & Artist B"
+    assert "albumartists" not in result
+
+
+@pytest.mark.parametrize(
+    ("parsed", "fmt"),
+    [
+        (_parse_id3_tags(_create_id3_tags(["Artist A & Artist B"], "ALBUMARTISTS")), "mp3"),
+        # ID3v2.3 has no multi-value frames, so Picard joins the values with "; "
+        (
+            _parse_id3_tags(
+                _create_id3_tags(["Artist A & Artist B"], "ALBUMARTISTS", ["Artist A; Artist B"])
+            ),
+            "mp3",
+        ),
+        (
+            _parse_apev2_tags(
+                _create_mock_apev2_tags(
+                    {"Album Artist": "Artist A & Artist B", "ALBUMARTISTS": "Artist A\x00Artist B"}
+                )
+            ),
+            "wv",
+        ),
+    ],
+)
+def test_explicit_albumartists_drive_album_artists(parsed: dict[str, Any], fmt: str) -> None:
+    """The explicit album artists list wins over a combined album artist string without MBIDs."""
+    audio_tags = tags.AudioTags(
+        raw={},
+        sample_rate=44100,
+        channels=2,
+        bits_per_sample=16,
+        format=fmt,
+        bit_rate=None,
+        duration=180.0,
+        tags=parsed,
+        has_cover_image=False,
+        filename=f"test.{fmt}",
+    )
+
+    assert audio_tags.album_artists == ("Artist A", "Artist B")
 
 
 def _create_mock_mp4_tags(tag_dict: dict[str, str | list[str | bytes]]) -> MagicMock:
@@ -1269,6 +1434,81 @@ def test_release_track_id_is_read_from_a_wavpack_file(tmp_path: pathlib.Path) ->
     assert "musicbrainztrackid" not in result
 
 
+ACOUSTID = "9c4a2b1e-6f3d-4e8a-b5c7-2d1f0e9a8b7c"
+ACOUSTID_FINGERPRINT = "AQADtEmUaEkSRZEGAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+ISRCS = ("USRC17607839", "GBAYE0601498", "NLA507100025", "DEUM71500123")
+
+
+@pytest.mark.parametrize("source", [FILE_FLAC, FILE_MP3, FILE_M4A], ids=["flac", "mp3", "m4a"])
+async def test_the_acoustid_written_to_a_file_is_read_back(
+    tmp_path: pathlib.Path, source: str
+) -> None:
+    """The AcoustID is written under Picard's tag name in each format, and read back from it."""
+    dest = tmp_path / pathlib.Path(source).name
+    shutil.copy(source, dest)
+    assert await write_identifier_tags(str(dest), acoustid=ACOUSTID)
+
+    _tags = await tags.async_parse_tags(str(dest))
+
+    assert _tags.acoustid == ACOUSTID
+
+
+def _tag_flac_acoustid_fingerprint(path: str) -> None:
+    """Write only the AcoustID fingerprint, under Picard's tag name in FLAC."""
+    flac = FLAC(path)  # type: ignore[no-untyped-call]
+    flac["ACOUSTID_FINGERPRINT"] = ACOUSTID_FINGERPRINT
+    flac.save()
+
+
+def _tag_mp3_acoustid_fingerprint(path: str) -> None:
+    """Write only the AcoustID fingerprint, under Picard's tag name in ID3."""
+    id3 = ID3(path)  # type: ignore[no-untyped-call]
+    id3.add(TXXX(encoding=3, desc="Acoustid Fingerprint", text=[ACOUSTID_FINGERPRINT]))  # type: ignore[no-untyped-call]
+    id3.save()
+
+
+def _tag_m4a_acoustid_fingerprint(path: str) -> None:
+    """Write only the AcoustID fingerprint, under Picard's tag name in MP4."""
+    mp4 = MP4(path)  # type: ignore[no-untyped-call]
+    mp4["----:com.apple.iTunes:Acoustid Fingerprint"] = [
+        MP4FreeForm(ACOUSTID_FINGERPRINT.encode())  # type: ignore[no-untyped-call]
+    ]
+    mp4.save()  # type: ignore[no-untyped-call]
+
+
+@pytest.mark.parametrize(
+    ("source", "write_fingerprint"),
+    [
+        (FILE_FLAC, _tag_flac_acoustid_fingerprint),
+        (FILE_MP3, _tag_mp3_acoustid_fingerprint),
+        (FILE_M4A, _tag_m4a_acoustid_fingerprint),
+    ],
+    ids=["flac", "mp3", "m4a"],
+)
+async def test_the_acoustid_fingerprint_is_never_taken_for_the_id(
+    tmp_path: pathlib.Path, source: str, write_fingerprint: Callable[[str], None]
+) -> None:
+    """A file with a fingerprint but no AcoustID has no AcoustID."""
+    dest = tmp_path / pathlib.Path(source).name
+    shutil.copy(source, dest)
+    write_fingerprint(str(dest))
+
+    _tags = await tags.async_parse_tags(str(dest))
+
+    assert _tags.acoustid is None
+
+
+async def test_every_isrc_written_to_an_mp3_file_is_read_back(tmp_path: pathlib.Path) -> None:
+    """ID3v2.4 holds several ISRCs in one null separated frame, and each of them is kept."""
+    dest = tmp_path / "isrcs.mp3"
+    shutil.copy(FILE_MP3, dest)
+    assert await write_identifier_tags(str(dest), isrcs=list(ISRCS))
+
+    _tags = await tags.async_parse_tags(str(dest))
+
+    assert _tags.isrc == ISRCS
+
+
 def _tags_with(raw_tags: dict[str, str]) -> tags.AudioTags:
     """Build an AudioTags instance carrying the given raw tags."""
     return tags.AudioTags(
@@ -1283,6 +1523,39 @@ def _tags_with(raw_tags: dict[str, str]) -> tags.AudioTags:
         has_cover_image=False,
         filename="track.flac",
     )
+
+
+@pytest.mark.parametrize(
+    ("raw_tags", "expected"),
+    [
+        ({}, None),
+        ({"discsubtitle": ""}, None),
+        ({"discsubtitle": "   "}, None),
+        ({"discsubtitle": "  Act I; Part A  "}, "Act I; Part A"),
+        ({"tsst": "Act II"}, "Act II"),
+    ],
+)
+def test_disc_subtitle(raw_tags: dict[str, str], expected: str | None) -> None:
+    """Named discs are optional text, not a list of artists or a track subtitle."""
+    assert _tags_with(raw_tags).disc_subtitle == expected
+
+
+def test_disc_subtitle_tag_formats() -> None:
+    """Read ID3v2.4, Vorbis comments, APEv2, ASF and Picard's MP4 freeform convention."""
+    id3 = ID3()  # type: ignore[no-untyped-call]
+    id3.add(TSST(encoding=3, text=["Act I"]))  # type: ignore[no-untyped-call]
+    assert _parse_id3_tags(id3)["discsubtitle"] == "Act I"
+    mp4 = {"----:com.apple.iTunes:DISCSUBTITLE": [MP4FreeForm(b"Act II")]}  # type: ignore[no-untyped-call]
+    assert _parse_mp4_tags(mp4)["discsubtitle"] == "Act II"  # type: ignore[arg-type]
+    vorbis = VCommentDict()  # type: ignore[no-untyped-call]
+    vorbis["discsubtitle"] = ["Act III"]
+    assert _parse_vorbis_tags(vorbis)["discsubtitle"] == "Act III"
+    apev2 = APEv2()  # type: ignore[no-untyped-call]
+    apev2["DiscSubtitle"] = "Act IV"
+    assert _parse_apev2_tags(apev2)["discsubtitle"] == "Act IV"
+    asf = ASFTags()
+    asf["WM/SetSubTitle"] = ["Act V"]
+    assert _parse_asf_tags(asf)["discsubtitle"] == "Act V"
 
 
 @pytest.mark.parametrize(
@@ -1732,6 +2005,23 @@ async def test_get_embedded_image_extracts_cover_with_protocol_whitelist(
         assert "-user_agent" not in args
 
 
+@pytest.mark.parametrize("opener", [None, os.open], ids=["path", "descriptor"])
+async def test_mp4_cover_art_without_an_image_type_is_found(
+    tmp_path: pathlib.Path, opener: Callable[[str, int], int] | None
+) -> None:
+    """Chapter and Verse audiobooks store their cover without an image type, which FFmpeg skips."""
+    dest = tmp_path / "book.m4b"
+    shutil.copy(FILE_M4A, dest)
+    cover = BytesIO()
+    Image.new("RGB", (32, 32), (255, 0, 0)).save(cover, "JPEG")
+    mp4 = MP4(str(dest))  # type: ignore[no-untyped-call]
+    mp4["covr"] = [MP4Cover(cover.getvalue(), AtomDataType.IMPLICIT)]  # type: ignore[no-untyped-call]
+    mp4.save()  # type: ignore[no-untyped-call]
+
+    assert (await tags.async_parse_tags(str(dest))).has_cover_image
+    assert await get_embedded_image(str(dest), opener=opener) == cover.getvalue()
+
+
 def _create_mp3_with_cover(tmp_path: pathlib.Path, track_path: str) -> None:
     """Create a short mp3 file with a generated cover image embedded."""
     cover_path = str(tmp_path / "cover.png")
@@ -1766,3 +2056,132 @@ def _create_mp3_with_cover(tmp_path: pathlib.Path, track_path: str) -> None:
         check=True,
         capture_output=True,
     )
+
+
+def _audio_tags_with(raw_tags: dict[str, Any]) -> tags.AudioTags:
+    return tags.AudioTags(
+        raw={},
+        sample_rate=44100,
+        channels=2,
+        bits_per_sample=16,
+        format="flac",
+        bit_rate=None,
+        duration=180.0,
+        tags=raw_tags,
+        has_cover_image=False,
+        filename="track.flac",
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_gain"),
+    [
+        ("-9.75 dB", -9.75),
+        ("-9.75dB", -9.75),
+        ("-9.75DB", -9.75),
+        ("+3.20 dB", 3.2),
+        ("-9.75", -9.75),
+        (" -9.75 dB ", -9.75),
+    ],
+)
+def test_replaygain_gain_tags_accept_unit_variants(value: str, expected_gain: float) -> None:
+    """ReplayGain track and album gain tags parse with or without a space before dB."""
+    audio_tags = _audio_tags_with({"replaygaintrackgain": value, "replaygainalbumgain": value})
+    assert audio_tags.track_loudness == pytest.approx(-18 - expected_gain)
+    assert audio_tags.track_album_loudness == pytest.approx(-18 - expected_gain)
+
+
+@pytest.mark.parametrize("value", ["dB", "loud", ""])
+def test_replaygain_gain_tags_without_number_are_ignored(value: str) -> None:
+    """A ReplayGain gain tag without a number yields no loudness."""
+    audio_tags = _audio_tags_with({"replaygaintrackgain": value, "replaygainalbumgain": value})
+    assert audio_tags.track_loudness is None
+    assert audio_tags.track_album_loudness is None
+
+
+def test_split_items_splits_on_nul() -> None:
+    """A NUL-separated tag value (ID3v2.4 style, also seen in Vorbis comments) is split."""
+    assert split_items("Rock\x00Disco;Funk", allow_unsafe_splitters=True) == (
+        "Rock",
+        "Disco",
+        "Funk",
+    )
+
+
+WMA_ARTIST_MBIDS = ("b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d", "0383dadf-2a4e-4d10-a46a-e9e041da8eb3")
+
+
+def _make_wma(path: pathlib.Path) -> None:
+    """Create a short WMA file without tags."""
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.5",
+            "-c:a", "wmav2", "-fflags", "+bitexact", "-map_metadata", "-1", str(path),
+        ],
+        check=True,
+    )  # fmt: skip
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+async def test_wma_tags_written_by_picard_are_read_in_full(tmp_path: pathlib.Path) -> None:
+    """The tags Picard writes to a WMA file are read in full, also those ffprobe drops."""
+    dest = tmp_path / "track.wma"
+    _make_wma(dest)
+    asf = ASF(str(dest))  # type: ignore[no-untyped-call]
+    asf["Author"] = "Artist One & Artist Two"
+    asf["WM/ARTISTS"] = ["Artist One", "Artist Two"]
+    asf["MusicBrainz/Artist Id"] = list(WMA_ARTIST_MBIDS)
+    asf["WM/Genre"] = ["Rock", "Pop"]
+    asf["WM/Year"] = "2015-03-07"
+    asf["WM/OriginalReleaseTime"] = "1978-06-01"
+    asf["WM/ISRC"] = "USRC17607839"
+    asf["WM/Barcode"] = "012345678905"
+    asf["WM/Lyrics"] = "Some lyrics"
+    asf["WM/IsCompilation"] = "1"
+    asf["WM/TitleSortOrder"] = "Title, The"
+    asf["WM/ArtistSortOrder"] = ["One, Artist", "Two, Artist"]
+    asf.save()
+
+    _tags = await tags.async_parse_tags(str(dest))
+
+    assert _tags.artists == ("Artist One", "Artist Two")
+    assert _tags.musicbrainz_artistids == WMA_ARTIST_MBIDS
+    assert _tags.genres == ("Rock", "Pop")
+    assert _tags.year == 2015
+    assert _tags.release_date == datetime(1978, 6, 1, tzinfo=UTC)
+    assert _tags.isrc == ("USRC17607839",)
+    assert _tags.barcode == "0012345678905"
+    assert _tags.lyrics == "Some lyrics"
+    assert _tags.is_compilation
+    assert _tags.title_sort == "Title, The"
+    assert _tags.artist_sort_names == ("One, Artist", "Two, Artist")
+
+
+def test_parse_asf_tags_multi_value_author_and_album_artist() -> None:
+    """Several values of Author or WM/AlbumArtist name one artist each."""
+    asf_tags = ASFTags()
+    asf_tags["Author"] = ["Artist One", "Artist Two"]
+    asf_tags["WM/AlbumArtist"] = ["Album Artist One", "Album Artist Two"]
+
+    result = _parse_asf_tags(asf_tags)
+
+    assert result["artists"] == ["Artist One", "Artist Two"]
+    assert result["albumartists"] == ["Album Artist One", "Album Artist Two"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1", True),
+        ("0", False),
+        (True, True),
+        (False, False),
+    ],
+)
+def test_parse_asf_tags_compilation_flag(value: str | bool, expected: bool) -> None:
+    """The compilation flag is read as the text Picard writes and as the bool ASF defines."""
+    asf_tags = ASFTags()
+    asf_tags["WM/IsCompilation"] = [value]
+
+    assert _tags_with(_parse_asf_tags(asf_tags)).is_compilation is expected

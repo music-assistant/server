@@ -188,24 +188,6 @@ class IBroadcastProvider(MusicProvider):
                 self._report_skipped_item(MediaType.TRACK, track, "track_id", error)
                 continue
 
-    def _get_artist_item_mapping(
-        self, artist_id: str | int, artist_obj: dict[str, Any]
-    ) -> ItemMapping:
-        # iBroadcast uses artist id 0 for an album without a single artist
-        if not artist_id or str(artist_id) == "0":
-            return self._get_item_mapping(
-                MediaType.ARTIST, VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
-            )
-        return self._get_item_mapping(MediaType.ARTIST, artist_id, str(artist_obj.get("name")))
-
-    def _get_item_mapping(self, media_type: MediaType, key: str | int, name: str) -> ItemMapping:
-        return ItemMapping(
-            media_type=media_type,
-            item_id=str(key),
-            provider=self.instance_id,
-            name=name,
-        )
-
     async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
         """Retrieve playlists from iBroadcast."""
         for playlist in (await self._client.get_playlists()).values():
@@ -263,6 +245,24 @@ class IBroadcastProvider(MusicProvider):
             path=url,
             can_seek=True,
             allow_seek=True,
+        )
+
+    def _get_artist_item_mapping(
+        self, artist_id: str | int, artist_obj: dict[str, Any]
+    ) -> ItemMapping:
+        # iBroadcast uses artist id 0 for an album without a single artist
+        if not artist_id or str(artist_id) == "0":
+            return self._get_item_mapping(
+                MediaType.ARTIST, VARIOUS_ARTISTS_MBID, VARIOUS_ARTISTS_NAME
+            )
+        return self._get_item_mapping(MediaType.ARTIST, artist_id, str(artist_obj.get("name")))
+
+    def _get_item_mapping(self, media_type: MediaType, key: str | int, name: str) -> ItemMapping:
+        return ItemMapping(
+            media_type=media_type,
+            item_id=str(key),
+            provider=self.instance_id,
+            name=name,
         )
 
     async def _get_tracks(self, track_ids: list[int], is_playlist: bool = False) -> list[Track]:

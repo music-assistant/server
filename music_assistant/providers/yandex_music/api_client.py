@@ -24,7 +24,12 @@ from yandex_music import Artist as YandexArtist
 from yandex_music import ClientAsync, MixLink, Search, SessionEvent, TrackShort
 from yandex_music import Playlist as YandexPlaylist
 from yandex_music import Track as YandexTrack
-from yandex_music.exceptions import BadRequestError, NetworkError, UnauthorizedError
+from yandex_music.exceptions import (
+    BadRequestError,
+    NetworkError,
+    NotFoundError,
+    UnauthorizedError,
+)
 
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.throttle_retry import (
@@ -724,7 +729,7 @@ class YandexMusicClient:
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.debug("Error fetching lyrics for track %s: %s", track_id, err)
             return None, False
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - lyrics are optional, service errors vary
             # Catch any other errors (e.g., geo-restrictions, API changes)
             LOGGER.debug("Unexpected error fetching lyrics for track %s: %s", track_id, err)
             return None, False
@@ -762,7 +767,7 @@ class YandexMusicClient:
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.debug("Error fetching lyrics for track %s: %s", track_id, err)
             return None, False
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - lyrics are optional, service errors vary
             # Catch any other errors (e.g., geo-restrictions, API changes)
             LOGGER.debug("Unexpected error fetching lyrics for track %s: %s", track_id, err)
             return None, False
@@ -958,6 +963,9 @@ class YandexMusicClient:
             if isinstance(result, list):
                 return result[0] if result else None
             return result
+        except NotFoundError as err:
+            LOGGER.debug("Playlist %s/%s not found: %s", user_id, playlist_id, err)
+            return None
         except BadRequestError as err:
             LOGGER.error("Error fetching playlist %s/%s: %s", user_id, playlist_id, err)
             return None
@@ -1479,7 +1487,7 @@ class YandexMusicClient:
             )
         except asyncio.CancelledError:
             raise
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - any failure means no stream info
             LOGGER.warning(
                 "get-file-info for track %s: Unexpected %s: %s",
                 track_id,
@@ -1547,6 +1555,8 @@ class YandexMusicClient:
         so it is explicitly excluded.
         """
         if isinstance(err, BadRequestError):
+            return False
+        if isinstance(err, NotFoundError):
             return False
         if isinstance(err, NetworkError) and not self._is_rate_limit_error(err):
             return True

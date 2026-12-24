@@ -14,6 +14,7 @@ from music_assistant.providers.opensubsonic.sonic_provider import (
     CONF_API_KEY,
     CONF_BASE_URL,
     CONF_ENABLE_LEGACY_AUTH,
+    CONF_MUSIC_FOLDER_ID,
 )
 
 if TYPE_CHECKING:
@@ -32,6 +33,7 @@ _ENTRIES = (
     ),
     ConfigEntry(key=CONF_PORT, type=ConfigEntryType.INTEGER, required=False),
     ConfigEntry(key=CONF_PATH, type=ConfigEntryType.STRING, required=False),
+    ConfigEntry(key=CONF_MUSIC_FOLDER_ID, type=ConfigEntryType.INTEGER, required=False),
 )
 
 

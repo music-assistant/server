@@ -139,13 +139,16 @@ CAUSES = (
     "QF: tempo",
     "QF: meter",
     "QF: beat_grid",
+    "QF: intro",
     "rejection -> rescue/fallback/handoff",
+    "blend: shorter rung preferred",
     "blend: longer rungs rejected",
     "blend: short top rung",
     "segue: shrunk for a clash",
     "segue: short quiet material",
 )
-STYLES = ("BLEND", "SEGUE", "FILTER_OUT", "ECHO_OUT", "CUT")
+SEGUE_STYLES = ("SEGUE", "VOCAL_SEGUE")
+STYLES = ("BLEND", "BASS_BLEND", *SEGUE_STYLES, "FILTER_OUT", "ECHO_OUT", "CUT")
 VOCAL_CLASSES = ("both sing", "outgoing only", "incoming only", "neither", "unknown")
 # shipped via and source of the plans that no selection pass won
 _UNPHRASED = {
@@ -183,9 +186,7 @@ class Replayer:
         :param ceiling: Most seconds of outgoing tail to plan with.
         """
         # music_assistant loads from --code, so it is imported only once that is on sys.path
-        from music_assistant.controllers.streams.audio import (  # noqa: PLC0415
-            MIN_CROSSFADE_DURATION,
-        )
+        from music_assistant.constants import MIN_CROSSFADE_DURATION  # noqa: PLC0415
         from music_assistant.controllers.streams.smart_fades.helpers import (  # noqa: PLC0415
             SMART_CROSSFADE_DURATION,
         )
@@ -276,7 +277,7 @@ class Replayer:
         row.update(_plan_facts(ctx, plan, self._passes))
         row.update(_vocal_facts(ctx, plan))
         row.update(_rhythm_facts(ctx, plan))
-        row["cause"] = _cause(row)
+        row["cause"] = _cause(row, self._passes[0])
         return row
 
 
@@ -642,7 +643,7 @@ def _bucket_pool(
 def _plan_facts(ctx: TransitionContext, plan: TransitionPlan, passes: list[_SelectionPass]) -> Row:
     """Tier, style, shape, curves and provenance of a shipped plan."""
     quick_fade = plan.tier.name == "QUICK_FADE"
-    segue = plan.style.name == "SEGUE"
+    segue = plan.style.name in SEGUE_STYLES
     strategy = plan.metrics.strategy.name
     winner = next((p.winner for p in passes if p.winner is not None), None)
     bars: int | str = ""
@@ -767,16 +768,27 @@ def _bar_seconds(deck: Deck) -> float:
     return deck.beats_per_bar * 60.0 / deck.bpm
 
 
-def _cause(row: Row) -> str:
+def _cause(row: Row, main: _SelectionPass) -> str:
     """Name what kept the shipped fade as short as it is; meaningful for short fades only."""
     if row["shipped_via"] != "main":
         return "rejection -> rescue/fallback/handoff"
-    if row["style"] == "SEGUE":
+    if row["style"] in SEGUE_STYLES:
         if row["overlap_s"] < row["segue_ideal_s"] - 1e-3:
+            # The replay can also load a planner from before this guard.
+            head = getattr(main.context, "fade_in_duration", None)
+            if head is not None and row["fadein_trim_s"] + row["segue_ideal_s"] > head + 1e-3:
+                return "segue: short incoming window"
             return "segue: shrunk for a clash"
         return "segue: short quiet material"
     if row["tier"] == "QUICK_FADE":
         return f"QF: {row['qf_trigger']}"
+    if any(
+        not entry.rejected
+        and entry.candidate.plan.style.name == "BLEND"
+        and entry.candidate.spec.bars > row["bars"]
+        for entry in main.scored
+    ):
+        return "blend: shorter rung preferred"
     if row["longer_rejected"]:
         return "blend: longer rungs rejected"
     return "blend: short top rung"
@@ -835,7 +847,9 @@ def _transition_style_section(plans: list[Row]) -> list[str]:
             f"{100 * np.mean(values < 4):5.1f}% {100 * np.mean(values < SHORT_FADE_SECONDS):5.1f}%"
         )
     curves = Counter(
-        f"{row['fadeout_curve']}/{row['fadein_curve']}" for row in plans if row["style"] == "SEGUE"
+        f"{row['fadeout_curve']}/{row['fadein_curve']}"
+        for row in plans
+        if row["style"] in SEGUE_STYLES
     )
     lines.append(f"  segue curves: {dict(curves.most_common())}")
     return lines

@@ -22,7 +22,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
     choose_tier,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 LOGGER = logging.getLogger(__name__)
 
@@ -103,6 +103,17 @@ def _with_downbeats_before(analysis: AudioAnalysisData, end: float) -> AudioAnal
     return analysis
 
 
+def _kicked(bpm: float = 120.0) -> AudioAnalysisData:
+    """Build a 240 s track that kicks throughout."""
+    return analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=bpm)
+
+
+def _kick_from(start: float) -> AudioAnalysisData:
+    """Build a 240 s, 126 BPM track (1.9 s bars) whose kick enters at ``start`` seconds."""
+    t = np.arange(1800) * (240.0 / 1800)
+    return analysis_with_bands(np.where(t < start, 0.02, 0.5), 0.3, 0.3, 0.3, bpm=126.0)
+
+
 def test_context_energy_only_when_vocal_data_missing() -> None:
     """Analyses without a stored vocal-activity timeline disable all vocal-aware masks."""
     context = _context(_analysis(120.0), _analysis(120.0))
@@ -133,16 +144,6 @@ def test_context_builds_incoming_masks_when_only_incoming_timeline_is_valid() ->
     assert context.vocal_in_scoring is not None
     assert context.vocal_out_placement is None
     assert context.vocal_out_scoring is None
-
-
-def test_context_all_masks_none_when_both_timelines_missing() -> None:
-    """Neither side carrying a timeline still yields all four masks as None (unchanged)."""
-    context = _context(_analysis(120.0), _analysis(120.0))
-
-    assert context.vocal_out_placement is None
-    assert context.vocal_in_placement is None
-    assert context.vocal_out_scoring is None
-    assert context.vocal_in_scoring is None
 
 
 def test_context_tier_full_blend_for_compatible_pair() -> None:
@@ -186,6 +187,17 @@ def test_context_tier_full_blend_for_compatible_pair() -> None:
             id="tempo-before-grid",
         ),
         pytest.param(_analysis(120.0), _analysis(150.0), QuickFadeTrigger.TEMPO, id="tempo"),
+        pytest.param(
+            _analysis(120.0), _analysis(128.4), QuickFadeTrigger.TEMPO, id="tempo-past-6-percent"
+        ),
+        # a 5 % gap, and the incoming kick enters in its third bar
+        pytest.param(_kicked(), _kick_from(3.8), QuickFadeTrigger.INTRO, id="intro"),
+        pytest.param(
+            _with_irregular_downbeats(_kicked()),
+            _kick_from(3.8),
+            QuickFadeTrigger.BEAT_GRID,
+            id="grid-before-intro",
+        ),
     ],
 )
 def test_context_records_the_quick_fade_trigger(
@@ -197,10 +209,12 @@ def test_context_records_the_quick_fade_trigger(
     assert context.tier is TransitionTier.QUICK_FADE
     assert context.quick_fade_trigger is trigger
     # the candidate builders' tier call agrees with the context's
-    assert choose_tier(context.outgoing, context.incoming, context.default_anchor) == (
-        context.cross_meter,
-        context.tier,
-    )
+    assert choose_tier(
+        context.outgoing,
+        context.incoming,
+        context.default_anchor,
+        context.incoming_opens_on_beat,
+    ) == (context.cross_meter, context.tier)
 
 
 @pytest.mark.parametrize(
@@ -220,6 +234,32 @@ def test_context_blend_has_no_quick_fade_trigger(
     assert context.quick_fade_trigger is None
 
 
+@pytest.mark.parametrize(
+    ("fade_out", "fade_in"),
+    [
+        pytest.param(_kicked(), _kick_from(0.0), id="kick-in-the-first-bar"),
+        pytest.param(_kicked(), _kick_from(1.9), id="kick-in-the-second-bar"),
+        # 126 vs 123 BPM is a 2.4 % gap
+        pytest.param(_kicked(123.0), _kick_from(3.8), id="late-kick-within-3-percent"),
+        pytest.param(_analysis(120.0), _analysis(126.0), id="no-band-data"),
+    ],
+)
+def test_context_blends_an_opening_beat_or_a_small_gap(
+    fade_out: AudioAnalysisData, fade_in: AudioAnalysisData
+) -> None:
+    """Above a 3 % gap an incoming kick in its first two bars keeps the blend; within 3 % any."""
+    context = _context(fade_out, fade_in)
+
+    assert context.tier is TransitionTier.FULL_BLEND
+    assert context.quick_fade_trigger is None
+    assert choose_tier(
+        context.outgoing,
+        context.incoming,
+        context.default_anchor,
+        context.incoming_opens_on_beat,
+    ) == (context.cross_meter, context.tier)
+
+
 def test_context_mix_out_anchor_is_downbeat_snapped() -> None:
     """An outro whose energy decays below the mix-out floor anchors at that (downbeat) point."""
     bins = np.full(1800, 0.5, dtype=np.float32)
@@ -235,6 +275,19 @@ def test_context_mix_out_anchor_is_downbeat_snapped() -> None:
     assert anchor == pytest.approx(25.0, abs=0.3)
     assert context.audio_end > anchor + 1.0
     assert float(np.min(np.abs(context.outgoing.downbeats - anchor))) < 0.05
+
+
+def test_context_keeps_a_usable_mix_out_when_the_downbeat_is_too_early() -> None:
+    """A downbeat at seven seconds must not discard an otherwise usable 8.5s anchor."""
+    bins = np.full(1800, 0.5, dtype=np.float32)
+    bins[np.linspace(0, 240.0, 1800) >= 203.5] = 0.2
+
+    ctx = _context(_analysis(120.0, rms_energy=bins), _analysis(120.0))
+
+    assert ctx.audio_end == 45.0
+    assert ctx.default_anchor == pytest.approx(8.5, abs=0.1)
+    assert ctx.mix_out_anchor == ctx.default_anchor
+    assert ctx.early_downbeat
 
 
 def test_context_quiet_audible_outro_anchors_at_its_audible_end(
@@ -296,11 +349,11 @@ def test_context_tier_folds_kick_anchor_like_the_old_planner() -> None:
     t = np.linspace(0, 240.0, 1800)
     low = env(1.0)
     low[t >= 208.0] = 0.05  # kick dies at media 208 -> kick anchor at buffer-local 11
-    out = _analysis_with_bands(low, env(0.5), env(0.5), env(0.3))
+    out = analysis_with_bands(low, env(0.5), env(0.5), env(0.3))
     rms = np.full(1800, 0.5, dtype=np.float32)
     rms[t >= 225.0] = 0.2  # full-band mix-out at buffer-local ~30, audible to the end
     out.rms_energy = rms.tolist()
-    inc = _analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
+    inc = analysis_with_bands(env(1.0), env(0.5), env(0.5), env(0.3))
 
     context = _context(out, inc)
 
@@ -317,6 +370,20 @@ def test_context_tier_folds_kick_anchor_like_the_old_planner() -> None:
     assert plan.tier is TransitionTier.FULL_BLEND
     assert plan.fade_out_window == pytest.approx(context.audio_end, abs=0.1)
     assert plan.metrics.audible_outgoing_trim <= plan.crossfade_duration
+
+
+def test_context_kick_anchor_keeps_eighth_downbeat() -> None:
+    """The downbeat at the kick cutoff counts toward the minimum for a blend."""
+    # This fractional buffer offset rounds the eighth downbeat past its anchor in float32.
+    duration = 241.9
+    low = np.where(np.linspace(0, duration, 1800) < 214.0, 1.0, 0.05)
+    out = analysis_with_bands(low, 0.5, 0.5, 0.3, duration=duration, bpm=126.0)
+    inc = analysis_with_bands(1.0, 0.5, 0.5, 0.3, bpm=126.0)
+
+    context = _context(out, inc)
+
+    assert context.default_anchor == context.kick_anchor
+    assert context.tier is TransitionTier.FULL_BLEND
 
 
 def _quiet_from(start: float, duration: float = 240.0) -> np.ndarray:
@@ -428,8 +495,8 @@ class TestKickFacts:
         """The outgoing kick dies at media 220s; the incoming kick plays from the start."""
         low = np.full(1800, 0.5, dtype=np.float32)
         low[np.arange(1800) * (240.0 / 1800) >= 220.0] = 0.01
-        out = _analysis_with_bands(low, 0.3, 0.3, 0.3)
-        inc = _analysis_with_bands(0.5, 0.3, 0.3, 0.3)
+        out = analysis_with_bands(low, 0.3, 0.3, 0.3)
+        inc = analysis_with_bands(0.5, 0.3, 0.3, 0.3)
 
         context = _context(out, inc)
 

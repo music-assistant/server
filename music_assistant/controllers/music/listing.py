@@ -20,6 +20,7 @@ from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.helpers import create_safe_string, create_sort_name
 from music_assistant_models.media_items import (
     Album,
+    Audiobook,
     BrowseFolder,
     ItemMapping,
     MediaCollection,
@@ -87,6 +88,7 @@ def apply_listing[ItemT: ListingItem](
     limit: int | None = None,
     offset: int = 0,
     random_seed: int | None = None,
+    presorted: bool = False,
 ) -> list[ItemT]:
     """
     Search, sort and page a listing assembled in memory.
@@ -103,6 +105,7 @@ def apply_listing[ItemT: ListingItem](
     :param limit: Maximum number of items to return; None (or 0) returns them all.
     :param offset: Number of items to skip.
     :param random_seed: Keep random ordering stable across pages with the same seed.
+    :param presorted: The source already lists the items in the asked order; they keep it.
     :raises InvalidDataError: When the listing does not offer the sort field.
     """
     field, direction = resolve_listing_sort(listing, sort_field, sort_direction)
@@ -122,7 +125,7 @@ def apply_listing[ItemT: ListingItem](
                 )
             )
             random.Random(random_seed).shuffle(result)  # noqa: S311 - reproducible order, not security
-    elif field != SortField.ORIGINAL:
+    elif field != SortField.ORIGINAL and not presorted:
         if (sort_key := _SORT_KEYS.get(field)) is None:
             raise InvalidDataError(f"Sort field {field.value} cannot be sorted in memory")
         if tie_key := _TIE_KEYS.get(field):
@@ -161,20 +164,20 @@ def _date_added(item: ListingItem) -> float:
 
 
 def _release_date(item: ListingItem) -> float:
-    """Return the release timestamp, falling back to January 1 of the release year."""
-    if not isinstance(item, Album):
+    """Return the release timestamp, falling back to January 1 of an album's release year."""
+    if not isinstance(item, Album | Audiobook):
         return float("-inf")
     if released := item.metadata.release_date:
         return (
             released if released.tzinfo is not None else released.replace(tzinfo=UTC)
         ).timestamp()
     # a stored year outside datetime's range (an unvalidated tag) counts as unknown
-    if (year := item.year) and MINYEAR <= year <= MAXYEAR:
+    if isinstance(item, Album) and (year := item.year) and MINYEAR <= year <= MAXYEAR:
         return datetime(year, 1, 1, tzinfo=UTC).timestamp()
     return float("-inf")
 
 
-def _duration(item: ListingItem) -> int:
+def _duration(item: ListingItem) -> float:
     # a collection carries the duration of all its items in its metadata
     if isinstance(item, MediaCollection):
         return item.metadata.duration or 0

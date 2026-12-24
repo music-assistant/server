@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
-from music_assistant_models.enums import ExternalID, ImageType
+from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
 from music_assistant_models.errors import InvalidProviderID, InvalidProviderURI
 from music_assistant_models.helpers import create_safe_string, get_global_cache_value
 from music_assistant_models.media_items import (
@@ -25,16 +27,18 @@ from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.external_ids import is_valid_isrc
+from music_assistant.helpers.json import json_dumps
 from music_assistant.helpers.uri import canonical_provider_url, discogs_id_from_url, parse_uri
 from music_assistant.helpers.util import parse_optional_bool
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from music_assistant_models.enums import MediaType
 
     from music_assistant.controllers.music.media.base import AudiobookSyncDetails
+    from music_assistant.helpers.database import DatabaseConnection
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.music_provider import MusicProvider
     from music_assistant.providers.musicbrainz.models import MusicBrainzRecording
@@ -42,6 +46,10 @@ if TYPE_CHECKING:
 # the trigram tokenizer of the FTS5 search index cannot match
 # search terms shorter than 3 characters
 MIN_FTS_TERM_LENGTH: Final[int] = 3
+
+_GENRE_LOOKUP_TABLE: Final[str] = "temp.genre_lookup"
+# the TEMP table is shared by everything on the library connection, so one user at a time
+_genre_lookup_lock = asyncio.Lock()
 
 
 class ResumePoint(NamedTuple):
@@ -120,6 +128,81 @@ def search_name_match_clause(
         f"{db_table}.item_id IN "
         f"(SELECT rowid FROM {db_table}_fts WHERE {db_table}_fts MATCH :{param_name})"
     )
+
+
+def copy_search_providers(
+    providers: Iterable[MusicProvider],
+    media_type: MediaType,
+    mappings: Iterable[ProviderMapping],
+    allowed: Collection[str] | None,
+    preferred: Collection[str],
+) -> list[MusicProvider]:
+    """
+    Return the streaming services to search for a copy of an item, in search order.
+
+    One account of each service the item has no copy on, the playback user's own accounts first.
+
+    :param providers: The music providers to choose from.
+    :param media_type: The media type of the item.
+    :param mappings: The copies the item has.
+    :param allowed: The provider instances that may serve the playback, None for all.
+    :param preferred: The provider instances the playback user owns.
+    """
+    known_domains = {mapping.provider_domain for mapping in mappings}
+    candidates: dict[str, MusicProvider] = {}
+    # one account per service: a copy found on it widens to its other accounts anyway
+    for provider in sorted(providers, key=lambda provider: provider.instance_id not in preferred):
+        if (
+            provider.domain in known_domains
+            or provider.domain in candidates
+            or (allowed is not None and provider.instance_id not in allowed)
+            or not provider.available
+            or not provider.is_streaming_provider
+            or ProviderFeature.SEARCH not in provider.supported_features
+            or media_type not in provider.supported_media_types
+        ):
+            continue
+        candidates[provider.domain] = provider
+    return list(candidates.values())
+
+
+@asynccontextmanager
+async def genre_lookup_table(
+    database: DatabaseConnection, raw_name_to_genres: Mapping[str, Sequence[int]]
+) -> AsyncGenerator[str]:
+    """
+    Hold the ``(raw_name, genre_id)`` pairs in an indexed TEMP table and yield its name.
+
+    Raw names are lowercased so they can be joined on ``LOWER(TRIM(g.value))``. Only one scope
+    holds the table at a time, so scopes must not be nested; the table is emptied on exit.
+
+    :param database: The library database connection to hold the table on.
+    :param raw_name_to_genres: The genre ids each raw genre name resolves to.
+    """
+    # one JSON param instead of a param per pair keeps huge libraries under SQLite's variable limit
+    pairs = [[name, gid] for name, gids in raw_name_to_genres.items() for gid in gids]
+    async with _genre_lookup_lock:
+        # a TEMP table because SQLite does not index a json_each CTE and would scan it
+        # for every genre value of every row
+        await database.execute(
+            f"CREATE TEMP TABLE IF NOT EXISTS {_GENRE_LOOKUP_TABLE}("
+            "raw_name TEXT NOT NULL, genre_id INTEGER NOT NULL, "
+            "PRIMARY KEY(raw_name, genre_id)) WITHOUT ROWID"
+        )
+        try:
+            # names that only differ in case lower to the same pair
+            await database.execute(
+                f"INSERT OR IGNORE INTO {_GENRE_LOOKUP_TABLE}(raw_name, genre_id) "
+                "SELECT LOWER(json_extract(value, '$[0]')), json_extract(value, '$[1]') "
+                "FROM json_each(:pairs)",
+                {"pairs": json_dumps(pairs)},
+            )
+            yield _GENRE_LOOKUP_TABLE
+        finally:
+            # emptied instead of dropped: a DROP fails while another statement on the
+            # shared connection is still in progress
+            await database.execute(f"DELETE FROM {_GENRE_LOOKUP_TABLE}")
+            await database.commit()
 
 
 def sort_search_result[SortItemT: MediaItemType | ItemMapping](

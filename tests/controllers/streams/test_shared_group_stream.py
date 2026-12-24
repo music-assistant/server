@@ -10,7 +10,8 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import StreamsController
-from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+from music_assistant.controllers.streams.live_sources import LiveSources
+from tests.common import MockProtocol, MockProvider, attach_mock, bind_queue_id, mock_player_mass
 
 PCM_FORMAT = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
 SHARED_URI = "http://ma.local/shared/group.flac"
@@ -35,6 +36,7 @@ def _streams(mass: MagicMock) -> StreamsController:
     """Return a streams controller on a mocked server, for the choice of the audio source."""
     streams = StreamsController.__new__(StreamsController)
     streams.mass = mass
+    streams._live_sources = LiveSources(streams)
     return streams
 
 
@@ -51,7 +53,9 @@ async def test_member_gets_the_stream_of_a_group_that_has_an_id_of_its_own() -> 
         protocol_class=_SharingGroup,
     )
     assert group.player_id != "ugp_abc"
-    media = PlayerMedia(uri=SHARED_URI, source_id=group.player_id)
+    media = PlayerMedia(
+        uri=SHARED_URI, source_id=bind_queue_id(mass.player_queues, group.player_id)
+    )
 
     stream = _streams(mass).get_stream(media, PCM_FORMAT, player_id="member_protocol")
 
@@ -70,7 +74,10 @@ async def test_other_media_of_the_group_is_no_shared_stream() -> None:
         player_type=PlayerType.GROUP,
         protocol_class=_SharingGroup,
     )
-    media = PlayerMedia(uri="http://radio.local/stream.mp3", source_id=group.player_id)
+    media = PlayerMedia(
+        uri="http://radio.local/stream.mp3",
+        source_id=bind_queue_id(mass.player_queues, group.player_id),
+    )
     other_stream = MagicMock()
 
     with patch(

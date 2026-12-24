@@ -18,11 +18,19 @@ from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.external_ids import is_valid_isrc
 from music_assistant.helpers.json import make_utf8_safe
 from music_assistant.helpers.security import is_safe_path, real_path_of_fd
+from music_assistant.helpers.util import disc_folder_number, has_disc_marker, try_parse_int
 
-from .constants import IMAGE_EXTENSIONS, METADATA_IMAGE_STEMS, NFO_FILENAMES
+from .constants import (
+    IMAGE_EXTENSIONS,
+    LYRICS_FILE_EXTENSION,
+    METADATA_IMAGE_STEMS,
+    NFO_FILENAMES,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+    from music_assistant.helpers.tags import AudioTags
 
 logger = logging.getLogger(__name__)
 
@@ -246,7 +254,7 @@ class FileSystemItem:
 
 def is_metadata_file(item: FileSystemItem) -> bool:
     """
-    Return True for a recognized local metadata file (album/artist NFO or a folder image).
+    Return True for a recognized local metadata file (album/artist NFO, folder image, lyrics file).
 
     Metadata files are never imported as media: they carry no provider mapping of their own
     and are only used to detect a change worth reparsing their representative track.
@@ -260,7 +268,7 @@ def is_metadata_file(item: FileSystemItem) -> bool:
         return item.filename.lower() in NFO_FILENAMES
     if ext in IMAGE_EXTENSIONS:
         return item.name.lower() in METADATA_IMAGE_STEMS
-    return False
+    return ext == LYRICS_FILE_EXTENSION
 
 
 def is_image_file(item: FileSystemItem) -> bool:
@@ -285,6 +293,36 @@ def get_folder_signature(items: list[FileSystemItem]) -> str:
     """
     parts = sorted(f"{x.relative_path}\0{x.checksum}\0{x.file_size}" for x in items)
     return hashlib.sha256("\0\0".join(parts).encode()).hexdigest()
+
+
+def is_later_chapter_file(tags: AudioTags) -> bool:
+    """
+    Return whether the own tags of an audiobook file mark it as a later chapter of its book.
+
+    :param tags: The tags of the audiobook file.
+    """
+    # a file carrying its own embedded chapter markers can be a standalone audiobook,
+    # so its track number alone does not make it a chapter file of another book
+    track_tag = tags.tags.get("track")
+    if not track_tag or tags.chapters:
+        return False
+    track_num = try_parse_int(str(track_tag).split("/")[0], None)
+    return track_num is not None and track_num > 1
+
+
+def get_audiobook_folder(folder: str) -> str:
+    """
+    Return the folder of the book that the audiobook files in the given folder belong to.
+
+    A disc folder (Disc 1, CD 2, Disk 3, DVD 4) inside another folder belongs to the book of
+    that folder, any other folder (such as Volume 2) holds a book of its own.
+
+    :param folder: The folder that holds the files, relative to the source.
+    """
+    parent, name = os.path.split(folder)
+    if parent and disc_folder_number(name) is not None:
+        return parent
+    return folder
 
 
 def get_valid_isrcs(isrcs: Iterable[str], path: str, log: logging.Logger) -> list[str]:
@@ -396,6 +434,10 @@ _DATE_PREFIX_RE = re.compile(
 )
 
 
+# a trailing year marker: " (1994)", " [1994]" or " - 1994"
+_YEAR_SUFFIX_RE = re.compile(r"(?:\s*[(\[]\d{4}[)\]]|\s+-\s+\d{4})$")
+
+
 def _strip_date_prefix(name: str) -> str:
     """Strip one recognized leading release-date/year marker from a folder name, if present."""
     return _DATE_PREFIX_RE.sub("", name, count=1)
@@ -453,6 +495,7 @@ def get_album_dir(
     album_sort: str | None = None,
     *,
     exact_only: bool = False,
+    album_artists: Iterable[str] = (),
 ) -> str | None:
     """
     Return the album (or parent) directory of a track, or None when no folder matches.
@@ -464,6 +507,8 @@ def get_album_dir(
         Ignored when `exact_only` is set: a sort-name alias is itself a relaxed heuristic.
     :param exact_only: Only accept an exact (normalized) match of the plain name, skipping
         every relaxed layout/alias/date-prefix heuristic below.
+    :param album_artists: The album's artist names; a parent folder named after one of them
+        is not taken for a self-titled album whose own folder carries extras such as a year.
     """
     # the plain name's own bounded search (nearer level first) completes in full before the
     # sort-name alias is ever tried, so an alias match at track_dir can never outrank an exact
@@ -471,6 +516,7 @@ def get_album_dir(
     candidate_names = (
         (album_name,) if exact_only else (name for name in (album_name, album_sort) if name)
     )
+    track_dirname = Path(track_dir).name
     for candidate_name in candidate_names:
         parentdir = track_dir
         # account for disc sublevel by ignoring 1 level if needed
@@ -481,10 +527,35 @@ def get_album_dir(
                 if exact_only
                 else _dir_matches_album(dirname, candidate_name)
             )
-            if matches:
+            # a parent named after the album artist, above a folder that already names the
+            # album (with extras such as a year), is the artist folder of a self-titled album
+            if matches and not (
+                parentdir != track_dir
+                and any(compare_strings(artist, dirname, True) for artist in album_artists)
+                and not has_disc_marker(track_dirname)
+                and _dir_matches_album(track_dirname, candidate_name)
+            ):
                 return parentdir
             parentdir = os.path.dirname(parentdir)
     return None
+
+
+def album_from_folder_name(dirname: str) -> tuple[str, str | None]:
+    """
+    Return the album name and the artist name, if any, a folder name gives.
+
+    Reads the folder names `get_album_dir` matches to an album: a year in front or behind
+    ("1978 - Jazz", "Jazz (1978)") is left out, and "Artist - Album" gives the artist as well.
+
+    :param dirname: The name of the folder.
+    """
+    name = _YEAR_SUFFIX_RE.sub("", _strip_date_prefix(dirname.strip()))
+    artist: str | None = None
+    if " - " in name:
+        artist, name = (part.strip() for part in name.split(" - ", 1))
+    album = _YEAR_SUFFIX_RE.sub("", _strip_date_prefix(name)).strip()
+    # a folder named after a year alone keeps its whole name
+    return (album, artist or None) if album else (dirname.strip(), None)
 
 
 def get_relative_path(base_path: str, path: str) -> str:
@@ -657,6 +728,18 @@ def recursive_iter(
                         )
 
 
+def natural_sort_key(name: str) -> tuple[int | str, ...]:
+    """
+    Return the key that sorts names case insensitive with their numbers in numeric order.
+
+    This is the order the frontend sorts names in (Part 2 before Part 10).
+
+    :param name: The name to sort.
+    """
+    # isdigit() also matches characters like superscripts which int() cannot convert
+    return tuple(int(s) if s.isdecimal() else s.casefold() for s in re.split(r"(\d+)", name))
+
+
 def sorted_scandir(
     base_path: str, sub_path: str, sort: bool = False, dir_fd: int | None = None
 ) -> list[FileSystemItem]:
@@ -670,12 +753,6 @@ def sorted_scandir(
     :param sort: Sort the entries by (natural) name.
     :param dir_fd: Open descriptor of the directory at sub_path, listed instead of sub_path.
     """
-
-    def nat_key(name: str) -> tuple[int | str, ...]:
-        """Sort key for natural sorting, case insensitive to match the frontend sorting."""
-        # isdigit() also matches characters like superscripts which int() cannot convert
-        return tuple(int(s) if s.isdecimal() else s.casefold() for s in re.split(r"(\d+)", name))
-
     if base_path not in sub_path:
         sub_path = os.path.join(base_path, sub_path)
     items: list[FileSystemItem] = []
@@ -725,7 +802,7 @@ def sorted_scandir(
         return sorted(
             items,
             # sort by (natural) name
-            key=lambda x: nat_key(x.name),
+            key=lambda x: natural_sort_key(x.name),
         )
     return items
 

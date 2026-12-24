@@ -1,0 +1,102 @@
+# serializer version: 1
+# name: test_the_ffmpeg_commands_of_a_stereo_stream[mono-dsp-flow]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 1 -channel_layout mono -ar 48000 -acodec pcm_s16le -f s16le -i - -af pan=stereo|c0=c0|c1=c0 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af pan=stereo|FL=0.707945784*FL|FR=FR,biquad=b0=1.02315093:b1=-1.99571785:b2=0.976849065:a0=1.04619219:a1=-1.99571785:a2=0.953807812:c=FL -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 1 -channel_layout mono -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_a_stereo_stream[mono-dsp-single]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 1 -channel_layout mono -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 1 -channel_layout mono -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 1 -channel_layout mono -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 1 -channel_layout mono -ar 48000 -acodec pcm_f32le -f f32le -i - -af pan=stereo|c0=c0|c1=c0,pan=stereo|FL=0.707945784*FL|FR=FR,biquad=b0=1.02315093:b1=-1.99571785:b2=0.976849065:a0=1.04619219:a1=-1.99571785:a2=0.953807812:c=FL,aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_a_stereo_stream[mono-plain-flow]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 1 -channel_layout mono -ar 48000 -acodec pcm_s16le -f s16le -i - -af pan=stereo|c0=c0|c1=c0 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 1 -channel_layout mono -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_a_stereo_stream[mono-plain-single]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 1 -channel_layout mono -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 1 -channel_layout mono -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 1 -channel_layout mono -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 1 -channel_layout mono -ar 48000 -acodec pcm_f32le -f f32le -i - -af pan=stereo|c0=c0|c1=c0,aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_a_stereo_stream[stereo-dsp-flow]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af pan=stereo|FL=0.707945784*FL|FR=FR,biquad=b0=1.02315093:b1=-1.99571785:b2=0.976849065:a0=1.04619219:a1=-1.99571785:a2=0.953807812:c=FL -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_a_stereo_stream[stereo-dsp-single]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af pan=stereo|FL=0.707945784*FL|FR=FR,biquad=b0=1.02315093:b1=-1.99571785:b2=0.976849065:a0=1.04619219:a1=-1.99571785:a2=0.953807812:c=FL -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_a_stereo_stream[stereo-plain-flow]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_a_stereo_stream[stereo-plain-single]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_other_stereo_streams[24-bit-file-flow]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s24le -f s24le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s24le -f s24le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_other_stereo_streams[24-bit-file-single]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s24le -f s24le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s24le -f s24le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_other_stereo_streams[5.1-file-flow]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -af aresample=ochl=stereo:rematrix_maxval=1 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_other_stereo_streams[5.1-file-single]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -af aresample=ochl=stereo:rematrix_maxval=1 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_other_stereo_streams[flac-stream-flow]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -sample_fmt s16 -ar 48000 -f flac -compression_level 0 -frame_size 4096 -',
+  ])
+# ---
+# name: test_the_ffmpeg_commands_of_other_stereo_streams[flac-stream-single]
+  list([
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -i - -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -i <files>/file.flac -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_s16le -f s16le -',
+    'ffmpeg -hide_banner -loglevel info -nostats -ignore_unknown -protocol_whitelist hls,http,https,tcp,tls,crypto,data,rtp,udp,file,pipe,fd -probesize 8096 -analyzeduration 500000 -readrate 1.0 -readrate_initial_burst 10 -readrate_catchup 2 -ac 2 -channel_layout stereo -ar 48000 -acodec pcm_f32le -f f32le -i - -af aresample=resampler=swr:osf=s16:dither_method=triangular_hp -ac 2 -channel_layout stereo -sample_fmt s16 -ar 48000 -f flac -compression_level 0 -frame_size 4096 -',
+  ])
+# ---

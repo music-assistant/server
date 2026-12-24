@@ -370,7 +370,11 @@ async def test_sync_lookups_stay_unfiltered(playlists: PlaylistController) -> No
 @pytest.mark.parametrize(
     ("user", "expected"),
     [
-        pytest.param(OWNER, PlaylistAccess(owner=OWNER.user_id), id="member"),
+        pytest.param(
+            OWNER,
+            PlaylistAccess(owner=OWNER.user_id, sharing=ProviderSharing.MEMBERS),
+            id="member",
+        ),
         pytest.param(HA_SYSTEM, None, id="home-assistant-system-user"),
         pytest.param(None, None, id="internal"),
     ],
@@ -381,7 +385,11 @@ async def test_create_playlist_records_the_creator_as_owner(
     user: User | None,
     expected: PlaylistAccess | None,
 ) -> None:
-    """A new Music Assistant playlist is private to its creator; system callers make household ones."""
+    """
+    A new playlist is owned by its creator and shared with all users except guests.
+
+    System callers make playlists of the whole home.
+    """
     provider = MagicMock()
     provider.domain = provider.instance_id = "builtin"
     provider.name = "Music Assistant"
@@ -399,6 +407,48 @@ async def test_create_playlist_records_the_creator_as_owner(
         created = await playlists.create_playlist("Created", media_types=[MediaType.TRACK])
 
     assert created.access == expected
+
+
+async def test_home_assistant_plays_a_new_playlist_until_it_is_made_personal(
+    playlists: PlaylistController, music_mass_module: MusicAssistant
+) -> None:
+    """The Home Assistant account verifies and plays a new playlist, but not a personal one."""
+    provider = MagicMock()
+    provider.domain = provider.instance_id = "builtin"
+    provider.name = "Music Assistant"
+    provider.supported_features = {ProviderFeature.PLAYLIST_CREATE_TRACKS}
+    provider.create_playlist = AsyncMock(return_value=_playlist("For automations"))
+    # a music source of the owner alone narrows the sources of the Home Assistant account
+    sources = {
+        "builtin": None,
+        "spotify--owner": ProviderAccess(owner=OWNER.user_id, sharing=ProviderSharing.PRIVATE),
+    }
+    set_music_source_access(music_mass_module, sources)
+    music = music_mass_module.music
+    try:
+        with (
+            _as_user(OWNER),
+            patch.object(music_mass_module, "get_provider", return_value=provider),
+            patch("music_assistant.controllers.music.media.playlists.MusicProvider", MagicMock),
+        ):
+            created = await playlists.create_playlist("For automations")
+        # the uri Home Assistant builds for a library playlist
+        uri = f"library://playlist/{created.item_id}"
+        with _as_user(HA_SYSTEM):
+            assert await music.verify_item_uri(uri) is True
+        music.check_item_playable_for_user(created, HA_SYSTEM)
+
+        with _as_user(OWNER):
+            personal = await playlists.set_access(
+                created.item_id, ProviderSharing.PRIVATE, owner=OWNER.user_id
+            )
+        with _as_user(HA_SYSTEM):
+            assert await music.verify_item_uri(uri) is False
+        with pytest.raises(MediaNotFoundError):
+            music.check_item_playable_for_user(personal, HA_SYSTEM)
+    finally:
+        for instance_id in sources:
+            music_mass_module.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
 
 
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "domain-fallback"])
@@ -872,12 +922,12 @@ async def test_a_music_assistant_playlist_takes_no_uri_of_a_hidden_source(
 ) -> None:
     """The builtin provider stores the uri as given, so one naming a hidden source is left out."""
     target = await _add(playlists, _playlist("Target", PlaylistAccess(owner=MEMBER.user_id)))
-    provider = MagicMock(spec=MusicProvider)
+    provider = MagicMock(spec=BuiltinProvider)
     provider.domain = provider.instance_id = "builtin"
     provider.type, provider.available = ProviderType.MUSIC, True
     provider.supported_features = {ProviderFeature.PLAYLIST_TRACKS_EDIT}
     provider.get_playlist_tracks = AsyncMock(return_value=[])
-    provider.add_playlist_tracks = AsyncMock()
+    provider.add_playlist_items = AsyncMock(return_value=[])
     sources = {
         "builtin": None,
         "spotify_theirs": ProviderAccess(owner=OWNER.user_id, sharing=ProviderSharing.PRIVATE),
@@ -899,9 +949,10 @@ async def test_a_music_assistant_playlist_takes_no_uri_of_a_hidden_source(
                 ],
                 MEMBER.user_id,
             )
-        provider.add_playlist_tracks.assert_awaited_once_with(
+        provider.add_playlist_items.assert_awaited_once_with(
             next(iter(target.provider_mappings)).item_id,
             ["spotify_mine://track/t1", "library://track/1"],
+            {},
         )
     finally:
         for instance_id in sources:
@@ -912,12 +963,13 @@ async def test_add_task_does_not_count_items_the_provider_skipped(
     playlists: PlaylistController, music_mass_module: MusicAssistant
 ) -> None:
     """Items the provider reports as skipped are not counted as added."""
-    target = await _add(playlists, _playlist("Partial add", PlaylistAccess(owner=MEMBER.user_id)))
+    target = await _add(playlists, _playlist("Partial add", provider_domain="deezer"))
     provider = MagicMock()
-    provider.domain = provider.instance_id = "builtin"
+    provider.domain = provider.instance_id = "deezer"
     provider.available = True
     provider.supported_features = {ProviderFeature.PLAYLIST_TRACKS_EDIT}
     provider.get_playlist_tracks = AsyncMock(return_value=[])
+    provider.forget_playlist_tracks = AsyncMock()
 
     async def add_tracks(_prov_playlist_id: str, uris: list[str]) -> None:
         report_current_task_failure(f"Can't add {uris[-1]}")
@@ -946,13 +998,13 @@ async def test_add_task_does_not_count_items_the_provider_skipped(
         ):
             await playlists._handle_add_playlist_tracks(
                 target.item_id,
-                ["deezer://track/1", "deezer://track/2", "bandcamp://track/3"],
+                ["deezer://track/1", "deezer://track/2", "deezer://track/3"],
                 MEMBER.user_id,
             )
     finally:
         ACTIVE_TASK_CONTEXT.reset(token)
 
-    assert progress_texts[-1] == "Added 2 item(s) to playlist"
+    assert progress_texts[-1] == "Added 2 item(s) to playlist, 1 left out"
 
 
 async def test_library_add_command_ignores_a_supplied_record(
@@ -1052,6 +1104,7 @@ async def test_collaborator_edit_completes_its_bookkeeping(
     provider.available = True
     provider.supported_features = {ProviderFeature.PLAYLIST_TRACKS_EDIT}
     provider.remove_playlist_tracks = AsyncMock()
+    provider.forget_playlist_tracks = AsyncMock()
 
     with (
         patch.object(music_mass_module, "get_provider", return_value=provider),
@@ -1107,3 +1160,71 @@ async def test_release_user_playlists(
     assert (await playlists.get_library_item(untouched.item_id)).access == untouched.access
     # the record only we write never looks like this, so the row must not outlive the test
     await playlists.remove_item_from_library(unreadable.item_id)
+
+
+@pytest.fixture
+def plugin_provider(music_mass_module: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Serve a plugin provider that composes playlists, such as the smart playlists, by its id."""
+    instance_id = "smart_playlist"
+    provider = MagicMock()
+    provider.domain = provider.instance_id = instance_id
+    provider.type = ProviderType.PLUGIN
+    monkeypatch.setattr(
+        music_mass_module,
+        "get_provider",
+        lambda requested, *_args, **_kwargs: provider if requested == instance_id else None,
+    )
+    return instance_id
+
+
+async def test_a_plugin_playlist_keeps_its_record_and_is_shared_by_its_owner(
+    playlists: PlaylistController, plugin_provider: str
+) -> None:
+    """A playlist Music Assistant composes through a plugin carries a record of its own."""
+    added = await _add(
+        playlists,
+        _playlist("Plugin", PlaylistAccess(owner=OWNER.user_id), provider_domain=plugin_provider),
+    )
+    assert added.access == PlaylistAccess(owner=OWNER.user_id)
+
+    with _as_user(OWNER):
+        updated = await playlists.set_access(
+            added.item_id, ProviderSharing.MEMBERS, owner=OWNER.user_id
+        )
+
+    assert updated.access == PlaylistAccess(owner=OWNER.user_id, sharing=ProviderSharing.MEMBERS)
+
+
+async def test_tracks_by_plugin_id_hide_a_playlist_the_caller_may_not_see(
+    playlists: PlaylistController, plugin_provider: str
+) -> None:
+    """The items of a private plugin playlist can not be read by its id on the plugin."""
+    added = await _add(
+        playlists,
+        _playlist(
+            "Plugin hidden", PlaylistAccess(owner=OWNER.user_id), provider_domain=plugin_provider
+        ),
+    )
+    plugin_id = next(iter(added.provider_mappings)).item_id
+
+    with _as_user(MEMBER), pytest.raises(MediaNotFoundError):
+        await playlists.tracks(plugin_id, plugin_provider)
+
+
+async def test_owner_renames_its_plugin_playlist(
+    playlists: PlaylistController, plugin_provider: str
+) -> None:
+    """A member may change the name of a plugin playlist it owns, like a built-in one."""
+    added = await _add(
+        playlists,
+        _playlist(
+            "Plugin before", PlaylistAccess(owner=OWNER.user_id), provider_domain=plugin_provider
+        ),
+    )
+    update = deepcopy(added)
+    update.name = "Plugin after"
+
+    with _as_user(OWNER):
+        await playlists.update_playlist(added.item_id, update, overwrite=True)
+
+    assert (await playlists.get_library_item(added.item_id)).name == "Plugin after"

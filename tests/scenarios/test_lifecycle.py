@@ -9,9 +9,11 @@ from unittest.mock import ANY
 
 import pytest
 from music_assistant_models.enums import (
+    ChannelLayout,
     EventType,
     IdentifierType,
     PlayerFeature,
+    PlayerType,
     ProviderTier,
 )
 from music_assistant_models.player import PlayerMedia
@@ -29,6 +31,7 @@ from music_assistant.helpers.config_entries import (
     create_connected_players_entry,
     create_player_selector,
 )
+from tests.scenarios.players import DEN, PRE_SPLIT_DEN_TV, PRE_SPLIT_WEB_PLAYER, WEB_PLAYER
 
 from .harness import DEFAULT_FEATURES, TEST_TRACK_URI, Event, Role, Scenario, VisiblePlayer
 
@@ -42,9 +45,6 @@ LIVING = {
     IdentifierType.IP_ADDRESS: "192.168.1.21",
 }
 TV = {IdentifierType.MAC_ADDRESS: "F4:F5:D8:00:00:02", IdentifierType.IP_ADDRESS: "192.168.1.22"}
-DEN = {IdentifierType.MAC_ADDRESS: "00:11:22:33:44:55", IdentifierType.IP_ADDRESS: "192.168.1.30"}
-# what Sendspin reports for a browser or app session today
-WEB_PLAYER: dict[str, Any] = {"hidden_by_default": True, "private": True}
 
 MEDIA = PlayerMedia(uri="http://ma.local/stream/track.flac")
 
@@ -525,7 +525,7 @@ async def test_disabling_a_player_takes_it_out_and_enabling_brings_it_back(
         (player_id, False)
     ]
     assert scenario.removals() == []
-    # as on dev: the last update of the player, then the config event of the save
+    # the last update of the player, then the config event of the save
     assert scenario.events(
         EventType.PLAYER_UPDATED,
         EventType.PLAYER_CONFIG_UPDATED,
@@ -674,6 +674,8 @@ async def test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_clie
     await scenario.register(browser)
     await scenario.play("sendspin_web_3f2a")
     await scenario.idle()
+    queue_id = scenario.mass.player_queues.queue_id_for("sendspin_web_3f2a")
+    assert await scenario.saved_queue(queue_id) == [TEST_TRACK_URI]
     scenario.mass.player_queues.clear("sendspin_web_3f2a")
     await scenario.idle()
     scenario.clear_events()
@@ -684,11 +686,11 @@ async def test_a_browser_player_whose_queue_was_cleared_is_removed_when_its_clie
     assert scenario.visible_players() == []
     assert await scenario.player_configs() == []
     assert scenario.removals() == [("sendspin_web_3f2a", None)]
-    assert await scenario.saved_queue("sendspin_web_3f2a") is None
+    assert await scenario.saved_queue(queue_id) is None
 
 
 async def test_a_player_the_user_removes_is_announced_as_removed(scenario: Scenario) -> None:
-    """A player the user removes is announced as removed, without data, as before the split."""
+    """A player the user removes is announced as removed, without data."""
     wiim = await scenario.add_provider("wiim")
     living = wiim.protocol("wiim_living", "Living", identifiers=LIVING)
     await scenario.register(living)
@@ -724,6 +726,8 @@ async def test_a_player_that_is_not_there_is_announced_once_when_it_is_removed(
     player_id = scenario.single_player(protocol).player_id
     await scenario.play(player_id)
     await scenario.idle()
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    assert await scenario.saved_queue(queue_id) == [TEST_TRACK_URI]
     if state == "disabled":
         await scenario.disable(player_id)
     elif state == "provider_not_loaded":
@@ -742,7 +746,7 @@ async def test_a_player_that_is_not_there_is_announced_once_when_it_is_removed(
 
     assert scenario.removals() == [(player_id, None)]
     assert scenario.mass.config.get(f"{CONF_PLAYERS}/{player_id}") is None
-    assert await scenario.saved_queue(player_id) is None
+    assert await scenario.saved_queue(queue_id) is None
 
 
 async def test_the_player_that_goes_in_a_merge_is_announced_as_removed(
@@ -793,6 +797,8 @@ async def test_a_disabled_player_that_goes_in_a_merge_is_announced_as_removed(
     absorb_id = scenario.single_player(tv_cast).player_id
     await scenario.play(absorb_id)
     await scenario.idle()
+    absorbed_queue_id = scenario.mass.player_queues.queue_id_for(absorb_id)
+    assert await scenario.saved_queue(absorbed_queue_id) == [TEST_TRACK_URI]
     await scenario.disable(absorb_id)
     await scenario.idle()
     scenario.clear_events()
@@ -802,18 +808,7 @@ async def test_a_disabled_player_that_goes_in_a_merge_is_announced_as_removed(
 
     assert scenario.removals() == [(absorb_id, None)]
     assert scenario.mass.config.get(f"{CONF_PLAYERS}/{absorb_id}") is None
-    assert await scenario.saved_queue(absorb_id) is None
-
-
-# the stored config of a web player as written before the split, where every player was stored
-PRE_SPLIT_WEB_PLAYER: dict[str, Any] = {
-    "player_id": "sendspin_web_3f2a",
-    "provider": "sendspin",
-    "player_type": "player",
-    "enabled": True,
-    "default_name": "Web Browser",
-    "values": {"sendspin_static_delay": 120},
-}
+    assert await scenario.saved_queue(absorbed_queue_id) is None
 
 
 @pytest.mark.parametrize(
@@ -993,43 +988,6 @@ async def test_pre_split_session_only_player_the_user_disabled_stays_disabled(
     ]
 
 
-# the stored config of a protocol-only player as written before the split: a universal player
-# config and the configs of its protocols pointing at it
-PRE_SPLIT_DEN_TV: dict[str, dict[str, Any]] = {
-    "upf3eba71c": {
-        "player_id": "upf3eba71c",
-        "provider": "universal_player",
-        "player_type": "player",
-        "enabled": True,
-        "name": "Den TV",
-        "default_name": "Den",
-        "values": {
-            "linked_protocol_ids": ["airplay_den", "cast_den"],
-            "created_at": 1794243987775090000,
-            "device_identifiers": {
-                "mac_address": "00:11:22:33:44:55",
-                "ip_address": "192.168.1.30",
-            },
-            "device_info": {"model": "Fake airplay", "manufacturer": "Fake"},
-        },
-    },
-    "airplay_den": {
-        "player_id": "airplay_den",
-        "provider": "airplay",
-        "player_type": "protocol",
-        "enabled": True,
-        "default_name": "Den",
-        "values": {"protocol_parent_id": "upf3eba71c"},
-    },
-    "cast_den": {
-        "player_id": "cast_den",
-        "provider": "chromecast",
-        "player_type": "protocol",
-        "enabled": True,
-        "default_name": "Den",
-        "values": {"protocol_parent_id": "upf3eba71c"},
-    },
-}
 # the same config as an interrupted shutdown leaves it: the parent's protocol list never written
 HALF_WRITTEN_DEN_TV = deepcopy(PRE_SPLIT_DEN_TV)
 del HALF_WRITTEN_DEN_TV["upf3eba71c"]["values"]["linked_protocol_ids"]
@@ -1171,7 +1129,8 @@ async def test_a_player_whose_own_protocol_was_unlinked_stays_at_the_next_start(
     assert ("wiim_living", "Living Room") in [
         (player.player_id, player.name) for player in scenario.visible_players()
     ]
-    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/wiim_living/values") == queue_values
+    queue_id = scenario.mass.player_queues.queue_id_for("wiim_living")
+    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}/values") == queue_values
 
 
 def _older_version_record(
@@ -1443,3 +1402,80 @@ async def test_a_browser_player_is_offered_to_a_plugin_only_while_it_is_its_choi
         living_id,
         "sendspin_web_3f2a",
     ]
+
+
+@pytest.mark.parametrize("reported_type", [PlayerType.MULTI_CHANNEL, PlayerType.STEREO_PAIR])
+async def test_a_multi_channel_player_shows_the_layout_of_its_speakers(
+    scenario: Scenario, reported_type: PlayerType
+) -> None:
+    """
+    A set of speakers is a multi-channel player with the layout its provider reports.
+
+    A provider that still reports a stereo pair gives a multi-channel player as well. A layout
+    the provider reports later shows right away; a single speaker has no layout.
+    """
+    chromecast = await scenario.add_provider("chromecast")
+    pair = chromecast.protocol(
+        "cast_living", "Living", type=reported_type, channel_layout=ChannelLayout.STEREO
+    )
+    speaker = chromecast.protocol("cast_den", "Den", identifiers=DEN)
+    await scenario.register(pair)
+    await scenario.register(speaker)
+    await scenario.idle()
+    living_id, den_id = scenario.player_of(pair), scenario.player_of(speaker)
+    assert living_id is not None
+    assert den_id is not None
+
+    living, den = scenario.player(living_id), scenario.player(den_id)
+    assert living is not None
+    assert den is not None
+    assert (living.type, living.channel_layout) == (PlayerType.MULTI_CHANNEL, ChannelLayout.STEREO)
+    assert (den.type, den.channel_layout) == (PlayerType.PLAYER, None)
+
+    await scenario.report(pair, channel_layout=ChannelLayout.LAYOUT_5_1)
+
+    living = scenario.player(living_id)
+    assert living is not None
+    assert living.channel_layout == ChannelLayout.LAYOUT_5_1
+
+
+async def test_a_player_stored_as_a_stereo_pair_is_a_multi_channel_player(
+    scenario: Scenario,
+) -> None:
+    """
+    A player an older version stored as a stereo pair is a multi-channel player.
+
+    It is one from the start, also while its device is away, and it is stored as one.
+    """
+    chromecast = await scenario.add_provider("chromecast")
+    pair = chromecast.protocol(
+        "cast_living",
+        "Living",
+        type=PlayerType.MULTI_CHANNEL,
+        channel_layout=ChannelLayout.STEREO,
+    )
+    await scenario.register(pair)
+    await scenario.idle()
+    living_id = scenario.player_of(pair)
+    assert living_id is not None
+    scenario.set_present("cast_living", False)
+
+    await scenario.seed_config({CONF_PLAYERS: {living_id: {"player_type": "stereo_pair"}}})
+    await scenario.idle()
+
+    living = scenario.player(living_id)
+    assert living is not None
+    assert (living.available, living.type) == (False, PlayerType.MULTI_CHANNEL)
+    assert scenario.mass.config.get(f"{CONF_PLAYERS}/{living_id}/player_type") == "multi_channel"
+
+    scenario.set_present("cast_living", True)
+    await scenario.register(scenario.protocol("cast_living"))
+    await scenario.idle()
+
+    living = scenario.player(living_id)
+    assert living is not None
+    assert (living.available, living.type, living.channel_layout) == (
+        True,
+        PlayerType.MULTI_CHANNEL,
+        ChannelLayout.STEREO,
+    )

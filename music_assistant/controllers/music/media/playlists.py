@@ -31,15 +31,24 @@ from music_assistant_models.errors import (
     InvalidDataError,
     InvalidProviderURI,
     MediaNotFoundError,
+    ProviderPermissionDenied,
     ProviderUnavailableError,
     ResourceBusyError,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
 )
 from music_assistant_models.helpers import create_safe_string
-from music_assistant_models.media_items import Playlist, PlaylistSummary, ProviderMapping, Track
+from music_assistant_models.media_items import (
+    Album,
+    Playlist,
+    PlaylistSummary,
+    ProviderMapping,
+    Track,
+)
 
 from music_assistant.constants import (
     DB_TABLE_PLAYLISTS,
+    EXTERNAL_ID_PROVIDER,
     HOMEASSISTANT_SYSTEM_USER,
     PLAYLIST_MEDIA_TYPES,
     PlaylistPlayableItem,
@@ -51,6 +60,11 @@ from music_assistant.controllers.music.listing_cache import (
     Listing,
     cached_listing,
     invalidate_listings,
+    kept_listing,
+)
+from music_assistant.controllers.streams.stream_sources import (
+    StreamSourceMode,
+    read_stream_source_policy,
 )
 from music_assistant.controllers.tasks.context import (
     get_current_task,
@@ -74,7 +88,9 @@ from music_assistant.helpers.playlists import (
     media_item_to_playlist_item,
 )
 from music_assistant.helpers.provider_access import access_allows, visible_music_sources
+from music_assistant.helpers.throttle_retry import is_rate_limit_error
 from music_assistant.helpers.uri import create_uri, parse_uri
+from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.models.media_capabilities import MediaCatalogMixin
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
@@ -85,7 +101,13 @@ from music_assistant.models.music_provider import (
 from .audiobooks import AudiobooksController
 from .base import MediaControllerBase
 from .radio import RadioController
-from .tracks import TrackProviderMatch, TracksController
+from .tracks import (
+    PROVIDER_MATCH_ERRORS,
+    ProviderMatchFailures,
+    TrackProviderMatch,
+    TracksController,
+    rate_limit_issue,
+)
 
 _PROVIDER_PLAYLIST_ADD_BATCH_SIZE: Final[int] = 100
 _MIGRATION_REPORT_DETAIL_LIMIT: Final[int] = 200
@@ -97,6 +119,16 @@ _PLAYLIST_DETAILS_ERRORS: Final[tuple[type[Exception], ...]] = (
     *PROVIDER_FETCH_ERRORS,
     NotImplementedError,
 )
+# the items of a playlist that can't be listed for the user are looked up one by one instead;
+# a service that is unreachable or asks to wait ends the add, as each lookup would hit it too
+_PARENT_LISTING_ERRORS: Final[tuple[type[Exception], ...]] = (
+    InsufficientPermissions,
+    InvalidDataError,
+    MediaNotFoundError,
+    NotImplementedError,
+    ProviderPermissionDenied,
+)
+_ALREADY_IN_PLAYLIST: Final[str] = "Already in the playlist"
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -133,6 +165,7 @@ class _PlaylistMigrationTrackResult:
     provider_matches: tuple[TrackProviderMatch, ...] = ()
     ambiguous_providers: tuple[str, ...] = ()
     failed_providers: tuple[str, ...] = ()
+    rate_limited_providers: tuple[str, ...] = ()
     used_library_item: bool = False
     ambiguous: bool = False
     error: str | None = None
@@ -436,18 +469,20 @@ class PlaylistController(MediaControllerBase[Playlist]):
             # when manually creating a playlist, it's always in the library
             prov_mapping.in_library = True
         if provider.domain == "builtin":
-            playlist.access = self._new_playlist_access(get_current_user())
+            playlist.access = self.new_playlist_access(get_current_user())
         # add the new playlist to the library
         return await self.add_item_to_library(playlist, False)
 
     async def add_playlist_tracks(
-        self, db_playlist_id: str | int, uris: list[str]
+        self, db_playlist_id: str | int, uris: list[str], parent_uri: str | None = None
     ) -> BackgroundTask:
         """
         Queue adding items to a playlist.
 
         :param db_playlist_id: Library playlist id.
         :param uris: Item URIs to add to the playlist.
+        :param parent_uri: URI of the playlist the items were picked from, if any.
+            Saves looking up each of them for a playlist of Music Assistant itself.
         :return: Managed background task for the requested playlist update.
         """
         playlist_name = (await self._get_editable_library_item(db_playlist_id)).name
@@ -455,7 +490,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
         user_id = user.user_id if user else None
         return self.mass.tasks.run_background_task(
             name=f"Add items to playlist {playlist_name}",
-            handler=lambda: self._handle_add_playlist_tracks(db_playlist_id, uris, user_id),
+            handler=lambda: self._handle_add_playlist_tracks(
+                db_playlist_id, uris, user_id, parent_uri
+            ),
             translation_key="add_playlist_tracks",
             translation_owner=self.translation_owner,
             translation_args=[playlist_name],
@@ -664,7 +701,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         playlist, playlist_generation = await builtin_prov.import_playlist(m3u_data)
         for prov_mapping in playlist.provider_mappings:
             prov_mapping.in_library = True
-        playlist.access = self._new_playlist_access(get_current_user())
+        playlist.access = self.new_playlist_access(get_current_user())
         db_playlist = await self.add_item_to_library(playlist, False)
         effective_match_policy = match_policy or (
             PlaylistMatchPolicy.BEST_EFFORT if library_matching else None
@@ -848,7 +885,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         if user is not None and not has_scope(user, Scope.LIBRARY_MANAGE):
             playlist = await self.get_library_item(item_id)
             self._check_may_manage(playlist)
-            if not self._is_builtin_playlist(playlist) or not playlist.is_editable:
+            if not self._is_music_assistant_playlist(playlist) or not playlist.is_editable:
                 raise InsufficientPermissions(
                     f"The {Scope.LIBRARY_MANAGE.value} scope is required to change this playlist"
                 )
@@ -886,7 +923,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         playlist = await self.get_library_item(item_id)
         if not manages_library:
             self._check_visible(playlist)
-        if not self._is_builtin_playlist(playlist):
+        if not self._is_music_assistant_playlist(playlist):
             raise InvalidDataError(
                 f"{playlist.name} follows the sharing of its music source",
                 translation_key="playlist_follows_source",
@@ -970,6 +1007,32 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         self._check_may_manage(item)
 
+    def check_edit_allowed(self, item: Playlist) -> None:
+        """
+        Raise when the calling user may not change the contents of the given playlist.
+
+        :param item: The library playlist about to be changed.
+        :raises MediaNotFoundError: The caller may not see the playlist.
+        :raises InsufficientPermissions: The caller may see, but not edit the playlist.
+        """
+        # a library manager is never masked, anyone else must be able to see it first
+        if not self._may_manage(item):
+            self._check_visible(item)
+        self._check_may_edit_items(item)
+
+    def new_playlist_access(self, user: User | None) -> PlaylistAccess | None:
+        """
+        Return the access record for a Music Assistant playlist the given user creates.
+
+        :param user: The creating user, None for an internal caller.
+        :return: A record that makes the user the owner and shares the playlist with all users
+            except guests, None for a playlist of the whole home.
+        """
+        if user is None or user.username == HOMEASSISTANT_SYSTEM_USER:
+            return None
+        # shared by default, so Home Assistant automations and voice can play it too
+        return PlaylistAccess(owner=user.user_id, sharing=ProviderSharing.MEMBERS)
+
     def visible_to_caller(self, playlist: Playlist) -> bool:
         """
         Return whether the calling user may see the given playlist.
@@ -1007,7 +1070,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         # source, or its rights, since the task was queued
         user = await self._task_user(user_id)
         set_current_user(user)
-        destination_access = self._new_playlist_access(user)
+        destination_access = self.new_playlist_access(user)
         source_playlist = await self._get_visible_library_item(source_playlist_id)
         if source_playlist.is_dynamic:
             raise InvalidDataError("Dynamic playlists can not be migrated")
@@ -1058,7 +1121,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         minimum_confidence = match_policy_minimum_confidence(match_policy)
         unique_tracks = {self._migration_track_key(track): track for track in source_tracks}
         allowed_provider_instance_set = set(allowed_provider_instances)
-        failed_provider_instances: set[str] = set()
+        provider_failures = ProviderMatchFailures()
         completed = 0
 
         async def resolve_track(
@@ -1071,7 +1134,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 minimum_confidence,
                 allowed_provider_instance_set,
                 trust_source_mappings,
-                failed_provider_instances,
+                provider_failures,
             )
             completed += 1
             _update_stage_progress(
@@ -1103,6 +1166,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             "best_effort": 0,
             "skipped": len(unsupported_items),
             "ambiguous": 0,
+            "rate_limited": 0,
             "library_matches": 0,
             "provider_matches": 0,
         }
@@ -1127,6 +1191,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 issue = f"Ambiguous match on {provider_name}"
                 report_current_task_failure(f"{track_label}: {issue.lower()}")
                 provider_issues.append((track_label, issue))
+            for provider_name in result.rate_limited_providers:
+                issue = rate_limit_issue(provider_name)
+                report_current_task_failure(f"{track_label}: {issue.lower()}")
+                if provider.domain == "builtin":
+                    provider_issues.append((track_label, issue))
             if provider.domain == "builtin" and result.track:
                 continue
             if result.mapping:
@@ -1141,6 +1210,14 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 continue
             if result.error:
                 skipped_items.append((track_label, result.error))
+                continue
+            if result.rate_limited_providers:
+                skipped_items.append(
+                    (
+                        track_label,
+                        "; ".join(map(rate_limit_issue, result.rate_limited_providers)),
+                    )
+                )
                 continue
             reason = (
                 "multiple equally likely matches" if result.ambiguous else "no acceptable match"
@@ -1158,6 +1235,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 counts["skipped"] += 1
                 if result.ambiguous:
                     counts["ambiguous"] += 1
+                if result.rate_limited_providers:
+                    counts["rate_limited"] += 1
                 continue
             if (
                 not provider.playlist_duplicates_supported
@@ -1237,6 +1316,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 )
             except (
                 ResourceTemporarilyUnavailable,
+                RetriesExhausted,
                 ProviderUnavailableError,
                 MediaNotFoundError,
                 ClientError,
@@ -1333,13 +1413,16 @@ class PlaylistController(MediaControllerBase[Playlist]):
         minimum_confidence: TrackMatchConfidence,
         allowed_provider_instances: set[str],
         trust_source_mappings: bool,
-        failed_provider_instances: set[str],
+        provider_failures: ProviderMatchFailures,
     ) -> _PlaylistMigrationTrackResult:
         """Resolve one source track for a migration destination."""
-        if provider.domain != "builtin" and provider.instance_id in failed_provider_instances:
-            return _PlaylistMigrationTrackResult(
-                error=f"Matching unavailable on {provider.name} after an earlier failure"
-            )
+        if provider.domain != "builtin":
+            if provider_failures.blocked(provider.instance_id):
+                return _PlaylistMigrationTrackResult(
+                    error=f"Matching unavailable on {provider.name} after an earlier failure"
+                )
+            if provider_failures.rate_limited(provider.instance_id):
+                return _PlaylistMigrationTrackResult(rate_limited_providers=(provider.name,))
         try:
             if provider.domain == "builtin":
                 enrichment = await self.mass.music.tracks.enrich_provider_mappings(
@@ -1347,13 +1430,22 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     minimum_confidence=minimum_confidence,
                     provider_instance_ids=allowed_provider_instances,
                     trust_track_mappings=trust_source_mappings,
-                    failed_provider_instances=failed_provider_instances,
+                    provider_failures=provider_failures,
+                    # the library row of the track may come from another (or a disabled)
+                    # local source, so a local copy elsewhere is only found by searching
+                    search_non_streaming_without_mapping=True,
+                    # a local copy always plays first in this mode, so a streaming copy
+                    # is not worth the extra searches
+                    skip_streaming_after_local_match=(
+                        read_stream_source_policy(self.mass).mode == StreamSourceMode.PREFER_LOCAL
+                    ),
                 )
                 return _PlaylistMigrationTrackResult(
                     track=enrichment.track if enrichment.track.provider_mappings else None,
                     provider_matches=enrichment.matches,
                     ambiguous_providers=enrichment.ambiguous_providers,
                     failed_providers=enrichment.failed_providers,
+                    rate_limited_providers=enrichment.rate_limited_providers,
                     used_library_item=enrichment.used_library_item,
                 )
             library_track = await self.mass.music.tracks.get_library_match(track)
@@ -1365,6 +1457,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 allowed_provider_instances=allowed_provider_instances,
                 trust_base_mapping=trust_source_mappings,
             )
+            provider_failures.record_success(provider.instance_id)
             if not result.match:
                 return _PlaylistMigrationTrackResult(
                     used_library_item=library_track is not None,
@@ -1376,14 +1469,13 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 confidence=result.match.confidence,
                 used_library_item=library_track is not None,
             )
-        except (
-            ResourceTemporarilyUnavailable,
-            ProviderUnavailableError,
-            ClientError,
-            OSError,
-            TimeoutError,
-        ) as err:
-            failed_provider_instances.add(provider.instance_id)
+        except PROVIDER_MATCH_ERRORS as err:
+            if provider.domain != "builtin":
+                # the enrichment records the failure of each provider it asked itself, an
+                # error escaping it can not be charged to one of them
+                provider_failures.record_failure(provider.instance_id, err)
+            if is_rate_limit_error(err):
+                return _PlaylistMigrationTrackResult(rate_limited_providers=(provider.name,))
             return _PlaylistMigrationTrackResult(
                 error=self._migration_error_message(
                     err,
@@ -1532,6 +1624,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     f"| Existing library matches used | {counts['library_matches']} |",
                     f"| Additional provider mappings found | {counts['provider_matches']} |",
                     f"| Skipped | {counts['skipped']} |",
+                    f"| Rate limited | {counts['rate_limited']} |",
                 )
             )
         else:
@@ -1542,6 +1635,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     f"| Best effort | {counts['best_effort']} |",
                     f"| Skipped | {counts['skipped']} |",
                     f"| Ambiguous | {counts['ambiguous']} |",
+                    f"| Rate limited | {counts['rate_limited']} |",
                 )
             )
         cls._add_report_table(
@@ -1660,7 +1754,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 # only a Music Assistant playlist carries a record of its own; a playlist of a
                 # music service follows the access of that service
                 "access": serialize_to_json(item.access)
-                if item.access and self._is_builtin_playlist(item)
+                if item.access and self._is_music_assistant_playlist(item)
                 else None,
             },
         )
@@ -1748,14 +1842,14 @@ class PlaylistController(MediaControllerBase[Playlist]):
             library_item = await self._get_visible_library_item(item_id)
             provider_instance_id_or_domain, item_id = self._select_provider_id(library_item)
             return item_id, provider_instance_id_or_domain, library_item
-        if self._is_builtin_provider(provider_instance_id_or_domain) and (
-            builtin_item := await self.get_library_item_by_prov_id(
+        if self._is_music_assistant_provider(provider_instance_id_or_domain) and (
+            composed_item := await self.get_library_item_by_prov_id(
                 item_id, provider_instance_id_or_domain
             )
         ):
             # the access record of a Music Assistant playlist lives on its library row
-            self._check_visible(builtin_item)
-            return item_id, provider_instance_id_or_domain, builtin_item
+            self._check_visible(composed_item)
+            return item_id, provider_instance_id_or_domain, composed_item
         return item_id, provider_instance_id_or_domain, None
 
     def _playlist_provider(
@@ -1874,7 +1968,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
             track.audio_metadata = track_metadata
 
     async def _handle_add_playlist_tracks(  # noqa: C901, PLR0912
-        self, db_playlist_id: str | int, uris: list[str], user_id: str | None
+        self,
+        db_playlist_id: str | int,
+        uris: list[str],
+        user_id: str | None,
+        parent_uri: str | None = None,
     ) -> None:
         """Handle adding playlist items inside a managed task."""
         # ruff: noqa: PLR0915
@@ -1890,13 +1988,15 @@ class PlaylistController(MediaControllerBase[Playlist]):
             msg = f"Playlist {playlist.name} is not editable"
             raise InvalidDataError(msg)
         # Validate uris to prevent code injection
-        for index, uri in enumerate(uris, start=1):
+        uris_to_validate = [*uris, parent_uri] if parent_uri else uris
+        for index, uri in enumerate(uris_to_validate, start=1):
+            await asyncio.sleep(0)  # yield to eventloop
             _update_stage_progress(
                 index,
-                total_requested,
+                len(uris_to_validate),
                 0,
                 10,
-                f"Validating request {index}/{total_requested}",
+                f"Validating request {index}/{len(uris_to_validate)}",
             )
             # Prevent code injection via newlines in URIs
             if "\n" in uri or "\r" in uri:
@@ -1915,9 +2015,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
             msg = f"Provider {playlist_prov.name} does not support editing playlists"
             raise InvalidDataError(msg)
 
-        # sets to track existing tracks
+        # track the existing items by id and by uri
         cur_playlist_track_ids: set[str] = set()
-        cur_playlist_track_uris: set[str] = set()
+        cur_playlist_items: dict[str, PlaylistPlayableItem] = {}
 
         # collect current track IDs and URIs
         update_current_task_progress_text("Loading current playlist items")
@@ -1925,11 +2025,23 @@ class PlaylistController(MediaControllerBase[Playlist]):
             if item.item_id:
                 cur_playlist_track_ids.add(item.item_id)
             if item.uri:
-                cur_playlist_track_uris.add(item.uri)
+                cur_playlist_items[item.uri] = item
+            await asyncio.sleep(0)  # yield to eventloop
+
+        # the items as their playlist lists them, by uri
+        listed_items: dict[str, PlaylistPlayableItem] = {}
+        # the items that are not added, each with the reason
+        left_out: list[tuple[str, str]] = []
+
+        def leave_out(uri: str, reason: str, item: PlaylistPlayableItem | None = None) -> None:
+            """Note an item that is not added, by its name when that is known."""
+            item = item or listed_items.get(uri)
+            left_out.append((self._playlist_item_label(item) if item else uri, reason))
 
         # unwrap URIs to individual track URIs
         unwrapped_uris: list[str] = []
         for index, uri in enumerate(uris, start=1):
+            await asyncio.sleep(0)  # yield to eventloop
             _update_stage_progress(
                 index,
                 total_requested,
@@ -1943,6 +2055,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 self.logger.warning(
                     "Not adding %s to playlist %s - not a valid uri", uri, playlist.name
                 )
+                leave_out(uri, "Not a valid uri")
                 continue
             # music assistant-style uri
             # provider://media_type/item_id
@@ -1960,6 +2073,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 async for item in self.iter_tracks(item_id, provider_instance_id_or_domain):
                     if item.uri is not None:
                         unwrapped_uris.append(item.uri)
+                        listed_items[item.uri] = item
+                    await asyncio.sleep(0)  # yield to eventloop
             elif media_type in PLAYLIST_MEDIA_TYPES:
                 unwrapped_uris.append(uri)
             else:
@@ -1968,7 +2083,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, "Media type not supported in playlists")
                 continue
+
+        if parent_uri and len(uris) > 1 and playlist_prov.domain == "builtin":
+            listed_items.update(await self._list_parent(parent_uri))
 
         # work out the track id's that need to be added
         # filter out duplicates and items that not exist on the provider.
@@ -1976,6 +2095,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         hidden_sources = self._hidden_sources()
         total_candidates = len(unwrapped_uris)
         for index, uri in enumerate(unwrapped_uris, start=1):
+            await asyncio.sleep(0)  # yield to eventloop
             _update_stage_progress(
                 index,
                 total_candidates,
@@ -1984,18 +2104,19 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 f"Matching item {index}/{total_candidates}",
             )
             # skip if item already in the playlist
-            if uri in cur_playlist_track_uris:
+            if uri in cur_playlist_items:
                 self.logger.info(
                     "Not adding %s to playlist %s - it already exists",
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, _ALREADY_IN_PLAYLIST, cur_playlist_items[uri])
                 continue
 
             # special: the builtin provider can handle uri's from all providers (with uri as id)
             if playlist_prov.domain == "builtin":
-                # it stores the uri as given, so one naming a source the user may not see is
-                # left out here (it resolves the items itself, as this user, when read)
+                # it takes the uri as given, so one naming a source the user may not see is
+                # left out here (it resolves the items itself, as this user)
                 _, provider_instance_id_or_domain, _ = await parse_uri(uri)
                 if provider_instance_id_or_domain in hidden_sources:
                     self.logger.warning(
@@ -2003,6 +2124,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                         uri,
                         playlist.name,
                     )
+                    leave_out(uri, "Not on one of your music sources")
                     continue
                 ids_to_add.append(uri)
                 continue
@@ -2017,6 +2139,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, "Media type not supported by this playlist")
                 continue
 
             # skip if item already in the playlist
@@ -2026,6 +2149,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, _ALREADY_IN_PLAYLIST)
                 continue
 
             # if target playlist is an exact provider match, we can add it
@@ -2041,6 +2165,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, "Podcast episodes must be added to a provider-specific playlist")
                 continue
 
             # not exact match - try to get a match for the item on the playlist's provider
@@ -2049,7 +2174,20 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 "AudiobooksController | RadioController | TracksController",
                 self.mass.music.get_controller(media_type),
             )
-            if media_type == MediaType.TRACK:
+            # a track known only by an external id costs its lookup and nothing more
+            looked_up: Track | None = None
+            if provider_instance_id_or_domain == EXTERNAL_ID_PROVIDER:
+                try:
+                    looked_up = await self.mass.music.tracks.get(
+                        item_id, EXTERNAL_ID_PROVIDER, allow_update_metadata=False, recursive=False
+                    )
+                except MediaNotFoundError as err:
+                    self.logger.warning("Can't add %s to playlist %s - %s", uri, playlist.name, err)
+                    report_current_task_failure(f"Can't add {uri} to playlist: {err}")
+                    leave_out(uri, str(err))
+                    continue
+                full_item = looked_up
+            elif media_type == MediaType.TRACK:
                 assert isinstance(controller, TracksController)  # for type checking
                 full_item = await controller.get(
                     item_id,
@@ -2069,13 +2207,22 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 and playlist_prov.domain not in track_prov_domains
             ):
                 # try to match the track to the playlist's provider
-                full_item.provider_mappings.update(
-                    await controller.match_provider(
+                if looked_up is not None:
+                    # the album the lookup found is the reference, so no album search runs
+                    album = looked_up.album
+                    matches = await self.mass.music.tracks.match_provider(
+                        looked_up,
+                        playlist_prov,
+                        strict=False,
+                        ref_albums=[album] if isinstance(album, Album) else [],
+                    )
+                else:
+                    matches = await controller.match_provider(
                         full_item,  # type: ignore[arg-type]
                         playlist_prov,
                         strict=False,
                     )
-                )
+                full_item.provider_mappings.update(matches)
 
             # a track can contain multiple versions on the same provider
             # simply sort by quality and just add the first available version
@@ -2085,6 +2232,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 if not item_mapping.available:
                     continue
                 if item_mapping.item_id in cur_playlist_track_ids:
+                    leave_out(uri, _ALREADY_IN_PLAYLIST, full_item)
                     break  # already existing in the playlist
                 item_prov = self.mass.music.get_visible_provider(item_mapping.provider_instance)
                 if not item_prov:
@@ -2094,17 +2242,20 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     item_prov.instance_id,
                     item_mapping.item_id,
                 )
-                if track_version_uri in cur_playlist_track_uris:
+                if track_version_uri in cur_playlist_items:
                     self.logger.warning(
                         "Not adding %s to playlist %s - it already exists",
                         full_item.name,
                         playlist.name,
                     )
+                    leave_out(uri, _ALREADY_IN_PLAYLIST, full_item)
                     break  # already existing in the playlist
                 # Add item to provider-specific playlist
                 if item_prov.instance_id == playlist_prov.instance_id:
-                    if item_mapping.item_id not in ids_to_add:
-                        ids_to_add.append(item_mapping.item_id)
+                    if item_mapping.item_id in ids_to_add:
+                        leave_out(uri, _ALREADY_IN_PLAYLIST, full_item)
+                        break
+                    ids_to_add.append(item_mapping.item_id)
                     self.logger.info(
                         "Adding %s to playlist %s",
                         full_item.name,
@@ -2118,20 +2269,101 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     playlist.name,
                     playlist_prov.name,
                 )
+                leave_out(uri, f"Not available on {playlist_prov.name}", full_item)
 
         if not ids_to_add:
-            update_current_task_progress(100, "No new playlist items to add")
+            self._report_added_items(playlist, 0, left_out)
             return
 
         # actually add the tracks to the playlist on the provider
         update_current_task_progress(90, f"Adding {len(ids_to_add)} item(s) to playlist")
         task = get_current_task()
         failures_before = task.failure_count if task else 0
-        await playlist_prov.add_playlist_tracks(playlist_prov_item_id, ids_to_add)
-        # the provider reports each item it could not add as a task failure
-        skipped = task.failure_count - failures_before if task else 0
-        await self._request_metadata_refresh(playlist)
-        update_current_task_progress(100, f"Added {len(ids_to_add) - skipped} item(s) to playlist")
+        added = len(ids_to_add)
+        refused = 0
+        try:
+            if playlist_prov.domain == "builtin":
+                not_added = await cast("BuiltinProvider", playlist_prov).add_playlist_items(
+                    playlist_prov_item_id, ids_to_add, listed_items
+                )
+                for name, reason in not_added:
+                    leave_out(name, reason)
+                    await asyncio.sleep(0)  # yield to eventloop
+                added -= len(not_added)
+            else:
+                await playlist_prov.add_playlist_tracks(playlist_prov_item_id, ids_to_add)
+                # the provider reports each item it could not add as a task failure
+                refused = task.failure_count - failures_before if task else 0
+                added -= refused
+        finally:
+            # an add that fails or is cancelled part way can leave some of the items added
+            await self._after_tracks_change(playlist, playlist_prov, playlist_prov_item_id)
+        self._report_added_items(playlist, added, left_out, refused)
+
+    async def _list_parent(self, parent_uri: str) -> dict[str, PlaylistPlayableItem]:
+        """Return the items of a playlist as it lists them, by uri, none when it can't be listed."""
+        listed_items: dict[str, PlaylistPlayableItem] = {}
+        media_type, provider_instance_id_or_domain, item_id = await parse_uri(parent_uri)
+        if media_type != MediaType.PLAYLIST:
+            return listed_items
+        try:
+            # the user picked the items from the listing, so it is usually still there
+            items = await self._kept_tracks(item_id, provider_instance_id_or_domain)
+            if items is None:
+                # tracks() would serve a part of the playlist when one of its pages fails
+                items = await collect_cooperatively(
+                    self.iter_tracks(item_id, provider_instance_id_or_domain)
+                )
+        except _PARENT_LISTING_ERRORS as err:
+            self.logger.warning("Unable to list %s: %s", parent_uri, err)
+            return listed_items
+        for item in items:
+            if item.uri is not None:
+                listed_items[item.uri] = item
+            await asyncio.sleep(0)  # yield to eventloop
+        return listed_items
+
+    async def _kept_tracks(
+        self, item_id: str, provider_instance_id_or_domain: str
+    ) -> list[PlaylistPlayableItem] | None:
+        """Return the items of a playlist listed a short while ago, None when it was not."""
+        strict_provider_instance = provider_instance_id_or_domain == "library"
+        item_id, provider_instance_id_or_domain, _ = await self._playlist_source(
+            item_id, provider_instance_id_or_domain
+        )
+        provider = self._playlist_provider(provider_instance_id_or_domain, strict_provider_instance)
+        if provider is None:
+            return None
+        return await kept_listing(
+            self.mass,
+            ListingType.PLAYLIST_TRACKS,
+            create_uri(MediaType.PLAYLIST, provider.instance_id, item_id),
+            item_type=PlaylistPlayableItem,
+        )
+
+    @classmethod
+    def _report_added_items(
+        cls, playlist: Playlist, added: int, left_out: list[tuple[str, str]], refused: int = 0
+    ) -> None:
+        """Report on the task how many items were added, and which were left out."""
+        # refused: items the provider itself reported as failed, it does not say which
+        text = f"Added {added} item(s) to playlist" if added else "No new playlist items to add"
+        if total_left_out := len(left_out) + refused:
+            text += f", {total_left_out} left out"
+            lines = [
+                f"Added **{added}** item(s) to **{escape_markdown(playlist.name)}**, "
+                f"**{total_left_out}** left out."
+            ]
+            if refused:
+                lines.extend(("", f"{refused} item(s) could not be added, see the task log."))
+            cls._add_report_table(lines, "Items left out", ("Item", "Reason"), left_out)
+            set_current_task_report("\n".join(lines))
+        update_current_task_progress(100, text)
+
+    @classmethod
+    def _playlist_item_label(cls, item: PlaylistPlayableItem) -> str:
+        """Return a readable label for a playlist item."""
+        return cls._migration_track_label(item) if isinstance(item, Track) else item.name
 
     async def _handle_remove_playlist_tracks(
         self, db_playlist_id: str | int, positions_to_remove: tuple[int, ...], user_id: str | None
@@ -2152,8 +2384,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
         if ProviderFeature.PLAYLIST_TRACKS_EDIT not in provider.supported_features:
             msg = f"Provider {provider.name} does not support editing playlists"
             raise InvalidDataError(msg)
-        await provider.remove_playlist_tracks(playlist_prov_item_id, positions_to_remove)
-        await self._request_metadata_refresh(playlist)
+        try:
+            await provider.remove_playlist_tracks(playlist_prov_item_id, positions_to_remove)
+        finally:
+            # a removal that fails or is cancelled part way can leave some of the items removed
+            await self._after_tracks_change(playlist, provider, playlist_prov_item_id)
 
     async def _get_reorderable_playlist(
         self, db_playlist_id: str | int
@@ -2269,6 +2504,29 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 err,
             )
 
+    async def _after_tracks_change(
+        self, playlist: Playlist, provider: MusicProvider, prov_playlist_id: str
+    ) -> None:
+        """
+        Let the next look at a playlist see its tracks as they are after a change to them.
+
+        :param playlist: The library playlist whose tracks were changed.
+        :param provider: The provider the change was made on.
+        :param prov_playlist_id: The id of the playlist on that provider.
+        """
+        try:
+            await provider.forget_playlist_tracks(prov_playlist_id)
+        except Exception as err:  # noqa: BLE001 - provider code, the change itself already stands
+            # the outcome of the change stands, only the kept copy may stay until it expires
+            self.logger.warning(
+                "Provider %s could not forget the tracks it kept of playlist %s: %s",
+                provider.name,
+                playlist.name,
+                err,
+            )
+        finally:
+            await self._request_metadata_refresh(playlist)
+
     async def _request_metadata_refresh(self, playlist: Playlist) -> None:
         """Have the next metadata run refresh the playlist, and announce its changed items."""
         # server-side bookkeeping after an item change, so it bypasses the edit rights that
@@ -2350,10 +2608,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
     async def _get_editable_library_item(self, item_id: int | str) -> Playlist:
         """Return the library playlist, if the caller may change its items."""
         playlist = await self.get_library_item(item_id)
-        # a library manager is never masked, anyone else must be able to see it first
-        if not self._may_manage(playlist):
-            self._check_visible(playlist)
-        self._check_may_edit_items(playlist)
+        self.check_edit_allowed(playlist)
         return playlist
 
     def _check_visible(self, playlist: Playlist) -> None:
@@ -2409,12 +2664,6 @@ class PlaylistController(MediaControllerBase[Playlist]):
             raise InsufficientPermissions("The user that queued this change may no longer do so")
         return user
 
-    def _new_playlist_access(self, user: User | None) -> PlaylistAccess | None:
-        """Return the access record for a playlist the given user creates, None for the whole home."""
-        if user is None or user.username == HOMEASSISTANT_SYSTEM_USER:
-            return None
-        return PlaylistAccess(owner=user.user_id)
-
     async def _validate_access_user(
         self, user_id: str, on_record: bool, owner: bool = False
     ) -> None:
@@ -2455,14 +2704,18 @@ class PlaylistController(MediaControllerBase[Playlist]):
         self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, playlist.uri, playlist)
         return playlist
 
-    def _is_builtin_provider(self, provider_instance_id_or_domain: str) -> bool:
-        """Return whether the given provider instance id or domain is the builtin provider."""
+    def _is_music_assistant_provider(self, provider_instance_id_or_domain: str) -> bool:
+        """Return whether the given provider is the builtin provider or a plugin provider."""
         if provider_instance_id_or_domain == "builtin":
             return True
-        provider = self.mass.get_provider(provider_instance_id_or_domain)
-        return provider is not None and provider.domain == "builtin"
+        provider = self.mass.get_provider(provider_instance_id_or_domain, return_unavailable=True)
+        return provider is not None and (
+            provider.domain == "builtin" or provider.type == ProviderType.PLUGIN
+        )
 
-    @staticmethod
-    def _is_builtin_playlist(playlist: Playlist) -> bool:
-        """Return whether the playlist is one Music Assistant keeps itself."""
-        return any(x.provider_domain == "builtin" for x in playlist.provider_mappings)
+    def _is_music_assistant_playlist(self, playlist: Playlist) -> bool:
+        """Return whether the playlist is one Music Assistant composes itself."""
+        return any(
+            x.provider_domain == "builtin" or self._is_music_assistant_provider(x.provider_instance)
+            for x in playlist.provider_mappings
+        )

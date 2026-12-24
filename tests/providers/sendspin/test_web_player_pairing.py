@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from aiosendspin.models.types import PairMethod
@@ -11,7 +12,7 @@ from aiosendspin.noise.keys import PSK_SIZE, b64url_encode
 from aiosendspin.noise.pairing import PairingError
 from aiosendspin.noise.pairing_token import PSKPairingToken, encode_psk_token
 from aiosendspin.noise.trust_store import PskCategory
-from music_assistant_models.auth import User, UserRole
+from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.errors import InvalidCommand
 
 import music_assistant.providers.sendspin.provider as provider_module
@@ -19,6 +20,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import set_cu
 from music_assistant.providers.sendspin.player import SendspinBasePlayer
 
 from .test_pin_session import _FakeServerApi, _make_provider, _offer
+from .test_server_start import _make_provider as _make_loadable_provider
 
 if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
@@ -28,6 +30,8 @@ if TYPE_CHECKING:
 _CLIENT_ID = b64url_encode(bytes(range(32)))
 _PAIRING_PSK = bytes(range(100, 100 + PSK_SIZE))
 _TOKEN = encode_psk_token(PSKPairingToken(client_id=_CLIENT_ID, pairing_psk=_PAIRING_PSK))
+
+pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 
 class _FakePairingStore:
@@ -63,7 +67,7 @@ def _make_web_provider(
     api: _WebPlayerServerApi,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    is_web_player: bool = True,
+    is_builtin_client: bool = True,
     registered: bool = True,
     attached: bool = True,
     psk_category: PskCategory | None = PskCategory.SENTINEL,
@@ -77,7 +81,7 @@ def _make_web_provider(
     cast("Any", provider).manifest = SimpleNamespace(domain="sendspin")
     player = SendspinBasePlayer.__new__(SendspinBasePlayer)
     player._provider = provider
-    player.is_web_player = is_web_player
+    player.is_builtin_client = is_builtin_client
     security = None if psk_category is None else SimpleNamespace(psk_category=psk_category)
     player.api = cast("SendspinClient", SimpleNamespace(connection_security=security))
     # a protocol that still waits for its player is not attached yet
@@ -87,6 +91,19 @@ def _make_web_provider(
     )
     monkeypatch.setattr(provider_module, "WEB_PLAYER_CONNECT_TIMEOUT", 0.3)
     return provider, refreshed
+
+
+async def test_pair_web_player_is_open_to_a_guest() -> None:
+    """Pairing the own web player takes the player read scope, which a guest holds."""
+    provider, mass, _server_api = _make_loadable_provider(AsyncMock())
+
+    await provider.loaded_in_mass()
+
+    scopes = {
+        call.args[0]: call.kwargs.get("required_scope")
+        for call in mass.register_api_command.call_args_list
+    }
+    assert scopes["sendspin/pair_web_player"] == Scope.PLAYERS_READ
 
 
 async def test_pair_web_player_pairs_with_the_token_psk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,10 +191,10 @@ async def test_pair_web_player_waits_for_a_connection_still_landing(
 
 
 async def test_pair_web_player_refuses_a_non_web_player(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A client whose hello does not classify it as a web player keeps the operator gesture."""
+    """A client whose hello does not classify it as a built-in client keeps the operator gesture."""
     api = _WebPlayerServerApi()
-    provider, refreshed = _make_web_provider(api, monkeypatch, is_web_player=False)
-    with pytest.raises(InvalidCommand, match="not a built-in web player"):
+    provider, refreshed = _make_web_provider(api, monkeypatch, is_builtin_client=False)
+    with pytest.raises(InvalidCommand, match="not a built-in client"):
         await provider.pair_web_player(_TOKEN)
     assert api.attempts == []
     assert refreshed == []

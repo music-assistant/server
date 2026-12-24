@@ -170,6 +170,7 @@ def parse_track(
     track_subtitle = clean_text(track_obj.get("subtitle") or track_obj.get("title_extra"), "")
     track_name, track_version = parse_title_and_version(raw_track_name, track_subtitle)
     duration = track_obj.get("interval")
+    track_number = track_obj.get("index_album") or 0
     max_audio_format, max_quality_label = get_max_supported_audio_format(track_obj)
     track = Track(
         item_id=track_id,
@@ -177,6 +178,9 @@ def parse_track(
         name=track_name,
         version=track_version,
         duration=int(duration) if duration else 0,
+        # QQ counts discs from 0
+        disc_number=(track_obj.get("index_cd") or 0) + 1 if track_number else 0,
+        track_number=track_number,
         provider_mappings={
             ProviderMapping(
                 item_id=track_id,
@@ -200,18 +204,11 @@ def parse_track(
         album_id = ""
         album_name = ""
     if album_id and album_name:
-        track.album = Album(
+        track.album = ItemMapping(
+            media_type=MediaType.ALBUM,
             item_id=album_id,
             provider=provider_instance_id,
             name=album_name,
-            provider_mappings={
-                ProviderMapping(
-                    item_id=album_id,
-                    provider_domain=provider_domain,
-                    provider_instance=provider_instance_id,
-                    url=f"https://y.qq.com/n/ryqq/albumDetail/{album_id}",
-                )
-            },
         )
 
     raw_singer = track_obj.get("singer")
@@ -222,17 +219,6 @@ def parse_track(
         ):
             track.artists.append(artist_mapping)
     if album_id:
-        if isinstance(track.album, Album):
-            track.album.metadata.images = UniqueList(
-                [
-                    MediaItemImage(
-                        type=ImageType.THUMB,
-                        path=f"https://y.qq.com/music/photo_new/T002R500x500M000{album_id}.jpg",
-                        provider=provider_instance_id,
-                        remotely_accessible=True,
-                    )
-                ]
-            )
         track.metadata.images = UniqueList(
             [
                 MediaItemImage(
@@ -263,8 +249,16 @@ def parse_playlist(
     playlist_obj: dict[str, Any],
     provider_domain: str,
     provider_instance_id: str,
+    is_editable: bool = False,
 ) -> Playlist:
-    """Parse an SDK song-list model dump."""
+    """
+    Parse an SDK song-list model dump.
+
+    :param playlist_obj: The SDK song-list model dump.
+    :param provider_domain: The domain of the QQ Music provider.
+    :param provider_instance_id: The instance id of the QQ Music provider.
+    :param is_editable: Whether the logged-in account owns the playlist.
+    """
     dissid = playlist_obj.get("id") or 0
     dirid = playlist_obj.get("dirid") or 0
     if not dissid:
@@ -284,11 +278,13 @@ def parse_playlist(
                 provider_domain=provider_domain,
                 provider_instance=provider_instance_id,
                 url=f"https://y.qq.com/n/ryqq/playlist/{dissid}",
+                is_unique=is_editable,
             )
         },
+        is_editable=is_editable,
     )
     owner_name = str(
-        playlist_obj.get("creator", {}).get("nick")
+        (playlist_obj.get("creator") or {}).get("nick")
         or playlist_obj.get("creator_nick")
         or playlist_obj.get("nickname")
         or playlist_obj.get("nick")

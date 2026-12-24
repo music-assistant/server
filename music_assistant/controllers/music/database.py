@@ -121,15 +121,19 @@ class MusicDatabaseSetupMixin:
         self.logger.debug("Performing database cleanup...")
         update_current_task_progress_text("Cleaning old playlog entries")
         # Remove playlog entries older than 90 days, except the progress of library audiobooks
-        # and of the episodes of library podcasts
+        # and of the episodes of library podcasts; a library row that only holds a dislike is
+        # not in the library
         await self.database.delete_where_query(
             DB_TABLE_MEDIA_PROGRESS,
             f"timestamp < strftime('%s','now') - {3600 * 24 * 90} "
-            "AND NOT (provider = 'library' AND media_type = 'audiobook') "
+            f"AND NOT (provider = 'library' AND media_type = 'audiobook' AND EXISTS (SELECT 1 "
+            f"FROM {DB_TABLE_PROVIDER_MAPPINGS} m WHERE m.media_type = 'audiobook' "
+            f"AND m.item_id = {DB_TABLE_MEDIA_PROGRESS}.item_id AND m.in_library = 1)) "
             f"AND NOT (media_type = 'podcast_episode' AND EXISTS (SELECT 1 FROM "
             f"{DB_TABLE_PROVIDER_MAPPINGS} m WHERE m.media_type = 'podcast' "
             f"AND m.provider_instance = {DB_TABLE_MEDIA_PROGRESS}.provider "
-            f"AND m.provider_item_id = {DB_TABLE_MEDIA_PROGRESS}.podcast_item_id))",
+            f"AND m.provider_item_id = {DB_TABLE_MEDIA_PROGRESS}.podcast_item_id "
+            "AND m.in_library = 1))",
         )
         # db tables cleanup
         for ctrl in (
@@ -173,11 +177,13 @@ class MusicDatabaseSetupMixin:
             )
             await self.mass.music.database.delete_where_query(DB_TABLE_FAVORITES, query)
         # Bookmarks of an audiobook copy, or of an episode of a podcast copy, that is no longer
-        # in the library; episodes have no mappings of their own
+        # in the library; episodes have no mappings of their own, and a mapping kept for a
+        # dislike or for metadata only is not in the library
         await self.database.delete_where_query(
             DB_TABLE_BOOKMARKS,
             f"NOT EXISTS (SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} AS pm "
             f"WHERE pm.provider_instance = {DB_TABLE_BOOKMARKS}.provider_instance "
+            "AND pm.in_library = 1 "
             f"AND ((pm.media_type = {DB_TABLE_BOOKMARKS}.media_type "
             f"AND pm.provider_item_id = {DB_TABLE_BOOKMARKS}.provider_item_id) "
             f"OR (pm.media_type = '{self.podcasts.media_type}' "
@@ -200,6 +206,9 @@ class MusicDatabaseSetupMixin:
             await self.database.delete_where_query(
                 table, f"{column} not in (SELECT item_id from {parent_table})"
             )
+        # a sync can grow the library far beyond what the query planner statistics describe
+        update_current_task_progress_text("Updating database statistics")
+        await self.database.optimize()
         update_current_task_progress_text("Database cleanup finished")
         self.logger.debug("Database cleanup done")
 
@@ -264,7 +273,7 @@ class MusicDatabaseSetupMixin:
         # create indexes and triggers if needed
         await self.__create_database_indexes()
         await self.__create_database_triggers()
-        if prev_version == 0:
+        if prev_version == 0 and not self.mass.music.use_genre_tags_as_is:
             # fresh install - populate default genres
             await self.genres.restore_default_genres()
         # compact db - skip the full rebuild unless a meaningful share is reclaimable
@@ -281,8 +290,13 @@ class MusicDatabaseSetupMixin:
                 )
                 await self._database.vacuum()
                 self.logger.debug("Compacting database done")
-        except Exception as err:
+        except sqlite3.Error as err:
             self.logger.warning("Database vacuum failed: %s", str(err))
+        # a crash or a killed shutdown leaves the query planner statistics missing or stale
+        try:
+            await self._database.optimize()
+        except sqlite3.Error as err:
+            self.logger.warning("Updating the database statistics failed: %s", str(err))
 
     async def _reset_database(self) -> None:
         """Reset the database."""
@@ -336,7 +350,8 @@ class MusicDatabaseSetupMixin:
                 [user_initiated] BOOLEAN NOT NULL DEFAULT 1,
                 [name] TEXT NOT NULL,
                 [image] json,
-                [artists] json
+                [artists] json,
+                [duration] INTEGER
             );"""
         )
         await self.database.execute(
@@ -537,6 +552,7 @@ class MusicDatabaseSetupMixin:
             [track_id] INTEGER NOT NULL,
             [album_id] INTEGER NOT NULL,
             [disc_number] INTEGER NOT NULL,
+            [disc_subtitle] TEXT,
             [track_number] INTEGER NOT NULL,
             FOREIGN KEY([track_id]) REFERENCES [tracks]([item_id]),
             FOREIGN KEY([album_id]) REFERENCES [albums]([item_id]),
@@ -569,6 +585,15 @@ class MusicDatabaseSetupMixin:
             [item_id] INTEGER NOT NULL,
             UNIQUE(media_type, external_id, external_id_type, item_id)
             );"""
+        )
+        # index for the lookups by item (library listings, the MusicBrainz link run, the
+        # per-item delete/rewrite path). Queries name it, so it is created with its table and
+        # exists before an upgrade step reads the library. The typed and untyped external id
+        # lookups are served by the table's unique index, which is deliberately ordered
+        # (media_type,external_id,...) for that
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_EXTERNAL_ID_LOOKUP}_item_id_idx "
+            f"on {DB_TABLE_EXTERNAL_ID_LOOKUP}(media_type,item_id);"
         )
         await self.database.execute(
             f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_TRACK_ARTISTS}(
@@ -699,14 +724,6 @@ class MusicDatabaseSetupMixin:
             f"on {DB_TABLE_PROVIDER_MAPPINGS}(media_type,provider_instance,in_library);"
         )
 
-        # index on external_id_lookup table to serve the per-item delete/rewrite path;
-        # the typed and untyped external id lookups are served by the table's unique
-        # index, which is deliberately ordered (media_type,external_id,...) for that
-        await self.database.execute(
-            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_EXTERNAL_ID_LOOKUP}_item_id_idx "
-            f"on {DB_TABLE_EXTERNAL_ID_LOOKUP}(media_type,item_id);"
-        )
-
         # indexes on track_artists table
         await self.database.execute(
             f"CREATE INDEX IF NOT EXISTS {DB_TABLE_TRACK_ARTISTS}_track_id_idx "
@@ -773,7 +790,7 @@ class MusicDatabaseSetupMixin:
         )
         await self.database.execute(
             f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAY_HISTORY}_user_timestamp_cov_idx "
-            f"on {DB_TABLE_PLAY_HISTORY}(userid,timestamp,media_type,provider,item_id);"
+            f"on {DB_TABLE_PLAY_HISTORY}(userid,timestamp,media_type,provider,item_id,duration);"
         )
         await self.database.commit()
 

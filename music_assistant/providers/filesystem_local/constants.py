@@ -8,8 +8,8 @@ from typing import Final
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ImageType
 
-CONF_MISSING_ALBUM_ARTIST_ACTION = "missing_album_artist_action"
 CONF_CONTENT_TYPE = "content_type"
+CONF_REREAD_ALL_FILES = "reread_all_files"
 
 # Hidden conf: Do we still need to promote authors/ narrators to full artists?
 CONF_AUTHOR_NARRATOR_REPARSE_DONE = "author_narrator_reparse_done"
@@ -17,27 +17,33 @@ CONF_AUTHOR_NARRATOR_REPARSE_DONE = "author_narrator_reparse_done"
 # Hidden conf: Do we still need to store the folder signature of multi-file audiobooks?
 CONF_CHAPTER_FOLDER_REPARSE_DONE = "chapter_folder_reparse_done"
 
+# Hidden conf: Do we still need to remove the extra books stored for the files of one audiobook?
+CONF_MULTI_BOOK_FOLDER_REPARSE_DONE = "multi_book_folder_reparse_done"
+
+# Hidden conf: Do we still need to reorder the chapters of the books that take their order from
+# the names of their files?
+CONF_FILE_NAME_ORDER_REPARSE_DONE = "file_name_order_reparse_done"
+
 # Hidden conf: Do we still need to prune dead mappings/ images of albums and artists?
 CONF_STALE_REFS_PRUNE_DONE = "stale_refs_prune_done"
+
+# Hidden conf: Read every file again in the next sync, instead of only the new and changed ones?
+CONF_REREAD_ALL_FILES_DUE = "reread_all_files_due"
+
+# Hidden conf: Read the files of the Various Artists albums again in the next sync, so they get
+# the album artist their tracks agree on?
+CONF_VARIOUS_ARTISTS_REREAD_DUE = "various_artists_reread_due"
+
+# Hidden conf: Read the files again whose title or artist an earlier version took from the file
+# name, so they get what the names of their folder say now?
+CONF_FILE_NAMES_REREAD_DUE = "file_names_reread_due"
+
+# Hidden conf: Read the files again that may take their album or artist from their folder now?
+CONF_FOLDER_NAMES_REREAD_DUE = "folder_names_reread_due"
 
 # Use a prefix: Authors/ narrators cannot be distinguished by their file path, like music artists.
 AUTHOR_ID_PREFIX: Final[str] = "author:"
 NARRATOR_ID_PREFIX: Final[str] = "narrator:"
-
-CONF_ENTRY_MISSING_ALBUM_ARTIST = ConfigEntry(
-    key=CONF_MISSING_ALBUM_ARTIST_ACTION,
-    type=ConfigEntryType.STRING,
-    default_value="various_artists",
-    help_link="https://music-assistant.io/music-providers/local-files/#tagging-files",
-    required=False,
-    options=[
-        ConfigValueOption("track_artist"),
-        ConfigValueOption("various_artists"),
-        ConfigValueOption("folder_name"),
-    ],
-    depends_on=CONF_CONTENT_TYPE,
-    depends_on_value="music",
-)
 
 
 # the folder a new source is offered by default, where the caller may use it
@@ -116,6 +122,16 @@ CONF_ENTRY_PROPAGATE_GENRES = ConfigEntry(
     depends_on_value="music",
 )
 
+CONF_ENTRY_REREAD_ALL_FILES = ConfigEntry(
+    key=CONF_REREAD_ALL_FILES,
+    type=ConfigEntryType.ACTION,
+    action=CONF_REREAD_ALL_FILES,
+    category="sync_options",
+    required=False,
+    depends_on=CONF_CONTENT_TYPE,
+    depends_on_value_not="sound_effects",
+)
+
 CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS = ConfigEntry(
     key="ignore_album_playlists",
     type=ConfigEntryType.BOOLEAN,
@@ -158,6 +174,7 @@ TRACK_EXTENSIONS = {
     "ts",
     "m2ts",
     "mp+",
+    "mka",
 }
 PLAYLIST_EXTENSIONS = {"m3u", "pls", "m3u8"}
 CUE_EXTENSIONS = {"cue"}
@@ -173,9 +190,9 @@ SUPPORTED_EXTENSIONS = {
     *CUE_EXTENSIONS,
 }
 
-# local metadata files (Kodi-style NFO and recognized folder images) are never imported as
-# media: they carry no provider mapping of their own and only feed the lightweight change
-# detection that reparses their representative track when one of them changes on disk
+# local metadata files (Kodi-style NFO, recognized folder images and lyrics files) are never
+# imported as media: they carry no provider mapping of their own and only feed the lightweight
+# change detection that reparses their representative track when one of them changes on disk
 NFO_FILENAMES = {"album.nfo", "artist.nfo"}
 METADATA_IMAGE_STEMS = {image_type.value for image_type in ImageType} | {
     "folder",
@@ -183,7 +200,9 @@ METADATA_IMAGE_STEMS = {image_type.value for image_type in ImageType} | {
     "album",
     "artist",
 }
-METADATA_FILE_EXTENSIONS = {"nfo", *IMAGE_EXTENSIONS}
+# the synced lyrics of an audio file, in a file of the same name next to it
+LYRICS_FILE_EXTENSION: Final[str] = "lrc"
+METADATA_FILE_EXTENSIONS = {"nfo", *IMAGE_EXTENSIONS, LYRICS_FILE_EXTENSION}
 # the walk collects both imported media and local metadata files in a single pass
 WALK_EXTENSIONS = SUPPORTED_EXTENSIONS | METADATA_FILE_EXTENSIONS
 
@@ -203,6 +222,21 @@ CACHE_CATEGORY_PODCAST_EPISODES: Final[int] = 8
 # tracks the current change token + representative track of a local metadata file (NFO or
 # folder image); derivative and non-authoritative, so a cache miss is simply ignored
 CACHE_CATEGORY_METADATA_FILE: Final[int] = 9
+# what the tags of the audio files of a folder say about their album, per file and checksum
+CACHE_CATEGORY_TRACK_SUMMARIES: Final[int] = 10
+# the MusicBrainz release found (or not) for a folder of files without album tags, per folder
+CACHE_CATEGORY_FOLDER_RELEASES: Final[int] = 11
+# the MusicBrainz release found (or not) for an album with gaps in its tags, per folder and album
+CACHE_CATEGORY_ALBUM_RELEASES: Final[int] = 12
+# the folders and albums MusicBrainz could not be asked for yet, in one entry
+CACHE_CATEGORY_RELEASES_TO_ASK: Final[int] = 13
+# the change token of every lyrics file the library is up to date with, by its path without the
+# extension; derivative, so a missing entry only reads its track once more
+CACHE_CATEGORY_LYRICS_FILES: Final[int] = 14
+# the recording each file was identified as by its sound, per file
+CACHE_CATEGORY_TRACK_IDENTIFICATIONS: Final[int] = 15
+# the identified files without artist the next sync reads again, in one entry
+CACHE_CATEGORY_FILES_TO_NAME: Final[int] = 16
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO

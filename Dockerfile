@@ -1,11 +1,12 @@
 # syntax=docker/dockerfile:1
 
-ARG BASE_IMAGE_VERSION=latest
+# CI runs the tests in this base image too, so raise it once a new base image is built.
+ARG BASE_IMAGE_VERSION=1.7.5
 FROM --platform=$BUILDPLATFORM ghcr.io/music-assistant/base:$BASE_IMAGE_VERSION AS cliairplay-download
 
 # Bump the version and checksum-manifest hash together.
-ARG CLIAIRPLAY_VERSION=v0.5.14
-ARG CLIAIRPLAY_CHECKSUMS_SHA256=f8d7b67fcd34b310abbc42c22503f617b4e2412e34c935ace30643ab45f1e26b
+ARG CLIAIRPLAY_VERSION=v0.5.32
+ARG CLIAIRPLAY_CHECKSUMS_SHA256=e54a6f3cc18dd80fc348f9d90f1f1d2cc5964fe298d95b655e5870dfbe244d23
 ARG TARGETARCH
 
 # Download the cliairplay release asset for this image architecture.
@@ -49,9 +50,9 @@ COPY requirements_all.txt .
 #         rm -rf /var/lib/apt/lists/*; \
 #     fi
 
-# TODO: Remove git and the compilers once aiolibdatachannel and yappi are installed from PyPI
+# yappi is built from a Git checkout.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends git gcc g++ && \
+    apt-get install -y --no-install-recommends git gcc libc6-dev && \
     rm -rf /var/lib/apt/lists/*
 
 # ensure UV is installed

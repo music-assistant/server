@@ -7,10 +7,8 @@ import logging
 import re
 import struct
 import urllib.parse
-from collections.abc import AsyncGenerator, Iterable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator
 from contextlib import aclosing, suppress
-from io import BytesIO
-from math import isfinite
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import (
@@ -27,12 +25,12 @@ from music_assistant_models.streamdetails import MultiPartPath
 from music_assistant.constants import (
     MASS_LOGGER_NAME,
     MASS_USER_AGENT,
+    MULTI_CHANNEL_LAYOUTS,
     VERBOSE_LOG_LEVEL,
 )
-from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
-from .process import AsyncProcess, communicate
+from .process import communicate
 
 if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
@@ -45,15 +43,42 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.helpers.audio")
 HTTP_HEADERS = {"User-Agent": MASS_USER_AGENT}
 HTTP_HEADERS_ICY = {**HTTP_HEADERS, "Icy-MetaData": "1"}
 
-SLOW_PROVIDERS = ("tidal", "ytmusic", "apple_music")
-
 _CONTROL_CHARS_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
+_EBUR128_INTEGRATED_RE: Final = re.compile(
+    r"Integrated loudness:.*?I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.DOTALL
+)
+_EBUR128_LRA_RE: Final = re.compile(r"Loudness range:.*?LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.DOTALL)
+_EBUR128_TRUE_PEAK_RE: Final = re.compile(
+    r"True peak:.*?Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL
+)
+
+# Size of the plain wave header in front of a WAV stream of one or two channels, see
+# create_streaming_wave_header. More than two channels gets the extensible header, which
+# carries the speaker mask of the layout.
+WAVE_HEADER_SIZE: Final[int] = 44
+WAVE_EXTENSIBLE_HEADER_SIZE: Final[int] = 68
+_WAVE_CHANNEL_MASK: Final[dict[int, int]] = {
+    6: 0x003F,  # 5.1
+    8: 0x063F,  # 7.1
+}
+# numpy's name of the sample type of the PCM formats whose samples it reads as they are
+_PCM_SAMPLE_TYPES: Final[dict[ContentType, str]] = {
+    ContentType.PCM_S16LE: "<i2",
+    ContentType.PCM_S32LE: "<i4",
+    ContentType.PCM_F32LE: "<f4",
+}
+# KSDATAFORMAT_SUBTYPE_PCM
+_WAVE_SUBTYPE_PCM: Final[bytes] = bytes.fromhex("0100000000001000800000aa00389b71")
 
 # Mapping of audio format identifiers to their correct IANA MIME types
 # where the format name differs from the MIME subtype.
 # Strict DLNA/UPnP devices reject non-standard MIME types (e.g. audio/mp3).
 _MIME_TYPE_OVERRIDES: Final[dict[str, str]] = {
     "mp3": "audio/mpeg",
+    # its header holds its format; strict DLNA renderers refuse "audio/wav;rate=..."
+    "wav": "audio/wav",
+    # the playlist of an HLS stream
+    "m3u8": "application/vnd.apple.mpegurl",
 }
 
 DSD_CONTENT_TYPES: Final[frozenset[ContentType]] = frozenset(
@@ -72,31 +97,12 @@ def get_mime_type(format_str: str) -> str:
     Get the proper IANA MIME type for a given audio format string.
 
     :param format_str: The audio format string (e.g. "mp3", "flac",
-        "pcm;codec=pcm;rate=44100;bitrate=16;channels=2").
+        "pcm;codec=pcm;rate=44100;bitrate=16;channels=2"), or "m3u8" for an HLS playlist.
     """
     base_format = format_str.split(";", maxsplit=1)[0]
     if override := _MIME_TYPE_OVERRIDES.get(base_format):
         return override
     return f"audio/{format_str}"
-
-
-def parse_pcm_info(content_type: str) -> tuple[int, int, int]:
-    """
-    Parse PCM info from a codec/content_type string.
-
-    :param content_type: Content type string like "pcm;codec=pcm;rate=44100;bitrate=16;channels=2".
-    """
-    params = (
-        dict(urllib.parse.parse_qsl(content_type.replace(";", "&"))) if ";" in content_type else {}
-    )
-    sample_rate = int(params.get("rate", 44100))
-    sample_size = int(params.get("bitrate", 16))
-    channels = int(params.get("channels", 2))
-    return (sample_rate, sample_size, channels)
-
-
-CACHE_CATEGORY_RESOLVED_RADIO_URL: Final[int] = 100
-CACHE_PROVIDER: Final[str] = "audio"
 
 
 def iter_pcm_slices(
@@ -158,6 +164,38 @@ def align_audio_to_frame_boundary(audio_data: bytes, pcm_format: AudioFormat) ->
     return audio_data
 
 
+def take_aligned_pcm(pending: bytearray, pcm_format: AudioFormat) -> bytes:
+    """
+    Return the whole frames held in pending and leave a partial frame behind.
+
+    :param pending: PCM bytes collected so far. Whole frames are removed.
+    :param pcm_format: Format of the audio in pending.
+    """
+    frame_size = max(1, (pcm_format.bit_depth // 8) * pcm_format.channels)
+    aligned_len = len(pending) - (len(pending) % frame_size)
+    aligned = bytes(pending[:aligned_len])
+    del pending[:aligned_len]
+    return aligned
+
+
+def iter_whole_pcm_frames(
+    chunks: AsyncIterator[bytes], pcm_format: AudioFormat
+) -> AsyncIterator[bytes]:
+    """
+    Return PCM audio of more than two channels in chunks that each hold whole frames.
+
+    A frame cut at the end of a chunk is held back and joins the next chunk. A partial
+    frame left at the end of the audio is dropped. Audio of one or two channels is
+    returned as it comes.
+
+    :param chunks: The PCM audio, cut at any byte.
+    :param pcm_format: Format of that audio.
+    """
+    if pcm_format.channels <= 2:
+        return chunks
+    return _whole_pcm_frames(chunks, pcm_format)
+
+
 async def strip_silence(
     audio_data: bytes,
     pcm_format: AudioFormat,
@@ -211,86 +249,127 @@ async def strip_silence(
     return stripped_data
 
 
-def create_wave_header(
-    samplerate: int = 44100,
-    channels: int = 2,
-    bitspersample: int = 16,
-    duration: int | None = None,
-) -> bytes:
-    """Generate a wave header from given params."""
-    file = BytesIO()
-
-    # Generate format chunk
-    format_chunk_spec = b"<4sLHHLLHH"
-    format_chunk = struct.pack(
-        format_chunk_spec,
-        b"fmt ",  # Chunk id
-        16,  # Size of this chunk (excluding chunk id and this field)
-        1,  # Audio format, 1 for PCM
-        channels,  # Number of channels
-        int(samplerate),  # Samplerate, 44100, 48000, etc.
-        int(samplerate * channels * (bitspersample / 8)),  # Byterate
-        int(channels * (bitspersample / 8)),  # Blockalign
-        bitspersample,  # 16 bits for two byte samples, etc.
-    )
-    # Generate data chunk
-    data_chunk_spec = b"<4sL"
-    if duration is None:
-        # use max value possible
-        datasize = 4254768000  # = 6,7 hours at 44100/16
-    else:
-        # calculate from duration
-        numsamples = samplerate * duration
-        datasize = int(numsamples * channels * (bitspersample / 8))
-    data_chunk = struct.pack(
-        data_chunk_spec,
-        b"data",  # Chunk id
-        int(datasize),  # Chunk size (excluding chunk id and this field)
-    )
-    sum_items = [
-        # "WAVE" string following size field
-        4,
-        # "fmt " + chunk size field + chunk size
-        struct.calcsize(format_chunk_spec),
-        # Size of data chunk spec + data size
-        struct.calcsize(data_chunk_spec) + datasize,
-    ]
-    # Generate main header
-    all_chunks_size = int(sum(sum_items))
-    main_header_spec = b"<4sL4s"
-    main_header = struct.pack(main_header_spec, b"RIFF", all_chunks_size, b"WAVE")
-    # Write all the contents in
-    file.write(main_header)
-    file.write(format_chunk)
-    file.write(data_chunk)
-
-    return file.getvalue()
-
-
-def create_streaming_wave_header(audio_format: AudioFormat) -> bytes:
+def wave_header_size(audio_format: AudioFormat) -> int:
     """
-    Generate a wave header for a stream whose length is not known up front.
+    Return the byte length of the WAV header for a format.
 
     :param audio_format: The PCM format the audio behind the header is in.
+    """
+    if audio_format.channels > 2:
+        return WAVE_EXTENSIBLE_HEADER_SIZE
+    return WAVE_HEADER_SIZE
+
+
+def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | None = None) -> bytes:
+    """
+    Generate the wave header of a stream.
+
+    One or two channels get the plain 44-byte header, more channels the extensible one
+    with the speaker mask of the layout.
+
+    :param audio_format: The PCM format the audio behind the header is in.
+    :param data_size: Size of that audio in bytes, or None when it is not known up front.
     """
     channels = audio_format.channels
     sample_rate = audio_format.sample_rate
     bits_per_sample = audio_format.bit_depth
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
     block_align = channels * (bits_per_sample // 8)
+    header_size = wave_header_size(audio_format)
     # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
-    # length fields don't cut the stream off (create_wave_header hardcodes ~6.7h).
-    return (
-        b"RIFF"
-        + struct.pack("<L", 0xFFFFFFFF)
-        + b"WAVE"
-        + b"fmt "
-        + struct.pack(
+    # length fields don't cut the stream off.
+    riff_size = data_chunk_size = 0xFFFFFFFF
+    if data_size is not None:
+        # a size these fields can not hold leaves them as they are
+        riff_size = min(header_size - 8 + data_size, riff_size)
+        data_chunk_size = min(data_size, data_chunk_size)
+    if channels > 2:
+        mask = _WAVE_CHANNEL_MASK[channels]
+        fmt = (
+            struct.pack(
+                "<LHHLLHHHHL",
+                40,
+                0xFFFE,
+                channels,
+                sample_rate,
+                byte_rate,
+                block_align,
+                bits_per_sample,
+                22,
+                bits_per_sample,
+                mask,
+            )
+            + _WAVE_SUBTYPE_PCM
+        )
+    else:
+        fmt = struct.pack(
             "<LHHLLHH", 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample
         )
+    return (
+        b"RIFF"
+        + struct.pack("<L", riff_size)
+        + b"WAVE"
+        + b"fmt "
+        + fmt
         + b"data"
-        + struct.pack("<L", 0xFFFFFFFF)
+        + struct.pack("<L", data_chunk_size)
     )
+
+
+def fold_pcm_to_stereo(pcm: bytes, pcm_format: AudioFormat) -> bytes:
+    """
+    Return 5.1 or 7.1 PCM audio as its stereo mix, in the sample format it came in.
+
+    The mix is the one ffmpeg makes when it folds these layouts to stereo for playback.
+    This is blocking work for a thread.
+
+    :param pcm: Interleaved PCM in whole frames.
+    :param pcm_format: Format of that audio: s16le, s24le, s32le or f32le in six or eight
+        channels.
+    :raises ValueError: For audio in another format.
+    """
+    # numpy is imported here to keep it off the server startup path
+    import numpy as np  # noqa: PLC0415
+
+    channels = pcm_format.channels
+    content_type = pcm_format.content_type
+    if channels not in MULTI_CHANNEL_LAYOUTS:
+        raise ValueError(f"No stereo mix for {channels} channels")
+    if content_type == ContentType.PCM_S24LE:
+        packed = np.frombuffer(pcm, dtype=np.uint8).reshape(-1, 3)
+        # the top byte carries the sign
+        samples = (
+            packed[:, 0].astype(np.int32)
+            | (packed[:, 1].astype(np.int32) << 8)
+            | (packed[:, 2].astype(np.int8).astype(np.int32) << 16)
+        )
+    elif content_type in _PCM_SAMPLE_TYPES:
+        samples = np.frombuffer(pcm, dtype=_PCM_SAMPLE_TYPES[content_type])
+    else:
+        raise ValueError(f"No stereo mix for {content_type.value} audio")
+    frames = samples.reshape(-1, channels).astype(np.float64)
+    # both layouts start with FL FR FC LFE, followed by the left and right of the back pair
+    # and, in 7.1, of the side pair. The front channel plays at unity, the centre, back and
+    # side at -3 dB and the LFE not at all, scaled as a whole so that it never clips
+    # (rematrix_maxval=1, see _get_channel_conform_filter)
+    minus_3db = 0.5**0.5
+    scale = 1 / (1 + minus_3db * (channels - 2) / 2)
+    centre = frames[:, 2]
+    mix = np.empty((len(frames), 2))
+    mix[:, 0] = frames[:, 0] + minus_3db * (centre + frames[:, 4::2].sum(axis=1))
+    mix[:, 1] = frames[:, 1] + minus_3db * (centre + frames[:, 5::2].sum(axis=1))
+    mix *= scale
+    if content_type == ContentType.PCM_F32LE:
+        return mix.astype("<f4").tobytes()
+    mixed = np.rint(mix).astype(np.int32)
+    if content_type != ContentType.PCM_S24LE:
+        return mixed.astype(_PCM_SAMPLE_TYPES[content_type]).tobytes()
+    packed = np.empty((mixed.size, 3), dtype=np.uint8)
+    flat = mixed.reshape(-1)
+    packed[:, 0] = flat & 0xFF
+    packed[:, 1] = (flat >> 8) & 0xFF
+    packed[:, 2] = (flat >> 16) & 0xFF
+    return packed.tobytes()
 
 
 def parse_extinf_metadata(extinf_line: str) -> dict[str, str]:
@@ -328,14 +407,11 @@ def get_parts_from_position(
     """
     Get the remaining parts list from a timestamp.
 
-    Arguments:
-    parts: The list of  parts
-    seek_position: The seeking position in seconds of the tracklist
-
-    Returns:
-        In a tuple, A list of  parts, starting with the one at the requested
-        seek position and the position in seconds to seek to in the first
-        track.
+    :param parts: The list of parts.
+    :param seek_position: The seeking position in seconds of the tracklist.
+    :return: The list of parts starting with the one at the requested seek position, and
+        the position in seconds to seek to in the first part.
+    :raises InvalidDataError: When a part is not a MultiPartPath.
     """
     skipped_duration = 0.0
     for i, part in enumerate(parts):
@@ -365,16 +441,17 @@ def get_parts_from_position(
     raise IndexError(f"Could not find any candidate part for position {seek_position}")
 
 
-def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
+def build_concat_filelist(paths: list[str], verify_ssl: bool = True, inpoint: int = 0) -> str:
     """
     Build the file list content for ffmpeg's concat demuxer.
 
     :param paths: The file paths to include, in playback order.
     :param verify_ssl: Whether the certificate of an https part must be verified.
+    :param inpoint: The position in seconds in the first part where the stream starts.
     :raises InvalidDataError: If a path contains a control character.
     """
     lines = []
-    for path in paths:
+    for index, path in enumerate(paths):
         # A line break would end the file directive early, and no valid part path holds
         # control characters, so refuse them instead of escaping.
         if _CONTROL_CHARS_RE.search(path):
@@ -383,6 +460,11 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
         # path must be written as '\'' to prevent the path being truncated at the quote.
         escaped_path = path.replace("'", "'\\''")
         lines.append(f"file '{escaped_path}'\n")
+        if index == 0 and inpoint:
+            lines.append(f"inpoint {inpoint}\n")
+        # the stream never uses embedded chapters; the MP4 demuxer otherwise seeks to every
+        # chapter title (a range request each for a remote part), other demuxers ignore it
+        lines.append("option ignore_chapters 1\n")
         if not verify_ssl and path.startswith("http"):
             # unlike the cli flag, the demuxer ignores this for a part that never uses TLS
             # and honours it when a part redirects from http to https
@@ -393,7 +475,10 @@ def build_concat_filelist(paths: list[str], verify_ssl: bool = True) -> str:
 async def realtime_pcm_pacer(
     inner: AsyncGenerator[bytes],
     pcm_format: AudioFormat,
-    initial_burst_s: float = 0.5,
+    initial_burst_s: float,
+    pace: float = 1.0,
+    start_time: float | None = None,
+    catchup: float | None = None,
 ) -> AsyncGenerator[bytes]:
     """
     Pace a PCM byte stream at the format's native rate.
@@ -402,36 +487,49 @@ async def realtime_pcm_pacer(
     (e.g. librespot's pipe backend) — without rate-limiting the consumer would
     buffer many seconds of audio ahead of playback, making skip/next laggy.
 
-    :param inner: Source generator yielding raw PCM bytes.
+    :param inner: Source generator yielding raw PCM bytes, closed when the pacer ends.
     :param pcm_format: PCM format the inner generator emits.
     :param initial_burst_s: Bounded head start (in seconds of audio) passed
         through unpaced, so downstream jitter does not immediately underrun.
         Mirrors ffmpeg's ``-readrate_initial_burst``; producers that cannot
         deliver faster than realtime simply never use the allowance.
+    :param pace: Playback speed the stream is passed on at after the head start.
+    :param start_time: Event loop time the pacing starts at, now when None. Before it,
+        only the head start passes.
+    :param catchup: Playback speed at which a stream that fell behind its schedule makes up
+        the lag, unlimited when None.
     """
     bytes_per_second = pcm_format.sample_rate * pcm_format.channels * (pcm_format.bit_depth // 8)
-    if bytes_per_second <= 0 or not pcm_format.content_type.is_pcm():
-        # non-PCM or malformed format: pass through unchanged
+    async with aclosing(inner):
+        if bytes_per_second <= 0 or not pcm_format.content_type.is_pcm():
+            # non-PCM or malformed format: pass through unchanged
+            async for chunk in inner:
+                yield chunk
+            return
+        loop = asyncio.get_running_loop()
+        if start_time is None:
+            start_time = loop.time()
+        total_bytes = 0
         async for chunk in inner:
+            released_at = loop.time()
             yield chunk
-        return
-    loop = asyncio.get_running_loop()
-    start_time = loop.time()
-    total_bytes = 0
-    async for chunk in inner:
-        yield chunk
-        total_bytes += len(chunk)
-        expected_elapsed = total_bytes / bytes_per_second - initial_burst_s
-        actual_elapsed = loop.time() - start_time
-        if actual_elapsed < expected_elapsed:
-            await asyncio.sleep(expected_elapsed - actual_elapsed)
+            total_bytes += len(chunk)
+            expected_elapsed = (total_bytes / bytes_per_second - initial_burst_s) / pace
+            now = loop.time()
+            actual_elapsed = now - start_time
+            if expected_elapsed > 0 and actual_elapsed < expected_elapsed:
+                await asyncio.sleep(expected_elapsed - actual_elapsed)
+            elif expected_elapsed > 0 and catchup is not None:
+                wait = released_at + len(chunk) / bytes_per_second / catchup - now
+                if wait > 0:
+                    await asyncio.sleep(wait)
 
 
 async def audio_source_silence_keepalive(
     inner: AsyncGenerator[bytes],
     pcm_format: AudioFormat,
     silence_chunk_ms: int = 100,
-    idle_threshold_s: float | None = None,
+    idle_threshold_s: float = 0.3,
 ) -> AsyncGenerator[bytes]:
     """
     Wrap a live AudioSource PCM stream and emit silence during idle gaps.
@@ -439,8 +537,8 @@ async def audio_source_silence_keepalive(
     Plugin providers exposing an AudioSource may stop yielding bytes while the
     upstream device is paused (e.g. user paused in the Spotify app). Without
     bytes flowing the downstream consumer (ffmpeg / the player) may disconnect.
-    This wrapper inserts ``silence_chunk_ms`` worth of zero bytes whenever the
-    inner generator hasn't produced for ``idle_threshold_s`` seconds, while
+    Once the inner generator hasn't produced for ``idle_threshold_s`` seconds,
+    this wrapper emits zero bytes at realtime for the whole idle period, while
     relaying real bytes immediately when they arrive.
 
     Only meaningful for PCM streams — injecting raw zero bytes into a compressed
@@ -452,11 +550,9 @@ async def audio_source_silence_keepalive(
         silence chunk so it lines up to a frame boundary).
     :param silence_chunk_ms: Duration of each silence chunk in milliseconds.
     :param idle_threshold_s: Seconds without input before silence is inserted.
-        Defaults to the chunk duration so silence flows at realtime — critical
-        for keeping HTTP consumers (Sonos, Chromecast) connected.
+        The default rides out short event loop stalls without injecting
+        silence into a live source.
     """
-    if idle_threshold_s is None:
-        idle_threshold_s = silence_chunk_ms / 1000
     frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
     bytes_per_second = (
         pcm_format.sample_rate * frame_size if pcm_format.content_type.is_pcm() else 0
@@ -474,31 +570,31 @@ async def audio_source_silence_keepalive(
     silence_bytes = max(frame_size, (raw_silence_bytes // frame_size) * frame_size)
     silence_chunk = b"\x00" * silence_bytes
     queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
-
-    async def _producer() -> None:
-        try:
-            async with aclosing(inner) as managed_inner:
-                async for chunk in managed_inner:
-                    await queue.put(chunk)
-        except (Exception, asyncio.CancelledError) as err:
-            task = asyncio.current_task()
-            assert task is not None
-            # Cancellation must not wait for a queue the closing consumer no longer drains.
-            if task.cancelling():
-                raise
-            # A source-raised cancellation is a clean end, matching FFmpeg feeder semantics.
-            await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
-        else:
-            await queue.put(None)
-
-    producer_task = asyncio.create_task(_producer())
+    chunk_s = silence_bytes / bytes_per_second
+    loop = asyncio.get_running_loop()
+    producer_task = asyncio.create_task(_relay_to_queue(inner, queue))
     try:
+        last_audio = loop.time()
+        silence_sent_s = 0.0
         while True:
-            try:
-                item = await asyncio.wait_for(queue.get(), timeout=idle_threshold_s)
-            except TimeoutError:
-                yield silence_chunk
-                continue
+            if not queue.empty():
+                # wait_for with a zero timeout cancels the get before it reads a queued item
+                item = queue.get_nowait()
+            else:
+                # After the threshold, silence catches up with idle time one chunk per wait.
+                due = silence_sent_s + chunk_s if silence_sent_s else idle_threshold_s
+                try:
+                    item = await asyncio.wait_for(
+                        queue.get(), timeout=max(0.0, last_audio + due - loop.time())
+                    )
+                except TimeoutError:
+                    # after a loop stall the producer may have queued audio during the timeout
+                    if queue.empty():
+                        yield silence_chunk
+                        silence_sent_s += chunk_s
+                    continue
+            last_audio = loop.time()
+            silence_sent_s = 0.0
             if item is None:
                 break
             if isinstance(item, Exception):
@@ -510,46 +606,84 @@ async def audio_source_silence_keepalive(
             await producer_task
 
 
-async def get_silence(
-    duration: int,
-    output_format: AudioFormat,
+async def audio_source_head_start(
+    inner: AsyncGenerator[bytes],
+    pcm_format: AudioFormat,
+    head_start_s: float,
 ) -> AsyncGenerator[bytes]:
-    """Create stream of silence, encoded to format of choice."""
-    if output_format.content_type.is_pcm():
-        # pcm = just zeros
-        for _ in range(duration):
-            yield b"\0" * int(output_format.sample_rate * (output_format.bit_depth / 8) * 2)
-        return
-    if output_format.content_type == ContentType.WAV:
-        # wav silence = wave header + zero's
-        yield create_wave_header(
-            samplerate=output_format.sample_rate,
-            channels=2,
-            bitspersample=output_format.bit_depth,
-            duration=duration,
-        )
-        for _ in range(duration):
-            yield b"\0" * int(output_format.sample_rate * (output_format.bit_depth / 8) * 2)
-        return
-    # use ffmpeg for all other encodings
-    args = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "quiet",
-        "-f",
-        "lavfi",
-        "-i",
-        f"anullsrc=r={output_format.sample_rate}:cl={'stereo'}",
-        "-t",
-        str(duration),
-        "-f",
-        output_format.output_format_str,
-        "-",
-    ]
-    async with AsyncProcess(args, stdout=True) as ffmpeg_proc:
-        async for chunk in ffmpeg_proc.iter_chunked():
+    """
+    Wrap a live AudioSource PCM stream to keep it a head start ahead of real time with silence.
+
+    A live source has no audio ahead of itself, while some players give up on a stream that
+    does not run ahead of their playback. The stream starts with ``head_start_s`` seconds of
+    silence, and gets silence again whenever the audio handed over falls under half of that
+    ahead of real time: during a gap in the source, or from a source clock slower than the
+    player's.
+
+    Only meaningful for PCM streams: for a non-PCM ``pcm_format``, and for a head start of 0,
+    the wrapper is a transparent pass-through.
+
+    :param inner: The underlying async generator yielding raw PCM bytes.
+    :param pcm_format: PCM format the inner generator emits.
+    :param head_start_s: Seconds of audio to start with and to keep ahead of real time.
+    """
+    frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
+    bytes_per_second = (
+        pcm_format.sample_rate * frame_size if pcm_format.content_type.is_pcm() else 0
+    )
+    if head_start_s <= 0 or bytes_per_second <= 0:
+        async for chunk in inner:
             yield chunk
+        return
+
+    def _silence(seconds: float) -> bytes:
+        return bytes(int(seconds * pcm_format.sample_rate) * frame_size)
+
+    top_up_below = head_start_s / 2
+    queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=8)
+    loop = asyncio.get_running_loop()
+    producer_task = asyncio.create_task(_relay_to_queue(inner, queue))
+    try:
+        started = loop.time()
+        handed_over = 0
+        # the tail of a chunk that is no whole frame waits for the next chunk, so silence
+        # never lands inside a frame
+        partial = b""
+        silence = _silence(head_start_s)
+        yield silence
+        handed_over += len(silence)
+        while True:
+            if queue.empty():
+                # a deadline, not a timeout: the wait then ends exactly where this check holds
+                top_up_at = started + handed_over / bytes_per_second - top_up_below
+                if loop.time() >= top_up_at:
+                    lead = handed_over / bytes_per_second - (loop.time() - started)
+                    silence = _silence(head_start_s - lead)
+                    yield silence
+                    handed_over += len(silence)
+                    continue
+                try:
+                    async with asyncio.timeout_at(top_up_at):
+                        item = await queue.get()
+                except TimeoutError:
+                    continue
+            else:
+                # audio that arrived while the consumer was busy goes out before any silence
+                item = queue.get_nowait()
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            audio = partial + item
+            whole = len(audio) - len(audio) % frame_size
+            partial = audio[whole:]
+            if whole:
+                yield audio[:whole]
+                handed_over += whole
+    finally:
+        producer_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await producer_task
 
 
 async def resample_pcm_audio(
@@ -613,10 +747,13 @@ def calculate_content_length(
     :param fmt: The audio format to estimate size for.
     :param seconds: Duration in seconds.
     """
-    pcm_size = int(fmt.sample_rate * (fmt.bit_depth / 8) * fmt.channels * seconds)
+    # whole frames: a length with a fraction of a second would else end inside one
+    pcm_size = int(fmt.sample_rate * seconds) * (fmt.bit_depth // 8) * fmt.channels
     if fmt.content_type.is_pcm():
         return pcm_size
-    if fmt.content_type in (ContentType.WAV, ContentType.AIFF, ContentType.DSF):
+    if fmt.content_type == ContentType.WAV:
+        return wave_header_size(fmt) + pcm_size
+    if fmt.content_type in (ContentType.AIFF, ContentType.DSF):
         return pcm_size
     if fmt.bit_rate and fmt.bit_rate < 10000:
         return int(((fmt.bit_rate * 1000) / 8) * seconds)
@@ -635,102 +772,12 @@ def calculate_content_length(
     return int((320000 / 8) * seconds)
 
 
-# Bump whenever an encoder setting in get_ffmpeg_args moves the encoded size. The
-# content-length cache holds measured bytes, so a stale entry announces a body we no
-# longer produce. Older entries are never read again and expire on their own.
-OUTPUT_ENCODING_REVISION: Final[int] = 2
-
-
-def get_output_format_key(fmt: AudioFormat) -> str:
-    """
-    Get a stable key representing the output encoding parameters.
-
-    :param fmt: The output audio format.
-    """
-    return (
-        f"{fmt.content_type.value}_{fmt.sample_rate}_{fmt.bit_depth}"
-        f"_{fmt.channels}_r{OUTPUT_ENCODING_REVISION}"
-    )
-
-
-CONTENT_LENGTH_CACHE_CATEGORY = 50
-CONTENT_LENGTH_CACHE_PROVIDER = "audio"
-CONTENT_LENGTH_CACHE_EXPIRATION = 365 * 86400  # 1 year
-
-
-async def get_content_length(
-    mass: MusicAssistant,
-    uri: str,
-    output_format: AudioFormat,
-    seconds: float,
-) -> int:
-    """
-    Get the estimated encoded size, using cached actual measurement when available.
-
-    After a track has been fully streamed, its actual content size and duration
-    are cached. On subsequent plays this gives a near-exact content_length:
-    - Exact when the requested duration matches the cached duration.
-    - Very accurate when the duration differs (derived bytes-per-second).
-
-    Falls back to the static estimate from calculate_content_length() if no cache entry exists.
-
-    :param mass: The MusicAssistant instance (for cache access).
-    :param uri: The media URI (e.g. "qobuz://track/12345").
-    :param output_format: The output audio format.
-    :param seconds: Duration in seconds to estimate.
-    """
-    cache_key = f"{uri}/{get_output_format_key(output_format)}"
-    cached: dict[str, float] | None = await mass.cache.get(
-        cache_key,
-        provider=CONTENT_LENGTH_CACHE_PROVIDER,
-        category=CONTENT_LENGTH_CACHE_CATEGORY,
-    )
-    if cached is not None:
-        cached_size = cached["size"]
-        cached_duration = cached["duration"]
-        if abs(seconds - cached_duration) < 1:
-            # same duration: return the exact cached size
-            return int(cached_size)
-        # different duration: derive bytes-per-second from the cached measurement
-        return int((cached_size / cached_duration) * seconds)
-    return calculate_content_length(output_format, seconds)
-
-
-async def store_content_length_in_cache(
-    mass: MusicAssistant,
-    uri: str,
-    output_format: AudioFormat,
-    content_size: int,
-    seconds_streamed: float,
-) -> None:
-    """
-    Store the actual content size after a track has been fully streamed.
-
-    :param mass: The MusicAssistant instance (for cache access).
-    :param uri: The media URI (e.g. "qobuz://track/12345").
-    :param output_format: The output audio format used for encoding.
-    :param content_size: Total encoded bytes sent to the player.
-    :param seconds_streamed: Duration of audio streamed in seconds.
-    """
-    if seconds_streamed < 10 or content_size < 1000:
-        return
-    cache_key = f"{uri}/{get_output_format_key(output_format)}"
-    await mass.cache.set(
-        cache_key,
-        {"size": content_size, "duration": seconds_streamed},
-        expiration=CONTENT_LENGTH_CACHE_EXPIRATION,
-        provider=CONTENT_LENGTH_CACHE_PROVIDER,
-        category=CONTENT_LENGTH_CACHE_CATEGORY,
-        persistent=True,
-    )
-
-
 PROBED_DURATION_CACHE_CATEGORY = 51
 PROBED_DURATION_CACHE_PROVIDER = "audio"
 PROBED_DURATION_CACHE_EXPIRATION = 365 * 86400  # 1 year
 
 
-async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
+async def get_probed_duration(mass: MusicAssistant, uri: str) -> float | None:
     """
     Get the duration determined during an earlier playback of the given item, if any.
 
@@ -741,7 +788,7 @@ async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
     :param uri: The media item URI (e.g. "overcast--1://podcast_episode/abc").
     :return: The duration in seconds, or None if the item was never played.
     """
-    duration: int | None = await mass.cache.get(
+    duration: float | None = await mass.cache.get(
         uri,
         provider=PROBED_DURATION_CACHE_PROVIDER,
         category=PROBED_DURATION_CACHE_CATEGORY,
@@ -749,7 +796,7 @@ async def get_probed_duration(mass: MusicAssistant, uri: str) -> int | None:
     return duration
 
 
-async def store_probed_duration(mass: MusicAssistant, uri: str, duration: int) -> None:
+async def store_probed_duration(mass: MusicAssistant, uri: str, duration: float) -> None:
     """
     Store the duration of an item that was determined while streaming it.
 
@@ -768,6 +815,51 @@ async def store_probed_duration(mass: MusicAssistant, uri: str, duration: int) -
         provider=PROBED_DURATION_CACHE_PROVIDER,
         category=PROBED_DURATION_CACHE_CATEGORY,
         persistent=True,
+    )
+
+
+MEASURED_DURATION_CACHE_CATEGORY = 52
+MEASURED_DURATION_CACHE_PROVIDER = "audio"
+MEASURED_DURATION_CACHE_EXPIRATION = 365 * 86400  # 1 year
+
+
+async def get_measured_duration(mass: MusicAssistant, uri: str) -> float | None:
+    """
+    Get the exact length an earlier stream measured for the audio of a provider's item, if any.
+
+    Use for the length of the audio that plays: the one a source reports of itself can be
+    rounded, a little off or missing.
+
+    :param mass: The MusicAssistant instance (for cache access).
+    :param uri: The uri of the provider's own item (e.g. "spotify--1://track/abc").
+    :return: The length in seconds, or None if no length was measured for the item.
+    """
+    duration: float | None = await mass.cache.get(
+        uri,
+        provider=MEASURED_DURATION_CACHE_PROVIDER,
+        category=MEASURED_DURATION_CACHE_CATEGORY,
+    )
+    return duration
+
+
+async def store_measured_duration(mass: MusicAssistant, uri: str, duration: float) -> None:
+    """
+    Store the exact length of the audio of a provider's item, measured by decoding it to its end.
+
+    A length that is stored already is not written again.
+
+    :param mass: The MusicAssistant instance (for cache access).
+    :param uri: The uri of the provider's own item (e.g. "spotify--1://track/abc").
+    :param duration: The length in seconds.
+    """
+    if await get_measured_duration(mass, uri) == duration:
+        return
+    await mass.cache.set(
+        uri,
+        duration,
+        expiration=MEASURED_DURATION_CACHE_EXPIRATION,
+        provider=MEASURED_DURATION_CACHE_PROVIDER,
+        category=MEASURED_DURATION_CACHE_CATEGORY,
     )
 
 
@@ -812,13 +904,42 @@ def is_dsd_stream(streamdetails: StreamDetails) -> bool:
     return True
 
 
-def decoded_pcm_format(streamdetails: StreamDetails) -> AudioFormat:
+def two_channel_output_mode(output_channels: str) -> str:
+    """
+    Return how an output channels setting plays a stream of two channels.
+
+    That is stereo, left, right or mono: a 5.1 or 7.1 choice plays such a stream as stereo.
+
+    :param output_channels: The output channels setting of the protocol that renders the audio.
+    """
+    return "stereo" if output_channels in MULTI_CHANNEL_LAYOUTS.values() else output_channels
+
+
+def decoded_channels(source_channels: int, stream_channels: int = 2) -> int:
+    """
+    Return the channel count a source is decoded to for a stream.
+
+    One and two channels stay as they are. A wider source is decoded to stereo for a
+    stereo stream and to the nearest of 5.1 and 7.1 for a wider one, never to more
+    channels than the stream has.
+
+    :param source_channels: Channel count of the source.
+    :param stream_channels: Channel count of the stream the audio plays in.
+    """
+    if source_channels <= 2 or stream_channels <= 2:
+        return min(source_channels, 2)
+    return min(stream_channels, 6 if source_channels <= 6 else 8)
+
+
+def decoded_pcm_format(streamdetails: StreamDetails, stream_channels: int = 2) -> AudioFormat:
     """
     Return the PCM output format to request from FFmpeg for the arriving audio.
 
     :param streamdetails: The stream whose decoded PCM format is required.
+    :param stream_channels: Channel count of the stream the audio plays in.
     """
     arriving = arriving_audio_format(streamdetails)
+    channels = decoded_channels(arriving.channels, stream_channels)
     if is_dsd_stream(streamdetails):
         # DSF's probed 8-bit depth maps to S32 output but still sizes chunks as
         # 8-bit PCM. Request F32 with matching accounting, also preserving the
@@ -828,13 +949,13 @@ def decoded_pcm_format(streamdetails: StreamDetails) -> AudioFormat:
             codec_type=ContentType.PCM_F32LE,
             sample_rate=arriving.sample_rate,
             bit_depth=32,
-            channels=min(arriving.channels, 2),
+            channels=channels,
         )
     return AudioFormat(
         content_type=ContentType.from_bit_depth(arriving.bit_depth),
         sample_rate=arriving.sample_rate,
         bit_depth=pcm_container_bit_depth(arriving.bit_depth),
-        channels=min(arriving.channels, 2),
+        channels=channels,
     )
 
 
@@ -889,40 +1010,27 @@ def is_grouping_preventing_dsp(player: PlayerProtocol) -> bool:
     members = player.group_members
     child_count = 0 if members == [player.protocol_id] else len(members)
 
-    is_multiple_devices: bool
-    if player.provider.domain == "player_group":
-        # PlayerGroups have no leader, so having a child count of 1 means
-        # the group actually contains only a single player.
-        is_multiple_devices = child_count > 1
-    elif player.type == PlayerType.GROUP:
-        # This is an group player external to Music Assistant.
-        is_multiple_devices = True
-    else:
-        is_multiple_devices = child_count > 0
+    # a group player counts as multiple devices, whatever members it reports
+    is_multiple_devices = player.type == PlayerType.GROUP or child_count > 0
     return is_multiple_devices and not multi_device_dsp_supported
 
 
-def parse_loudnorm(raw_stderr: bytes | str) -> float | None:
-    """Parse Loudness measurement from ffmpeg stderr output."""
-    stderr_data = raw_stderr.decode() if isinstance(raw_stderr, bytes) else raw_stderr
-    # the report is the last thing the filter logs, and ffmpeg prints it as a block of its
-    # own below the marker line, so the object is delimited rather than on a known line.
-    # the marker carries the filter's position in the chain, which is only zero when
-    # loudnorm runs on its own
-    marker = stderr_data.rfind("[Parsed_loudnorm_")
-    if marker < 0:
-        return None
-    start = stderr_data.find("{", marker)
-    if start < 0 or (end := stderr_data.find("}", start)) < 0:
-        return None
-    try:
-        loudness_data = json_loads(stderr_data[start : end + 1])
-        measurement = float(loudness_data["input_i"])
-    except (*JSON_DECODE_EXCEPTIONS, KeyError, ValueError):
-        return None
-    # digital silence reads as -inf, which is a report that the clip has no level rather
-    # than a level to correct against
-    return measurement if isfinite(measurement) else None
+def parse_ebur128_metrics(
+    log_lines: Iterable[str],
+) -> tuple[float | None, float | None, float | None]:
+    """
+    Read the summary that ffmpeg's ebur128 filter logs when its input ends.
+
+    :param log_lines: The lines ffmpeg logged while it ran the filter.
+    :returns: The integrated loudness in LUFS, the loudness range in LU and the true peak in
+        dBFS, each None when the summary does not hold it. With no audio above ebur128's
+        absolute gate (silence), the integrated loudness reads -70 LUFS.
+    """
+    log = "\n".join(log_lines)
+    integrated = _match_float(_EBUR128_INTEGRATED_RE, log)
+    lra = _match_float(_EBUR128_LRA_RE, log)
+    true_peak = _match_float(_EBUR128_TRUE_PEAK_RE, log)
+    return integrated, lra, true_peak
 
 
 def get_normalization_mode(
@@ -933,6 +1041,8 @@ def get_normalization_mode(
 ) -> VolumeNormalizationMode:
     """
     Get the volume normalization mode for a given queue and stream.
+
+    For a stream that prefers its album's loudness, only the album's value is the measurement.
 
     :param preference: The configured normalization preference for the stream's media type
         (tracks or radio), from the streams core config.
@@ -954,31 +1064,96 @@ def get_normalization_mode(
         # that out loud - the audio is levelled, just not by us
         return VolumeNormalizationMode.SOURCE
     if streamdetails.media_type == MediaType.SOUND_EFFECT:
-        # never measured, and the dynamic fallback compresses short clips
+        # sound effects are never measured
         return VolumeNormalizationMode.DISABLED
     if streamdetails.target_loudness is None:
         # no target loudness set, disable normalization
         return VolumeNormalizationMode.DISABLED
 
-    # handle no measurement available but fallback to dynamic mode is allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.FALLBACK_DYNAMIC:
+    automatic = preference in (
+        VolumeNormalizationMode.FALLBACK_DYNAMIC,
+        VolumeNormalizationMode.DYNAMIC,
+    )
+    measured = streamdetails.loudness is not None
+    if streamdetails.prefer_album_loudness:
+        # a track's own value would change the balance between the tracks of the album
+        measured = streamdetails.loudness_album is not None
+
+    # Automatic without a measurement: a gain from the best estimate
+    if not measured and automatic:
         return VolumeNormalizationMode.DYNAMIC
 
     # handle no measurement available and no fallback allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.MEASUREMENT_ONLY:
+    if not measured and preference == VolumeNormalizationMode.MEASUREMENT_ONLY:
         return VolumeNormalizationMode.DISABLED
 
     # handle no measurement available and fallback to fixed gain is allowed
-    if streamdetails.loudness is None and preference == VolumeNormalizationMode.FALLBACK_FIXED_GAIN:
+    if not measured and preference == VolumeNormalizationMode.FALLBACK_FIXED_GAIN:
         return VolumeNormalizationMode.FIXED_GAIN
 
     # handle measurement available - chosen mode is measurement
-    if streamdetails.loudness is not None and preference not in (
+    if measured and preference not in (
         VolumeNormalizationMode.DISABLED,
         VolumeNormalizationMode.FIXED_GAIN,
-        VolumeNormalizationMode.DYNAMIC,
     ):
         return VolumeNormalizationMode.MEASUREMENT_ONLY
 
     # simply return the preference
     return preference
+
+
+async def _relay_to_queue(
+    inner: AsyncGenerator[bytes], queue: asyncio.Queue[bytes | Exception | None]
+) -> None:
+    """
+    Put the chunks of a stream on a queue, followed by None at its end or the error it raised.
+
+    :param inner: The stream to relay.
+    :param queue: The queue its consumer reads from.
+    """
+    try:
+        async with aclosing(inner) as managed_inner:
+            async for chunk in managed_inner:
+                await queue.put(chunk)
+    except (Exception, asyncio.CancelledError) as err:
+        task = asyncio.current_task()
+        assert task is not None
+        # Cancellation must not wait for a queue the closing consumer no longer drains.
+        if task.cancelling():
+            raise
+        # A source-raised cancellation is a clean end, matching FFmpeg feeder semantics.
+        await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
+    else:
+        await queue.put(None)
+
+
+async def _whole_pcm_frames(
+    chunks: AsyncIterator[bytes], pcm_format: AudioFormat
+) -> AsyncGenerator[bytes]:
+    """
+    Yield PCM audio in chunks that each hold whole frames.
+
+    :param chunks: The PCM audio, cut at any byte.
+    :param pcm_format: Format of that audio.
+    """
+    # a pipe read ends at any byte: 8192 bytes end 8 bytes into a six-channel F32 frame
+    # (24 bytes)
+    frame_size = max(1, (pcm_format.bit_depth // 8) * pcm_format.channels)
+    pending = bytearray()
+    async for chunk in chunks:
+        if not pending and len(chunk) % frame_size == 0:
+            yield chunk
+            continue
+        pending.extend(chunk)
+        if aligned := take_aligned_pcm(pending, pcm_format):
+            yield aligned
+
+
+def _match_float(pattern: re.Pattern[str], text: str) -> float | None:
+    match = pattern.search(text)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None

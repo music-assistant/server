@@ -25,6 +25,21 @@ MIX_OUT_ENERGY_FRACTION = 0.70
 # quiet: a segue overlaps only material below it
 SEGUE_ENERGY_FRACTION = 10 ** (-8 / 20)
 
+# The lowest grade on the Camelot wheel, distinct from an unknown key.
+CLASH_AFFINITY = 0.1
+
+# Four bars: fewer beats cannot pin a tempo against the tracker's 20 ms quantization
+_LOCAL_BPM_MIN_BEATS = 16
+# Beats further than this off the fitted grid are mistracked, two tracker frames
+_LOCAL_BPM_MAX_RESIDUAL = 0.04
+# A beat further than this fraction of a period off the nominal grid is not on it
+_LOCAL_BPM_MAX_PHASE_ERROR = 0.25
+# Refits after outlier rejection; the inlier set settles within a few
+_LOCAL_BPM_FIT_PASSES = 3
+# With a smaller share of the window's beats on it, a fit reads a stretch of the
+# window, not the window
+_LOCAL_BPM_MIN_AGREEMENT = 0.8
+
 
 def detect_effective_audio_end(
     rms_energy: npt.NDArray[np.float32] | list[float] | None,
@@ -66,12 +81,60 @@ def detect_effective_audio_end(
     )
 
 
+def local_bpm(beats: npt.NDArray[np.float64], fallback_bpm: float) -> float:
+    """
+    Return the tempo of the beat grid in a window of a track.
+
+    Mistracked beats (dropped, doubled or off the grid) do not count. Returns
+    ``fallback_bpm`` when the window holds no steady grid.
+
+    :param beats: Beat positions in seconds within the window, ascending.
+    :param fallback_bpm: Whole-track tempo, also the nominal beat period for indexing.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    period = 60.0 / fallback_bpm
+    # index each beat by whole periods since the last kept beat, so a dropped beat
+    # advances the index by two; a beat off the nominal grid (doubled, double time
+    # or offbeat) is skipped
+    times: list[float] = []
+    indices: list[float] = []
+    for beat in np.asarray(beats, dtype=np.float64):
+        periods = (beat - times[-1]) / period if times else 0.0
+        step = round(periods)
+        if times and (step == 0 or abs(periods - step) > _LOCAL_BPM_MAX_PHASE_ERROR):
+            continue
+        indices.append(indices[-1] + step if indices else 0.0)
+        times.append(float(beat))
+    if len(times) < _LOCAL_BPM_MIN_BEATS:
+        return fallback_bpm
+    t = np.asarray(times)
+    idx = np.asarray(indices)
+
+    # seed with the median slope over half-window spans, robust to outliers and
+    # fine enough against 20 ms quantization for the residual gate to hold
+    half = len(t) // 2
+    slope = float(np.median((t[half : 2 * half] - t[:half]) / (idx[half : 2 * half] - idx[:half])))
+    intercept = float(np.median(t - slope * idx))
+    min_inliers = max(_LOCAL_BPM_MIN_BEATS, _LOCAL_BPM_MIN_AGREEMENT * len(beats))
+    for _ in range(_LOCAL_BPM_FIT_PASSES):
+        inliers = np.abs(t - (slope * idx + intercept)) <= _LOCAL_BPM_MAX_RESIDUAL
+        if np.count_nonzero(inliers) < min_inliers:
+            return fallback_bpm
+        # centered least squares, so an exact grid reads its exact tempo
+        x = idx[inliers] - idx[inliers].mean()
+        y = t[inliers] - t[inliers].mean()
+        slope = float(x @ y / (x @ x))
+        intercept = float(t[inliers].mean() - slope * idx[inliers].mean())
+    return 60.0 / slope
+
+
 def extrapolate_downbeats(
-    downbeats: npt.NDArray[np.float32],
+    downbeats: npt.NDArray[np.float64],
     buffer_size: float = SMART_CROSSFADE_DURATION,
     bpm: float | None = None,
     beats_per_bar: int = 4,
-) -> npt.NDArray[np.float32]:
+) -> npt.NDArray[np.float64]:
     """
     Extrapolate downbeats based on actual intervals when detection is incomplete.
 
@@ -113,7 +176,7 @@ def extrapolate_downbeats(
                 current_pos += interval
 
             if extrapolated:
-                return np.concatenate([downbeats, np.array(extrapolated, dtype=np.float32)])
+                return np.concatenate([downbeats, np.array(extrapolated, dtype=np.float64)])
 
             return downbeats
         # else: interval doesn't match BPM, fall through to return original
@@ -146,7 +209,7 @@ def extrapolate_downbeats(
         current_pos += median_interval
 
     if extrapolated:
-        return np.concatenate([downbeats, np.array(extrapolated, dtype=np.float32)])
+        return np.concatenate([downbeats, np.array(extrapolated, dtype=np.float64)])
 
     return downbeats
 
@@ -154,7 +217,7 @@ def extrapolate_downbeats(
 def compute_gradual_tempo_steps(
     start_ratio: float,
     end_ratio: float,
-    downbeats: npt.NDArray[np.float32],
+    downbeats: npt.NDArray[np.float64],
     max_step_pct: float = 0.005,
 ) -> list[tuple[float, float]]:
     """
@@ -221,7 +284,7 @@ def generate_synthetic_timestamps(
     bpm: float,
     n_min: int = 4,
     beats_per_bar: int = 4,
-) -> npt.NDArray[np.float32]:
+) -> npt.NDArray[np.float64]:
     """
     Generate evenly-spaced synthetic timing points for gradual stretch.
 
@@ -237,7 +300,7 @@ def generate_synthetic_timestamps(
 
     bar_duration = beats_per_bar * (60.0 / bpm)
     n_points = max(n_min, int(stretch_duration / bar_duration))
-    return np.linspace(0, stretch_duration, n_points, dtype=np.float32)
+    return np.linspace(0, stretch_duration, n_points, dtype=np.float64)
 
 
 def sustained_energy_floor(rms_energy: npt.NDArray[np.float32]) -> float:
@@ -344,7 +407,7 @@ def detect_rise_point(
 def detect_groove_entry(
     rms_energy: npt.NDArray[np.float32] | list[float] | None,
     track_duration: float | None,
-    downbeats: npt.NDArray[np.float32],
+    downbeats: npt.NDArray[np.float32 | np.float64],
     k_sigma: float = 1.5,
 ) -> float:
     """
@@ -432,12 +495,12 @@ def camelot_affinity(
             return 0.9
         if steps == 2:
             return 0.55
-        return 0.1
+        return CLASH_AFFINITY
     if steps == 0:
         return 0.9
     if steps == 1:
         return 0.45
-    return 0.1
+    return CLASH_AFFINITY
 
 
 def keys_compatible(

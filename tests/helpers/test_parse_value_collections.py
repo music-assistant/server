@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from music_assistant_models.enums import DashboardType
+from music_assistant_models.enums import DashboardType, SpeakerChannel
 
 from music_assistant.helpers.api import parse_value
 
@@ -126,3 +126,16 @@ def test_parse_value_dict_names_the_failing_key() -> None:
     """A dict key that does not fit its type is reported with the argument it belongs to."""
     with pytest.raises(TypeError, match="invalid for supported_types key"):
         parse_value("supported_types", {1: "a"}, dict[str, str])
+
+
+def test_parse_value_union_of_enum_and_list_of_enum() -> None:
+    """A json list fits the list member of a union with an enum that has a fallback member."""
+    result = parse_value(
+        "members",
+        {"a": "lfe", "b": ["front_left", "front_right"]},
+        dict[str, SpeakerChannel | list[SpeakerChannel]],
+    )
+    assert result == {
+        "a": SpeakerChannel.LFE,
+        "b": [SpeakerChannel.FRONT_LEFT, SpeakerChannel.FRONT_RIGHT],
+    }

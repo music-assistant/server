@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
 
+from music_assistant.controllers.music.controller import _NEXT_IN_COLLECTION_QUERY
 from music_assistant.mass import MusicAssistant
+from music_assistant.providers.recommendations import (
+    SUPPORTED_FEATURES,
+    LibraryRecommendationsProvider,
+)
 from tests.controllers.music.helpers import CollectionBookState, add_collection_audiobook
 
 GET_CURRENT_USER = "music_assistant.controllers.music.controller.get_current_user"
+VISIBLE_MUSIC_SOURCES = "music_assistant.controllers.music.controller.visible_music_sources"
 USER_A = User(user_id="user-a", username="user-a", role=UserRole.USER)
 USER_B = User(user_id="user-b", username="user-b", role=UserRole.USER)
 
@@ -66,9 +73,34 @@ async def test_next_in_collection(
         await add_collection_audiobook(mass, item_id, sequence, state)
 
     with patch(GET_CURRENT_USER, return_value=USER_A):
-        result = await mass.music.next_in_collection_items()
+        result = await mass.music.in_progress_items(include_next_in_collection=True)
+        in_progress = await mass.music.in_progress_items()
 
-    assert [item.item_id for item in result] == expected
+    added = [item.item_id for item in result if item not in in_progress]
+    assert added == expected
+
+
+@pytest.mark.parametrize(
+    ("first_state", "expected"),
+    [
+        pytest.param("finished", ["3"], id="last_of_one_continues_the_other"),
+        pytest.param("unplayed", ["1", "3"], id="both_continue"),
+    ],
+)
+async def test_next_in_collection_book_in_two_collections(
+    mass: MusicAssistant, first_state: CollectionBookState, expected: list[str]
+) -> None:
+    """A finished book continues each of its collections on its own."""
+    await add_collection_audiobook(mass, 1, 1, first_state, collection="Trilogy")
+    await add_collection_audiobook(
+        mass, 2, 2, "finished", collection="Trilogy", other_collections={"Universe": 1}
+    )
+    await add_collection_audiobook(mass, 3, 2, collection="Universe")
+
+    with patch(GET_CURRENT_USER, return_value=USER_A):
+        result = await mass.music.in_progress_items(include_next_in_collection=True)
+
+    assert sorted(item.item_id for item in result) == expected
 
 
 async def test_next_in_collection_joins_in_progress_by_time(mass: MusicAssistant) -> None:
@@ -81,34 +113,71 @@ async def test_next_in_collection_joins_in_progress_by_time(mass: MusicAssistant
     await add_collection_audiobook(mass, 4, 1, "finished", collection="New saga", played_at=300)
     await add_collection_audiobook(mass, 5, 2, collection="New saga")
 
+    async def item_ids(**kwargs: Any) -> list[str]:
+        items = await mass.music.in_progress_items(include_next_in_collection=True, **kwargs)
+        return [item.item_id for item in items]
+
     with patch(GET_CURRENT_USER, return_value=USER_A):
-        in_progress = await mass.music.in_progress_items()
         merged = await mass.music.in_progress_items(include_next_in_collection=True)
-        own_row = await mass.music.next_in_collection_items()
-        other_source = await mass.music.next_in_collection_items(providers=["audible_1"])
+        assert [item.item_id for item in await mass.music.in_progress_items()] == ["3"]
+        assert await item_ids(limit=2) == ["5", "3"]
+        assert await item_ids(providers=["local_1"]) == ["5", "3", "2"]
+        assert await item_ids(providers=["audible_1"]) == []
+        assert await item_ids(all_users=True) == ["3"]
+        with patch(VISIBLE_MUSIC_SOURCES, return_value={"audible_1"}):
+            assert await item_ids() == []
     # the played state of user-a is not the one of user-b
     with patch(GET_CURRENT_USER, return_value=USER_B):
-        other_user = await mass.music.in_progress_items(include_next_in_collection=True)
+        assert await item_ids() == []
 
-    assert [item.item_id for item in in_progress] == ["3"]
     assert [item.item_id for item in merged] == ["5", "3", "2"]
-    assert [item.item_id for item in own_row] == ["5", "2"]
-    assert own_row[0].name == "Book 5"
-    assert own_row[0].image is not None
-    assert own_row[0].image.path == "cover_5"
-    assert other_source == []
-    assert other_user == []
+    assert merged[0].name == "Book 5"
+    assert merged[0].image is not None
+    assert merged[0].image.path == "cover_5"
 
 
 async def test_next_in_collection_reads_collections_from_index(mass: MusicAssistant) -> None:
     """The books of all collections come from the index, not from the metadata of each book."""
-    params: dict[str, object] = {}
-    query = mass.music._next_in_collection_query(USER_A, None, params)
-
     plan = await mass.music.database.get_rows_from_query(
-        f"EXPLAIN QUERY PLAN {query}", params, limit=0
+        f"EXPLAIN QUERY PLAN {_NEXT_IN_COLLECTION_QUERY}",
+        {"userid": "user-a", "collection_instances": ["local_1"]},
+        limit=0,
     )
 
     details = [row["detail"] for row in plan]
     assert "SCAN a USING COVERING INDEX audiobooks_collections_idx" in details
     assert not any(detail in ("SCAN a", "SCAN m", "SCAN p") for detail in details)
+
+
+async def test_in_progress_row_offers_next_in_collection(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The in progress row adds the next audiobooks only when asked to, also when browsed."""
+    config = Mock(instance_id="recommendations")
+    config.get_value.side_effect = {"log_level": "INFO"}.get
+    provider = LibraryRecommendationsProvider(
+        mass, Mock(domain="recommendations"), config, SUPPORTED_FEATURES
+    )
+    monkeypatch.setattr(mass.music, "get_visible_provider", lambda *_: provider)
+    await add_collection_audiobook(mass, 1, 1, "finished")
+    await add_collection_audiobook(mass, 2, 2)
+    row = "discover://recommendations/in_progress"
+    recommendations = mass.music.recommendations
+
+    rows = await provider.get_recommendations()
+    with patch(GET_CURRENT_USER, return_value=USER_A):
+        default = await recommendations.get_recommendation_items("recommendations", "in_progress")
+        included = await recommendations.get_recommendation_items(
+            "recommendations", "in_progress", include_next_in_collection=True
+        )
+        browsed_default = await mass.music.browse(row)
+        browsed = await mass.music.browse(
+            f"{row}?providers=local_1&include_next_in_collection=true"
+        )
+
+    assert [x.item_id for x in rows if x.supports_include_next_in_collection] == ["in_progress"]
+    assert default == []
+    assert [item.item_id for item in included] == ["2"]
+    # the first browse item is the way back
+    assert browsed_default[1:] == []
+    assert [item.item_id for item in browsed[1:]] == ["2"]

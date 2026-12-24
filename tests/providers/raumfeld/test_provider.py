@@ -12,11 +12,18 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import aiohttp
 import pytest
 from music_assistant_models.config_entries import MULTI_VALUE_SPLITTER
-from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
+from music_assistant_models.enums import (
+    IdentifierType,
+    MediaType,
+    PlaybackState,
+    PlayerFeature,
+    ProtocolRole,
+)
 from music_assistant_models.errors import PlayerCommandFailed, ResourceBusyError
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import CONF_IP_ADDRESS
+from music_assistant.controllers.players.matching import DeviceIdentity
 from music_assistant.providers.raumfeld.constants import (
     CONF_RESTART_ON_JOIN,
     GROUP_SETTLE_TIME,
@@ -26,6 +33,7 @@ from music_assistant.providers.raumfeld.constants import (
 from music_assistant.providers.raumfeld.host import Devices, RaumfeldHost, Room, ZoneConfig
 from music_assistant.providers.raumfeld.player import RaumfeldPlayer
 from music_assistant.providers.raumfeld.provider import RaumfeldPlayerProvider
+from tests.common import use_queue_id_binding
 
 _LOCATION = "http://192.168.1.42:54730/renderer.xml"
 _ZONE_LOCATION = "http://192.168.1.41:56766/zone-1.xml"
@@ -485,6 +493,7 @@ def _zone_provider(
     _host_mock(provider).location.return_value = None
     mass = MagicMock()
     mass.players.get_protocol.side_effect = by_id.get
+    use_queue_id_binding(mass.player_queues)
     # a task a player starts (a rate check after a join) is not run unless a test runs it
     mass.create_task.side_effect = lambda coro: coro.close()
     provider.mass = mass
@@ -1353,12 +1362,11 @@ def test_a_group_plays_the_rates_every_room_plays() -> None:
     bar, sofa = players["Bar"], players["Sofa"]
     _allow(bar, 192000)
     _allow(sofa, 96000)
-    rates = bar.supported_sample_rates
-    assert rates is not None
+    rates = bar.get_supported_sample_rates()
     assert max(rate for rate, _ in rates) == 96000
     assert (96000, 24) in rates
     # a room on its own plays what its own setting allows
-    assert sofa.supported_sample_rates is None
+    assert sofa.declares_supported_sample_rates is False
 
 
 def _allow_16_bit(player: RaumfeldPlayer, max_rate: int) -> None:
@@ -1484,20 +1492,14 @@ async def test_a_restart_for_the_rate_waits_for_the_rooms_to_play(
     stream_started_in_group: bool, restarts: bool
 ) -> None:
     """The stream restarts for a joined room once that room plays, and only if it has to."""
-    bar, _, _ = _joined_group(
+    bar, mass, _ = _joined_group(
         lambda sofa: _allow(sofa, 96000), stream_started_in_group=stream_started_in_group
     )
-    with (
-        patch.object(bar, "_wait_for_rooms_playing", AsyncMock()) as wait,
-        patch.object(bar, "_restart_for_group_rates", AsyncMock()) as restart,
-    ):
+    with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(return_value=set())) as wait:
         await bar._check_join(["raumfeld_sofa"])
-    if restarts:
-        wait.assert_awaited_once_with(["raumfeld_sofa"])
-        restart.assert_awaited_once()
-    else:
-        wait.assert_not_awaited()
-        restart.assert_not_awaited()
+    # the joined room is always watched, in case it cannot hook into the stream at all
+    wait.assert_awaited_once_with(["raumfeld_sofa"])
+    assert mass.player_queues.seek.await_count == (1 if restarts else 0)
 
 
 async def test_the_wait_ends_once_the_joined_room_plays() -> None:
@@ -2022,17 +2024,94 @@ def _restart_on_join(player: RaumfeldPlayer, on: bool) -> None:
 async def test_a_join_restarts_once_the_rooms_play_when_set_or_needed(
     stream_started_in_group: bool, restart_on_join: bool, restarts: bool
 ) -> None:
-    """A restart for sync or for the rate waits for the joined rooms; none, no wait."""
-    bar, _, _ = _joined_group(
+    """A restart for sync or for the rate waits for the joined rooms to play."""
+    bar, mass, _ = _joined_group(
         lambda sofa: _allow(sofa, 96000), stream_started_in_group=stream_started_in_group
     )
     _restart_on_join(bar, restart_on_join)
-    with (
-        patch.object(bar, "_wait_for_rooms_playing", AsyncMock()) as wait,
-        patch.object(bar, "_restart_for_group_rates", AsyncMock()) as restart,
-    ):
+    with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(return_value=set())) as wait:
         await bar._check_join(["raumfeld_sofa"])
-    assert wait.await_count == restart.await_count == (1 if restarts else 0)
+    wait.assert_awaited_once_with(["raumfeld_sofa"])
+    assert mass.player_queues.seek.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.parametrize("stuck", [True, False])
+async def test_a_room_that_cannot_hook_in_gets_a_restart_without_the_setting(
+    stuck: bool,
+) -> None:
+    """A room stuck on the running stream is restarted for; one that plays is left alone."""
+    bar, mass, _ = _joined_group(lambda sofa: _allow(sofa, 96000), stream_started_in_group=True)
+    _restart_on_join(bar, False)
+    sofa_id = bar._attr_group_members[1]
+    with patch.object(
+        bar, "_wait_for_rooms_playing", AsyncMock(return_value={sofa_id} if stuck else set())
+    ):
+        await bar._check_join([sofa_id])
+    assert mass.player_queues.seek.await_count == (1 if stuck else 0)
+
+
+async def test_a_stuck_room_that_joined_an_older_stream_needs_no_restart() -> None:
+    """A seek during the wait started a stream the stuck room joined with all the others."""
+    bar, mass, _ = _joined_group(lambda sofa: _allow(sofa, 96000), stream_started_in_group=True)
+    _restart_on_join(bar, False)
+    sofa_id = bar._attr_group_members[1]
+
+    async def stuck_then_seek(_rooms: list[str]) -> set[str]:
+        bar._playback_generation += 2
+        return {sofa_id}
+
+    with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=stuck_then_seek)):
+        await bar._check_join([sofa_id])
+    mass.player_queues.seek.assert_not_awaited()
+
+
+async def test_the_wait_reports_the_room_that_cannot_hook_in() -> None:
+    """Only the room that dropped the stream is reported, not the one that plays."""
+    bar, _, _ = _joined_group(lambda sofa: _allow(sofa, 96000), stream_started_in_group=False)
+    rooms = {"raumfeld_sofa": _player("Sofa"), "raumfeld_kitchen": _player("Kitchen")}
+    for room in rooms.values():
+        room._provider = bar.provider
+    states = {
+        "http://sofa/ctrl": {"TransportState": "NO_MEDIA_PRESENT", "TransportStatus": "underrun"},
+        "http://kitchen/ctrl": {"TransportState": "PLAYING", "TransportStatus": "OK"},
+    }
+    with (
+        patch.object(bar.mass.players, "get_protocol", side_effect=rooms.get),
+        patch.object(
+            bar.raumfeld,
+            "room_transport_url",
+            side_effect=lambda room: f"http://{room.lower()}/ctrl",
+        ),
+        patch("music_assistant.providers.raumfeld.player.JOIN_SETTLE_INTERVAL", 0),
+        patch.object(bar, "_read_room_state", AsyncMock(side_effect=states.get)),
+    ):
+        stuck = await bar._wait_for_rooms_playing(list(rooms))
+    assert stuck == {"raumfeld_sofa"}
+
+
+async def test_a_room_still_not_playing_after_the_wait_counts_as_stuck() -> None:
+    """A room that is still hooking in when the wait ends gets the restart as well."""
+    bar, _, _ = _joined_group(lambda sofa: _allow(sofa, 96000), stream_started_in_group=False)
+    rooms = {"raumfeld_sofa": _player("Sofa"), "raumfeld_kitchen": _player("Kitchen")}
+    for room in rooms.values():
+        room._provider = bar.provider
+    states = {
+        "http://sofa/ctrl": {"TransportState": "TRANSITIONING", "TransportStatus": "OK"},
+        "http://kitchen/ctrl": {"TransportState": "PLAYING", "TransportStatus": "OK"},
+    }
+    with (
+        patch.object(bar.mass.players, "get_protocol", side_effect=rooms.get),
+        patch.object(
+            bar.raumfeld,
+            "room_transport_url",
+            side_effect=lambda room: f"http://{room.lower()}/ctrl",
+        ),
+        patch("music_assistant.providers.raumfeld.player.JOIN_SETTLE_INTERVAL", 0.01),
+        patch("music_assistant.providers.raumfeld.player.JOIN_SETTLE_TIME", 0.05),
+        patch.object(bar, "_read_room_state", AsyncMock(side_effect=states.get)),
+    ):
+        stuck = await bar._wait_for_rooms_playing(list(rooms))
+    assert stuck == {"raumfeld_sofa"}
 
 
 def test_restart_on_join_is_off_by_default() -> None:
@@ -2054,13 +2133,14 @@ async def test_overlapping_joins_restart_the_stream_once() -> None:
     both_joined = asyncio.Event()
     waiting = 0
 
-    async def wait_for_both(_rooms: list[str]) -> None:
+    async def wait_for_both(_rooms: list[str]) -> set[str]:
         # both rooms joined the same stream before either one plays
         nonlocal waiting
         waiting += 1
         if waiting == 2:
             both_joined.set()
         await both_joined.wait()
+        return set()
 
     with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=wait_for_both)):
         await asyncio.gather(
@@ -2078,9 +2158,10 @@ async def test_overlapping_joins_restart_once_the_last_room_plays() -> None:
     kitchen_plays = asyncio.Event()
     restarted_while_kitchen_waits = False
 
-    async def wait(rooms: list[str]) -> None:
+    async def wait(rooms: list[str]) -> set[str]:
         if rooms == ["raumfeld_kitchen"]:
             await kitchen_plays.wait()
+        return set()
 
     async def restart(*_args: Any, **_kwargs: Any) -> None:
         nonlocal restarted_while_kitchen_waits
@@ -2106,9 +2187,10 @@ async def test_a_room_that_joined_after_a_seek_is_restarted_for() -> None:
     _restart_on_join(bar, True)
     kitchen_plays = asyncio.Event()
 
-    async def wait(rooms: list[str]) -> None:
+    async def wait(rooms: list[str]) -> set[str]:
         if rooms == ["raumfeld_kitchen"]:
             await kitchen_plays.wait()
+        return set()
 
     with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=wait)):
         kitchen = asyncio.create_task(bar._check_join(["raumfeld_kitchen"]))
@@ -2137,9 +2219,10 @@ async def test_a_room_joining_while_a_check_waits_for_the_lock_is_waited_for() -
         await lock_free.wait()
         yield
 
-    async def wait(rooms: list[str]) -> None:
+    async def wait(rooms: list[str]) -> set[str]:
         if rooms == ["raumfeld_kitchen"]:
             await kitchen_plays.wait()
+        return set()
 
     mass.players.get_group_and_player_lock = player_lock
     with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=wait)):
@@ -2165,10 +2248,11 @@ async def test_a_room_that_rejoins_while_an_earlier_check_waits_is_waited_for() 
     rejoined_plays = asyncio.Event()
     calls = 0
 
-    async def wait(_rooms: list[str]) -> None:
+    async def wait(_rooms: list[str]) -> set[str]:
         nonlocal calls
         calls += 1
         await (first_done if calls == 1 else rejoined_plays).wait()
+        return set()
 
     with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=wait)):
         first = asyncio.create_task(bar._check_join(["raumfeld_sofa", "raumfeld_kitchen"]))
@@ -2192,9 +2276,10 @@ async def test_a_room_that_rejoined_after_a_seek_counts_with_the_new_stream() ->
     _restart_on_join(bar, True)
     kitchen_plays = asyncio.Event()
 
-    async def wait(rooms: list[str]) -> None:
+    async def wait(rooms: list[str]) -> set[str]:
         if "raumfeld_kitchen" in rooms:
             await kitchen_plays.wait()
+        return set()
 
     with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=wait)):
         first = asyncio.create_task(bar._check_join(["raumfeld_sofa", "raumfeld_kitchen"]))
@@ -2212,8 +2297,9 @@ async def test_a_room_that_left_while_hooked_in_leaves_no_restart() -> None:
     bar, mass, _ = _joined_group(lambda sofa: _allow(sofa, 96000), stream_started_in_group=True)
     _restart_on_join(bar, True)
 
-    async def sofa_leaves(_rooms: list[str]) -> None:
+    async def sofa_leaves(_rooms: list[str]) -> set[str]:
         bar._attr_group_members = [bar.protocol_id]
+        return set()
 
     with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=sofa_leaves)):
         await bar._check_join(["raumfeld_sofa"])
@@ -2225,8 +2311,9 @@ async def test_a_seek_while_waiting_for_the_joined_room_leaves_no_restart() -> N
     bar, mass, _ = _joined_group(lambda sofa: _allow(sofa, 96000), stream_started_in_group=True)
     _restart_on_join(bar, True)
 
-    async def user_seeks(_rooms: list[str]) -> None:
+    async def user_seeks(_rooms: list[str]) -> set[str]:
         bar._playback_generation += 2
+        return set()
 
     with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=user_seeks)):
         await bar._check_join(["raumfeld_sofa"])
@@ -2237,8 +2324,9 @@ async def test_a_seek_while_waiting_still_restarts_a_rate_the_room_cannot_play()
     """A new stream started at the old rates still gets the rate check."""
     bar, mass, _ = _joined_group(lambda sofa: _allow(sofa, 96000), stream_started_in_group=False)
 
-    async def user_seeks(_rooms: list[str]) -> None:
+    async def user_seeks(_rooms: list[str]) -> set[str]:
         bar._playback_generation += 2
+        return set()
 
     with patch.object(bar, "_wait_for_rooms_playing", AsyncMock(side_effect=user_seeks)):
         await bar._check_join(["raumfeld_sofa"])
@@ -2760,83 +2848,6 @@ async def test_a_connect_attempt_follows_a_moved_host() -> None:
         assert host_cls.call_args.args[1] == "http://192.168.1.57:47365"
 
 
-def _icy_provider(stored: dict[str, Any]) -> RaumfeldPlayerProvider:
-    """
-    Build a provider whose player config holds the given raw values.
-
-    :param stored: The raw values stored for the player, changed in place on a write.
-    """
-    provider = RaumfeldPlayerProvider.__new__(RaumfeldPlayerProvider)
-    mass = MagicMock()
-    mass.config.get_protocol_value.side_effect = lambda _pid, key: stored.get(key)
-    mass.config.set_protocol_value.side_effect = lambda _pid, key, value: stored.__setitem__(
-        key, value
-    )
-    provider.mass = mass
-    return provider
-
-
-@pytest.mark.parametrize(
-    ("stored", "expected"),
-    [({}, "basic"), ({"enable_icy_metadata": "full"}, "full")],
-    ids=["new_room", "own_choice"],
-)
-def test_a_room_without_an_icy_preference_gets_basic(stored: dict[str, Any], expected: str) -> None:
-    """A room with nothing stored gets "basic"; a stored value is left for the user."""
-    provider = _icy_provider(stored)
-
-    provider._ensure_icy_default("raumfeld_bar")
-
-    assert stored["enable_icy_metadata"] == expected
-
-
-@pytest.mark.parametrize("attaches", [True, False], ids=["attached", "not_attached"])
-async def test_a_new_room_gets_the_icy_default_only_once_attached(attaches: bool) -> None:
-    """A new room that did not attach (e.g. during an unload) has no record to write to."""
-    stored: dict[str, Any] = {}
-    provider = _icy_provider(stored)
-    provider.config = MagicMock()
-    provider.logger = MagicMock()
-    provider.host = MagicMock()
-    _host_mock(provider).get_rooms.return_value = ["Bar"]
-    provider._room_ids = {"Bar": "raumfeld_bar"}
-    # the software versions are covered by their own tests
-    provider._versions_read = {"Bar"}
-    provider._room_versions = {}
-    provider._sync_lock = asyncio.Lock()
-    registry: dict[str, RaumfeldPlayer] = {}
-
-    async def attach(player: RaumfeldPlayer) -> None:
-        if attaches:
-            registry[player.protocol_id] = player
-
-    def build_player(**kwargs: Any) -> RaumfeldPlayer:
-        player = _player(kwargs["room"])
-        player._provider = kwargs["provider"]
-        return player
-
-    players = cast("MagicMock", provider.mass.players)
-    players.register = AsyncMock(side_effect=attach)
-    players.get_protocol.side_effect = registry.get
-    players.iter_protocols.return_value = []
-    players.wants_protocol.return_value = True
-    with (
-        patch.object(provider, "_forget_moved_renderers"),
-        patch.object(provider, "_load_room_pin", AsyncMock()),
-        patch.object(provider, "_settle_room_renderer", AsyncMock()),
-        patch.object(provider, "_ensure_room_serial", AsyncMock()),
-        patch.object(provider, "_assign_room_ids"),
-        patch.object(provider, "_pin_room_ids", AsyncMock()),
-        patch(
-            "music_assistant.providers.raumfeld.provider.RaumfeldPlayer",
-            side_effect=build_player,
-        ),
-    ):
-        await provider._sync_rooms()
-
-    assert ("enable_icy_metadata" in stored) is attaches
-
-
 def _commanding_provider() -> RaumfeldPlayerProvider:
     """Build a provider whose host knows the rooms Bar and Sofa, and the zone of both."""
     provider, _ = _zone_provider([["Bar", "Sofa"]])
@@ -2911,11 +2922,57 @@ async def test_only_a_room_in_the_leaders_zone_is_taken_out_of_it() -> None:
     for player in players.values():
         player._provider = provider
     provider._group_changes = 0
-    provider.drop_room = AsyncMock()  # type: ignore[method-assign]
+
+    async def drop(_room: str) -> None:
+        _host_mock(provider).get_zones.return_value = [["Bar"], ["Kitchen"]]
+
+    provider.drop_room = AsyncMock(side_effect=drop)  # type: ignore[method-assign]
     _host_mock(provider).zone_udn.return_value = "uuid:zone"
     with patch.object(bar, "update_state"):
         await bar.set_members(player_ids_to_remove=[sofa.protocol_id, kitchen.protocol_id])
     provider.drop_room.assert_awaited_once_with("Sofa")
+
+
+async def test_a_room_taken_out_is_waited_for_until_the_host_lists_it_out() -> None:
+    """Ungrouping returns once the host lists the room out, so the next command finds it gone."""
+    provider, players = _zone_provider([["Bar", "Sofa"]])
+    bar, sofa = players["Bar"], players["Sofa"]
+    bar._attr_group_members = [bar.protocol_id, sofa.protocol_id]
+    provider._group_changes = 0
+    provider.drop_room = AsyncMock()  # type: ignore[method-assign]
+    _host_mock(provider).zone_udn.return_value = "uuid:zone"
+    # the host still lists the old zone on the first looks after the drop
+    _host_mock(provider).get_zones.side_effect = [
+        [["Bar", "Sofa"]],
+        [["Bar", "Sofa"]],
+        [["Bar", "Sofa"]],
+        [["Bar"]],
+    ]
+    with (
+        patch.object(bar, "update_state"),
+        patch.object(sofa, "update_state"),
+        patch("music_assistant.providers.raumfeld.player.ZONE_WAIT_INTERVAL", 0),
+    ):
+        await bar.set_members(player_ids_to_remove=[sofa.protocol_id])
+    provider.drop_room.assert_awaited_once_with("Sofa")
+    assert _host_mock(provider).get_zones.call_count == 4
+    assert bar._attr_group_members == []
+
+
+async def test_a_room_the_host_keeps_in_the_zone_fails_the_ungroup() -> None:
+    """A room the host does not take out fails the group change, rather than silently."""
+    provider, players = _zone_provider([["Bar", "Sofa"]])
+    bar, sofa = players["Bar"], players["Sofa"]
+    bar._attr_group_members = [bar.protocol_id, sofa.protocol_id]
+    provider._group_changes = 0
+    provider.drop_room = AsyncMock()  # type: ignore[method-assign]
+    _host_mock(provider).zone_udn.return_value = "uuid:zone"
+    with (
+        patch("music_assistant.providers.raumfeld.player.ZONE_WAIT_TIMEOUT", 0),
+        pytest.raises(PlayerCommandFailed, match="did not take Sofa out of the zone of Bar"),
+    ):
+        await bar.set_members(player_ids_to_remove=[sofa.protocol_id])
+    assert bar._attr_group_members == [bar.protocol_id, sofa.protocol_id]
 
 
 def _versioned_provider() -> RaumfeldPlayerProvider:
@@ -2963,3 +3020,231 @@ async def test_a_speaker_that_does_not_answer_has_no_version() -> None:
     ):
         await provider._read_software_versions(["Bar"])
     assert provider.room_software_version("Bar") is None
+
+
+# A renderer that returns under a new id, so its old output is dropped and the room absorbs it
+
+
+def _output(
+    protocol_id: str,
+    domain: str,
+    identifiers: set[tuple[IdentifierType, str]],
+    *,
+    available: bool,
+    player_id: str | None,
+) -> MagicMock:
+    """Build a stand-in for a cast/dlna output of a device."""
+    output = MagicMock()
+    output.protocol_id = protocol_id
+    output.name = protocol_id
+    output.available = available
+    output.underlying_protocol_id = None
+    output.role = ProtocolRole.AUDIO
+    output.provider_id = domain
+    output.provider = MagicMock(domain=domain)
+    output.identifiers = frozenset(identifiers)
+    output.player = MagicMock(player_id=player_id) if player_id is not None else None
+    return output
+
+
+def _superseded_provider(
+    room: str,
+    renderer_udn: str,
+    renderer_ip: str,
+    attached: list[MagicMock],
+    elsewhere: list[MagicMock],
+) -> tuple[RaumfeldPlayerProvider, RaumfeldPlayer, MagicMock]:
+    """
+    Build a provider whose room holds the given outputs, with others on their own players.
+
+    :param room: The room name.
+    :param renderer_udn: The UDN of the room's current renderer.
+    :param renderer_ip: The IP of the room's current renderer.
+    :param attached: The outputs attached to the room's player.
+    :param elsewhere: The outputs on other players (a renderer back under a new id).
+    """
+    provider = RaumfeldPlayerProvider.__new__(RaumfeldPlayerProvider)
+    provider.config = MagicMock(instance_id="raumfeld")
+    provider.logger = MagicMock()
+    room_player = _player(room)
+    room_player._provider = provider
+    owner = cast("MagicMock", room_player.player)
+    owner.attached_protocols = {output.protocol_id: output for output in attached}
+    for output in attached:
+        output.player = owner
+    mass = MagicMock()
+    provider.mass = mass
+    players = mass.players
+    players.get_protocol.side_effect = lambda pid: (
+        room_player if pid == room_player.protocol_id else None
+    )
+    players.iter_protocols.return_value = [*attached, *elsewhere]
+    players.remove_protocol = AsyncMock()
+    players.merge_players = AsyncMock()
+    holders = {output.player.player_id for output in elsewhere if output.player is not None}
+    players.get_player.side_effect = lambda pid: MagicMock() if pid in holders else None
+    speaker = DeviceIdentity(
+        identifiers=frozenset(
+            {
+                (IdentifierType.UUID, renderer_udn.removeprefix("uuid:")),
+                (IdentifierType.IP_ADDRESS, renderer_ip),
+            }
+        ),
+        domains=frozenset({"raumfeld"}),
+        native=True,
+    )
+    provider._room_renderer_udn = MagicMock(return_value=renderer_udn)  # type: ignore[method-assign]
+    provider._speaker_identity = MagicMock(return_value=speaker)  # type: ignore[method-assign]
+    return provider, room_player, mass
+
+
+async def test_a_room_absorbs_its_dlna_renderer_that_returned_under_a_new_udn() -> None:
+    """A renderer back under a new UPnP UDN drops its old, unavailable output off the room."""
+    udn = "dce87e2d-5860-4c92-8421-d4656456894a"
+    ip = "192.168.1.41"
+    mac = "50:65:83:5A:D6:9F"
+    cast_out = _output(
+        "56c5f36b",
+        "chromecast",
+        {(IdentifierType.CAST_UUID, "56c5f36b"), (IdentifierType.IP_ADDRESS, ip)},
+        available=True,
+        player_id=None,
+    )
+    stale_dlna = _output(
+        "uuid:15341bac-298a-46d0-a61a-c780879c449d",
+        "dlna",
+        {
+            (IdentifierType.UUID, "15341bac-298a-46d0-a61a-c780879c449d"),
+            (IdentifierType.IP_ADDRESS, ip),
+        },
+        available=False,
+        player_id=None,
+    )
+    fresh_dlna = _output(
+        f"uuid:{udn}",
+        "dlna",
+        {
+            (IdentifierType.UUID, udn),
+            (IdentifierType.IP_ADDRESS, ip),
+            (IdentifierType.MAC_ADDRESS, mac),
+        },
+        available=True,
+        player_id="pl_speaker_tv",
+    )
+    provider, room_player, mass = _superseded_provider(
+        "TV", f"uuid:{udn}", ip, [cast_out, stale_dlna], [fresh_dlna]
+    )
+
+    await provider._drop_superseded_outputs({"TV": room_player.protocol_id})
+
+    mass.players.remove_protocol.assert_awaited_once_with(stale_dlna.protocol_id)
+    mass.players.merge_players.assert_awaited_once_with(
+        cast("MagicMock", room_player.player).player_id, "pl_speaker_tv"
+    )
+
+
+async def test_a_room_absorbs_a_cast_and_dlna_that_both_returned_under_new_ids() -> None:
+    """Both outputs that changed id are dropped, and the player holding the new ones is merged."""
+    udn = "f12e6cb8-47a3-4ba4-9fc4-206a05b13655"
+    ip = "192.168.1.43"
+    mac = "D8:C4:6A:24:DD:35"
+    stale_cast = _output(
+        "83b20ca0",
+        "chromecast",
+        {(IdentifierType.CAST_UUID, "83b20ca0"), (IdentifierType.IP_ADDRESS, ip)},
+        available=False,
+        player_id=None,
+    )
+    stale_dlna = _output(
+        "uuid:cced8852-4468-483e-a68b-4871be235fd2",
+        "dlna",
+        {
+            (IdentifierType.UUID, "cced8852-4468-483e-a68b-4871be235fd2"),
+            (IdentifierType.IP_ADDRESS, ip),
+        },
+        available=False,
+        player_id=None,
+    )
+    fresh_cast = _output(
+        "44f4d50f",
+        "chromecast",
+        {
+            (IdentifierType.CAST_UUID, "44f4d50f"),
+            (IdentifierType.IP_ADDRESS, ip),
+            (IdentifierType.MAC_ADDRESS, mac),
+        },
+        available=True,
+        player_id="pl_fitness_cast",
+    )
+    fresh_dlna = _output(
+        f"uuid:{udn}",
+        "dlna",
+        {(IdentifierType.UUID, udn), (IdentifierType.IP_ADDRESS, ip)},
+        available=True,
+        player_id="pl_fitness_cast",
+    )
+    provider, room_player, mass = _superseded_provider(
+        "Fitnessruimte", f"uuid:{udn}", ip, [stale_cast, stale_dlna], [fresh_cast, fresh_dlna]
+    )
+
+    await provider._drop_superseded_outputs({"Fitnessruimte": room_player.protocol_id})
+
+    assert {call.args[0] for call in mass.players.remove_protocol.await_args_list} == {
+        stale_cast.protocol_id,
+        stale_dlna.protocol_id,
+    }
+    mass.players.merge_players.assert_awaited_once_with(
+        cast("MagicMock", room_player.player).player_id, "pl_fitness_cast"
+    )
+
+
+async def test_a_stale_output_stays_while_its_device_is_only_offline() -> None:
+    """An unavailable output with no replacement elsewhere is a device that is just off, kept."""
+    udn = "dce87e2d-5860-4c92-8421-d4656456894a"
+    ip = "192.168.1.41"
+    offline_dlna = _output(
+        f"uuid:{udn}",
+        "dlna",
+        {(IdentifierType.UUID, udn), (IdentifierType.IP_ADDRESS, ip)},
+        available=False,
+        player_id=None,
+    )
+    provider, room_player, mass = _superseded_provider("TV", f"uuid:{udn}", ip, [offline_dlna], [])
+
+    await provider._drop_superseded_outputs({"TV": room_player.protocol_id})
+
+    mass.players.remove_protocol.assert_not_awaited()
+    mass.players.merge_players.assert_not_awaited()
+
+
+async def test_the_output_of_another_switched_off_speaker_is_not_dropped() -> None:
+    """A room keeps a second speaker's output while it is off, even as its renderer changes id."""
+    renderer = "7210fba1-0000-0000-0000-000000000040"
+    room_ip = "192.168.1.40"
+    # the room holds the DLNA of a second speaker that is simply switched off (other IP)
+    other_speaker = _output(
+        "uuid:aaaa1111-0000-0000-0000-0000000000ff",
+        "dlna",
+        {
+            (IdentifierType.UUID, "aaaa1111-0000-0000-0000-0000000000ff"),
+            (IdentifierType.IP_ADDRESS, "192.168.1.99"),
+        },
+        available=False,
+        player_id=None,
+    )
+    # the room's own renderer is reachable under a new id elsewhere (shares the room's IP)
+    fresh = _output(
+        f"uuid:{renderer}",
+        "dlna",
+        {(IdentifierType.UUID, renderer), (IdentifierType.IP_ADDRESS, room_ip)},
+        available=True,
+        player_id="pl_bank_dlna",
+    )
+    provider, room_player, mass = _superseded_provider(
+        "Bank", f"uuid:{renderer}", room_ip, [other_speaker], [fresh]
+    )
+
+    await provider._drop_superseded_outputs({"Bank": room_player.protocol_id})
+
+    mass.players.remove_protocol.assert_not_awaited()
+    mass.players.merge_players.assert_not_awaited()

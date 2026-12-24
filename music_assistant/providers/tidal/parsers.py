@@ -175,7 +175,6 @@ def parse_album(provider: TidalProvider, album_obj: dict[str, Any]) -> Album:
 def parse_track(
     provider: TidalProvider,
     track_obj: dict[str, Any],
-    lyrics: dict[str, str] | None = None,
 ) -> Track:
     """Parse tidal track object to generic layout."""
     track_obj_data = track_obj.get("item", track_obj)
@@ -227,10 +226,6 @@ def parse_track(
     track.metadata.popularity = track_obj_data.get("popularity", 0)
     if "copyright" in track_obj_data:
         track.metadata.copyright = track_obj_data["copyright"]
-    if lyrics and "lyrics" in lyrics:
-        track.metadata.lyrics = lyrics["lyrics"]
-    if lyrics and "subtitles" in lyrics:
-        track.metadata.lrc_lyrics = lyrics["subtitles"]
     if (album_obj := track_obj_data.get("album")) and album_obj.get("id"):
         # Here we use an ItemMapping as Tidal returns
         # minimal data when getting an Album from a Track

@@ -28,7 +28,6 @@ import music_assistant.controllers.music.media.playlists as playlists_module
 from music_assistant.controllers.cache import CacheController
 from music_assistant.controllers.metadata import MetaDataController
 from music_assistant.controllers.metadata.constants import (
-    ALBUM_RECONCILIATION_TASK_ID,
     MISSING_METADATA_SCAN_TASK_ID,
     MUSICBRAINZ_LINK_TASK_ID,
     PLAYLIST_METADATA_SCAN_TASK_ID,
@@ -768,11 +767,12 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
         return SimpleNamespace(name="Test playlist", access=None)
 
     async def fake_handle_add_playlist_tracks(
-        db_playlist_id: str | int, uris: list[str], user_id: str | None
+        db_playlist_id: str | int, uris: list[str], user_id: str | None, parent_uri: str | None
     ) -> None:
         assert db_playlist_id == "42"
         assert uris == ["spotify://track/1", "spotify://track/2"]
         assert user_id == "user-123"
+        assert parent_uri == "spotify://playlist/3"
         handler_called.set()
 
     monkeypatch.setattr(playlist_controller, "get_library_item", fake_get_library_item)
@@ -790,6 +790,7 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
     task = await playlist_controller.add_playlist_tracks(
         "42",
         ["spotify://track/1", "spotify://track/2"],
+        "spotify://playlist/3",
     )
 
     await handler_called.wait()
@@ -957,7 +958,6 @@ async def test_core_maintenance_tasks_register_nightly_schedules(
     artist_scan_task = tasks_controller.get_task(MISSING_METADATA_SCAN_TASK_ID)
     playlist_scan_task = tasks_controller.get_task(PLAYLIST_METADATA_SCAN_TASK_ID)
     thumb_cleanup_task = tasks_controller.get_task(THUMB_CACHE_CLEANUP_TASK_ID)
-    album_reconciliation_task = tasks_controller.get_task(ALBUM_RECONCILIATION_TASK_ID)
 
     assert cache_task.translation_key == "background_task.cache_database_cleanup"
     assert cache_task.translation_owner == "core.cache"
@@ -994,19 +994,12 @@ async def test_core_maintenance_tasks_register_nightly_schedules(
     assert artist_scan_task.schedule == playlist_scan_task.schedule
     assert thumb_cleanup_task.schedule == artist_scan_task.schedule
 
-    # Album reconciliation is bounded to a handful of albums per run, so it runs hourly
-    # instead of spread across the day like the other (MusicBrainz-hitting) scans.
-    assert album_reconciliation_task.translation_key == "background_task.reconcile_duplicate_albums"
-    assert album_reconciliation_task.translation_owner == "core.metadata"
-    assert album_reconciliation_task.metadata == {"task_domain": "metadata_album_reconciliation"}
-    assert album_reconciliation_task.schedule == TaskSchedule.hourly()
-
 
 async def test_musicbrainz_link_task_registers_hourly(
     mass_minimal: MusicAssistant,
     tasks_controller: TasksController,
 ) -> None:
-    """The MusicBrainz link run is bounded and paced, so it runs hourly like album reconciliation."""
+    """The MusicBrainz link run is bounded and paced, so it runs hourly."""
     metadata = MetaDataController(mass_minimal)
     mass_minimal.metadata = metadata
     metadata._register_maintenance_tasks()
@@ -1085,7 +1078,7 @@ async def test_genre_scan_queues_managed_background_task(
     maintenance_hour, maintenance_minute = local_clock_time_to_utc(4, 0)
     maintenance_schedule = TaskSchedule.daily(hour=maintenance_hour, minute=maintenance_minute)
     genre_controller = GenreController(mass_minimal)
-    mass_minimal.music = cast("Any", SimpleNamespace(active_sync_tasks=[]))
+    mass_minimal.music = cast("Any", SimpleNamespace(active_sync_tasks=[], domain="music"))
     monkeypatch.setattr(genre_controller, "_bulk_scan_unmapped_genres", AsyncMock(return_value=3))
 
     result = await genre_controller.scan_mappings()
@@ -1120,6 +1113,7 @@ async def test_schedule_update_metadata_uses_managed_background_task(
         provider="library",
         uri="artist://library/123",
         metadata=SimpleNamespace(last_refresh=0),
+        provider_mappings=[SimpleNamespace(in_library=True)],
     )
 
     async def fake_update_metadata(item: object, force_refresh: bool = False) -> object:

@@ -17,9 +17,10 @@ import os
 import secrets
 import socket
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from concurrent import futures
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlparse
@@ -29,7 +30,7 @@ from aiohttp import web
 from mashumaro.exceptions import MissingField
 from music_assistant_frontend import where as locate_frontend
 from music_assistant_models.api import CommandMessage, ErrorResultMessage
-from music_assistant_models.auth import UserRole
+from music_assistant_models.auth import Scope, UserRole
 from music_assistant_models.config_entries import (
     ConfigActionResult,
     ConfigEntry,
@@ -53,8 +54,6 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
-from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
-from music_assistant_models.translations import TRANSLATION_RESOLVER
 from yarl import URL
 
 from music_assistant.constants import (
@@ -66,7 +65,6 @@ from music_assistant.constants import (
     DEFAULT_HOST,
     INGRESS_SERVER_PORT,
     RESOURCES_DIR,
-    SENDSPIN_SERVER_PORT,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
@@ -99,6 +97,7 @@ from music_assistant.models.core_controller import CoreController
 
 from .api_docs import generate_commands_json, generate_openapi_spec, generate_schemas_json
 from .auth import AuthenticationManager
+from .helpers.api_output import api_output_context
 from .helpers.auth_middleware import (
     get_authenticated_user,
     has_scope,
@@ -111,18 +110,21 @@ from .helpers.auth_middleware import (
 )
 from .helpers.auth_providers import BuiltinLoginProvider, get_ha_user_role
 from .helpers.login_flow import AuthTransport, RedirectTarget
-from .remote_access import RemoteAccessManager
+from .provider_pages import PROVIDER_PAGE_ROUTE, ProviderPageManager
+from .remote_access import RESERVED_CHANNEL_LABELS, RemoteAccessManager
 from .sendspin_proxy import SendspinProxyHandler
 from .websocket_client import WebsocketClientHandler
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from aiohttp import ClientWebSocketResponse
     from music_assistant_models.auth import User
     from music_assistant_models.config_entries import CoreConfig
 
     from music_assistant import MusicAssistant
     from music_assistant.helpers.api import APICommandHandler
+    from music_assistant.providers.sendspin.provider import SendspinProvider
 
 DEFAULT_SERVER_PORT = 8095
 CONF_BASE_URL = "base_url"
@@ -134,6 +136,11 @@ CONF_SSL_PRIVATE_KEY = "ssl_private_key"
 CONF_ACTION_VERIFY_SSL = "verify_ssl"
 MAX_PENDING_MSG = 512
 CANCELLATION_ERRORS: Final = (asyncio.CancelledError, futures.CancelledError)
+# Sendspin role family that carries the media commands (play/pause/volume and group switch);
+# withheld from a browser/app player whose user may not control players.
+_SENDSPIN_CONTROLLER_ROLE_FAMILY: Final = "controller"
+# Seconds a remote access session gets to sign in after its Sendspin channel opened
+_WEBRTC_SENDSPIN_SIGN_IN_TIMEOUT: Final = 10
 # A preview URL only has to survive the hop from the API response to the audio element
 # that plays it. It stays usable for the whole window rather than being single-use,
 # because players routinely re-request a media URL they have already opened.
@@ -141,6 +148,13 @@ PREVIEW_TOKEN_TTL = 60
 # Ceiling on live preview tokens. LIBRARY_READ is a guest scope, so minting is reachable by
 # every signed-in client; the cap keeps a chatty or hostile one from growing the store.
 MAX_PREVIEW_TOKENS = 500
+# The public setup endpoint creates the first admin for whoever reaches it first, so it only
+# stays open for a short while after the server starts.
+SETUP_WINDOW_MINUTES = 15
+SETUP_TIMED_OUT_MESSAGE = (
+    f"Setup was not completed within {SETUP_WINDOW_MINUTES} minutes of Music Assistant "
+    "starting. Restart Music Assistant to try again."
+)
 
 
 def _get_publish_addresses(
@@ -210,9 +224,14 @@ class WebserverController(CoreController):
         """Initialize instance."""
         super().__init__(mass)
         self._server = Webserver(self.logger, enable_dynamic_routes=True)
-        self.register_dynamic_route = self._server.register_dynamic_route
-        self.unregister_dynamic_route = self._server.unregister_dynamic_route
+        # WebRTC channel name -> (path, method) of the dynamic route it is bridged to
+        self._webrtc_channel_routes: dict[str, tuple[str, str]] = {}
         self.clients: set[WebsocketClientHandler] = set()
+        # The Sendspin connections this webserver forwards, keyed on the socket address
+        # each was dialed from
+        self._forwarded_sendspin_connections: dict[
+            tuple[str, int], _ForwardedSendspinConnection
+        ] = {}
         # the URL that the "auto" base_url setting resolves to, detected at setup
         self._auto_base_url: str = ""
         # whether SSL is switched on in the config, resolved at setup
@@ -229,8 +248,10 @@ class WebserverController(CoreController):
         self.auth = AuthenticationManager(self)
         self.remote_access = RemoteAccessManager(self)
         self._sendspin_proxy = SendspinProxyHandler(self)
+        self.provider_pages = ProviderPageManager(self)
         # the first-time setup makes exactly one admin, however many attempts arrive at once
         self._setup_lock = asyncio.Lock()
+        self._setup_deadline = time.monotonic() + SETUP_WINDOW_MINUTES * 60
         # Preview tokens keyed on the token in the URL, value is
         # (provider instance id or domain, item id, monotonic expiry).
         self._preview_tokens: dict[str, tuple[str, str, float]] = {}
@@ -306,14 +327,63 @@ class WebserverController(CoreController):
         return self.base_url
 
     @property
-    def internal_sendspin_url(self) -> str:
-        """Return the URL to reach the in-process Sendspin server from this host."""
+    def internal_sendspin_url(self) -> str | None:
+        """Return the URL to reach the in-process Sendspin server from this host, while it is loaded."""
+        sendspin = cast("SendspinProvider | None", self.mass.get_provider("sendspin"))
+        if sendspin is None:
+            return None
         # the advertised address is not necessarily dialable here (e.g. a container or
         # NAT setup), so derive the address from what the Sendspin server actually binds to
         connect_ip = _get_internal_connect_ip(
             self.mass.streams.bind_ip, str(self.mass.streams.publish_ip)
         )
-        return f"ws://{format_ip_for_url(connect_ip)}:{SENDSPIN_SERVER_PORT}/sendspin"
+        return f"ws://{format_ip_for_url(connect_ip)}:{sendspin.server_port}/sendspin"
+
+    def internal_sendspin_url_for_user(self, user: User) -> str | None:
+        """
+        Return the internal Sendspin URL to forward a browser/app player of this user to.
+
+        A user who may not control players (such as a guest) is forwarded with the controller
+        role withheld, so its player still plays and shows what is playing but can not send
+        play/pause/volume or group-switch commands over its Sendspin connection, the same as
+        the regular player and queue commands it may not use.
+
+        :param user: The user behind the browser/app player.
+        """
+        base_url = self.internal_sendspin_url
+        if base_url is None or has_scope(user, Scope.PLAYERS_CONTROL):
+            return base_url
+        # imported here, not at module load: aiosendspin comes in as a Sendspin-provider
+        # dependency, and base_url is non-None only while that provider is loaded
+        from aiosendspin.server import WITHHOLD_ROLES_QUERY_PARAM  # noqa: PLC0415
+
+        return f"{base_url}?{WITHHOLD_ROLES_QUERY_PARAM}={_SENDSPIN_CONTROLLER_ROLE_FAMILY}"
+
+    async def internal_sendspin_url_for_webrtc_session(self, session_id: str) -> str | None:
+        """
+        Return the internal Sendspin URL for the browser/app player on a WebRTC session.
+
+        The user is the one signed in on the session's API channel. A session whose Sendspin
+        channel opens before that channel has authenticated gets a short while to sign in,
+        and this returns once it has or that time is up.
+
+        :param session_id: The WebRTC gateway session carrying the player's Sendspin channel.
+        :return: The URL, or None when the session did not sign in in time or no Sendspin
+            server runs.
+        """
+        if self.internal_sendspin_url is None:
+            self.logger.warning("No Sendspin server to connect WebRTC session %s to", session_id)
+            return None
+        try:
+            async with asyncio.timeout(_WEBRTC_SENDSPIN_SIGN_IN_TIMEOUT):
+                while (user := self._webrtc_session_user(session_id)) is None:
+                    await asyncio.sleep(0.1)
+        except TimeoutError:
+            self.logger.debug(
+                "WebRTC session %s did not sign in for its Sendspin channel", session_id
+            )
+            return None
+        return self.internal_sendspin_url_for_user(user)
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return all Config Entries for this core module (if any)."""
@@ -326,10 +396,15 @@ class WebserverController(CoreController):
         if action == CONF_ACTION_VERIFY_SSL:
             # the certificate/key are read from the stored config, so they must be saved
             # before verifying - the action no longer receives the (unsaved) form values
-            cert_info = await verify_ssl_certificate(
-                str(self.get_config_value(CONF_SSL_CERTIFICATE, "")),
-                str(self.get_config_value(CONF_SSL_PRIVATE_KEY, "")),
-            )
+            certificate = str(self.get_config_value(CONF_SSL_CERTIFICATE) or "")
+            private_key = str(self.get_config_value(CONF_SSL_PRIVATE_KEY) or "")
+            if not certificate or not private_key:
+                raise InvalidDataError(
+                    "Save the certificate and private key first, then press Verify",
+                    translation_key="ssl_not_saved",
+                    translation_owner=self.translation_owner,
+                )
+            cert_info = await verify_ssl_certificate(certificate, private_key)
             if not cert_info.is_valid:
                 # a result only ever reports success, so an unusable certificate must raise
                 raise InvalidDataError(
@@ -414,6 +489,14 @@ class WebserverController(CoreController):
         routes.append(("POST", "/setup", self._handle_setup))
         # add sendspin proxy route (authenticated WebSocket proxy to internal sendspin server)
         routes.append(("GET", "/sendspin", self._sendspin_proxy.handle_sendspin_proxy))
+        # pages providers serve, behind a short-lived address (see provider_pages.py)
+        routes.append(
+            (
+                "*",
+                f"/{PROVIDER_PAGE_ROUTE}/{{session}}/{{tail:.*}}",
+                self.provider_pages.handle_request,
+            )
+        )
         await self.auth.setup()
         # start the webserver
         if self.mass.running_as_hass_addon:
@@ -457,6 +540,7 @@ class WebserverController(CoreController):
             # Add mass object to app for use by the auth helpers
             app_state={"mass": self.mass},
             ssl_context=ssl_context,
+            response_prepare_hooks=[self.provider_pages.on_response_prepare],
         )
         # adopt what the server actually bound to: a configured port of 0 is only resolved
         # by the OS at bind time and an unavailable bind IP falls back to all interfaces
@@ -476,8 +560,12 @@ class WebserverController(CoreController):
                 "\n"
                 "    %s/setup\n"
                 "\n"
+                "The setup page stays open for %s minutes. If it times out,\n"
+                "restart Music Assistant to try again.\n"
+                "\n"
                 "################################################################################\n",
                 base_url,
+                SETUP_WINDOW_MINUTES,
             )
         else:
             self.logger.info(
@@ -487,7 +575,7 @@ class WebserverController(CoreController):
                 "Webserver available on: %s\n"
                 "\n"
                 "If this address is incorrect, see the documentation on how to configure\n"
-                "the Webserver in Settings --> System --> Webserver\n"
+                "the Webserver in Settings --> System --> Network\n"
                 "\n"
                 "################################################################################\n",
                 base_url,
@@ -500,8 +588,7 @@ class WebserverController(CoreController):
             # config parsing already dropped the invalid stored value; clear the stored
             # value too, so the setting reads back as empty and this warns only once
             self.logger.warning(
-                "External URL %r in the webserver settings is not a public http(s) URL, "
-                "clearing it",
+                "External URL %r in the network settings is not a public http(s) URL, clearing it",
                 raw_external_url,
             )
             self.mass.config.set_raw_core_config_value(self.domain, CONF_EXTERNAL_URL, None)
@@ -517,7 +604,76 @@ class WebserverController(CoreController):
         for client in set(self.clients):
             await client.disconnect()
         await self._server.close()
+        self.provider_pages.close()
         await self.auth.close()
+
+    def register_dynamic_route(
+        self,
+        path: str,
+        handler: Callable[[web.Request], Coroutine[Any, Any, web.Response | web.StreamResponse]],
+        method: str = "*",
+        *,
+        webrtc_channel: str | None = None,
+    ) -> Callable[[], None]:
+        """
+        Register a dynamic route on the webserver, returns a callback that unregisters it.
+
+        :param path: The fixed path to serve.
+        :param handler: The request handler.
+        :param method: The HTTP method to serve, or ``*`` for all methods.
+        :param webrtc_channel: Name under which remote access clients may open this WebSocket
+            route with the label ``<name>`` or ``ws:<name>:<unique id>``. The route must serve
+            GET on a fixed path, and the name must be unique and must not contain a colon.
+        """
+        if webrtc_channel is None:
+            return self._server.register_dynamic_route(path, handler, method)
+        if not webrtc_channel or ":" in webrtc_channel or webrtc_channel in RESERVED_CHANNEL_LABELS:
+            msg = f"Invalid WebRTC channel name {webrtc_channel!r}"
+            raise ValueError(msg)
+        if method != "GET" or path.endswith("*"):
+            msg = f"WebRTC channel {webrtc_channel} needs a fixed GET route, got {method} {path}"
+            raise ValueError(msg)
+        if webrtc_channel in self._webrtc_channel_routes:
+            msg = f"WebRTC channel {webrtc_channel} already registered."
+            raise RuntimeError(msg)
+        remove_route = self._server.register_dynamic_route(path, handler, method)
+        route = (path, method)
+        self._webrtc_channel_routes[webrtc_channel] = route
+
+        def _remove() -> None:
+            if self._webrtc_channel_routes.get(webrtc_channel) is route:
+                remove_route()
+                del self._webrtc_channel_routes[webrtc_channel]
+
+        return _remove
+
+    def unregister_dynamic_route(self, path: str, method: str = "*") -> None:
+        """
+        Unregister a dynamic route from the webserver, along with its WebRTC channel (if any).
+
+        :param path: The path the route was registered on.
+        :param method: The HTTP method the route was registered for.
+        """
+        self._server.unregister_dynamic_route(path, method)
+        for name, route in list(self._webrtc_channel_routes.items()):
+            if route == (path, method):
+                del self._webrtc_channel_routes[name]
+
+    def get_webrtc_channel_route(self, session_id: str, name: str) -> str | None:
+        """
+        Return the local path of the WebSocket route a WebRTC session may open under a name.
+
+        :param session_id: The WebRTC gateway session opening the channel.
+        :param name: The registered name, with any ``ws:`` prefix and unique ID removed.
+        :return: The path, or None when no route is registered under that name.
+        :raises InsufficientPermissions: If the route exists but the session has not signed in.
+        """
+        route = self._webrtc_channel_routes.get(name)
+        if route is None:
+            return None
+        if self._webrtc_session_user(session_id) is None:
+            raise InsufficientPermissions("Sign in before opening a WebRTC route")
+        return route[0]
 
     def register_websocket_client(self, client: WebsocketClientHandler) -> None:
         """Register a WebSocket client for tracking."""
@@ -537,7 +693,10 @@ class WebserverController(CoreController):
 
     def disconnect_websockets_for_user(self, user_id: str) -> None:
         """
-        Disconnect all WebSocket clients of the given user.
+        Disconnect all WebSocket clients of the given user, and drop its provider page addresses.
+
+        Call this whenever the access of the user changes, so that nothing it opened before goes
+        on with the access it had.
 
         :param user_id: Id of the user whose sessions must be closed.
         """
@@ -548,101 +707,91 @@ class WebserverController(CoreController):
             ),
             "user action",
         )
+        self.provider_pages.drop_user(user_id)
 
-    def update_active_user_filters(
-        self,
-        user_id: str,
-        player_filter: list[str] | None = None,
-    ) -> None:
+    def update_active_user(self, user: User) -> None:
         """
-        Apply updated access filters to the live sessions of a user.
+        Apply the stored profile, preferences and player filter of a user to its live sessions.
 
-        Call this after the filters of a user were changed in the database, so the
-        change takes effect right away instead of only on the next connection.
+        Call this after the user was changed in the database, so the change takes effect
+        right away instead of only on the next connection. The user's own clients are sent
+        a `USER_UPDATED` event, so they can reload the user. A changed role, or a disabled
+        user, instead needs `disconnect_websockets_for_user`.
 
-        :param user_id: ID of the user whose sessions must be updated.
-        :param player_filter: The new player filter, or None to leave it untouched.
+        :param user: The user as just read back from the database.
         """
         for client in list(self.clients):
-            user = client.authenticated_user
-            if user is None or user.user_id != user_id:
+            live_user = client.authenticated_user
+            if live_user is None or live_user.user_id != user.user_id:
                 continue
             # updated in place: the connection's context holds this very object
-            if player_filter is not None:
-                user.player_filter[:] = player_filter
-            self.logger.debug("Updated the access filters of a live session of %s", user.username)
+            live_user.username = user.username
+            live_user.display_name = user.display_name
+            live_user.avatar_url = user.avatar_url
+            live_user.preferences = dict(user.preferences)
+            live_user.player_filter[:] = user.player_filter
+            self.logger.debug("Updated a live session of %s", live_user.username)
+        self.mass.signal_event(EventType.USER_UPDATED, object_id=user.user_id)
 
-    def set_sendspin_player_for_token(self, token: str, player_id: str) -> None:
+    @contextmanager
+    def forwarded_sendspin_connection(
+        self,
+        forwarded_ws: ClientWebSocketResponse,
+        is_own_api_connection: Callable[[WebsocketClientHandler], bool],
+    ) -> Iterator[None]:
         """
-        Set the sendspin player_id on the websocket clients holding the given token.
+        Hold this while a browser or app player is forwarded to the internal Sendspin server.
 
-        This is called by the sendspin proxy when a client connects, allowing
-        the player controller to auto-whitelist the player for that session.
-        Party guests all share one guest account, so the token (one per guest
-        device) decides which sessions (all tabs of that browser) a web player
-        belongs to, not the user.
+        The player that connects over the forwarded connection is bound to the API connections
+        of the same browser or app, which gives their user access to that player without
+        modifying the user's player filter.
 
-        :param token: The access token the sendspin proxy authenticated with.
-        :param player_id: The sendspin player ID to set.
+        :param forwarded_ws: The webserver's own connection to the internal Sendspin server.
+        :param is_own_api_connection: Returns True for an API connection of that browser or app.
         """
-        for client in list(self.clients):
-            if not client.matches_token(token):
-                continue
-            client.bind_sendspin_player(player_id)
-            user = client.authenticated_user
-            self.logger.debug(
-                "Set sendspin player %s for websocket client of user %s",
-                player_id,
-                user.username if user else "unknown",
-            )
+        # the Sendspin server sees the connection come in from the address it was dialed from
+        dialed_from = _socket_address(forwarded_ws.get_extra_info("sockname"))
+        self._forwarded_sendspin_connections[dialed_from] = _ForwardedSendspinConnection(
+            is_own_api_connection
+        )
+        try:
+            yield
+        finally:
+            self._forwarded_sendspin_connections.pop(dialed_from, None)
 
-    def set_sendspin_player_for_ingress_client(
-        self, ha_user_id: str, client_key: str, player_id: str
+    def bind_forwarded_sendspin_player(
+        self, connected_from: tuple[Any, ...] | None, player_id: str
     ) -> None:
         """
-        Set the sendspin player_id on the Home Assistant Ingress websocket clients of a browser.
+        Bind a Sendspin player to the API connections of the browser or app it runs in.
 
-        The Ingress counterpart of set_sendspin_player_for_token: Ingress connections hold no
-        token, so the key a browser identifies itself with, together with the Home Assistant
-        user it is signed in as, decides which connections a web player belongs to.
+        The Sendspin provider calls this for every client that connects to its server. Only a
+        client that came in over a connection this webserver forwards is bound.
 
-        :param ha_user_id: Id of the Home Assistant user the browser is signed in as.
-        :param client_key: The key the browser identifies itself with.
-        :param player_id: The sendspin player ID to set.
+        :param connected_from: The socket address the client connected from, when known.
+        :param player_id: The id of the Sendspin player.
         """
+        if connected_from is None:
+            return
+        forwarded = self._forwarded_sendspin_connections.get(_socket_address(connected_from))
+        if forwarded is None:
+            return
+        forwarded.player_id = player_id
         for client in list(self.clients):
-            if not client.matches_ingress_client(ha_user_id, client_key):
-                continue
-            client.bind_sendspin_player(player_id)
-            user = client.authenticated_user
-            self.logger.debug(
-                "Set sendspin player %s for Ingress websocket client of user %s",
-                player_id,
-                user.username if user else "unknown",
-            )
-
-    def set_sendspin_player_for_webrtc_session(self, session_id: str, player_id: str) -> None:
-        """
-        Set the sendspin player_id on a websocket client for a WebRTC session.
-
-        This is called by the WebRTC gateway when it extracts the client_id from
-        the sendspin auth message, allowing auto-whitelisting of the player.
-
-        :param session_id: The WebRTC session ID.
-        :param player_id: The sendspin player ID to set.
-        """
-        for client in list(self.clients):
-            if client.webrtc_session_id == session_id:
+            if forwarded.is_own_api_connection(client):
                 client.bind_sendspin_player(player_id)
-                user = client.authenticated_user
-                username = user.username if user else "unauthenticated"
-                self.logger.debug(
-                    "Set sendspin player %s for WebRTC session %s (user: %s)",
-                    player_id,
-                    session_id,
-                    username,
-                )
-                return
+
+    def bind_own_sendspin_player(self, client: WebsocketClientHandler) -> None:
+        """
+        Bind an API connection to the Sendspin player of the browser or app it belongs to.
+
+        Call this when the connection signs in, as its player may have connected before it.
+
+        :param client: The API connection that signed in.
+        """
+        for forwarded in self._forwarded_sendspin_connections.values():
+            if forwarded.player_id is not None and forwarded.is_own_api_connection(client):
+                client.bind_sendspin_player(forwarded.player_id)
 
     def create_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
         """
@@ -692,6 +841,13 @@ class WebserverController(CoreController):
                 await resp.write(chunk)
         return resp
 
+    def _webrtc_session_user(self, session_id: str) -> User | None:
+        """Return the authenticated user of the API session carrying a WebRTC gateway session."""
+        for client in list(self.clients):
+            if client.webrtc_session_id == session_id:
+                return client.authenticated_user
+        return None
+
     def _resolve_publish_state(
         self, bind_ip: str | None, publish_candidates: tuple[str, ...], protocol: str
     ) -> None:
@@ -733,6 +889,7 @@ class WebserverController(CoreController):
                 type=ConfigEntryType.BOOLEAN,
                 default_value=True,
                 hidden=not any(provider.domain == "hass" for provider in self.mass.providers),
+                category="account_access",
                 requires_reload=False,
             ),
             ConfigEntry(
@@ -1042,21 +1199,13 @@ class WebserverController(CoreController):
         headers: dict[str, str] | None = None,
     ) -> web.Response:
         """
-        Serialize a command result to a JSON response with the per-request resolvers bound.
+        Serialize a command result to a JSON response the way an API client receives it.
 
-        Sets the image-proxy resolver (for ``proxy_id`` injection) and the translation
-        resolver (to localize human-readable fields) for the given locale during dict
-        serialization, then resets them.
+        The result is serialized inside api_output_context for the given locale, which injects
+        ``proxy_id``, localizes human-readable fields and names each queue by its player.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
-        token_loc = TRANSLATION_RESOLVER.set(
-            partial(self.mass.translations.get_translation, locale=locale)
-        )
-        try:
+        with api_output_context(self.mass, locale):
             return web.json_response(result, status=status, headers=headers, dumps=json_dumps)
-        finally:
-            IMAGE_PROXY_ID_RESOLVER.reset(token)
-            TRANSLATION_RESOLVER.reset(token_loc)
 
     async def _handle_api_intro(self, request: web.Request) -> web.Response:
         """Handle request for API introduction/documentation page."""
@@ -1349,6 +1498,21 @@ class WebserverController(CoreController):
             state = request.query.get("state")
             provider_id = request.query.get("provider_id")
 
+            if error := request.query.get("error"):
+                if state:
+                    self.auth.pending_logins.pop(state)
+                self.logger.warning("Sign-in not completed, provider returned: %r", error[:100])
+                error_html = """
+                <html>
+                <body>
+                    <h1>Authentication Failed</h1>
+                    <p>The sign-in was cancelled or refused</p>
+                    <a href="/login">Back to Login</a>
+                </body>
+                </html>
+                """
+                return web.Response(text=error_html, content_type="text/html", status=400)
+
             if not code or not state or not provider_id:
                 return web.Response(status=400, text="code, state, and provider_id required")
 
@@ -1431,6 +1595,9 @@ class WebserverController(CoreController):
             # this should not happen, but guard anyways
             return await self._render_error_page("Setup has already been completed.")
 
+        if not self._setup_window_open():
+            return await self._render_error_page(SETUP_TIMED_OUT_MESSAGE)
+
         # the frontend recognizes the setup page by its path and opens the setup
         # wizard on the account step, so serve the app itself here
         return await self._server.serve_static(self._index_path, request)
@@ -1442,6 +1609,11 @@ class WebserverController(CoreController):
             # instead of another attempt
             return web.json_response(
                 {"success": False, "error": "Setup already completed"}, status=409
+            )
+
+        if not self._setup_window_open():
+            return web.json_response(
+                {"success": False, "error": SETUP_TIMED_OUT_MESSAGE}, status=403
             )
 
         if not request.can_read_body:
@@ -1560,6 +1732,10 @@ class WebserverController(CoreController):
                 username, password, role=UserRole.ADMIN, display_name=display_name
             )
 
+    def _setup_window_open(self) -> bool:
+        """Return whether the first-time setup still accepts the first admin."""
+        return time.monotonic() < self._setup_deadline
+
     def _resolve_preview_token(self, token: str) -> tuple[str, str] | None:
         """Return the provider and item a preview token grants, or None when it is not valid."""
         if not token or not (entry := self._preview_tokens.get(token)):
@@ -1646,6 +1822,21 @@ def _url_origin(url: str) -> str:
     """
     parsed = urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+
+@dataclass
+class _ForwardedSendspinConnection:
+    """A Sendspin connection this webserver forwards for a browser or app player."""
+
+    # tells whether an API connection belongs to that browser or app
+    is_own_api_connection: Callable[[WebsocketClientHandler], bool]
+    # the player that connected over it
+    player_id: str | None = None
+
+
+def _socket_address(address: tuple[Any, ...]) -> tuple[str, int]:
+    """Return the host and port of a socket address (an IPv6 address holds more than that)."""
+    return address[0], address[1]
 
 
 def _list_files(directory: Path) -> list[str]:

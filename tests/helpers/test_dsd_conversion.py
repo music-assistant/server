@@ -164,7 +164,7 @@ async def test_dsf_buffer_duration_and_seek_match_decoded_frames(tmp_path: Path)
         sought = b"".join([chunk async for chunk in buffer.get_raw_stream(seek_position_ms=1500)])
         assert len(decoded) == 352800 * 2 * 4 * 3
         assert buffer.duration_available == 3
-        assert buffer.size_seconds == 3
+        assert buffer.seconds_available == 3
         assert sought == decoded[352800 * 2 * 4 * 3 // 2 :]
     finally:
         await buffer.clear()

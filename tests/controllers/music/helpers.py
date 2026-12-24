@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+from io import BytesIO
 from typing import Literal
 from unittest.mock import MagicMock
 
@@ -15,6 +17,7 @@ from music_assistant_models.media_items import (
     Track,
     UniqueList,
 )
+from PIL import Image
 
 from music_assistant.constants import (
     DB_TABLE_AUDIOBOOKS,
@@ -36,7 +39,7 @@ def create_track(
     item_id: str,
     name: str = "Test Track",
     isrc: str = ISRC,
-    duration: int = 200,
+    duration: float = 200,
 ) -> Track:
     """
     Create a Track as it would be received from a music provider.
@@ -153,9 +156,11 @@ async def add_collection_audiobook(
     state: CollectionBookState = "unplayed",
     *,
     collection: str = "Saga",
+    other_collections: dict[str, float] | None = None,
     played_at: int = 100,
 ) -> None:
     """Insert a library audiobook of a collection on local_1, in the given state for user-a."""
+    sequences = {collection: sequence, **(other_collections or {})}
     await mass.music.database.insert(
         DB_TABLE_AUDIOBOOKS,
         {
@@ -166,7 +171,9 @@ async def add_collection_audiobook(
             "narrators": "[]",
             "metadata": serialize_to_json(
                 {
-                    "collections": [{"title": collection, "sequence": sequence}],
+                    "collections": [
+                        {"title": title, "sequence": number} for title, number in sequences.items()
+                    ],
                     "images": [
                         {"type": "thumb", "path": f"cover_{item_id}", "provider": "local_1"}
                     ],
@@ -186,6 +193,7 @@ async def add_collection_audiobook(
             "provider_item_id": f"local-{item_id}",
             "available": state != "unavailable",
             "in_library": state != "not_in_library",
+            "audio_format": serialize_to_json(AudioFormat().to_dict()),
         },
     )
     if state in ("finished", "in_progress"):
@@ -202,3 +210,10 @@ async def add_collection_audiobook(
                 "userid": "user-a",
             },
         )
+
+
+def png_base64() -> str:
+    """Return a minimal valid PNG as base64 string."""
+    buf = BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()

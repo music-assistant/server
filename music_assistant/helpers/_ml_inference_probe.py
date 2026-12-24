@@ -23,27 +23,19 @@ def run_probe() -> int:
     if torch.backends.cpu.get_cpu_capability() in ("DEFAULT", "NO AVX"):
         return PROBE_NO_AVX2
 
-    # Exercise the kernel families the analysis providers depend on -- a BLAS matmul, an
-    # FFT, a convolution and an fbgemm-quantized matmul (the path most likely to use an
-    # instruction a VM masks) -- on tiny tensors. The cost is the torch import, not the math.
+    # Exercise the kernel families analysis uses (matmul, FFT, conv, linear, SDPA) on tiny tensors;
+    # the cost is the torch import, not the math.
     torch.set_num_threads(1)
-    # Prefer fbgemm -- the x86 quantized backend the analysis models use and the one most
-    # likely to hit a masked instruction -- and fall back to qnnpack on ARM.
-    for engine in ("fbgemm", "qnnpack"):
-        if engine in torch.backends.quantized.supported_engines:
-            torch.backends.quantized.engine = engine
-            break
     with torch.inference_mode():
         matrix = torch.randn(64, 64)
         torch.mm(matrix, matrix)
         torch.stft(torch.randn(2048), n_fft=512, window=torch.hann_window(512), return_complex=True)
         conv = torch.nn.Conv1d(1, 4, kernel_size=8)
         conv(torch.randn(1, 1, 2048))
-        linear = torch.nn.Sequential(torch.nn.Linear(64, 64))
-        quantized = torch.ao.quantization.quantize_dynamic(  # type: ignore[no-untyped-call]
-            linear, {torch.nn.Linear}, dtype=torch.qint8
-        )
-        quantized(torch.randn(8, 64))
+        linear = torch.nn.Linear(64, 64)
+        linear(torch.randn(8, 64))
+        qkv = torch.randn(1, 4, 32, 32)
+        torch.nn.functional.scaled_dot_product_attention(qkv, qkv, qkv)
     return PROBE_CAPABLE
 
 

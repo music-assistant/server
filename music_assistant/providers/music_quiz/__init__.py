@@ -6,6 +6,9 @@ join with a QR code on their own device and play the selected quiz type:
 guess-the-song uses multiple-choice answers, while Music Timeline uses a shared
 chronological timeline with optional artist and title bonuses. Trivia uses
 AI-worded multiple-choice questions grounded in selected library metadata.
+Title Reveal uses free-text guesses against the song title, whose letters are
+uncovered one by one while the song plays, with a bonus for the first correct
+guess and an optional artist bonus once the title is solved.
 
 Playback is hosted by a SharedPlaybackSession in one of two modes selected for
 each game:
@@ -36,6 +39,9 @@ The public game state is guest-safe by construction. Common state contains:
   fragment. Multiple-choice exposes opaque ``suggestions``. Timeline exposes
   the revealed shared ``timeline`` and redacted ``bonus_definitions``; the
   current song, year, correct placement and bonus answers remain protected.
+  Hint-text exposes the title ``mask`` (unrevealed letters as null, other
+  characters always shown); the title, its reveal order and every guess text
+  remain protected.
 - reveal/finished rounds additionally expose common ``answer_label``,
   ``track_uri``, ``image_url``, ``duration``, ``audio_started_at`` and
   ``ended_at`` fields. ``audio_started_at`` is when the round's track became
@@ -44,6 +50,12 @@ The public game state is guest-safe by construction. Common state contains:
   The answer strategy adds the revealed correct option or timeline entry and
   answer-specific player results. ``auto_advance_at`` contains the authoritative
   next-round deadline when the backend scheduled automatic advancement.
+  ``fastest`` names the player with the round's quickest correct answer and its
+  seconds, or is null when nobody was correct. ``result`` counts the players who
+  got it right (``correct``) and the players taking part (``total``). Both are
+  fixed at the reveal.
+- finished games additionally expose ``stats`` on every player (and on ``you``)
+  and the game's ``awards``, each naming the players who share it.
 
 Guests authenticate through the standard guest access flow (join code in
 the join URL) and register themselves as quiz player via ``music_quiz/join``,
@@ -58,8 +70,8 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from collections.abc import Callable, Coroutine, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Coroutine, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -85,30 +97,32 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Track
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, CONF_ENABLED
-from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
-    current_user,
-    impersonated_user,
     is_own_client_player,
+    system_auth_context,
 )
 from music_assistant.helpers import guest_access
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.json import SerializableType
 from music_assistant.helpers.plugin_engines import (
+    EngineKind,
+    EngineSetting,
     create_ai_engine_config_entries,
     get_ai_engines,
-    select_ai_engine,
+    resolve_ai_engine_setting,
 )
 from music_assistant.helpers.shared_playback import (
     SENDSPIN_DOMAIN,
     SharedPlaybackMode,
     SharedPlaybackSession,
+    check_listen_in_access,
     is_remote_session_host,
 )
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.music_quiz.answer_types import get_answer_type
 from music_assistant.providers.music_quiz.answer_types.base import (
+    QuizAnswerOutcome,
     QuizAnswerSubmission,
     QuizAnswerSubmissionPayload,
     QuizAnswerType,
@@ -127,6 +141,7 @@ from music_assistant.providers.music_quiz.errors import (
     MusicQuizWrongPhaseError,
 )
 from music_assistant.providers.music_quiz.game import (
+    active_players_for_round,
     add_player,
     all_active_players_complete,
     are_active_players_ready,
@@ -157,6 +172,8 @@ from music_assistant.providers.music_quiz.models import (
     MusicQuizSource,
     MusicQuizVenuePlayerOption,
     TimelineBonusMode,
+    TitleRevealHintSpeed,
+    TitleRevealTypoTolerance,
 )
 from music_assistant.providers.music_quiz.quiz_types import (
     get_available_quiz_types,
@@ -165,6 +182,12 @@ from music_assistant.providers.music_quiz.quiz_types import (
 from music_assistant.providers.music_quiz.quiz_types.base import (
     QuizType,
     is_supported_source,
+)
+from music_assistant.providers.music_quiz.stats import (
+    MusicQuizStats,
+    build_game_stats,
+    round_fastest,
+    round_result,
 )
 
 if TYPE_CHECKING:
@@ -238,6 +261,8 @@ async def setup(
 class MusicQuizPlugin(PluginProvider):
     """Music Quiz plugin provider for Music Assistant."""
 
+    engine_settings = (EngineSetting(EngineKind.TEXT, CONF_AI_ENGINE),)
+
     def __init__(
         self,
         mass: MusicAssistant,
@@ -255,11 +280,13 @@ class MusicQuizPlugin(PluginProvider):
         self._playback_session: SharedPlaybackSession | None = None
         self._playback_lock = asyncio.Lock()
         self._next_round_task: asyncio.Task[MusicQuizRound] | None = None
-        self._warm_next_track_task: asyncio.Task[None] | None = None
+        # readies the track of the upcoming round: queues the first round's track in the
+        # lobby, and queues and buffers the track of a later round
+        self._upcoming_track_task: asyncio.Task[None] | None = None
         # queue item of the first round's track, staged on the playback target in the lobby
         self._staged_item_id: str | None = None
-        # the venue queue's own content from before the quiz first took it over
-        self._venue_snapshot: QueueSnapshot | None = None
+        # the venue player and its queue's own content from before the quiz first took it over
+        self._venue_snapshot: tuple[str, QueueSnapshot] | None = None
         # latest item the quiz staged or started on its playback queue; the venue queue is only
         # restored while it still holds this item, so content played there since is left alone
         self._quiz_item_id: str | None = None
@@ -316,7 +343,8 @@ class MusicQuizPlugin(PluginProvider):
         )
         for command, handler in guest_commands:
             self._unregister_handles.append(self.mass.register_api_command(command, handler))
-        # listen-in commands control playback on the guest's own device
+        # listen-in commands are open to guests, who hold no control scope and can
+        # only use their own device
         listen_in_commands: tuple[tuple[str, _ApiHandler], ...] = (
             ("music_quiz/listen_in", self.listen_in),
             ("music_quiz/stop_listen_in", self.stop_listen_in),
@@ -324,9 +352,7 @@ class MusicQuizPlugin(PluginProvider):
         )
         for command, handler in listen_in_commands:
             self._unregister_handles.append(
-                self.mass.register_api_command(
-                    command, handler, required_scope=Scope.PLAYERS_CONTROL
-                )
+                self.mass.register_api_command(command, handler, required_scope=Scope.PLAYERS_READ)
             )
 
     async def unload(self, is_removed: bool = False) -> None:
@@ -384,6 +410,8 @@ class MusicQuizPlugin(PluginProvider):
         play_reveal_audio: bool = True,
         artist_bonus_mode: str = TimelineBonusMode.OFF.value,
         title_bonus_mode: str = TimelineBonusMode.OFF.value,
+        hint_speed: str = TitleRevealHintSpeed.NORMAL.value,
+        typo_tolerance: str = TitleRevealTypoTolerance.NORMAL.value,
         playback_mode: str | None = None,
         venue_player_id: str | None = None,
     ) -> dict[str, Any]:
@@ -402,6 +430,8 @@ class MusicQuizPlugin(PluginProvider):
         :param play_reveal_audio: Play Trivia's grounded track during each reveal.
         :param artist_bonus_mode: Music Timeline artist bonus mode.
         :param title_bonus_mode: Music Timeline title bonus mode.
+        :param hint_speed: Title Reveal hint speed ("slow", "normal" or "fast").
+        :param typo_tolerance: Title Reveal typo tolerance ("strict", "normal" or "lenient").
         :param playback_mode: Playback mode for this game ("venue" or "remote").
         :param venue_player_id: Venue player selected for this game.
         """
@@ -416,11 +446,19 @@ class MusicQuizPlugin(PluginProvider):
                 translation_key="music_quiz_invalid_bonus_mode",
                 translation_owner=TRANSLATION_OWNER,
             ) from err
+        parsed_hint_speed, parsed_typo_tolerance = _parse_title_reveal_options(
+            hint_speed, typo_tolerance
+        )
         playback_defaults = await self._resolve_playback_defaults()
         effective_mode, effective_player_id, effective_player_name = self._resolve_create_playback(
             playback_mode,
             venue_player_id,
             playback_defaults.options,
+        )
+        # resolved on use rather than at init: providers load concurrently, so the plugin
+        # supplying the engines may not have been available back then
+        ai_engine = await resolve_ai_engine_setting(
+            self.mass, self.config.get_value(CONF_AI_ENGINE)
         )
         game_config = quiz_type_class.normalize_config(
             MusicQuizConfig(
@@ -435,15 +473,13 @@ class MusicQuizPlugin(PluginProvider):
                 venue_player_name=effective_player_name,
                 difficulty=difficulty,
                 use_ai_distractors=bool(self.config.get_value(CONF_USE_AI_DISTRACTORS)),
-                # selected on first use rather than at init: providers load concurrently,
-                # so the plugin supplying the engines may not have been available back then
-                ai_engine=(
-                    engine.uid if (engine := await select_ai_engine(self, CONF_AI_ENGINE)) else None
-                ),
+                ai_engine=ai_engine.uid if ai_engine else None,
                 language=language,
                 play_reveal_audio=play_reveal_audio,
                 artist_bonus_mode=parsed_artist_bonus_mode,
                 title_bonus_mode=parsed_title_bonus_mode,
+                hint_speed=parsed_hint_speed,
+                typo_tolerance=parsed_typo_tolerance,
             )
         )
         quiz_type_class.validate_config(game_config)
@@ -499,7 +535,7 @@ class MusicQuizPlugin(PluginProvider):
                 self._answer_type = answer_strategy
                 self._next_round_task = initial_round_task
                 self._signal_game_updated()
-            self._warm_first_round(initial_round_task.result())
+            self._stage_first_round(initial_round_task.result())
             await self._store_playback_preference(
                 game_config.playback_mode,
                 remembered_venue_player_id,
@@ -573,7 +609,7 @@ class MusicQuizPlugin(PluginProvider):
                 self._schedule_presence_expiry(now)
                 if auto_start and _has_active_players(game, now):
                     self._schedule_replay_auto_start(game, now)
-                self._warm_first_round(initial_round_task.result())
+                self._stage_first_round(initial_round_task.result())
             finally:
                 # a failed preparation keeps the previous game, so clear and
                 # broadcast here too or clients wait on the preparing state forever
@@ -769,7 +805,7 @@ class MusicQuizPlugin(PluginProvider):
         :param web_player_id: The player_id of the guest's web player.
         :raises InsufficientPermissions: if the current user may not use the web player.
         """
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
         # hold the playback lock across resolving and joining the session so a
         # guest can never be attached to a session that is being torn down
         async with self._playback_lock:
@@ -786,7 +822,7 @@ class MusicQuizPlugin(PluginProvider):
         :param web_player_id: The player_id of the guest's web player.
         :raises InsufficientPermissions: if the current user may not use the web player.
         """
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
         async with self._playback_lock:
             if self._playback_session is not None:
                 await self._playback_session.remove_guest_listener(web_player_id)
@@ -916,7 +952,7 @@ class MusicQuizPlugin(PluginProvider):
         for source_uri in source_uris:
             try:
                 source_media_type, provider_instance, item_id = await parse_uri(source_uri)
-            except Exception as err:
+            except InvalidProviderURI as err:
                 self.logger.warning("Ignoring invalid Music Quiz source %s: %s", source_uri, err)
                 continue
             if not is_supported_source(source_media_type, provider_instance):
@@ -933,7 +969,7 @@ class MusicQuizPlugin(PluginProvider):
                     provider_instance_id_or_domain=provider_instance,
                     allow_update_metadata=False,
                 )
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - see the comment below
                 # the real failure otherwise only surfaces at round start,
                 # minutes later and far from the cause
                 self.logger.warning("Could not resolve Music Quiz source %s: %s", source_uri, err)
@@ -972,7 +1008,7 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _start_next_round(self) -> None:
         """Prepare the next round, start its playback (if any) and open the answering phase."""
-        with _system_auth_context():
+        with system_auth_context():
             game, _, answer_type = self._require_game_strategies()
             round_index = len(game.rounds)
             next_round = await self._prepare_playable_round(round_index)
@@ -988,6 +1024,13 @@ class MusicQuizPlugin(PluginProvider):
                 started_at + answer_window,
                 task_id=self._reveal_timer_id,
             )
+            # a player that reports no position (Sendspin) leaves only the assumed latency
+            hint_times = answer_type.open_round(
+                next_round.answer_state,
+                started_at + ASSUMED_AUDIO_START_LATENCY,
+                started_at + answer_window,
+            )
+            self._schedule_hint(game, round_index, hint_times, 0, started_at)
             self._prefetch_round(round_index + 1)
             self._signal_game_updated()
 
@@ -1033,7 +1076,13 @@ class MusicQuizPlugin(PluginProvider):
         game, quiz_type, answer_type = self._require_game_strategies()
         reveal_round(game, answer_type)
         self.mass.cancel_timer(self._reveal_timer_id)
+        self.mass.cancel_timer(self._hint_timer_id)
         current_round = get_current_round(game)
+        outcomes = _round_outcomes(game, current_round, answer_type)
+        current_round.fastest = round_fastest(_ordered_players(game), outcomes)
+        current_round.result = round_result(
+            active_players_for_round(game, current_round.round_index), outcomes
+        )
         current_round.auto_advance_at = None
         if quiz_type.plays_track_before_answering:
             current_round.audio_started_at = self._audio_started_at(current_round)
@@ -1155,7 +1204,7 @@ class MusicQuizPlugin(PluginProvider):
         :param generation: Lifecycle generation for which the countdown was scheduled.
         :param auto_start_at: Authoritative deadline for this countdown.
         """
-        with _system_auth_context():
+        with system_auth_context():
             async with self._game_lock:
                 if (
                     self._game is not game
@@ -1206,6 +1255,65 @@ class MusicQuizPlugin(PluginProvider):
             ):
                 return
             self._do_reveal()
+
+    def _schedule_hint(
+        self,
+        game: MusicQuizGame,
+        round_index: int,
+        hint_times: list[float],
+        hint_index: int,
+        now: float,
+    ) -> None:
+        """
+        Schedule the next hint of an answering round, if one is left.
+
+        :param game: Game the round belongs to.
+        :param round_index: Answering round index.
+        :param hint_times: Absolute timestamps of all hints of the round.
+        :param hint_index: Index of the hint to schedule.
+        :param now: Current timestamp.
+        """
+        if hint_index >= len(hint_times):
+            return
+        self.mass.call_later(
+            max(hint_times[hint_index] - now, 0.0),
+            self._on_hint_due,
+            game,
+            self._game_generation,
+            round_index,
+            hint_times,
+            hint_index,
+            task_id=self._hint_timer_id,
+        )
+
+    async def _on_hint_due(
+        self,
+        game: MusicQuizGame,
+        generation: int,
+        round_index: int,
+        hint_times: list[float],
+        hint_index: int,
+    ) -> None:
+        """
+        Reveal a hint whose scheduled time was reached and schedule the next one.
+
+        :param game: Game for which the hint was scheduled.
+        :param generation: Lifecycle generation for which the hint was scheduled.
+        :param round_index: Answering round index.
+        :param hint_times: Absolute timestamps of all hints of the round.
+        :param hint_index: Index of the hint that is due.
+        """
+        async with self._game_lock:
+            if (
+                self._game is not game
+                or self._game_generation != generation
+                or not self._is_current_round(round_index, MusicQuizPhase.ANSWERING)
+                or self._answer_type is None
+            ):
+                return
+            if self._answer_type.reveal_hint(get_current_round(game).answer_state, hint_index):
+                self._signal_game_updated()
+            self._schedule_hint(game, round_index, hint_times, hint_index + 1, time.time())
 
     async def _on_reveal_auto_advance(
         self,
@@ -1258,7 +1366,7 @@ class MusicQuizPlugin(PluginProvider):
         quiz_type: QuizType,
     ) -> asyncio.Task[MusicQuizRound]:
         """Initialize a quiz type and complete its first round before opening the lobby."""
-        with _system_auth_context():
+        with system_auth_context():
             await quiz_type.initialize()
             task = self.mass.create_task(self._prepare_round(quiz_type, 0, []))
             await task
@@ -1302,7 +1410,7 @@ class MusicQuizPlugin(PluginProvider):
         if self._game is None or round_index >= self._game.config.round_count:
             return
         game, quiz_type, _ = self._require_game_strategies()
-        with _system_auth_context():
+        with system_auth_context():
             # the warm-up only needs the track, so it does not wait for the lyrics the
             # round itself still fetches (which can take most of the running round)
             track_known: asyncio.Future[MusicQuizRound] | None = (
@@ -1314,17 +1422,17 @@ class MusicQuizPlugin(PluginProvider):
                 self._prepare_round(quiz_type, round_index, list(game.rounds), track_known)
             )
             if track_known is not None:
-                self._warm_next_track_task = self.mass.create_task(
+                self._upcoming_track_task = self.mass.create_task(
                     self._warm_next_track(track_known)
                 )
 
-    def _warm_first_round(self, first_round: MusicQuizRound) -> None:
-        """Queue and buffer the first round's track in the background while the lobby is open."""
+    def _stage_first_round(self, first_round: MusicQuizRound) -> None:
+        """Queue the first round's track in the background while the lobby is open."""
         _, quiz_type, _ = self._require_game_strategies()
         if not quiz_type.plays_track_before_answering or first_round.track_uri is None:
             return
-        self._warm_next_track_task = self.mass.create_task(
-            self._warm_first_track(first_round.track_uri)
+        self._upcoming_track_task = self.mass.create_task(
+            self._stage_first_track(first_round.track_uri)
         )
 
     async def _get_prepared_round(self, round_index: int) -> MusicQuizRound:
@@ -1341,19 +1449,19 @@ class MusicQuizPlugin(PluginProvider):
                 current_task = asyncio.current_task()
                 if current_task is None or current_task.cancelling():
                     raise
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - any failed prefetch gets a fresh round
                 self.logger.warning(
                     "Prefetched Music Quiz round failed, preparing a fresh one: %s", err
                 )
-        with _system_auth_context():
+        with system_auth_context():
             return await self._prepare_round(quiz_type, round_index, list(game.rounds))
 
     def _cancel_next_round_task(self) -> None:
         """Cancel a pending round prefetch task."""
-        if self._warm_next_track_task is not None:
-            self._warm_next_track_task.cancel()
-            self._warm_next_track_task.add_done_callback(_consume_task_exception)
-            self._warm_next_track_task = None
+        if self._upcoming_track_task is not None:
+            self._upcoming_track_task.cancel()
+            self._upcoming_track_task.add_done_callback(_consume_task_exception)
+            self._upcoming_track_task = None
         self._staged_item_id = None
         if self._next_round_task is not None:
             self._next_round_task.cancel()
@@ -1383,12 +1491,12 @@ class MusicQuizPlugin(PluginProvider):
             self._reveal_playback_task = None
         playback = self._play_reveal_track(game, generation, round_index, track_uri)
         try:
-            with _system_auth_context():
+            with system_auth_context():
                 self._reveal_playback_task = self.mass.create_task(
                     playback,
                     eager_start=False,
                 )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - reveal playback is optional
             playback.close()
             self.logger.warning(
                 "Could not start Music Quiz reveal playback for %s: %s",
@@ -1411,14 +1519,14 @@ class MusicQuizPlugin(PluginProvider):
         :param round_index: Revealed round index.
         :param track_uri: Grounded track to play.
         """
-        with _system_auth_context():
+        with system_auth_context():
             if not self._is_reveal_playback_current(game, generation, round_index):
                 return
             try:
                 await self._play_track(track_uri)
             except asyncio.CancelledError:
                 raise
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - player code, reveal playback is optional
                 self.logger.warning(
                     "Could not play Music Quiz reveal track %s: %s",
                     track_uri,
@@ -1464,7 +1572,7 @@ class MusicQuizPlugin(PluginProvider):
             track = await self.mass.music.get_item_by_uri(track_uri)
             if isinstance(track, Track):
                 await self.mass.metadata.get_track_lyrics(track)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - lyrics prefetch is best effort
             self.logger.debug("Lyrics prefetch failed for %s: %s", track_uri, err)
 
     # ---------- playback ----------
@@ -1495,7 +1603,7 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _play_track(self, track_uri: str) -> None:
         """Play the given track on the game's playback session."""
-        with _system_auth_context():
+        with system_auth_context():
             session = await self._prepare_session_for_playback()
             self._snapshot_venue_queue(session)
             try:
@@ -1509,7 +1617,7 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _enqueue_track(self, track_uri: str) -> None:
         """Append a track to the game's playback session queue without starting it."""
-        with _system_auth_context():
+        with system_auth_context():
             # don't create a session for a round that may never be reached
             session = self._playback_session
             if session is None:
@@ -1523,20 +1631,20 @@ class MusicQuizPlugin(PluginProvider):
                 session.queue_id, track_uri, option=QueueOption.ADD
             )
 
-    async def _warm_first_track(self, track_uri: str) -> None:
+    async def _stage_first_track(self, track_uri: str) -> None:
         """
-        Queue the first round's track on an idle playback target and buffer its audio.
+        Queue the first round's track on an idle playback target.
 
         :param track_uri: URI of the first round's track.
         """
-        with _system_auth_context():
+        with system_auth_context():
             if (game := self._game) is None:
                 return
             if game.config.playback_mode == SharedPlaybackMode.VENUE:
                 venue = self.mass.players.get_player(game.config.venue_player_id or "")
                 # a venue that is playing or paused (e.g. a party while the lobby is open) is
                 # left alone, without a session either: a lobby teardown stops the session's
-                # playback. Its first round then starts without prepared audio.
+                # playback. Its first round then starts without a staged track.
                 if (
                     venue is None
                     or not venue.available
@@ -1562,17 +1670,6 @@ class MusicQuizPlugin(PluginProvider):
                 if not await self._is_round_track(staged_item, track_uri):
                     return
                 self._staged_item_id = staged_item.queue_item_id
-                # A cold start decodes the track at full speed while the player has no lead
-                # yet; buffering it in the lobby lets the first round start from audio already
-                # in hand. Best effort: audio that is missing or lapsed in a long lobby is
-                # resolved on demand when the round starts.
-                await self.mass.streams.audio.get_audio_buffer(
-                    staged_item,
-                    reason="prepare_next",
-                    capacity_wait_timeout=STREAM_SLOT_WAIT_TIMEOUT,
-                    allow_provider_match=False,
-                    stop_paused_queues=False,
-                )
             except MusicAssistantError as err:
                 self.logger.debug("Could not prepare the first Music Quiz track: %s", err)
 
@@ -1586,7 +1683,7 @@ class MusicQuizPlugin(PluginProvider):
             game_round = await track_known
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - see the comment below
             # a failed prefetch is reported when the round is actually requested
             return
         if game_round.track_uri is None:
@@ -1596,7 +1693,7 @@ class MusicQuizPlugin(PluginProvider):
         except MusicAssistantError as err:
             self.logger.debug("Could not pre-queue next Music Quiz track: %s", err)
             return
-        with _system_auth_context():
+        with system_auth_context():
             session = self._playback_session
             game = self._game
             if session is None or game is None:
@@ -1635,7 +1732,7 @@ class MusicQuizPlugin(PluginProvider):
         :param round_index: Index of the round being started.
         :return: False when the caller must start the track itself.
         """
-        with _system_auth_context():
+        with system_auth_context():
             session = self._playback_session
             if session is None:
                 return False
@@ -1695,14 +1792,14 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _stop_playback(self) -> None:
         """Stop playback on the game's playback session, if any."""
-        with _system_auth_context():
+        with system_auth_context():
             if self._playback_session is None:
                 return
             if self.mass.players.get_player(self._playback_session.player_id) is None:
                 return
             try:
                 await self.mass.player_queues.stop(self._playback_session.queue_id)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - player code, cleanup must carry on
                 self.logger.warning("Could not stop Music Quiz playback: %s", err)
 
     def _snapshot_venue_queue(self, session: SharedPlaybackSession) -> None:
@@ -1710,18 +1807,24 @@ class MusicQuizPlugin(PluginProvider):
         if session.mode != SharedPlaybackMode.VENUE:
             return
         if self._venue_snapshot is None or self._venue_played_on(session.queue_id):
-            self._venue_snapshot = self.mass.player_queues.snapshot(session.queue_id)
+            snapshot = self.mass.player_queues.snapshot(session.queue_id)
+            self._venue_snapshot = (session.player_id, snapshot)
 
     async def _restore_venue_queue(self) -> None:
         """Put the venue queue's own content back, unless something else was played there since."""
-        snapshot = self._venue_snapshot
-        played_on = snapshot is not None and self._venue_played_on(snapshot.queue_id)
+        if (venue_snapshot := self._venue_snapshot) is None:
+            self._quiz_item_id = None
+            return
+        venue_player_id, snapshot = venue_snapshot
+        # the queue the venue player holds now, not always the one the snapshot was taken from
+        queue_id = self.mass.player_queues.queue_id_for(venue_player_id)
+        played_on = self._venue_played_on(queue_id)
         self._venue_snapshot = self._quiz_item_id = None
-        if snapshot is None or played_on:
+        if played_on:
             return
         try:
-            await self.mass.player_queues.restore(snapshot.queue_id, snapshot)
-        except Exception as err:
+            await self.mass.player_queues.restore(queue_id, snapshot)
+        except Exception as err:  # noqa: BLE001 - player code, cleanup must carry on
             self.logger.warning("Could not restore the queue of the Music Quiz venue: %s", err)
 
     def _venue_played_on(self, queue_id: str) -> bool:
@@ -2080,7 +2183,7 @@ class MusicQuizPlugin(PluginProvider):
             )
         except asyncio.CancelledError:
             raise
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - saving the preference is best effort
             self.logger.warning("Could not persist Music Quiz playback preference: %s", err)
 
     async def _migrate_legacy_playback_preference(self) -> None:
@@ -2198,6 +2301,11 @@ class MusicQuizPlugin(PluginProvider):
         return f"music_quiz_reveal_{self.instance_id}"
 
     @property
+    def _hint_timer_id(self) -> str:
+        """Return the task_id of the answering hint timer."""
+        return f"music_quiz_hint_{self.instance_id}"
+
+    @property
     def _advance_timer_id(self) -> str:
         """Return the task_id of the reveal auto-advance timer."""
         return f"music_quiz_advance_{self.instance_id}"
@@ -2220,6 +2328,7 @@ class MusicQuizPlugin(PluginProvider):
     def _cancel_timers(self) -> None:
         """Cancel all scheduled game timers."""
         self.mass.cancel_timer(self._reveal_timer_id)
+        self.mass.cancel_timer(self._hint_timer_id)
         self.mass.cancel_timer(self._advance_timer_id)
         self.mass.cancel_timer(self._track_end_timer_id)
         self._cancel_replay_auto_start(cancel_task=True)
@@ -2244,6 +2353,34 @@ def _playback_summary(game: MusicQuizGame) -> MusicQuizPlaybackSummary:
     }
 
 
+def _parse_title_reveal_options(
+    hint_speed: str, typo_tolerance: str
+) -> tuple[TitleRevealHintSpeed, TitleRevealTypoTolerance]:
+    """
+    Return the parsed Title Reveal hint speed and typo tolerance.
+
+    :param hint_speed: Requested hint speed.
+    :param typo_tolerance: Requested typo tolerance.
+    """
+    try:
+        parsed_hint_speed = TitleRevealHintSpeed(hint_speed)
+    except ValueError as err:
+        raise InvalidDataError(
+            "Unknown hint speed",
+            translation_key="music_quiz_invalid_hint_speed",
+            translation_owner=TRANSLATION_OWNER,
+        ) from err
+    try:
+        parsed_typo_tolerance = TitleRevealTypoTolerance(typo_tolerance)
+    except ValueError as err:
+        raise InvalidDataError(
+            "Unknown typo tolerance",
+            translation_key="music_quiz_invalid_typo_tolerance",
+            translation_owner=TRANSLATION_OWNER,
+        ) from err
+    return parsed_hint_speed, parsed_typo_tolerance
+
+
 def _clean_game_name(name: str | None) -> str | None:
     """Return a normalized optional game name."""
     if not name:
@@ -2255,18 +2392,6 @@ def _consume_task_exception(task: asyncio.Task[Any]) -> None:
     """Retrieve a settled task's exception so asyncio does not report it as unhandled."""
     if not task.cancelled():
         task.exception()
-
-
-@contextmanager
-def _system_auth_context() -> Iterator[None]:
-    """Temporarily run provider-owned work without a requesting user."""
-    current_user_token = current_user.set(None)
-    impersonated_user_token = impersonated_user.set(None)
-    try:
-        yield
-    finally:
-        impersonated_user.reset(impersonated_user_token)
-        current_user.reset(current_user_token)
 
 
 def _get_join_round(game: MusicQuizGame) -> int:
@@ -2353,8 +2478,9 @@ def _public_state(
     )
     answer_state = current_round.answer_state if current_round else None
     revealed = game.phase in (MusicQuizPhase.REVEAL, MusicQuizPhase.FINISHED)
+    stats = _game_stats(game, answer_type) if game.phase == MusicQuizPhase.FINISHED else None
     players = []
-    for player in sorted(game.players.values(), key=lambda item: item.joined_at):
+    for player in _ordered_players(game):
         entry: dict[str, Any] = {
             "name": player.name,
             "score": player.score,
@@ -2366,6 +2492,8 @@ def _public_state(
                 revealed=revealed,
             ),
         }
+        if stats:
+            entry["stats"] = stats.players[player.player_id]
         players.append(entry)
     return {
         "phase": game.phase.value,
@@ -2388,6 +2516,7 @@ def _public_state(
             answer_type,
             revealed=revealed,
         ),
+        **({"awards": stats.awards} if stats else {}),
     }
 
 
@@ -2416,6 +2545,8 @@ def _public_round(
         state["duration"] = game_round.duration
         state["audio_started_at"] = game_round.audio_started_at
         state["ended_at"] = game_round.ended_at
+        state["fastest"] = game_round.fastest
+        state["result"] = game_round.result
     return state
 
 
@@ -2443,4 +2574,30 @@ def _player_state(
             revealed=revealed,
         ),
     }
+    if game.phase == MusicQuizPhase.FINISHED:
+        you["stats"] = _game_stats(game, answer_type).players[player.player_id]
     return {**_public_state(game, answer_type, join_url=join_url), "you": you}
+
+
+def _ordered_players(game: MusicQuizGame) -> list[MusicQuizPlayer]:
+    """Return the game's players in the order the public state lists them."""
+    return sorted(game.players.values(), key=lambda item: item.joined_at)
+
+
+def _round_outcomes(
+    game: MusicQuizGame, game_round: MusicQuizRound, answer_type: QuizAnswerType
+) -> dict[str, QuizAnswerOutcome]:
+    """Return the main-answer outcomes of a revealed round, keyed by player_id."""
+    started_at = game_round.started_at or 0
+    return answer_type.answer_outcomes(
+        game_round.answer_state, started_at, started_at + _answer_window(game, game_round)
+    )
+
+
+def _game_stats(game: MusicQuizGame, answer_type: QuizAnswerType) -> MusicQuizStats:
+    """Return the statistics of a finished game."""
+    return build_game_stats(
+        _ordered_players(game),
+        [_round_outcomes(game, game_round, answer_type) for game_round in game.rounds],
+        [_answer_window(game, game_round) for game_round in game.rounds],
+    )

@@ -14,7 +14,13 @@ from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import EventType, MediaType
 from music_assistant_models.favorite_update import FavoriteUpdate
 from music_assistant_models.media_items import Track
+from music_assistant_models.room_correction import (
+    RoomCorrectionMode,
+    RoomCorrectionSession,
+    RoomCorrectionState,
+)
 
+from music_assistant.constants import ROOM_CORRECTION_BLIND_EVENT_ID
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 
@@ -137,19 +143,95 @@ def _stub_protocols(
     monkeypatch.setattr(mass, "players", SimpleNamespace(get_protocol=registry.get), raising=False)
 
 
+@pytest.mark.parametrize(
+    ("event", "data"),
+    [
+        (EventType.PLAYER_UPDATED, {"name": "A player"}),
+        (EventType.PLAYER_DSP_CONFIG_UPDATED, {"enabled": True}),
+        (EventType.PLAYER_DSP_APPLIED, 0.0),
+    ],
+)
 async def test_player_events_honor_the_user_player_filter(
     mass_minimal: MusicAssistant,
     webserver: WebserverController,
+    event: EventType,
+    data: object,
 ) -> None:
     """A restricted user only receives events for players in their filter."""
     client = _restricted_client(webserver, player_filter=["kitchen"])
 
-    mass_minimal.signal_event(EventType.PLAYER_UPDATED, "kitchen", {"name": "Kitchen"})
+    mass_minimal.signal_event(event, "kitchen", data)
     await drain_event_callbacks()
     assert "kitchen" in get_written_message(client)
 
-    mass_minimal.signal_event(EventType.PLAYER_UPDATED, "living_room", {"name": "Living room"})
+    mass_minimal.signal_event(event, "living_room", data)
     await drain_event_callbacks()
+    assert client._to_write.empty()
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [EventType.ROOM_CORRECTION_SETTING_UPDATED, EventType.ROOM_CORRECTION_PROFILES_UPDATED],
+)
+async def test_room_correction_events_honor_the_user_player_filter(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+    event_type: EventType,
+) -> None:
+    """A restricted user receives no room correction of a player outside their filter."""
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+
+    mass_minimal.signal_event(event_type, "living_room", {"player_id": "living_room"})
+    await drain_event_callbacks()
+
+    assert client._to_write.empty()
+
+
+async def test_room_correction_session_events_follow_the_player_of_the_session(
+    mass_minimal: MusicAssistant, webserver: WebserverController
+) -> None:
+    """A restricted user gets the sessions of their players only, whatever the session is called."""
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+    sessions = {
+        player_id: RoomCorrectionSession(
+            session_id=f"session-of-{player_id}",
+            player_id=player_id,
+            mode=RoomCorrectionMode.SEAT,
+            channels=[],
+            state=RoomCorrectionState.READY,
+        )
+        for player_id in ("living_room", "kitchen")
+    }
+
+    mass_minimal.signal_event(
+        EventType.ROOM_CORRECTION_SESSION_UPDATED, "session-of-living_room", sessions["living_room"]
+    )
+    await drain_event_callbacks()
+    hidden = client._to_write.empty()
+    mass_minimal.signal_event(
+        EventType.ROOM_CORRECTION_SESSION_UPDATED, "session-of-kitchen", sessions["kitchen"]
+    )
+    await drain_event_callbacks()
+
+    assert hidden
+    assert "session-of-kitchen" in get_written_message(client)
+
+
+async def test_blind_block_events_follow_the_player_of_the_session(
+    mass_minimal: MusicAssistant, webserver: WebserverController
+) -> None:
+    """A restricted user gets the blind blocks of sessions on their players only."""
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+
+    for player_id in ("living_room", "kitchen"):
+        mass_minimal.signal_event(
+            EventType.PROVIDER_EVENT,
+            ROOM_CORRECTION_BLIND_EVENT_ID,
+            {"session_id": f"session-of-{player_id}", "player_id": player_id, "blind": None},
+        )
+    await drain_event_callbacks()
+
+    assert "session-of-kitchen" in get_written_message(client)
     assert client._to_write.empty()
 
 
@@ -223,6 +305,27 @@ async def test_own_private_client_removal_event_is_delivered(
     assert "browser" in get_written_message(client)
 
     _stub_protocols(monkeypatch, mass_minimal)  # player has left the registry
+    mass_minimal.signal_event(EventType.PLAYER_REMOVED, "browser", {})
+    await drain_event_callbacks()
+    assert "browser" in get_written_message(client)
+
+
+async def test_own_private_client_removal_event_is_delivered_after_it_is_bound_again(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection bound to its player once more still gets that player's removal event."""
+    _stub_protocols(monkeypatch, mass_minimal, browser=True)
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+    client.bind_sendspin_player("browser")
+    mass_minimal.signal_event(EventType.PLAYER_ADDED, "browser", {"name": "Browser"})
+    await drain_event_callbacks()
+    assert "browser" in get_written_message(client)
+
+    _stub_protocols(monkeypatch, mass_minimal)  # player has left the registry
+    # the connection signs in again before the removal is announced
+    client.bind_sendspin_player("browser")
     mass_minimal.signal_event(EventType.PLAYER_REMOVED, "browser", {})
     await drain_event_callbacks()
     assert "browser" in get_written_message(client)
@@ -319,6 +422,29 @@ async def test_favorite_update_reaches_its_own_user_only(
     sent = json.loads(get_written_message(client1))["data"]
     assert sent == "user1" or sent["user_id"] == "user1"
     assert client2._to_write.empty()
+    assert anonymous._to_write.empty()
+
+
+async def test_user_update_reaches_its_own_user_only(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+) -> None:
+    """A change to a user is announced to that user's connections only."""
+    session1 = create_ws_client(webserver, "user1")
+    session2 = create_ws_client(webserver, "user1")
+    other = create_ws_client(webserver, "user2")
+    anonymous = WebsocketClientHandler(
+        webserver, make_mocked_request("GET", "/ws", app=web.Application())
+    )
+    anonymous._subscribe_to_events()
+
+    mass_minimal.signal_event(EventType.USER_UPDATED, "user1")
+    await drain_event_callbacks()
+
+    for session in (session1, session2):
+        sent = json.loads(get_written_message(session))
+        assert (sent["event"], sent["object_id"]) == (EventType.USER_UPDATED, "user1")
+    assert other._to_write.empty()
     assert anonymous._to_write.empty()
 
 

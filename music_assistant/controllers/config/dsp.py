@@ -14,7 +14,14 @@ from typing import TYPE_CHECKING, Any, Final
 import aiofiles
 import shortuuid
 from music_assistant_models.auth import Scope
-from music_assistant_models.dsp import ConvolutionFilter, DSPConfig, DSPConfigPreset
+from music_assistant_models.dsp import (
+    ConvolutionFilter,
+    DSPConfig,
+    DSPConfigPreset,
+    GainFilter,
+    LoudnessFilter,
+    SafetyLimiterFilter,
+)
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InvalidDataError
 
@@ -26,6 +33,8 @@ from music_assistant.constants import (
     DSP_IRS_DIRNAME,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.dsp import get_dsp_filter
+from music_assistant.helpers.dsp_loudness import initial_reference_volume, is_loudness_on
 from music_assistant.helpers.process import check_output
 from music_assistant.helpers.security import is_safe_path
 from music_assistant.helpers.tags import async_parse_tags
@@ -42,6 +51,8 @@ IR_TRANSCODE_TIMEOUT: Final = 60.0
 # would silently downmix anything wider (e.g. a four channel true stereo IR) to match
 # the stream, blending the measurements instead of applying them
 MAX_IR_CHANNELS: Final = 2
+# how long after a save the clients are told at the latest that its DSP config is heard
+DSP_APPLIED_TIMEOUT_SECONDS: Final = 15.0
 
 
 class DSPConfigMixin:
@@ -50,6 +61,7 @@ class DSPConfigMixin:
     # Type hints for attributes/methods provided by the class this mixin is used with
     if TYPE_CHECKING:
         mass: MusicAssistant
+        _dsp_applied_owed: dict[str, DSPConfig]
 
         def get(self, key: str, default: Any = None) -> Any: ...  # noqa: D102
 
@@ -67,10 +79,30 @@ class DSPConfigMixin:
         if raw_conf := self.get(f"{CONF_PLAYER_DSP}/{player_id}"):
             return DSPConfig.from_dict(raw_conf)
         # return default DSP config
-        dsp_config = DSPConfig()
+        dsp_config = DSPConfig(
+            filters=[GainFilter(enabled=True), SafetyLimiterFilter(enabled=True)]
+        )
         # The DSP config does not do anything by default, so we disable it
         dsp_config.enabled = False
         return dsp_config
+
+    @api_command("config/players/dsp/all", required_scope=Scope.CONFIG_PLAYERS_READ)
+    def get_player_dsp_configs(self) -> dict[str, DSPConfig]:
+        """Return the DSP Configuration of every player the user can see, by player id."""
+        return {
+            player.player_id: self.get_player_dsp_config(player.player_id)
+            for player in self.mass.players.all_players()
+        }
+
+    def get_player_dsp_config_id(self, player_id: str) -> str:
+        """Return the player whose DSP config a player streams with."""
+        player = self.mass.players.get_player(player_id)
+        if player is None or (protocol := player.resolve_output_protocol()) is None:
+            return player_id
+        # a group protocol hands its stream to the protocol of its leader, as the stream path does
+        return self.mass.streams.audio.resolve_player_dsp_config_id(
+            protocol.resolve_output_protocol()
+        )
 
     @api_command("config/players/dsp/save", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def save_dsp_config(self, player_id: str, config: DSPConfig) -> DSPConfig:
@@ -80,9 +112,12 @@ class DSPConfigMixin:
         This method will validate the config and apply it to the player.
         """
         config = deepcopy(config)
+        self._prepare_loudness(player_id, config)
         # switching DSP on/off keeps the preset selection, any other change clears it
         preset = self._get_dsp_preset(config.preset_id)
-        if preset is None or not _dsp_settings_equal(preset.config, config):
+        if preset is None or not _dsp_settings_equal(
+            self._preset_config(player_id, preset, config), config
+        ):
             config.preset_id = None
         return await self._save_dsp_config(player_id, config)
 
@@ -91,16 +126,45 @@ class DSPConfigMixin:
         """
         Apply a persisted DSP preset to a player.
 
+        Loudness without a reference volume plays the player's own. The player's room correction
+        stays as it is.
+
         :param player_id: Player that should use the preset.
         :param preset_id: Preset identifier to apply.
         """
         if (preset := self._get_dsp_preset(preset_id)) is None:
             msg = f"DSP preset {preset_id} not found"
             raise KeyError(msg)
-        config = deepcopy(preset.config)
-        config.preset_id = preset_id
-        config.enabled = True
+        config = self._preset_config(player_id, preset, self.get_player_dsp_config(player_id))
         return await self._save_dsp_config(player_id, config)
+
+    async def follow_dsp_change(self, player_id: str, *, plays_changed: bool = True) -> None:
+        """
+        Let playback follow a change of what a player's DSP plays outside its stored config.
+
+        The clients are told as after a save, and the streams of the player that start from now
+        on follow later changes for a while.
+
+        :param player_id: The player whose DSP config the change belongs to.
+        :param plays_changed: False when the change leaves what the player plays as it is, the
+            clients are then told at once that it is heard, unless they still wait to be told
+            of an earlier change, which then answers this one too.
+        """
+        config = self.get_player_dsp_config(player_id)
+        owed = player_id in self._dsp_applied_owed
+        if plays_changed or not owed:
+            self._publish_dsp_config(player_id, config)
+        self.mass.streams.audio.mark_dsp_live(self.get_player_dsp_config_id(player_id))
+        if plays_changed:
+            await self._apply_dsp_config(player_id, config)
+        elif not owed:
+            self._signal_dsp_applied(player_id, config)
+
+    def remove_player_dsp_config(self, player_id: str) -> None:
+        """Remove the stored DSP config of a player, and what the clients are owed for it."""
+        self.remove(f"{CONF_PLAYER_DSP}/{player_id}")
+        self._dsp_applied_owed.pop(player_id, None)
+        self.mass.cancel_timer(f"dsp_applied_{player_id}")
 
     @api_command("config/dsp_presets/get", required_scope=Scope.CONFIG_PLAYERS_READ)
     async def get_dsp_presets(self) -> list[DSPConfigPreset]:
@@ -175,6 +239,15 @@ class DSPConfigMixin:
             raw = base64.b64decode(data, validate=True)
         except binascii.Error as err:
             raise InvalidDataError("Impulse response data is not valid base64") from err
+        return await self.store_dsp_ir(name, raw)
+
+    async def store_dsp_ir(self, name: str, raw: bytes) -> dict[str, Any]:
+        """
+        Store a convolution impulse response and return its metadata record.
+
+        :param name: Display name for the impulse response.
+        :param raw: Contents of the audio file to store.
+        """
         if len(raw) > MAX_IR_BYTES:
             raise InvalidDataError("Impulse response file exceeds the size limit")
 
@@ -286,25 +359,121 @@ class DSPConfigMixin:
             return DSPConfigPreset.from_dict(raw_preset)
         return None
 
+    def _preset_config(
+        self, player_id: str, preset: DSPConfigPreset, stored: DSPConfig
+    ) -> DSPConfig:
+        """
+        Return the DSP config a player plays a preset with.
+
+        :param player_id: The player that plays it.
+        :param preset: The preset to play.
+        :param stored: The player's DSP config, which supplies what the preset leaves to it.
+        """
+        config = deepcopy(preset.config)
+        config.preset_id = preset.preset_id
+        config.enabled = True
+        loudness = get_dsp_filter(config, LoudnessFilter)
+        if loudness is not None and loudness.reference_volume is None:
+            own_loudness = get_dsp_filter(stored, LoudnessFilter)
+            loudness.reference_volume = own_loudness.reference_volume if own_loudness else None
+        self._prepare_loudness(player_id, config)
+        return config
+
+    def _prepare_loudness(self, player_id: str, config: DSPConfig) -> None:
+        """
+        Prepare the loudness of a DSP config to be stored.
+
+        Loudness that plays without a reference volume gets the one it starts from.
+
+        :param player_id: The player whose DSP config it is.
+        :param config: The DSP config, changed in place.
+        """
+        loudness = get_dsp_filter(config, LoudnessFilter)
+        if loudness is None:
+            return
+        if loudness.reference_volume is not None or not is_loudness_on(config):
+            return
+        player = self.mass.players.get_player(player_id)
+        loudness.reference_volume = initial_reference_volume(
+            player.state.volume_level if player else None
+        )
+
     async def _save_dsp_config(self, player_id: str, config: DSPConfig) -> DSPConfig:
         """Persist and apply a validated DSP configuration."""
         config.validate()
         self._validate_dsp_ir_refs(config)
         previous = self.get_player_dsp_config(player_id)
         self.set(f"{CONF_PLAYER_DSP}/{player_id}", config.to_dict())
+        # published before the change is applied, which a newer save can overtake
+        self._publish_dsp_config(player_id, config)
+        # marked before the change is applied, so a stream it restarts follows later changes
+        self.mass.streams.audio.mark_dsp_live(self.get_player_dsp_config_id(player_id))
         if previous.enabled or config.enabled:
-            await self.mass.players.on_player_dsp_change(player_id)
-        elif previous.preset_id != config.preset_id:
+            await self._apply_dsp_config(player_id, config)
+            return config
+        if previous.preset_id != config.preset_id:
             self.mass.streams.audio_processing.update_player_dsp_preset(
                 player_id,
                 config.preset_id,
             )
+        self._signal_dsp_applied(player_id, config)
+        return config
+
+    def _publish_dsp_config(self, player_id: str, config: DSPConfig) -> None:
+        """Tell the clients the stored DSP config of a player, which owes them when it is heard."""
         self.mass.signal_event(
             EventType.PLAYER_DSP_CONFIG_UPDATED,
             object_id=player_id,
             data=config,
         )
-        return config
+        self._dsp_applied_owed[player_id] = config
+
+    async def _apply_dsp_config(self, player_id: str, config: DSPConfig) -> None:
+        """
+        Let playback follow the stored DSP config of a player and tell the clients when it is heard.
+
+        :param player_id: The player whose DSP config was stored.
+        :param config: The stored config, as it was published.
+        """
+        # the clients are told no later than this, however long playback takes to follow
+        self.mass.call_later(
+            DSP_APPLIED_TIMEOUT_SECONDS,
+            self._signal_dsp_applied,
+            player_id,
+            config,
+            task_id=f"dsp_applied_{player_id}",
+        )
+        try:
+            heard = await self.mass.players.on_player_dsp_change(player_id)
+        except BaseException:
+            # the config is stored, also when playback failed to follow it
+            self._signal_dsp_applied(player_id, config)
+            raise
+        heard.add_done_callback(
+            lambda told: self._signal_dsp_applied(player_id, config, told.result())
+        )
+
+    def _signal_dsp_applied(
+        self, player_id: str, config: DSPConfig, heard_at: float | None = None
+    ) -> None:
+        """
+        Tell the clients when the stored DSP config of a player is heard, once per config.
+
+        Nothing is told for a config that a newer one has replaced.
+
+        :param player_id: The player whose DSP config was stored.
+        :param config: The stored config, as it was published.
+        :param heard_at: The event loop time the config is heard, None for now.
+        """
+        if self._dsp_applied_owed.get(player_id) is not config:
+            return
+        del self._dsp_applied_owed[player_id]
+        self.mass.cancel_timer(f"dsp_applied_{player_id}")
+        self.mass.signal_event(
+            EventType.PLAYER_DSP_APPLIED,
+            object_id=player_id,
+            data=max(0.0, heard_at - self.mass.loop.time()) if heard_at is not None else 0.0,
+        )
 
     def _clear_dsp_preset_assignments(self, preset_id: str) -> None:
         """Clear a preset selection without changing player DSP values."""
@@ -316,11 +485,8 @@ class DSPConfigMixin:
             config.preset_id = None
             self.set(f"{CONF_PLAYER_DSP}/{player_id}", config.to_dict())
             self.mass.streams.audio_processing.update_player_dsp_preset(player_id, None)
-            self.mass.signal_event(
-                EventType.PLAYER_DSP_CONFIG_UPDATED,
-                object_id=player_id,
-                data=config,
-            )
+            self._publish_dsp_config(player_id, config)
+            self._signal_dsp_applied(player_id, config)
 
     async def _clear_dsp_ir_assignments(self, ir_id: str) -> bool:
         """
@@ -331,21 +497,23 @@ class DSPConfigMixin:
         """
         cleared = False
         raw_configs: dict[str, dict[str, Any]] = self.get(CONF_PLAYER_DSP, {})
-        for player_id, raw_config in tuple(raw_configs.items()):
+        for player_id in tuple(raw_configs):
+            # read when its turn comes, a save can come in while the change before is applied
+            if not (raw_config := self.get(f"{CONF_PLAYER_DSP}/{player_id}")):
+                continue
             config = DSPConfig.from_dict(raw_config)
             if not _blank_convolution_ir(config, ir_id):
                 continue
             self.set(f"{CONF_PLAYER_DSP}/{player_id}", config.to_dict())
             cleared = True
+            # published before the change is applied, which a newer save can overtake
+            self._publish_dsp_config(player_id, config)
             if config.enabled:
                 # dropping the convolution changes what the player should hear, so the
                 # stream has to be rebuilt the same way a saved config change does it
-                await self.mass.players.on_player_dsp_change(player_id)
-            self.mass.signal_event(
-                EventType.PLAYER_DSP_CONFIG_UPDATED,
-                object_id=player_id,
-                data=config,
-            )
+                await self._apply_dsp_config(player_id, config)
+            else:
+                self._signal_dsp_applied(player_id, config)
         raw_presets: dict[str, dict[str, Any]] = self.get(CONF_PLAYER_DSP_PRESETS, {})
         presets_changed = False
         for preset_key, raw_preset in tuple(raw_presets.items()):

@@ -15,14 +15,13 @@ from aiosendspin.models.core import (
     PairMethodDescriptor,
     SupportedPairMethods,
 )
-from aiosendspin.models.management import ManagementResultData, PairingMethodConfig
 from aiosendspin.models.types import GoodbyeReason, PairAbortReason, PairMethod
 from aiosendspin.noise.pairing import (
     InvalidPairingCodeError,
     PairingError,
     RemotePairingAbortError,
 )
-from aiosendspin.noise.trust_store import PskCategory, TrustedUnpairedClient
+from aiosendspin.noise.trust_store import PskCategory, UnpairedApproval
 from music_assistant_models.enums import ConfigEntryType, FlowStepType, PlayerType
 
 from music_assistant.helpers.util import join_task
@@ -36,7 +35,6 @@ from music_assistant.models.setup_flow import (
 from music_assistant.providers.sendspin import player as player_module
 from music_assistant.providers.sendspin.constants import (
     CONF_CONNECT_METHOD,
-    CONF_PAIRING_METHOD,
     CONF_PAIRING_PIN,
     CONF_PAIRING_TOKEN,
     CONF_SOURCE_AUTOSTART_TARGET,
@@ -46,9 +44,7 @@ from music_assistant.providers.sendspin.constants import (
     CONNECT_METHOD_UNPAIRED,
     CONNECT_METHOD_UNPAIRED_WITH_INPUT,
     CONNECT_METHOD_UNPAIRED_WITHOUT_INPUT,
-    PAIR_METHOD_DYNAMIC_PIN,
     PAIR_METHOD_PIN,
-    PAIR_METHOD_STATIC_PIN,
     PAIR_METHOD_TOKEN,
     SOURCE_INPUT_DISMISS,
     SOURCE_INPUT_PAIR,
@@ -78,13 +74,6 @@ def _desc(
             out_channels=out_channels or ["display"], formats=["digits"]
         )
     return method, PairMethodDescriptor(locations=locations)
-
-
-# The hello parse drops the static PIN next to a usable dynamic one, so both need management.
-_BOTH_PIN_METHODS = ManagementResultData(
-    static_pairing_code=PairingMethodConfig(enabled=True),
-    dynamic_pairing_code=PairingMethodConfig(enabled=True),
-)
 
 
 def _offer(methods: list[_Offered]) -> SupportedPairMethods:
@@ -153,7 +142,8 @@ class _FakeApi:
         self.info_or_none = SimpleNamespace(
             supported_pair_methods=_offer(methods),
             unpaired_access=SimpleNamespace(enabled=unpaired_access),
-            source_support=None,
+            # An older source without line_sense, so the flow has no autostart step.
+            source_support=SimpleNamespace(features=None),
         )
         self.connection_security: Any = SimpleNamespace(psk_category=psk_category)
         self.active_roles = active_roles
@@ -174,7 +164,7 @@ class _FakePairingStore:
     async def record_by_client_id(self, client_id: str) -> Any:
         return self.record
 
-    async def trusted_unpaired(self, client_id: str) -> Any:
+    async def unpaired_approval(self, client_id: str) -> Any:
         return self.trusted
 
 
@@ -190,14 +180,11 @@ class _FakeProvider:
         token_errors: list[Exception] | None = None,
         record: Any = None,
         trusted: Any = None,
-        pairing_config: ManagementResultData | None = None,
     ) -> None:
         self.api = api
-        self._pairing_config = pairing_config
         self.server_api = SimpleNamespace(pairing_store=_FakePairingStore(record, trusted))
         self.session: _FakePinSession | None = None
         self.start_calls = 0
-        self.static: bool | None = None
         self.submitted_pins: list[str] = []
         self.tokens: list[str] = []
         self.cancel_calls = 0
@@ -211,9 +198,6 @@ class _FakeProvider:
         self._gesture = gesture
         self._submit_outcomes = deque(submit_outcomes or [])
         self._token_errors = deque(token_errors or [])
-
-    def pairing_config_snapshot(self, client_id: str) -> ManagementResultData | None:
-        return self._pairing_config
 
     def is_held_elsewhere(self, client_id: str) -> bool:
         return self.held_elsewhere
@@ -235,9 +219,8 @@ class _FakeProvider:
         if self.session is not None and self.session.finished:
             self.session = None
 
-    async def start_pin_pairing(self, client_id: str, *, static: bool = False) -> _FakePinSession:
+    async def start_pin_pairing(self, client_id: str) -> _FakePinSession:
         self.start_calls += 1
-        self.static = static
         if self.session is not None and self.session.pin_rejected:
             # The attempt is still running, asking for the PIN again.
             return self.session
@@ -254,7 +237,7 @@ class _FakeProvider:
             awaiting_gesture=self._gesture,
             method=(
                 PairMethod.DYNAMIC_PAIRING_CODE
-                if dynamic_offered and not static
+                if dynamic_offered
                 else PairMethod.STATIC_PAIRING_CODE
             ),
         )
@@ -283,13 +266,13 @@ class _FakeProvider:
         self.cancel_calls += 1
         self.session = None
 
-    async def set_trusted_unpaired(
+    async def set_unpaired_approval(
         self, client_id: str, enabled: bool, *, allow_input: bool = False
     ) -> None:
         self.trust_calls.append(enabled)
         self.allow_input_calls.append(allow_input)
         if enabled:
-            self.server_api.pairing_store.trusted = TrustedUnpairedClient(
+            self.server_api.pairing_store.trusted = UnpairedApproval(
                 client_id=client_id, approved_roles=frozenset({"source"} if allow_input else ())
             )
 
@@ -357,8 +340,8 @@ async def _wait_step(
     return cast("SetupFlowStep", await _wait_for(_match))
 
 
-async def test_select_method_pin_gesture_submit_success() -> None:
-    """Select PIN, wait through the gesture, submit the PIN, succeed, and finish with {}."""
+async def test_pin_gesture_submit_success() -> None:
+    """Wait through the gesture, submit the PIN, succeed, and finish with {}."""
     collected: dict[str, Any] = {}
 
     async def finish(_s: SetupSession, values: dict[str, Any]) -> dict[str, str]:
@@ -366,26 +349,16 @@ async def test_select_method_pin_gesture_submit_success() -> None:
         return {"player_id": "client-1"}
 
     api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)])
-    provider = _FakeProvider(api, gesture=True, pairing_config=_BOTH_PIN_METHODS)
+    provider = _FakeProvider(api, gesture=True)
     session, mass = _make_session(finish)
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="select_method")
-    assert {option.value for option in step.entries[0].options} == {
-        PAIR_METHOD_DYNAMIC_PIN,
-        PAIR_METHOD_STATIC_PIN,
-    }
-    # the method is rendered as an expanded (radio) list with nothing preselected
-    assert step.entries[0].expanded_options is True
-    assert step.entries[0].default_value is None
-    session.handle_submit({CONF_PAIRING_METHOD: PAIR_METHOD_DYNAMIC_PIN})
-
     await _wait_step(session, step_type=FlowStepType.PROGRESS, step_id="awaiting_gesture")
     assert provider.session is not None
     provider.session.pin_request_event.set()
 
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_for(lambda: session.finished)
@@ -393,7 +366,6 @@ async def test_select_method_pin_gesture_submit_success() -> None:
 
     assert collected["values"] == {}
     assert provider.submitted_pins == ["123456"]
-    assert provider.static is False
     assert provider.cancel_calls == 0
     assert provider.clear_calls == 1
     steps = _published_steps(mass)
@@ -419,7 +391,7 @@ async def test_confirming_wait_failure_after_deadline_logs_no_loop_error(
 
     with collect_loop_errors() as reported:
         flow = asyncio.create_task(player.run_setup_flow(session))
-        await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+        await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
         assert provider.session is not None
         attempt = asyncio.create_task(_failing_attempt())
         provider.session.task = attempt
@@ -436,22 +408,6 @@ async def test_confirming_wait_failure_after_deadline_logs_no_loop_error(
     assert reported == []
 
 
-async def test_single_pin_method_skips_select() -> None:
-    """A device offering one usable PIN method goes straight to the PIN form, no method select."""
-    api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)])
-    provider = _FakeProvider(api)
-    session, mass = _make_session(_ok_finish)
-    player = _make_player(api, provider)
-
-    task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
-    assert not any(s.step_id == "select_method" for s in _published_steps(mass))
-    session.handle_submit({CONF_PAIRING_PIN: "123456"})
-    await _wait_for(lambda: session.finished)
-    await task
-    assert provider.submitted_pins == ["123456"]
-
-
 async def test_pin_mismatch_retries_in_place_then_succeeds() -> None:
     """A mismatch re-renders the PIN form with a base error; the retry resumes and succeeds."""
     api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)])
@@ -460,11 +416,11 @@ async def test_pin_mismatch_retries_in_place_then_succeeds() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_pin_mismatch"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -484,12 +440,12 @@ async def test_rejected_pin_round_asks_again_in_the_same_attempt() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     first_session = provider.session
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_pin_mismatch"}
     assert provider.session is first_session
@@ -516,17 +472,16 @@ async def test_trusted_unpaired_pin_mismatch_still_retries() -> None:
         unpaired_access=True,
     )
     provider = _FakeProvider(api, submit_outcomes=["retry", "success"], trusted=object())
-    session, mass = _make_session(_ok_finish)
+    session, _mass = _make_session(_ok_finish)
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
     # trusted-unpaired devices are not offered the unpaired option again
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
-    assert not any(s.step_id == "select_method" for s in _published_steps(mass))
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_pin_mismatch"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -545,11 +500,11 @@ async def test_mismatch_with_an_unusable_record_still_retries() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_pin_mismatch"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -589,7 +544,7 @@ async def test_guest_device_with_a_lost_pairing_pairs_without_the_consent_step()
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_for(lambda: session.finished)
@@ -710,9 +665,9 @@ async def test_consent_without_a_choice_on_a_source_only_device_approves_its_inp
 
 
 async def test_consent_opting_into_pairing_pairs_instead() -> None:
-    """Ticking the pairing opt-in continues into the pair-method selection, granting nothing."""
+    """Ticking the pairing opt-in continues into PIN pairing, granting nothing."""
     api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)], unpaired_access=True)
-    provider = _FakeProvider(api, pairing_config=_BOTH_PIN_METHODS)
+    provider = _FakeProvider(api)
     session, _mass = _make_session(_ok_finish)
     player = _make_player(api, provider)
 
@@ -720,14 +675,7 @@ async def test_consent_opting_into_pairing_pairs_instead() -> None:
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="approve_device")
     session.handle_submit({CONF_CONNECT_METHOD: CONNECT_METHOD_PAIR})
 
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="select_method")
-    assert {option.value for option in step.entries[0].options} == {
-        PAIR_METHOD_DYNAMIC_PIN,
-        PAIR_METHOD_STATIC_PIN,
-    }
-    session.handle_submit({CONF_PAIRING_METHOD: PAIR_METHOD_DYNAMIC_PIN})
-
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_for(lambda: session.finished)
@@ -808,33 +756,6 @@ async def test_input_picker_serves_a_device_that_withdrew_guest_access() -> None
     assert session.finish_step_id == FINISH_STEP_SILENT
 
 
-async def test_opting_into_pairing_for_the_input_offers_only_pair_methods() -> None:
-    """Ticking the pairing box on the approval step never re-offers unpaired access or ignore."""
-    api = _combo_api_with_pending_source()
-    provider = _FakeProvider(api, pairing_config=_BOTH_PIN_METHODS)
-    session, _mass = _make_session(_ok_finish)
-    player = _make_player(api, provider)
-    _attach_mass(player)
-
-    task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="approve_device_source")
-    session.handle_submit({CONF_CONNECT_METHOD: CONNECT_METHOD_PAIR})
-
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="select_method")
-    assert {option.value for option in step.entries[0].options} == {
-        PAIR_METHOD_DYNAMIC_PIN,
-        PAIR_METHOD_STATIC_PIN,
-    }
-    session.handle_submit({CONF_PAIRING_METHOD: PAIR_METHOD_DYNAMIC_PIN})
-
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
-    session.handle_submit({CONF_PAIRING_PIN: "123456"})
-
-    await _wait_for(lambda: session.finished)
-    await task
-    assert provider.submitted_pins == ["123456"]
-
-
 def _line_sense_combo(api: _FakeApi, player: SendspinBasePlayer) -> mock.MagicMock:
     """Make the combo sense a line-in signal, with a speaker to autostart on."""
     api.info_or_none.source_support = SimpleNamespace(features=SimpleNamespace(line_sense=True))
@@ -902,7 +823,7 @@ async def test_pairing_a_line_sensing_device_offers_line_in_autostart() -> None:
     task = asyncio.create_task(player.run_setup_flow(session))
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="approve_device_source")
     session.handle_submit({CONF_CONNECT_METHOD: CONNECT_METHOD_PAIR})
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="source_autostart")
@@ -938,11 +859,11 @@ async def test_submit_pin_session_lost_rerenders() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_no_pin_session"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -975,9 +896,9 @@ async def test_pin_form_expiry_retries_in_place(monkeypatch: pytest.MonkeyPatch)
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     retry = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert retry.errors == {"base": "pairing_error_timeout"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -993,7 +914,7 @@ async def test_pin_form_encodes_the_negotiated_length() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     pin_entry = next(entry for entry in step.entries if entry.key == CONF_PAIRING_PIN)
     assert pin_entry.type is ConfigEntryType.PAIRING_CODE
     assert pin_entry.format == "###-###"
@@ -1010,7 +931,7 @@ async def test_pin_form_accepts_a_separator_in_the_submitted_pin() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123-456"})
 
     await _wait_for(lambda: session.finished)
@@ -1026,7 +947,7 @@ async def test_pin_form_rejects_a_short_pin() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     step = session.handle_submit({CONF_PAIRING_PIN: "123"})
     assert step is not None
     assert step.errors == {CONF_PAIRING_PIN: "invalid_value"}
@@ -1066,7 +987,7 @@ async def test_dynamic_pin_form_hints_how_the_pin_arrives() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     # "other" says nothing an operator can act on, so it renders no hint.
     assert [entry.key for entry in step.entries] == [CONF_PAIRING_PIN]
     assert step.entries[0].translation_key == "dynamic_pin_channel_speaker"
@@ -1083,7 +1004,7 @@ async def test_dynamic_pin_form_names_both_channels_when_the_device_offers_both(
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     assert step.entries[0].translation_key == "dynamic_pin_channel_display_speaker"
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
     await _wait_for(lambda: session.finished)
@@ -1098,7 +1019,7 @@ async def test_abort_mid_pairing_runs_cleanup() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     assert provider.session is not None
 
     task.cancel()
@@ -1113,12 +1034,11 @@ async def test_token_only_device_pairs_with_token() -> None:
     """A token-only device goes straight to the pairing-token form and can pair."""
     api = _FakeApi([_desc(PairMethod.PAIRING_PSK)])
     provider = _FakeProvider(api)
-    session, mass = _make_session(_ok_finish)
+    session, _mass = _make_session(_ok_finish)
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_token")
-    assert not any(s.step_id == "select_method" for s in _published_steps(mass))
     session.handle_submit({CONF_PAIRING_TOKEN: "  SP:0TEST  "})
 
     await _wait_for(lambda: session.finished)
@@ -1192,32 +1112,18 @@ async def test_unencrypted_connection_aborts() -> None:
     assert excinfo.value.reason == "nothing_to_configure"
 
 
-def test_pairing_method_options_derivation() -> None:
-    """Derive PIN choices, offering the token option only when no PIN method is usable."""
-    api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)])
-    provider = _FakeProvider(api, pairing_config=_BOTH_PIN_METHODS)
-    player = _make_player(api, provider)
-    # Opposite the static option the generic "pin" gives way to the dynamic-specific value,
-    # so each option can describe itself.
-    assert player._pairing_method_options(cast("SendspinProvider", provider)) == [
-        PAIR_METHOD_DYNAMIC_PIN,
-        PAIR_METHOD_STATIC_PIN,
-    ]
-
+def test_pairing_method_derivation() -> None:
+    """Pair with a PIN when one is usable, and with the token only when none is."""
     # The token stays hidden while a PIN is usable, even though the device advertises pairing_psk.
     api_single = _FakeApi(
         [_desc(PairMethod.STATIC_PAIRING_CODE), _desc(PairMethod.PAIRING_PSK)], unpaired_access=True
     )
     provider_single = _FakeProvider(api_single)
     player_single = _make_player(api_single, provider_single)
-    assert player_single._pairing_method_options(cast("SendspinProvider", provider_single)) == [
-        PAIR_METHOD_PIN
-    ]
+    assert player_single._pairing_method() == PAIR_METHOD_PIN
 
     # A token-only device goes directly to the token entry form.
     api_token = _FakeApi([_desc(PairMethod.PAIRING_PSK)], unpaired_access=True)
     provider_token = _FakeProvider(api_token)
     player_token = _make_player(api_token, provider_token)
-    assert player_token._pairing_method_options(cast("SendspinProvider", provider_token)) == [
-        PAIR_METHOD_TOKEN
-    ]
+    assert player_token._pairing_method() == PAIR_METHOD_TOKEN

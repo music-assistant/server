@@ -9,6 +9,7 @@ cross-track-comparable quantity the stored data supports.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from music_assistant.controllers.streams.smart_fades.models import BAND_RMS_BANDS, BandProfile
@@ -23,6 +24,9 @@ if TYPE_CHECKING:
 
 # bars quieter than 1/16th of the track's p95 power carry no usable signal
 _ACTIVE_FLOOR_FRACTION = 0.0625
+_MIN_BASS_PULSE = 0.2
+_MIN_ATTACK_PULSE = 0.05
+_PULSE_SECTIONS = 4
 
 
 def build_band_profile(analysis: AudioAnalysisData) -> BandProfile | None:
@@ -72,6 +76,48 @@ def build_band_profile(analysis: AudioAnalysisData) -> BandProfile | None:
         total_power=total,
         active=active,
         reference=reference,
+    )
+
+
+def has_drum_pulse(analysis: AudioAnalysisData, start: float, end: float, beat: float) -> bool:
+    """Check for a kick whose bass and attack recur together at the beat rate."""
+    import numpy as np  # noqa: PLC0415
+
+    low, body, mid = analysis.band_rms_low, analysis.band_rms_low_mid, analysis.band_rms_mid
+    if not low or not body or not mid or not analysis.duration:
+        return False
+    step = analysis.duration / len(low)
+    if step >= beat / 2:
+        # Fewer than two samples per beat cannot resolve the pulse.
+        return False
+    if start < 0 or end > analysis.duration or start >= end:
+        return False
+    span = slice(math.ceil(start / step), min(len(low), math.ceil(end / step)))
+    if span.stop - span.start < _PULSE_SECTIONS:
+        return False
+    power = np.square([low[span], body[span], mid[span]])
+    # Remove the steady level before folding power onto one beat. A partial
+    # cycle at either edge can otherwise make a constant note look pulsed.
+    times = (np.arange(span.start, span.stop) + 0.5) * step - start
+    phase = np.exp(times * (2j * np.pi / beat))
+    bass, *attack = (power - power.mean(axis=1, keepdims=True)) @ phase
+    # A pulse closer to the offbeat than the beat may fight the other deck.
+    if bass.real <= 0 or abs(bass) <= _MIN_BASS_PULSE * power[0].sum():
+        return False
+    # One accent can dominate the projection, even across a section boundary.
+    # Require the bass to pulse in all but one of the four two-bar sections.
+    strong = 0
+    for part in np.array_split(np.arange(len(times)), _PULSE_SECTIONS):
+        low_power = power[0, part]
+        pulse = (low_power - low_power.mean()) @ phase[part]
+        if abs(pulse) > _MIN_BASS_PULSE * low_power.sum():
+            strong += 1
+    if strong < _PULSE_SECTIONS - 1:
+        return False
+    # Measure just the part of each attack band that peaks with the bass.
+    return all(
+        (part * bass.conjugate()).real > _MIN_ATTACK_PULSE * abs(bass) * band.sum()
+        for part, band in zip(attack, power[1:], strict=True)
     )
 
 
@@ -209,6 +255,22 @@ def kick_runs(
     return runs
 
 
+def first_kick_bar(profile: BandProfile, k: float) -> int | None:
+    """
+    Index of the track's first bar that carries a kick (low band), or None when none does.
+
+    A bar carries a kick when its low-band power reaches ``k`` x the track's
+    reference low power.
+
+    :param profile: The track's band profile.
+    :param k: Reference multiplier a bar's low power must reach to count.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    kick = np.nonzero(profile.bar_power["low"] >= k * profile.reference["low"])[0]
+    return int(kick[0]) if len(kick) else None
+
+
 def detect_low_groove_entry(profile: BandProfile, k: float) -> float | None:
     """
     Media time where the kick (low band) enters and holds.
@@ -250,7 +312,7 @@ def instrumental_claim_confirmed(
     True when no VAD-silent bar in ``[start_s, end_s)`` holds mid-band power at
     or above ``elevated_ratio`` of the track's own mid reference. A bar inside
     ``vocal_mask`` is exempt (it is not VAD-silent, so it carries no evidence
-    against the claim). (MIR cross-check, spec section Generators.)
+    against the claim).
 
     :param profile: The claimed-instrumental deck's band profile.
     :param vocal_mask: That deck's own vocal-activity mask, in the same time

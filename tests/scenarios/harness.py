@@ -21,7 +21,6 @@ from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast
 from unittest.mock import patch
 
-from aiosqlite.core import Connection as SqliteConnection
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
@@ -33,6 +32,7 @@ from music_assistant_models.enums import (
     ProviderType,
 )
 from music_assistant_models.player import DeviceInfo
+from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.queue_item import QueueItem
 
@@ -42,14 +42,22 @@ from music_assistant.constants import (
     CONF_PLAYER_SPLIT_TREE,
     CONF_PLAYERS,
 )
-from music_assistant.controllers.player_queues.constants import CACHE_CATEGORY_PLAYER_QUEUE_ITEMS
+from music_assistant.controllers.player_queues.constants import (
+    CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
+    CONF_AUTOPLAY_ENABLED,
+    PLAYBACK_START_TIMEOUT,
+)
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
+from music_assistant.controllers.webserver.websocket_client import QUEUE_EVENTS
+from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.util import load_provider_module
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.testing import full_mass_context
+from tests.common import track_thread_work
 
 if TYPE_CHECKING:
     import pathlib
@@ -58,7 +66,6 @@ if TYPE_CHECKING:
     import pytest
     from music_assistant_models.config_entries import PlayerConfig, ProviderConfig
     from music_assistant_models.event import MassEvent
-    from music_assistant_models.player import Player as PlayerState
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.provider import ProviderManifest
 
@@ -138,9 +145,10 @@ class ScenarioError(Exception):
 
 
 class Event(NamedTuple):
-    """An event the server emitted."""
+    """An event the server emitted, as a client gets it."""
 
     type: EventType
+    # a queue event names the queue by the id of its player
     object_id: str | None
 
 
@@ -164,6 +172,7 @@ class FakeProtocol(PlayerProtocol):
 
     Commands are applied to the reported state the way a well-behaved device reports them
     back (power, volume, playback), so the server never waits for a device that stays silent.
+    A device that is told to play media reports its position from 0, as a stream starts there.
     It has one config entry of its own (FAKE_SETTING), like a provider setting of the device.
     An object belongs to the server and provider instance it was created on; after a restart
     or a provider reload, Scenario.protocol() returns the current one.
@@ -180,6 +189,15 @@ class FakeProtocol(PlayerProtocol):
         super().__init__(provider, protocol_id)
         # every command received, as a tuple of the command name and its arguments
         self.commands: list[tuple[Any, ...]] = []
+        # every time the server told that the power of the device was cut ("cut") or is back
+        # ("restored"), with the clock time
+        self.power_reports: list[tuple[str, float]] = []
+        # whether the protocol reaches its device once it is told that the power is back, as
+        # one does that only reconnects by itself minutes later; a test sets it
+        self.connects_when_power_is_back = False
+        # how long the protocol takes to release what it holds when it is detached, on the
+        # clock, as one that closes a connection to its device; a test sets it
+        self.detach_time = 0.0
         # whether the protocol exists only while attached, like a browser session
         self._attr_session_only = device.session_only
         self._device = device
@@ -205,6 +223,23 @@ class FakeProtocol(PlayerProtocol):
                 required=False,
             ),
         ]
+
+    async def on_detach(self) -> None:
+        """Release what the protocol holds, which takes its detach_time on the clock."""
+        await super().on_detach()
+        if self.detach_time:
+            await asyncio.sleep(self.detach_time)
+
+    async def on_power_cut(self) -> None:
+        """Record that the power of the device was cut."""
+        self.power_reports.append(("cut", self.mass.loop.time()))
+
+    async def on_power_restored(self) -> None:
+        """Record that the power of the device is back, and reach it when set to."""
+        self.power_reports.append(("restored", self.mass.loop.time()))
+        if self.connects_when_power_is_back:
+            self._set_reported(available=True)
+            self.update_state()
 
     async def power(self, powered: bool) -> None:
         """Handle a power command."""
@@ -232,7 +267,14 @@ class FakeProtocol(PlayerProtocol):
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle a play media command."""
-        self._apply("play_media", media, playback_state=PlaybackState.PLAYING, current_media=media)
+        self._apply(
+            "play_media",
+            media,
+            playback_state=PlaybackState.PLAYING,
+            current_media=media,
+            elapsed_time=0,
+            elapsed_time_last_updated=cast("FakePlayerProvider", self.provider).wall_time(),
+        )
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle the enqueue of the next media."""
@@ -259,7 +301,21 @@ class FakeProtocol(PlayerProtocol):
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
-        """Handle a set members command; a device that joins leaves the group it was in."""
+        """
+        Handle a set members command; a device that joins leaves the group it was in.
+
+        A leader that removes only itself keeps leading its group, unless it can hand its
+        session over (a test turns can_hand_over_session on): it then steps out of the session,
+        which plays on for its members.
+        """
+        if (
+            self.can_hand_over_session
+            and player_ids_to_remove == [self.protocol_id]
+            and not player_ids_to_add
+            and len(self._attr_group_members) > 1
+        ):
+            self._step_out_of_session()
+            return
         for protocol_id in player_ids_to_add or []:
             for leader in cast("FakePlayerProvider", self.provider)._protocols.values():
                 if leader is not self and protocol_id in leader._attr_group_members:
@@ -276,6 +332,37 @@ class FakeProtocol(PlayerProtocol):
     async def on_remove(self) -> None:
         """Drop this object from its provider, which then finds the device again as a new one."""
         cast("FakePlayerProvider", self.provider)._protocols.pop(self.protocol_id, None)
+
+    def _step_out_of_session(self) -> None:
+        """
+        Step out of the session this leader plays, which plays on for its members.
+
+        Each member reports that it plays the session's media on its own, at the session's
+        position; the leader reports that it is idle, without members.
+        """
+        protocols = cast("FakePlayerProvider", self.provider)._protocols
+        members = [
+            protocols[protocol_id]
+            for protocol_id in self._attr_group_members
+            if protocol_id != self.protocol_id and protocol_id in protocols
+        ]
+        for member in members:
+            member._set_reported(
+                playback_state=PlaybackState.PLAYING,
+                current_media=self._attr_current_media,
+                elapsed_time=self._attr_elapsed_time,
+                elapsed_time_last_updated=self._attr_elapsed_time_last_updated,
+            )
+        self._apply(
+            "set_members",
+            None,
+            [self.protocol_id],
+            group_members=[],
+            playback_state=PlaybackState.IDLE,
+            current_media=None,
+        )
+        for member in members:
+            member.update_state()
 
     def _report_members(self, members: Iterable[str], removed: Iterable[str]) -> None:
         """Report the group without the removed members, the way the device reports it."""
@@ -333,6 +420,7 @@ class FakePlayerProvider(PlayerProvider):
         config: ProviderConfig,
         devices: dict[str, _Device],
         timeline: list[tuple[str, tuple[Any, ...]]],
+        wall_time: Callable[[], float],
     ) -> None:
         """
         Initialize the provider.
@@ -342,8 +430,10 @@ class FakePlayerProvider(PlayerProvider):
         :param config: The provider instance config.
         :param devices: The devices of the scenario, by protocol id.
         :param timeline: The commands the devices of the scenario received, in order.
+        :param wall_time: Returns the wall clock time as the server reads it.
         """
         super().__init__(mass, manifest, config)
+        self.wall_time = wall_time
         self._devices = devices
         self._timeline = timeline
         self._protocols: dict[str, FakeProtocol] = {}
@@ -443,16 +533,20 @@ class Scenario:
         self.timeline: list[tuple[str, tuple[Any, ...]]] = []
         self._power_controls: dict[str, FakePowerControl] = {}
         self._commands: set[asyncio.Task[Any]] = set()
-        self._threads_busy = 0
+        self._threads_busy: Callable[[], int] = lambda: 0
         self._errors = _ErrorLog()
         self._expected_logs: list[str] = []
         self._patches = contextlib.ExitStack()
         self._server: contextlib.AsyncExitStack | None = None
 
     async def start(self) -> None:
-        """Boot the server."""
+        """Boot the server, with Autoplay off unless the scenario stored a value for it."""
         self._patches.enter_context(self._patch_environment())
         await self._boot()
+        # no scenario is about Autoplay, and a queue that tops itself up changes what they check
+        config = self.mass.config
+        if config.get_raw_core_config_value("player_queues", CONF_AUTOPLAY_ENABLED) is None:
+            config.set_raw_core_config_value("player_queues", CONF_AUTOPLAY_ENABLED, False)
 
     async def close(self) -> None:
         """
@@ -638,19 +732,26 @@ class Scenario:
         self._set_power(control, powered)
         await self.settle()
 
-    async def play(self, player_id: str) -> None:
+    async def play(self, player_id: str, uri: str = TEST_TRACK_URI) -> None:
         """
         Play a track on a player through its queue, the way a client does.
 
         The track is one of the server's own test music provider (see MUSIC_PROVIDER), loaded
         on first use; no audio is decoded for it. Returns once the player reports that it
-        plays, and raises ScenarioError when it does not get there.
+        plays, and raises ScenarioError when it does not get there. The clock runs while the
+        player gets there, at most PLAYBACK_START_TIMEOUT.
 
-        :param player_id: ID of the player, which is the id of its queue.
+        :param player_id: ID of the player.
+        :param uri: What to play instead of the track, such as a station a test lets the test
+            music provider serve.
         """
         if self.mass.get_provider(MUSIC_PROVIDER) is None:
             await self.mass.config._create_provider_instance(MUSIC_PROVIDER, {})
-        task = await self.command(self.mass.player_queues.play_media(player_id, TEST_TRACK_URI))
+        task = await self.command(self.mass.player_queues.play_media(player_id, uri))
+        # a group reports the state of its leader after a debounce, so let the clock run for it
+        limit = self._clock.now + PLAYBACK_START_TIMEOUT
+        while not task.done() and (due := _next_timer()) is not None and due <= limit:
+            await self.advance(due - self._clock.now)
         if not task.done():
             msg = f"{player_id} did not start playing"
             raise ScenarioError(msg)
@@ -664,8 +765,8 @@ class Scenario:
         """
         Start a command in the background and settle; await the task once it is done.
 
-        Run every server call that may wait for the clock (a timeout, a delay, a device to come
-        online) this way: the clock only moves through advance(), so awaiting such a call
+        Run every server call that may wait for the clock (a timeout, a delay, a player that
+        starts up) this way: the clock only moves through advance(), so awaiting such a call
         directly never returns. A failure of a command that is never awaited fails the scenario.
 
         :param command: The command, e.g. ``scenario.mass.players.cmd_power(player_id, True)``.
@@ -765,12 +866,12 @@ class Scenario:
         deadline = _real_monotonic() + SETTLE_TIMEOUT
         while True:
             await asyncio.sleep(0)
-            if not (runnable := _runnable()) and not self._threads_busy:
+            if not (runnable := _runnable()) and not self._threads_busy():
                 return
             if _real_monotonic() > deadline:
                 msg = (
                     f"The loop did not get quiet in {SETTLE_TIMEOUT} s: {runnable} runnable, "
-                    f"{self._threads_busy} thread jobs"
+                    f"{self._threads_busy()} thread jobs"
                 )
                 raise ScenarioError(msg)
             if not runnable:
@@ -858,11 +959,29 @@ class Scenario:
 
     def player(self, player_id: str) -> PlayerState | None:
         """
-        Return the state of a player as clients see it.
+        Return the state of a player as the server holds it.
+
+        A queue it plays goes by the id of the queue; player_as_sent() gives the state as a
+        client gets it.
 
         :param player_id: ID of the player.
         """
         return self.mass.players.get_player_state(player_id)
+
+    def player_as_sent(self, player_id: str) -> PlayerState | None:
+        """
+        Return the state of a player as the API sends it to a client.
+
+        A queue it plays (the active source, the source of the current media) goes by the id of
+        its player, as the queue is listed in the source list.
+
+        :param player_id: ID of the player.
+        """
+        if (state := self.player(player_id)) is None:
+            return None
+        with api_output_context(self.mass, None):
+            sent = state.to_dict()
+        return PlayerState.from_dict(sent)
 
     async def player_config(self, player_id: str) -> PlayerConfig | None:
         """
@@ -901,28 +1020,31 @@ class Scenario:
         await self.mass.config.async_save()
         return _mentions(json.loads(self._settings_file.read_text()), text)
 
-    def queue(self, queue_id: str) -> PlayerQueue | None:
+    def queue(self, player_id: str) -> PlayerQueue | None:
         """
         Return the queue of a player.
 
-        :param queue_id: ID of the queue, which is the id of its player.
+        :param player_id: ID of the player (also a legacy one), or of its queue.
         """
-        return self.mass.player_queues.get(queue_id)
+        return self.mass.player_queues.get(player_id)
 
-    async def saved_queue(self, queue_id: str) -> list[str] | None:
+    async def saved_queue(self, player_id: str) -> list[str] | None:
         """
-        Return the URIs of the saved items of a queue, None when none were ever saved.
+        Return the URIs of the saved items of the queue of a player, None when none were saved.
 
         The saved items are what the queue is restored from after a restart; a queue that never
         held an item has none. A pending (debounced) save is written first.
 
-        :param queue_id: ID of the queue, which is the id of its player.
+        :param player_id: ID of the player, or of its queue. For a player that goes, take the
+            id of its queue while the player is there: the server forgets it at a restart.
         """
+        queues = self.mass.player_queues
+        queue_id = queues.queue_id_for(player_id)
         self.mass.cancel_timer(f"save_queue_cache_{queue_id}")
-        await self.mass.player_queues._save_queue_to_cache(queue_id)
+        await queues._save_queue_to_cache(queue_id)
         items = await self.mass.cache.get(
             queue_id,
-            provider=self.mass.player_queues.domain,
+            provider=queues.domain,
             category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
         )
         if items is None:
@@ -938,7 +1060,8 @@ class Scenario:
         transitions; other events are all listed.
 
         :param event_types: Only return events of these types (all when omitted).
-        :param object_id: Only return events for this object (player id, queue id, ...).
+        :param object_id: Only return events for this object, such as a player (also the events
+            of its queue).
         """
         result: list[Event] = []
         for event in self._events:
@@ -1044,11 +1167,11 @@ class Scenario:
         """Let thread work of the stopped server finish, so it cannot touch the next boot."""
         deadline = _real_monotonic() + SETTLE_TIMEOUT
         with self._clock.running():
-            while self._threads_busy and _real_monotonic() < deadline:
+            while self._threads_busy() and _real_monotonic() < deadline:
                 await asyncio.sleep(0.005)
-        if self._threads_busy:
+        if self._threads_busy():
             self._errors.messages.append(
-                f"{self._threads_busy} thread jobs still running {SETTLE_TIMEOUT} s after stop"
+                f"{self._threads_busy()} thread jobs still running {SETTLE_TIMEOUT} s after stop"
             )
 
     async def _cancel_commands(self) -> None:
@@ -1102,7 +1225,10 @@ class Scenario:
 
     def _on_event(self, event: MassEvent) -> None:
         """Capture an event the server emitted."""
-        self._events.append(Event(event.event, event.object_id))
+        object_id = event.object_id
+        if object_id is not None and event.event in QUEUE_EVENTS:
+            object_id = self.mass.player_queues.player_id_for(object_id)
+        self._events.append(Event(event.event, object_id))
         if event.event == EventType.PLAYER_REMOVED:
             self._removals.append((event.object_id, event.data))
         elif event.event == EventType.PLAYER_UPDATED:
@@ -1141,9 +1267,7 @@ class Scenario:
         fake_domains: set[str] = set()
         load_manifests = MusicAssistant._MusicAssistant__load_provider_manifests  # type: ignore[attr-defined]
         unload_provider = MusicAssistant.unload_provider
-        sqlite_execute: Any = SqliteConnection._execute
         loop = asyncio.get_running_loop()
-        run_in_executor = loop.run_in_executor
 
         async def _load_manifests(mass: MusicAssistant) -> None:
             self._unsubscribe = mass.subscribe(self._on_event)
@@ -1161,7 +1285,9 @@ class Scenario:
         async def _setup_provider(
             mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
         ) -> FakePlayerProvider:
-            return FakePlayerProvider(mass, manifest, config, self._devices, self.timeline)
+            return FakePlayerProvider(
+                mass, manifest, config, self._devices, self.timeline, self.wall_time
+            )
 
         async def _load_module(manifest: ProviderManifest) -> Any:
             if manifest.domain in fake_domains:
@@ -1179,21 +1305,6 @@ class Scenario:
                 self._errors.messages.append(f"Unloading provider {args}: {err!r}")
                 raise
 
-        def _thread_done(_future: asyncio.Future[Any]) -> None:
-            self._threads_busy -= 1
-
-        def _track(operation: asyncio.Future[_T]) -> asyncio.Future[_T]:
-            # a cancelled caller leaves the thread running, so it counts until it is done
-            self._threads_busy += 1
-            operation.add_done_callback(_thread_done)
-            return asyncio.shield(operation)
-
-        def _run_in_executor(executor: Any, func: Callable[..., Any], *args: Any) -> Any:
-            return _track(run_in_executor(executor, func, *args))
-
-        async def _sqlite_execute(connection: SqliteConnection, *args: Any, **kwargs: Any) -> Any:
-            return await _track(asyncio.ensure_future(sqlite_execute(connection, *args, **kwargs)))
-
         with contextlib.ExitStack() as stack:
             stack.enter_context(
                 patch.object(
@@ -1204,10 +1315,11 @@ class Scenario:
             stack.enter_context(patch.object(MusicAssistant, "unload_provider", _unload_provider))
             stack.enter_context(patch("music_assistant.helpers.util.get_mac_address", _arp_lookup))
             stack.enter_context(patch.object(StreamsAudio, "get_audio_buffer", _no_audio_buffer))
-            stack.enter_context(patch.object(SqliteConnection, "_execute", _sqlite_execute))
-            stack.enter_context(patch.object(loop, "run_in_executor", _run_in_executor))
+            self._threads_busy = stack.enter_context(track_thread_work())
             stack.enter_context(patch.object(loop, "time", self._clock.time))
             stack.enter_context(patch("asyncio.events.TimerHandle", _ArmedTimerHandle))
+            # the watchdog of the event loop would time its callbacks by the clock, which jumps
+            stack.enter_context(patch.object(LoopWatchdog, "start"))
             stack.enter_context(_patch_module_clocks(self._clock))
             stack.enter_context(_restoring_logger_levels())
             stack.enter_context(self._errors.watching())

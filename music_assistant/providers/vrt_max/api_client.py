@@ -36,11 +36,11 @@ from .models import (
     VrtStreamInfo,
 )
 from .parsers import (
+    _audio_player_mode,
     _brand_display_name,
     _collect_presenters,
     _collect_seasons,
     _favourite_id,
-    _first_broadcast_start,
     _first_meta,
     _first_node_type,
     _header_meta,
@@ -53,6 +53,7 @@ from .parsers import (
     _presenters_from_header,
     _search_list_id,
     _song_list_component_id,
+    align_chapters_to_audio,
 )
 from .queries import (
     _MUTATION_SET_FAVOURITE,
@@ -255,20 +256,7 @@ class VrtMaxClient:
         :param stream_id: The `{pubId}${audId}` stream id from get_stream_info.
         :param player_token: An authenticated vrtPlayerToken.
         """
-        url = f"{AGGREGATOR_URL}/media-items/{stream_id}"
-        params = {"vrtPlayerToken": player_token, "client": AGGREGATOR_CLIENT}
-        try:
-            async with self._session.get(
-                url,
-                params=params,
-                timeout=GRAPHQL_TIMEOUT,
-            ) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    raise VrtApiError(f"Aggregator returned HTTP {resp.status}: {body[:200]}")
-                body = await resp.json()
-        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
-            raise VrtApiError(f"Aggregator request failed: {err}") from err
+        body = await self._aggregator_media(stream_id, player_token)
         hls_urls: list[str] = []
         for target in body.get("targetUrls") or []:
             if not isinstance(target, dict) or target.get("type") != "hls":
@@ -284,21 +272,25 @@ class VrtMaxClient:
                 return hls_url
         raise VrtNotFoundError(f"No DRM-free HLS stream for {stream_id!r}")
 
-    async def get_episode_chapters(self, page_id: str) -> list[VrtChapter]:
+    async def get_episode_chapters(
+        self, page_id: str, player_token: str | None = None
+    ) -> list[VrtChapter]:
         """
         Return the episode's tracklist (played songs) as chapters.
 
         The playlist is discovered from the episode page's `menu` (a
-        ContainerNavigationItem wrapping the song list); offsets are computed
-        from the broadcast start time.
+        ContainerNavigationItem wrapping the song list).
 
         :param page_id: The episode page path.
+        :param player_token: An authenticated vrtPlayerToken. Given one, the tracklist is
+            aligned to the audio that is actually served instead of to the broadcast.
         """
         data = await self._graphql(_QUERY_EPISODE_MENU, {"pageId": page_id})
         page = data.get("page")
         if not isinstance(page, dict):
             return []
-        broadcast_start = _first_broadcast_start(page.get("player"))
+        mode = _audio_player_mode(page.get("player"))
+        broadcast_start = _parse_iso(mode.get("broadcastStartDate"))
         tab_id = _playlist_component_id(page.get("menu"))
         if not tab_id or broadcast_start is None:
             return []
@@ -308,7 +300,7 @@ class VrtMaxClient:
         if not song_list_id:
             return []
 
-        songs: list[tuple[str, str | None, float]] = []
+        songs: list[tuple[str, str | None, float, float | None]] = []
         async for node in self._iter_component_nodes(song_list_id):
             if node.get("__typename") != "SongTile":
                 continue
@@ -316,18 +308,48 @@ class VrtMaxClient:
             title = node.get("title")
             if start is None or not isinstance(title, str) or not title:
                 continue
-            offset = (start - broadcast_start).total_seconds()
+            end_date = _parse_iso(node.get("endDate"))
             artist = node.get("description")
-            songs.append((title, artist if isinstance(artist, str) and artist else None, offset))
+            songs.append(
+                (
+                    title,
+                    artist if isinstance(artist, str) and artist else None,
+                    (start - broadcast_start).total_seconds(),
+                    (end_date - broadcast_start).total_seconds() if end_date else None,
+                )
+            )
 
         songs.sort(key=lambda s: s[2])
         chapters: list[VrtChapter] = []
-        for index, (title, artist, offset) in enumerate(songs):
-            start_seconds = max(0.0, offset)
-            end = max(0.0, songs[index + 1][2]) if index + 1 < len(songs) else None
+        for index, (title, artist, offset, song_end) in enumerate(songs):
+            # VRT gives each song its own end, so a talk break between two songs stays a
+            # gap instead of being swallowed by the song before it. That end regularly
+            # runs past the next song's start though, and a player resolving a position
+            # to a chapter would then land on the song before the one that is playing,
+            # so it is held to the next start.
+            next_start = songs[index + 1][2] if index + 1 < len(songs) else None
+            end = song_end if song_end is not None else next_start
+            if end is not None and next_start is not None:
+                end = min(end, next_start)
             name = f"{title} - {artist}" if artist else title
-            chapters.append(VrtChapter(position=index + 1, name=name, start=start_seconds, end=end))
-        return chapters
+            chapters.append(
+                VrtChapter(
+                    position=index + 1,
+                    name=name,
+                    start=max(0.0, offset),
+                    end=max(0.0, end) if end is not None else None,
+                )
+            )
+        if not chapters or player_token is None:
+            return chapters
+        slot_seconds = mode.get("durationInSeconds")
+        stream_id = mode.get("streamId")
+        if not isinstance(slot_seconds, int) or not isinstance(stream_id, str) or not stream_id:
+            return chapters
+        audio_seconds = await self._audio_duration(stream_id, player_token)
+        if audio_seconds is None:
+            return chapters
+        return align_chapters_to_audio(chapters, slot_seconds, audio_seconds)
 
     async def get_progress(self, page_id: str, access_token: str) -> VrtProgress:
         """
@@ -498,6 +520,47 @@ class VrtMaxClient:
             {"input": {"favorite": favourite, "id": action_id}},
             access_token,
         )
+
+    async def _aggregator_media(self, stream_id: str, player_token: str) -> dict[str, Any]:
+        """
+        Return the media aggregator's record for a stream.
+
+        :param stream_id: The `{pubId}${audId}` stream id from the episode's player.
+        :param player_token: An authenticated vrtPlayerToken.
+        """
+        url = f"{AGGREGATOR_URL}/media-items/{stream_id}"
+        params = {"vrtPlayerToken": player_token, "client": AGGREGATOR_CLIENT}
+        try:
+            async with (
+                self._throttler,
+                self._session.get(url, params=params, timeout=GRAPHQL_TIMEOUT) as resp,
+            ):
+                if resp.status != 200:
+                    text = await resp.text()
+                    raise VrtApiError(f"Aggregator returned HTTP {resp.status}: {text[:200]}")
+                body = await resp.json()
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            raise VrtApiError(f"Aggregator request failed: {err}") from err
+        if not isinstance(body, dict):
+            raise VrtApiError("Unexpected aggregator response")
+        return body
+
+    async def _audio_duration(self, stream_id: str, player_token: str) -> float | None:
+        """
+        Return the real length in seconds of the audio served for a stream.
+
+        None when the aggregator knows no length for it; a transient failure raises.
+
+        :param stream_id: The `{pubId}${audId}` stream id from the episode's player.
+        :param player_token: An authenticated vrtPlayerToken.
+        """
+        # A transient failure is left to raise. The caller keeps a tracklist for hours,
+        # and an unaligned one cached that long would show every song minutes out.
+        body = await self._aggregator_media(stream_id, player_token)
+        duration_ms = body.get("duration")
+        if not isinstance(duration_ms, (int, float)) or duration_ms <= 0:
+            return None
+        return float(duration_ms) / 1000
 
     async def _search_nodes(
         self, entity_type: str, result_type: str, query: str, limit: int

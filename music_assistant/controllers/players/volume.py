@@ -79,7 +79,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_UP command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         if not (player := self.get_player(player_id)):
             return
@@ -96,7 +96,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_DOWN command to given player.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         if not (player := self.get_player(player_id)):
             return
@@ -138,7 +138,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_UP command to given playergroup.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         player = self.get_player(player_id, True)
         assert player is not None  # for type checker
@@ -158,7 +158,7 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_DOWN command to given playergroup.
 
-        - player_id: player_id of the player to handle the command.
+        :param player_id: player_id of the player to handle the command.
         """
         player = self.get_player(player_id, True)
         assert player is not None  # for type checker
@@ -201,8 +201,8 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_MUTE command to given player.
 
-        - player_id: player_id of the player to handle the command.
-        - muted: bool if player should be muted.
+        :param player_id: player_id of the player to handle the command.
+        :param muted: bool if player should be muted.
         """
         player = self.get_player(player_id, True)
         assert player
@@ -219,7 +219,12 @@ class VolumeMixin(_PlayerControllerBase):
 
         mute_control = player.mute_control
         if mute_control == PLAYER_CONTROL_NONE:
-            raise UnsupportedFeaturedException(f"Player {player.name} does not support muting")
+            raise UnsupportedFeaturedException(
+                f"Player {player.name} does not support muting",
+                translation_key="player_cannot_mute",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
+            )
 
         # Set mute lock for players in a group
         # This prevents auto-unmute when group volume changes
@@ -416,7 +421,7 @@ class VolumeMixin(_PlayerControllerBase):
         # member that has not confirmed the previous nudge yet
         base: int | None = None
         for child_player in self.iter_group_members(
-            group_player, only_powered=True, exclude_self=group_player.type != PlayerType.PLAYER
+            group_player, only_powered=True, exclude_self=group_player.type == PlayerType.GROUP
         ):
             if child_player.volume_control == PLAYER_CONTROL_NONE:
                 continue
@@ -533,7 +538,10 @@ class VolumeMixin(_PlayerControllerBase):
         # player has no volume support at all
         if player.volume_control == PLAYER_CONTROL_NONE:
             raise UnsupportedFeaturedException(
-                f"Player {player.name} does not support volume control"
+                f"Player {player.name} does not support volume control",
+                translation_key="player_no_volume_control",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
             )
         # handle external player control
         if player_control := self._controls.get(player.volume_control):
@@ -671,7 +679,12 @@ class VolumeMixin(_PlayerControllerBase):
             return
 
         # the configured control disappeared after the mute control was resolved
-        raise UnsupportedFeaturedException(f"Player {player.name} does not support muting")
+        raise UnsupportedFeaturedException(
+            f"Player {player.name} does not support muting",
+            translation_key="player_cannot_mute",
+            translation_owner=self.translation_owner,
+            translation_args=[player.name],
+        )
 
     async def _hand_over_volume(
         self, player: Player, volume_control: str | None, mute_control: str | None
@@ -699,7 +712,7 @@ class VolumeMixin(_PlayerControllerBase):
                 await protocol.volume_set(
                     self.scale_volume_to_device(player.player_id, volume_level)
                 )
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - provider code, the hand-over goes on
                 self.logger.warning(
                     "Could not give %s the volume of %s: %s",
                     protocol.protocol_id,
@@ -713,7 +726,7 @@ class VolumeMixin(_PlayerControllerBase):
         ):
             try:
                 await protocol.volume_mute(volume_muted)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - provider code, the hand-over goes on
                 self.logger.warning(
                     "Could not give %s the mute of %s: %s",
                     protocol.protocol_id,

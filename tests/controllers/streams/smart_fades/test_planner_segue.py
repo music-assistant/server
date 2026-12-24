@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from music_assistant.controllers.streams.smart_fades.models import (
+    SmartFadeNotApplicable,
     TransitionPlan,
     TransitionStyle,
     TransitionTier,
@@ -146,6 +147,61 @@ def _main_pass(
 
 class TestSegueScenarios:
     """A pair that can't be beatmatched overlaps what is quiet, unless vocals or kicks clash."""
+
+    def test_an_opening_line_comes_up_over_the_quiet_tail(self) -> None:
+        """Keep the long overlap but let the first words through sooner."""
+        out = _quiet_tail_out()
+        inc = _track(144.0, vocals=_vocals((0.0, 5.0)))
+
+        plan = _plan(out, inc)
+
+        assert plan.style is TransitionStyle.VOCAL_SEGUE
+        assert plan.crossfade_duration == pytest.approx(12.0)
+        assert plan.fadein_trim_start is None
+        assert (plan.fadeout_curve, plan.fadein_curve) == ("nofade", "cbr")
+        assert plan.eq_plan.low_in is None
+
+    def test_a_closing_line_holds_over_the_quiet_head(self) -> None:
+        """The same protection works in reverse for a singer over a quiet intro."""
+        out = _track(120.0, vocals=_vocals((234.0, DURATION)))
+        inc = _track(
+            144.0,
+            rms=_envelope(0.5, (0.0, 12.0, 0.1)),
+            low=_envelope(0.5, (0.0, 12.0, 0.01)),
+            vocals=_vocals(),
+        )
+
+        plan = _plan(out, inc)
+
+        assert plan.style is TransitionStyle.VOCAL_SEGUE
+        assert plan.outgoing_end == pytest.approx(45.0)
+        assert (plan.fadeout_curve, plan.fadein_curve) == ("cbr", "nofade")
+
+    @pytest.mark.parametrize("vocals", [None, _vocals((0.0, 0.2)), _vocals((8.0, 12.0))])
+    def test_a_missing_or_already_audible_line_keeps_the_normal_fade(
+        self, vocals: list[float] | None
+    ) -> None:
+        """A missing analysis, a transient or a later vocal is no reason to add gain."""
+        plan = _plan(_quiet_tail_out(), _track(144.0, vocals=vocals))
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.fadein_curve == "qsin"
+
+    def test_a_vocal_on_the_quiet_side_keeps_the_normal_fade(self) -> None:
+        """Do not raise an entire backing track over a second line between phrases."""
+        out = dataclasses.replace(_quiet_tail_out(), vocal_activity=_vocals((233.0, 235.0)))
+        plan = _plan(out, _track(144.0, vocals=_vocals((0.0, 2.0))))
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.fadein_curve == "qsin"
+
+    def test_unknown_kick_overlap_keeps_the_normal_fade(self) -> None:
+        """A missing band profile cannot establish that the early line has room."""
+        inc = dataclasses.replace(_track(144.0, vocals=_vocals((0.0, 5.0))), band_rms_low=None)
+        plan = _plan(_quiet_tail_out(), inc)
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.fadein_curve == "qsin"
 
     def test_one_sided_vocals_get_a_long_segue(self) -> None:
         """A sung quiet tail into an instrumental head 20% apart segues over the whole tail."""
@@ -309,6 +365,117 @@ class TestSegueScenarios:
         assert plan.style is TransitionStyle.SEGUE
         assert plan.fade_out_window <= 20.0
         assert plan.crossfade_duration <= plan.fade_out_window
+
+    @pytest.mark.parametrize("vocals", [_vocals(), _vocals((228.0, 235.5))])
+    def test_an_early_downbeat_keeps_the_quiet_outro(self, vocals: list[float]) -> None:
+        """A two-bar segue keeps the closing phrase before the overlap at full gain."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, 0.12)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=vocals,
+        )
+        inc = _track(151.0, vocals=_vocals())
+
+        plan = _plan(out, inc)
+
+        assert plan.style is TransitionStyle.SEGUE
+        assert plan.fade_out_window == pytest.approx(45.0)
+        assert plan.crossfade_duration == pytest.approx(4.0)
+        assert plan.fadeout_curve == plan.fadein_curve == "qsin"
+
+    def test_an_early_downbeat_protects_an_instrumental_ending(self) -> None:
+        """A clean beat at the opening does not justify cutting off the last phrase."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, 0.12)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=_vocals(),
+        )
+        inc = _track(128.0, vocals=_vocals())
+        ctx = build_transition_context(out, inc, 45.0, LOGGER)
+        plan = _plan(out, inc)
+        assert ctx.early_downbeat
+        assert plan.style is TransitionStyle.CUT
+        assert planner._has_clear_handover(ctx, plan)
+
+        shorter = dataclasses.replace(
+            plan,
+            fade_out_window=plan.fade_out_window - 3.6,
+            metrics=dataclasses.replace(plan.metrics, audible_outgoing_trim=3.6),
+        )
+        assert not planner._has_clear_handover(ctx, shorter)
+        assert not planner._has_clear_handover(
+            ctx, dataclasses.replace(plan, crossfade_duration=9.0)
+        )
+
+    @pytest.mark.parametrize(
+        ("out_bpm", "in_bpm", "rise"),
+        [(120.0, 151.0, 10.0), (100.0, 155.0, 5.5)],
+        ids=["quiet-throughout", "rise-snaps-inside-overlap"],
+    )
+    def test_an_early_downbeat_needs_music_to_carry_the_segue(
+        self, out_bpm: float, in_bpm: float, rise: float
+    ) -> None:
+        """A rise snapped inside the segue can still leave both sides quiet throughout."""
+        out = _track(
+            out_bpm,
+            rms=_envelope(0.5, (203.5, DURATION, 0.12)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=_vocals(),
+        )
+        inc = _track(
+            in_bpm,
+            rms=_envelope(0.5, (0.0, rise, 0.12)),
+            low=_envelope(0.5, (0.0, rise, 0.01)),
+            vocals=_vocals(),
+        )
+
+        with pytest.raises(SmartFadeNotApplicable, match="no clear handover"):
+            _plan(out, inc)
+
+    @pytest.mark.parametrize(
+        ("level", "vocals"),
+        [(0.2, _vocals()), (0.12, None), (0.12, _vocals((0.0, DURATION)))],
+        ids=["two-loud-sides", "unknown-vocals", "saturated-vocals"],
+    )
+    def test_an_early_downbeat_still_needs_a_clear_handover(
+        self, level: float, vocals: list[float] | None
+    ) -> None:
+        """Keep a standard crossfade if only a crowded or unverified mix fits."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, level)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=vocals,
+        )
+
+        with pytest.raises(SmartFadeNotApplicable):
+            _plan(out, _track(151.0, vocals=vocals))
+
+    @pytest.mark.parametrize(
+        ("outgoing", "incoming"),
+        [
+            (_vocals((237.0, 238.0)), _vocals((0.0, 10.0))),
+            (_vocals((237.0, 239.0)), _vocals()),
+            (_vocals(), _vocals((0.0, 4.0))),
+        ],
+        ids=["brief-collision", "quiet-closing-line", "quiet-opening-line"],
+    )
+    def test_an_early_downbeat_protects_the_last_line(
+        self, outgoing: list[float], incoming: list[float]
+    ) -> None:
+        """A line can pass normal scoring but disappear under a quiet edge of the fade."""
+        out = _track(
+            120.0,
+            rms=_envelope(0.5, (203.5, DURATION, 0.12)),
+            low=_envelope(0.5, (203.5, DURATION, 0.01)),
+            vocals=outgoing,
+        )
+        inc = _track(151.0, vocals=incoming)
+
+        with pytest.raises(SmartFadeNotApplicable, match="no clear handover"):
+            _plan(out, inc)
 
     def test_a_quiet_musical_outro_segues_instead_of_giving_up(self) -> None:
         """An outro under the mix-out floor for the whole buffer segues over its last 15s."""

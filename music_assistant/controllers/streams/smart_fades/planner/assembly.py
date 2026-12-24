@@ -46,9 +46,12 @@ from music_assistant.controllers.streams.smart_fades.vocal import (
 from .candidates import (
     CandidateSpec,
     _choose_fadeout_curve,
+    _clipped,
+    _covered_seconds,
     _nearest_protective_anchor,
     _outgoing_vocal_end,
 )
+from .policies import VOCAL_PICKUP_SECONDS
 
 if TYPE_CHECKING:
     import logging
@@ -63,6 +66,9 @@ _LOW_SHELF_FREQ: int = 100
 _HIGH_SHELF_FREQ: int = 13000
 _EQ_KILL_DB: float = -26.0
 _HIGH_EASE_DB: float = -20.0
+# Send the last 0 dB command while the incoming buffer still has a frame
+# to process it (4096 samples take 93 ms at 44.1 kHz).
+_EQ_RELEASE_MARGIN_S = 0.1
 # bass handover spans half the overlap; <2 bars reads as an event, >8 bars is masked
 _BASS_SWAP_FRACTION: float = 0.5
 _BASS_SWAP_MIN_BARS: int = 2
@@ -151,7 +157,54 @@ class PlanAssembler:
         if plan.style not in (TransitionStyle.SEGUE, TransitionStyle.ECHO_OUT):
             plan = replace(plan, fadeout_curve=_choose_fadeout_curve(self._ctx, plan))
         # the winner's metrics ride along: consumers read them off the plan
-        return replace(plan, eq_plan=self._choose_eq(plan), metrics=candidate.metrics)
+        plan = replace(plan, eq_plan=self._choose_eq(plan), metrics=candidate.metrics)
+        if plan.style is TransitionStyle.SEGUE:
+            return self._protect_vocal(plan)
+        if plan.style is TransitionStyle.BLEND:
+            return self._release_incoming_bass(plan)
+        return plan
+
+    def _protect_vocal(self, plan: TransitionPlan) -> TransitionPlan:
+        """Bring a lone opening line up sooner or hold a closing line over a quiet intro."""
+        ctx = self._ctx
+        out, inc = ctx.vocal_out_scoring, ctx.vocal_in_scoring
+        span, end = plan.crossfade_duration, plan.outgoing_end
+        if (
+            not ctx.vocal_collision_reliable
+            or not out
+            or not inc
+            or ctx.kick_out is None
+            or ctx.kick_in is None
+            or plan.metrics.collision_seconds
+            or plan.metrics.rhythm_clash_bars
+            or plan.fadeout_curve == plan.fadein_curve
+            or ctx.segue is None
+            or span > ctx.segue.overlap
+        ):
+            return plan
+        # Equal power puts the outer third below half gain. A cube-root fade
+        # lifts that edge without shortening the overlap. Keep the raised part
+        # clear of other lines, even between phrases on the singing side.
+        opening = plan.fadeout_curve == "nofade"
+        deck = ctx.incoming if opening else ctx.outgoing
+        bar = deck.beats_per_bar * 60.0 / deck.bpm
+        if span < 2 * bar:
+            return plan
+        third = span / 3
+        if opening:
+            line = _covered_seconds(inc.windows, 0.0, third)
+            competing = _covered_seconds(out.windows, end - span, end - third)
+        else:
+            line = _covered_seconds(out.windows, end - third, end)
+            competing = _covered_seconds(inc.windows, third, span)
+        if line <= VOCAL_PICKUP_SECONDS or competing:
+            return plan
+        return replace(
+            plan,
+            style=TransitionStyle.VOCAL_SEGUE,
+            fadein_curve="cbr" if opening else "nofade",
+            fadeout_curve="nofade" if opening else "cbr",
+        )
 
     def _choose_eq(self, plan: TransitionPlan) -> EqPlan:
         """Plan the low/mid/high EQ handover, centered on the swap point."""
@@ -192,6 +245,8 @@ class PlanAssembler:
         swap_len_input = swap_len * ratio
         start_in = max(0.0, swap_at - swap_len / 2)
         start_out = max(cf_start_input, swap_at_input - swap_len_input / 2)
+        head = ctx.fade_in_duration - (plan.fadein_trim_start or 0.0)
+        swap_len_in = min(swap_len, max(0.0, head - start_in - _EQ_RELEASE_MARGIN_S))
 
         depth_a, depth_b = self._choose_swap_depths(effective_end)
 
@@ -208,7 +263,7 @@ class PlanAssembler:
             ShelfSchedule(
                 ShelfType.LOW,
                 _LOW_SHELF_FREQ,
-                [(0.0, depth_b), *db_ramp(start_in, swap_len, depth_b, 0.0)],
+                [(0.0, depth_b), *db_ramp(start_in, swap_len_in, depth_b, 0.0)],
             )
             if abs(depth_b) >= abs(_EQ_BYPASS_BELOW_DB)
             else None
@@ -239,7 +294,7 @@ class PlanAssembler:
             ShelfSchedule(
                 ShelfType.PEAK,
                 _MID_FREQ,
-                [(0.0, depth_mid_b), *db_ramp(start_in, swap_len, depth_mid_b, 0.0)],
+                [(0.0, depth_mid_b), *db_ramp(start_in, swap_len_in, depth_mid_b, 0.0)],
                 width_oct=_MID_WIDTH_OCT,
             )
             if depth_mid_b is not None
@@ -274,6 +329,38 @@ class PlanAssembler:
             bar_in=bar_in,
             notch=notch,
         )
+
+    def _release_incoming_bass(self, plan: TransitionPlan) -> TransitionPlan:
+        """Let the incoming kick carry a beatmatched blend once the outgoing drums stop."""
+        ctx = self._ctx
+        eq = plan.eq_plan
+        low = eq.low_in
+        if low is None or eq.low_out is None or not ctx.kick_out or not ctx.kick_in:
+            return plan
+        runs = _clipped(ctx.kick_out, plan.outgoing_end)
+        last = max((end for _, end in runs), default=0.0)
+        # The overlap plays at the final tempo ratio. Allow two beats for
+        # the release and require an incoming pulse through the normal swap.
+        ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
+        release = plan.crossfade_duration - (plan.outgoing_end - last) / ratio
+        beat = 60.0 / ctx.incoming.bpm
+        cue = plan.fadein_trim_start or 0.0
+        if (
+            release < 2 * beat
+            or eq.swap_at - release < beat
+            or low.gain_at(release) > _EQ_BYPASS_BELOW_DB
+            or not any(
+                start <= cue + release - beat and end >= cue + eq.swap_at
+                for start, end in ctx.kick_in
+            )
+        ):
+            return plan
+        # Preserve the width chosen by the dip guard when it still fits.
+        initial = low.steps[0]
+        width = min(release, low.steps[-1][0] - low.steps[1][0])
+        steps = [initial, *db_ramp(release - width, width, initial[1], 0.0)]
+        early = replace(eq, low_in=replace(low, steps=steps))
+        return replace(plan, style=TransitionStyle.BASS_BLEND, eq_plan=early)
 
     def _choose_swap_point(
         self, crossfade_duration: float, fadein_trim_start: float | None
@@ -603,11 +690,11 @@ class FallbackCrossfadeFactory:
         assert candidate is not None  # the 1-bar rung always yields a candidate
         # the audible tail room caps the fade; the protective anchor extension
         # is judged against the fallback's own duration, not the 1-bar rung's
-        duration = min(_FALLBACK_FADE_SECONDS, candidate.plan.fade_out_window)
+        duration = min(_FALLBACK_FADE_SECONDS, ctx.fade_in_duration, candidate.plan.fade_out_window)
         spec, candidate = _extend_protective_anchor(
             ctx, self._factory, self._logger, base_spec, candidate, duration
         )
-        duration = min(_FALLBACK_FADE_SECONDS, candidate.plan.fade_out_window)
+        duration = min(_FALLBACK_FADE_SECONDS, ctx.fade_in_duration, candidate.plan.fade_out_window)
         plan = replace(
             candidate.plan,
             crossfade_duration=duration,
@@ -754,7 +841,7 @@ def _extend_protective_anchor(
     """
     Re-anchor a fallback's base candidate so its cut stays protective.
 
-    Old-planner protection semantics: the anchor is extended (never past the
+    The anchor is extended (never past the
     RMS-audible boundary) far enough to cover any outgoing vocal the fade
     would cut short, AND to keep a short fade's audible trim within
     ``fade_duration``. Returns the (possibly re-anchored) spec and candidate.

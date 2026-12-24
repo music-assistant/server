@@ -611,15 +611,12 @@ class _SessionBoundGroup:
             self.orphan, orphan_native = attach_mock(speaker, "speaker_orphan", "Bedroom")
             orphan_native._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
         self.airplay_leader: MockProtocol | None = None
-        self.airplay_member: MockProtocol | None = None
         if with_airplay:
             airplay = MockProvider("airplay", instance_id="airplay_instance", mass=mass)
             self.airplay_leader = _attach_audio(
                 airplay, "airplay_leader", self.leader, "Living Room (AirPlay)"
             )
-            self.airplay_member = _attach_audio(
-                airplay, "airplay_member", self.member, "Kitchen (AirPlay)"
-            )
+            _attach_audio(airplay, "airplay_member", self.member, "Kitchen (AirPlay)")
         _refresh(mass.players)
 
 
@@ -629,7 +626,7 @@ class TestSessionBoundNativeGrouping:
 
     Such native members are attached to that very stream, so they cannot stay natively
     grouped once the group is moved onto one of the parent's output protocols. Parents
-    with device-side native grouping are unaffected and keep their hybrid groups.
+    with device-side native grouping keep the members without that protocol natively grouped.
     """
 
     @pytest.mark.parametrize("bridge_only_first", [False, True])
@@ -676,20 +673,21 @@ class TestSessionBoundNativeGrouping:
             "protocol, which Bedroom does not support" in caplog.text
         )
 
-    def test_device_side_parent_keeps_its_hybrid_group(self) -> None:
-        """A parent with device-side native grouping keeps its members natively grouped."""
+    def test_device_side_parent_keeps_only_members_without_the_protocol_native(self) -> None:
+        """A parent with device-side native grouping keeps the members without the protocol."""
         controller, mass, _ = _controller()
-        group = _SessionBoundGroup(mass, MockProtocol)
+        group = _SessionBoundGroup(mass, MockProtocol, with_orphan=True)
+        assert group.orphan is not None
 
         protocol_members, native_members, _, protocol_domain = _grouping(
             controller,
             group.leader,
-            [group.member.player_id, group.bridge_only.player_id],
+            [group.member.player_id, group.orphan.player_id, group.bridge_only.player_id],
             group_protocol=None,
         )
 
-        assert native_members == ["speaker_member"]
-        assert protocol_members == ["bridge_only"]
+        assert native_members == ["speaker_orphan"]
+        assert protocol_members == ["bridge_only", "bridge_member"]
         assert protocol_domain == "sendspin"
 
 
@@ -1058,6 +1056,60 @@ class TestProtocolSwitchingDuringPlayback:
         ]
         assert group.leader.active_output_protocol == "bridge_leader"
         controller.cmd_resume.assert_not_awaited()
+
+    async def test_member_passed_again_follows_the_leader_onto_airplay(self) -> None:
+        """
+        A native member passed again with an AirPlay-only speaker joins it over AirPlay.
+
+        The member is grouped already, so only the AirPlay-only speaker is admitted. The member
+        rides the leader's own stream, so it moves onto AirPlay in the same call and leaves the
+        native group, rather than staying behind with nothing to play.
+        """
+        controller, mass, _ = _controller()
+        heos = MockProvider("heos", instance_id="heos_instance", mass=mass)
+        airplay = MockProvider("airplay", instance_id="airplay_instance", mass=mass)
+        soundbar, soundbar_heos = attach_mock(
+            heos,
+            "heos_soundbar",
+            "Soundbar",
+            identifiers=MAC_1,
+            protocol_class=_SessionBoundProtocol,
+        )
+        soundbar_heos._attr_supported_features |= {
+            PlayerFeature.SET_MEMBERS,
+            PlayerFeature.PLAY_MEDIA,
+        }
+        soundbar_heos._attr_can_group_with = {"heos_bedroom"}
+        soundbar_heos._attr_group_members = ["heos_soundbar", "heos_bedroom"]
+        soundbar_heos._attr_playback_state = PlaybackState.PLAYING
+        bedroom, bedroom_heos = attach_mock(heos, "heos_bedroom", "Bedroom", identifiers=MAC_2)
+        bedroom_heos._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
+        soundbar_airplay = _attach_audio(
+            airplay, "airplay_soundbar", soundbar, "Soundbar (AirPlay)", MAC_1
+        )
+        soundbar_airplay._attr_can_group_with = {"airplay_bedroom", "airplay_homepod"}
+        _attach_audio(airplay, "airplay_bedroom", bedroom, "Bedroom (AirPlay)", MAC_2)
+        homepod, homepod_airplay = attach_mock(
+            airplay, "airplay_homepod", "HomePod", identifiers=MAC_3
+        )
+        homepod_airplay._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
+        _refresh(controller)
+        soundbar.set_active_output_protocol("native")
+        assert bedroom.state.synced_to == soundbar.player_id
+        airplay_set_members = AsyncMock(wraps=soundbar_airplay.set_members)
+        soundbar_airplay.set_members = airplay_set_members  # type: ignore[method-assign]
+        heos_set_members = AsyncMock(wraps=soundbar_heos.set_members)
+        soundbar_heos.set_members = heos_set_members  # type: ignore[method-assign]
+        controller.cmd_resume = AsyncMock()  # type: ignore[method-assign]
+
+        await controller._handle_set_members(soundbar, [bedroom.player_id, homepod.player_id])
+
+        airplay_set_members.assert_awaited_once_with(
+            player_ids_to_add=["airplay_homepod", "airplay_bedroom"], player_ids_to_remove=None
+        )
+        heos_set_members.assert_awaited_once_with(player_ids_to_remove=["heos_bedroom"])
+        assert soundbar.active_output_protocol == "airplay_soundbar"
+        controller.cmd_resume.assert_awaited_once_with(soundbar.player_id)
 
     @staticmethod
     def _build_protocol_group(mass: MagicMock) -> dict[str, Any]:
@@ -1566,7 +1618,6 @@ class TestPreferNativeGrouping:
         assert parent.own_protocol is not None
         parent.own_protocol._attr_can_group_with = set()  # does not accept the cross-backend child
         # the parent groups natively: its own protocol says so, as the selector was told
-        assert parent.own_protocol is not None
         parent.own_protocol._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
         _protocol_members, native_members, _, _ = _grouping(controller, parent, [child.player_id])
 

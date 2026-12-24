@@ -83,8 +83,10 @@ async def test_unload_provider_waits_for_running_sync(
     await mass_minimal.tasks.setup(await mass_minimal.config.get_core_config("tasks"))
     mass_minimal.tasks.initialized.set()
     mass_minimal.music = MusicController(mass_minimal)
-    # discovery is not set up on the minimal instance and plays no part in this test
+    # discovery and the webserver are not set up on the minimal instance and play no part in
+    # this test
     monkeypatch.setattr(mass_minimal.discovery, "on_provider_unload", MagicMock())
+    monkeypatch.setattr(mass_minimal, "webserver", MagicMock(), raising=False)
 
     sync_started = asyncio.Event()
     sync_finished = False
@@ -176,6 +178,8 @@ async def test_unload_of_a_player_provider_detaches_its_protocols(
     bedroom_id = scenario.single_player(bedroom).player_id
     office_id = scenario.single_player(office).player_id
     await scenario.play(bedroom_id)
+    bedroom_queue_id = scenario.mass.player_queues.queue_id_for(bedroom_id)
+    assert await scenario.saved_queue(bedroom_queue_id)
     await scenario.disable(office_id)
     detached = _record_detach(kitchen, kitchen_audio, bedroom, office)
 
@@ -198,7 +202,7 @@ async def test_unload_of_a_player_provider_detaches_its_protocols(
         assert stored_protocols == ["ap_kitchen"]
         assert scenario.player(bedroom_id) is None
         # the queue of a player that is gone for good goes with it
-        assert await scenario.saved_queue(bedroom_id) is None
+        assert await scenario.saved_queue(bedroom_queue_id) is None
     else:
         assert stored_players == sorted([kitchen_id, bedroom_id, office_id])
         assert stored_protocols == sorted(
@@ -207,7 +211,7 @@ async def test_unload_of_a_player_provider_detaches_its_protocols(
         bedroom_state = scenario.player(bedroom_id)
         assert bedroom_state is not None
         assert not bedroom_state.available
-        assert await scenario.saved_queue(bedroom_id)
+        assert await scenario.saved_queue(bedroom_queue_id)
 
 
 class _TeardownProvider(PlayerProvider):
@@ -339,8 +343,10 @@ async def _setup_bare_player_provider(
     mass.music = MagicMock(unschedule_provider_sync=AsyncMock())
     # no queues exist in these tests, so get() must report a miss rather than a mock
     mass.player_queues = MagicMock(on_player_register=AsyncMock(), get=MagicMock(return_value=None))
-    # discovery is not set up on the minimal instance and plays no part in these tests
+    # discovery and the webserver are not set up on the minimal instance and play no part in
+    # these tests
     monkeypatch.setattr(mass.discovery, "on_provider_unload", MagicMock())
+    monkeypatch.setattr(mass, "webserver", MagicMock(), raising=False)
     # an attach reads the player's cached power state, so the cache has to work here
     # for it to run all the way to the point where the protocol enters the registry
     await mass.cache.setup(await mass.config.get_core_config("cache"))
@@ -454,6 +460,7 @@ async def test_unload_cancels_pending_post_load(
     monkeypatch.setattr(mass_minimal, "music", music, raising=False)
     monkeypatch.setattr(mass_minimal, "_update_available_providers_cache", AsyncMock())
     monkeypatch.setattr(mass_minimal.discovery, "on_provider_unload", MagicMock())
+    monkeypatch.setattr(mass_minimal, "webserver", MagicMock(), raising=False)
 
     gate = asyncio.Event()
     resumed = False

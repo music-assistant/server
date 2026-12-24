@@ -24,7 +24,9 @@ from .base import _PlayerControllerBase
 class SleepTimerMixin(_PlayerControllerBase):
     """Mixin class providing the sleep timer for PlayerController."""
 
-    @api_command("players/sleep_timer/get", required_scope=Scope.PLAYERS_READ)
+    @api_command(
+        "players/sleep_timer/get", required_scope=Scope.PLAYERS_READ, allow_impersonation=True
+    )
     def get_sleep_timer(self, player_id: str) -> float | None:
         """
         Return the active sleep timer expiry timestamp for the player.
@@ -36,7 +38,9 @@ class SleepTimerMixin(_PlayerControllerBase):
         player = self._get_sleep_timer_player(player_id)
         return player.sleep_timer_expires_at
 
-    @api_command("players/sleep_timer/set", required_scope=Scope.PLAYERS_CONTROL)
+    @api_command(
+        "players/sleep_timer/set", required_scope=Scope.PLAYERS_CONTROL, allow_impersonation=True
+    )
     def set_sleep_timer(
         self,
         player_id: str,
@@ -59,7 +63,9 @@ class SleepTimerMixin(_PlayerControllerBase):
         if mode in (SleepTimerMode.END_OF_ITEM, SleepTimerMode.END_OF_CHAPTER):
             # the queue stops itself at that point, shows it on the player and raises when
             # nothing with an end plays
-            expires_at = self.mass.player_queues.set_sleep_timer_target(player.player_id, mode)
+            expires_at = self.mass.player_queues.set_sleep_timer_target(
+                self.mass.player_queues.queue_id_for(player.player_id), mode
+            )
             self.mass.cancel_timer(self._sleep_timer_task_id(player.player_id))
             return expires_at
         if mode != SleepTimerMode.DURATION:
@@ -74,7 +80,9 @@ class SleepTimerMixin(_PlayerControllerBase):
         except OverflowError:
             msg = "Sleep timer duration is too large to schedule"
             raise InvalidDataError(msg) from None
-        self.mass.player_queues.drop_sleep_timer_target(player.player_id)
+        self.mass.player_queues.drop_sleep_timer_target(
+            self.mass.player_queues.queue_id_for(player.player_id)
+        )
         player.set_sleep_timer(SleepTimerMode.DURATION, expires_at)
         self._signal_sleep_timer_updated(player, expires_at)
         self.mass.call_later(
@@ -85,7 +93,9 @@ class SleepTimerMixin(_PlayerControllerBase):
         )
         return expires_at
 
-    @api_command("players/sleep_timer/clear", required_scope=Scope.PLAYERS_CONTROL)
+    @api_command(
+        "players/sleep_timer/clear", required_scope=Scope.PLAYERS_CONTROL, allow_impersonation=True
+    )
     def clear_sleep_timer(self, player_id: str) -> None:
         """
         Clear the active sleep timer for the player.
@@ -141,7 +151,9 @@ class SleepTimerMixin(_PlayerControllerBase):
         :param player: Player to clear the timer for.
         """
         self.mass.cancel_timer(self._sleep_timer_task_id(player.player_id))
-        self.mass.player_queues.drop_sleep_timer_target(player.player_id)
+        self.mass.player_queues.drop_sleep_timer_target(
+            self.mass.player_queues.queue_id_for(player.player_id)
+        )
         self.reset_sleep_timer(player)
 
     async def _handle_sleep_timer_expired(self, player_id: str) -> None:
@@ -184,7 +196,7 @@ class SleepTimerMixin(_PlayerControllerBase):
         """
         Return the player that holds the sleep timer of the given player.
 
-        That is the owner of its playback (see _resolve_playback_owner).
+        That is the owner of its playback (see get_playback_owner).
 
         :param player_id: The player the sleep timer command names.
         :raises InsufficientPermissions: if the current user may not use the player or that owner.

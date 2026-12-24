@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from aiosendspin.models.types import PairMethod
-from aiosendspin.noise.trust_store import TrustedUnpairedClient
+from aiosendspin.noise.trust_store import UnpairedApproval
 
 from music_assistant.providers.sendspin.constants import (
     CONF_ACTION_SOURCE_INPUT_DISABLE,
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 def _guest_combo(*, input_approved: bool) -> _FakeProvider:
     api = _FakeApi([_desc(PairMethod.DYNAMIC_PAIRING_CODE)], unpaired_access=True)
     api.negotiated_role_ids = ["player@v1", "source@v1"]
-    trusted = TrustedUnpairedClient(
+    trusted = UnpairedApproval(
         client_id="client-1", approved_roles=frozenset({"source"} if input_approved else ())
     )
     return _FakeProvider(api, trusted=trusted)

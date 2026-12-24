@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import AlbumType, ExternalID, LinkType, MediaType, ProviderFeature
-from music_assistant_models.errors import InvalidDataError, RateLimited
+from music_assistant_models.errors import InvalidDataError, RateLimited, RetriesExhausted
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -25,6 +25,7 @@ from music_assistant.constants import VARIOUS_ARTISTS_MBID
 from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant.providers.musicbrainz.constants import (
+    DISCOGRAPHY_RELEASE_MAX_PAGES,
     RELEASE_BROWSE_MAX_PAGES,
     SUPPORTED_FEATURES,
 )
@@ -33,15 +34,22 @@ from music_assistant.providers.musicbrainz.models import (
     MusicBrainzBarcodeRelease,
     MusicBrainzRecording,
     MusicBrainzRelation,
+    MusicBrainzRelease,
     MusicBrainzReleaseGroup,
+    MusicBrainzReleaseLinks,
 )
 from music_assistant.providers.musicbrainz.provider import (
     MusicbrainzProvider,
+    TrackToMatch,
     _edition_rank,
     _length_matches,
+    pair_release_tracks,
     relation_urls,
 )
 from tests.common import use_real_create_task
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -64,6 +72,7 @@ def _provider(
     """
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
 
     async def _answer(endpoint: str, **_kwargs: Any) -> Any:
         return release_group_response if endpoint == "release-group" else response
@@ -74,6 +83,13 @@ def _provider(
     api_client.get_url_data = AsyncMock(side_effect=partial(_url_lookup_via, get_data))
     provider._api_client = api_client
     return provider, get_data
+
+
+def _mass_without_proxy() -> MagicMock:
+    """Return a MusicAssistant mock whose provider proxy is switched off, as it is by default."""
+    mass = MagicMock()
+    mass.provider_proxy.active = False
+    return mass
 
 
 def _recordings(*first_release_dates: str | None) -> dict[str, Any]:
@@ -948,6 +964,7 @@ def _routed_provider(routes: dict[str, Any]) -> tuple[MusicbrainzProvider, Async
     """
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
     provider.logger = MagicMock()
 
     async def _answer(endpoint: str, **kwargs: Any) -> Any:
@@ -1014,6 +1031,7 @@ def _edition(
     date: str | None = "2016-05-06",
     spotify_id: str | None = None,
     credit: dict[str, Any] | None = None,
+    release_group: str = "rg-in-rainbows",
 ) -> dict[str, Any]:
     """Return one release as a barcode search or release group browse lists it."""
     edition: dict[str, Any] = {
@@ -1023,7 +1041,7 @@ def _edition(
         "date": date,
         "country": country,
         "barcode": BARCODE,
-        "release-group": {"id": "rg-in-rainbows", "title": "In Rainbows", "primary-type": "Album"},
+        "release-group": {"id": release_group, "title": "In Rainbows", "primary-type": "Album"},
         "artist-credit": [credit or _radiohead_credit()],
         "media": [
             {"format": media_format, "track-count": count, "position": position}
@@ -1532,12 +1550,12 @@ async def test_resolve_release_by_barcode_prefers_the_official_worldwide_digital
 
 
 async def test_resolve_release_by_barcode_rejects_another_album_and_stops_after_two() -> None:
-    """A release that is not the album by title or artist is skipped; two are fetched at most."""
+    """On a barcode shared by albums, one not the album by title or artist is skipped."""
     candidates = {
         "count": 3,
         "releases": [
-            _edition("rel-1", title="OK Computer"),
-            _edition("rel-2", credit=_credit("Muse", "artist-muse")),
+            _edition("rel-1", title="OK Computer", release_group="rg-ok-computer"),
+            _edition("rel-2", credit=_credit("Muse", "artist-muse"), release_group="rg-muse"),
             _edition("rel-3"),
         ],
     }
@@ -1552,6 +1570,47 @@ async def test_resolve_release_by_barcode_rejects_another_album_and_stops_after_
         }
     )
     album = _album_item(external_ids={(ExternalID.BARCODE, BARCODE)})
+
+    assert await provider.resolve_release(album) is None
+    assert _requested(get_data) == ["release?query", "release/rel-1", "release/rel-2"]
+
+
+async def test_resolve_release_by_barcode_of_one_album_needs_title_or_any_artist() -> None:
+    """A barcode whose releases are one album is taken when any credited artist is the album's."""
+    artist_credit = [_radiohead_credit(), _credit("Nigel Godrich", "artist-godrich")]
+    candidates = {"count": 2, "releases": [_edition("rel-1"), _edition("rel-2", country="GB")]}
+    provider, get_data = _routed_provider(
+        {
+            "release?query": candidates,
+            "release/rel-1": _release_lookup("rel-1", **{"artist-credit": artist_credit}),
+        }
+    )
+    album = _album_item(
+        name="Radiohead: In Rainbows",
+        artist="Nigel Godrich",
+        external_ids={(ExternalID.BARCODE, BARCODE)},
+    )
+
+    release = await provider.resolve_release(album)
+
+    assert release is not None
+    assert release.id == "rel-1"
+    assert _requested(get_data) == ["release?query", "release/rel-1"]
+
+
+async def test_resolve_release_by_barcode_of_one_album_rejects_another_title_and_artist() -> None:
+    """A barcode whose releases are one album is still refused when neither title nor artist fit."""
+    candidates = {"count": 2, "releases": [_edition("rel-1"), _edition("rel-2", country="GB")]}
+    provider, get_data = _routed_provider(
+        {
+            "release?query": candidates,
+            "release/rel-1": _release_lookup("rel-1"),
+            "release/rel-2": _release_lookup("rel-2"),
+        }
+    )
+    album = _album_item(
+        name="OK Computer", artist="Muse", external_ids={(ExternalID.BARCODE, BARCODE)}
+    )
 
     assert await provider.resolve_release(album) is None
     assert _requested(get_data) == ["release?query", "release/rel-1", "release/rel-2"]
@@ -1759,6 +1818,556 @@ async def test_resolve_release_by_name_needs_an_artist() -> None:
     provider, get_data = _routed_provider({})
 
     assert await provider.resolve_release(_album_item(artist=None), library_track_count=10) is None
+    get_data.assert_not_awaited()
+
+
+# resolve_release_by_tracks
+
+IN_RAINBOWS_TRACKS = (
+    ("15 Step", 237000),
+    ("Bodysnatchers", 242000),
+    ("Nude", 255000),
+    ("Weird Fishes/Arpeggi", 318000),
+)
+REPEATED_TITLE_TRACKS = (("Intro", 60000), ("Song", 200000), ("Intro", 90000))
+OTHER_VERSION_TRACKS = (("Nude", 255000), ("15 Step", 237000), ("Nude (Acoustic)", 257000))
+
+
+def _tracklist_media(*media: Sequence[tuple[str, int | None]]) -> list[dict[str, Any]]:
+    """Return the media of a release lookup, one per given list of (title, length in ms)."""
+    return [
+        {
+            "position": disc,
+            "format": "Digital Media",
+            "track-count": len(tracks),
+            "track-offset": 0,
+            "tracks": [
+                {
+                    "id": f"track-{disc}-{position}",
+                    "number": str(position),
+                    "position": position,
+                    "title": title,
+                    "length": length,
+                }
+                for position, (title, length) in enumerate(tracks, start=1)
+            ],
+        }
+        for disc, tracks in enumerate(media, start=1)
+    ]
+
+
+def _tracklist_lookup(
+    release_id: str,
+    release_group_id: str = "rg-in-rainbows",
+    tracks: Sequence[tuple[str, int | None]] = IN_RAINBOWS_TRACKS,
+) -> dict[str, Any]:
+    """Return a release lookup of a release with a single medium of the given tracks."""
+    return _release_lookup(
+        release_id,
+        media=_tracklist_media(tracks),
+        **{"release-group": {"id": release_group_id, "title": "In Rainbows"}},
+    )
+
+
+def _tracklist_hit(release_id: str, release_group_id: str = "rg-in-rainbows", **kwargs: Any) -> Any:
+    """Return a release search hit of four tracks in the given release group."""
+    hit = _edition(release_id, track_counts=(4,), **kwargs)
+    hit["release-group"] = {"id": release_group_id, "title": "In Rainbows"}
+    return hit
+
+
+def _in_rainbows_files() -> list[TrackToMatch]:
+    """Return the tracks of In Rainbows as tagged files carry them, out of order."""
+    return [
+        TrackToMatch("Nude", 255, 1, 3),
+        TrackToMatch("15 Step", 237, 1, 1),
+        TrackToMatch("Weird Fishes/Arpeggi", 318, 1, 4),
+        TrackToMatch("Bodysnatchers", 242, 1, 2),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("media", "tracks", "expected"),
+    [
+        pytest.param(
+            [IN_RAINBOWS_TRACKS],
+            [
+                TrackToMatch("Nude", 262, 1, 3),
+                TrackToMatch("15 Step", 237, 1, 1),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, 1, 4),
+                TrackToMatch("Bodysnatcher", 242, 1, 2),
+            ],
+            [(1, 3), (1, 1), (1, 4), (1, 2)],
+            id="full match",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS],
+            [
+                TrackToMatch("Videotape", 255, 1, 3),
+                TrackToMatch("15 Step", 237, 1, 1),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, 1, 4),
+                TrackToMatch("Bodysnatchers", 242, 1, 2),
+            ],
+            None,
+            id="one title off",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS],
+            [*_in_rainbows_files(), TrackToMatch("Videotape")],
+            None,
+            id="one file too many",
+        ),
+        pytest.param([IN_RAINBOWS_TRACKS], _in_rainbows_files()[:3], None, id="one file too few"),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS],
+            [
+                TrackToMatch("15 Step", 237, 1, 2),
+                TrackToMatch("Bodysnatchers", 242, 1, 1),
+                TrackToMatch("Nude", 255, 1, 3),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, 1, 4),
+            ],
+            None,
+            id="another track order",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS],
+            [
+                TrackToMatch("Nude", 255 + 9, 1, 3),
+                TrackToMatch("15 Step", 237, 1, 1),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, 1, 4),
+                TrackToMatch("Bodysnatchers", 242, 1, 2),
+            ],
+            None,
+            id="a length beyond the tolerance",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS],
+            [
+                TrackToMatch("Weird Fishes/Arpeggi"),
+                TrackToMatch("Nude"),
+                TrackToMatch("15 Step"),
+                TrackToMatch("Bodysnatchers"),
+            ],
+            [(1, 4), (1, 3), (1, 1), (1, 2)],
+            id="no lengths or numbers, titles decide",
+        ),
+        pytest.param(
+            [REPEATED_TITLE_TRACKS],
+            [
+                TrackToMatch("Intro", track_number=3),
+                TrackToMatch("Song", track_number=2),
+                TrackToMatch("Intro", track_number=1),
+            ],
+            [(1, 3), (1, 2), (1, 1)],
+            id="repeated titles told apart by number",
+        ),
+        pytest.param(
+            [REPEATED_TITLE_TRACKS],
+            [TrackToMatch("Intro", 90), TrackToMatch("Intro", 60), TrackToMatch("Song", 200)],
+            [(1, 3), (1, 1), (1, 2)],
+            id="repeated titles told apart by length",
+        ),
+        pytest.param(
+            [REPEATED_TITLE_TRACKS],
+            [TrackToMatch("Intro"), TrackToMatch("Song"), TrackToMatch("Intro")],
+            None,
+            id="repeated titles stay ambiguous",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS[:2], IN_RAINBOWS_TRACKS[2:]],
+            [
+                TrackToMatch("Nude", 255, 2, 1),
+                TrackToMatch("15 Step", 237, 1, 1),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, 2, 2),
+                TrackToMatch("Bodysnatchers", 242, 1, 2),
+            ],
+            [(2, 1), (1, 1), (2, 2), (1, 2)],
+            id="two discs with disc numbers",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS[:2], IN_RAINBOWS_TRACKS[2:]],
+            [
+                TrackToMatch("Nude", 255, 1, 1),
+                TrackToMatch("15 Step", 237, 2, 1),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, 2, 2),
+                TrackToMatch("Bodysnatchers", 242, 1, 2),
+            ],
+            None,
+            id="two discs with other disc numbers",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS[:2], IN_RAINBOWS_TRACKS[2:]],
+            [
+                TrackToMatch("Nude", 255, track_number=1),
+                TrackToMatch("15 Step", 237, track_number=1),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, track_number=2),
+                TrackToMatch("Bodysnatchers", 242, track_number=2),
+            ],
+            [(2, 1), (1, 1), (2, 2), (1, 2)],
+            id="two discs without disc numbers",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS[:2], IN_RAINBOWS_TRACKS[2:]],
+            [
+                TrackToMatch("Nude", 255, track_number=3),
+                TrackToMatch("15 Step", 237, track_number=1),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, track_number=4),
+                TrackToMatch("Bodysnatchers", 242, track_number=2),
+            ],
+            [(2, 1), (1, 1), (2, 2), (1, 2)],
+            id="two discs numbered on from the first to the last",
+        ),
+        pytest.param(
+            [IN_RAINBOWS_TRACKS],
+            [
+                TrackToMatch("Nude", 255, 0, 0),
+                TrackToMatch("15 Step", 237, 0, 0),
+                TrackToMatch("Weird Fishes/Arpeggi", 318, 0, 0),
+                TrackToMatch("Bodysnatchers", 242, 0, 0),
+            ],
+            [(1, 3), (1, 1), (1, 4), (1, 2)],
+            id="a number 0 is no number",
+        ),
+        pytest.param(
+            [OTHER_VERSION_TRACKS],
+            [
+                TrackToMatch("Nude (Acoustic)", 256),
+                TrackToMatch("Nude", 256),
+                TrackToMatch("15 Step"),
+            ],
+            [(1, 3), (1, 1), (1, 2)],
+            id="another version of a track on the release",
+        ),
+        pytest.param(
+            [OTHER_VERSION_TRACKS[1:]],
+            [TrackToMatch("Nude"), TrackToMatch("15 Step")],
+            [(1, 2), (1, 1)],
+            id="a title without the version the release names",
+        ),
+    ],
+)
+def test_pair_release_tracks(
+    media: list[Sequence[tuple[str, int | None]]],
+    tracks: list[TrackToMatch],
+    expected: list[tuple[int, int]] | None,
+) -> None:
+    """A release is the tracks only when each of them pairs with one release track."""
+    release = MusicBrainzRelease.from_raw(_release_lookup("rel-1", media=_tracklist_media(*media)))
+
+    paired = pair_release_tracks(release, tracks)
+
+    if expected is None:
+        assert paired is None
+    else:
+        assert paired is not None
+        assert [(pair.medium_position, pair.track.position) for pair in paired] == expected
+
+
+async def test_resolve_release_by_tracks_verifies_the_track_list() -> None:
+    """A single hit whose track list is the tracks identifies its edition, for two requests."""
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {"count": 1, "releases": [_tracklist_hit("rel-1")]},
+            "release/rel-1": _tracklist_lookup("rel-1"),
+        }
+    )
+
+    match = await provider.resolve_release_by_tracks(
+        "In Rainbows", "Radiohead", _in_rainbows_files()
+    )
+
+    assert match is not None
+    assert match.release.id == "rel-1"
+    assert [pair.track.title for pair in match.tracks] == [
+        "Nude",
+        "15 Step",
+        "Weird Fishes/Arpeggi",
+        "Bodysnatchers",
+    ]
+    assert match.edition_certain
+    assert _requested(get_data) == ["release?query", "release/rel-1"]
+    assert get_data.await_args_list[0].kwargs["query"] == (
+        'release:"In Rainbows" AND tracks:4 AND artist:"Radiohead"'
+    )
+
+
+def test_a_release_track_has_its_own_artist_credit() -> None:
+    """A track of a release lookup reads its credit, with the join phrase after each name."""
+    media = _tracklist_media(IN_RAINBOWS_TRACKS[:2])
+    media[0]["tracks"][0]["artist-credit"] = [
+        {**_credit("Brian Eno", "artist-eno"), "joinphrase": "—"},
+        _credit("David Byrne", "artist-byrne"),
+    ]
+
+    release = MusicBrainzRelease.from_raw(_release_lookup("rel-1", media=media))
+
+    credited, uncredited = release.media[0].tracks
+    assert [(credit.name, credit.joinphrase) for credit in credited.artist_credit] == [
+        ("Brian Eno", "—"),
+        ("David Byrne", ""),
+    ]
+    assert uncredited.artist_credit == []
+
+
+async def test_resolve_release_by_tracks_rejects_another_track_list() -> None:
+    """The only album by the name is not taken when its track list is other tracks."""
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {"count": 1, "releases": [_tracklist_hit("rel-1")]},
+            "release/rel-1": _tracklist_lookup(
+                "rel-1", tracks=(*IN_RAINBOWS_TRACKS[:3], ("Videotape", 279000))
+            ),
+        }
+    )
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
+    assert _requested(get_data) == ["release?query", "release/rel-1"]
+
+
+async def test_resolve_release_by_tracks_abstains_on_a_truncated_search() -> None:
+    """A truncated search may hide another album by the name, so nothing is looked up."""
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {"count": 101, "releases": [_tracklist_hit("rel-1")]},
+            "release/rel-1": _tracklist_lookup("rel-1"),
+        }
+    )
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
+    assert _requested(get_data) == ["release?query"]
+
+
+async def test_resolve_release_by_tracks_lets_the_track_list_pick_an_album() -> None:
+    """Of two albums by the same name, the one whose track list is the tracks is taken."""
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {
+                "count": 2,
+                "releases": [_tracklist_hit("rel-a", "rg-a"), _tracklist_hit("rel-b", "rg-b")],
+            },
+            "release/rel-a": _tracklist_lookup(
+                "rel-a", "rg-a", tracks=(*IN_RAINBOWS_TRACKS[:3], ("Videotape", 279000))
+            ),
+            "release/rel-b": _tracklist_lookup("rel-b", "rg-b"),
+        }
+    )
+
+    match = await provider.resolve_release_by_tracks(
+        "In Rainbows", "Radiohead", _in_rainbows_files()
+    )
+
+    assert match is not None
+    assert match.release.id == "rel-b"
+    assert match.edition_certain
+    assert _requested(get_data) == ["release?query", "release/rel-a", "release/rel-b"]
+
+
+async def test_resolve_release_by_tracks_abstains_when_two_albums_fit() -> None:
+    """Two albums by the same name with the same track list cannot be told apart."""
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {
+                "count": 2,
+                "releases": [_tracklist_hit("rel-a", "rg-a"), _tracklist_hit("rel-b", "rg-b")],
+            },
+            "release/rel-a": _tracklist_lookup("rel-a", "rg-a"),
+            "release/rel-b": _tracklist_lookup("rel-b", "rg-b"),
+        }
+    )
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
+    assert _requested(get_data) == ["release?query", "release/rel-a", "release/rel-b"]
+
+
+async def test_resolve_release_by_tracks_takes_the_likeliest_of_fitting_editions() -> None:
+    """Of several fitting editions of one album the likeliest is taken, as not certain."""
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {
+                "count": 2,
+                "releases": [
+                    _tracklist_hit("rel-cd", media_format="CD", country="GB"),
+                    _tracklist_hit("rel-xw"),
+                ],
+            },
+            "release/rel-cd": _tracklist_lookup("rel-cd"),
+            "release/rel-xw": _tracklist_lookup("rel-xw"),
+        }
+    )
+
+    match = await provider.resolve_release_by_tracks(
+        "In Rainbows", "Radiohead", _in_rainbows_files()
+    )
+
+    assert match is not None
+    assert match.release.id == "rel-xw"
+    assert not match.edition_certain
+    assert _requested(get_data) == ["release?query", "release/rel-xw", "release/rel-cd"]
+
+
+async def test_resolve_release_by_tracks_stops_when_the_edition_stays_uncertain() -> None:
+    """With more editions than are looked up no edition is certain, so the first fit is enough."""
+    hits = [
+        _tracklist_hit("rel-0"),
+        *(_tracklist_hit(f"rel-{i}", country="GB") for i in (1, 2, 3, 4)),
+    ]
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {"count": 5, "releases": hits},
+            **{f"release/rel-{i}": _tracklist_lookup(f"rel-{i}") for i in range(5)},
+        }
+    )
+
+    match = await provider.resolve_release_by_tracks(
+        "In Rainbows", "Radiohead", _in_rainbows_files()
+    )
+
+    assert match is not None
+    assert match.release.id == "rel-0"
+    assert not match.edition_certain
+    assert _requested(get_data) == ["release?query", "release/rel-0"]
+
+
+async def test_resolve_release_by_tracks_checks_four_editions_at_most() -> None:
+    """An edition beyond the four that are looked up is never compared."""
+    hits = [
+        _tracklist_hit("rel-0"),
+        *(_tracklist_hit(f"rel-{i}", country="GB") for i in (1, 2, 3, 4)),
+    ]
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {"count": 5, "releases": hits},
+            **{
+                f"release/rel-{i}": _tracklist_lookup(f"rel-{i}", tracks=IN_RAINBOWS_TRACKS[::-1])
+                for i in (0, 1, 2, 3)
+            },
+            "release/rel-4": _tracklist_lookup("rel-4"),
+        }
+    )
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
+    assert _requested(get_data) == [
+        "release?query",
+        "release/rel-0",
+        "release/rel-1",
+        "release/rel-2",
+        "release/rel-3",
+    ]
+
+
+async def test_resolve_release_by_tracks_abstains_on_more_albums_than_it_checks() -> None:
+    """More albums by the name than lookups allowed leaves one unchecked, so none is taken."""
+    hits = [_tracklist_hit(f"rel-{i}", f"rg-{i}") for i in range(5)]
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {"count": 5, "releases": hits},
+            **{f"release/rel-{i}": _tracklist_lookup(f"rel-{i}", f"rg-{i}") for i in range(5)},
+        }
+    )
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
+    assert _requested(get_data) == ["release?query"]
+
+
+async def test_resolve_release_by_tracks_abstains_on_an_unreadable_edition() -> None:
+    """An edition that cannot be looked up may fit as well, so none is taken."""
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {
+                "count": 2,
+                "releases": [_tracklist_hit("rel-a", "rg-a"), _tracklist_hit("rel-b", "rg-b")],
+            },
+            "release/rel-a": _tracklist_lookup("rel-a", "rg-a"),
+        }
+    )
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
+    assert _requested(get_data) == ["release?query", "release/rel-a", "release/rel-b"]
+
+
+async def test_resolve_release_by_tracks_without_an_artist() -> None:
+    """Without an artist the search leaves it out and a hit by any artist is checked."""
+    hit = _tracklist_hit("rel-1", credit=_credit("Various Artists", VARIOUS_ARTISTS_MBID))
+    provider, get_data = _routed_provider(
+        {
+            "release?query": {"count": 1, "releases": [hit]},
+            "release/rel-1": _tracklist_lookup("rel-1"),
+        }
+    )
+
+    match = await provider.resolve_release_by_tracks("In Rainbows", None, _in_rainbows_files())
+
+    assert match is not None
+    assert match.release.id == "rel-1"
+    assert _requested(get_data) == ["release?query", "release/rel-1"]
+    assert get_data.await_args_list[0].kwargs["query"] == 'release:"In Rainbows" AND tracks:4'
+
+
+async def test_resolve_release_by_tracks_skips_hits_of_another_title_artist_or_size() -> None:
+    """A hit with another title, primary artist or track count is not looked up."""
+    hits = [
+        _tracklist_hit("rel-1", title="OK Computer"),
+        _tracklist_hit("rel-2", credit=_credit("Muse", "artist-muse")),
+        _edition("rel-3", track_counts=(10,)),
+    ]
+    provider, get_data = _routed_provider({"release?query": {"count": 3, "releases": hits}})
+
+    assert (
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+        is None
+    )
+    assert _requested(get_data) == ["release?query"]
+
+
+async def test_resolve_release_by_tracks_escapes_lucene_specials() -> None:
+    """Lucene operators in the names are escaped in the search."""
+    provider, get_data = _routed_provider({})
+
+    assert (
+        await provider.resolve_release_by_tracks(
+            "Hail to the Thief?", "AC/DC", [TrackToMatch("2 + 2 = 5")]
+        )
+        is None
+    )
+    assert get_data.await_args_list[0].kwargs["query"] == (
+        'release:"Hail to the Thief\\?" AND tracks:1 AND artist:"AC\\/DC"'
+    )
+
+
+async def test_resolve_release_by_tracks_raises_when_musicbrainz_cannot_be_asked() -> None:
+    """A failed request raises, so a caller can tell it apart from no match."""
+    provider, get_data = _routed_provider({})
+    get_data.side_effect = RetriesExhausted("Retries exhausted")
+
+    with pytest.raises(RetriesExhausted):
+        await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", _in_rainbows_files())
+    assert _requested(get_data) == ["release?query"]
+
+
+async def test_resolve_release_by_tracks_needs_a_name_and_tracks() -> None:
+    """Without an album name or tracks nothing is searched."""
+    provider, get_data = _routed_provider({})
+
+    assert await provider.resolve_release_by_tracks("", "Radiohead", _in_rainbows_files()) is None
+    assert await provider.resolve_release_by_tracks("In Rainbows", "Radiohead", []) is None
     get_data.assert_not_awaited()
 
 
@@ -2091,6 +2700,59 @@ async def test_identify_artist_tells_a_name_search_apart() -> None:
     assert (searched.artist.id, searched.by_name) == (RADIOHEAD_MBID, True)
 
 
+def _linked_artist_provider(artist_lookup: dict[str, Any]) -> MusicbrainzProvider:
+    """Return a provider whose Spotify artist link MusicBrainz relates to the given artist."""
+    provider, _ = _routed_provider(
+        {
+            SPOTIFY_ARTIST_URL: _url_lookup("artist", artist_lookup["id"]),
+            f"artist/{artist_lookup['id']}": artist_lookup,
+        }
+    )
+    return provider
+
+
+async def test_identify_artist_logs_when_a_link_names_another_artist() -> None:
+    """A link MusicBrainz relates to an artist of another name is still used, and logged."""
+    provider = _linked_artist_provider(_artist_lookup("faces-mbid", "Faces"))
+    artist = _artist_item(
+        "Georgia Satellites", mappings={_mapping("spotify", "4Z8W4fKeB5YxbusRsdQVPb")}
+    )
+
+    identified = await provider.identify_artist(artist, [], [])
+
+    assert identified is not None
+    assert identified.artist.id == "faces-mbid"
+    provider.logger.info.assert_called_once()  # type: ignore[attr-defined]
+    args = provider.logger.info.call_args.args  # type: ignore[attr-defined]
+    assert {SPOTIFY_ARTIST_URL, "Faces", "Georgia Satellites"} <= set(args)
+
+
+@pytest.mark.parametrize(
+    ("mb_name", "aliases", "name"),
+    [
+        ("The Georgia Satellites", [], "Georgia Satellites"),
+        ("Georgia Satellites", [], "The Georgia Satellites"),
+        ("Beyoncé", [], "Beyonce"),
+        ("宇多田ヒカル", ["Hikaru Utada"], "Hikaru Utada"),
+    ],
+)
+async def test_identify_artist_accepts_a_link_by_another_form_of_the_name(
+    mb_name: str, aliases: list[str], name: str
+) -> None:
+    """A leading 'The', accents or a name MusicBrainz knows as an alias are not logged."""
+    artist_lookup = _artist_lookup("artist-mbid", mb_name)
+    artist_lookup["aliases"] = [
+        {"name": alias, "sort-name": alias, "type": "Artist name"} for alias in aliases
+    ]
+    provider = _linked_artist_provider(artist_lookup)
+    artist = _artist_item(name, mappings={_mapping("spotify", "4Z8W4fKeB5YxbusRsdQVPb")})
+
+    identified = await provider.identify_artist(artist, [], [])
+
+    assert identified is not None
+    provider.logger.info.assert_not_called()  # type: ignore[attr-defined]
+
+
 def test_reverse_lookup_urls_take_one_canonical_url_per_provider_first() -> None:
     """A provider's first mapping is looked up canonically; its other mappings come after."""
     artist = _artist_item(
@@ -2228,8 +2890,9 @@ async def test_resolve_artist_spends_a_bounded_number_of_requests_per_leg() -> N
         f"isrc/{ISRC}",
         f"isrc/{ISRC}",
         f"isrc/{ISRC}",
-        # the name search tries a strict and a loose query per track
-        *["recording?query"] * 6,
+        "recording?query",
+        "recording?query",
+        "recording?query",
     ]
 
 
@@ -2422,6 +3085,7 @@ def _browsing_provider(pages: dict[str, Any]) -> tuple[MusicbrainzProvider, Magi
     """Return a MusicbrainzProvider and its mock API client, answering a browse per offset."""
     with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
         provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
     provider.logger = MagicMock()
 
     async def _answer(_endpoint: str, **kwargs: Any) -> Any:
@@ -2449,8 +3113,24 @@ async def test_browse_release_groups_pages_through_a_discography() -> None:
     assert [
         (*request.args, request.kwargs) for request in api_client.get_browse_data.await_args_list
     ] == [
-        ("release-group", {"artist": RADIOHEAD_MBID, "limit": "100", "offset": "0"}),
-        ("release-group", {"artist": RADIOHEAD_MBID, "limit": "100", "offset": "100"}),
+        (
+            "release-group",
+            {
+                "artist": RADIOHEAD_MBID,
+                "limit": "100",
+                "offset": "0",
+                "release-group-status": "website-default",
+            },
+        ),
+        (
+            "release-group",
+            {
+                "artist": RADIOHEAD_MBID,
+                "limit": "100",
+                "offset": "100",
+                "release-group-status": "website-default",
+            },
+        ),
     ]
     api_client.get_data.assert_not_awaited()
 
@@ -2472,7 +3152,7 @@ async def test_browse_release_groups_stops_at_the_page_cap() -> None:
 
 
 async def test_browse_release_groups_keeps_albums_eps_and_singles_only() -> None:
-    """Broadcasts and untyped groups are left out, while secondary types are kept."""
+    """Broadcasts and untyped groups are left out, while the mapped secondary types are kept."""
     listing = [
         _release_group("rg-album"),
         _release_group("rg-live", secondary_types=["Live"]),
@@ -2488,6 +3168,29 @@ async def test_browse_release_groups_keeps_albums_eps_and_singles_only() -> None
 
     assert [group.id for group in groups] == ["rg-album", "rg-live", "rg-ep", "rg-single"]
     assert MusicbrainzProvider.album_type_from_release_group(groups[1]) == AlbumType.LIVE
+
+
+async def test_browse_release_groups_leaves_out_unmapped_secondary_types() -> None:
+    """A group with any secondary type that is not an album type of its own is left out."""
+    listing = [
+        _release_group("rg-compilation", secondary_types=["Compilation"]),
+        _release_group("rg-soundtrack", secondary_types=["Soundtrack"]),
+        _release_group("rg-live-compilation", secondary_types=["Compilation", "Live"]),
+        _release_group("rg-remix", primary_type="Single", secondary_types=["Remix"]),
+        _release_group("rg-dj-mix", secondary_types=["Compilation", "DJ-mix"]),
+        _release_group("rg-live-demo", secondary_types=["Live", "Demo"]),
+        _release_group("rg-mixtape", secondary_types=["Mixtape/Street"]),
+        _release_group("rg-interview", secondary_types=["Interview"]),
+    ]
+    provider, _ = _browsing_provider({"0": _browse_page(listing, 0, len(listing))})
+
+    groups = await provider.browse_release_groups_by_artist(RADIOHEAD_MBID)
+
+    assert [group.id for group in groups] == [
+        "rg-compilation",
+        "rg-soundtrack",
+        "rg-live-compilation",
+    ]
 
 
 async def test_browse_release_groups_sorts_newest_first_with_undated_last() -> None:
@@ -2532,6 +3235,207 @@ async def test_browse_release_groups_is_empty_for_an_unknown_artist() -> None:
 
 
 # ---------------------------------------------------------------------------
+# browse_release_links_by_artist
+# ---------------------------------------------------------------------------
+
+
+def _release_page(releases: list[dict[str, Any]], offset: int, count: int) -> dict[str, Any]:
+    """Return one page of an artist's release browse."""
+    return {"release-count": count, "release-offset": offset, "releases": releases}
+
+
+def _release_links_provider(
+    pages: dict[str, Any], answer: Callable[..., Awaitable[Any]] | None = None
+) -> tuple[MusicbrainzProvider, MagicMock]:
+    """
+    Return a MusicbrainzProvider whose release browse answers each page by its offset.
+
+    Its own cache misses, so every browse is built from the pages.
+
+    :param pages: The answer per offset.
+    :param answer: Answers a page request instead of the pages, if given.
+    """
+    with patch.object(MusicbrainzProvider, "__init__", lambda *_a, **_kw: None):
+        provider = MusicbrainzProvider.__new__(MusicbrainzProvider)
+    provider.mass = _mass_without_proxy()
+    provider.mass.cache.get_with_freshness = AsyncMock(return_value=(None, False, False))
+    provider.mass.cache.set = AsyncMock()
+    use_real_create_task(provider.mass)
+    provider.config = MagicMock(instance_id="musicbrainz")
+    provider.manifest = MagicMock(domain="musicbrainz")
+    provider.logger = MagicMock()
+
+    async def _answer(_endpoint: str, **kwargs: Any) -> Any:
+        return pages.get(kwargs["offset"])
+
+    api_client = MagicMock()
+    api_client.get_data = AsyncMock(return_value=None)
+    api_client.get_browse_data = AsyncMock(return_value=None)
+    api_client.fetch_data = AsyncMock(side_effect=answer or _answer)
+    provider._api_client = api_client
+    return provider, api_client
+
+
+async def test_browse_release_links_by_artist_keeps_the_releases_linked_to_a_music_service() -> (
+    None
+):
+    """An artist's official releases are browsed, and those with album links are kept."""
+    first_page = [
+        _edition("rel-spotify", spotify_id="7eyQXxuf2nGj9d2367Gi5f", media_format="CD"),
+        _edition("rel-unlinked"),
+        {
+            **_edition("rel-mixed", country="GB", date="2007-12-03"),
+            "relations": [
+                _url_relation("https://www.discogs.com/release/1157205", type_="discogs"),
+                _url_relation(QOBUZ_ALBUM_URL),
+                _url_relation(SPOTIFY_TRACK_URL),
+                _url_relation("https://tidal.com/album/79280548", ended=True),
+            ],
+        },
+    ]
+    second_page = [_edition("rel-later", spotify_id="1HrMmB5useeZ0F5lHrMvl0")]
+    provider, api_client = _release_links_provider(
+        {"0": _release_page(first_page, 0, 101), "100": _release_page(second_page, 100, 101)}
+    )
+
+    releases = await provider.browse_release_links_by_artist(RADIOHEAD_MBID)
+
+    assert releases == [
+        MusicBrainzReleaseLinks(
+            id="rel-spotify",
+            release_group_id="rg-in-rainbows",
+            digital=False,
+            country="XW",
+            date="2016-05-06",
+            urls=["https://open.spotify.com/album/7eyQXxuf2nGj9d2367Gi5f"],
+        ),
+        MusicBrainzReleaseLinks(
+            id="rel-mixed",
+            release_group_id="rg-in-rainbows",
+            digital=True,
+            country="GB",
+            date="2007-12-03",
+            urls=[QOBUZ_ALBUM_URL],
+        ),
+        MusicBrainzReleaseLinks(
+            id="rel-later",
+            release_group_id="rg-in-rainbows",
+            digital=True,
+            country="XW",
+            date="2016-05-06",
+            urls=["https://open.spotify.com/album/1HrMmB5useeZ0F5lHrMvl0"],
+        ),
+    ]
+    assert [
+        (*request.args, request.kwargs) for request in api_client.fetch_data.await_args_list
+    ] == [
+        (
+            "release",
+            {
+                "artist": RADIOHEAD_MBID,
+                "status": "official",
+                "inc": "url-rels+media+release-groups",
+                "limit": "100",
+                "offset": offset,
+            },
+        )
+        for offset in ("0", "100")
+    ]
+    # the pages are not cached, only what is derived from them
+    api_client.get_browse_data.assert_not_awaited()
+    api_client.get_data.assert_not_awaited()
+
+
+async def test_browse_release_links_by_artist_caches_the_links_for_a_week() -> None:
+    """The cache holds the derived links of the artist, kept for seven days."""
+    listing = [_edition("rel-1", spotify_id="7eyQXxuf2nGj9d2367Gi5f"), _edition("rel-2")]
+    provider, _ = _release_links_provider({"0": _release_page(listing, 0, len(listing))})
+
+    releases = await provider.browse_release_links_by_artist(RADIOHEAD_MBID)
+    await asyncio.sleep(0)
+
+    (stored,) = [call.kwargs for call in cast("AsyncMock", provider.mass.cache.set).await_args_list]
+    assert stored["key"] == f"browse_release_links_by_artist.{RADIOHEAD_MBID}"
+    assert stored["expiration"] == 86400 * 7
+    assert stored["data"] == releases
+    assert [release.id for release in releases] == ["rel-1"]
+
+
+async def test_browse_release_links_by_artist_requests_the_later_pages_together() -> None:
+    """Once the first page gives the count, the other pages are requested side by side."""
+    requested: list[str] = []
+    all_requested = asyncio.Event()
+
+    async def _answer(_endpoint: str, **kwargs: Any) -> Any:
+        offset = kwargs["offset"]
+        requested.append(offset)
+        if offset != "0":
+            if len(requested) == 4:
+                all_requested.set()
+            # a page answers only once every page was asked for
+            await all_requested.wait()
+        return _release_page([_edition(f"rel-{offset}")], int(offset), 400)
+
+    provider, _ = _release_links_provider({}, answer=_answer)
+
+    await asyncio.wait_for(provider.browse_release_links_by_artist(RADIOHEAD_MBID), timeout=5)
+
+    assert requested[0] == "0"
+    assert sorted(requested[1:]) == ["100", "200", "300"]
+
+
+async def test_browse_release_links_by_artist_browses_the_latest_additions_past_the_cap() -> None:
+    """Of a much released artist, the first page and the most recently added ones are browsed."""
+    pages = {
+        str(offset): _release_page(
+            [
+                _edition(f"rel-{offset + index}", spotify_id="7eyQXxuf2nGj9d2367Gi5f")
+                for index in range(min(100, 1950 - offset))
+            ],
+            offset,
+            1950,
+        )
+        for offset in range(0, 2000, 100)
+    }
+    provider, api_client = _release_links_provider(pages)
+
+    releases = await provider.browse_release_links_by_artist(RADIOHEAD_MBID)
+
+    assert [request.kwargs["offset"] for request in api_client.fetch_data.await_args_list] == [
+        "0",
+        *(str(offset) for offset in range(1100, 2000, 100)),
+    ]
+    assert api_client.fetch_data.await_count == DISCOGRAPHY_RELEASE_MAX_PAGES
+    assert [release.id for release in releases] == [
+        *(f"rel-{index}" for index in range(100)),
+        *(f"rel-{index}" for index in range(1100, 1950)),
+    ]
+
+
+async def test_browse_release_links_by_artist_skips_a_malformed_release() -> None:
+    """One release that cannot be parsed does not sink the others."""
+    spotify_id = "7eyQXxuf2nGj9d2367Gi5f"
+    listing = [
+        _edition("rel-1", spotify_id=spotify_id),
+        {"id": "rel-without-group"},
+        _edition("rel-2", spotify_id=spotify_id),
+    ]
+    provider, _ = _release_links_provider({"0": _release_page(listing, 0, len(listing))})
+
+    releases = await provider.browse_release_links_by_artist(RADIOHEAD_MBID)
+
+    assert [release.id for release in releases] == ["rel-1", "rel-2"]
+
+
+async def test_browse_release_links_by_artist_is_empty_for_an_unknown_artist() -> None:
+    """An unknown artist, or one without official releases, has none."""
+    for response in (None, {"release-count": 0, "releases": []}):
+        provider, api_client = _release_links_provider({"0": response})
+        assert await provider.browse_release_links_by_artist("unknown") == []
+        assert api_client.fetch_data.await_count == 1
+
+
+# ---------------------------------------------------------------------------
 # api client
 # ---------------------------------------------------------------------------
 
@@ -2562,6 +3466,20 @@ def _api_client(payload: Any) -> tuple[MusicBrainzAPIClient, MagicMock]:
     mass.http_session.get = MagicMock(return_value=_RequestContext(response))
     use_real_create_task(mass)
     return MusicBrainzAPIClient(mass), mass
+
+
+async def test_api_client_fetches_through_the_throttler_without_caching() -> None:
+    """The uncached fetch asks the mirror through the throttler and leaves the cache alone."""
+    client, mass = _api_client({"releases": []})
+
+    with patch.object(client.throttler, "acquire", wraps=client.throttler.acquire) as acquire:
+        fetched = await client.fetch_data("release", artist=RADIOHEAD_MBID, offset="0")
+    await asyncio.sleep(0)
+
+    assert fetched == {"releases": []}
+    assert acquire.call_count == 1
+    mass.cache.get_with_freshness.assert_not_awaited()
+    mass.cache.set.assert_not_awaited()
 
 
 async def test_api_client_caches_a_browse_for_a_week_and_a_lookup_for_a_month() -> None:

@@ -32,6 +32,7 @@ from music_assistant_models.queue_item import QueueItemOrigin
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 
 def test_directly_enqueued_track_is_user_initiated() -> None:
@@ -50,7 +51,7 @@ def test_directly_enqueued_track_is_user_initiated() -> None:
     # the user explicitly played a single track and (separately) an album
     data = cast("PlayerQueueData", Mock(enqueued_media_items=[explicit_track, album]))
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     # the directly-enqueued track was explicitly chosen
     assert tracker._is_user_initiated_play(data, explicit_track) is True
     # a track that only played as part of the enqueued album was not
@@ -58,8 +59,8 @@ def test_directly_enqueued_track_is_user_initiated() -> None:
 
 
 async def test_mark_album_played_is_user_initiated() -> None:
-    """Crediting an album play records it as a user-initiated play."""
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    """Crediting an album play records it as a user-initiated play of the track's user."""
+    tracker = bare_queue_controller()
     tracker.logger = Mock()
     mark = AsyncMock()
     tracker.mass = Mock()
@@ -74,11 +75,12 @@ async def test_mark_album_played_is_user_initiated() -> None:
         album_type=AlbumType.ALBUM,
     )
     track = Track(item_id="t1", provider="library", name="T", provider_mappings=set())
-    data = cast("PlayerQueueData", Mock(userid="u1", queue=Mock(queue_id="q1")))
+    data = cast("PlayerQueueData", Mock(userid="owner", queue=Mock(queue_id="q1")))
 
-    await tracker._mark_album_played(album, track, data)
+    await tracker._mark_album_played(album, track, data, "u1")
 
     assert mark.call_args.kwargs["user_initiated"] is True
+    assert mark.call_args.kwargs["userid"] == "u1"
 
 
 def _resolver() -> tuple[MediaResolver, Mock]:
@@ -193,7 +195,7 @@ async def test_enqueued_item_mapping_counts_as_user_initiated() -> None:
             ProviderMapping(item_id="t1", provider_domain="library", provider_instance="library")
         },
     )
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = Mock()
     ctrl.mass.music.get_item_by_uri = AsyncMock(return_value=track)
@@ -241,7 +243,7 @@ def test_track_picked_from_a_provider_listing_is_user_initiated() -> None:
     library_track = Track(item_id="12", provider="library", name="T", provider_mappings={mapping})
     data = cast("PlayerQueueData", Mock(enqueued_media_items=[provider_track]))
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     assert tracker._is_user_initiated_play(data, library_track) is True
 
 
@@ -257,7 +259,7 @@ def test_library_ids_are_not_matched_across_media_types() -> None:
     track = Track(item_id="7", provider="library", name="T", provider_mappings=set())
     data = cast("PlayerQueueData", Mock(enqueued_media_items=[album]))
 
-    tracker = PlayerQueuesController.__new__(PlayerQueuesController)
+    tracker = bare_queue_controller()
     assert tracker._is_user_initiated_play(data, track) is False
 
 
@@ -265,7 +267,7 @@ def _play_media_controller(
     media_item: MediaItemType, default_option: str
 ) -> PlayerQueuesController:
     """Build a bare controller whose play_media resolves its enqueue option from the config."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = Mock()
     ctrl.mass.music.get_item_by_uri = AsyncMock(return_value=media_item)
@@ -419,7 +421,8 @@ async def test_configured_add_default_feeds_a_dynamic_queue() -> None:
         is_dynamic=True,
     )
     ctrl = _play_media_controller(track, QueueOption.ADD.value)
-    ctrl._enter_dynamic_mode = AsyncMock()  # type: ignore[method-assign]
+    blend = AsyncMock()
+    ctrl._blend_into_tail = blend  # type: ignore[method-assign]
     queue_data = ctrl._queue_data["q1"]
     queue_data.source_items = [dynamic_playlist]
     queue_data.queue.is_dynamic = True
@@ -429,6 +432,7 @@ async def test_configured_add_default_feeds_a_dynamic_queue() -> None:
 
     await ctrl._handle_play_media("q1", track)
 
-    # expanding it into the queue would only have the pool rebuild discard those tracks again
+    # the pool mixes its tracks in as the source's share, so it is not expanded into the queue too
     cast("AsyncMock", ctrl._media_resolver._resolve_media_items).assert_not_called()
+    blend.assert_awaited_once_with("q1", [track])
     assert track in queue_data.source_items

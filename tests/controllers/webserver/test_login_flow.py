@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -117,55 +117,58 @@ def test_starts_beyond_the_limit_are_refused_until_some_expire() -> None:
 
 
 @pytest.mark.parametrize(
-    ("connect_ip", "peer_ip", "session_id", "expected"),
+    ("dialed_from", "connected_from", "session_id", "expected"),
     [
-        ("127.0.0.1", "127.0.0.1", "live", AuthTransport.REMOTE),
-        ("::1", "::1", "live", AuthTransport.REMOTE),
-        ("0:0:0:0:0:0:0:1", "::1", "live", AuthTransport.REMOTE),
-        ("192.168.1.10", "192.168.1.10", "live", AuthTransport.REMOTE),
-        ("192.168.1.10", "127.0.0.1", "live", AuthTransport.DIRECT),
-        ("127.0.0.1", "192.168.1.20", "live", AuthTransport.DIRECT),
-        ("127.0.0.1", "127.0.0.1", "gone", AuthTransport.DIRECT),
-        ("127.0.0.1", "127.0.0.1", None, AuthTransport.DIRECT),
+        (("127.0.0.1", 50001), ("127.0.0.1", 50001), "live", AuthTransport.REMOTE),
+        (("::1", 50001, 0, 0), ("::1", 50001, 0, 0), "live", AuthTransport.REMOTE),
+        (("192.168.1.10", 50001), ("192.168.1.10", 50001), "live", AuthTransport.REMOTE),
+        (("127.0.0.1", 50001), ("127.0.0.1", 50002), "live", AuthTransport.DIRECT),
+        (("127.0.0.1", 50001), ("192.168.1.20", 50001), "live", AuthTransport.DIRECT),
+        (None, ("127.0.0.1", 50001), "live", AuthTransport.DIRECT),
+        (("127.0.0.1", 50001), ("127.0.0.1", 50001), "gone", AuthTransport.DIRECT),
+        (("127.0.0.1", 50001), ("127.0.0.1", 50001), None, AuthTransport.DIRECT),
     ],
     ids=[
         "loopback",
         "ipv6_loopback",
-        "ipv6_loopback_written_out",
         "bind_ip",
-        "loopback_while_bound_to_an_ip",
+        "other_connection_from_the_gateway_address",
         "other_peer",
+        "gateway_connection_not_open",
         "spoofed_session",
         "no_session",
     ],
 )
 async def test_remote_access_is_detected_from_the_gateway_connection(
     webserver: WebserverController,
-    connect_ip: str,
-    peer_ip: str,
+    dialed_from: tuple[Any, ...] | None,
+    connected_from: tuple[Any, ...],
     session_id: str | None,
     expected: AuthTransport,
 ) -> None:
     """
-    A connection is remote only when the gateway opened it, for a session it knows.
+    A connection is remote only when it is the one the gateway opened for a session it knows.
 
-    :param connect_ip: The address the gateway connects to the local websocket on.
-    :param peer_ip: The address the connection came from.
+    :param dialed_from: The socket address the gateway dialed its connection for the session
+        from, or None when it has not opened one.
+    :param connected_from: The socket address the connection came from.
     :param session_id: The WebRTC session id the connection claims, if any.
     :param expected: The expected transport.
     """
-    host = f"[{connect_ip}]" if ":" in connect_ip else connect_ip
-    webserver.remote_access.gateway = MagicMock(
-        local_ws_url=f"ws://{host}:8095/ws", sessions={"live": MagicMock()}
-    )
-    client = _ws_client(webserver, peer_ip, session_id)
+    local_ws = None
+    if dialed_from is not None:
+        local_ws = MagicMock()
+        local_ws.get_extra_info.side_effect = {"sockname": dialed_from}.get
+    webserver.remote_access.gateway = MagicMock(sessions={"live": MagicMock(local_ws=local_ws)})
+    client = _ws_client(webserver, connected_from, session_id)
 
     assert client.auth_transport is expected
+    assert client.webrtc_session_id == (session_id if expected is AuthTransport.REMOTE else None)
 
 
 async def test_no_remote_access_without_a_gateway(webserver: WebserverController) -> None:
     """Without a running gateway no connection is remote."""
-    client = _ws_client(webserver, "127.0.0.1", "live")
+    client = _ws_client(webserver, ("127.0.0.1", 50001), "live")
 
     assert client.auth_transport is AuthTransport.DIRECT
 
@@ -173,23 +176,23 @@ async def test_no_remote_access_without_a_gateway(webserver: WebserverController
 async def test_an_ingress_connection_is_ingress(webserver: WebserverController) -> None:
     """A connection from the ingress proxy is an ingress connection."""
     with patch.object(websocket_client, "is_request_from_ingress_proxy", return_value=True):
-        client = _ws_client(webserver, "172.30.32.2", None)
+        client = _ws_client(webserver, ("172.30.32.2", 50001), None)
 
     assert client.auth_transport is AuthTransport.INGRESS
 
 
 def _ws_client(
-    webserver: WebserverController, peer_ip: str, session_id: str | None
+    webserver: WebserverController, connected_from: tuple[Any, ...], session_id: str | None
 ) -> WebsocketClientHandler:
     """
     Return a websocket connection from the given address, claiming the given session.
 
     :param webserver: The webserver the connection is made to.
-    :param peer_ip: The address the connection came from.
+    :param connected_from: The socket address the connection came from.
     :param session_id: The WebRTC session id the connection claims, if any.
     """
     transport = MagicMock()
-    transport.get_extra_info.side_effect = {"peername": (peer_ip, 54321)}.get
+    transport.get_extra_info.side_effect = {"peername": connected_from}.get
     path = f"/ws?webrtc_session_id={session_id}" if session_id else "/ws"
     request = make_mocked_request("GET", path, app=web.Application(), transport=transport)
     return WebsocketClientHandler(webserver, request)

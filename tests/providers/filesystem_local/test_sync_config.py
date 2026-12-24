@@ -55,6 +55,7 @@ def _create_provider(
     provider._sync_tracks = sync_tracks
     provider._sync_playlists = sync_playlists
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.mass = MagicMock()
     provider.logger = MagicMock()
 
@@ -353,3 +354,24 @@ class TestClassifyScanItemSkipsUnimportedFiles:
         provider = _create_provider(content_type="podcasts")
         items, _ = _classify(provider, "Podcast/episode01.mp3")
         assert [item.relative_path for item, _ in items] == ["Podcast/episode01.mp3"]
+
+
+@pytest.mark.parametrize(
+    ("reread_all_files", "queued", "present"),
+    [
+        (True, [("Artist/Album/track.mp3", "1")], set()),
+        (False, [], {"Artist/Album/track.mp3"}),
+    ],
+)
+def test_unchanged_track_is_only_queued_when_reading_all_files_again(
+    reread_all_files: bool, queued: list[tuple[str, str]], present: set[str]
+) -> None:
+    """A track that did not change is read again, with its stored checksum, only on request."""
+    provider = _create_provider(content_type="music")
+    provider._reread_all_files = reread_all_files
+    path = "Artist/Album/track.mp3"
+
+    items, cur_filenames = _classify(provider, path, file_checksums={path: "1"})
+
+    assert [(item.relative_path, prev) for item, prev in items] == queued
+    assert cur_filenames == present
