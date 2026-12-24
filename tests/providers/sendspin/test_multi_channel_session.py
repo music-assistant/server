@@ -38,6 +38,7 @@ from tests.providers.sendspin.test_per_track_playback import (
     _media,
     _next_item_in,
     _player,
+    _real_sleep,
     _session,
     _TailHoldingFFMpeg,
 )
@@ -247,6 +248,42 @@ async def test_a_stereo_source_is_pulled_in_stereo_also_with_a_layout_member(
     assert rig.pulled_channels == [2]
     assert rig.sent() == rig.source("item-1", 2)
     assert all(chunk.pulled is None for chunk in rig.history)
+
+
+async def test_a_member_that_joins_while_a_change_of_format_plays_out_counts_for_the_next_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next item is opened for the members there are once the queued audio played out."""
+    layouts: dict[str, int | None] = {LEADER_ID: None}
+    rig = _LayoutSession(monkeypatch, {"item-1": 2, "item-2": 6}, layouts)
+    session = rig.session
+    # the second item plays at another rate, so the session lets its queued audio play out
+    monkeypatch.setattr(session, "_later_item_sample_rate", AsyncMock(return_value=96000))
+    monkeypatch.setattr(session, "_start_join_catchup", AsyncMock())
+    rig.push_stream.hold_commits_after = 1
+    due_when_opened: list[bool] = []
+    source = rig.player.mass.streams.get_stream.side_effect
+
+    def _source(media: Any, pcm_format: AudioFormat, *args: object) -> AsyncIterator[bytes]:
+        if media is rig.media[1]:
+            due_when_opened.append(session._restart_due())
+        return cast("AsyncIterator[bytes]", source(media, pcm_format, *args))
+
+    rig.player.mass.streams.get_stream.side_effect = _source
+    playing = asyncio.create_task(rig.play())
+    async with asyncio.timeout(20):
+        while not session._producer_eof_sent:
+            await _real_sleep(0)
+
+        layouts[MEMBER_ID] = 6
+        rig.player.api.group.clients.append(SimpleNamespace(client_id=MEMBER_ID))
+        await session.sync_members({MEMBER_ID})
+        rig.push_stream.commits_released.set()
+        await playing
+
+    assert rig.pulled_channels == [2, 6]
+    # so the stream has nothing to start again for
+    assert due_when_opened == [False]
 
 
 async def test_the_audio_of_the_start_queue_keeps_its_layout(

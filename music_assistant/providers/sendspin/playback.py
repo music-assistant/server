@@ -1652,6 +1652,8 @@ class SendspinPlaybackSession:
             self._producer_eof_sent = True
             await self._write_eof_to_member_pipelines()
             await _commit_queued_chunks()
+            # with the members there are now: one that joined during the wait counts
+            pull_channels = self._item_pull_channels(item_media)
             async with self._state_lock:
                 self._pcm_format = pcm_format
                 self._sendspin_pcm_format = sendspin_pcm_format
