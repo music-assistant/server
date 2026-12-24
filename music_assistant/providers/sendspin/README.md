@@ -439,10 +439,11 @@ exists.
 ## Players with a 5.1 or 7.1 layout
 
 A client is streamed in 5.1 or 7.1 when its output channels setting asks for that layout and
-it lists a format with six or eight channels in the codec it is streamed in
-(`SendspinPlayer.layout_channel_count()`). Those formats are among its playable formats. The
-format of such a client is always set by the server, so a format the client asks for itself
-never replaces the layout its audio is made in.
+it lists a format with six or eight channels: in a codec of the playback quality stored for
+it when the client offers one, else in any codec (`SendspinPlayer.layout_channel_count()`).
+Those formats are among its playable formats. The format of such a client is always set by
+the server, and a format the client asks for itself has no say in its layout, so it never
+replaces the layout its audio is made in.
 
 - **What a session pulls.** The stereo audio stays the audio of the session: its format, the
   main channel, the history and the announcements are the ones a group without a layout has.
@@ -463,18 +464,30 @@ never replaces the layout its audio is made in.
   is catching up, the audio an announcement may replace and the warm-up of a filter stop at
   it. So a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade: the streams
   controller mixes two items only when both are pulled in the same channel count.
-- **A member whose layout changes while it plays** (another output channels setting, or a
-  playback quality whose codec it lists no such format in) gets its format with the first
-  audio made for it: the commit loop gives it another pipeline in another channel, sets the
-  format and has the pipelines take the queued audio again
-  (`SendspinPlaybackSession.move_member()`).
+- **A stream keeps the layout of each member until its next start.** The layout a member is
+  streamed in is the one the server gave its client at the start of the stream or when it
+  joined (`SendspinPlayer.streamed_layout`); the session pulls, converts and sends by it. A
+  member that is sent audio keeps its pipeline, its channel and its format when its layout
+  changes (another output channels setting, a playback quality whose codec it lists no such
+  format in, other formats after a reconnect): the new layout and format come with the
+  start that follows, which the session asks for. A change that keeps the layout, such as
+  another codec or sample rate, is set at once, as for a member without a layout.
+- **A live input** is one source, so it is pulled as an item of its channels is, also where a
+  queue plays as a continuous stream: a 5.1 or 7.1 input in its layout while a member has
+  one. It is opened once, and no member that joins starts it again.
 - **An announcement** is mixed into the stereo audio and, on a 5.1 or 7.1 item, also into the
   pulled audio: the clip on the front pair, the music ducked on every channel.
 - **When a stream starts again.** A member with a layout that joins plays at once, whatever
-  plays. A second later the stream starts again only when the item that is heard, or one
-  opened behind it, was pulled in fewer channels than it would be now: a 5.1 item that plays
-  as its stereo mix. Nothing starts again when the last member with a layout leaves: the
-  others play the stereo mix already, and the next item is pulled in stereo.
+  plays. A second after a join in a group with a layout, or after the layout of a member that
+  plays changed, the session looks whether its stream has to start again
+  (`SendspinPlaybackSession.check_restart_later()`), and starts it at the position it has,
+  behind a command that runs. That is when a member is sent audio in another layout than it
+  has by then, or when the item that is heard, or one opened behind it, was pulled in fewer
+  channels than it would be now: a 5.1 item that plays as its stereo mix. A playback that
+  was replaced meanwhile is left alone: the players controller starts a queue again itself
+  for a saved output channels setting, and that start has the new layout. Nothing starts
+  again when the last member with a layout leaves: the others play the stereo mix already,
+  and the next item is pulled in stereo.
 
 Limits that are accepted:
 
@@ -490,6 +503,11 @@ Limits that are accepted:
 - A member that joins hears what was sent ahead of an item pulled in another layout than the
   session pulls now as that audio converted by the core: a stereo stretch on its front pair
   whatever its "Stereo sources" setting, a 5.1 or 7.1 stretch as its stereo mix.
+- A member with a layout that joins once all audio of the last item of a queue was sent, in
+  the seconds that are left of it, hears nothing until the next start: a join is finished
+  with the next chunk the session sends. A member with DSP has the same.
+- A member with a layout that joins a live input that was opened in stereo plays it in
+  stereo, placed by its "Stereo sources" setting, until the input starts again.
 
 ## Multi-channel players
 
