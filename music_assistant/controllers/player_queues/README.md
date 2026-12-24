@@ -487,6 +487,11 @@ enqueue path — it is triggered by the Streams Controller near the end of the s
 once a realtime source delivered all of its audio, via a callback into the queue controller, and
 always targets the item after the streamed one.
 
+Loading the next item marks each item that fails as unavailable and tries the one after it;
+looking up the next item passes over unavailable items. Both stop `_NEXT_ITEM_LOOKAHEAD` items after
+the current one, so the handover finds the item the load settled on. A handover that finds no
+playable item after the current one hands nothing over and logs why.
+
 A player that can replace the next item it was handed (`replaces_enqueued_media` in the players
 controller) keeps it replaceable until `NEXT_ITEM_REPLACE_MARGIN` seconds before it plays, unless
 a fade already goes into it or the queue plays a flow stream: until then an edit of the queue can
