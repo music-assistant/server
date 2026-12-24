@@ -119,7 +119,12 @@ from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, Ste
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
 from . import announce
-from .bridge_manager import bridge_returns_to_group, evaluate_bridge_of, hand_static_delay_over
+from .bridge_manager import (
+    bridge_returns_to_group,
+    evaluate_bridge_of,
+    evaluate_bridges_of_player,
+    hand_static_delay_over,
+)
 from .bridge_role import BridgePlayerRole
 from .constants import (
     BRIDGE_PREFIX,
@@ -2401,6 +2406,14 @@ class SendspinPlayer(SendspinBasePlayer):
             # none declared can also be a newer connection that has not declared them yet
             if not self.control_features_pinned and role.state_supported_commands:
                 self._sync_control_features(role.state_supported_commands)
+        record = self.mass.config.get_protocol_record(self.protocol_id) or {}
+        if self.session_only and (listed_on := record.get("player_id")) not in (
+            None,
+            player.player_id,
+        ):
+            # connected as a player of its own, it is no output of the player that lists it:
+            # a bridge of that player may take its place
+            self.mass.create_task(evaluate_bridges_of_player(self.mass, listed_on))
 
     async def on_detach(self) -> None:
         """End the playback session of the protocol when it is detached from its player."""
