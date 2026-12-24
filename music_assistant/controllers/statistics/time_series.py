@@ -178,8 +178,9 @@ class TimeSeriesMixin(_StatisticsBase):
         without a known length are omitted, and genre grouping only covers library tracks with
         a genre. Audiobook, podcast, author and narrator time is the measured wall-clock
         playback through Music Assistant (an episode counts for its podcast); author and
-        narrator time only counts audiobooks in the library. All but genre results carry the
-        item in `item`, so same-named ones stay separate; genre results have no `item`.
+        narrator time only counts library audiobooks whose authors and narrators are artists in
+        the library, not those with plain names. All but genre results carry the item in `item`,
+        so same-named ones stay separate; genre results have no `item`.
 
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
         :param group_by: Group by 'artist', 'genre', 'audiobook', 'podcast', 'author' or
