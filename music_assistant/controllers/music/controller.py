@@ -3619,8 +3619,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if ProviderFeature.SEARCH not in prov.supported_features:
             return SearchResults()
 
-        # create safe search string
-        search_query = search_query.replace("/", " ").replace("'", "")
+        # create safe search string, the same for every casing and spacing of a term,
+        # so these share one cache entry (here and on the provider proxy)
+        search_query = " ".join(search_query.replace("/", " ").replace("'", "").split())
+        if not search_query:
+            return SearchResults()
+        # a term with the Turkish capital I with a dot keeps its case: str.lower() turns
+        # that letter into an i with a combining dot, which a provider searches differently
+        if "\u0130" not in search_query:
+            search_query = search_query.lower()
         # use the per-provider cache so repeated and overlapping searches
         # do not hit the provider again
         cache_key = f"{search_query}-{'-'.join(sorted([mt.value for mt in media_types]))}-{limit}"

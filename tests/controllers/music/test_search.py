@@ -494,6 +494,54 @@ async def test_search_provider_cache_hit_avoids_provider_call() -> None:
     prov.search.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("typed", "asked"),
+    [
+        ("queen", "queen"),
+        ("Queen", "queen"),
+        ("QUEEN", "queen"),
+        (" Bohemian  Rhapsody ", "bohemian rhapsody"),
+        ("AC/DC", "ac dc"),
+        ("İstanbul  Trip", "İstanbul Trip"),
+    ],
+)
+async def test_provider_is_asked_for_one_spelling_of_a_term(typed: str, asked: str) -> None:
+    """A provider is asked for a term in one spelling, however it was typed."""
+    prov = _make_search_provider("prov_a")
+    controller = _make_controller([prov])
+
+    await controller._search_provider(typed, "prov_a", [MediaType.TRACK])
+
+    assert prov.search.await_args.args[0] == asked
+
+
+@pytest.mark.parametrize("typed", ["/", "''", " / ' "])
+async def test_provider_is_not_asked_for_a_term_without_text(typed: str) -> None:
+    """A term that holds nothing to search for gives no results and no provider search."""
+    prov = _make_search_provider("prov_a")
+    controller = _make_controller([prov])
+
+    result = await controller._search_provider(typed, "prov_a", [MediaType.TRACK])
+
+    assert result == SearchResults()
+    prov.search.assert_not_awaited()
+
+
+async def test_spellings_of_a_term_share_one_cache_entry() -> None:
+    """A term typed in another casing or spacing reads and writes the same cache entry."""
+    prov = _make_search_provider("prov_a")
+    controller = _make_controller([prov])
+
+    await controller._search_provider("Daft  Punk", "prov_a", [MediaType.TRACK])
+    await controller._search_provider("daft punk", "prov_a", [MediaType.TRACK])
+
+    cache_get = cast("AsyncMock", controller.mass.cache.get)
+    read_keys = {call.kwargs["key"] for call in cache_get.await_args_list}
+    written_keys = {call.kwargs["key"] for call in _cache_writes(controller, "prov_a")}
+    assert len(read_keys) == 1
+    assert written_keys == read_keys
+
+
 async def test_empty_search_query_skips_all_providers() -> None:
     """An empty or whitespace-only query returns empty results without querying providers."""
     prov = _make_search_provider("prov_a")
