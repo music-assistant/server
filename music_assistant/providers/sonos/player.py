@@ -3510,8 +3510,9 @@ class SonosPlayer(PlayerProtocol):
             held.enter_context(queues.changing_hands(queue_id, target_queue_id))
             try:
                 try:
-                    # a command on either player runs before the move or after it, on the queue
-                    # its player holds by then
+                    # a command on either player waits, and then runs as one asked for after
+                    # the move: on the queue its player holds by then, so what is asked of the
+                    # speaker that left does not reach the group it left
                     async with asyncio.timeout(deadline - time.monotonic()):
                         await held.enter_async_context(
                             self.mass.players.get_playback_locks(player.player_id, target.player_id)
