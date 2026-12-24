@@ -52,6 +52,7 @@ every scenario test once and that every test it names exists.
 - [A group that switches its members on](#a-group-that-switches-its-members-on) (GROUP)
 - [Announcements to a group](#announcements-to-a-group) (GROUP)
 - [Multi-channel players in a group](#multi-channel-players-in-a-group) (GROUP)
+- [A 5.1 or 7.1 stream and the members of its player](#a-51-or-71-stream-and-the-members-of-its-player) (GROUP)
 - [Where playback goes](#where-playback-goes) (OUTPUT)
 - [Volume](#volume) (VOLUME)
 - [A pause, a stop and the end of a queue](#a-pause-a-stop-and-the-end-of-a-queue) (PAUSE)
@@ -1661,8 +1662,9 @@ plays as one stream and for a radio station. A sleep timer set on Kitchen to the
 is cleared, and one that runs for a while stays on Kitchen. Kitchen steps out the same way when
 its provider takes it out of the group, as for a speaker that fails while it leads. An Office
 whose output channels are set to 5.1 or 7.1 plays the stream as it is too, as the stream of a
-group is stereo. Otherwise (GROUP-88) Kitchen stops first, and Office plays the queue again from
-the place it stopped.
+group is stereo; when Office is the only speaker left, it plays that stereo stream on until its
+next start. Otherwise (GROUP-88) Kitchen stops first, and Office plays the queue again from the
+place it stopped.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
@@ -2737,6 +2739,73 @@ subwoofer, while Den plays the full range as it does on its own.
 - End-to-end: **possible with** three virtual Sendspin speakers combined into Kitchen and a fourth
   as Den in the lab, and the bass checked in the captured audio of each.
 - Proven by: `tests/providers/sendspin/test_multi_channel.py::test_a_set_with_a_subwoofer_splits_the_bass_only_between_its_own_speakers`
+
+## A 5.1 or 7.1 stream and the members of its player
+
+In these scenarios the output channels of Kitchen are set to 5.1, which its protocol lists, and
+Office plays stereo. A stream that Kitchen starts is 5.1 while it plays alone, and stereo while
+it leads another speaker or plays along with one. A stream that plays keeps the layout it
+started with.
+
+### GROUP-92 · A speaker that plays alone gets its 5.1 or 7.1 stream
+
+Kitchen plays a 5.1 track alone, each channel on its own speaker, and a 7.1 track the same way
+once its output channels are set to 7.1. A stereo track in the same queue plays on its front
+pair.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and 7.1, and the channels
+  checked in the captured audio.
+- Proven by:
+  - `tests/integration/test_multi_channel_members.py::test_a_player_that_plays_alone_gets_its_layout`
+  - `tests/integration/test_multi_channel_members.py::test_a_stereo_track_plays_on_the_front_pair_of_a_wide_stream`
+
+### GROUP-93 · A speaker that joins or leaves changes the layout of the next start, not of what plays
+
+Kitchen plays a 5.1 track alone when Office joins it. Kitchen gets the one grouping command and
+nothing else: its stream and its playback session stay the ones it had. A track that is started
+on Kitchen now plays as a stereo stream. Office leaves, again with one grouping command, and a
+track started after that plays in 5.1. A seek and a next track by command start the same way:
+in stereo while Office plays along, in 5.1 once it left.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and a second player it groups
+  with, and the channels checked in the captured audio.
+- Proven by:
+  - `tests/integration/test_multi_channel_members.py::test_a_change_of_members_leaves_the_stream_alone_and_the_next_start_follows_it`
+  - `tests/integration/test_multi_channel_members.py::test_a_seek_and_a_next_by_command_start_in_the_layout_the_members_give`
+
+### GROUP-94 · A continuous stream plays on in its layout after a speaker joined or left
+
+Kitchen plays its queue as one continuous 5.1 stream when Office joins. The stream plays on in
+5.1 into the next track, which fills its front pair, folded to stereo. A Kitchen that leads
+Office plays a stereo stream, and that stays stereo into the next track after Office left.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and a second player it groups
+  with, and the channels checked in the captured audio.
+- Proven by:
+  `tests/integration/test_multi_channel_members.py::test_a_continuous_stream_keeps_its_layout_into_the_next_item`
+
+### GROUP-95 · A next track taken ahead of time starts in the layout the speakers give by then
+
+Kitchen takes its next track ahead of time and plays a 5.1 track when Office joins. The track
+plays to its end in 5.1 and the next one starts as a stereo stream. After Office left a Kitchen
+that played stereo, the next track starts in 5.1. With a crossfade the end of the first track
+and the start of the next one are mixed in the layout of the first track, and the next track
+plays on in its own.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and takes its next track
+  ahead of time, a second player it groups with, and the channels checked in the captured audio.
+- Proven by:
+  `tests/integration/test_multi_channel_members.py::test_a_next_track_taken_ahead_of_time_starts_in_the_layout_the_members_give`
+
+### GROUP-96 · A speaker that plays stereo only is not affected by its members
+
+Office, whose protocol lists stereo only, plays stereo alone, while Den plays along and after
+Den left, also with its output channels set to 5.1. It gets the one grouping command for each
+change and nothing else.
+
+- End-to-end: **yes**
+- Proven by:
+  `tests/integration/test_multi_channel_members.py::test_a_player_that_lists_no_wide_format_plays_stereo_whatever_its_members`
 
 ## Where playback goes
 
