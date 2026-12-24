@@ -2113,6 +2113,24 @@ async def test_migrate_library_sync_schedule_marks_each_music_provider() -> None
     assert CONF_LIBRARY_SYNC_SCHEDULE_PENDING not in providers["spotify--s"]["values"]
 
 
+async def test_migrate_library_sync_schedule_leaves_apple_music_to_its_own_move() -> None:
+    """A 12 hour schedule picked after the Apple Music move is not marked to move again."""
+    data: dict[str, Any] = {
+        CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": {"apple_music--a": {"type": "music", "domain": "apple_music", "values": {}}},
+        "core": {
+            "tasks": {"scheduled_task_states": {"music_sync_apple_music--a_track": _sync_state(12)}}
+        },
+    }
+    expected = deepcopy(data["providers"])
+
+    assert await migrate(data) is True
+    assert data["providers"] == expected
+    assert data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] is True
+    states = data["core"]["tasks"]["scheduled_task_states"]
+    assert states["music_sync_apple_music--a_track"]["schedule"]["every"] == 12
+
+
 def test_migrate_library_sync_schedule_claims_the_marker_without_music_providers() -> None:
     """Without a music provider only the marker is stored, so one added later is never marked."""
     data: dict[str, Any] = {"providers": {"sonos": {"type": "player", "domain": "sonos"}}}
