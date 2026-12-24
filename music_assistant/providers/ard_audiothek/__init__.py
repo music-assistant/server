@@ -6,7 +6,7 @@ import asyncio
 import copy
 import math
 import time
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -58,6 +58,7 @@ from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
 from music_assistant.helpers.throttle_retry import ThrottlerManager, parse_retry_after
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.ard_audiothek.auth import (
+    BACKOFF_SECONDS,
     PlayHistoryEntry,
     add_subscription,
     get_play_history,
@@ -188,18 +189,18 @@ class _ThrottledTransport(AIOHTTPTransport):
         # the query objects are shared, so a request that runs while this one waits for
         # a slot sets its own variables on the same object: keep the ones of this request
         request = GraphQLRequest(request)
-        async with GRAPHQL_THROTTLER.acquire():
-            self.response_headers = None
-            try:
-                async with asyncio.timeout(GRAPHQL_REQUEST_TIMEOUT):
-                    return await super().execute(
-                        request, extra_args=extra_args, upload_files=upload_files
-                    )
-            finally:
-                headers: Mapping[str, str] = self.response_headers or {}
-                if retry_after := parse_retry_after(headers.get("Retry-After")):
-                    # the wait holds for every request to the API, not only this one
-                    GRAPHQL_THROTTLER.set_cooldown(retry_after)
+        async with GRAPHQL_THROTTLER.acquire(), asyncio.timeout(GRAPHQL_REQUEST_TIMEOUT):
+            return await super().execute(request, extra_args=extra_args, upload_files=upload_files)
+
+    async def _prepare_result(self, response: aiohttp.ClientResponse) -> ExecutionResult:
+        """Return the result of an answer, holding back the next requests when ARD asks to wait."""
+        retry_after = parse_retry_after(response.headers.get("Retry-After"))
+        if response.status == 429:
+            retry_after = retry_after or BACKOFF_SECONDS
+        if retry_after:
+            # the wait holds for every request to the API, not only this one
+            GRAPHQL_THROTTLER.set_cooldown(retry_after)
+        return await super()._prepare_result(response)
 
 
 def _create_aiohttptransport(headers: dict[str, str] | None = None) -> AIOHTTPTransport:

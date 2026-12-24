@@ -175,6 +175,40 @@ async def test_wait_asked_by_ard_holds_back_the_next_requests() -> None:
     assert post.call_count == 1
 
 
+async def test_too_many_requests_without_a_wait_holds_back_the_next_requests() -> None:
+    """An answer that reports too many requests but names no wait still holds requests back."""
+    throttler = ThrottlerManager(rate_limit=5, period=1)
+    post = Mock(return_value=_refused_answer(429, {}))
+    provider = _signed_out_provider()
+
+    with (
+        patch(f"{MODULE}.GRAPHQL_THROTTLER", throttler),
+        patch.object(aiohttp.ClientSession, "post", post),
+    ):
+        async with await provider.get_client() as session:
+            with pytest.raises(TransportServerError):
+                await session.execute(livestream_query)
+
+    assert throttler.cooldown_remaining > 0
+
+
+async def test_failed_request_that_asks_for_no_wait_holds_nothing_back() -> None:
+    """A failed request that is no rate limit and names no wait leaves the next ones free."""
+    throttler = ThrottlerManager(rate_limit=5, period=1)
+    post = Mock(return_value=_refused_answer(500, {}))
+    provider = _signed_out_provider()
+
+    with (
+        patch(f"{MODULE}.GRAPHQL_THROTTLER", throttler),
+        patch.object(aiohttp.ClientSession, "post", post),
+    ):
+        async with await provider.get_client() as session:
+            with pytest.raises(TransportServerError):
+                await session.execute(livestream_query)
+
+    assert throttler.cooldown_remaining == 0
+
+
 async def test_wait_for_a_slot_is_not_part_of_the_time_limit_of_a_request() -> None:
     """A request that waited for the rate limit longer than a request may take is still sent."""
 
