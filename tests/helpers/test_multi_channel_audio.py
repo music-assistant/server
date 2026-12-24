@@ -120,9 +120,10 @@ async def test_a_source_keeps_its_channels_or_is_folded_without_clipping(
     """
     PCM of one width comes out of FFmpeg in another with every channel where it belongs.
 
-    A narrower source keeps its level on its own channels. A wider one is folded at the same
-    level in integers and in floats: in a 5.1 stream the six 5.1 channels of 7.1 play 4.65 dB
-    lower and each side joins its back at -7.66 dB.
+    A narrower source keeps its level on its own channels, the surround pair of 5.1 on the
+    side pair of 7.1. A wider one is folded at the same level in integers and in floats: in a
+    5.1 stream every channel of 7.1 plays 4.65 dB lower and each rear channel joins the
+    surround channel of its side at -7.66 dB.
     """
     output_format = _pcm_format(stream_channels, sample_type)
 
@@ -136,6 +137,121 @@ async def test_a_source_keeps_its_channels_or_is_folded_without_clipping(
     )
 
     assert_tones(pcm, output_format, played_in(source_channels, stream_channels))
+
+
+def _write_wav(path: Path, layout: str, channels: int) -> AudioFormat:
+    """
+    Write a WAV file with one tone per channel in a layout FFmpeg names, and return its format.
+
+    :param path: The file to write.
+    :param layout: FFmpeg's name of the layout, which the header of the file keeps.
+    :param channels: The channel count of the layout.
+    """
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            str(RATE),
+            "-channel_layout",
+            layout,
+            "-i",
+            "-",
+            "-c:a",
+            "pcm_s24le",
+            str(path),
+        ],
+        input=tone_pcm(channels),
+        check=True,
+        capture_output=True,
+    )
+    return AudioFormat(
+        content_type=ContentType.WAV, sample_rate=RATE, bit_depth=24, channels=channels
+    )
+
+
+async def _converted(source: str | bytes, source_format: AudioFormat, channels: int) -> bytes:
+    """
+    Return a file or PCM as float PCM of a channel count, converted by FFmpeg.
+
+    :param source: The path of a file, or PCM.
+    :param source_format: The format of the source.
+    :param channels: The channel count to convert to.
+    """
+    audio_input = source if isinstance(source, str) else _chunks(source)
+    return b"".join(
+        [
+            chunk
+            async for chunk in get_ffmpeg_stream(audio_input, source_format, _pcm_format(channels))
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("layout", "channels"),
+    [("5.1", 6), ("5.1(side)", 6), ("quad", 4), ("quad(side)", 4)],
+)
+async def test_a_surround_pair_plays_on_the_side_pair_of_7_1_whatever_its_file_names_it(
+    tmp_path: Path, layout: str, channels: int
+) -> None:
+    """A file of up to six channels plays its surround pair on the side pair of 7.1."""
+    source_format = _write_wav(tmp_path / "file.wav", layout, channels)
+
+    pcm = await _converted(str(tmp_path / "file.wav"), source_format, 8)
+
+    assert_tones(pcm, _pcm_format(8), played_in(channels, 8))
+
+
+async def test_a_quad_file_plays_the_same_in_7_1_from_its_5_1_buffer_as_from_its_source(
+    tmp_path: Path,
+) -> None:
+    """Four channels that are held in 5.1 first reach 7.1 as four channels converted at once."""
+    source_format = _write_wav(tmp_path / "file.wav", "quad", 4)
+
+    held = await _converted(str(tmp_path / "file.wav"), source_format, 6)
+    pcm = await _converted(held, _pcm_format(6), 8)
+
+    assert_tones(held, _pcm_format(6), played_in(4, 6))
+    assert_tones(pcm, _pcm_format(8), played_in(4, 8))
+
+
+async def test_a_7_1_file_is_folded_with_its_side_pair_as_the_surround_pair(
+    tmp_path: Path,
+) -> None:
+    """In 5.1 the side pair of a 7.1 file is the surround pair, and its rear pair joins it."""
+    source_format = _write_wav(tmp_path / "file.wav", "7.1", 8)
+
+    pcm = await _converted(str(tmp_path / "file.wav"), source_format, 6)
+
+    assert_tones(pcm, _pcm_format(6), played_in(8, 6))
+
+
+async def test_eight_channels_in_another_layout_are_folded_by_their_own_positions(
+    tmp_path: Path,
+) -> None:
+    """A file with wide fronts in place of a side pair keeps its only pair as the surround pair."""
+    # FL FR FC LFE BL BR and the wide front pair, which FFmpeg folds into the front pair
+    source_format = _write_wav(tmp_path / "file.wav", "7.1(wide)", 8)
+
+    pcm = await _converted(str(tmp_path / "file.wav"), source_format, 6)
+
+    half = LEVEL / 2
+    assert_tones(
+        pcm,
+        _pcm_format(6),
+        [
+            {TONES[0]: half, TONES[6]: half},
+            {TONES[1]: half, TONES[7]: half},
+            {TONES[2]: half},
+            {TONES[3]: half},
+            {TONES[4]: half},
+            {TONES[5]: half},
+        ],
+    )
 
 
 @pytest.mark.parametrize("channels", [3, 4, 5, 6, 7, 8])

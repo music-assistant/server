@@ -457,10 +457,11 @@ replaces the layout its audio is made in.
   DSP has, which always gives its layout. From a stereo item it takes the stereo audio and
   places it by its "Stereo sources" setting (the front speakers by default). From a 5.1 or
   7.1 item it takes the pulled audio, converted by the core where the layouts differ: a 7.1
-  item on a 5.1 member is the core's mix-down, a 5.1 item on a 7.1 member leaves the side
-  pair silent. A channel never changes its channel count, and no audio is left to
-  aiosendspin to mix down, which does not scale it. A member without a layout plays the
-  stereo audio as it does in a group without layouts.
+  item on a 5.1 member is the core's mix-down, with the item's side pair as the surround pair
+  and its rear pair mixed into it, a 5.1 item on a 7.1 member plays its surround pair on the
+  side pair and leaves the rear pair silent. A channel never changes its channel count, and
+  no audio is left to aiosendspin to mix down, which does not scale it. A member without a
+  layout plays the stereo audio as it does in a group without layouts.
 - **Another layout in the next item** is a change of format, as another sample rate is: the
   queued audio is committed first, every pipeline starts over, and the history, a join that
   is catching up, the audio an announcement may replace and the warm-up of a filter stop at

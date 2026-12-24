@@ -783,9 +783,18 @@ item of the stream plays in the layout, so a mixed queue never changes format:
 |---|---|---|
 | Mono | On front left and right, at its own level (see stereo sources below) | The same |
 | Stereo | On front left and right (see stereo sources below) | The same |
-| Four channels (quad) | Its own channels, centre and LFE silent | The same, sides silent too |
-| 5.1 | As it is | Its own channels, sides silent |
-| 7.1 | Folded: its six 5.1 channels play 4.65 dB lower and each side joins its back at -7.66 dB, so the sum can not clip | As it is |
+| Four channels (quad) | Its own channels, centre and LFE silent | The same, its second pair on the surround speakers, the rear pair silent too |
+| 5.1 | As it is | Its own channels, the surround pair on the surround speakers, the rear pair silent |
+| 7.1 | Folded: every channel plays 4.65 dB lower and each rear channel joins the surround channel of its side at -7.66 dB, so the sum can not clip | As it is |
+
+**The surround pair** of a source of up to six channels plays on the surround speakers of 7.1,
+the side pair `SL`/`SR`, whatever name its file gives that pair; the rear pair `BL`/`BR` exists
+in 7.1 only. FFmpeg matches channels by their names, and the pair of a 5.1 stream has the name
+of the rear pair of 7.1, so a conversion between up to six channels and 7.1 passes FFmpeg's
+`5.1(side)` layout, in both directions (`_get_channel_conform_filter()`). That is one rule for
+every place a conversion runs: a four-channel file plays the same on a 7.1 player straight from
+its source as from its 5.1 buffer. FFmpeg folds by the positions a source really has, so eight
+channels in another layout than 7.1 are folded by their own positions.
 
 **The buffer** holds the channels of its source: one and two channels as they are, whatever the
 stream, and a wider source in stereo for a player that gets stereo when the item is prepared,
