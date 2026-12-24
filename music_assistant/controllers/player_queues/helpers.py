@@ -287,15 +287,18 @@ def has_dynamic_source(source_items: list[MediaItemType]) -> bool:
     return any(is_dynamic_source(item) for item in source_items)
 
 
-def rewind_seconds(paused_for: float, max_rewind: int) -> float:
+def rewind_seconds(paused_for: float, max_rewind: int, grows_with_pause: bool) -> float:
     """
-    Return how many seconds to rewind on resume, growing with the length of the pause.
+    Return how many seconds to rewind on resume.
 
     :param paused_for: The length of the pause in seconds.
-    :param max_rewind: The rewind after a pause of an hour or more; 0 never rewinds.
+    :param max_rewind: The seconds to rewind; 0 never rewinds.
+    :param grows_with_pause: Rewind less after a pause of under an hour.
     """
     if max_rewind <= 0 or paused_for < REWIND_MIN_PAUSE:
         return 0
+    if not grows_with_pause:
+        return max_rewind
     min_rewind = min(REWIND_MIN_SECONDS, max_rewind)
     return min_rewind + (max_rewind - min_rewind) * min(1, paused_for / REWIND_FULL_PAUSE)
 

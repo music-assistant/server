@@ -30,23 +30,26 @@ MAPPING = ProviderMapping(item_id="book_1", provider_domain="abs", provider_inst
 
 
 @pytest.mark.parametrize(
-    ("paused_for", "max_rewind", "expected"),
+    ("paused_for", "max_rewind", "fixed", "growing"),
     [
-        (59, 30, 0),
-        (60, 30, 5.4),
-        (1800, 30, 17.5),
-        (3600, 30, 30),
-        (86400, 30, 30),
-        (86400, 0, 0),
+        (59, 30, 0, 0),
+        (60, 30, 30, 5.4),
+        (1800, 30, 30, 17.5),
+        (3600, 30, 30, 30),
+        (86400, 30, 30, 30),
+        (86400, 0, 0, 0),
         # a maximum below the usual minimum still holds
-        (3600, 3, 3),
+        (60, 3, 3, 3),
         # a clock that was set back
-        (-100, 30, 0),
+        (-100, 30, 0, 0),
     ],
 )
-def test_rewind_grows_with_the_pause(paused_for: float, max_rewind: int, expected: float) -> None:
-    """The rewind grows from 5 seconds to the maximum, which it reaches after an hour."""
-    assert rewind_seconds(paused_for, max_rewind) == pytest.approx(expected, abs=0.1)
+def test_rewind_seconds(paused_for: float, max_rewind: int, fixed: float, growing: float) -> None:
+    """The rewind is the same after every pause, or grows to its maximum within an hour."""
+    assert rewind_seconds(paused_for, max_rewind, grows_with_pause=False) == fixed
+    assert rewind_seconds(paused_for, max_rewind, grows_with_pause=True) == pytest.approx(
+        growing, abs=0.1
+    )
 
 
 def _book_item(paused_for: int | None = 3600, speed: float = 1.0) -> QueueItem:
@@ -86,7 +89,13 @@ def _controller(item: QueueItem, preferences: dict[str, Any]) -> PlayerQueuesCon
 @pytest.mark.parametrize(
     ("item", "preferences", "expected"),
     [
-        pytest.param(_book_item(), {"rewind_on_resume": 30}, 970, id="full"),
+        pytest.param(_book_item(paused_for=1800), {"rewind_on_resume": 30}, 970, id="fixed"),
+        pytest.param(
+            _book_item(paused_for=1800),
+            {"rewind_on_resume": 30, "rewind_grows_with_pause": True},
+            982,
+            id="growing",
+        ),
         pytest.param(_book_item(speed=2.0), {"rewind_on_resume": 30}, 940, id="scaled_by_speed"),
         pytest.param(_book_item(paused_for=10), {"rewind_on_resume": 30}, 1000, id="short_pause"),
         pytest.param(_book_item(paused_for=None), {"rewind_on_resume": 30}, 1000, id="no_time"),

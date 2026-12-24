@@ -65,6 +65,7 @@ from music_assistant.controllers.player_queues.constants import (
     ENQUEUE_OPTION_AUTO,
     MANAGED_POOL_MAX,
     ORDERED_MEDIA_TYPES,
+    PREF_REWIND_GROWS_WITH_PAUSE,
     PREF_REWIND_ON_RESUME,
     PROBED_DURATION_MEDIA_TYPES,
 )
@@ -649,7 +650,11 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         max_rewind = user.preferences.get(PREF_REWIND_ON_RESUME)
         if not isinstance(max_rewind, int):
             return position
-        rewind = rewind_seconds(time.time() - left_at.timestamp(), max_rewind)
+        rewind = rewind_seconds(
+            time.time() - left_at.timestamp(),
+            max_rewind,
+            grows_with_pause=user.preferences.get(PREF_REWIND_GROWS_WITH_PAUSE) is True,
+        )
         # a start at 0 would mean its resume position
         return max(1, int(position - rewind * get_playback_speed(queue_item)))
 
