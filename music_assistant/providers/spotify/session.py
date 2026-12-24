@@ -247,7 +247,12 @@ class SpotifySession:
         country = self._get_country()
         # from_token makes Spotify use the country of the account behind the token
         market = country or "from_token"
-        params = {"market": market, "country": market, **params}
+        # the caller's parameters stay in front: the proxy caches by the exact query string
+        params = {
+            **params,
+            "market": params.get("market", market),
+            "country": params.get("country", market),
+        }
         params = {name: value for name, value in params.items() if value is not None}
         locale = self.mass.metadata.locale.replace("_", "-")
         language = locale.split("-")[0]
