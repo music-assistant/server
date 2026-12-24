@@ -198,6 +198,20 @@ async def test_get_sign_in_method(mass_auth: MusicAssistant) -> None:
     assert relabelled.name == "Company login"
 
 
+async def test_login_provider_listing_has_the_type_and_the_label(
+    idp: IdentityAuthProvider,
+) -> None:
+    """The login page gets a type that every instance shares, and the label of the button."""
+    assert {
+        "provider_id": "idp",
+        "provider_type": DOMAIN,
+        "name": "Fake sign-in",
+        "icon": "mdi-key",
+        "requires_redirect": True,
+        "supports_remote_app": False,
+    } in await idp.mass.webserver.auth.get_login_providers()
+
+
 async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant) -> None:
     """Load and unload fire the event, and unload drops only that provider's sign-ins."""
     mass_auth.config.set(f"{CONF_PROVIDERS}/{INSTANCE_ID}", dict(STORED_CONF))

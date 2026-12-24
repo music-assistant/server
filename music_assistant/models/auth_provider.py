@@ -33,6 +33,11 @@ class AuthProvider(Provider):
         return self.instance_id
 
     @property
+    def login_provider_type(self) -> str:
+        """Return the type the `auth/providers` listing names this kind of sign-in with."""
+        return self.domain
+
+    @property
     def sign_in_label(self) -> str:
         """Return the label of the sign-in button."""
         return self.name

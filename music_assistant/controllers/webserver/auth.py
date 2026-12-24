@@ -1050,9 +1050,9 @@ class AuthenticationManager:
             providers.append(
                 {
                     "provider_id": auth_provider.sign_in_method_id,
-                    # this list only ever held the built-in and Home Assistant types, whose
-                    # sign-in method ids equal their type
-                    "provider_type": auth_provider.sign_in_method_id,
+                    "provider_type": auth_provider.login_provider_type,
+                    "name": auth_provider.sign_in_label,
+                    "icon": auth_provider.icon,
                     "requires_redirect": auth_provider.requires_redirect,
                     "supports_remote_app": auth_provider.supports_remote_app,
                 }
@@ -1160,7 +1160,8 @@ class AuthenticationManager:
 
         Returns information about all available login providers including
         whether they require OAuth redirect flow and whether a sign-in can
-        return to the remote app.
+        return to the remote app. A provider that signs in elsewhere also
+        has the name and the icon of its button.
         """
         return await self.get_login_providers()
 

@@ -133,14 +133,9 @@
                         btn.className = 'btn btn-secondary';
                         btn.type = 'button';
 
-                        let providerName = provider.provider_type;
-                        if (provider.provider_type === 'homeassistant') {
-                            providerName = 'Home Assistant';
-                        } else if (provider.provider_type === 'google') {
-                            providerName = 'Google';
-                        }
-
-                        btn.innerHTML = `<span>Sign in with ${providerName}</span>`;
+                        const label = document.createElement('span');
+                        label.textContent = `Sign in with ${provider.name}`;
+                        btn.appendChild(label);
                         btn.onclick = () => initiateOAuth(provider.provider_id);
 
                         container.appendChild(btn);

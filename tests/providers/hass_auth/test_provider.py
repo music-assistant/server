@@ -115,6 +115,8 @@ async def test_sign_in_method(
     assert {
         "provider_id": "homeassistant",
         "provider_type": AuthProviderType.HOME_ASSISTANT.value,
+        "name": "Home Assistant",
+        "icon": "md:home-assistant",
         "requires_redirect": True,
         "supports_remote_app": False,
     } in await auth_manager.get_login_providers()

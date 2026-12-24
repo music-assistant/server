@@ -238,6 +238,9 @@ async def test_sign_in_button(
     method = provider.get_sign_in_method()
     assert (method.name, method.icon) == (label, icon)
     assert method.requires_redirect
+    listed = {entry["provider_id"]: entry for entry in await auth_manager.get_login_providers()}
+    entry = listed[INSTANCE_ID]
+    assert (entry["provider_type"], entry["name"], entry["icon"]) == ("oidc", label, icon)
 
 
 @pytest.mark.parametrize(
