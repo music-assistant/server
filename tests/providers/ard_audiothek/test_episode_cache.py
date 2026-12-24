@@ -1,0 +1,168 @@
+"""Test the request budget of the ARD Audiothek provider: the rate limit and episode cache."""
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from gql.transport.aiohttp import AIOHTTPTransport
+from graphql import ExecutionResult
+
+from music_assistant.mass import MusicAssistant
+from music_assistant.providers.ard_audiothek import (
+    SUPPORTED_FEATURES,
+    ARDAudiothek,
+)
+from music_assistant.providers.ard_audiothek.auth import PlayHistoryEntry
+from music_assistant.providers.ard_audiothek.database_queries import livestream_query
+
+MODULE = "music_assistant.providers.ard_audiothek"
+CONFIG = {"log_level": "INFO", "max_num_episodes": 0, "podcast_finished_time": 95}
+
+
+def _episode(core_id: str, day: int) -> dict[str, Any]:
+    """Return an API episode node published on the given day of September 2026."""
+    return {
+        "coreId": core_id,
+        "assetId": f"asset-{core_id}",
+        "title": f"Episode {core_id}",
+        "status": "PUBLISHED",
+        "publishDate": f"2026-09-{day:02d}T18:00:00+02:00",
+        "duration": 1000,
+        "summary": "",
+        "audioList": [{"href": f"https://example.com/{core_id}.mp3", "audioBitrate": 128}],
+        "imagesList": [],
+    }
+
+
+class _FakeApi:
+    """The episode listing of one show, newest first, with every request it was sent."""
+
+    def __init__(self, episodes: list[dict[str, Any]]) -> None:
+        """Initialize the API with the episodes of the show."""
+        self.episodes = episodes
+        self.requests: list[dict[str, Any]] = []
+
+    async def execute(self, query: Any) -> dict[str, Any]:
+        """Answer a show query with the requested page."""
+        variables = dict(query.variable_values)
+        self.requests.append(variables)
+        offset = variables.get("offset", 0)
+        page = self.episodes[offset : offset + variables.get("first", len(self.episodes))]
+        return {
+            "show": {"title": "My Show", "items": {"totalCount": len(self.episodes), "nodes": page}}
+        }
+
+
+@pytest.fixture
+async def cached_mass(mass_minimal: MusicAssistant) -> MusicAssistant:
+    """Return a minimal server with a working cache."""
+    await mass_minimal.cache._setup_database()
+    return mass_minimal
+
+
+def _provider(mass: MusicAssistant, api: _FakeApi) -> ARDAudiothek:
+    """Return a signed in provider that reads from the given API and the server's cache."""
+    config = Mock(instance_id="ard_audiothek--test", enabled=True)
+    config.get_value.side_effect = lambda key, default=None: CONFIG.get(key, default)
+    provider = ARDAudiothek(Mock(), Mock(domain="ard_audiothek"), config, SUPPORTED_FEATURES)
+    provider.mass.cache = mass.cache
+    session = Mock(execute=AsyncMock(side_effect=api.execute))
+    client = Mock(__aenter__=AsyncMock(return_value=session), __aexit__=AsyncMock())
+    provider.get_client = AsyncMock(return_value=client)  # type: ignore[method-assign]
+    provider._update_progress = AsyncMock()  # type: ignore[method-assign]
+    provider.remote_progress = {}
+    provider._asset_ids = {}
+    provider._durations = {}
+    return provider
+
+
+async def test_graphql_requests_take_a_slot_of_the_rate_limit() -> None:
+    """Every GraphQL request a client sends waits for a free slot of the shared rate limit."""
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def _acquire() -> AsyncGenerator[float]:
+        events.append("slot")
+        yield 0.0
+
+    async def _send(*_args: Any, **_kwargs: Any) -> ExecutionResult:
+        events.append("request")
+        return ExecutionResult(data={"permanentLivestreamByCoreId": None})
+
+    config = Mock(instance_id="ard_audiothek--test", enabled=True)
+    config.get_value.side_effect = lambda key, default=None: CONFIG.get(key, default)
+    provider = ARDAudiothek(Mock(), Mock(domain="ard_audiothek"), config, SUPPORTED_FEATURES)
+    provider.get_setup_value = Mock(return_value=None)  # type: ignore[method-assign]
+    with (
+        patch(f"{MODULE}.GRAPHQL_THROTTLER.acquire", _acquire),
+        patch.object(AIOHTTPTransport, "execute", _send),
+    ):
+        for _ in range(2):
+            async with await provider.get_client() as session:
+                await session.execute(livestream_query)
+
+    assert events == ["slot", "request", "slot", "request"]
+
+
+async def test_unchanged_show_is_served_from_the_cache_with_live_progress(
+    cached_mass: MusicAssistant,
+) -> None:
+    """A second listing of an unchanged show costs one request and shows the current progress."""
+    api = _FakeApi([_episode("b", 2), _episode("a", 1)])
+    provider = _provider(cached_mass, api)
+    first = [ep async for ep in provider.get_podcast_episodes("show-1")]
+    api.requests.clear()
+    # the user listened to part of an episode in the meantime, on another device
+    provider.remote_progress = {"asset-a": PlayHistoryEntry(False, 330.0, None)}
+    provider._asset_ids = {}
+
+    second = [ep async for ep in provider.get_podcast_episodes("show-1")]
+
+    assert len(api.requests) == 1
+    assert [ep.item_id for ep in second] == [ep.item_id for ep in first] == ["b", "a"]
+    assert [ep.position for ep in second] == [2, 1]
+    assert {ep.item_id: ep.resume_position_ms for ep in second} == {"a": 330000, "b": 0}
+
+
+async def test_new_episode_reads_the_pages_again(cached_mass: MusicAssistant) -> None:
+    """A show that gained an episode is read again, also when it dropped its oldest one."""
+    api = _FakeApi([_episode("b", 2), _episode("a", 1)])
+    provider = _provider(cached_mass, api)
+    _ = [ep async for ep in provider.get_podcast_episodes("show-1")]
+    api.episodes = [_episode("c", 3), _episode("b", 2)]
+    api.requests.clear()
+
+    listed = [ep async for ep in provider.get_podcast_episodes("show-1")]
+
+    assert len(api.requests) == 2
+    assert [ep.item_id for ep in listed] == ["c", "b"]
+
+
+async def test_changed_count_reads_the_pages_again(cached_mass: MusicAssistant) -> None:
+    """A show whose episode count changed is read again."""
+    api = _FakeApi([_episode("b", 2), _episode("a", 1)])
+    provider = _provider(cached_mass, api)
+    _ = [ep async for ep in provider.get_podcast_episodes("show-1")]
+    api.episodes = [_episode("b", 2)]
+    api.requests.clear()
+
+    listed = [ep async for ep in provider.get_podcast_episodes("show-1")]
+
+    assert len(api.requests) == 2
+    assert [ep.item_id for ep in listed] == ["b"]
+
+
+async def test_refresh_reads_the_pages_again(cached_mass: MusicAssistant) -> None:
+    """A forced refresh reads the whole listing, even when the show looks unchanged."""
+    api = _FakeApi([_episode("b", 2), _episode("a", 1)])
+    provider = _provider(cached_mass, api)
+    _ = [ep async for ep in provider.get_podcast_episodes("show-1")]
+    api.requests.clear()
+
+    async with cached_mass.cache.handle_refresh(True):
+        listed = [ep async for ep in provider.get_podcast_episodes("show-1")]
+
+    assert len(api.requests) == 2
+    assert [ep.item_id for ep in listed] == ["b", "a"]

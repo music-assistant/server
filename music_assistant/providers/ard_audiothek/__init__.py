@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-from gql import Client
+from gql import Client, GraphQLRequest
 from gql.transport.aiohttp import AIOHTTPTransport
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
@@ -78,7 +78,6 @@ from music_assistant.providers.ard_audiothek.database_queries import (
     search_radios_query,
     search_shows_query,
     show_episode_query,
-    show_length_query,
     show_query,
 )
 from music_assistant.providers.ard_audiothek.now_playing import (
@@ -95,6 +94,7 @@ from music_assistant.providers.ard_audiothek.now_playing import (
 )
 
 if TYPE_CHECKING:
+    from graphql import ExecutionResult
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
@@ -139,6 +139,12 @@ BROWSE_CATEGORIES = "categories"
 CATEGORY_IMAGE_WIDTH = 600
 # ARD sends a category in one answer; the largest one had 315 shows in November 2026
 CATEGORY_SHOWS_LIMIT = 500
+# a show's episode listing is read again when its episode count or newest episode changes;
+# this bounds how long an edit to an older episode goes unseen
+EPISODE_LISTING_EXPIRATION = 3600 * 24 * 7
+
+# shared by all instances, as they all talk to the same ARD API
+GRAPHQL_THROTTLER = ThrottlerManager(rate_limit=5, period=1)
 
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
@@ -162,8 +168,23 @@ async def setup(
     return ARDAudiothek(mass, manifest, config, features)
 
 
+class _ThrottledTransport(AIOHTTPTransport):
+    """GraphQL transport that sends each request within the rate limit of the ARD API."""
+
+    async def execute(
+        self,
+        request: GraphQLRequest,
+        *,
+        extra_args: dict[str, Any] | None = None,
+        upload_files: bool = False,
+    ) -> ExecutionResult:
+        """Execute the request once a slot of the rate limit is free."""
+        async with GRAPHQL_THROTTLER.acquire():
+            return await super().execute(request, extra_args=extra_args, upload_files=upload_files)
+
+
 def _create_aiohttptransport(headers: dict[str, str] | None = None) -> AIOHTTPTransport:
-    return AIOHTTPTransport(url=ARD_AUDIOTHEK_GRAPHQL, headers=headers, ssl=True)
+    return _ThrottledTransport(url=ARD_AUDIOTHEK_GRAPHQL, headers=headers, ssl=True)
 
 
 class ARDAudiothek(MusicProvider):
@@ -494,33 +515,7 @@ class ARDAudiothek(MusicProvider):
     async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
         """Get podcast episodes."""
         await self._update_progress()
-        depublished_filter = {"isPublished": {"equalTo": True}}
-        show_title = ""
-        episodes: list[dict[str, Any]] = []
-        async with await self.get_client() as session:
-            show_length_query.variable_values = {
-                "showId": prov_podcast_id,
-                "filter": depublished_filter,
-            }
-            length = await session.execute(show_length_query)
-            length = length["show"]["items"]["totalCount"]
-            # ranking by date needs every page in before anything can be yielded, so pull
-            # them in large chunks. A long running archive costs 6 requests here rather than 21
-            step_size = 512
-            for offset in range(0, length, step_size):
-                show_query.variable_values = {
-                    "showId": prov_podcast_id,
-                    "first": step_size,
-                    "offset": offset,
-                    "filter": depublished_filter,
-                }
-                result = (await session.execute(show_query))["show"]
-                show_title = result["title"]
-                episodes += [
-                    episode
-                    for episode in result["items"]["nodes"]
-                    if episode["audioList"] and episode["status"] != "DEPUBLISHED"
-                ]
+        show_title, episodes = await self._get_episode_nodes(prov_podcast_id)
         # the API lists the episodes newest first, so every page has to be in before they can
         # be ranked oldest to newest
         positions = rank_episodes_by_date([_publish_date(episode) for episode in episodes])
@@ -863,6 +858,61 @@ class ARDAudiothek(MusicProvider):
     def _get_history_entry(self, episode_id: str) -> PlayHistoryEntry | None:
         asset_id = self._asset_ids.get(episode_id)
         return self.remote_progress.get(asset_id) if asset_id else None
+
+    async def _get_episode_nodes(self, prov_podcast_id: str) -> tuple[str, list[dict[str, Any]]]:
+        """
+        Return the title and the playable episodes of a show as the API lists them.
+
+        :param prov_podcast_id: The show's core id.
+        """
+        depublished_filter = {"isPublished": {"equalTo": True}}
+        cache_key = f"podcast_episodes.{prov_podcast_id}"
+        async with await self.get_client() as session:
+            # the newest episode and the count tell whether the cached listing still holds;
+            # the count alone misses shows that drop their oldest episode with each new one
+            show_query.variable_values = {
+                "showId": prov_podcast_id,
+                "first": 1,
+                "offset": 0,
+                "filter": depublished_filter,
+            }
+            result = (await session.execute(show_query))["show"]
+            show_title = result["title"]
+            length = result["items"]["totalCount"]
+            newest = result["items"]["nodes"]
+            checksum = f"{length}.{newest[0]['coreId'] if newest else ''}"
+            if (
+                episodes := await self.mass.cache.get(
+                    cache_key, provider=self.instance_id, checksum=checksum, allow_bypass=True
+                )
+            ) is not None:
+                return show_title, episodes
+            episodes = []
+            # ranking by date needs every page in before anything can be yielded, so pull
+            # them in large chunks. A long running archive costs 6 requests here rather than 21
+            step_size = 512
+            for offset in range(0, length, step_size):
+                show_query.variable_values = {
+                    "showId": prov_podcast_id,
+                    "first": step_size,
+                    "offset": offset,
+                    "filter": depublished_filter,
+                }
+                result = (await session.execute(show_query))["show"]
+                show_title = result["title"]
+                episodes += [
+                    episode
+                    for episode in result["items"]["nodes"]
+                    if episode["audioList"] and episode["status"] != "DEPUBLISHED"
+                ]
+        await self.mass.cache.set(
+            cache_key,
+            episodes,
+            expiration=EPISODE_LISTING_EXPIRATION,
+            provider=self.instance_id,
+            checksum=checksum,
+        )
+        return show_title, episodes
 
     async def _get_asset_id(self, episode_id: str) -> str | None:
         if asset_id := self._asset_ids.get(episode_id):
