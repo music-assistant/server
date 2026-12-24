@@ -13,6 +13,8 @@ def _make_provider(instance_id: str = "spotify--test") -> SpotifyProvider:
     provider.manifest = MagicMock(domain="spotify")
     provider.logger = MagicMock()
     provider.mass = MagicMock()
+    provider.mass.cache = AsyncMock()
+    provider.mass.cache.get.return_value = None
     return provider
 
 
@@ -52,7 +54,8 @@ async def test_library_albums_skips_null_entries() -> None:
         }
     ]
     provider._get_cached_paginated_meta = AsyncMock(return_value={"etag": "etag", "total": 4})  # type: ignore[method-assign]
-    provider._get_data_with_caching = AsyncMock(side_effect=pages)  # type: ignore[method-assign]
+    # the page cache serves the first page again to the listing after the change check
+    provider._get_data_with_caching = AsyncMock(return_value=pages[0])  # type: ignore[method-assign]
 
     albums = [album async for album in provider.get_library_albums()]
 
