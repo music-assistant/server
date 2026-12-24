@@ -1793,6 +1793,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             streamdetails.audio_format,
             content_type=ContentType.from_bit_depth(source_bit_depth),
             bit_depth=pcm_container_bit_depth(source_bit_depth),
+            # a surround file is measured on the same stereo mix as during its playback
+            channels=min(streamdetails.audio_format.channels, 2),
         )
 
         accepted = await self._start_analysis_on_providers(

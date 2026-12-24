@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import struct
 import subprocess
 from array import array
 from collections.abc import AsyncGenerator, Sequence
@@ -12,15 +13,22 @@ from math import sqrt
 from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from music_assistant_models.dsp import ConvolutionFilter
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
-from music_assistant.helpers.audio import build_concat_filelist, create_streaming_wave_header
+from music_assistant.helpers import ffmpeg as ffmpeg_helper
+from music_assistant.helpers.audio import (
+    build_concat_filelist,
+    create_streaming_wave_header,
+    decoded_pcm_format,
+)
 from music_assistant.helpers.dsp import (
     ComplexFilter,
     ComplexFilterInput,
@@ -91,7 +99,7 @@ def test_get_ffmpeg_args_downmixes_multichannel_for_single_channel_output() -> N
     args = get_ffmpeg_args(input_format, output_format, ["pan=mono|c0=0.5*FL+0.5*FR"])
 
     filter_graph = args[args.index("-af") + 1]
-    assert filter_graph.index("aformat=channel_layouts=stereo") < filter_graph.index(
+    assert filter_graph.index("aresample=ochl=stereo:rematrix_maxval=1") < filter_graph.index(
         "pan=mono|c0=0.5*FL+0.5*FR"
     )
 
@@ -358,6 +366,205 @@ def test_multichannel_pcm_folds_down_without_stretching(tmp_path: Path) -> None:
     ).stdout
     assert float(duration) == pytest.approx(1.0, abs=0.05)
     assert _rms_db(out) > -40
+
+
+_FOLD_RATE = 48000
+_FORMAT_FOLD = "aformat=channel_layouts=stereo"
+_STEREO_OUTPUTS = {
+    ContentType.PCM_S16LE: 16,
+    ContentType.PCM_S32LE: 32,
+    ContentType.PCM_F32LE: 32,
+}
+
+
+def _tone_pcm(channels: int) -> tuple[list[int], bytes]:
+    """
+    Return the tone of each channel and one second of s16 PCM with that tone per channel.
+
+    Every tone completes a whole number of cycles, so each sits in one bin of the spectrum.
+
+    :param channels: Channel count of the PCM.
+    """
+    freqs = [300 + 100 * channel for channel in range(channels)]
+    t = np.arange(_FOLD_RATE) / _FOLD_RATE
+    tones = np.stack([0.5 * np.sin(2 * np.pi * freq * t) for freq in freqs], axis=1)
+    return freqs, np.rint(tones * 32767).astype("<i2").tobytes()
+
+
+def _decode_stereo(pcm: bytes, content_type: ContentType) -> np.ndarray:
+    """Return PCM of two channels as float frames scaled to full scale."""
+    dtype, full_scale = {
+        ContentType.PCM_S16LE: ("<i2", 2**15),
+        ContentType.PCM_S32LE: ("<i4", 2**31),
+        ContentType.PCM_F32LE: ("<f4", 1),
+    }[content_type]
+    return np.frombuffer(pcm, dtype=dtype).astype(np.float64).reshape(-1, 2) / full_scale
+
+
+def _tone_levels_db(frames: np.ndarray, freqs: Sequence[int], rate: int) -> np.ndarray:
+    """
+    Return the level in dB of each tone on each channel of the frames.
+
+    :param frames: Float frames, one column per channel.
+    :param freqs: The tones to measure.
+    :param rate: Sample rate of the frames.
+    """
+    window = np.hanning(len(frames))
+    spectrum = np.abs(np.fft.rfft(frames * window[:, None], axis=0)) * 2 / window.sum()
+    bins = np.rint(np.asarray(freqs) * len(frames) / rate).astype(int)
+    levels: np.ndarray = 20 * np.log10(np.maximum(spectrum[bins], 1e-12))
+    return levels
+
+
+def _fold_to_stereo(channels: int, content_type: ContentType) -> tuple[list[int], bytes]:
+    """
+    Run multi-channel s16 tones through the command get_ffmpeg_args builds for a stereo output.
+
+    :param channels: Channel count of the source.
+    :param content_type: PCM format of the stereo output.
+    """
+    freqs, source = _tone_pcm(channels)
+    input_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=_FOLD_RATE, bit_depth=16, channels=channels
+    )
+    output_format = AudioFormat(
+        content_type=content_type,
+        sample_rate=_FOLD_RATE,
+        bit_depth=_STEREO_OUTPUTS[content_type],
+        channels=2,
+    )
+    args = get_ffmpeg_args(input_format, output_format, [])
+    return freqs, subprocess.run(args, input=source, capture_output=True, check=True).stdout  # noqa: S603
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_fold_to_stereo_has_one_level_in_every_format(channels: int) -> None:
+    """A 5.1 or 7.1 source folded to stereo comes out at the same level in s16, s32 and f32."""
+    levels = {}
+    for content_type in _STEREO_OUTPUTS:
+        freqs, pcm = _fold_to_stereo(channels, content_type)
+        levels[content_type] = _tone_levels_db(_decode_stereo(pcm, content_type), freqs, _FOLD_RATE)
+    reference = levels[ContentType.PCM_S16LE]
+    # the front left tone reaches the left channel: the fold is not silent
+    assert reference[0, 0] > -20
+    audible = reference > -100
+    for content_type, measured in levels.items():
+        np.testing.assert_allclose(
+            measured[audible],
+            reference[audible],
+            atol=0.01,
+            err_msg=f"{content_type} differs from s16 in dB",
+        )
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+@pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.PCM_S32LE])
+def test_fold_to_stereo_keeps_the_integer_output_of_the_format_fold(
+    monkeypatch: pytest.MonkeyPatch, channels: int, content_type: ContentType
+) -> None:
+    """Into an integer format the fold gives the same bytes as FFmpeg's default stereo fold."""
+    _, folded = _fold_to_stereo(channels, content_type)
+    monkeypatch.setattr(ffmpeg_helper, "_get_channel_conform_filter", lambda *_: _FORMAT_FOLD)
+    _, format_folded = _fold_to_stereo(channels, content_type)
+
+    assert folded == format_folded
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_mono_and_stereo_reach_a_stereo_output_unchanged(channels: int) -> None:
+    """Stereo passes without a channel filter; mono is duplicated at its own level."""
+    _, source = _tone_pcm(channels)
+    input_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=_FOLD_RATE, bit_depth=16, channels=channels
+    )
+    output_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=_FOLD_RATE, bit_depth=16, channels=2
+    )
+    args = get_ffmpeg_args(input_format, output_format, [])
+    output = subprocess.run(args, input=source, capture_output=True, check=True).stdout  # noqa: S603
+
+    if channels == 2:
+        assert "-af" not in args
+        assert output == source
+    else:
+        assert args[args.index("-af") + 1] == "pan=stereo|c0=c0|c1=c0"
+        samples = array("h", source)
+        assert output == bytes(array("h", [sample for sample in samples for _ in range(2)]))
+
+
+def _write_dsf(path: Path, freqs: Sequence[int], blocks: int = 43) -> None:
+    """
+    Write a 5.1 DSF file with a tone per channel; a frequency of 0 leaves a channel silent.
+
+    :param path: File to write.
+    :param freqs: The tone of each channel, in DSF order (FL, FR, C, LFE, BL, BR).
+    :param blocks: Length in blocks of 4096 bytes per channel.
+    """
+    dsd_rate, block_size = 2822400, 4096
+    bits = block_size * 8 * blocks
+    t = np.arange(bits) / dsd_rate
+    channels = []
+    for freq in freqs:
+        signal = 0.5 * np.sin(2 * np.pi * freq * t) if freq else np.zeros(bits)
+        # a first order sigma-delta modulator: a one wherever the running sum of the
+        # signal (as a density from 0 to 1) passes the next integer
+        density = np.floor(np.cumsum((signal + 1) / 2))
+        stream = np.diff(density, prepend=0).astype(np.uint8)
+        channels.append(np.packbits(stream, bitorder="little").reshape(-1, block_size))
+    data = np.stack(channels, axis=1).tobytes()
+    data_chunk = b"data" + struct.pack("<Q", 12 + len(data)) + data
+    # format version 1, DSD raw, channel type 7 (5.1), 1 bit LSB first, no reserved bits
+    fmt_chunk = b"fmt " + struct.pack(
+        "<QIIIIIIQII", 52, 1, 0, 7, len(freqs), dsd_rate, 1, bits, block_size, 0
+    )
+    size = 28 + len(fmt_chunk) + len(data_chunk)
+    path.write_bytes(b"DSD " + struct.pack("<QQQ", 28, size, 0) + fmt_chunk + data_chunk)
+
+
+def test_multichannel_dsd_folds_to_the_integer_level(tmp_path: Path) -> None:
+    """A 5.1 DSD file decoded to the float PCM a buffer holds has the level of a 16-bit fold."""
+    dsf = tmp_path / "surround.dsf"
+    freqs = [1000, 1500, 2000, 0, 2500, 3000]
+    _write_dsf(dsf, freqs)
+    streamdetails = StreamDetails(
+        provider="test",
+        item_id="1",
+        audio_format=AudioFormat(
+            content_type=ContentType.DSF,
+            codec_type=ContentType.DSD_LSBF_PLANAR,
+            sample_rate=352800,
+            bit_depth=8,
+            channels=6,
+        ),
+        path=str(dsf),
+    )
+    buffer_format = decoded_pcm_format(streamdetails)
+    assert buffer_format.content_type == ContentType.PCM_F32LE
+    assert buffer_format.channels == 2
+    integer_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=buffer_format.sample_rate,
+        bit_depth=16,
+        channels=2,
+    )
+    tones = [freq for freq in freqs if freq]
+    levels = []
+    for output_format in (buffer_format, integer_format):
+        args = get_ffmpeg_args(streamdetails.audio_format, output_format, [], input_path=str(dsf))
+        pcm = subprocess.run(args, capture_output=True, check=True).stdout  # noqa: S603
+        frames = _decode_stereo(pcm, output_format.content_type)
+        # leave out the start, where the decoder's filters settle
+        levels.append(_tone_levels_db(frames[len(frames) // 4 :], tones, output_format.sample_rate))
+    buffer_levels, integer_levels = levels
+    audible = integer_levels > -60
+    # every tone reaches a stereo channel: the fold drops no channel
+    assert audible.any(axis=1).all()
+    np.testing.assert_allclose(
+        buffer_levels[audible],
+        integer_levels[audible],
+        atol=0.05,
+        err_msg="the float decode differs from the 16-bit fold in dB",
+    )
 
 
 def _output_args(args: list[str]) -> list[str]:
