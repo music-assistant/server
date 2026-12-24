@@ -202,7 +202,9 @@ async def test_answer_translated_for_the_caller(
     async with _client(mass, token, language) as client:
         answer = await _invoke(client, instance_id, "send_to_frame", ALBUM_URI)
 
-    assert answer == {"result": {"message": message.format(instance_id), "open_url": None}}
+    assert answer == {
+        "result": {"message": message.format(instance_id), "open_url": None, "open_page": None}
+    }
 
 
 async def test_each_instance_answers_for_itself(mass: MusicAssistant, location: Path) -> None:
@@ -332,7 +334,11 @@ async def test_demo_menu_action(mass: MusicAssistant) -> None:
 
     item = await mass.music.get_item_by_uri(uri)
     assert answer == {
-        "result": {"message": f"The demo plugin was asked about {item.name}", "open_url": None}
+        "result": {
+            "message": f"The demo plugin was asked about {item.name}",
+            "open_url": None,
+            "open_page": None,
+        }
     }
 
 
