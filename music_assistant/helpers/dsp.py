@@ -358,13 +358,17 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
     filter_params: list[str | ComplexFilter] = []
 
     if isinstance(dsp_filter, ParametricEQFilter):
-        has_per_channel_preamp = any(value != 0 for value in dsp_filter.per_channel_preamp.values())
+        speakers = _stream_speakers(input_format.channels)
+        # a trim of a speaker the stream does not have needs no pan
+        has_per_channel_preamp = any(
+            dsp_filter.per_channel_preamp.get(AudioChannel(name), 0) != 0 for name in speakers
+        )
         if dsp_filter.preamp and dsp_filter.preamp != 0 and not has_per_channel_preamp:
             filter_params.append(f"volume={dsp_filter.preamp}dB")
         # "volume" is handled for the whole audio stream only, so we'll use the pan filter instead
         elif has_per_channel_preamp:
             channel_config = []
-            for name in _stream_speakers(input_format.channels):
+            for name in speakers:
                 channel_id = AudioChannel(name)
                 ffmpeg_channel = _ffmpeg_channel(name, input_format.channels)
                 # Get gain for this channel, default to 0 if not specified
@@ -385,7 +389,12 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         for b in dsp_filter.bands:
             if not b.enabled:
                 continue
-            if (channels := _channel_option(b.channel, input_format.channels)) is None:
+            channel_option = (
+                _high_low_pass_channel_option
+                if b.type in (ParametricEQBandType.HIGH_PASS, ParametricEQBandType.LOW_PASS)
+                else _channel_option
+            )
+            if (channels := channel_option(b.channel, input_format.channels)) is None:
                 continue
             if b.type in COOKBOOK_BAND_TYPES:
                 (b0, b1, b2), (a0, a1, a2) = biquad_coefficients(
@@ -633,7 +642,7 @@ def _channel_option(channel: AudioChannel, stream_channels: int) -> str | None:
 
 def _high_low_pass_channel_option(channel: AudioChannel, stream_channels: int) -> str | None:
     """
-    Return the FFmpeg channel option of a high or low pass, None to leave it out.
+    Return the FFmpeg channel option of a high or low pass filter or band, None to leave it out.
 
     :param channel: The channel the pass is set on, ALL for every channel.
     :param stream_channels: Channel count of the stream it runs on.

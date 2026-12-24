@@ -25,6 +25,7 @@ from music_assistant_models.dsp import (
     ParametricEQBand,
     ParametricEQBandType,
     ParametricEQFilter,
+    SafetyLimiterFilter,
     SpeakerDistanceFilter,
 )
 from music_assistant_models.enums import ContentType
@@ -262,6 +263,45 @@ def test_high_pass_set_on_the_lfe_filters_the_lfe() -> None:
     assert _levels(output)[3] < LEVEL * 0.01
 
 
+@pytest.mark.parametrize("channels", [6, 8])
+@pytest.mark.parametrize(
+    ("band_type", "frequency"),
+    [(ParametricEQBandType.HIGH_PASS, 4000.0), (ParametricEQBandType.LOW_PASS, 100.0)],
+)
+def test_all_channel_pass_band_leaves_the_lfe_alone(
+    channels: int, band_type: ParametricEQBandType, frequency: float
+) -> None:
+    """A high or low pass band on all channels filters every speaker but the LFE."""
+    pcm, source = _source(channels)
+    dsp_filter = ParametricEQFilter(
+        enabled=True,
+        bands=[ParametricEQBand(frequency=frequency, q=0.707, type=band_type)],
+    )
+    output = _render(_params(dsp_filter, channels), channels, pcm)
+    assert np.array_equal(output[:, 3], source[:, 3]), "the LFE changed"
+    levels = _levels(output)
+    assert max(levels[index] for index in range(channels) if index != 3) < LEVEL * 0.5
+
+
+def test_pass_band_set_on_the_lfe_filters_the_lfe() -> None:
+    """A high pass band set on the LFE itself removes the LFE tone."""
+    pcm, source = _source(6)
+    dsp_filter = ParametricEQFilter(
+        enabled=True,
+        bands=[
+            ParametricEQBand(
+                frequency=4000.0,
+                q=0.707,
+                type=ParametricEQBandType.HIGH_PASS,
+                channel=AudioChannel.LFE,
+            )
+        ],
+    )
+    output = _render(_params(dsp_filter, 6), 6, pcm)
+    _assert_others_untouched(source, output, {"LFE"})
+    assert _levels(output)[3] < LEVEL * 0.1
+
+
 def test_all_channel_band_reaches_the_lfe() -> None:
     """A band on all channels also plays on the LFE."""
     pcm, _source_frames = _source(6)
@@ -270,11 +310,30 @@ def test_all_channel_band_reaches_the_lfe() -> None:
 
 
 def test_filter_on_the_front_pair_plays_on_a_mono_stream() -> None:
-    """A mono item plays on the front pair, so a band set on FL reaches it."""
-    params = _params(_band(AudioChannel.FL, 1000.0), 1)
-    assert len(params) == 1
-    assert isinstance(params[0], str)
-    assert params[0].endswith(":c=FL")
+    """A mono item plays on the front pair, so a band set on FL cuts its left speaker only."""
+    pcm, _source_frames = _source(1)
+    widen = _get_channel_conform_filter(1, 2)
+    assert widen is not None
+    widened = _render([widen], 1, pcm)
+    output = _render([widen, *_params(_band(AudioChannel.FL, TONES[0]), 1)], 1, pcm)
+    assert np.array_equal(output[:, 1], widened[:, 1])
+    assert _levels(output)[0] == pytest.approx(LEVEL * 10 ** (-12 / 20), rel=0.02)
+
+
+def test_trim_of_an_absent_speaker_keeps_a_mono_player_playing() -> None:
+    """A mono item on a player set to one channel plays when only the centre has a trim."""
+    pcm, _source_frames = _source(1)
+    dsp_filter = ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.FC: -6.0})
+    input_args, filter_args = _build_filtergraph_args(_params(dsp_filter, 1))
+    command = [
+        *("ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(RATE), "-ac", "1", "-i", "pipe:0"),
+        *input_args,
+        *filter_args,
+        *("-ac", "1", "-f", "f32le", "pipe:1"),
+    ]
+    result = subprocess.run(command, input=pcm, capture_output=True, check=True)  # noqa: S603
+    output = np.frombuffer(result.stdout, "<f4")
+    assert np.abs(output).max() == pytest.approx(LEVEL, rel=0.01)
 
 
 @pytest.mark.parametrize("channels", [1, 2])
@@ -302,6 +361,9 @@ def test_all_channel_high_pass_on_stereo_names_no_channel() -> None:
         (_high_pass(AudioChannel.BR), 6),
         (_high_pass(AudioChannel.FC), 1),
         (SpeakerDistanceFilter(enabled=True, distances={AudioChannel.FC: 3.0}), 2),
+        (ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.FC: -6.0}), 2),
+        (ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.FC: -6.0}), 1),
+        (ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.BL: -6.0}), 6),
     ],
 )
 def test_filter_on_a_speaker_the_stream_lacks_is_skipped(
@@ -369,14 +431,19 @@ def test_convolution_changes_only_its_speaker(tmp_path: Path, channels: int) -> 
 
 
 def test_convolution_at_the_rate_of_the_impulse_response(tmp_path: Path) -> None:
-    """An impulse response at another rate keeps the level of its speaker."""
-    _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(128, 96)], sample_rate=96000)
+    """An impulse response at another rate keeps the level of its speaker and the time of its tap."""
+    # a tap at 96 kHz 1,000 samples in: 500 samples of the 48 kHz stream, no whole number of
+    # periods of the centre tone
+    _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(1024, 1000)], sample_rate=96000)
     dsp_filter = ConvolutionFilter(enabled=True, per_channel_irs={AudioChannel.FC: IR_ID})
     irs = {IR_ID: {"sample_rate": 96000, "channels": 1}}
     pcm, source = _source(6)
     output = _render(_params(dsp_filter, 6, str(tmp_path), irs), 6, pcm)
     _assert_others_untouched(source, output, {"FC"})
     assert _levels(output)[2] == pytest.approx(LEVEL, rel=0.01)
+    middle = slice(RATE // 4, 3 * RATE // 4)
+    shifted = source[RATE // 4 - 500 : 3 * RATE // 4 - 500, 2]
+    np.testing.assert_allclose(output[middle, 2], shifted, atol=2e-3)
 
 
 def test_stereo_impulse_response_on_a_speaker(tmp_path: Path) -> None:
@@ -401,29 +468,42 @@ def test_stereo_impulse_response_on_a_speaker(tmp_path: Path) -> None:
     assert _levels(output)[2] == pytest.approx(LEVEL * centre, rel=0.02)
 
 
-def test_filters_that_sum_stay_within_full_scale(tmp_path: Path) -> None:
-    """A speaker filtered on its own branch adds nothing to the level of the stream."""
+def test_speaker_branches_add_up_to_the_filtered_speakers(tmp_path: Path) -> None:
+    """At full scale, each filtered speaker is its own source moved, and the others are dry."""
     _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(64, 10)])
     irs = {IR_ID: {"sample_rate": RATE, "channels": 1}}
-    loud = (np.frombuffer(tone_pcm(8), "<f4") * (0.99 / LEVEL)).astype("<f4")
-    params = [
-        *_params(
-            SpeakerDistanceFilter(
-                enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.SR: 1.0}
-            ),
-            8,
-        ),
-        *_params(
-            ConvolutionFilter(
-                enabled=True, per_channel_irs={AudioChannel.SR: IR_ID, AudioChannel.FC: IR_ID}
-            ),
-            8,
-            str(tmp_path),
-            irs,
-        ),
-    ]
-    output = _render(params, 8, loud.tobytes())
+    loud = np.frombuffer(tone_pcm(8), "<f4").reshape(-1, 8) * np.float32(0.99 / LEVEL)
+    distances = SpeakerDistanceFilter(
+        enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.SR: 1.0}
+    )
+    convolution = ConvolutionFilter(
+        enabled=True, per_channel_irs={AudioChannel.SR: IR_ID, AudioChannel.FC: IR_ID}
+    )
+    params = [*_params(distances, 8), *_params(convolution, 8, str(tmp_path), irs)]
+    output = _render(params, 8, loud.tobytes())[: len(loud)]
+    delay = round(2.0 / SPEED_OF_SOUND_M_S * RATE)
+    shifts = {"FC": 10, "SR": delay + 10}
+    for index, name in enumerate(STREAM_SPEAKERS[8]):
+        shift = shifts.get(name, 0)
+        expected = np.concatenate([np.zeros(shift), loud[: len(loud) - shift, index]])
+        if shift:
+            np.testing.assert_allclose(output[:, index], expected, atol=1e-6, err_msg=name)
+        else:
+            assert np.array_equal(output[:, index], loud[:, index]), name
     assert np.abs(output).max() <= 0.99 + 1e-6
+
+
+def test_boost_on_a_speaker_stays_under_the_limiter() -> None:
+    """A speaker boosted past full scale stays boosted and under the ceiling of a limiter after it."""
+    loud = (np.frombuffer(tone_pcm(6), "<f4") * np.float32(0.99 / LEVEL)).tobytes()
+    boost = ParametricEQFilter(enabled=True, per_channel_preamp={AudioChannel.FC: 6.0})
+    limiter = SafetyLimiterFilter(enabled=True, ceiling=-2.0)
+    output = _render([*_params(boost, 6), *_params(limiter, 6)], 6, loud)
+    ceiling = 10 ** (-2.0 / 20)
+    assert np.abs(output).max() <= ceiling * 1.01
+    levels = _levels(output)
+    # the limiter lowers every speaker alike, so the centre keeps its 6 dB over the others
+    assert levels[2] / levels[0] == pytest.approx(10 ** (6.0 / 20), rel=0.05)
 
 
 def test_stereo_ir_id_plays_on_stereo_and_is_skipped_on_multi_channel() -> None:

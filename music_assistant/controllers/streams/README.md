@@ -831,19 +831,23 @@ another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
   when the output changes between 5.1 and 7.1. FFmpeg's 5.1 layout names its surround pair
   `BL`/`BR`; the helper turns a speaker into the FFmpeg channel of the stream in one place
   (`_ffmpeg_channel()`).
-
 - A filter set on all channels (equalizer bands, tone controls, gain, compressor, limiter)
-  runs on every channel. A high or low pass set on all channels leaves the LFE alone, so it
-  never cuts the bass the LFE carries; one set on the LFE itself runs on the LFE.
+  runs on every channel. A high or low pass set on all channels, as a filter or as an
+  equalizer band, leaves the LFE alone, so it never cuts the bass the LFE carries; one set on
+  the LFE itself runs on the LFE.
 - An equalizer band, a high or low pass and the preamp per channel can be set on one speaker
   and run on that speaker only. On a stream without that speaker (a stereo stream, a 5.1
   stream for a rear speaker) the filter is left out. The overall preamp plays on every
-  speaker, on top of the preamp of the speaker. A mono item is widened to the front pair
-  ahead of the DSP, so it counts as the front pair and takes the filters of those speakers.
+  speaker, on top of the preamp of the speaker; a trim of a speaker the stream lacks changes
+  nothing. For a stereo output a mono item is widened to the front pair ahead of the DSP, so
+  it counts as the front pair and takes the filters of those speakers; for a one-channel
+  output it stays mono.
 - Speaker distances, on stereo too, delay each speaker by the time its sound reaches the
   listener earlier than that of the farthest speaker, in whole samples at the speed of sound
   (`SPEED_OF_SOUND_M_S`), with one `adelay`. A speaker without a distance is not delayed and
-  does not count as the farthest. The stream ends later by the largest delay. The delays are
+  does not count as the farthest. The filters put out the largest delay more than they take
+  in; a delivery of a fixed length and the live DSP stage, which puts out as much as it takes
+  in, end before those last samples. The delays are
   reported apart from the filters, in milliseconds per speaker
   (`speaker_delays_ms` of the DSP details), as a client on an older models version fails to
   read a filter list that holds the filter; such an output is never reported bit perfect.
