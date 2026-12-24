@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Self, cast
 
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
 from music_assistant_models.errors import (
+    AuthenticationFailed,
     InsufficientPermissions,
     InvalidDataError,
     UserNotFoundError,
@@ -25,6 +26,7 @@ from music_assistant.constants import (
 from .auth_providers import (
     HomeAssistantLinkRefused,
     get_ha_user_details,
+    get_ha_user_role,
     get_or_create_ha_user,
 )
 
@@ -169,6 +171,10 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
     """
     Resolve the user of a Home Assistant Ingress request, creating it on a first sign-in.
 
+    A Home Assistant account without a username (one that signs in to Home Assistant only
+    through another auth provider, such as OpenID Connect) is never matched to an existing user
+    by name: it gets a user of its own on its first sign-in.
+
     :param mass: The MusicAssistant instance.
     :param headers: The request headers Home Assistant Ingress sets.
     :return: The user, or None when the headers name no Home Assistant user, the user is not
@@ -179,20 +185,22 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
     ingress_username = headers.get("X-Remote-User-Name")
     ingress_display_name = headers.get("X-Remote-User-Display-Name")
 
-    # Require all Ingress headers to be present for security
-    if not (ingress_user_id and ingress_username):
+    # The Supervisor sends the username only for an account that has one in Home Assistant
+    if not ingress_user_id:
         return None
+    user_label = ingress_username or ingress_user_id
 
     ha_username, ha_display_name, avatar_url = await get_ha_user_details(mass, ingress_user_id)
     linked_user = await mass.webserver.auth.get_user_by_provider_link(
         AuthProviderType.HOME_ASSISTANT, ingress_user_id, include_disabled=True
     )
-    # an account not linked yet may only be matched or created under a username HA confirms
-    if linked_user is None and ha_username is None:
+    if linked_user is None and not await _is_confirmed_ha_account(
+        mass, ingress_user_id, ingress_username, ha_username
+    ):
         LOGGER.warning(
             "Refused Home Assistant Ingress sign-in for %s: "
             "Home Assistant could not confirm the user",
-            ingress_username,
+            user_label,
         )
         return None
     # Ingress users are created on first sign-in, as HA already authenticated them
@@ -200,10 +208,12 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
         user = await get_or_create_ha_user(
             mass,
             ingress_user_id,
-            ha_username or ingress_username,
+            # an account without a username gets its user ID, as on the Home Assistant login
+            ha_username or ingress_username or ingress_user_id,
             ha_display_name or ingress_display_name,
             avatar_url,
             allow_create=True,
+            match_username=bool(ha_username),
         )
     except HomeAssistantLinkRefused:
         return None
@@ -211,7 +221,7 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
         LOGGER.warning(
             "Refused Home Assistant Ingress sign-in for %s: "
             "the Music Assistant account %s is disabled",
-            ingress_username,
+            user_label,
             user.username,
         )
         return None
@@ -660,3 +670,29 @@ class ImpersonatedUser:
         """Unset the impersonated user."""
         set_impersonated_user(self.previous_impersonated_user)
         return None
+
+
+async def _is_confirmed_ha_account(
+    mass: MusicAssistant,
+    ha_user_id: str,
+    ingress_username: str | None,
+    ha_username: str | None,
+) -> bool:
+    """
+    Return whether Home Assistant confirms the account of an Ingress user not linked yet.
+
+    :param mass: The MusicAssistant instance.
+    :param ha_user_id: The Home Assistant user ID from the Ingress headers.
+    :param ingress_username: The username from the Ingress headers, if any.
+    :param ha_username: The username Home Assistant returned for the user ID, if any.
+    """
+    if ha_username is not None:
+        return True
+    if ingress_username:
+        # the account has a username, so Home Assistant must confirm that one
+        return False
+    try:
+        await get_ha_user_role(mass, ha_user_id)
+    except AuthenticationFailed:
+        return False
+    return True
