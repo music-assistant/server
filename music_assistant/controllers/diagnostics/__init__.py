@@ -61,8 +61,10 @@ SCHEMA_VERSION = 10
 SECTION_TIMEOUT = 2.0
 
 # the name of a player, or of the entity that controls one, in the log record of its arrival
+# or removal, as a rotated log may only hold the last one
 _RE_LOGGED_PLAYER_NAME = re.compile(
-    r"\] (?:Player \(type \w+\) added|PlayerControl registered): [^/\r\n]+/"
+    r"\] (?:(?:Player \(type \w+\) added|PlayerControl registered): [^/\r\n]+/|"
+    r"Player(?:Control)? removed: )"
     r"([^\r\n]+?)(?: \(\w+\.\w+\))?$",
     re.MULTILINE,
 )

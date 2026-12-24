@@ -666,12 +666,16 @@ async def test_report_holds_no_personal_data(mass: MusicAssistant) -> None:
     assert report["sections"]["failing"] == {"error": f"ValueError: {placeholder}"}
 
 
-async def test_get_log(mass: MusicAssistant, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("rotated", [False, True])
+async def test_get_log(
+    mass: MusicAssistant, caplog: pytest.LogCaptureFixture, rotated: bool
+) -> None:
     """
     Test that the log goes without the names of this install, also those that are gone.
 
     :param mass: Full Music Assistant test instance.
     :param caplog: Pytest fixture that captures the log records.
+    :param rotated: Whether the log file starts after the players arrived.
     """
     caplog.set_level(logging.INFO, "music_assistant")
     mass.config.set(f"{CONF_PLAYERS}/known", {"name": "Alices Bedroom"})
@@ -683,7 +687,10 @@ async def test_get_log(mass: MusicAssistant, caplog: pytest.LogCaptureFixture) -
     with patch.object(mass, "get_provider", return_value=provider):
         await mass.players._publish_player(mass.players._create_player("gone"))
         await mass.players.register_player_control(control)
+        if rotated:
+            caplog.clear()
         await mass.players.remove("gone")
+        mass.players.remove_player_control(control.id)
     logger = logging.getLogger("music_assistant.test")
     logger.info("Alices Bedroom and Bobs Phone play, Carols Amp is on")
     formatter = logging.Formatter(
