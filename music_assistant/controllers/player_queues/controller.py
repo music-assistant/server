@@ -101,6 +101,7 @@ from music_assistant.controllers.player_queues.helpers import (
     is_dynamic_source,
     is_finite_radio,
     is_running_low,
+    media_item_with_image,
     play_request_deadline,
 )
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
@@ -1257,8 +1258,8 @@ class PlayerQueuesController(
         :return: Managed background task for the playlist update.
         """
         queue_id = self._resolve_queue_id(queue_id)
-        uris = self._playlist_uris(queue_id)
-        return await self.mass.music.playlists.add_playlist_tracks(db_playlist_id, uris)
+        items = await self._playlist_items(queue_id)
+        return await self.mass.music.playlists.add_playlist_items(db_playlist_id, items)
 
     @api_command(
         "player_queues/save_as_playlist",
@@ -1274,9 +1275,9 @@ class PlayerQueuesController(
         :return: Managed background task that fills the new playlist.
         """
         queue_id = self._resolve_queue_id(queue_id)
-        uris = self._playlist_uris(queue_id)
+        items = await self._playlist_items(queue_id)
         playlist = await self.mass.music.playlists.create_playlist(name)
-        return await self.mass.music.playlists.add_playlist_tracks(playlist.item_id, uris)
+        return await self.mass.music.playlists.add_playlist_items(playlist.item_id, items)
 
     @api_command(
         "player_queues/stop",
@@ -3934,8 +3935,8 @@ class PlayerQueuesController(
             return queue_id
         return self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
 
-    def _playlist_uris(self, queue_id: str) -> list[str]:
-        """Return the URIs of the queue's playlist-compatible items, checking player access."""
+    async def _playlist_items(self, queue_id: str) -> list[PlaylistPlayableItem]:
+        """Return the queue's playlist-compatible items, checking player access."""
         self._check_player_permission(queue_id)
         if not (queue := self.get(queue_id)):
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
@@ -3947,12 +3948,15 @@ class PlayerQueuesController(
                 translation_owner=self.translation_owner,
                 translation_args=[queue.display_name],
             )
-        uris = [
-            item.uri for item in queue_items if item.uri and item.media_type in PLAYLIST_MEDIA_TYPES
-        ]
-        if not uris:
+        items: list[PlaylistPlayableItem] = []
+        # the queue can change while the loop is suspended
+        for item in list(queue_items):
+            await asyncio.sleep(0)  # yield to eventloop
+            if item.media_item and item.media_type in PLAYLIST_MEDIA_TYPES:
+                items.append(cast("PlaylistPlayableItem", media_item_with_image(item)))
+        if not items:
             raise InvalidDataError("No valid items in queue to save as playlist.")
-        return uris
+        return items
 
     @contextmanager
     def _own_play_action(self, queue_id: str) -> Iterator[None]:
