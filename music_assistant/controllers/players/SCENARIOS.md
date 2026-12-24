@@ -1721,6 +1721,22 @@ refuses to take Den over, the command fails, and Office plays the queue on with 
   - `test_grouping.py::test_a_leader_whose_step_out_fails_keeps_its_group_and_its_queue`
   - `test_grouping.py::test_a_new_leader_that_fails_to_take_the_others_over_plays_the_queue_on`
 
+### GROUP-92 · A leader that is switched off goes off as soon as it stopped
+
+Kitchen leads Office, plays, and has a power control. The user switches Kitchen off. When Kitchen
+plays its queue, it hands the group to Office (GROUP-8) and is switched off as soon as Office plays
+on, whether the music plays on in its session or starts again. When Kitchen plays its TV input,
+which is no queue to hand over, it lets Office go, stops and is switched off at once. A Kitchen
+that still shows that it plays after that is told to stop once more, and is switched off as soon
+as it shows that it stopped.
+
+- End-to-end: **yes**. Switch off the playing leader of a group of two Squeezelite players: the
+  command returns at once.
+- Proven by:
+  - `test_grouping.py::test_a_playing_leader_that_is_powered_off_hands_its_group_over_without_a_wait`
+  - `test_grouping.py::test_a_leader_that_plays_an_input_lets_its_group_go_and_is_powered_off_without_a_wait`
+  - `test_grouping.py::test_a_leader_that_shows_its_stop_late_is_stopped_again_and_waited_for_at_a_power_off`
+
 ### GROUP-84 · A leader taken out in the member list hands its stopped queue to a member
 
 Kitchen leads Office and Den, its queue stopped halfway into a track. Office still holds a track

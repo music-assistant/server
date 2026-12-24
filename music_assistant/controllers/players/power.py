@@ -477,11 +477,12 @@ class PowerMixin(_PlayerControllerBase):
             # transfers to one of them or their group re-forms without it
             await self.cmd_ungroup(player_id)
 
-        # always stop player at power off
+        # always stop player at power off, by how it plays after the ungroup: a leader that
+        # handed its group on or let it go has stopped by then
         if (
             not powered
             and not player_was_sync_child
-            and player_state.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            and player.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
         ):
             # wait for the stop command to process and prevent race conditions
             async with self.wait_for_player_update(player_id, timeout=5):
