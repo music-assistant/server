@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType
@@ -354,6 +354,55 @@ async def test_a_book_that_became_a_chapter_makes_way_for_the_whole_book(
 
     read, _ = await _sync(provider)
     assert read == []
+
+
+async def test_a_first_part_with_embedded_chapters_gets_the_later_parts(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A first part stored as a book of its own takes the parts that arrive later as chapters."""
+    book = tmp_path / "Author" / "Book"
+    _write_files(book, "part1.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+
+    _write_files(book, "part2.m4b", "part3.m4b")
+    _, added = await _sync(provider)
+
+    assert added == ["Author/Book/part1.m4b"]
+    assert await _library_mappings(mass) == ["Author/Book/part1.m4b"]
+    audiobook = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Author/Book/part1.m4b", INSTANCE_ID
+    )
+    assert audiobook is not None
+    assert audiobook.duration == 3 * CHAPTER_DURATION
+    assert len(audiobook.metadata.chapters or []) == 3
+
+    read, _ = await _sync(provider)
+    assert read == []
+
+
+async def test_a_book_that_became_a_chapter_is_removed_after_an_incomplete_scan(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A folder that can not be read does not keep a chapter in the library as its own book."""
+    book = tmp_path / "Tagged Author" / "Book"
+    _write_files(book, "part2.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+
+    _write_files(book, "part1.mp3")
+    with patch(
+        "music_assistant.providers.filesystem_local.ScanErrors.incomplete",
+        new=PropertyMock(return_value=True),
+    ):
+        await _sync(provider)
+
+    assert await _library_mappings(mass) == ["Tagged Author/Book/part1.mp3"]
+    audiobook = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Tagged Author/Book/part1.mp3", INSTANCE_ID
+    )
+    assert audiobook is not None
+    assert audiobook.duration == 2 * CHAPTER_DURATION
 
 
 async def test_a_book_of_its_own_stays_when_a_new_book_lists_its_file(

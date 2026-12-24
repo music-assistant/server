@@ -761,6 +761,9 @@ class LocalFileSystemProvider(MusicProvider):
         force_refresh_tracks: set[str] = set()
         # signature of every audiobook folder, stored with the books read from their whole folder
         folder_signatures: dict[str, str] = {}
+        # per audiobook folder: the unchanged books, the new and changed files next to them and
+        # the signature of the folder
+        books_to_recheck: list[tuple[list[FileSystemItem], list[FileSystemItem], str]] = []
         # collects the errors raised while walking the tree; any error means the
         # scan is incomplete, a fatal one means the provider is unreachable
         scan_errors = ScanErrors()
@@ -857,6 +860,7 @@ class LocalFileSystemProvider(MusicProvider):
                     [item for item, _ in items_to_process],
                     metadata_files,
                     file_checksums,
+                    books_to_recheck,
                     cur_filenames,
                     folder_signatures,
                 )
@@ -921,6 +925,8 @@ class LocalFileSystemProvider(MusicProvider):
                 async with TaskManager(self.mass, concurrency) as tm:
                     for item, prev_checksum in items_to_process:
                         await tm.create_task_with_limit(_process(item, prev_checksum))
+                for books, changed_files, folder_signature in books_to_recheck:
+                    await self._recheck_audiobooks(books, changed_files, folder_signature)
                 # an album without album artist tags follows the files it has now: its other
                 # files are read again as changed (a first sync, and one that read all files,
                 # only read again the files of an album whose release changed)
@@ -1923,6 +1929,7 @@ class LocalFileSystemProvider(MusicProvider):
         files: list[FileSystemItem],
         metadata_files: list[FileSystemItem],
         file_checksums: dict[str, str],
+        books_to_recheck: list[tuple[list[FileSystemItem], list[FileSystemItem], str]],
         cur_filenames: set[str],
         folder_signatures: dict[str, str],
     ) -> list[tuple[FileSystemItem, str | None]]:
@@ -1937,6 +1944,9 @@ class LocalFileSystemProvider(MusicProvider):
         :param files: The audiobook files found by the scan.
         :param metadata_files: The local metadata files (NFO/images) found by the scan.
         :param file_checksums: Previously stored checksum per provider item id.
+        :param books_to_recheck: Receives, per folder with new or changed files, its unchanged
+            files stored as a book of their own (which can be part of a larger book now), the new
+            and changed files, and the signature of the folder.
         :param cur_filenames: Receives the unchanged files.
         :param folder_signatures: Receives the signature of every audiobook folder holding one
             of the files.
@@ -1986,6 +1996,8 @@ class LocalFileSystemProvider(MusicProvider):
                     != sorted(file_paths, key=natural_sort_key)
                 )
             )
+            own_books: list[FileSystemItem] = []
+            changed_files: list[FileSystemItem] = []
             for item in folder_files:
                 prev_checksum = prev_checksums[item.relative_path]
                 if prev_checksum is None:
@@ -1994,8 +2006,13 @@ class LocalFileSystemProvider(MusicProvider):
                     unchanged = prev_checksum in (item.checksum, signature)
                 if unchanged and not reparse:
                     cur_filenames.add(item.relative_path)
+                    if prev_checksum == item.checksum:
+                        own_books.append(item)
                 else:
                     changed.append((item, prev_checksum))
+                    changed_files.append(item)
+            if own_books and changed_files:
+                books_to_recheck.append((own_books, changed_files, signature))
         return changed
 
     @staticmethod
@@ -3137,13 +3154,6 @@ class LocalFileSystemProvider(MusicProvider):
                 await self.mass.music.audiobooks.add_item_to_library(
                     audiobook, overwrite_existing=prev_checksum is not None
                 )
-                if cur_filenames is not None and prev_filenames is not None:
-                    # an unchanged file is not read by the sync, although it can have become a
-                    # chapter of this book: leaving it out of the scan result removes the book
-                    # an earlier sync stored for it
-                    cur_filenames.difference_update(
-                        await self._get_chapters_stored_as_book(item, cur_filenames, prev_filenames)
-                    )
                 return True
 
             if item.ext in PLAYLIST_EXTENSIONS and self.media_content_type == "music":
@@ -5031,37 +5041,51 @@ class LocalFileSystemProvider(MusicProvider):
         """Return absolute path for a chapter file. Override for network storage."""
         return self.get_absolute_path(relative_path)
 
-    async def _get_chapters_stored_as_book(
-        self, book_file_item: FileSystemItem, cur_filenames: set[str], prev_filenames: set[str]
-    ) -> set[str]:
+    async def _recheck_audiobooks(
+        self,
+        books: list[FileSystemItem],
+        changed_files: list[FileSystemItem],
+        folder_signature: str,
+    ) -> None:
         """
-        Return the unchanged chapter files of a parsed audiobook that are stored as their own book.
+        Update the library for the unchanged books of a folder that are now part of a larger book.
 
-        :param book_file_item: The file that holds the audiobook.
-        :param cur_filenames: The ids/paths present in this scan.
-        :param prev_filenames: The ids/paths the previous scan found.
+        :param books: The unchanged files of the folder that are stored as a book of their own.
+        :param changed_files: The new and changed audiobook files of the folder.
+        :param folder_signature: The signature of the folder.
         """
-        chapter_files: list[tuple[str, float]] | None = await self.cache.get(
-            key=book_file_item.relative_path,
-            provider=self.instance_id,
-            category=CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
-        )
-        stored_chapters: set[str] = set()
-        for path, _ in chapter_files or []:
-            if (
-                path == book_file_item.relative_path
-                or path not in prev_filenames
-                or path not in cur_filenames
-            ):
-                continue
-            # a book can list a file that is a book of its own too (one with embedded chapters
-            # and no title tag), so the file itself decides
-            file_item = await self.resolve(path)
+        changed_tags: list[AudioTags] = []
+        for item in changed_files:
+            # the sync already reported a file that can not be read
+            with contextlib.suppress(Exception):
+                changed_tags.append(await self._parse_tags(item))
+        for item in books:
             try:
-                await self._parse_audiobook(file_item, await self._parse_tags(file_item))
-            except IsChapterFile:
-                stored_chapters.add(path)
-        return stored_chapters
+                tags = await self._parse_tags(item)
+                if not any(
+                    tags.album == other.album
+                    or tags.tags.get("title") is None
+                    or other.tags.get("title") is None
+                    for other in changed_tags
+                ):
+                    # only files of other books changed
+                    continue
+                try:
+                    audiobook = await self._parse_audiobook(item, tags, folder_signature)
+                except IsChapterFile:
+                    # the file itself tells that it is no book anymore, so its book can be
+                    # removed even when the scan is incomplete
+                    await self._process_deletions({item.relative_path})
+                    continue
+                if all(x.details == item.checksum for x in audiobook.provider_mappings):
+                    # still a book of its own
+                    continue
+                await self.mass.music.audiobooks.add_item_to_library(
+                    audiobook, overwrite_existing=True
+                )
+            except Exception as err:  # noqa: BLE001 - one unreadable file must not end the sync
+                self.logger.error("Error processing %s - %s", item.relative_path, err)
+                report_current_task_failure(f"Failed to process {item.relative_path}: {err}")
 
     async def _get_chapters_for_audiobook(
         self, audiobook_file_item: FileSystemItem, tags: AudioTags
