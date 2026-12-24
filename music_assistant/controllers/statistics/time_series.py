@@ -177,7 +177,8 @@ class TimeSeriesMixin(_StatisticsBase):
         Get the seconds spent listening by hour of day and weekday.
 
         Music counts with the length of its completed tracks, audiobooks, podcasts and radio with
-        their measured wall-clock playback; tracks without a known length are omitted.
+        their measured wall-clock playback; tracks without a known length are omitted. With a
+        timezone offset that is no whole hour, part of an hour can count in the hour before.
 
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
         :param timezone: IANA timezone for calendar buckets and boundaries; defaults to UTC.

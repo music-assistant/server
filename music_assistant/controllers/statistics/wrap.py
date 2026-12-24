@@ -118,7 +118,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
             decades=await self._get_decade_distribution(
                 user_ids, start_timestamp, end_timestamp, WRAP_DECADES
             ),
-            # every kind of play counts here, as in the heatmap of the statistics page
+            # every kind of play counts here
             listening_activity=await self._get_listening_activity(
                 user_ids, start_timestamp, end_timestamp, timezone
             ),
