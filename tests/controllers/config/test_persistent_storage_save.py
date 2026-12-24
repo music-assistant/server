@@ -27,6 +27,7 @@ from music_assistant_models.enums import PlayerType
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
@@ -50,6 +51,7 @@ RECOVERED = {
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: True,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: True,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: True,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
 }
 
 
@@ -193,3 +195,20 @@ async def test_player_config_summary_read_does_not_rewrite_settings(
     assert controller._data[CONF_PLAYERS][player_id] == raw_config
     saved = json.loads(Path(controller.filename).read_text())
     assert saved[CONF_PLAYERS][player_id] == raw_config
+
+
+async def test_a_new_install_never_marks_its_music_providers_for_the_sync_schedule_move(
+    tmp_path: Path,
+) -> None:
+    """A music provider added on a new install keeps the library sync schedule it was given."""
+    controller = _make_controller(tmp_path)
+    await controller._load()
+    controller._data["providers"] = {
+        "spotify--s": {"type": "music", "domain": "spotify", "values": {}}
+    }
+    await controller.async_save()
+
+    restarted = _make_controller(tmp_path)
+    await restarted._load()
+
+    assert restarted._data["providers"]["spotify--s"]["values"] == {}
