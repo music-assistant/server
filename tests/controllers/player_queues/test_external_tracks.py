@@ -69,6 +69,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     user_auth_context,
 )
 from music_assistant.helpers.external_ids import external_item_id
+from music_assistant.helpers.playlists import generate_m3u
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.builtin import BuiltinProvider
@@ -1565,7 +1566,7 @@ async def test_track_still_to_look_up_costs_its_lookup_and_nothing_more(
 async def test_save_a_service_could_not_answer_for_ends_and_runs_again_in_queue_order(
     music: MusicController, target: str, error: Exception
 ) -> None:
-    """A lookup that fails for the moment ends the save; run again, it saves the whole queue."""
+    """A lookup that fails for the moment ends the save; run again, it saves the rest."""
     lookups: list[str] = []
     could_not_answer = {RECORDING_IDS[2]: error}
     service = _service(lookups=lookups, could_not_answer=could_not_answer)
@@ -1585,8 +1586,19 @@ async def test_save_a_service_could_not_answer_for_ends_and_runs_again_in_queue_
     with pytest.raises(MusicAssistantError) as excinfo:
         await _run_task(music, handler)
 
-    assert error in (excinfo.value, excinfo.value.__cause__)
-    assert _saved(playlist_provider) == []
+    causes: list[BaseException | None] = [excinfo.value]
+    while causes[-1] is not None:
+        causes.append(causes[-1].__cause__)
+    assert error in causes
+    if target == "builtin":
+        # what was looked up before it is kept
+        assert _saved(playlist_provider) == ["found1", "t0"]
+        written = cast("Any", playlist_provider)._write_m3u_file.await_args.args
+        cast("Any", playlist_provider)._read_m3u_file.return_value = generate_m3u(
+            written[1], written[2]
+        )
+    else:
+        assert _saved(playlist_provider) == []
     assert lookups == [
         f"details {RECORDING_IDS[1]}",
         f"lookup {RECORDING_IDS[1]}",

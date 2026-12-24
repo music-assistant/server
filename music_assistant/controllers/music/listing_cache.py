@@ -113,6 +113,27 @@ async def cached_listing[ItemT: MediaItem](
     return cast("list[ItemT]", items)
 
 
+async def kept_listing[ItemT: MediaItem](
+    mass: MusicAssistant,
+    listing: ListingType,
+    uri: str,
+    *,
+    item_type: Any,
+    narrowed_to: Sequence[str] | None = None,
+) -> list[ItemT] | None:
+    """
+    Return a container's complete listing while the cache holds it, None when it does not.
+
+    :param mass: The MusicAssistant instance.
+    :param listing: The listing asked for.
+    :param uri: The uri of the container the listing belongs to.
+    :param item_type: The type of the items, to rebuild them from the cache.
+    :param narrowed_to: The provider instances the calling user's music sources narrow
+        the assembly to, when they do.
+    """
+    return await _read(mass, uri, _key(listing, narrowed_to), item_type)
+
+
 async def extend_listing[ItemT: MediaItem](
     mass: MusicAssistant,
     listing: ListingType,
