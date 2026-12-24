@@ -1,10 +1,10 @@
-"""Tests for a Sendspin client that comes back with other formats while it is sent 5.1 audio."""
+"""Tests for a Sendspin client that comes back with other formats, before or while it plays 5.1."""
 
 from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -12,7 +12,9 @@ from aiosendspin.clock import ManualClock
 from aiosendspin.models import AudioCodec
 from aiosendspin.models.core import ClientStatePayload
 from aiosendspin.models.player import PlayerStatePayload, SupportedAudioFormat
-from aiosendspin.server import ClientConnectedEvent
+from aiosendspin.noise.keys import Identity
+from aiosendspin.noise.trust_store import InMemoryServerPairingStore
+from aiosendspin.server import ClientConnectedEvent, SendspinServer
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.audio_transformers import TransformerPool
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream
@@ -23,14 +25,17 @@ from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import _MemberPipeline, _PipelineConfig
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.sendspin.provider import SendspinProvider
+from tests.providers.sendspin.bridge_harness import hello
 from tests.providers.sendspin.test_member_layout import (
     LAYOUT_CLIENT,
+    SIX_FIRST,
     _flac,
     _group,
     _member,
     _plays,
 )
-from tests.providers.sendspin.test_multi_channel_session import _pcm
+from tests.providers.sendspin.test_multi_channel_session import LEADER_ID, MEMBER_ID, _pcm
+from tests.providers.sendspin.test_per_track_playback import _media
 from tests.providers.sendspin.test_refresh_player import _make_provider
 from tests.providers.sendspin.test_session_sample_rate import (
     FLAC_44K,
@@ -41,7 +46,6 @@ from tests.providers.sendspin.test_session_sample_rate import (
 )
 
 if TYPE_CHECKING:
-    from aiosendspin.server import SendspinServer
     from aiosendspin.server.roles import AudioRequirements
     from aiosendspin.server.roles.player.v1 import PlayerV1Role
 
@@ -313,6 +317,178 @@ async def test_a_client_that_comes_back_with_a_layout_it_did_not_list_starts_its
         session.playback_task,
         task_id=f"sendspin_layout_{player.protocol_id}",
     )
+
+
+class _PlayingGroup:
+    """A leader whose session plays a 5.1 item, and a client that is sent no audio, on a server."""
+
+    def __init__(self, formats: list[SupportedAudioFormat]) -> None:
+        """
+        Build the leader, which plays, and the client, which is connected and idle.
+
+        :param formats: The formats the hello of the idle client lists.
+        """
+        self.server = SendspinServer(
+            asyncio.get_running_loop(),
+            Identity.generate(),
+            "test",
+            client_session=MagicMock(),
+            pairing_store=InMemoryServerPairingStore(),
+            clock=ManualClock(),
+        )
+        self.players: dict[str, SendspinPlayer] = {}
+        self.roles: dict[str, PlayerV1Role] = {}
+        for player_id, listed in ((LEADER_ID, LAYOUT_CLIENT), (MEMBER_ID, formats)):
+            player, _ = _member(listed, "5.1", player_id=player_id)
+            player.api = self.server.get_or_create_client(player_id)
+            player._attr_group_members = []
+            player._attr_supported_features = set()
+            cast("Any", player).update_state = Mock()
+            self.players[player_id] = player
+        self.leader, self.member = self.players[LEADER_ID], self.players[MEMBER_ID]
+        self.member._provider = self.leader._provider
+        provider = cast("Any", self.leader.provider)
+        provider.server_api = self.server
+        provider.get_protocol = self.players.get
+        self.connect(LEADER_ID, LAYOUT_CLIENT)
+        self.connect(MEMBER_ID, formats)
+        # the provider of the server, which hears of a connection that came back
+        self.provider = _make_provider(None)
+        cast("Any", self.provider.mass).players.get_protocol = self.players.get
+        cast("Any", self.provider)._refresh_player_state = Mock()
+        self.server.add_event_listener(
+            lambda server, event: (
+                self.provider.event_cb(server, event)
+                if isinstance(event, ClientConnectedEvent)
+                else None
+            )
+        )
+        assert self.leader.playback_session is not None
+        self.session = self.leader.playback_session
+
+    def connect(self, player_id: str, formats: list[SupportedAudioFormat]) -> None:
+        """
+        Attach a connection of a client to the server, up to its first state.
+
+        :param player_id: The client.
+        :param formats: The formats its hello lists.
+        """
+        client = self.players[player_id].api
+        payload = hello(player_id, "player@v1")
+        payload.supported_roles = ["player@v1"]
+        assert payload.player_support is not None
+        payload.player_support.supported_formats = formats
+        payload.player_support.buffer_capacity = 10_000_000
+        client.attach_connection(
+            MagicMock(is_server_initiated=True, uses_pre_spec_177_wire=False),
+            client_info=payload,
+            negotiated_roles=["player@v1"],
+            active_roles=["player@v1"],
+        )
+        role = self.roles[player_id] = cast("PlayerV1Role", client.roles_by_family("player")[0])
+        state = ClientStatePayload(player=PlayerStatePayload())
+        client.release_all_role_holds()
+        role.on_initial_client_state(state)
+        client.mark_connected()
+
+    async def start(self) -> None:
+        """Let the session of the leader play a 5.1 item, as a start of it does."""
+        for player in self.players.values():
+            await player._apply_preferred_format()
+        streamdetails = _flow_item("item", 48000).streamdetails
+        streamdetails.audio_format.channels = 6
+        session = cast("Any", self.session)
+        session._item_streamdetails = streamdetails
+        await self.leader.follow_session_sample_rate(streamdetails)
+        session._pcm_format, session._pull_channels = _pcm(2), 6
+        # no player of these tests has DSP
+        session._get_output_plan = Mock(return_value=None)
+        session._has_dsp_stage = Mock(return_value=False)
+        cast("Any", self.leader.mass).config.get_player_dsp_config.return_value = MagicMock(
+            enabled=False
+        )
+        session._push_stream = self.leader.api.group.start_stream(
+            channel_resolver=self.session._resolve_channel_for_player
+        )
+        session._playback_running = True
+        await self.session._sync_member_pipeline(LEADER_ID)
+        # the item that plays, as the session opened it
+        session._get_item_streamdetails = lambda _media: streamdetails
+        self.session._item_starts = [(0, _media("item"))]
+        self.session._item_pulls = {0: 6}
+
+    async def come_back(self, formats: list[SupportedAudioFormat]) -> None:
+        """
+        Let the connection of the idle client drop and come back.
+
+        :param formats: The formats the hello of the new connection lists.
+        """
+        self.member.api.detach_connection(None)
+        self.connect(MEMBER_ID, formats)
+        # the provider sets a format again after the event of the new connection
+        await asyncio.sleep(0)
+
+    async def stop(self) -> None:
+        """End the session and the connections."""
+        await self.session._clear_join_catchup()
+        await self.session._clear_member_pipelines()
+        self.leader.api.group.stop_stream()
+        for player in self.players.values():
+            player.api.detach_connection(None)
+            player.api._cancel_cleanup()
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "idle", "stale", "joined"),
+    [
+        # a client that lists its 5.1 format from now on
+        ([FLAC_48K, OPUS_48K], LAYOUT_CLIENT, (None, 6), 2, 6),
+        ([FLAC_48K, OPUS_48K], SIX_FIRST, (None, 6), 2, 6),
+        # a client that lists stereo only from now on
+        (LAYOUT_CLIENT, [FLAC_48K, OPUS_48K], (6, None), 6, None),
+    ],
+    ids=["gains 5.1", "gains 5.1 as its first format", "loses 5.1"],
+)
+async def test_an_idle_client_that_comes_back_joins_in_the_layout_it_has_by_then(
+    before: list[SupportedAudioFormat],
+    after: list[SupportedAudioFormat],
+    idle: tuple[int | None, int | None],
+    stale: int,
+    joined: int | None,
+) -> None:
+    """A client that came back idle with another hello joins a playing group in its new layout."""
+    rig = _PlayingGroup(before)
+    await rig.start()
+    session, member, role = rig.session, rig.member, rig.roles[MEMBER_ID]
+    await rig.come_back(after)
+    # nothing sets the layout of a client that is sent no audio
+    assert (member.streamed_layout, member.layout_channel_count()) == idle
+
+    group = rig.leader.api.group
+    await group.add_client(member.api)
+    # the first look at the client, by its group, still finds the layout of before
+    assert session._pipeline_config_cache[MEMBER_ID].output_channels == stale
+    await rig.leader._sync_membership_from_group(group)
+
+    try:
+        assert MEMBER_ID in session._members
+        assert member.streamed_layout == member.layout_channel_count() == joined
+        config = session._member_pipelines[MEMBER_ID].config
+        assert config == session._pipeline_config_cache[MEMBER_ID]
+        requirements = role.get_audio_requirements()
+        assert requirements is not None
+        if joined is None:
+            assert (config.requires_transform, config.output_channels) == (False, 2)
+            assert requirements.channel_id == MAIN_CHANNEL
+        else:
+            assert (config.input_channels, config.output_channels) == (6, joined)
+            assert requirements.channel_id == session._preassigned_channels[MEMBER_ID]
+        assert _role_format(role) == (AudioCodec.FLAC, joined or 2, 48000)
+        # the look every join in a group with a layout asks for finds nothing to start again
+        cast("Mock", rig.leader.mass.call_later).assert_called_once()
+        assert not session._restart_due()
+    finally:
+        await rig.stop()
 
 
 async def test_a_client_that_comes_back_is_set_to_its_format_once_its_roles_are_attached() -> None:

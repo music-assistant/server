@@ -483,6 +483,10 @@ replaces the layout its audio is made in.
   of its own channel, so its role never mixes down 5.1 or 7.1 audio, and the session is
   asked to start the stream again. The same holds while the last audio of a session plays
   out, when the pipelines are gone and the channel of the member still holds its audio.
+  A client that comes back while it is sent no audio is left as it is. The start or the join
+  that follows gives it the layout and the format it has by then: a member that joins is
+  set to them before its pipeline is made, and the session reads its config again each time
+  its channel is asked for until it has joined.
 - **A live input** is one source, so it is pulled as an item of its channels is, also where a
   queue plays as a continuous stream: a 5.1 or 7.1 input in its layout while a member has
   one. It is opened once, and no member that joins starts it again.
