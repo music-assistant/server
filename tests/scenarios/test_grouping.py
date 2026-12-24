@@ -2652,6 +2652,67 @@ async def test_a_sync_group_groups_its_members_on_a_leader_when_it_plays(
     await _stop(scenario, group_id)
 
 
+@pytest.mark.parametrize("listed", [True, False], ids=["listed_input", "hidden_input"])
+async def test_an_empty_sync_group_takes_a_receiver_on_its_tv_input_and_plays_on_it(
+    scenario: Scenario, listed: bool
+) -> None:
+    """
+    An empty sync group takes a receiver that plays its TV input, which then leads the group.
+
+    The receiver, a Home Assistant player, groups only through its AirPlay protocol, which its
+    TV input keeps out of what it can group with. It joins the group all the same, and the
+    group plays on it. A receiver can also play an input it does not list, such as its TV ARC.
+
+    :param listed: Whether the receiver lists the TV input among its sources.
+    """
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    receiver = hass.protocol(
+        "hass_receiver",
+        "Receiver",
+        identifiers=_device(50),
+        source_list=[PlayerSource(id="tv", name="TV", is_input=True)] if listed else [],
+        active_source="tv",
+        playback_state=PlaybackState.PLAYING,
+    )
+    protocols = [
+        receiver,
+        airplay.protocol(
+            "airplay_receiver",
+            "Receiver",
+            role="audio",
+            identifiers=_device(50),
+            supported_features=set(GROUPING),
+            can_group_with={"airplay_kitchen"},
+        ),
+        airplay.protocol(
+            "airplay_kitchen",
+            "Kitchen",
+            identifiers=_device(51),
+            supported_features=set(GROUPING),
+            can_group_with={"airplay_receiver"},
+        ),
+    ]
+    for protocol in protocols:
+        await scenario.register(protocol)
+    await scenario.idle()
+    receiver_id = _player_id(scenario, receiver)
+    group_id = await _sync_group(scenario)
+    assert _state(scenario, receiver_id).can_group_with == set()
+
+    await scenario.mass.players.cmd_set_members(group_id, player_ids_to_add=[receiver_id])
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [receiver_id]
+    scenario.timeline.clear()
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    assert _sent(scenario) == [("hass_receiver", "play_media")]
+    assert _state(scenario, receiver_id).active_group == group_id
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
 async def test_a_playing_sync_group_streams_with_the_dsp_config_of_its_leader(
     scenario: Scenario,
 ) -> None:

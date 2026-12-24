@@ -73,6 +73,15 @@ def _is_online(player: Player) -> bool:
     return player.available and not player.offline_by_power_control
 
 
+def _is_group_capable(player: Player) -> bool:
+    """Return whether a player can be grouped, so a group can offer it as a member."""
+    # A slaved player reports an empty can_group_with while it is synced, but it is
+    # group-capable all the same and joining it takes it over from its current leader.
+    # A player that plays a source of its own, such as a TV input, leaves out what its audio
+    # protocols can group with, while a group that it leads stops that source.
+    return bool(player.can_group_with or player.synced_to or player.protocol_can_group_with)
+
+
 def _plays_own_input(player: Player) -> bool:
     """Return whether a player plays an input of its own, such as a soundbar its TV."""
     return player.playback_state == PlaybackState.PLAYING and any(
@@ -363,10 +372,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 # itself is fine: a former member keeps reporting it for a few seconds
                 # after the group dissolved.
                 continue
-            # A slaved player reports an empty can_group_with while it is synced, but it is
-            # group-capable all the same and joining it takes it over from its current
-            # leader (see the same exemption in get_config_entries).
-            if not (player.can_group_with or player.synced_to):
+            if not _is_group_capable(player):
                 continue
             can_group_with.add(player.player_id)
         return {pid for pid in can_group_with if self._is_member_allowed(pid)}
@@ -398,12 +404,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 if x.type != PlayerType.GROUP
                 and (
                     x.player_id in saved_ids
-                    or (
-                        PlayerFeature.SET_MEMBERS in x.supported_features
-                        # also include synced followers: can_group_with returns empty
-                        # while slaved, but the player is still group-capable
-                        and (x.can_group_with or x.synced_to)
-                    )
+                    or (PlayerFeature.SET_MEMBERS in x.supported_features and _is_group_capable(x))
                 )
             ],
             key=lambda x: x.title or "",
