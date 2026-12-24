@@ -2192,6 +2192,7 @@ class SendspinPlaybackSession:
                                 async with self._state_lock:
                                     self._history.clear()
                             clear_task = asyncio.create_task(_clear_on_new_epoch(live_timing))
+                            self._attach_task_exception_logger(clear_task, "clear_on_new_epoch")
                     # a member that joined before the start gets its audio in the commits after
                     # the first, so those are left to come. Audio that may be timed is placed
                     # chunk by chunk: a joined chunk could span a flush, or inserted silence.

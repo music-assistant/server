@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -464,3 +465,25 @@ async def test_track_skip_during_an_announcement_leaves_it_whole(
     )
     assert push_stream.clears == 0
     assert push_stream.explicit_starts == [_PLAY_US, *[None] * 10, next_track_us]
+
+
+async def test_failing_flush_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A flush that cannot clear the clients is reported when it happens."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+    push_stream = _FakePushStream()
+    monkeypatch.setattr(push_stream, "clear", MagicMock(side_effect=RuntimeError("no clear")))
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        push_stream.session.player.logger = logging.getLogger("sendspin")
+        yield _CHUNK
+        await asyncio.wait_for(push_stream.committed.wait(), 2)
+        timing.new_epoch()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert "Background task failed: clear_on_new_epoch" in caplog.text
+        assert "no clear" in caplog.text
+
+    await _play(monkeypatch, timing, _source, push_stream=push_stream)
