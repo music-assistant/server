@@ -16,6 +16,7 @@ from music_assistant.constants import CONF_UNDERLYING_PLAYER_ID
 from music_assistant.providers.sendspin.bridge_manager import (
     SendspinBridgeManagerBase,
     evaluate_bridge_of,
+    evaluate_bridges_of_player,
 )
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from tests.common import use_real_bridge_holders
@@ -243,6 +244,30 @@ def _unregister(
     return _stop
 
 
+async def _bridged_kitchen(
+    scenario: Scenario,
+) -> tuple[FakeProtocol, FakeProtocol, FakeBridgeManager]:
+    """
+    Add an AirPlay device with a bridge manager to the running server.
+
+    Returns its protocol, the Sendspin protocol of its bridge and the manager.
+
+    :param scenario: The running server.
+    """
+    airplay: Any = await scenario.add_provider("airplay")
+    sendspin: Any = await scenario.add_provider("sendspin")
+    use_real_bridge_holders(sendspin)
+    sendspin.server_api = object()
+    carrier = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    bridge_client = sendspin.protocol(
+        "spb_ap_kitchen", "Kitchen", role="audio", underlying_protocol_id="ap_kitchen"
+    )
+    # only the bridge registers its client
+    scenario.set_present("spb_ap_kitchen", False)
+    manager = airplay.bridge_manager = FakeBridgeManager(airplay)
+    return carrier, bridge_client, manager
+
+
 async def test_bridge_created_for_an_attached_protocol() -> None:
     """A protocol attached to its player gets a bridge while Sendspin is loaded."""
     env = _Environment()
@@ -401,19 +426,11 @@ async def test_a_client_under_the_id_of_a_bridge_does_not_keep_the_bridge_away()
 
 async def test_bridge_follows_the_own_client_of_its_player(scenario: Scenario) -> None:
     """The bridge is evaluated when the own client attaches, is switched off or on, or is removed."""
-    airplay: Any = await scenario.add_provider("airplay")
-    sendspin: Any = await scenario.add_provider("sendspin")
-    use_real_bridge_holders(sendspin)
-    sendspin.server_api = object()
-    carrier = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
-    bridge_client = sendspin.protocol(
-        "spb_ap_kitchen", "Kitchen", role="audio", underlying_protocol_id="ap_kitchen"
+    carrier, bridge_client, manager = await _bridged_kitchen(scenario)
+    own_client = scenario.provider("sendspin").protocol(
+        "sendspin_own", "Kitchen", role="audio", identifiers=KITCHEN
     )
-    # only the bridge registers its client
-    scenario.set_present("spb_ap_kitchen", False)
-    own_client = sendspin.protocol("sendspin_own", "Kitchen", role="audio", identifiers=KITCHEN)
     scenario.set_present("sendspin_own", False)
-    manager = airplay.bridge_manager = FakeBridgeManager(airplay)
     with (
         patch.object(FakeBridge, "start", _register(scenario, bridge_client)),
         patch.object(FakeBridge, "stop", _unregister(scenario, bridge_client)),
@@ -442,6 +459,37 @@ async def test_bridge_follows_the_own_client_of_its_player(scenario: Scenario) -
 
         await scenario.mass.players.remove_protocol("sendspin_own")
         await scenario.idle()
+        assert manager.get_bridge("ap_kitchen") is not None
+        assert scenario.player_of(bridge_client) == player_id
+        await manager.close()
+
+
+async def test_bridge_runs_while_the_own_client_is_connected_as_a_web_player(
+    scenario: Scenario,
+) -> None:
+    """A stored client that connects as a browser is a player of its own, no output of the device."""
+    carrier, bridge_client, manager = await _bridged_kitchen(scenario)
+    sendspin = scenario.provider("sendspin")
+    own_client = sendspin.protocol("sendspin_own", "Kitchen", role="audio", identifiers=KITCHEN)
+    with (
+        patch.object(FakeBridge, "start", _register(scenario, bridge_client)),
+        patch.object(FakeBridge, "stop", _unregister(scenario, bridge_client)),
+    ):
+        await scenario.register(carrier)
+        player_id = scenario.single_player(carrier).player_id
+        await scenario.register(own_client)
+        await scenario.unregister(own_client)
+        await manager.evaluate_bridge(carrier)
+        await scenario.idle()
+        assert manager.get_bridge("ap_kitchen") is None
+
+        web = sendspin.protocol("sendspin_own", "Kitchen", role="native", session_only=True)
+        await scenario.register(web)
+        # as the Sendspin protocol of a client does that attached as a player of its own
+        await evaluate_bridges_of_player(scenario.mass, player_id)
+        await scenario.idle()
+
+        assert scenario.player_of(web) == "sendspin_own"
         assert manager.get_bridge("ap_kitchen") is not None
         assert scenario.player_of(bridge_client) == player_id
         await manager.close()

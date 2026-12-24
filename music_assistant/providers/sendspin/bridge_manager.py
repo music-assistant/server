@@ -841,23 +841,25 @@ def _has_own_sendspin_client(mass: MusicAssistant, player: Player) -> bool:
     :param mass: The Music Assistant instance.
     :param player: The player.
     """
-    # a client under the id of a bridge is one the bridge may still claim, such as a Cast
-    # receiver app that connected before it
-    if any(
-        protocol.provider.domain == "sendspin"
-        and protocol.underlying_protocol_id is None
-        and not protocol_id.startswith(BRIDGE_PREFIX)
-        for protocol_id, protocol in player.attached_protocols.items()
-    ):
+    for protocol_id in mass.config.get_protocol_ids_of_player(player.player_id):
+        # a client under the id of a bridge is one the bridge may still claim, such as a Cast
+        # receiver app that connected before it
+        if protocol_id.startswith(BRIDGE_PREFIX):
+            continue
+        record = mass.config.get_protocol_record(protocol_id)
+        if (
+            not isinstance(record, dict)
+            or str(record.get("provider") or "").split("--", maxsplit=1)[0] != "sendspin"
+            or _is_bridge_output(record)
+            or not mass.config.is_protocol_switched_on(protocol_id)
+        ):
+            continue
+        client = mass.players.get_protocol(protocol_id)
+        if client is not None and client.session_only:
+            # connected as a player of its own for now, it is no output of this player
+            continue
         return True
-    return any(
-        str(record.get("provider") or "").split("--", maxsplit=1)[0] == "sendspin"
-        and not _is_bridge_output(record)
-        and not protocol_id.startswith(BRIDGE_PREFIX)
-        and mass.config.is_protocol_switched_on(protocol_id)
-        for protocol_id in mass.config.get_protocol_ids_of_player(player.player_id)
-        if isinstance(record := mass.config.get_protocol_record(protocol_id), dict)
-    )
+    return False
 
 
 def _get_managed_protocols(
