@@ -76,6 +76,7 @@ class WledProvider(PluginProvider):
                 default_value=DEFAULT_PEAK_THRESHOLD,
                 range=(1, 255),
                 immediate_apply=True,
+                advanced=True,
                 category="settings",
             ),
         )
