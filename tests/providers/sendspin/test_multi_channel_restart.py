@@ -17,7 +17,11 @@ from music_assistant.constants import PlaybackMethod
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 from music_assistant.providers.sendspin.player import SendspinPlayer
-from tests.providers.sendspin.test_member_layout import LAYOUT_CLIENT, _member
+from tests.providers.sendspin.test_member_layout import (
+    LAYOUT_CLIENT,
+    _member,
+    _set_playback_quality,
+)
 from tests.providers.sendspin.test_multi_channel_session import (
     LEADER_ID,
     MEMBER_ID,
@@ -151,6 +155,16 @@ class _RestartRig:
             layout
         ]
         await player._apply_preferred_format()
+
+    async def set_playback_quality(self, player_id: str, playback_quality: str) -> None:
+        """
+        Save another playback quality setting for a player.
+
+        :param player_id: The player.
+        :param playback_quality: The value of the setting.
+        """
+        _set_playback_quality(self.players[player_id], playback_quality)
+        await self.players[player_id]._apply_preferred_format()
 
     def sent_format(self, player_id: str) -> tuple[int, AudioCodec | None]:
         """Return the channel count and the codec of the format a player is set to."""
@@ -386,6 +400,31 @@ async def test_a_member_whose_layout_changes_while_it_plays_starts_the_stream_ag
 
     assert rig.restarts == 1
     assert rig.sent_format(player_id) == sent_format
+    assert not rig.timers
+
+
+@pytest.mark.parametrize("player_id", [LEADER_ID, MEMBER_ID])
+async def test_a_quality_that_brings_a_layout_leaves_the_format_until_the_stream_starts_again(
+    monkeypatch: pytest.MonkeyPatch, player_id: str
+) -> None:
+    """A lossless quality for a member that plays Opus, which has no 5.1, is one restart."""
+    members = {LEADER_ID: None, MEMBER_ID: None} | {player_id: 6}
+    rig = _RestartRig(monkeypatch, _Case([_Item(6, 2)], members, members, 0))
+    _set_playback_quality(rig.players[player_id], "compressed")
+    await rig.start()
+    assert rig.sent_format(player_id) == (2, AudioCodec.OPUS)
+    assert rig.session._member_layout(player_id) is None
+
+    await rig.set_playback_quality(player_id, "lossless_compressed")
+
+    assert rig.sent_format(player_id) == (2, AudioCodec.OPUS)
+    assert rig.session._member_layout(player_id) is None
+    assert rig.restarts == 0
+    assert [delay for delay, _, _ in rig.timers.values()] == [playback._RESTART_CHECK_DELAY_S]
+    await rig.run_timers()
+
+    assert rig.restarts == 1
+    assert rig.sent_format(player_id) == (2, AudioCodec.OPUS)
     assert not rig.timers
 
 

@@ -372,22 +372,47 @@ def _plays(leader: SendspinPlayer, *members: SendspinPlayer) -> SendspinPlayback
 
 
 _LAYOUT_CHANGES = pytest.mark.parametrize(
-    ("before", "output_channels", "playback_quality", "kept", "at_next_start"),
+    ("formats", "before", "output_channels", "playback_quality", "kept", "at_next_start"),
     [
-        ("5.1", "stereo", None, (6, AudioCodec.FLAC), (2, AudioCodec.FLAC)),
-        ("5.1", "7.1", None, (6, AudioCodec.FLAC), (8, AudioCodec.FLAC)),
+        (LAYOUT_CLIENT, ("5.1", None), "stereo", None, (6, AudioCodec.FLAC), (2, AudioCodec.FLAC)),
+        (LAYOUT_CLIENT, ("5.1", None), "7.1", None, (6, AudioCodec.FLAC), (8, AudioCodec.FLAC)),
         # Opus has no layout, so the client goes on in stereo
-        ("5.1", "5.1", "compressed", (6, AudioCodec.FLAC), (2, AudioCodec.OPUS)),
-        ("stereo", "5.1", None, (2, AudioCodec.FLAC), (6, AudioCodec.FLAC)),
+        (
+            LAYOUT_CLIENT,
+            ("5.1", None),
+            "5.1",
+            "compressed",
+            (6, AudioCodec.FLAC),
+            (2, AudioCodec.OPUS),
+        ),
+        (LAYOUT_CLIENT, ("stereo", None), "5.1", None, (2, AudioCodec.FLAC), (6, AudioCodec.FLAC)),
+        # and a lossless quality brings the layout the client was set to all along
+        (
+            LAYOUT_CLIENT,
+            ("5.1", "compressed"),
+            "5.1",
+            "lossless_compressed",
+            (2, AudioCodec.OPUS),
+            (6, AudioCodec.FLAC),
+        ),
+        (
+            SIX_FIRST,
+            ("5.1", "compressed"),
+            "5.1",
+            "lossless_compressed",
+            (2, AudioCodec.OPUS),
+            (6, AudioCodec.FLAC),
+        ),
     ],
-    ids=["to stereo", "to 7.1", "to Opus", "to 5.1"],
+    ids=["to stereo", "to 7.1", "to Opus", "to 5.1", "Opus to 5.1", "Opus to its first format"],
 )
 
 
 @_LAYOUT_CHANGES
 @pytest.mark.parametrize("is_leader", [True, False])
 async def test_a_client_that_is_sent_audio_keeps_its_layout_until_its_stream_starts_again(
-    before: str,
+    formats: list[SupportedAudioFormat],
+    before: tuple[str, str | None],
     output_channels: str,
     playback_quality: str | None,
     kept: tuple[int, AudioCodec],
@@ -396,8 +421,10 @@ async def test_a_client_that_is_sent_audio_keeps_its_layout_until_its_stream_sta
 ) -> None:
     """A change of layout leaves the format of a client that plays, and asks for a restart."""
     other, _ = _member(LAYOUT_CLIENT, player_id="client-1")
-    player, role = _member(LAYOUT_CLIENT, before)
+    player, role = _member(formats, before[0], playback_quality=before[1])
     await player._apply_preferred_format()
+    assert role.preferred_format is not None
+    assert (role.preferred_format.channels, role.preferred_codec) == kept
     leader = _group(*((player, other) if is_leader else (other, player)))
     session = _plays(leader, other if is_leader else player)
     streamed_layout = player.streamed_layout
@@ -430,7 +457,8 @@ async def test_a_client_that_is_sent_audio_keeps_its_layout_until_its_stream_sta
 
 @_LAYOUT_CHANGES
 async def test_a_client_that_is_sent_no_audio_gets_another_layout_at_once(
-    before: str,
+    formats: list[SupportedAudioFormat],
+    before: tuple[str, str | None],
     output_channels: str,
     playback_quality: str | None,
     kept: tuple[int, AudioCodec],
@@ -438,7 +466,7 @@ async def test_a_client_that_is_sent_no_audio_gets_another_layout_at_once(
 ) -> None:
     """Without a stream to keep, a change of layout sets the format of the client."""
     leader, _ = _member(LAYOUT_CLIENT, player_id="client-1")
-    player, role = _member(LAYOUT_CLIENT, before)
+    player, role = _member(formats, before[0], playback_quality=before[1])
     await player._apply_preferred_format()
     _group(leader, player)
     # the session of the group plays, to its leader only

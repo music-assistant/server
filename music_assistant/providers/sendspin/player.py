@@ -2910,19 +2910,22 @@ class SendspinPlayer(SendspinBasePlayer):
             pending.cancel()
 
     async def _apply_preferred_format(self) -> None:
-        """Set the client's format for the playback quality setting and the session sample rate."""
+        """
+        Set the client's format for the playback quality setting and the session sample rate.
+
+        The format of a client that is sent audio in another layout than it gets by now is
+        left as it is: its stream is asked to start again, and that start sets it.
+        """
         player_role = self._player_role
         if player_role is None:
             return
         layout = self.layout_channel_count()
         if layout != self.streamed_layout:
-            if (session := self._streaming_session()) is None:
-                self.streamed_layout = layout
-            else:
-                # a stream keeps the layout of a member until it starts again, which it is
-                # asked to
-                layout = self.streamed_layout
+            if (session := self._streaming_session()) is not None:
+                # a stream keeps the layout of a member, and so its format, until it starts again
                 session.check_restart_later()
+                return
+            self.streamed_layout = layout
         if layout is not None and (
             # never left to the client: a format it asks for itself must not replace the
             # layout its audio is made in
