@@ -1206,21 +1206,26 @@ class PlaybackMixin(_PlayerControllerBase):
             if current_item.media_item.media_type != MediaType.RADIO:
                 return current_item.media_item
             # if we're playing a radio station, try to resolve the currently playing track
-            if not (
-                (streamdetails := current_item.streamdetails)
-                and (stream_title := streamdetails.stream_title)
-                and " - " in stream_title
-            ):
-                # no stream title available, so we can't resolve the track
-                # this can happen if the radio station does not provide metadata
-                # or there's a commercial break
-                # Possible future improvement could be to actually detect the song with a
-                # shazam-like approach.
+            if not (streamdetails := current_item.streamdetails):
                 return None
-            # send the streamtitle into a global search query
-            search_artist, search_title_title = stream_title.split(" - ", 1)
-            # strip off any additional comments in the title (such as from Radio Paradise)
-            search_title_title = search_title_title.split(" | ")[0].strip()
+            if (stream_title := streamdetails.stream_title) and " - " in stream_title:
+                # send the streamtitle into a global search query
+                search_artist, search_title_title = stream_title.split(" - ", 1)
+                # strip off any additional comments in the title (such as from Radio Paradise)
+                search_title_title = search_title_title.split(" | ")[0].strip()
+            elif (
+                # a song recognised in the station is not part of the stream details
+                (shown := self.mass.streams.audio_analysis.shown_stream_metadata(streamdetails))
+                and shown.artist
+                and shown.title
+            ):
+                # its album is left out of the search, as that may name the station instead
+                search_artist, search_title_title = shown.artist, shown.title
+            else:
+                # no song available, so we can't resolve the track
+                # this can happen if the radio station does not provide metadata
+                # and no song is recognised in it, or there's a commercial break
+                return None
             return await self.mass.music.get_track_by_name(
                 search_title_title, search_artist, library_only=library_only
             )
