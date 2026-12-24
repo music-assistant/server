@@ -58,7 +58,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.stream_sources import rank_provider_mappings
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.audio import pcm_container_bit_depth
+from music_assistant.helpers.audio import fold_pcm_to_stereo, pcm_container_bit_depth
 from music_assistant.helpers.datetime import local_clock_time_to_utc, utc_timestamp
 from music_assistant.helpers.util import inference_thread_budget, is_arm
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
@@ -116,6 +116,9 @@ MODEL_IDLE_CHECK_INTERVAL_SECONDS = 60
 LIVE_SOURCE_BACKLOG_SECONDS = 10
 # Seconds a provider gets to release its part of a live source's analysis when it ends.
 LIVE_SOURCE_CANCEL_TIMEOUT_SECONDS = 5.0
+# Seconds of stereo mix a session keeps of a buffer in more than two channels, for its
+# providers to share.
+SHARED_STEREO_MIX_SECONDS = 8
 
 # TEMP table on the analysis connection holding the library's filesystem track keys while a
 # candidate query runs; filled in batches of this size.
@@ -145,6 +148,7 @@ RELATED_LOUDNESS_SEEDED_KEY = "related_loudness_seeded"
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_analysis")
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from datetime import datetime
 
     from music_assistant_models.media_items import (
@@ -333,6 +337,38 @@ def _nice_analysis_worker() -> None:
         return
     with contextlib.suppress(OSError):
         os.setpriority(os.PRIO_PROCESS, 0, ANALYSIS_THREAD_NICE)
+
+
+class _SharedStereoMix:
+    """
+    The stereo mix of a playback buffer in more than two channels, for the providers of a session.
+
+    A chunk is folded once for the providers that read it within seconds of each other. One
+    that reads further behind gets it folded again.
+    """
+
+    def __init__(self, fold: Callable[[bytes], Awaitable[bytes]]) -> None:
+        """
+        Initialize the shared stereo mix.
+
+        :param fold: Returns the stereo mix of a chunk of the buffer.
+        """
+        self._fold = fold
+        self._mixes: dict[int, asyncio.Future[bytes]] = {}
+
+    async def get(self, chunk_number: int, chunk: bytes) -> bytes:
+        """
+        Return the stereo mix of a chunk of the buffer.
+
+        :param chunk_number: The number of the chunk in the buffer.
+        :param chunk: The audio of the chunk.
+        """
+        if (mix := self._mixes.get(chunk_number)) is None:
+            mix = self._mixes[chunk_number] = asyncio.ensure_future(self._fold(chunk))
+            while len(self._mixes) > SHARED_STEREO_MIX_SECONDS:
+                del self._mixes[next(iter(self._mixes))]
+        # shielded, as a reader that is cancelled leaves the mix to the others
+        return await asyncio.shield(mix)
 
 
 @dataclasses.dataclass
@@ -2024,8 +2060,20 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         providers: list[AudioAnalysisProvider],
         source: AudioSource | None = None,
     ) -> set[str]:
-        """Call start_analysis on each provider, returning IDs of those that accepted."""
+        """
+        Call start_analysis on each provider, returning IDs of those that accepted.
+
+        :param session_key: Active-session key of the session.
+        :param streamdetails: The stream details of the item being analyzed.
+        :param audio_format: PCM format of the audio the session reads. The providers get
+            its stereo mix when it has more than two channels (see `_stereo_mix`).
+        :param providers: The providers to offer the session to.
+        :param source: The live source the audio comes from, if any.
+        """
         self._mark_analysis_activity()
+        if audio_format.channels > 2:
+            # emptied, the format string is made again for two channels
+            audio_format = dataclasses.replace(audio_format, channels=2, output_format_str="")
         provider_ids: set[str] = set()
         for provider in providers:
             if not self._is_offered(provider, streamdetails, source):
@@ -2302,12 +2350,22 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             used to discard sessions of streams that ended prematurely.
         """
         start_chunk = audio_buffer.first_buffered_chunk
+        stereo_mix = (
+            _SharedStereoMix(partial(self._stereo_mix, audio_buffer.pcm_format))
+            if audio_buffer.pcm_format.channels > 2
+            else None
+        )
         try:
             # the session stays tracked until every reader is done, whatever another one does
             results = await asyncio.gather(
                 *[
                     self._provider_reader(
-                        session_key, prov_id, audio_buffer, start_chunk, expected_duration
+                        session_key,
+                        prov_id,
+                        audio_buffer,
+                        start_chunk,
+                        expected_duration,
+                        stereo_mix,
                     )
                     for prov_id in self._active_sessions.get(session_key, ())
                 ],
@@ -2329,6 +2387,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         audio_buffer: AudioBuffer,
         start_chunk: int,
         expected_duration: float | None,
+        stereo_mix: _SharedStereoMix | None,
     ) -> None:
         """
         Feed one provider of a session from the playback buffer, then finalize or cancel it.
@@ -2338,6 +2397,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :param audio_buffer: The shared playback buffer to read PCM from.
         :param start_chunk: The chunk the session starts at.
         :param expected_duration: Expected track duration in seconds (None when unknown).
+        :param stereo_mix: The stereo mix of the buffer the readers of the session share,
+            None for a buffer the providers read as it is.
         """
         cursor = start_chunk
         completed = False
@@ -2345,6 +2406,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             while prov_id in self._active_sessions.get(session_key, ()):
                 try:
                     chunk = await audio_buffer.read_chunk_for_analysis(cursor)
+                    if stereo_mix is not None:
+                        chunk = await stereo_mix.get(cursor, chunk)
                 except AudioBufferEOF:
                     completed = True
                     break
@@ -2412,6 +2475,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     completed = False
                 try:
                     chunk = await audio_buffer.read_chunk_for_analysis(radio.cursor)
+                    # each buffer of the station in the channels of its own stream
+                    chunk = await self._stereo_mix(audio_buffer.pcm_format, chunk)
                 except AudioBufferEOF:
                     completed = True
                 except AudioBufferDiscarded:
@@ -2482,7 +2547,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 if not live.source_session.source.allow_audio_analysis:
                     # the plugin handed the session a source that no longer allows it
                     break
-                await self._distribute_chunk(session_key, block)
+                await self._distribute_chunk(session_key, await self._stereo_mix(pcm_format, block))
                 if live.reported_by is not None and not self._takes_part(
                     session_key, live.reported_by
                 ):
@@ -2512,6 +2577,19 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                         session_key,
                         live.dropped_seconds,
                     )
+
+    async def _stereo_mix(self, pcm_format: AudioFormat, pcm_data: bytes) -> bytes:
+        """
+        Return a chunk of audio as the providers get it: the stereo mix of more than two channels.
+
+        :param pcm_format: PCM format of the audio.
+        :param pcm_data: The chunk of audio.
+        """
+        if pcm_format.channels <= 2:
+            return pcm_data
+        return await asyncio.get_running_loop().run_in_executor(
+            self.analysis_executor, fold_pcm_to_stereo, pcm_data, pcm_format
+        )
 
     def _takes_part(self, session_key: str, provider: AudioAnalysisProvider) -> bool:
         """Return whether a provider instance is part of an analysis session right now."""

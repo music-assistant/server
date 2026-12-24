@@ -563,6 +563,25 @@ async def test_speaker_set_to_one_channel_is_measured_as_one_speaker(
     channels.assert_called_with(output, "protocol-1")
 
 
+@pytest.mark.parametrize("output_channels", ["5.1", "7.1"])
+async def test_speaker_set_to_5_1_or_7_1_is_measured_as_a_stereo_player(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    output_channels: str,
+) -> None:
+    """A 5.1 or 7.1 choice plays the stereo sweep on the front pair, so both are measured."""
+    player.fresh_start_protocol = SimpleNamespace(protocol_id="protocol-1")
+    monkeypatch.setattr(
+        mass.streams.audio, "get_output_channels", Mock(return_value=output_channels)
+    )
+
+    data = await controller.start_session(PLAYER_ID)
+
+    assert data.channels == ["FL", "FR"]
+
+
 async def test_room_session_guides_through_room_spots(
     controller: RoomCorrectionController,
 ) -> None:

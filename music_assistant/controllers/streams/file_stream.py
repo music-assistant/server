@@ -20,7 +20,11 @@ from typing import TYPE_CHECKING, Final
 from music_assistant_models.enums import ContentType, MediaType
 
 from music_assistant.controllers.streams.constants import ALLOWANCE_RATE, RUN_IN_SECONDS
-from music_assistant.helpers.audio import create_streaming_wave_header, wave_header_size
+from music_assistant.helpers.audio import (
+    WAVE_HEADER_SIZE,
+    create_streaming_wave_header,
+    wave_header_size,
+)
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 
 if TYPE_CHECKING:
@@ -43,8 +47,7 @@ FILE_CODECS: Final = (ContentType.WAV, ContentType.MP3)
 FILE_MEDIA_TYPES: Final = (MediaType.TRACK, MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK)
 
 # The most audio a WAV file holds, in bytes: its header counts its size in 32 bits.
-# Stereo uses the plain header. A wider file uses the extensible header, see fits_in_file.
-WAV_MAX_DATA_SIZE: Final[int] = 0xFFFFFFFF - (44 - 8)
+WAV_MAX_DATA_SIZE: Final[int] = 0xFFFFFFFF - (WAVE_HEADER_SIZE - 8)
 
 # An MP3 file is a row of frames at a constant bit rate, without a tag or a Xing header in
 # front of them. Without the bit reservoir no frame holds audio of another one, so a part
@@ -163,7 +166,8 @@ def fits_in_file(frames: int, output_format: AudioFormat) -> bool:
     if output_format.content_type != ContentType.WAV:
         return True
     data_size = frames * output_format.channels * (output_format.bit_depth // 8)
-    return data_size <= 0xFFFFFFFF - (wave_header_size(output_format) - 8)
+    # the header of more than two channels is longer, which leaves less room for audio
+    return data_size <= WAV_MAX_DATA_SIZE - (wave_header_size(output_format) - WAVE_HEADER_SIZE)
 
 
 def mp3_frame_count(samples: int) -> int:

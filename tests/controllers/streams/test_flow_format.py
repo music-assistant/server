@@ -17,9 +17,7 @@ from music_assistant_models.errors import AudioError, QueueEmpty
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_SURROUND_OUTPUT
 from music_assistant.controllers.streams.audio import StreamsAudio, _snap_supported_rate_up
-from music_assistant.models.player_protocol import PlayableFormat
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -215,7 +213,7 @@ async def test_select_pcm_format_uses_stereo_f32_for_radio_overlay() -> None:
 
 @pytest.mark.asyncio
 async def test_select_pcm_format_folds_surround_source_to_stereo() -> None:
-    """A surround source stays stereo while the player has not turned surround output on."""
+    """A surround source is narrowed to stereo, since no output format carries more."""
     audio = _make_streams_audio()
     player = _make_player(supported=[(44100, 16), (48000, 24)])
     streamdetails = _make_streamdetails(sample_rate=48000, bit_depth=24, channels=6)
@@ -223,38 +221,6 @@ async def test_select_pcm_format_folds_surround_source_to_stereo() -> None:
     fmt = await audio.select_pcm_format(player, streamdetails, crossfade_enabled=False)
 
     assert fmt.channels == 2
-
-
-@pytest.mark.asyncio
-async def test_select_pcm_format_uses_the_player_layout() -> None:
-    """
-    A player with surround output on is given that layout for every source.
-
-    Four channels sits between stereo and 5.1. The format the stream is opened
-    in is still six, which is what the next item of the same queue is read as.
-    """
-    audio = _make_streams_audio()
-    player = _make_player(supported=[(48000, 24)])
-    player.group_members = []
-    player.protocol_id = "sendspin_player"
-    player.output_codec = ContentType.FLAC
-    player.playable_formats = [
-        PlayableFormat(ContentType.FLAC, (48000,), (24,), channels=(2, 4, 6))
-    ]
-
-    def _protocol_value(_protocol_id: str, key: str, default: str | None = None) -> str | None:
-        if key == CONF_SURROUND_OUTPUT:
-            return "5.1"
-        return default
-
-    audio.mass.config.get_protocol_value = _protocol_value  # type: ignore[method-assign]
-    streamdetails = _make_streamdetails(sample_rate=48000, bit_depth=24, channels=6)
-    fmt = await audio.select_pcm_format(player, streamdetails, crossfade_enabled=False)
-    assert fmt.channels == 6
-
-    streamdetails.audio_format.channels = 4
-    quad = await audio.select_pcm_format(player, streamdetails, crossfade_enabled=False)
-    assert quad.channels == 6
 
 
 @pytest.mark.asyncio

@@ -230,36 +230,19 @@ def test_get_ffmpeg_args_names_layout_up_to_stereo(channels: int, expected_layou
         assert part[part.index("-channel_layout") + 1] == expected_layout
 
 
-def test_get_ffmpeg_args_names_quad_for_four_channels() -> None:
-    """Four-channel PCM is quad. Unnamed, FFmpeg uses 4.0 and drops a rear on decode."""
+def test_get_ffmpeg_args_omits_layout_above_stereo() -> None:
+    """Surround PCM is described by its channel count alone, never as a stereo layout."""
     fmt = AudioFormat(
         content_type=ContentType.PCM_S24LE,
         sample_rate=48000,
         bit_depth=24,
-        channels=4,
+        channels=6,
     )
 
     input_args, output_args = _split_at_input(get_ffmpeg_args(fmt, fmt, []))
 
     for part in (input_args, output_args):
-        assert part[part.index("-ac") + 1] == "4"
-        assert part[part.index("-channel_layout") + 1] == "quad"
-
-
-@pytest.mark.parametrize("channels", [6, 8])
-def test_get_ffmpeg_args_omits_layout_above_quad(channels: int) -> None:
-    """Five-one and seven-one already default to the FLAC layout, so the count is enough."""
-    fmt = AudioFormat(
-        content_type=ContentType.PCM_S24LE,
-        sample_rate=48000,
-        bit_depth=24,
-        channels=channels,
-    )
-
-    input_args, output_args = _split_at_input(get_ffmpeg_args(fmt, fmt, []))
-
-    for part in (input_args, output_args):
-        assert part[part.index("-ac") + 1] == str(channels)
+        assert part[part.index("-ac") + 1] == "6"
         assert "-channel_layout" not in part
 
 
@@ -1259,33 +1242,6 @@ async def test_ffmpeg_stream_ignores_cancelled_stdin_feeder() -> None:
     assert b"".join(chunks) == b"\x00" * _BYTES_PER_SECOND
 
 
-async def test_ffmpeg_stream_yields_whole_surround_frames() -> None:
-    """A 5.1 PCM stream yields only whole 24-byte frames, including after a short pipe read."""
-    surround = AudioFormat(
-        content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=6
-    )
-    frame_size = 24
-    # 8192 is a common short pipe read and is not a multiple of 24.
-    payload = (bytes(range(256)) * 40)[:8200]
-
-    async def source() -> AsyncGenerator[bytes]:
-        yield payload
-
-    chunks = await _collect_chunks(
-        get_ffmpeg_stream(
-            audio_input=source(),
-            input_format=surround,
-            output_format=surround,
-        )
-    )
-
-    assert chunks
-    assert all(len(chunk) % frame_size == 0 for chunk in chunks)
-    joined = b"".join(chunks)
-    assert len(joined) % frame_size == 0
-    assert joined == payload[: len(payload) - (len(payload) % frame_size)]
-
-
 async def test_cancelled_stdin_feeder_does_not_hang_on_a_full_pipe() -> None:
     """A cancelled stdin feeder blocked on a full pipe returns instead of waiting on the EOF."""
 
@@ -1491,15 +1447,17 @@ async def test_overlay_stream_preserves_stereo_image(overlay_file_wide_stereo: P
 # -- overlay volume filter --
 
 
-def test_overlay_volume_filter_compensates_only_for_a_stereo_output() -> None:
-    """Only the widening to stereo costs a mono source level, so only there is it scaled up."""
+def test_overlay_volume_filter_compensates_where_a_mono_source_is_widened() -> None:
+    """The widening to a front pair costs a mono source level, so there it is scaled up."""
     stereo_output = _get_overlay_volume_filter(100, 2)
     assert "nb_channels" in stereo_output
     # a comma would read as the end of this filter in the graph
     assert "," not in stereo_output
-    # a mono source keeps its level when it is widened further, or not at all
+    # a mono source keeps its level when it is not widened
     assert _get_overlay_volume_filter(100, 1) == "volume=1.0"
-    assert _get_overlay_volume_filter(60, 6) == "volume=0.6"
+    # in 5.1 and 7.1 it plays on the front pair, widened as for stereo
+    assert _get_overlay_volume_filter(100, 6) == stereo_output
+    assert _get_overlay_volume_filter(100, 8) == stereo_output
 
 
 def test_overlay_mixer_loops_its_source() -> None:
@@ -1507,27 +1465,6 @@ def test_overlay_mixer_loops_its_source() -> None:
     (overlay,) = _build_overlay_mixer("/sound.wav", _PCM_FORMAT, 100).inputs
     # a local file has nothing to reconnect to
     assert overlay.input_args == ["-stream_loop", "-1"]
-
-
-def test_overlay_mixer_names_the_surround_layout() -> None:
-    """
-    A stereo overlay on a surround stream is conformed to that layout.
-
-    Six channels are 5.1. Four, between stereo and 5.1, are quad. Eight are 7.1.
-    The overlay then lands on the front pair.
-    """
-    quad = AudioFormat(
-        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=4
-    )
-    six = AudioFormat(
-        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=6
-    )
-    eight = AudioFormat(
-        content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=8
-    )
-    assert "channel_layouts=quad" in _build_overlay_mixer("/sound.wav", quad, 100).inputs[0].filters
-    assert "channel_layouts=5.1" in _build_overlay_mixer("/sound.wav", six, 100).inputs[0].filters
-    assert "channel_layouts=7.1" in _build_overlay_mixer("/sound.wav", eight, 100).inputs[0].filters
 
 
 def test_overlay_mixer_reconnects_for_http_sources() -> None:

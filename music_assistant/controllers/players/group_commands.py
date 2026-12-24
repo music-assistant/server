@@ -36,6 +36,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     system_auth_context,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.audio import two_channel_output_mode
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
@@ -541,8 +542,10 @@ class GroupCommandsMixin(_PlayerControllerBase):
         output_channels = self.mass.streams.audio.get_output_channels
         if PlayerFeature.MULTI_DEVICE_DSP not in session.supported_features and (
             self.mass.streams.audio.player_dsp_active(new_leader_id)
-            or output_channels(new_leader_protocol, new_leader_protocol.protocol_id)
-            != output_channels(session, session.protocol_id)
+            or two_channel_output_mode(
+                output_channels(new_leader_protocol, new_leader_protocol.protocol_id)
+            )
+            != two_channel_output_mode(output_channels(session, session.protocol_id))
         ):
             return None
         # the overlay is mixed into the stream when it opens, and goes with each player

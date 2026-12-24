@@ -7,7 +7,7 @@ import logging
 import re
 import struct
 import urllib.parse
-from collections.abc import AsyncGenerator, Iterable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator
 from contextlib import aclosing, suppress
 from typing import TYPE_CHECKING, Final
 
@@ -25,12 +25,12 @@ from music_assistant_models.streamdetails import MultiPartPath
 from music_assistant.constants import (
     MASS_LOGGER_NAME,
     MASS_USER_AGENT,
+    MULTI_CHANNEL_LAYOUTS,
     VERBOSE_LOG_LEVEL,
 )
 
 from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
 from .process import communicate
-from .surround import buffer_channels
 
 if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
@@ -52,15 +52,20 @@ _EBUR128_TRUE_PEAK_RE: Final = re.compile(
     r"True peak:.*?Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL
 )
 
-# Size of the plain wave header. Stereo keeps this form. More than two channels
-# uses the extensible header, which carries the channel mask.
+# Size of the plain wave header in front of a WAV stream of one or two channels, see
+# create_streaming_wave_header. More than two channels gets the extensible header, which
+# carries the speaker mask of the layout.
 WAVE_HEADER_SIZE: Final[int] = 44
 WAVE_EXTENSIBLE_HEADER_SIZE: Final[int] = 68
-# Speaker masks of the layouts the server stores, in FLAC order.
 _WAVE_CHANNEL_MASK: Final[dict[int, int]] = {
-    4: 0x0033,  # front left, front right, back left, back right
     6: 0x003F,  # 5.1
     8: 0x063F,  # 7.1
+}
+# numpy's name of the sample type of the PCM formats whose samples it reads as they are
+_PCM_SAMPLE_TYPES: Final[dict[ContentType, str]] = {
+    ContentType.PCM_S16LE: "<i2",
+    ContentType.PCM_S32LE: "<i4",
+    ContentType.PCM_F32LE: "<f4",
 }
 # KSDATAFORMAT_SUBTYPE_PCM
 _WAVE_SUBTYPE_PCM: Final[bytes] = bytes.fromhex("0100000000001000800000aa00389b71")
@@ -163,22 +168,39 @@ def take_aligned_pcm(pending: bytearray, pcm_format: AudioFormat) -> bytes:
     """
     Return the whole frames held in pending and leave a partial frame behind.
 
-    A pipe read can split a frame. Stereo F32 frames are 8 bytes, so a short
-    read of 8192 bytes is still whole. Six-channel F32 frames are 24 bytes, and
-    8192 leaves 8 bytes that belong with the next read.
-
     :param pending: PCM bytes collected so far. Whole frames are removed.
     :param pcm_format: Format of the audio in pending.
     """
-    frame_size = (pcm_format.bit_depth // 8) * pcm_format.channels
-    if frame_size <= 0:
-        aligned = bytes(pending)
-        pending.clear()
-        return aligned
+    frame_size = max(1, (pcm_format.bit_depth // 8) * pcm_format.channels)
     aligned_len = len(pending) - (len(pending) % frame_size)
     aligned = bytes(pending[:aligned_len])
     del pending[:aligned_len]
     return aligned
+
+
+async def iter_whole_pcm_frames(
+    chunks: AsyncIterator[bytes], pcm_format: AudioFormat
+) -> AsyncGenerator[bytes]:
+    """
+    Yield PCM audio in chunks that each hold whole frames.
+
+    A frame cut at the end of a chunk is held back and joins the next chunk. A partial
+    frame left at the end of the audio is dropped.
+
+    :param chunks: The PCM audio, cut at any byte.
+    :param pcm_format: Format of that audio.
+    """
+    # a pipe read ends at any byte: 8192 bytes hold whole stereo F32 frames (8 bytes),
+    # but end 8 bytes into a six-channel one (24 bytes)
+    frame_size = max(1, (pcm_format.bit_depth // 8) * pcm_format.channels)
+    pending = bytearray()
+    async for chunk in chunks:
+        if not pending and len(chunk) % frame_size == 0:
+            yield chunk
+            continue
+        pending.extend(chunk)
+        if aligned := take_aligned_pcm(pending, pcm_format):
+            yield aligned
 
 
 async def strip_silence(
@@ -249,8 +271,8 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
     """
     Generate the wave header of a stream.
 
-    Stereo keeps the plain 44-byte header. A wider stream gets the extensible
-    header and the channel mask of its layout, because a plain header has no mask.
+    One or two channels get the plain 44-byte header, more channels the extensible one
+    with the speaker mask of the layout.
 
     :param audio_format: The PCM format the audio behind the header is in.
     :param data_size: Size of that audio in bytes, or None when it is not known up front.
@@ -299,6 +321,62 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
         + b"data"
         + struct.pack("<L", data_chunk_size)
     )
+
+
+def fold_pcm_to_stereo(pcm: bytes, pcm_format: AudioFormat) -> bytes:
+    """
+    Return 5.1 or 7.1 PCM audio as its stereo mix, in the sample format it came in.
+
+    The mix is the one ffmpeg makes when it folds these layouts to stereo for playback.
+    This is blocking work for a thread.
+
+    :param pcm: Interleaved PCM in whole frames.
+    :param pcm_format: Format of that audio: s16le, s24le, s32le or f32le in six or eight
+        channels.
+    :raises ValueError: For audio in another format.
+    """
+    # numpy is imported here to keep it off the server startup path
+    import numpy as np  # noqa: PLC0415
+
+    channels = pcm_format.channels
+    content_type = pcm_format.content_type
+    if channels not in MULTI_CHANNEL_LAYOUTS:
+        raise ValueError(f"No stereo mix for {channels} channels")
+    if content_type == ContentType.PCM_S24LE:
+        packed = np.frombuffer(pcm, dtype=np.uint8).reshape(-1, 3)
+        # the top byte carries the sign
+        samples = (
+            packed[:, 0].astype(np.int32)
+            | (packed[:, 1].astype(np.int32) << 8)
+            | (packed[:, 2].astype(np.int8).astype(np.int32) << 16)
+        )
+    elif content_type in _PCM_SAMPLE_TYPES:
+        samples = np.frombuffer(pcm, dtype=_PCM_SAMPLE_TYPES[content_type])
+    else:
+        raise ValueError(f"No stereo mix for {content_type.value} audio")
+    frames = samples.reshape(-1, channels).astype(np.float64)
+    # both layouts start with FL FR FC LFE, followed by the left and right of the back pair
+    # and, in 7.1, of the side pair. The front channel plays at unity, the centre, back and
+    # side at -3 dB and the LFE not at all, scaled as a whole so that it never clips
+    # (rematrix_maxval=1, see _get_channel_conform_filter)
+    minus_3db = 0.5**0.5
+    scale = 1 / (1 + minus_3db * (channels - 2) / 2)
+    centre = frames[:, 2]
+    mix = np.empty((len(frames), 2))
+    mix[:, 0] = frames[:, 0] + minus_3db * (centre + frames[:, 4::2].sum(axis=1))
+    mix[:, 1] = frames[:, 1] + minus_3db * (centre + frames[:, 5::2].sum(axis=1))
+    mix *= scale
+    if content_type == ContentType.PCM_F32LE:
+        return mix.astype("<f4").tobytes()
+    mixed = np.rint(mix).astype(np.int32)
+    if content_type != ContentType.PCM_S24LE:
+        return mixed.astype(_PCM_SAMPLE_TYPES[content_type]).tobytes()
+    packed = np.empty((mixed.size, 3), dtype=np.uint8)
+    flat = mixed.reshape(-1)
+    packed[:, 0] = flat & 0xFF
+    packed[:, 1] = (flat >> 8) & 0xFF
+    packed[:, 2] = (flat >> 16) & 0xFF
+    return packed.tobytes()
 
 
 def parse_extinf_metadata(extinf_line: str) -> dict[str, str]:
@@ -833,19 +911,42 @@ def is_dsd_stream(streamdetails: StreamDetails) -> bool:
     return True
 
 
-def decoded_pcm_format(streamdetails: StreamDetails, max_channels: int = 2) -> AudioFormat:
+def two_channel_output_mode(output_channels: str) -> str:
+    """
+    Return how an output channels setting plays a stream of two channels.
+
+    That is stereo, left, right or mono: a 5.1 or 7.1 choice plays such a stream as stereo.
+
+    :param output_channels: The output channels setting of the protocol that renders the audio.
+    """
+    return "stereo" if output_channels in MULTI_CHANNEL_LAYOUTS.values() else output_channels
+
+
+def decoded_channels(source_channels: int, stream_channels: int = 2) -> int:
+    """
+    Return the channel count a source is decoded to for a stream.
+
+    One and two channels stay as they are. A wider source is decoded to stereo for a
+    stereo stream and to the nearest of 5.1 and 7.1 for a wider one, never to more
+    channels than the stream has.
+
+    :param source_channels: Channel count of the source.
+    :param stream_channels: Channel count of the stream the audio plays in.
+    """
+    if source_channels <= 2 or stream_channels <= 2:
+        return min(source_channels, 2)
+    return min(stream_channels, 6 if source_channels <= 6 else 8)
+
+
+def decoded_pcm_format(streamdetails: StreamDetails, stream_channels: int = 2) -> AudioFormat:
     """
     Return the PCM output format to request from FFmpeg for the arriving audio.
 
-    ``max_channels`` is the width the player plays. Stereo stays two channels.
-    A wider source is stored at the player's layout, so the decode does not
-    fold it down before the stream is read.
-
     :param streamdetails: The stream whose decoded PCM format is required.
-    :param max_channels: The most channels the player of this stream plays.
+    :param stream_channels: Channel count of the stream the audio plays in.
     """
     arriving = arriving_audio_format(streamdetails)
-    channels = buffer_channels(arriving.channels, max_channels)
+    channels = decoded_channels(arriving.channels, stream_channels)
     if is_dsd_stream(streamdetails):
         # DSF's probed 8-bit depth maps to S32 output but still sizes chunks as
         # 8-bit PCM. Request F32 with matching accounting, also preserving the

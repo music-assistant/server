@@ -1155,15 +1155,3 @@ def test_the_largest_wav_file_has_a_header_that_holds_its_size() -> None:
     header = FileStream(output_format, output_format, frames, 60).head(range(44))
     assert struct.unpack("<L", header[4:8])[0] == 36 + frames * 4 <= 0xFFFFFFFF
     assert struct.unpack("<L", header[40:44])[0] == frames * 4
-
-
-def test_a_surround_wav_file_counts_the_extensible_header() -> None:
-    """A six-channel WAV ends where the extensible header can no longer count its size."""
-    output_format = AudioFormat(
-        content_type=ContentType.WAV, sample_rate=44100, bit_depth=16, channels=6
-    )
-    frame_size = 12
-    max_data = 0xFFFFFFFF - (68 - 8)
-    frames = max_data // frame_size
-    assert fits_in_file(frames, output_format)
-    assert not fits_in_file(frames + 1, output_format)

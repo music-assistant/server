@@ -195,22 +195,14 @@
     },
     "output_channels": {
       "label": "Output channel mode",
-      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players.",
+      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. A player that can play surround sound also offers 5.1 and 7.1: music in surround then plays on all of its speakers, and stereo music on the front left and right speakers.",
       "options": {
         "stereo": "Stereo (both channels)",
+        "5.1": "5.1 surround",
+        "7.1": "7.1 surround",
         "left": "Left channel only",
         "right": "Right channel only",
         "mono": "Mono (both channels)"
-      }
-    },
-    "surround_output": {
-      "label": "Surround output",
-      "description": "Off sends the stereo mix. 4.0, 5.1 and 7.1 send that layout. A stereo source stays on the front speakers. Other players stay stereo.",
-      "options": {
-        "off": "Off",
-        "4.0": "4.0",
-        "5.1": "5.1",
-        "7.1": "7.1"
       }
     },
     "playback_quality": {

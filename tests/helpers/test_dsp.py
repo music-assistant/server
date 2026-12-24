@@ -272,21 +272,6 @@ def test_parametric_eq_per_channel_preamp() -> None:
     ]
 
 
-def test_parametric_eq_preamp_keeps_a_surround_layout() -> None:
-    """A per-channel preamp on 5.1 changes the front pair and copies the other channels."""
-    dsp_filter = ParametricEQFilter(
-        enabled=True,
-        preamp=0.0,
-        per_channel_preamp={AudioChannel.FL: -6.0},
-        bands=[],
-    )
-    surround = AudioFormat(sample_rate=48000, channels=6)
-    expected_gain = 10 ** (-6.0 / 20)
-    params = filter_to_ffmpeg_params(dsp_filter, surround, ir_dir=IR_DIR, irs={})
-    assert params == [f"pan=5.1|FL={expected_gain}*FL|FR=FR|FC=FC|LFE=LFE|BL=BL|BR=BR"]
-    assert "pan=stereo" not in params[0]
-
-
 def test_parametric_eq_peak_band() -> None:
     """Test that an enabled peak band maps to a biquad filter with cookbook coefficients."""
     band = ParametricEQBand(
@@ -436,14 +421,6 @@ def test_compressor_knee_db_maps_to_linear_factor() -> None:
     soft_params = filter_to_ffmpeg_params(soft_knee, INPUT_FORMAT, ir_dir=IR_DIR, irs={})
     assert isinstance(soft_params[0], str)
     assert f":knee={10 ** (18.0 / 20)}:" in soft_params[0]
-
-
-@pytest.mark.usefixtures("libsoxr")
-def test_convolution_is_skipped_on_a_surround_stream() -> None:
-    """A stereo impulse response would drop the other channels, so 5.1 skips it."""
-    dsp_filter = ConvolutionFilter(enabled=True, ir_id="abc123")
-    surround = AudioFormat(sample_rate=48000, channels=6)
-    assert filter_to_ffmpeg_params(dsp_filter, surround, ir_dir=IR_DIR, irs={}) == []
 
 
 @pytest.mark.usefixtures("libsoxr")

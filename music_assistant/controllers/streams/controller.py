@@ -170,7 +170,6 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stream,
 )
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
-from music_assistant.helpers.surround import codec_channel_count
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -941,6 +940,23 @@ class StreamsController(CoreController):
             player, queue_item, output_codec, requested_format, settles
         )
 
+    def queue_item_codec(self, player: PlayerProtocol, queue_item: QueueItem) -> ContentType:
+        """
+        Return the codec the stream a queue item plays in goes out in for a player.
+
+        That is the codec its stream url names (see `resolve_stream_url`): that of the flow
+        stream for a player that plays its queue as one, else that of the item.
+
+        :param player: The protocol that renders the stream.
+        :param queue_item: The queue item the stream carries.
+        """
+        source_is_lossy = not _plays_as_flow(
+            player, queue_item.media_type
+        ) and self._item_delivery.source_is_lossy(
+            queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
+        )
+        return player.output_codec_for(queue_item.media_type, source_is_lossy)
+
     def serves_as_file(
         self,
         player: PlayerProtocol,
@@ -1187,11 +1203,17 @@ class StreamsController(CoreController):
 
         # work out output format/details
         fmt = request.match_info["fmt"]
-        content_type = ContentType.try_parse(fmt)
-        # a surround player is given its layout, with the announcement on the front pair
-        layout = codec_channel_count(self.mass, player, content_type)
-        channels = layout if layout > 2 and content_type.is_lossless() else 2
-        audio_format = AudioFormat(content_type=content_type, channels=channels)
+        audio_format = AudioFormat(content_type=ContentType.try_parse(fmt))
+        if self.audio.stream_channel_count(player, audio_format.content_type) > 2:
+            # in a 5.1 or 7.1 stream the announcement plays on the front pair, in a sample
+            # rate and bit depth the player lists that layout in
+            audio_format = await self.audio.get_output_format(
+                output_format_str=fmt,
+                player=player,
+                content_sample_rate=audio_format.sample_rate,
+                content_bit_depth=audio_format.bit_depth,
+                media_type=MediaType.ANNOUNCEMENT,
+            )
 
         fixed_content_length = self._announcement_requires_content_length(player_id, announce_data)
 
@@ -1594,10 +1616,8 @@ class StreamsController(CoreController):
         mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
         # an item served in parts (a file or an HLS stream with its length) keeps its own
         # pace, so it gets no live DSP stage
-        dsp_stage = (
-            self.item_delivery(player, queue_item, ContentType.try_parse(request.match_info["fmt"]))
-            == Delivery.STREAM
-        )
+        output_codec = ContentType.try_parse(request.match_info["fmt"])
+        dsp_stage = self.item_delivery(player, queue_item, output_codec) == Delivery.STREAM
 
         # pick output format based on the streamdetails and player capabilities
         pcm_format = await self.audio.select_pcm_format(
@@ -1606,6 +1626,7 @@ class StreamsController(CoreController):
             crossfade_enabled=mix_mode is not None,
             overlay_active=mix_overlay,
             dsp_stage=dsp_stage,
+            output_codec=output_codec,
         )
         output_format = await self.audio.get_output_format(
             output_format_str=request.match_info["fmt"],
@@ -1993,6 +2014,7 @@ class StreamsController(CoreController):
             crossfade_enabled=self.flow_stream_blends_items(queue, start_queue_item),
             overlay_active=mix_overlay,
             dsp_stage=True,
+            output_codec=ContentType.try_parse(request.match_info["fmt"]),
         )
 
         # work out output format/details
