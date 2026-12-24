@@ -42,6 +42,7 @@ USERINFO_PROFILE_CLAIMS: Final[dict[str, type | tuple[type, ...]]] = {
 METADATA_TTL: Final = 3600
 KEYS_TTL: Final = 3600
 FORCED_KEYS_REFRESH_INTERVAL: Final = 30
+KEYS_RETRY_INTERVAL: Final = 30
 CLOCK_LEEWAY: Final = 30
 REQUEST_TIMEOUT: Final = 15
 MAX_RESPONSE_SIZE: Final = 1024 * 1024
@@ -307,7 +308,15 @@ class OIDCClient:
                     return self._keys
             if force:
                 self._keys_forced_at = now
-            keys = await _fetch_keys(self.session, jwks_uri)
+            try:
+                keys = await _fetch_keys(self.session, jwks_uri)
+            except OIDCError:
+                if self._keys is None:
+                    raise
+                # the keys we have still verify the tokens of a provider that did not rotate
+                # them; the next sign-ins use them too before the key set is asked for again
+                self._keys_expires_at = now + KEYS_RETRY_INTERVAL
+                return self._keys
             self._keys = keys
             self._keys_expires_at = now + KEYS_TTL
             return keys
@@ -598,11 +607,12 @@ def _select_signing_key(keys: dict[str, Any], header: dict[str, Any]) -> jwt.PyJ
     :param header: The token's unverified header.
     """
     algorithm = header["alg"]
+    key_type = "EC" if algorithm.startswith("ES") else "RSA"
     candidates = [
         key
         for key in keys["keys"]
         if isinstance(key, dict)
-        and key.get("kty") in ("RSA", "EC")
+        and key.get("kty") == key_type
         and key.get("use", "sig") == "sig"
         and isinstance(key.get("key_ops", ["verify"]), list)
         and "verify" in key.get("key_ops", ["verify"])

@@ -516,6 +516,39 @@ async def test_a_key_set_without_exactly_one_match_is_rejected(
     assert idp.keys_requests == 2
 
 
+async def test_a_key_for_another_kind_of_signature_is_not_a_candidate(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """A token without a key ID finds its key next to one that signs in another way."""
+    rsa_key = jwt.algorithms.RSAAlgorithm.to_jwk(idp.key.public_key(), as_dict=True)
+    ec_key = jwt.algorithms.ECAlgorithm.to_jwk(
+        ec.generate_private_key(ec.SECP256R1()).public_key(), as_dict=True
+    )
+    idp.published_keys = {"keys": [{**rsa_key, "kid": idp.kid}, {**ec_key, "kid": "ec-key"}]}
+    idp.id_token = sign_with(idp, idp.key, omit_kid=True)
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert idp.keys_requests == 1
+
+
+async def test_a_failed_key_refresh_keeps_the_keys_it_has(
+    client: OIDCClient, idp: IdentityProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sign-ins verify with the last key set while the provider can not serve a new one."""
+    monkeypatch.setattr("music_assistant.helpers.oidc.KEYS_TTL", 0)
+    await authenticate(client)
+    idp.published_keys = {"keys": "none"}
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert (await authenticate(client))["sub"] == "subject-1"
+    assert idp.keys_requests == 2
+
+
+async def test_a_first_sign_in_needs_a_key_set(client: OIDCClient, idp: IdentityProvider) -> None:
+    """Without any key set there is nothing to verify an ID token with."""
+    idp.published_keys = {"keys": "none"}
+    with pytest.raises(OIDCError, match="key set"):
+        await authenticate(client)
+
+
 async def test_userinfo_fills_in_profile_claims_the_id_token_leaves_out(
     client: OIDCClient, idp: IdentityProvider
 ) -> None:
