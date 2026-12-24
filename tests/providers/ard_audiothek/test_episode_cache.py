@@ -167,11 +167,12 @@ async def test_wait_asked_by_ard_holds_back_the_next_requests() -> None:
         patch.object(aiohttp.ClientSession, "post", post),
     ):
         async with await provider.get_client() as session:
-            with pytest.raises(TransportServerError):
+            with pytest.raises(RateLimited) as refused:
                 await session.execute(livestream_query)
             with pytest.raises(RateLimited):
                 await session.execute(livestream_query)
 
+    assert refused.value.backoff_time == 120
     assert post.call_count == 1
 
 
@@ -186,7 +187,7 @@ async def test_too_many_requests_without_a_wait_holds_back_the_next_requests() -
         patch.object(aiohttp.ClientSession, "post", post),
     ):
         async with await provider.get_client() as session:
-            with pytest.raises(TransportServerError):
+            with pytest.raises(RateLimited):
                 await session.execute(livestream_query)
 
     assert throttler.cooldown_remaining > 0

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 from gql import Client, GraphQLRequest
 from gql.transport.aiohttp import AIOHTTPTransport
+from gql.transport.exceptions import TransportServerError
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
@@ -184,13 +185,22 @@ class _ThrottledTransport(AIOHTTPTransport):
         """
         Execute the request once a slot of the rate limit is free.
 
-        :raises RateLimited: While ARD has asked to wait for longer than a request waits.
+        :raises RateLimited: When ARD reports too many requests, and while it has asked to
+            wait for longer than a request waits.
         """
         # the query objects are shared, so a request that runs while this one waits for
         # a slot sets its own variables on the same object: keep the ones of this request
         request = GraphQLRequest(request)
         async with GRAPHQL_THROTTLER.acquire(), asyncio.timeout(GRAPHQL_REQUEST_TIMEOUT):
-            return await super().execute(request, extra_args=extra_args, upload_files=upload_files)
+            try:
+                return await super().execute(
+                    request, extra_args=extra_args, upload_files=upload_files
+                )
+            except TransportServerError as err:
+                if err.code != 429:
+                    raise
+                wait = math.ceil(GRAPHQL_THROTTLER.cooldown_remaining)
+                raise RateLimited("ARD Audiothek rate limit", backoff_time=wait) from err
 
     async def _prepare_result(self, response: aiohttp.ClientResponse) -> ExecutionResult:
         """Return the result of an answer, holding back the next requests when ARD asks to wait."""
