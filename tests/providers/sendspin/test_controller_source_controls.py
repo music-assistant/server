@@ -12,6 +12,7 @@ from aiosendspin.models.types import RepeatMode as SendspinRepeatMode
 from music_assistant_models.enums import RepeatMode
 from music_assistant_models.player import PlayerSource
 
+from music_assistant.controllers.players import PlayerController
 from music_assistant.providers.sendspin.player import SUPPORTED_GROUP_COMMANDS, SendspinPlayer
 
 
@@ -27,6 +28,9 @@ def _leader_player(owner: SimpleNamespace, groups: dict[str, SimpleNamespace]) -
     player.player = owner
     player.mass.players.get_active_queue.return_value = None
     player.mass.players.get_player = groups.get
+    player.mass.players.get_playback_owner = partial(
+        PlayerController.get_playback_owner, player.mass.players
+    )
     for name in (
         "_playback_owner",
         "_active_queue_or_source",

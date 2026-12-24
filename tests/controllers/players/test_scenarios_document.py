@@ -17,6 +17,8 @@ SUITE = REPO / SUITE_PATH
 # test files in the suite that test the harness rather than a scenario
 NOT_SCENARIOS = frozenset({"test_harness.py"})
 
+CHAPTER = re.compile(r"^## (.*)$", re.MULTILINE)
+CHAPTER_LINK = re.compile(r"^- \[(.+)\]\(#([\w-]+)\) \([A-Z]+\)$", re.MULTILINE)
 HEADING = re.compile(r"^### (.*)$", re.MULTILINE)
 ENTRY = re.compile(r"([A-Z]+-[1-9]\d*) · \S.*")
 TEST = re.compile(r"`((?:tests/[\w/]+/)?test_\w+\.py)::(test_\w+)`")
@@ -31,8 +33,9 @@ def test_the_scenarios_document_names_every_scenario_test_once() -> None:
     harness tests excepted). Each entry of the document has a heading with a unique id, an
     end-to-end line that says what a run needs or why it can not be one, and the tests that
     prove it, as `file::test` within tests/scenarios or with the full path of a test
-    elsewhere; no test is named by two entries, however it is written. On a failure, the
-    message lists every entry or test that is out of step and what to do about it.
+    elsewhere; no test is named by two entries, however it is written. The chapter list links
+    every chapter that follows it, in their order. On a failure, the message lists every entry,
+    test or chapter that is out of step and what to do about it.
     """
     problems = _problems(DOC.read_text(), SUITE)
     lines = "\n  ".join(problems)
@@ -44,12 +47,19 @@ def test_the_scenarios_document_names_every_scenario_test_once() -> None:
     [
         ("malformed_heading", "is no entry heading"),
         ("id_zero", "is no entry heading"),
+        ("id_twice", "is the id of 2 entries"),
+        ("entry_without_a_test", "names no test"),
+        ("test_that_does_not_exist", "which does not exist"),
+        ("no_end_to_end_line", "has no end-to-end line"),
         ("external_test_named_twice", "keep it in the one entry"),
         ("suite_test_named_by_its_full_path_too", "keep it in the one entry"),
         ("bare_possible_with", "says 'possible with' and not with what"),
         ("no_without_a_reason", "says 'no' without a reason"),
         ("test_class", "is a test class"),
         ("unnamed_test", "is named by no entry"),
+        ("chapter_not_listed", "is not in the chapter list"),
+        ("listed_chapter_that_is_none", "which is no chapter"),
+        ("chapters_listed_out_of_order", "is not in the order of the chapters"),
     ],
 )
 def test_the_check_catches_a_document_out_of_step(tmp_path: Path, case: str, message: str) -> None:
@@ -75,18 +85,18 @@ def _problems(doc: str, suite: Path) -> list[str]:
     """
     parts = HEADING.split(doc)[1:]
     entries: list[tuple[str, str]] = []
-    problems: list[str] = []
+    problems = _chapter_list_problems(doc)
     for heading, body in zip(parts[::2], parts[1::2], strict=True):
         if (entry := ENTRY.fullmatch(heading)) is None:
             problems.append(
-                f"'### {heading}' is no entry heading: write it as '### CHAPTER-n · the rule', "
+                f"'### {heading}' is no entry heading: write it as '### PREFIX-n · the rule', "
                 "with n from 1"
             )
             continue
         entries.append((entry.group(1), body))
     problems += [
         f"{entry_id} is the id of {count} entries: give all but one the next free number of "
-        "their chapter"
+        "their prefix"
         for entry_id, count in Counter(entry_id for entry_id, _ in entries).items()
         if count > 1
     ]
@@ -125,6 +135,45 @@ def _problems(doc: str, suite: Path) -> list[str]:
             if f"{SUITE_PATH}/{path.name}::{name}" not in named
         ]
     return problems
+
+
+def _chapter_list_problems(doc: str) -> list[str]:
+    """
+    Return every way the chapter list differs from the chapters that follow it.
+
+    :param doc: The text of the scenarios document.
+    """
+    headings = CHAPTER.split(doc)[1:]
+    sections = dict(zip(headings[::2], headings[1::2], strict=True))
+    chapters = list(sections)[list(sections).index("Chapters") + 1 :]
+    expected = [(name, _anchor(name)) for name in chapters]
+    listed = CHAPTER_LINK.findall(sections["Chapters"])
+    problems = [
+        f"the chapter list links [{name}](#{anchor}), which is no chapter: link every chapter "
+        "by its heading"
+        for name, anchor in listed
+        if (name, anchor) not in expected
+    ]
+    problems += [
+        f"'## {name}' is not in the chapter list: add '- [{name}](#{anchor}) (PREFIX)'"
+        for name, anchor in expected
+        if (name, anchor) not in listed
+    ]
+    if not problems and listed != expected:
+        problems.append(
+            "the chapter list is not in the order of the chapters: list them as they follow "
+            "each other"
+        )
+    return problems
+
+
+def _anchor(heading: str) -> str:
+    """
+    Return the anchor of a heading, as GitHub makes it.
+
+    :param heading: The text of the heading.
+    """
+    return re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-")
 
 
 def _end_to_end_problems(entry_id: str, body: str) -> list[str]:
@@ -185,12 +234,31 @@ def _out_of_step(case: str, doc: str, tmp_path: Path) -> tuple[str, Path]:
     :param tmp_path: A folder for a copy of the suite.
     """
     entry = _first(r"^### ([A-Z]+)-1 · ", doc)
+    link = _first(r"^- \[.+\]\(#[\w-]+\) \([A-Z]+\)$", doc).group(0)
     match case:
         case "malformed_heading":
             return doc.replace(entry.group(0), f"### {entry.group(1)}-two · ", 1), SUITE
         case "id_zero":
             new = f"### {entry.group(1)}-0 · A rule\n\n{entry.group(0)}"
             return doc.replace(entry.group(0), new, 1), SUITE
+        case "id_twice":
+            second = _first(rf"^### {entry.group(1)}-2 · ", doc).group(0)
+            return doc.replace(second, entry.group(0), 1), SUITE
+        case "entry_without_a_test":
+            return doc + "\n### OTHER-1 · A rule\n\n- End-to-end: **no**: a reason.\n", SUITE
+        case "test_that_does_not_exist":
+            file = _first(r"`(test_\w+\.py)::test_\w+`", doc).group(1)
+            return doc + _entry_naming(f"{file}::test_that_does_not_exist"), SUITE
+        case "no_end_to_end_line":
+            line = _first(r"^- End-to-end: .*$", doc).group(0)
+            return doc.replace(f"{line}\n", "", 1), SUITE
+        case "chapter_not_listed":
+            return doc.replace(f"{link}\n", "", 1), SUITE
+        case "listed_chapter_that_is_none":
+            return doc.replace(link, link.replace("](#", "](#not-", 1), 1), SUITE
+        case "chapters_listed_out_of_order":
+            following = _first(rf"^{re.escape(link)}\n(.*)$", doc).group(1)
+            return doc.replace(f"{link}\n{following}", f"{following}\n{link}", 1), SUITE
         case "external_test_named_twice":
             test = _first(r"`(tests/[\w/]+\.py::test_\w+)`", doc).group(1)
             return doc + _entry_naming(test), SUITE

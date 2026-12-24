@@ -65,7 +65,9 @@ class AirPlaySpeaker(AirPlayPlayer):
 
     @property
     def hires_playback_enabled(self) -> bool:
-        """Return the 24-bit default of the device."""
+        """Return whether its set plays 24-bit, the 24-bit default of the device without one."""
+        if owner := self.owner:
+            return owner.hires_playback_enabled
         return self._hires_route and self._hires_default_enabled
 
     def get_setup_value(self, key: str, default: ConfigValueType = None) -> ConfigValueType:

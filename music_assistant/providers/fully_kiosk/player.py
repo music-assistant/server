@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import ClientError, ClientSession, Fingerprint
@@ -26,10 +26,11 @@ from music_assistant.constants import (
     CONF_SSL_FINGERPRINT,
     CONF_USE_SSL,
     CONF_VERIFY_SSL,
+    IcyMetadata,
     PlaybackQuality,
 )
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.setup_flow import SetupFlowError
 
 if TYPE_CHECKING:
@@ -101,20 +102,24 @@ class FullyKioskPlayer(PlayerProtocol):
         return not self._attr_needs_setup
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the player can play."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, WAV, FLAC and AAC."""
         # Fully Kiosk aborts a long lived MP3 stream after roughly 8m45s and re-requests
         # the url, so radio and long queues never play through. AAC is not affected.
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.FLAC,
-            PlaybackQuality.COMPRESSED: ContentType.AAC,
-        }
+        return [
+            replace(fmt, codec=ContentType.AAC) if fmt.codec == ContentType.MP3 else fmt
+            for fmt in super().playable_formats
+        ]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.COMPRESSED
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None: it plays a stream in the background and shows nothing about it."""
+        return None
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""

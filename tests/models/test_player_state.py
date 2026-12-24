@@ -23,11 +23,13 @@ from music_assistant_models.enums import (
     SleepTimerMode,
 )
 from music_assistant_models.media_items import (
+    Audiobook,
     AudioFormat,
     AudioSource,
     ItemMapping,
     PodcastEpisode,
     ProviderMapping,
+    Radio,
     Track,
 )
 from music_assistant_models.player import (
@@ -46,8 +48,9 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.players.audio_sources import AudioSourceSession
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.models.player_state import (
+    DESCRIPTION_ALBUM_MAX_LENGTH,
     GroupSnapshot,
     PeerSnapshot,
     ProtocolSnapshot,
@@ -66,6 +69,8 @@ from tests.common import (
 )
 
 PLAYER_ID = "player_1"
+# the own queue of a player, with an id of its own
+OWN_QUEUE_ID = "queue_1"
 NOW = 1000.0
 SOURCE_URI = "spotify_connect--test://audio_source/main"
 
@@ -151,10 +156,15 @@ def _queue(queue_id: str = PLAYER_ID, **values: Any) -> QueueSnapshot:
     )
 
 
-def _queue_item(**values: Any) -> QueueItem:
-    """Return an item of the player's queue."""
+def _queue_item(queue_id: str = PLAYER_ID, **values: Any) -> QueueItem:
+    """
+    Return an item of a queue.
+
+    :param queue_id: Id of the queue that holds the item.
+    :param values: Values of the item.
+    """
     item_values: dict[str, Any] = {"queue_item_id": "item_1", "name": "Item", "duration": 200}
-    return QueueItem(queue_id=PLAYER_ID, **(item_values | values))
+    return QueueItem(queue_id=queue_id, **(item_values | values))
 
 
 def _audio_source(**values: Any) -> AudioSource:
@@ -757,6 +767,84 @@ class TestPlaybackPosition:
         assert state.elapsed_time == 8.0
         assert state.elapsed_time_last_updated == NOW - 2
 
+    @pytest.mark.parametrize(
+        "group_state", [PlaybackState.PLAYING, PlaybackState.PAUSED, PlaybackState.IDLE]
+    )
+    def test_member_of_a_speaker_group_plays_what_the_group_reports(
+        self, group_state: PlaybackState
+    ) -> None:
+        """A member that only plays through a speaker group of its own shows its playback."""
+        group = _group(
+            is_device=True,
+            playback_state=group_state,
+            elapsed_time=12.0,
+            elapsed_time_last_updated=NOW - 1,
+        )
+
+        state = _derive(
+            own=_own(role=None, elapsed_time=3.0, elapsed_time_last_updated=NOW - 9),
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+        )
+
+        assert state.active_group == "group_1"
+        assert state.playback_state == group_state
+        assert state.elapsed_time == 12.0
+        assert state.elapsed_time_last_updated == NOW - 1
+
+    def test_member_of_a_virtual_group_keeps_its_own_playback(self) -> None:
+        """A group Music Assistant forms reads its members, so they do not read it back."""
+        group = _group(playback_state=PlaybackState.PLAYING, elapsed_time=12.0)
+
+        state = _derive(groups=(group,), peers={"group_1": _group_peer(group)})
+
+        assert state.active_group == "group_1"
+        assert state.playback_state == PlaybackState.IDLE
+        assert state.elapsed_time is None
+
+    def test_member_with_an_active_output_keeps_what_that_output_reports(self) -> None:
+        """An output that renders the audio of the member outranks its speaker group."""
+        group = _group(is_device=True, playback_state=PlaybackState.PLAYING, elapsed_time=12.0)
+        protocol = make_protocol_snapshot(
+            "cast_1",
+            playback_state=PlaybackState.PAUSED,
+            elapsed_time=30.0,
+            elapsed_time_last_updated=NOW - 5,
+        )
+
+        state = _derive(
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+            active_output_protocol="cast_1",
+            active_protocol=protocol,
+            linked=(protocol,),
+        )
+
+        assert state.playback_state == PlaybackState.PAUSED
+        assert state.elapsed_time == 30.0
+        assert state.elapsed_time_last_updated == NOW - 5
+
+    def test_member_that_fell_out_of_a_speaker_group_keeps_its_own_playback(self) -> None:
+        """A member that the group still counts but no longer plays on does not hear it."""
+        group = _group(
+            is_device=True,
+            group_members=["other"],
+            static_group_members=["other", PLAYER_ID],
+            counts_in=True,
+            playback_state=PlaybackState.PLAYING,
+            elapsed_time=12.0,
+        )
+
+        state = _derive(
+            own=_own(playback_state=PlaybackState.PAUSED, elapsed_time=3.0),
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+        )
+
+        assert state.active_group == "group_1"
+        assert state.playback_state == PlaybackState.PAUSED
+        assert state.elapsed_time == 3.0
+
     def test_live_source_reports_its_own_position(self) -> None:
         """The position a live source reports replaces the position of the device."""
         metadata = StreamMetadata(title="Song", elapsed_time=42, elapsed_time_last_updated=NOW - 3)
@@ -800,8 +888,12 @@ class TestPlaybackPosition:
                 "peers": {"group_1": _group_peer(_group())},
                 "own": _own(elapsed_time=8.0),
             },
+            {
+                "groups": (_group(is_device=True, elapsed_time=8.0),),
+                "peers": {"group_1": _group_peer(_group(is_device=True, elapsed_time=8.0))},
+            },
         ],
-        ids=["synced", "grouped"],
+        ids=["synced", "grouped", "speaker_grouped"],
     )
     def test_live_source_position_is_only_for_the_player_playing_the_source(
         self, values: dict[str, Any]
@@ -1032,6 +1124,64 @@ class TestActiveSource:
         assert state.active_source == "queue_x"
 
 
+class TestOwnQueueWithAnIdOfItsOwn:
+    """A player whose own queue has another id than the player."""
+
+    def test_idle_player_has_the_id_of_its_own_queue_as_source(self) -> None:
+        """Without anything else going on, the source is the own queue, by the queue's id."""
+        assert _derive(own_queue_id=OWN_QUEUE_ID).active_source == OWN_QUEUE_ID
+
+    @pytest.mark.parametrize(
+        "own",
+        [
+            _own(active_source=PLAYER_ID, playback_state=PlaybackState.PLAYING),
+            _own(active_source="network", playback_state=PlaybackState.IDLE),
+        ],
+        ids=["device_reports_the_player", "idle_on_a_reported_source"],
+    )
+    def test_reported_source_that_is_no_other_source_gives_the_own_queue(
+        self, own: ProtocolSnapshot
+    ) -> None:
+        """A device that reports its player, or is idle, is on the own queue by its id."""
+        assert _derive(own_queue_id=OWN_QUEUE_ID, own=own).active_source == OWN_QUEUE_ID
+
+    def test_own_queue_shows_its_item(self) -> None:
+        """The own queue is found under its id, and its item is the media of the player."""
+        queue = _queue(OWN_QUEUE_ID, current_item=_queue_item(OWN_QUEUE_ID, name="Mine"))
+
+        state = _derive(own_queue_id=OWN_QUEUE_ID, queues={OWN_QUEUE_ID: queue})
+
+        assert state.current_media is not None
+        assert state.current_media.title == "Mine"
+        assert state.current_media.source_id == OWN_QUEUE_ID
+
+    def test_source_list_names_the_own_queue_by_the_player_id(self) -> None:
+        """Clients select the own queue by the id of the player, also when it has another id."""
+        queue = _queue(OWN_QUEUE_ID, items=5)
+
+        state = _derive(own_queue_id=OWN_QUEUE_ID, queues={PLAYER_ID: queue, OWN_QUEUE_ID: queue})
+
+        source = _source(state, PLAYER_ID)
+        assert source is not None
+        assert source.can_play_pause is True
+        assert _source(state, OWN_QUEUE_ID) is None
+
+    @pytest.mark.parametrize(
+        "active_mass_source", [None, OWN_QUEUE_ID, PLAYER_ID], ids=["fallback", "by_id", "legacy"]
+    )
+    def test_own_queue_keeps_the_protocol_candidates(self, active_mass_source: str | None) -> None:
+        """The own queue is audio MA produces itself, whichever id it is held by."""
+        state = _derive(
+            own_queue_id=OWN_QUEUE_ID,
+            active_mass_source=active_mass_source,
+            linked=(make_protocol_snapshot("airplay_1"),),
+            protocol_can_group_with={"player_3"},
+            peers={"player_3": _peer("player_3")},
+        )
+
+        assert state.can_group_with == {"player_3"}
+
+
 class TestActiveSourceAudio:
     """The audio details of the active external source."""
 
@@ -1224,6 +1374,31 @@ class TestSourceList:
         entry = _source(state, SOURCE_URI)
         assert entry is not None
         assert entry.is_input is own_input
+
+    @pytest.mark.parametrize("listed_as", ["session", "standing_sources", "input_sources"])
+    def test_source_of_another_player_has_its_own_name_and_names_that_player(
+        self, listed_as: str
+    ) -> None:
+        """A source of another player keeps its name and names that player in its entry."""
+        source = _audio_source(can_initiate=True)
+        listed = _session(source) if listed_as == "session" else (source,)
+
+        state = _derive(**{listed_as: listed}, source_owner_ids={SOURCE_URI: "den"})
+
+        entry = _source(state, SOURCE_URI)
+        assert entry is not None
+        assert (entry.name, entry.owner_player_id) == ("Spotify Connect", "den")
+
+    @pytest.mark.parametrize("listed_as", ["session", "standing_sources", "input_sources"])
+    def test_source_shown_with_no_player_names_none(self, listed_as: str) -> None:
+        """A source of the player itself, or of no player to show, is listed without a player."""
+        source = _audio_source(can_initiate=True)
+        listed = _session(source) if listed_as == "session" else (source,)
+
+        entry = _source(_derive(**{listed_as: listed}), SOURCE_URI)
+
+        assert entry is not None
+        assert (entry.name, entry.owner_player_id) == ("Spotify Connect", None)
 
 
 class TestSupportedFeatures:
@@ -1578,19 +1753,62 @@ class TestCurrentMedia:
 
         assert state.current_media is media
 
-    def test_member_names_the_live_source_of_its_group_for_itself(self) -> None:
-        """A source that reports no title shows on a member by the name that holds there."""
-        group = _group(current_media=PlayerMedia(uri=SOURCE_URI, title="Spotify Connect (Den)"))
+    @pytest.mark.parametrize(
+        ("owner_names", "artist"),
+        [({}, None), ({"group_1": "Den"}, "Den")],
+        ids=["member_it_belongs_to", "other_member"],
+    )
+    def test_member_shows_the_player_of_the_live_source_of_its_group_for_itself(
+        self, owner_names: dict[str, str], artist: str | None
+    ) -> None:
+        """
+        A source that reports nothing shows on a member with its player, unless it is that one.
+
+        The group plays the source of Den, which it shows with Den below its name.
+        """
+        media = PlayerMedia(uri=SOURCE_URI, title="Spotify Connect", artist="Den")
+        group = _group(current_media=media)
 
         state = _derive(
             groups=(group,),
             peers={"group_1": _group_peer(group)},
             followed_sessions={"group_1": _session()},
-            followed_source_names={"group_1": "Spotify Connect"},
+            followed_owner_names=owner_names,
         )
 
         assert state.current_media is not None
-        assert state.current_media.title == "Spotify Connect"
+        assert (state.current_media.title, state.current_media.artist) == (
+            "Spotify Connect",
+            artist,
+        )
+
+    def test_member_shows_no_player_with_a_title_the_live_source_reports(self) -> None:
+        """A title the source reports shows on a member without the player it belongs to."""
+        media = PlayerMedia(uri=SOURCE_URI, title="Song")
+        group = _group(current_media=media)
+
+        state = _derive(
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+            followed_sessions={"group_1": _session(stream_metadata=StreamMetadata(title="Song"))},
+            followed_owner_names={"group_1": "Den"},
+        )
+
+        assert state.current_media is media
+
+    def test_member_shows_the_title_the_live_source_of_its_group_reports_now(self) -> None:
+        """A member takes the title from the session, also before its group has refreshed."""
+        group = _group(current_media=PlayerMedia(uri=SOURCE_URI, title="Old song"))
+        session = _session(stream_metadata=StreamMetadata(title="New song"))
+
+        state = _derive(
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
+            followed_sessions={"group_1": session},
+        )
+
+        assert state.current_media is not None
+        assert state.current_media.title == "New song"
 
     def test_member_shares_group_media_that_is_not_of_its_session(self) -> None:
         """Media of the group that its session does not play stays the very object."""
@@ -1601,14 +1819,14 @@ class TestCurrentMedia:
             groups=(group,),
             peers={"group_1": _group_peer(group)},
             followed_sessions={"group_1": _session()},
-            followed_source_names={"group_1": "Spotify Connect"},
+            followed_owner_names={"group_1": "Den"},
         )
 
         assert state.current_media is media
 
     def test_member_of_a_loop_of_groups_keeps_the_media_of_its_group(self) -> None:
         """A chain of followed players that loops ends the search for the live source."""
-        media = PlayerMedia(uri=SOURCE_URI, title="Spotify Connect (Den)")
+        media = PlayerMedia(uri=SOURCE_URI, title="Spotify Connect", artist="Den")
         group = _group(current_media=media, active_group="group_2")
 
         state = _derive(
@@ -1618,7 +1836,6 @@ class TestCurrentMedia:
                 "group_2": _peer("group_2", active_group="group_1"),
             },
             followed_sessions={"group_1": _session(), "group_2": _session()},
-            followed_source_names={"group_1": "Spotify Connect", "group_2": "Spotify Connect"},
         )
 
         assert state.current_media is media
@@ -1688,6 +1905,33 @@ class TestCurrentMedia:
         assert media.artist is None
         assert media.image_url == "http://img/source.jpg"
         assert media.elapsed_time is None
+
+    def test_silent_live_source_of_another_player_shows_that_player(self) -> None:
+        """A source that reports nothing has its name as title and its player below it."""
+        state = _derive(session=_session(), session_owner_name="Den")
+
+        assert state.current_media is not None
+        assert (state.current_media.title, state.current_media.artist) == ("Spotify Connect", "Den")
+
+    @pytest.mark.parametrize(
+        ("title", "artist", "expected"),
+        [
+            ("Song", None, ("Song", None)),
+            ("Song", "Artist", ("Song", "Artist")),
+            ("", "Artist", ("Spotify Connect", "Artist")),
+        ],
+        ids=["title", "title_and_artist", "artist"],
+    )
+    def test_live_source_that_reports_what_it_plays_shows_no_player(
+        self, title: str, artist: str | None, expected: tuple[str, str | None]
+    ) -> None:
+        """The player a source belongs to never shows as the artist of what the source reports."""
+        session = _session(stream_metadata=StreamMetadata(title=title, artist=artist))
+
+        state = _derive(session=session, session_owner_name="Den")
+
+        assert state.current_media is not None
+        assert (state.current_media.title, state.current_media.artist) == expected
 
     def test_live_source_media_can_be_handed_back_to_the_player(self) -> None:
         """The media carries the owner and the token its stream url is resolved with."""
@@ -1800,22 +2044,82 @@ class TestCurrentMedia:
         assert media.album is None
 
     def test_description_stands_in_for_the_album_as_plain_text(self) -> None:
-        """An item without album or podcast shows its description, without the markup."""
-        track = Track(
-            item_id="t1",
+        """An audiobook shows its description as album, without the markup."""
+        book = Audiobook(
+            item_id="b1",
             provider="test",
-            name="Song",
+            name="Book",
             provider_mappings={
-                ProviderMapping(item_id="t1", provider_domain="test", provider_instance="test")
+                ProviderMapping(item_id="b1", provider_domain="test", provider_instance="test")
             },
         )
-        track.metadata.description = "<p>Recorded <b>live</b></p>"
-        queue = _queue(current_item=_queue_item(media_item=track))
+        book.metadata.description = "<p>Recorded <b>live</b></p>"
+        queue = _queue(current_item=_queue_item(media_item=book))
 
         media = _derive(queues={PLAYER_ID: queue}).current_media
 
         assert media is not None
         assert media.album == "Recorded **live**"
+
+    def test_track_description_does_not_stand_in_for_the_album(self) -> None:
+        """A track without an album shows no album, whatever its description holds."""
+        track = Track(
+            item_id="t1",
+            provider="test",
+            name="DJ Set",
+            provider_mappings={
+                ProviderMapping(item_id="t1", provider_domain="test", provider_instance="test")
+            },
+        )
+        track.metadata.description = "Tracklist:\n01. Artist - Track"
+        queue = _queue(current_item=_queue_item(media_item=track))
+
+        media = _derive(queues={PLAYER_ID: queue}).current_media
+
+        assert media is not None
+        assert media.album is None
+
+    def test_description_album_is_its_first_line_cut_to_length(self) -> None:
+        """A radio station shows the first line of its description, cut to length."""
+        radio = Radio(
+            item_id="r1",
+            provider="test",
+            name="Station",
+            provider_mappings={
+                ProviderMapping(item_id="r1", provider_domain="test", provider_instance="test")
+            },
+        )
+        radio.metadata.description = f"{'Hits ' * 40}\nSecond line"
+        queue = _queue(current_item=_queue_item(media_item=radio))
+
+        media = _derive(queues={PLAYER_ID: queue}).current_media
+
+        assert media is not None
+        assert media.album is not None
+        assert len(media.album) == DESCRIPTION_ALBUM_MAX_LENGTH
+        assert media.album.startswith("Hits Hits")
+        assert media.album.endswith("…")
+
+    def test_stream_description_album_is_its_first_line(self) -> None:
+        """A radio stream without an album shows the first line of its description."""
+        metadata = StreamMetadata(title="Live Track", description="Late night show\nTracklist")
+        item = _queue_item(
+            name="Live Radio",
+            duration=None,
+            streamdetails=StreamDetails(
+                provider="test",
+                item_id="radio_1",
+                audio_format=AudioFormat(),
+                media_type=MediaType.RADIO,
+                stream_metadata=metadata,
+            ),
+        )
+        queue = _queue(current_item=item)
+
+        media = _derive(queues={PLAYER_ID: queue}).current_media
+
+        assert media is not None
+        assert media.album == "Late night show"
 
     def test_queue_item_with_stream_metadata_is_described_by_the_stream(self) -> None:
         """A radio station shows the song its stream reports."""
@@ -1915,7 +2219,7 @@ class TestCurrentMedia:
         state = _derive(
             active_mass_source="queue_x",
             queues={
-                "queue_x": _queue("queue_x", current_item=_queue_item(name="Theirs")),
+                "queue_x": _queue("queue_x", current_item=_queue_item("queue_x", name="Theirs")),
                 PLAYER_ID: _queue(current_item=_queue_item(name="Mine")),
             },
         )
@@ -2060,7 +2364,7 @@ class TestMediaQueue:
         queues = {
             queue_id: _queue(
                 queue_id,
-                current_item=_queue_item(),
+                current_item=_queue_item(queue_id),
                 item_image_url=f"http://img/{queue_id}.jpg",
             )
             for queue_id in (PLAYER_ID, "queue_x")
@@ -2452,6 +2756,30 @@ class TestEffects:
         effects = _effects(
             previous_state=make_player_state(PLAYER_ID, playback_state=previous),
             own=_own(playback_state=current),
+        )
+
+        assert effects.left_idle is left_idle
+        assert effects.went_idle is went_idle
+
+    @pytest.mark.parametrize(
+        ("previous", "group_state", "left_idle", "went_idle"),
+        [
+            (PlaybackState.IDLE, PlaybackState.PLAYING, True, False),
+            (PlaybackState.PLAYING, PlaybackState.IDLE, False, True),
+        ],
+        ids=["group_starts", "group_stops"],
+    )
+    def test_playback_of_a_speaker_group_starts_and_ends_it_on_its_member(
+        self, previous: PlaybackState, group_state: PlaybackState, left_idle: bool, went_idle: bool
+    ) -> None:
+        """A member that plays what its speaker group reports starts and stops with it."""
+        group = _group(is_device=True, playback_state=group_state)
+
+        effects = _effects(
+            previous_state=make_player_state(PLAYER_ID, playback_state=previous),
+            own=_own(role=None),
+            groups=(group,),
+            peers={"group_1": _group_peer(group)},
         )
 
         assert effects.left_idle is left_idle

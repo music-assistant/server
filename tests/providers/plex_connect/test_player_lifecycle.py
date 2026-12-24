@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -222,3 +223,50 @@ async def test_plex_connect_follows_its_player_through_a_chain_of_merges() -> No
     provider._on_mass_player_event(MassEvent(event=EventType.PLAYER_REMOVED, object_id="player2"))
 
     assert restart.call_count == 2
+
+
+async def test_overlapping_setups_start_one_instance_and_unload_stops_it() -> None:
+    """Two setups and an unload that overlap start one instance and stop it again."""
+    provider = _make_provider({PLAYER_ID: _make_player(available=True)})
+    del provider._setup_player_instance
+    del provider._teardown_player_instance
+    provider._plex_provider = MagicMock()
+
+    async def resolve_port() -> int:
+        await asyncio.sleep(0)
+        return 32500
+
+    provider._resolve_port = resolve_port
+    created: list[MagicMock] = []
+
+    def create_instance(**_kwargs: Any) -> MagicMock:
+        created.append(MagicMock(start=AsyncMock(), stop=AsyncMock()))
+        return created[-1]
+
+    with patch(
+        "music_assistant.providers.plex_connect.PlayerRemoteInstance",
+        side_effect=create_instance,
+    ):
+        await asyncio.gather(
+            provider._setup_player_instance(),
+            provider._setup_player_instance(),
+            provider.unload(),
+        )
+
+    assert len(created) == 1
+    created[0].stop.assert_awaited_once()
+
+
+async def test_setup_after_unload_starts_nothing() -> None:
+    """A setup that only gets its turn after unload starts no instance."""
+    provider = _make_provider({PLAYER_ID: _make_player(available=True)})
+    del provider._setup_player_instance
+    del provider._teardown_player_instance
+    provider._plex_provider = MagicMock()
+    provider._allocated_port = 32500
+
+    await provider.unload()
+    with patch("music_assistant.providers.plex_connect.PlayerRemoteInstance") as instance:
+        await provider._setup_player_instance()
+
+    instance.assert_not_called()

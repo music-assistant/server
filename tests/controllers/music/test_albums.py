@@ -419,7 +419,7 @@ async def test_album_tracks_fetch_a_listing_once_per_answering_provider(
     provider_tracks = [create_track("qobuz_1", "t1", name="One"), create_track("qobuz_1", "t2")]
     for number, track in enumerate(provider_tracks, start=1):
         track.track_number = number
-    qobuz = SimpleNamespace(instance_id="qobuz_1")
+    qobuz = SimpleNamespace(instance_id="qobuz_1", domain="qobuz", is_streaming_provider=True)
     get_provider = mass.get_provider
 
     def _resolve(provider_id: str, *args: Any, **kwargs: Any) -> Any:
@@ -491,7 +491,13 @@ async def test_album_tracks_follow_the_listing_contract(mass: MusicAssistant) ->
         return [track.item_id for track in tracks]
 
     with (
-        patch.object(mass, "get_provider", return_value=SimpleNamespace(instance_id="qobuz_1")),
+        patch.object(
+            mass,
+            "get_provider",
+            return_value=SimpleNamespace(
+                instance_id="qobuz_1", domain="qobuz", is_streaming_provider=True
+            ),
+        ),
         patch.object(mass.music.albums, "_get_provider_album_tracks", fetch),
     ):
         assert await _tracks() == ["t1", "t2", "t3"]

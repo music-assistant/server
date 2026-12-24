@@ -6,7 +6,7 @@ import contextlib
 import hashlib
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 
 import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from aiolibdatachannel import (
     DataChannel,
     IceServer,
@@ -23,6 +25,7 @@ from aiolibdatachannel import (
     RTCError,
 )
 from cryptography.hazmat.primitives import serialization
+from music_assistant_models.errors import InsufficientPermissions
 
 from music_assistant.constants import CONF_CORE, VERBOSE_LOG_LEVEL
 from music_assistant.controllers.webserver.remote_access import (
@@ -213,7 +216,9 @@ async def test_remote_access_gateway_uses_internal_sendspin_url(
     manager = _create_remote_access_manager()
     manager._remote_id = "TEST-REMOTE-ID"
     cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
-    cast("Mock", manager.webserver).internal_sendspin_url = internal_url
+    cast("Mock", manager.webserver).internal_sendspin_url_for_webrtc_session = AsyncMock(
+        return_value=internal_url
+    )
 
     with (
         patch(
@@ -228,10 +233,45 @@ async def test_remote_access_gateway_uses_internal_sendspin_url(
 
     assert manager.gateway is not None
     assert manager.gateway._sendspin_url_callback is not None
-    assert manager.gateway._sendspin_url_callback() == internal_url
+    assert await manager.gateway._sendspin_url_callback("session-a") == internal_url
     # a Sendspin port change after the gateway started still reaches new sessions
-    cast("Mock", manager.webserver).internal_sendspin_url = moved_url
-    assert manager.gateway._sendspin_url_callback() == moved_url
+    cast(
+        "Mock", manager.webserver
+    ).internal_sendspin_url_for_webrtc_session.return_value = moved_url
+    assert await manager.gateway._sendspin_url_callback("session-a") == moved_url
+
+
+async def test_remote_access_gateway_binds_a_sendspin_channel_to_its_api_channel(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A forwarded Sendspin connection is held for the API channel of the same session."""
+    manager = _create_remote_access_manager()
+    manager._remote_id = "TEST-REMOTE-ID"
+    webserver = cast("Mock", manager.webserver)
+    webserver.internal_base_url = "http://127.0.0.1:8095"
+
+    with (
+        patch(
+            "music_assistant.controllers.webserver.remote_access"
+            ".get_or_create_webrtc_certificate_pems",
+            return_value=cert_pems,
+        ),
+        patch.object(manager, "_get_ha_cloud_status", new=AsyncMock(return_value=(False, None))),
+        patch.object(WebRTCGateway, "start", new=AsyncMock()),
+    ):
+        await manager._start_gateway_locked()
+
+    assert manager.gateway is not None
+    forwarding = manager.gateway._sendspin_forwarding_callback
+    assert forwarding is not None
+    forwarded_ws = Mock()
+    held = forwarding("session-a", forwarded_ws)
+
+    assert held is webserver.forwarded_sendspin_connection.return_value
+    (dialed_ws, is_own_api_connection), _ = webserver.forwarded_sendspin_connection.call_args
+    assert dialed_ws is forwarded_ws
+    assert is_own_api_connection(Mock(webrtc_session_id="session-a")) is True
+    assert is_own_api_connection(Mock(webrtc_session_id="session-b")) is False
 
 
 @pytest.mark.parametrize(
@@ -315,7 +355,7 @@ async def test_webrtc_gateway_local_ice_servers_skip_non_udp_turn(
     """Test the local peer connection only gets ICE servers libjuice can use."""
     cert_pem, key_pem = cert_pems
     cred = {"username": "u", "credential": "p"}
-    # shape of what HA Cloud hands us: one UDP TURN url plus TCP/TLS variants
+    # shape of what HA Link hands us: one UDP TURN url plus TCP/TLS variants
     ha_cloud_ice_servers = [
         {"urls": "stun:stun.cloudflare.com:3478"},
         {"urls": "turn:turn.cloudflare.com:3478?transport=udp", **cred},
@@ -1279,14 +1319,22 @@ LOCAL_WS_URL = "ws://127.0.0.1:8095/ws"
 SENDSPIN_URL = "ws://127.0.0.1:8927/sendspin"
 
 
+async def _signed_in_sendspin_url(_session_id: str) -> str | None:
+    """Answer like the webserver does for a signed-in session."""
+    return SENDSPIN_URL
+
+
 def _routing_gateway(
     cert_pems: tuple[str, str],
-    http_session: _FakeHttpSession,
+    http_session: _FakeHttpSession | aiohttp.ClientSession,
     local_ws_url: str = LOCAL_WS_URL,
-    set_sendspin_player_callback: Callable[[str, str], None] | None = None,
-    sendspin_url_callback: Callable[[], str | None] = lambda: SENDSPIN_URL,
+    sendspin_forwarding_callback: Callable[
+        [str, aiohttp.ClientWebSocketResponse], contextlib.AbstractContextManager[None]
+    ]
+    | None = None,
+    sendspin_url_callback: Callable[[str], Awaitable[str | None]] = _signed_in_sendspin_url,
 ) -> WebRTCGateway:
-    """Create a gateway whose local WebSockets are all served by the fake HTTP session."""
+    """Create a gateway whose local WebSockets are all served by the given HTTP session."""
     cert_pem, key_pem = cert_pems
     return WebRTCGateway(
         http_session=cast("aiohttp.ClientSession", http_session),
@@ -1295,43 +1343,169 @@ def _routing_gateway(
         key_pem=key_pem,
         local_ws_url=local_ws_url,
         sendspin_url_callback=sendspin_url_callback,
-        set_sendspin_player_callback=set_sendspin_player_callback,
+        sendspin_forwarding_callback=sendspin_forwarding_callback,
     )
 
 
 async def test_sendspin_channel_bridges_to_the_sendspin_server(cert_pems: tuple[str, str]) -> None:
-    """A sendspin channel reaches the internal sendspin server, web player id and all."""
+    """A sendspin channel is bridged to the internal sendspin server in both directions."""
     http_session = _FakeHttpSession()
-    announced_players: list[tuple[str, str]] = []
-    gateway = _routing_gateway(
-        cert_pems,
-        http_session,
-        set_sendspin_player_callback=lambda session_id, player_id: announced_players.append(
-            (session_id, player_id)
-        ),
-    )
-    session, pc = _register_routed_session(gateway, "sendspin-session")
+    url_session_ids: list[str] = []
+
+    async def _sendspin_url(session_id: str) -> str:
+        url_session_ids.append(session_id)
+        return SENDSPIN_URL
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=_sendspin_url)
+    _session, pc = _register_routed_session(gateway, "sendspin-session")
     channel = _FakeBidiChannel(label="sendspin")
     pc.offer_channel(channel)
     try:
         await _wait_for(lambda: SENDSPIN_URL in http_session.websockets)
         local_ws = http_session.websockets[SENDSPIN_URL]
+        # the url is resolved for this very session, so its signed-in user decides the roles
+        assert url_session_ids == ["sendspin-session"]
 
-        # the first message announces the web player, and is forwarded verbatim
-        auth = json.dumps({"type": "auth", "token": "t", "client_id": "web-player-1"})
-        channel.feed(auth)
-        await _wait_for(lambda: local_ws.sent == [auth])
-        assert announced_players == [("sendspin-session", "web-player-1")]
-        assert session.sendspin_player_id == "web-player-1"
+        # the first message of the client is forwarded verbatim
+        init = json.dumps({"type": "client/init", "payload": {"client_id": "web-player-1"}})
+        channel.feed(init)
+        await _wait_for(lambda: local_ws.sent == [init])
 
         # audio keeps flowing in both directions, text and binary alike
         channel.feed(b"\x01\x02")
-        await _wait_for(lambda: local_ws.sent == [auth, b"\x01\x02"])
+        await _wait_for(lambda: local_ws.sent == [init, b"\x01\x02"])
         local_ws.feed_text('{"type":"hello"}')
         local_ws.feed_bytes(b"\x03\x04")
         await _wait_for(lambda: channel.sent == ['{"type":"hello"}', b"\x03\x04"])
     finally:
         await gateway._close_session("sendspin-session")
+
+
+@pytest.mark.parametrize("ended_by", ["browser", "local", "session"])
+async def test_sendspin_channel_is_held_as_forwarded_while_it_is_bridged(
+    cert_pems: tuple[str, str], ended_by: str
+) -> None:
+    """The forwarding callback spans the bridge of a channel, from before its first message."""
+    http_session = _FakeHttpSession()
+    # what the local WebSocket had been sent each time the callback's context was entered
+    sent_on_entry: list[list[str | bytes]] = []
+    held: list[tuple[str, _FakeLocalWS]] = []
+
+    @contextlib.contextmanager
+    def _forwarding(session_id: str, local_ws: aiohttp.ClientWebSocketResponse) -> Iterator[None]:
+        fake_ws = cast("_FakeLocalWS", local_ws)
+        sent_on_entry.append(list(fake_ws.sent))
+        held.append((session_id, fake_ws))
+        try:
+            yield
+        finally:
+            held.remove((session_id, fake_ws))
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_forwarding_callback=_forwarding)
+    _session, pc = _register_routed_session(gateway, "forwarded-session")
+    channel = _FakeBidiChannel(label="sendspin")
+    # the first message of the client is already waiting when the bridge comes up
+    channel.feed('{"type":"client/init"}')
+    pc.offer_channel(channel)
+    try:
+        await _wait_for(lambda: SENDSPIN_URL in http_session.websockets)
+        local_ws = http_session.websockets[SENDSPIN_URL]
+        await _wait_for(lambda: local_ws.sent == ['{"type":"client/init"}'])
+        assert sent_on_entry == [[]]
+        assert held == [("forwarded-session", local_ws)]
+
+        if ended_by == "browser":
+            channel.close()
+        elif ended_by == "local":
+            await local_ws.close()
+        else:
+            await gateway._close_session("forwarded-session")
+        await _wait_for(lambda: not held)
+        assert len(sent_on_entry) == 1
+    finally:
+        await gateway._close_session("forwarded-session")
+
+
+async def test_sendspin_server_sees_a_bridged_channel_come_from_the_forwarded_address(
+    cert_pems: tuple[str, str],
+) -> None:
+    """The Sendspin server sees a channel connect from the local address of its WebSocket."""
+    seen_from: asyncio.Queue[tuple[Any, ...]] = asyncio.Queue()
+    dialed_from: list[tuple[Any, ...]] = []
+
+    async def _sendspin_server(request: web.Request) -> web.WebSocketResponse:
+        wsock = web.WebSocketResponse()
+        await wsock.prepare(request)
+        async for _msg in wsock:
+            seen_from.put_nowait(wsock.get_extra_info("peername"))
+        return wsock
+
+    @contextlib.contextmanager
+    def _forwarding(_session_id: str, local_ws: aiohttp.ClientWebSocketResponse) -> Iterator[None]:
+        dialed_from.append(local_ws.get_extra_info("sockname"))
+        yield
+
+    app = web.Application()
+    app.router.add_get("/sendspin", _sendspin_server)
+    async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
+        sendspin_url = str(server.make_url("/sendspin"))
+
+        async def _sendspin_url(_session_id: str) -> str:
+            return sendspin_url
+
+        gateway = _routing_gateway(
+            cert_pems,
+            http_session,
+            sendspin_forwarding_callback=_forwarding,
+            sendspin_url_callback=_sendspin_url,
+        )
+        _session, pc = _register_routed_session(gateway, "real-socket-session")
+        channel = _FakeBidiChannel(label="sendspin")
+        channel.feed('{"type":"client/init"}')
+        pc.offer_channel(channel)
+        try:
+            peername = await asyncio.wait_for(seen_from.get(), 5)
+            assert [address[:2] for address in dialed_from] == [peername[:2]]
+        finally:
+            await gateway._close_session("real-socket-session")
+
+
+async def test_only_the_api_connection_the_gateway_opened_is_the_gateway_connection(
+    cert_pems: tuple[str, str],
+) -> None:
+    """The API server tells the gateway's connection for a session from another that names it."""
+    connected: asyncio.Queue[tuple[str | None, tuple[Any, ...]]] = asyncio.Queue()
+
+    async def _api_server(request: web.Request) -> web.WebSocketResponse:
+        wsock = web.WebSocketResponse()
+        await wsock.prepare(request)
+        connected.put_nowait(
+            (request.query.get("webrtc_session_id"), wsock.get_extra_info("peername"))
+        )
+        async for _msg in wsock:
+            pass
+        return wsock
+
+    app = web.Application()
+    app.router.add_get("/ws", _api_server)
+    async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
+        local_ws_url = str(server.make_url("/ws"))
+        manager = _create_remote_access_manager()
+        manager.gateway = gateway = _routing_gateway(cert_pems, http_session, local_ws_url)
+        session, pc = _register_routed_session(gateway, "real-socket-session")
+        pc.offer_channel(_FakeBidiChannel())
+        try:
+            gateway_connection = await asyncio.wait_for(connected.get(), 5)
+            await _wait_for(lambda: session.local_ws is not None)
+            async with http_session.ws_connect(
+                f"{local_ws_url}?webrtc_session_id=real-socket-session"
+            ):
+                naming_connection = await asyncio.wait_for(connected.get(), 5)
+
+                assert manager.is_gateway_connection(*gateway_connection) is True
+                assert manager.is_gateway_connection(*naming_connection) is False
+        finally:
+            await gateway._close_session("real-socket-session")
 
 
 async def test_sendspin_channel_dials_the_url_current_when_it_opens(
@@ -1341,7 +1515,11 @@ async def test_sendspin_channel_dials_the_url_current_when_it_opens(
     moved_url = "ws://127.0.0.1:9027/sendspin"
     http_session = _FakeHttpSession()
     sendspin_url = SENDSPIN_URL
-    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=lambda: sendspin_url)
+
+    async def _current_sendspin_url(_session_id: str) -> str:
+        return sendspin_url
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=_current_sendspin_url)
     sendspin_url = moved_url
     _session, pc = _register_routed_session(gateway, "moved-sendspin-session")
     pc.offer_channel(_FakeBidiChannel(label="sendspin"))
@@ -1350,6 +1528,101 @@ async def test_sendspin_channel_dials_the_url_current_when_it_opens(
         assert SENDSPIN_URL not in http_session.websockets
     finally:
         await gateway._close_session("moved-sendspin-session")
+
+
+async def test_sendspin_channel_is_held_until_its_session_has_a_url(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A sendspin channel reaches the Sendspin server only once its session got a URL."""
+    http_session = _FakeHttpSession()
+    signed_in = asyncio.Event()
+
+    async def _sendspin_url(_session_id: str) -> str:
+        await signed_in.wait()
+        return SENDSPIN_URL
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=_sendspin_url)
+    session, pc = _register_routed_session(gateway, "early-sendspin-session")
+    channel = _FakeBidiChannel(label="sendspin")
+    pc.offer_channel(channel)
+    try:
+        await _wait_for(lambda: "sendspin" in session.channels)
+        # what the client already sends stays on the channel until the bridge is up
+        channel.feed('{"type":"client/init"}')
+        await asyncio.sleep(0.1)
+        assert http_session.dialed == []
+        assert channel.closed is False
+
+        signed_in.set()
+        await _wait_for(lambda: SENDSPIN_URL in http_session.websockets)
+        local_ws = http_session.websockets[SENDSPIN_URL]
+        await _wait_for(lambda: local_ws.sent == ['{"type":"client/init"}'])
+    finally:
+        await gateway._close_session("early-sendspin-session")
+
+
+async def test_closing_the_session_ends_a_held_sendspin_channel(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A sendspin channel still waiting for its URL goes away with its session."""
+    http_session = _FakeHttpSession()
+    signed_in = asyncio.Event()
+
+    async def _sendspin_url(_session_id: str) -> str:
+        await signed_in.wait()
+        return SENDSPIN_URL
+
+    gateway = _routing_gateway(cert_pems, http_session, sendspin_url_callback=_sendspin_url)
+    session, pc = _register_routed_session(gateway, "closing-sendspin-session")
+    pc.offer_channel(_FakeBidiChannel(label="sendspin"))
+    await _wait_for(lambda: "sendspin" in session.channels)
+
+    await gateway._close_session("closing-sendspin-session")
+    signed_in.set()
+    await asyncio.sleep(0.1)
+
+    assert http_session.dialed == []
+    assert not session.channels
+
+
+async def test_sendspin_channel_without_a_url_is_closed(cert_pems: tuple[str, str]) -> None:
+    """A sendspin channel whose session gets no URL is closed, and a later one is served."""
+    http_session = _FakeHttpSession()
+    sendspin_url: str | None = None
+    forwarded: list[str] = []
+
+    async def _sendspin_url(_session_id: str) -> str | None:
+        return sendspin_url
+
+    @contextlib.contextmanager
+    def _forwarding(session_id: str, _local_ws: aiohttp.ClientWebSocketResponse) -> Iterator[None]:
+        forwarded.append(session_id)
+        yield
+
+    gateway = _routing_gateway(
+        cert_pems,
+        http_session,
+        sendspin_forwarding_callback=_forwarding,
+        sendspin_url_callback=_sendspin_url,
+    )
+    session, pc = _register_routed_session(gateway, "refused-sendspin-session")
+    channel = _FakeBidiChannel(label="sendspin")
+    channel.feed('{"type":"client/init"}')
+    pc.offer_channel(channel)
+    try:
+        await _wait_for(lambda: channel.closed)
+        assert http_session.dialed == []
+        # a client only retries after a plain close, so nothing is sent on the channel
+        assert channel.sent == []
+        assert "sendspin" not in session.channels
+        assert forwarded == []
+
+        sendspin_url = SENDSPIN_URL
+        pc.offer_channel(_FakeBidiChannel(label="sendspin"))
+        await _wait_for(lambda: SENDSPIN_URL in http_session.websockets)
+        await _wait_for(lambda: forwarded == ["refused-sendspin-session"])
+    finally:
+        await gateway._close_session("refused-sendspin-session")
 
 
 @pytest.mark.parametrize(
@@ -1365,8 +1638,15 @@ async def test_live_announcement_channel_bridges_to_the_webserver(
 ) -> None:
     """A live announcement channel reaches the webserver route that takes the audio."""
     http_session = _FakeHttpSession()
-    gateway = _routing_gateway(cert_pems, http_session, local_ws_url=local_ws_url)
-    session, pc = _register_routed_session(gateway, "announce-session")
+    sendspin_forwarding = Mock()
+    gateway = _live_announcement_gateway(
+        cert_pems,
+        http_session,
+        "announce-session",
+        local_ws_url=local_ws_url,
+        sendspin_forwarding_callback=sendspin_forwarding,
+    )
+    _session, pc = _register_routed_session(gateway, "announce-session")
     channel = _FakeBidiChannel(label="live_announcement")
     pc.offer_channel(channel)
     try:
@@ -1382,8 +1662,8 @@ async def test_live_announcement_channel_bridges_to_the_webserver(
         for message in handshake:
             channel.feed(message)
         await _wait_for(lambda: local_ws.sent == handshake)
-        # the sendspin snoop belongs to the sendspin bridge only
-        assert session.sendspin_player_id is None
+        # only a sendspin channel counts as a forwarded Sendspin connection
+        sendspin_forwarding.assert_not_called()
 
         # spoken audio goes up, the route's replies come back
         channel.feed(b"\x00\x01")
@@ -1467,6 +1747,249 @@ async def test_unknown_channel_label_cannot_replace_the_api_channel(
         assert http_session.dialed == [f"{LOCAL_WS_URL}?webrtc_session_id=unknown-session"]
     finally:
         await gateway._close_session("unknown-session")
+
+
+VIZ_URL = "ws://127.0.0.1:8095/milkdrop_visualizer"
+
+
+def _websocket_route_gateway(
+    cert_pems: tuple[str, str], http_session: _FakeHttpSession
+) -> WebRTCGateway:
+    """Create a routing gateway with one registered WebSocket route, milkdrop_visualizer."""
+    gateway = _routing_gateway(cert_pems, http_session)
+    routes = {"milkdrop_visualizer": "/milkdrop_visualizer"}
+    gateway._websocket_route_callback = lambda _session_id, name: routes.get(name)
+    return gateway
+
+
+async def test_a_registered_websocket_route_channel_bridges_text_and_binary(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A ws:<name>:<id> channel reaches the route registered under name, in both directions."""
+    http_session = _FakeHttpSession()
+    gateway = _websocket_route_gateway(cert_pems, http_session)
+    session, pc = _register_routed_session(gateway, "viz-session")
+    api_channel = _FakeBidiChannel()
+    viz_channel = _FakeBidiChannel(label="ws:milkdrop_visualizer:3f1c")
+    pc.offer_channel(api_channel)
+    pc.offer_channel(viz_channel)
+    try:
+        await _wait_for(lambda: VIZ_URL in http_session.websockets)
+        local_ws = http_session.websockets[VIZ_URL]
+        assert http_session.dial_kwargs[-1] == {"ssl": False}
+
+        auth = json.dumps({"type": "auth", "token": "t", "player": "player1"})
+        viz_channel.feed(auth)
+        await _wait_for(lambda: local_ws.sent == [auth])
+        local_ws.feed_text('{"type": "auth_ok"}')
+        local_ws.feed_bytes(b"\x16frame")
+        await _wait_for(lambda: viz_channel.sent == ['{"type": "auth_ok"}', b"\x16frame"])
+        assert session.data_channel is cast("DataChannel", api_channel)
+    finally:
+        await gateway._close_session("viz-session")
+
+
+async def test_websocket_route_channels_with_their_own_ids_run_side_by_side(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A player switch opens the next channel before the old one is gone; both are served."""
+    http_session = _FakeHttpSession()
+    dialed: list[_FakeLocalWS] = []
+    connect = http_session.ws_connect
+
+    async def ws_connect(url: str, **kwargs: Any) -> _FakeLocalWS:
+        dialed.append(await connect(url, **kwargs))
+        return dialed[-1]
+
+    http_session.ws_connect = ws_connect  # type: ignore[method-assign]
+    gateway = _websocket_route_gateway(cert_pems, http_session)
+    session, pc = _register_routed_session(gateway, "switch-session")
+    old_channel = _FakeBidiChannel(label="ws:milkdrop_visualizer:old")
+    new_channel = _FakeBidiChannel(label="ws:milkdrop_visualizer:new")
+    pc.offer_channel(_FakeBidiChannel())
+    pc.offer_channel(old_channel)
+    pc.offer_channel(new_channel)
+    try:
+        await _wait_for(lambda: len(dialed) == 3)
+        assert set(session.channels) == {old_channel.label, new_channel.label}
+
+        old_channel.close()
+        await _wait_for(lambda: set(session.channels) == {new_channel.label})
+        assert dialed[1].closed is True
+        assert dialed[2].closed is False
+        assert new_channel.closed is False
+    finally:
+        await gateway._close_session("switch-session")
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["ws:unregistered:1", "ws:milkdrop_visualizer", "ws:milkdrop_visualizer:", "ws:"],
+)
+@pytest.mark.parametrize("opened_first", [True, False])
+async def test_an_unroutable_websocket_route_channel_is_refused(
+    cert_pems: tuple[str, str], label: str, opened_first: bool
+) -> None:
+    """A ws: label without a registered name or an id is closed and never taken for the API."""
+    http_session = _FakeHttpSession()
+    gateway = _websocket_route_gateway(cert_pems, http_session)
+    session, pc = _register_routed_session(gateway, "refused-session")
+    api_channel = _FakeBidiChannel()
+    channel = _FakeBidiChannel(label=label)
+    if not opened_first:
+        pc.offer_channel(api_channel)
+        await _wait_for(lambda: session.local_ws is not None)
+    pc.offer_channel(channel)
+    if opened_first:
+        pc.offer_channel(api_channel)
+    try:
+        await _wait_for(lambda: channel.closed and session.local_ws is not None)
+        assert session.data_channel is cast("DataChannel", api_channel)
+        assert "refused-session" in gateway.sessions
+        assert http_session.dialed == [f"{LOCAL_WS_URL}?webrtc_session_id=refused-session"]
+    finally:
+        await gateway._close_session("refused-session")
+
+
+async def test_a_reused_websocket_route_label_is_refused(cert_pems: tuple[str, str]) -> None:
+    """A second channel with a label still in use is refused, leaving the first one bridged."""
+    http_session = _FakeHttpSession()
+    gateway = _websocket_route_gateway(cert_pems, http_session)
+    session, pc = _register_routed_session(gateway, "reuse-session")
+    first = _FakeBidiChannel(label="ws:milkdrop_visualizer:1")
+    second = _FakeBidiChannel(label="ws:milkdrop_visualizer:1")
+    pc.offer_channel(_FakeBidiChannel())
+    pc.offer_channel(first)
+    try:
+        await _wait_for(lambda: VIZ_URL in http_session.websockets)
+        pc.offer_channel(second)
+        await _wait_for(lambda: second.closed)
+        assert session.channels[first.label].channel is cast("DataChannel", first)
+        assert first.closed is False
+    finally:
+        await gateway._close_session("reuse-session")
+
+
+LIVE_ANNOUNCEMENT_URL = "ws://127.0.0.1:8095/live_announcement"
+
+
+def _live_announcement_gateway(
+    cert_pems: tuple[str, str],
+    http_session: _FakeHttpSession,
+    signed_in_session: str,
+    **kwargs: Any,
+) -> WebRTCGateway:
+    """Create a routing gateway where only the given session may open live_announcement."""
+    gateway = _routing_gateway(cert_pems, http_session, **kwargs)
+
+    def lookup(session_id: str, name: str) -> str | None:
+        if name != "live_announcement":
+            return None
+        if session_id != signed_in_session:
+            raise InsufficientPermissions
+        return "/live_announcement"
+
+    gateway._websocket_route_callback = lookup
+    return gateway
+
+
+@pytest.mark.parametrize(
+    ("first_label", "second_label"),
+    [
+        ("live_announcement", "live_announcement"),
+        ("live_announcement", "ws:live_announcement:2"),
+        ("ws:live_announcement:1", "live_announcement"),
+        ("ws:live_announcement:1", "ws:live_announcement:2"),
+    ],
+)
+async def test_live_announcement_channels_are_tracked_by_full_label(
+    cert_pems: tuple[str, str],
+    first_label: str,
+    second_label: str,
+) -> None:
+    """Only identical labels collide, and closing one frees its label for reuse."""
+    http_session = _FakeHttpSession()
+    gateway = _live_announcement_gateway(cert_pems, http_session, "announce-session")
+    session, pc = _register_routed_session(gateway, "announce-session")
+    first = _FakeBidiChannel(label=first_label)
+    pc.offer_channel(_FakeBidiChannel())
+    pc.offer_channel(first)
+    try:
+        await _wait_for(lambda: LIVE_ANNOUNCEMENT_URL in http_session.websockets)
+        local_ws = http_session.websockets[LIVE_ANNOUNCEMENT_URL]
+
+        second = _FakeBidiChannel(label=second_label)
+        pc.offer_channel(second)
+        await _wait_for(
+            lambda: second.closed or http_session.dialed.count(LIVE_ANNOUNCEMENT_URL) > 1
+        )
+        assert second.closed == (first_label == second_label)
+        assert first.closed is False
+
+        first.close()
+        await _wait_for(lambda: local_ws.closed and first_label not in session.channels)
+        assert "announce-session" in gateway.sessions
+        pc.offer_channel(_FakeBidiChannel(label=first_label))
+        await _wait_for(lambda: first_label in session.channels)
+        assert set(session.channels) == {first_label, second_label}
+    finally:
+        await gateway._close_session("announce-session")
+
+
+@pytest.mark.parametrize("opened_first", [True, False])
+@pytest.mark.parametrize("label", ["live_announcement", "ws:live_announcement:1"])
+async def test_a_live_announcement_channel_needs_a_signed_in_session(
+    cert_pems: tuple[str, str], opened_first: bool, label: str
+) -> None:
+    """Until its session signs in, live_announcement is refused and never taken for the API."""
+    http_session = _FakeHttpSession()
+    gateway = _live_announcement_gateway(cert_pems, http_session, "other-session")
+    session, pc = _register_routed_session(gateway, "unsigned-session")
+    api_channel = _FakeBidiChannel()
+    channel = _FakeBidiChannel(label=label)
+    if not opened_first:
+        pc.offer_channel(api_channel)
+        await _wait_for(lambda: session.local_ws is not None)
+    pc.offer_channel(channel)
+    if opened_first:
+        pc.offer_channel(api_channel)
+    try:
+        await _wait_for(lambda: channel.closed and session.local_ws is not None)
+        assert session.data_channel is cast("DataChannel", api_channel)
+        assert http_session.dialed == [f"{LOCAL_WS_URL}?webrtc_session_id=unsigned-session"]
+    finally:
+        await gateway._close_session("unsigned-session")
+
+
+async def test_remote_access_gateway_looks_up_websocket_routes_on_the_webserver(
+    cert_pems: tuple[str, str],
+) -> None:
+    """A restarted gateway resolves routes from the webserver's live registrations."""
+    manager = _create_remote_access_manager()
+    manager._remote_id = "TEST-REMOTE-ID"
+    webserver = cast("Mock", manager.webserver)
+    webserver.internal_base_url = "http://127.0.0.1:8095"
+    webserver.get_webrtc_channel_route = Mock(return_value="/milkdrop_visualizer")
+
+    with (
+        patch(
+            "music_assistant.controllers.webserver.remote_access"
+            ".get_or_create_webrtc_certificate_pems",
+            return_value=cert_pems,
+        ),
+        patch.object(manager, "_get_ha_cloud_status", new=AsyncMock(return_value=(False, None))),
+        patch.object(WebRTCGateway, "start", new=AsyncMock()),
+        patch.object(WebRTCGateway, "stop", new=AsyncMock()),
+    ):
+        await manager._start_gateway_locked()
+        await manager._start_gateway_locked()
+
+    assert manager.gateway is not None
+    assert manager.gateway._websocket_route_callback is not None
+    assert manager.gateway._websocket_route_callback("session-a", "milkdrop_visualizer") == (
+        "/milkdrop_visualizer"
+    )
+    webserver.get_webrtc_channel_route.assert_called_once_with("session-a", "milkdrop_visualizer")
 
 
 def _proxy_request(request_id: str, path: str) -> str:
@@ -2404,7 +2927,7 @@ TURN_SERVERS = [{"urls": "turn:turn.example.com:3478", "username": "u", "credent
 
 
 class TestHaCloudStatus:
-    """The HA Cloud check decides between optimized (TURN) and basic remote access."""
+    """The HA Link check decides between optimized (TURN) and basic remote access."""
 
     @pytest.mark.parametrize(
         ("provider_kwargs", "expected"),
@@ -2453,7 +2976,7 @@ class TestHaCloudStatus:
 
     @pytest.mark.parametrize("cloud", [True, False], ids=["cloud", "no_cloud"])
     async def test_ice_servers(self, cloud: bool) -> None:
-        """HA Cloud TURN servers are handed out when available, public STUN servers otherwise."""
+        """HA Link TURN servers are handed out when available, public STUN servers otherwise."""
         manager = _create_remote_access_manager()
         cast("Mock", manager.mass).get_provider.return_value = (
             _hass_provider(ice_servers=TURN_SERVERS) if cloud else None
@@ -2576,7 +3099,7 @@ class TestRemoteAccessManagerLifecycle:
         gateway_class.assert_not_called()
 
     async def test_restart_with_a_new_mode_replaces_the_gateway(self) -> None:
-        """A restart after HA Cloud came or went replaces the running gateway."""
+        """A restart after HA Link came or went replaces the running gateway."""
         manager = _create_remote_access_manager()
         gateway = Mock(is_running=True)
         manager.gateway = gateway
@@ -2616,7 +3139,7 @@ class TestRemoteAccessManagerLifecycle:
         assert isinstance(manager.gateway, WebRTCGateway)
 
     async def test_no_gateway_when_turned_off_during_the_cloud_check(self) -> None:
-        """Remote access turned off while the HA Cloud status is fetched starts no gateway."""
+        """Remote access turned off while the HA Link status is fetched starts no gateway."""
         manager = _create_remote_access_manager()
         cast("Mock", manager.webserver).internal_base_url = "http://127.0.0.1:8095"
 
@@ -2694,26 +3217,58 @@ class TestRemoteAccessManagerLifecycle:
         assert manager.gateway is None
 
     @pytest.mark.parametrize(
-        ("session_id", "peer_address", "expected"),
+        ("session_id", "connected_from", "expected"),
         [
-            ("session-1", "127.0.0.1", True),
-            ("session-2", "127.0.0.1", False),
-            ("session-1", "192.168.1.50", False),
-            ("session-1", "not-an-address", False),
-            (None, "127.0.0.1", False),
+            ("session-1", ("127.0.0.1", 50001), True),
+            ("session-1", ("::1", 50001, 0, 0), False),
+            ("session-2", ("127.0.0.1", 50002), True),
+            ("session-2", ("127.0.0.1", 50001), False),
+            ("session-3", ("127.0.0.1", 50001), False),
+            ("session-4", ("127.0.0.1", 50001), False),
+            ("session-5", ("127.0.0.1", 50001), False),
+            ("session-1", ("192.168.1.50", 50001), False),
+            ("session-1", None, False),
+            (None, ("127.0.0.1", 50001), False),
         ],
-        ids=["gateway", "unknown_session", "other_host", "bad_address", "no_session"],
+        ids=[
+            "gateway",
+            "other_address_family",
+            "gateway_of_another_session",
+            "connection_of_another_session",
+            "connection_not_open",
+            "connection_closed",
+            "unknown_session",
+            "other_host",
+            "no_address",
+            "no_session",
+        ],
     )
     def test_gateway_connection_is_recognized(
-        self, session_id: str | None, peer_address: str, expected: bool
+        self, session_id: str | None, connected_from: tuple[Any, ...] | None, expected: bool
     ) -> None:
-        """Only a connection from the gateway's own address for a live session is the gateway's."""
+        """Only the connection the gateway opened for a live session is the gateway's."""
         manager = _create_remote_access_manager()
         manager.gateway = Mock(
-            local_ws_url="ws://127.0.0.1:8095/ws", sessions={"session-1": Mock()}
+            sessions={
+                "session-1": Mock(local_ws=_dialed_ws(("127.0.0.1", 50001))),
+                "session-2": Mock(local_ws=_dialed_ws(("127.0.0.1", 50002))),
+                "session-3": Mock(local_ws=None),
+                "session-4": Mock(local_ws=_dialed_ws(None)),
+            }
         )
 
-        assert manager.is_gateway_connection(session_id, peer_address) is expected
+        assert manager.is_gateway_connection(session_id, connected_from) is expected
+
+
+def _dialed_ws(dialed_from: tuple[Any, ...] | None) -> Mock:
+    """
+    Return a stub of a websocket connection dialed from the given socket address.
+
+    :param dialed_from: The local socket address of the connection, None once it is closed.
+    """
+    dialed_ws = Mock()
+    dialed_ws.get_extra_info.side_effect = {"sockname": dialed_from}.get
+    return dialed_ws
 
 
 def _gateway(cert_pems: tuple[str, str], **kwargs: Any) -> WebRTCGateway:

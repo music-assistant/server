@@ -34,7 +34,10 @@ from music_assistant.controllers.player_queues.controller import PlayerQueuesCon
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players.announcements import _RestorePoint
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSessions
 from music_assistant.controllers.players.helpers import AnnounceData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player_1"
 TRACK_A = "track-a"
@@ -117,7 +120,7 @@ def _controller(queue: PlayerQueue, player: Any) -> PlayerQueuesController:
         PlayLogEntry(TRACK_A, seconds_streamed=0.0, seek_position=0),
         PlayLogEntry(TRACK_B, seconds_streamed=None, seek_position=None),
     ]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl._queue_data = {QUEUE_ID: data}
     ctrl.logger = MagicMock()
     ctrl.mass = _mass(player)
@@ -129,6 +132,7 @@ def _announcements(ctrl: PlayerQueuesController) -> PlayerController:
     """Return the players controller that announces on the given queue controller."""
     announcements = PlayerController.__new__(PlayerController)
     announcements.mass = ctrl.mass
+    announcements.audio_sources = AudioSourceSessions(ctrl.mass)
     announcements.logger = MagicMock()
     announcements.get_active_queue = Mock(  # type: ignore[method-assign]
         return_value=SimpleNamespace(queue_id=QUEUE_ID)
@@ -173,14 +177,19 @@ async def _prepare(announcements: PlayerController, player: Any, prev_state: Pla
     """Free up the player for an announcement, as the default announcement does."""
     await announcements._prepare_for_announcement(
         player,
-        volume_level=None,
-        prev_state=prev_state,
-        prev_synced_to=None,
-        prev_group=None,
-        prev_members=[],
-        prev_media_name=None,
-        prev_volumes={},
-        prev_muted=set(),
+        _RestorePoint(
+            state=prev_state,
+            power=True,
+            synced_to=None,
+            group=None,
+            lending_group=None,
+            members=[],
+            source=None,
+            media=None,
+            media_name=None,
+            restore_playback=False,
+        ),
+        None,
     )
 
 
@@ -347,6 +356,7 @@ async def test_the_release_resyncs_a_queue_the_restore_did_not_play_again() -> N
         # the device plays the item on; its updates are ignored until the announcement is over
         player.playback_state = PlaybackState.PLAYING
         player.corrected_elapsed_time = SAVED_POSITION + 3
+        ctrl._queue_data[QUEUE_ID].session_id = "session"
 
     announcements._handle_cmd_resume = AsyncMock(side_effect=_resume)  # type: ignore[method-assign]
 
@@ -493,8 +503,11 @@ async def test_a_failing_release_neither_hides_the_announcement_error_nor_skips_
     ctrl.mass.streams.announcement_renderer.unregister.assert_awaited_once()  # type: ignore[attr-defined]
 
 
-def test_the_sleep_timer_estimate_stands_still_for_the_length_of_the_clip() -> None:
+def test_the_sleep_timer_estimate_stands_still_for_the_length_of_the_clip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The time a sleep timer needs does not shrink while the clip plays."""
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
     queue = _queue()
     queue.resume_pos = SAVED_POSITION
     ctrl = _controller(queue, _player())
@@ -508,7 +521,7 @@ def test_the_sleep_timer_estimate_stands_still_for_the_length_of_the_clip() -> N
     expires_at = ctrl._sleep_timer_expires_at(queue)
 
     assert expires_at is not None
-    assert expires_at == pytest.approx(now + 100 - SAVED_POSITION, abs=1)
+    assert expires_at == now + 100 - SAVED_POSITION
 
 
 async def test_a_change_of_the_playback_speed_during_the_clip_keeps_the_saved_position() -> None:

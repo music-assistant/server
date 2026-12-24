@@ -18,14 +18,21 @@ from music_assistant.constants import (
     CONF_PROTOCOL_OFF_BY_DEFAULT,
     CONF_UNDERLYING_PLAYER_ID,
 )
+from music_assistant.providers.airplay.sendspin_bridge import (
+    SendspinBridgeManager as AirPlaySendspinBridgeManager,
+)
 from music_assistant.providers.chromecast.constants import (
     CONF_SENDSPIN_UNSUPPORTED,
     SENDSPIN_CAST_EXPERIMENTAL_NOTE,
 )
+from music_assistant.providers.chromecast.sendspin_bridge import (
+    SendspinBridgeManager as CastSendspinBridgeManager,
+)
 from music_assistant.providers.sendspin import bridge_manager
 from music_assistant.providers.sendspin.bridge_manager import (
-    BRIDGE_ORDER,
+    DEFAULT_BRIDGE_PRIORITY,
     BridgeConnection,
+    SendspinBridgeManagerBase,
     get_bridge_output_id,
     hand_static_delay_over,
     select_carrier,
@@ -38,6 +45,9 @@ from music_assistant.providers.sendspin.constants import (
 )
 from music_assistant.providers.sendspin.provider import SendspinProvider
 from music_assistant.providers.sendspin.sources import SendspinSources
+from music_assistant.providers.squeezelite.sendspin_bridge import (
+    SendspinBridgeManager as SqueezeliteSendspinBridgeManager,
+)
 
 from .bridge_harness import (
     AIRPLAY_CLIENT,
@@ -93,25 +103,50 @@ async def _until(condition: Callable[[], Any]) -> None:
 
 def _there(domain: str, *, qualifies: bool = True) -> BridgeConnection:
     """Return a connection the user has switched on, whose device is there."""
-    return BridgeConnection(domain, domain, switched_on=True, attached=True, qualifies=qualifies)
+    return BridgeConnection(
+        domain,
+        domain,
+        switched_on=True,
+        attached=True,
+        qualifies=qualifies,
+        priority=_BRIDGE_PRIORITIES[domain],
+    )
 
 
 def _away(domain: str) -> BridgeConnection:
-    """Return a connection the user has switched on: its device is away, or its provider loads."""
-    return BridgeConnection(domain, domain, switched_on=True, attached=False)
+    """Return a connection the user has switched on, whose device is away."""
+    return BridgeConnection(
+        domain, domain, switched_on=True, attached=False, priority=_BRIDGE_PRIORITIES[domain]
+    )
+
+
+def _loading(domain: str) -> BridgeConnection:
+    """Return a connection the user has switched on, whose provider is not loaded yet."""
+    return BridgeConnection(domain, domain, switched_on=True, attached=False, priority=None)
 
 
 def _off(domain: str) -> BridgeConnection:
     """Return a connection the user switched off, or whose provider the user disabled."""
-    return BridgeConnection(domain, domain, switched_on=False, attached=False)
+    return BridgeConnection(
+        domain, domain, switched_on=False, attached=False, priority=_BRIDGE_PRIORITIES[domain]
+    )
 
 
 AIRPLAY, SQUEEZELITE, CAST = "airplay", "squeezelite", "chromecast"
+_BRIDGE_PRIORITIES = {
+    AIRPLAY: AirPlaySendspinBridgeManager.bridge_priority,
+    SQUEEZELITE: SqueezeliteSendspinBridgeManager.bridge_priority,
+    CAST: CastSendspinBridgeManager.bridge_priority,
+}
+# the built-in bridges, the best priority first
+_BRIDGE_ORDER = tuple(sorted(_BRIDGE_PRIORITIES, key=_BRIDGE_PRIORITIES.__getitem__))
 
 
 def test_the_order_of_the_bridges() -> None:
     """Squeezelite carries the output of a device before AirPlay, and Cast comes last."""
-    assert BRIDGE_ORDER == (SQUEEZELITE, AIRPLAY, CAST)
+    assert SendspinBridgeManagerBase.bridge_priority == DEFAULT_BRIDGE_PRIORITY == 100
+    assert _BRIDGE_PRIORITIES == {SQUEEZELITE: 10, AIRPLAY: 20, CAST: 30}
+    assert _BRIDGE_ORDER == (SQUEEZELITE, AIRPLAY, CAST)
 
 
 @pytest.mark.parametrize(
@@ -228,17 +263,17 @@ def test_every_combination_of_connections_keeps_to_the_rules() -> None:
         "absent": None,
     }
     cases = 0
-    for kinds in itertools.product(states, repeat=len(BRIDGE_ORDER)):
+    for kinds in itertools.product(states, repeat=len(_BRIDGE_ORDER)):
         connections = [
             make(domain)
-            for domain, kind in zip(BRIDGE_ORDER, kinds, strict=True)
+            for domain, kind in zip(_BRIDGE_ORDER, kinds, strict=True)
             if (make := states[kind]) is not None
         ]
-        for stored_carrier in (None, *BRIDGE_ORDER):
+        for stored_carrier in (None, *_BRIDGE_ORDER):
             cases += 1
             carrier = select_carrier(connections, stored_carrier)
             by_id = {connection.protocol_id: connection for connection in connections}
-            context = f"{dict(zip(BRIDGE_ORDER, kinds, strict=True))}, stored {stored_carrier}"
+            context = f"{dict(zip(_BRIDGE_ORDER, kinds, strict=True))}, stored {stored_carrier}"
             if carrier is None:
                 assert not any(
                     connection.switched_on and connection.attached and connection.qualifies
@@ -251,7 +286,7 @@ def test_every_combination_of_connections_keeps_to_the_rules() -> None:
                 assert chosen.qualifies, f"a connection that does not qualify carries: {context}"
             else:
                 assert carrier == stored_carrier, f"one that never carried holds a place: {context}"
-            for earlier in BRIDGE_ORDER[: BRIDGE_ORDER.index(carrier)]:
+            for earlier in _BRIDGE_ORDER[: _BRIDGE_ORDER.index(carrier)]:
                 other = by_id.get(earlier)
                 if other is None or not other.switched_on:
                     continue
@@ -260,12 +295,47 @@ def test_every_combination_of_connections_keeps_to_the_rules() -> None:
     assert cases == 5**3 * 4
 
 
-def test_a_connection_of_an_unlisted_provider_comes_last() -> None:
-    """A bridge of a provider that is not in the order only carries when none of the others does."""
+def test_a_connection_of_a_provider_without_a_priority_comes_last() -> None:
+    """A bridge whose manager declares no priority only carries when none of the others does."""
     other = BridgeConnection("x1", "other", switched_on=True, attached=True, qualifies=True)
 
     assert select_carrier([other, _there(CAST)], None) == CAST
     assert select_carrier([other, _off(CAST)], None) == "x1"
+
+
+def test_a_bridge_with_a_better_priority_carries_first() -> None:
+    """A community bridge that declares a better priority carries before the built-in ones."""
+    community = BridgeConnection(
+        "x1", "community", switched_on=True, attached=True, qualifies=True, priority=5
+    )
+
+    for order in itertools.permutations([_there(SQUEEZELITE), community, _there(CAST)]):
+        assert select_carrier(order, SQUEEZELITE) == "x1"
+
+
+@pytest.mark.parametrize("domain", [AIRPLAY, SQUEEZELITE, CAST, "community"])
+def test_a_stored_carrier_whose_provider_loads_holds_its_place(domain: str) -> None:
+    """The stored carrier keeps the output while its provider loads, whatever its priority."""
+    loading = BridgeConnection(domain, domain, switched_on=True, attached=False, priority=None)
+
+    for order in itertools.permutations([loading, _there(SQUEEZELITE), _there(AIRPLAY)]):
+        assert select_carrier(order, domain) == domain
+    # one that never carried the output holds no place
+    assert select_carrier([loading, _there(CAST)], None) == CAST
+
+
+@pytest.mark.parametrize("domain", [AIRPLAY, SQUEEZELITE, CAST, "community"])
+def test_a_stored_carrier_whose_provider_failed_to_load_gives_way(domain: str) -> None:
+    """A bridge that is there takes the output from a stored carrier whose provider failed."""
+    failed = BridgeConnection(
+        domain, domain, switched_on=True, attached=False, priority=None, load_failed=True
+    )
+    other = AIRPLAY if domain == SQUEEZELITE else SQUEEZELITE
+
+    for order in itertools.permutations([failed, _there(other)]):
+        assert select_carrier(order, domain) == other
+    # with no other bridge there it keeps the output, as it does while it is away
+    assert select_carrier([failed, _off(other)], domain) == domain
 
 
 # ---------------------------------------------------------------- the connections of a player
@@ -286,14 +356,80 @@ async def test_the_connections_follow_the_config_and_what_is_attached() -> None:
     }
 
     assert connections == {
-        "airplay": BridgeConnection(AIRPLAY_ID, "airplay", True, attached=True, qualifies=True),
+        "airplay": BridgeConnection(
+            AIRPLAY_ID, "airplay", True, attached=True, qualifies=True, priority=20
+        ),
         # a bridge tool, of a provider the user disabled
         "squeezelite": BridgeConnection(
-            SQUEEZELITE_ID, "squeezelite", False, attached=True, qualifies=False
+            SQUEEZELITE_ID, "squeezelite", False, attached=True, qualifies=False, priority=10
         ),
-        # its provider is not loaded
-        "chromecast": BridgeConnection(CAST_ID, "chromecast", True, attached=False),
+        # its provider is not loaded, so its priority is not known yet
+        "chromecast": BridgeConnection(CAST_ID, "chromecast", True, attached=False, priority=None),
     }
+
+    device.config.set("providers/chromecast/last_error", {"error_code": 1, "message": "failed"})
+
+    cast_connection = next(
+        connection
+        for connection in bridge_manager._get_connections(device.mass, cast("Any", device.player))
+        if connection.domain == "chromecast"
+    )
+
+    assert cast_connection == BridgeConnection(
+        CAST_ID, "chromecast", True, attached=False, priority=None, load_failed=True
+    )
+
+
+class _CommunityBridgeManager(SendspinBridgeManagerBase[Any]):
+    """Bridge manager of a community provider, which declares a priority of its own."""
+
+    bridge_priority = 5
+
+    def qualifies(self, protocol: Any) -> bool:
+        """Return True: every protocol of the provider can be bridged."""
+        return True
+
+    def _own_client_id(self, protocol: Any) -> str | None:
+        """Return the client id of the bridge of a protocol."""
+        return f"community-{protocol.protocol_id}"
+
+    def _create_bridge(self, protocol: Any) -> Any:
+        """Return a bridge, which the test never creates."""
+        raise NotImplementedError
+
+
+async def test_the_connections_follow_what_each_provider_declares() -> None:
+    """A provider ranks by the priority of its bridge manager, one without a manager is left out."""
+    device = _device()
+    await device.attach(device.airplay)
+    records = device.records()
+    for domain in ("dlna", "community", "loading"):
+        records[f"{domain}_player"] = {
+            "protocol_id": f"{domain}_player",
+            "enabled": True,
+            "provider": domain,
+            "player_id": device.player.player_id,
+            "values": {},
+        }
+        device.config.set(f"providers/{domain}", {"domain": domain, "enabled": True})
+    # a loaded provider that has no Sendspin bridge
+    device.providers["dlna"] = MagicMock(spec=["domain", "instance_id"], domain="dlna")
+    # a loaded community provider with a bridge manager of its own
+    community = MagicMock(mass=device.mass, domain="community", instance_id="community")
+    community.bridge_manager = _CommunityBridgeManager(community)
+    device.providers["community"] = community
+
+    connections = {
+        connection.protocol_id: connection
+        for connection in bridge_manager._get_connections(device.mass, cast("Any", device.player))
+    }
+
+    assert set(connections) == {AIRPLAY_ID, SQUEEZELITE_ID, "community_player", "loading_player"}
+    assert connections["community_player"].priority == 5
+    # whether the protocol of a provider that is not loaded yet can be bridged is not known yet
+    assert connections["loading_player"].priority is None
+    assert select_carrier(connections.values(), "community_player") == "community_player"
+    assert select_carrier(connections.values(), None) == AIRPLAY_ID
 
 
 # ---------------------------------------------------------------- the delay of each carrier

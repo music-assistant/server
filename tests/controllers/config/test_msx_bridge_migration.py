@@ -7,6 +7,12 @@ import pytest
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
+    CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
@@ -23,6 +29,8 @@ async def test_msx_bridge_retired_settings_migrate(
 ) -> None:
     """Retired keys are dropped whatever their value and shared moves to independent."""
     data: dict[str, Any] = {
+        CONF_DSP_GAINS_MIGRATED: True,
+        CONF_DSP_LIMITER_MIGRATED: True,
         "providers": {
             "msx_bridge_instance": {
                 "domain": "msx_bridge",
@@ -48,7 +56,11 @@ async def test_msx_bridge_retired_settings_migrate(
         CONF_PLAYER_SPLIT_TREE: True,
         CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
         CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
+        CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED: True,
         CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
+        CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: True,
+        CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: True,
+        CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: True,
     }
     expected = deepcopy(data)
     expected["providers"]["msx_bridge_instance"]["values"] = {

@@ -15,6 +15,7 @@ from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.helpers.json import SerializableType
 from music_assistant.providers.music_quiz.answer_types.base import (
+    QuizAnswerOutcome,
     QuizAnswerSubmission,
     QuizAnswerType,
 )
@@ -268,6 +269,35 @@ class HintTextAnswerType(QuizAnswerType):
             ),
             default=None,
         )
+
+    def answer_outcomes(
+        self,
+        state: QuizRoundAnswerState,
+        started_at: float,
+        deadline: float,
+    ) -> dict[str, QuizAnswerOutcome]:
+        """
+        Return whether each guessing player solved the title and when, counted from the audio.
+
+        :param state: Answer state of a revealed round.
+        :param started_at: Timestamp at which the round started.
+        :param deadline: Timestamp at which the round stopped accepting answers.
+        :return: Outcomes keyed by player_id.
+        """
+        hint_state = self._get_state(state)
+        if hint_state.audio_started_at is None:
+            raise InvalidDataError("Hint-text round was not opened")
+        outcomes: dict[str, QuizAnswerOutcome] = {}
+        for player_id, attempts in hint_state.attempts.items():
+            solve = hint_state.solves.get(player_id)
+            answered_at = solve.solved_at if solve else attempts[-1].submitted_at
+            outcomes[player_id] = QuizAnswerOutcome(
+                correct=solve is not None,
+                # a guess before the audio is audible counts as instant, as in the scoring
+                seconds=max(answered_at - hint_state.audio_started_at, 0.0),
+                seconds_to_spare=deadline - answered_at,
+            )
+        return outcomes
 
     def serialize_game_config(self, game: MusicQuizGame) -> dict[str, SerializableType]:
         """

@@ -9,6 +9,12 @@
       "description": "How each receiver shown in the AirPlay device list is named, based on the connected player's name."
     }
   },
+  "setup_flow": {
+    "players": {
+      "title": "Choose your speakers",
+      "description": "Pick the speakers you want to play to from your Apple devices. You can change this later in the AirPlay Receiver settings."
+    }
+  },
   "manifest": {
     "description": "Receive AirPlay audio streams and use them as a source in Music Assistant."
   }

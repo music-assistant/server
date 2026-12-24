@@ -491,13 +491,13 @@ async def test_a_player_that_accepts_a_delay_late_reads_what_its_device_reported
     """
     A client that is paired, or reports its commands, late has no entry for the delay.
 
-    Its config was loaded while its player role did not accept one, so the delay its
-    device reported is kept aside and a read only sees the default. A calibration would
-    then skip taking that delay off and correct against the wrong value.
+    Its config was loaded while its player role did not accept one, so until the entry is
+    loaded with the delay its device reports, a read only sees the default. A calibration
+    would then skip taking that delay off and correct against the wrong value.
     """
     sendspin, role = _register_player(mass, supported=False, stored=stored)
     player, reload = _accept_a_delay_late(mass, role)
-    player._reported_static_delay = 180
+    role.get_output_delay_ms.return_value = 180
 
     with (
         patch.object(mass.players, "on_protocol_config_change", reload),
@@ -506,7 +506,7 @@ async def test_a_player_that_accepts_a_delay_late_reads_what_its_device_reported
         assert await player.load_static_delay_entry() is True
 
     assert sendspin.get_player_static_delay(PROTOCOL_ID) == 180
-    assert _pushed_delays(role) == [180]
+    assert _pushed_delays(role) == []
 
 
 async def test_a_delay_reaches_a_player_that_accepted_one_only_after_it_registered(
@@ -557,7 +557,7 @@ async def test_the_config_is_only_loaded_again_for_a_missing_entry(
 
 
 async def test_a_delay_is_stored_for_an_output_whose_client_is_away(mass: MusicAssistant) -> None:
-    """A speaker that dropped off gets its delay once it registers again."""
+    """A speaker that dropped off keeps its delay in what is stored of it, without a push."""
     sendspin, role = _register_player(mass)
     del mass.players._protocols[PROTOCOL_ID]
 

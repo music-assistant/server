@@ -2,8 +2,11 @@
 The part of the troubleshooter for the playback problems of a player.
 
 It asks what the user notices on a player and offers the change of its settings that helps,
-which the flow engine saves when the flow finishes. When there is nothing left to change, the
-flow ends in a report of the problem instead.
+which the flow engine saves when the flow finishes. When the player reaches Music Assistant on
+another address than the one players fetch the audio from, it offers that address first. A
+problem its protocol declares can also hand over to something else that helps. For a problem
+that no setting fixes, such as a weak Wi-Fi signal or a firewall, it explains what the user can
+do. When nothing of that helps, the flow ends in a report of the problem instead.
 
 The settings it looks at are those of the protocol the player plays through, as the config of
 the player holds them. Besides its own problems it offers the ones that protocol declares.
@@ -14,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
+from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ProviderType
 
@@ -22,9 +26,12 @@ from music_assistant.constants import (
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLUGIN_KEY_SPLITTER,
+    CONF_PREFERRED_OUTPUT_PROTOCOL,
     CONF_PROTOCOL_KEY_SPLITTER,
+    CONF_PUBLISH_IP,
     CONF_RADIO_PLAYBACK_QUALITY,
     FOLLOW_THE_STATION,
+    OUTPUT_PROTOCOL_NATIVE,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
     PlaybackQuality,
@@ -39,12 +46,16 @@ from music_assistant.controllers.config.troubleshoot.ai import (
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
     CONF_PROBLEM,
+    DECLARED_FIX_STEP_ID,
     DECLARED_PROBLEM_STEP_ID,
     NOT_LISTED,
     PLAYER_SAVED_STEP_ID,
     PROBLEM_DESCRIBE,
     PROBLEM_NOT_LISTED,
     PROVIDER_ERROR_STATUSES,
+    STREAMS_SAVED_STEP_ID,
+    caller_has_scope,
+    create_declared_fix_entry,
     create_declared_hint,
     create_problem_entry,
     describe_settings,
@@ -55,12 +66,14 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     get_problem_summary,
     get_provider_title,
     offer_changes,
+    offer_guidance,
     offers,
     set_target,
 )
+from music_assistant.helpers.util import get_publish_ip_candidates, is_on_local_subnet
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
 
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
 
@@ -70,15 +83,31 @@ if TYPE_CHECKING:
     from music_assistant.models.plugin import AIEngine
     from music_assistant.models.setup_flow import SetupSession
 
+PROBLEM_NO_SOUND: Final[str] = "no_sound"
 PROBLEM_DROPOUTS: Final[str] = "dropouts"
 PROBLEM_PAUSE_BETWEEN_TRACKS: Final[str] = "pause_between_tracks"
+PROBLEM_OUTPUT_PROTOCOL: Final[str] = "output_protocol"
+# the volume, the track info or the controls of a player do not follow what it does
+PROBLEM_NOT_UPDATING: Final[str] = "not_updating"
 # the problem of a player that is not found, reported when no provider explains it
 PROBLEM_PLAYER_NOT_FOUND: Final[str] = "player_not_found"
 
 CONF_VIA: Final[str] = "troubleshoot_via"
+CONF_NO_SOUND_HINT: Final[str] = "troubleshoot_no_sound_hint"
 CONF_DROPOUTS_HINT: Final[str] = "troubleshoot_dropouts_hint"
 CONF_CONTINUOUS_STREAM_HINT: Final[str] = "troubleshoot_continuous_stream_hint"
+CONF_OUTPUT_PROTOCOL_HINT: Final[str] = "troubleshoot_output_protocol_hint"
 CONF_PLAYER_PROVIDER: Final[str] = "troubleshoot_player_provider"
+CONF_PUBLISH_IP_HINT: Final[str] = "troubleshoot_publish_ip_hint"
+
+# the step that offers the address the player reaches Music Assistant on as the published one
+PUBLISH_IP_STEP_ID: Final[str] = "publish_ip"
+
+# the steps that explain what the user can do about a problem no setting fixes, by the problem
+GUIDANCE_STEP_IDS: Final = {
+    PROBLEM_DROPOUTS: "wifi_checklist",
+    PROBLEM_NOT_UPDATING: "reach_music_assistant",
+}
 
 # the step that offers the player providers with an error, for a player that is not found
 PLAYER_PROVIDERS_STEP_ID: Final[str] = "player_providers"
@@ -106,14 +135,17 @@ class _PlaybackSettings:
     protocol: PlayerProtocol | None
     # entries: the entries of those settings in the config of the player, by their bare key
     entries: dict[str, ConfigEntry]
+    # output_protocol: the entry of the preferred output protocol of the player, None without one
+    output_protocol: ConfigEntry | None = None
 
 
 async def run_player_troubleshooter(session: SetupSession, player: Player) -> None:
     """
     Run the part of the troubleshooter for a player.
 
-    Finishes with the values to save, by the key of their entry in the config of the player, or
-    on the report step with the problem and the details of the player to report.
+    Finishes with the values to save, by the key of their entry in the config of the player, on
+    the step a declared problem hands over on, on the step for guidance that helps, or on the
+    report step with the problem and the details of the player to report.
 
     :param session: The session of the flow.
     :param player: The player to troubleshoot.
@@ -129,6 +161,7 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     declared = await protocol.get_troubleshoot_problems() if protocol is not None else []
     declared_keys = [key for problem in declared for key in problem.settings]
     settings = await _get_playback_settings(mass, player, protocol, declared_keys)
+    publish_ip_change = await _get_publish_ip_change(mass, player)
     engine = await get_ai_engine(mass)
     # the protocol labels the problems it declares; its strings fall back to the common ones
     problem_owner = protocol.translation_owner if protocol is not None else None
@@ -143,14 +176,25 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
         )
     entries.append(
         create_problem_entry(
-            _get_problems(settings, [p.id for p in declared], describe=engine is not None),
+            _get_problems(
+                settings,
+                [p.id for p in declared],
+                describe=engine is not None,
+                publish_ip_change=publish_ip_change is not None,
+            ),
             problem_owner,
         )
     )
     values = await session.form(entries, step_id="problem")
     problem = str(values[CONF_PROBLEM])
     declared_problem = next((p for p in declared if p.id == problem), None)
-    if problem == PROBLEM_DROPOUTS and (changes := _get_dropout_changes(settings)):
+    if problem in (PROBLEM_NO_SOUND, PROBLEM_DROPOUTS) and publish_ip_change is not None:
+        # no other setting helps while the player can not reach the address it gets
+        await _offer_publish_ip_change(session, publish_ip_change)
+    elif problem == PROBLEM_NO_SOUND and (changes := _get_no_sound_changes(settings)):
+        hint = ConfigEntry(key=CONF_NO_SOUND_HINT, type=ConfigEntryType.LABEL)
+        await _offer_player_changes(session, player, changes, PROBLEM_NO_SOUND, hint)
+    elif problem == PROBLEM_DROPOUTS and (changes := _get_dropout_changes(settings)):
         hint = ConfigEntry(key=CONF_DROPOUTS_HINT, type=ConfigEntryType.LABEL)
         await _offer_player_changes(session, player, changes, PROBLEM_DROPOUTS, hint)
     elif problem == PROBLEM_PAUSE_BETWEEN_TRACKS and (
@@ -158,11 +202,22 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     ):
         hint = ConfigEntry(key=CONF_CONTINUOUS_STREAM_HINT, type=ConfigEntryType.LABEL)
         await _offer_player_changes(session, player, changes, PROBLEM_PAUSE_BETWEEN_TRACKS, hint)
+    elif problem == PROBLEM_OUTPUT_PROTOCOL and (changes := _get_output_protocol_changes(settings)):
+        hint = ConfigEntry(key=CONF_OUTPUT_PROTOCOL_HINT, type=ConfigEntryType.LABEL)
+        await _offer_player_changes(session, player, changes, PROBLEM_OUTPUT_PROTOCOL, hint)
     elif (
         declared_problem is not None
         and protocol is not None
         and (changes := get_declared_changes(declared_problem, settings.entries))
     ):
+        if declared_problem.handover_step_id is not None:
+            fix_entry = create_declared_fix_entry(declared_problem, protocol.translation_owner)
+            values = await session.form([fix_entry], step_id=DECLARED_FIX_STEP_ID)
+            if values[fix_entry.key] == declared_problem.handover_step_id:
+                session.finish_step_id = declared_problem.handover_step_id
+                session.finish_translation_owner = protocol.translation_owner
+                await session.finish({"player_id": player.player_id})
+                return
         await _offer_player_changes(
             session,
             player,
@@ -173,6 +228,10 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     elif problem == PROBLEM_DESCRIBE and engine is not None:
         await _troubleshoot_described(session, player, settings, engine)
     else:
+        if (guidance_step_id := GUIDANCE_STEP_IDS.get(problem)) and await offer_guidance(
+            session, guidance_step_id
+        ):
+            return
         reported_problem = "" if problem == PROBLEM_NOT_LISTED else problem
         await finish_with_report(
             session,
@@ -327,6 +386,57 @@ async def _offer_player_changes(
     )
 
 
+async def _get_publish_ip_change(mass: MusicAssistant, player: Player) -> ConfigEntry | None:
+    """Return the Published IP address entry set to the address the player reaches us on, or None."""
+    if not (player_ip := player.device_info.ip_address) or not caller_has_scope(
+        Scope.CONFIG_CORE_WRITE
+    ):
+        return None
+    publish_ip = mass.streams.publish_ip
+    source_ip = await mass.streams.get_source_ip(player_ip)
+    if (
+        not source_ip
+        or source_ip == publish_ip
+        # an address of the other IP family would no longer reach the players of this one
+        or (":" in source_ip) != (":" in publish_ip)
+        # not the address of a container, VM or VPN interface
+        or source_ip not in await get_publish_ip_candidates(include_ipv6=True)
+        # a player on another network reaches this host through a router or NAT, such as a
+        # container on a bridged network, where the published address may be right
+        or not await is_on_local_subnet(source_ip, player_ip)
+        # the player reaches the published address on its own network already
+        or await is_on_local_subnet(publish_ip, player_ip)
+    ):
+        return None
+    for other in mass.players.iter_players():
+        other_ip = other.device_info.ip_address
+        if other is player or not other_ip:
+            continue
+        # a player on the network of the published address would no longer reach it
+        if await is_on_local_subnet(publish_ip, other_ip) and not await is_on_local_subnet(
+            source_ip, other_ip
+        ):
+            return None
+    config = await mass.config.get_core_config(mass.streams.domain)
+    return replace(config.values[CONF_PUBLISH_IP], value=source_ip)
+
+
+async def _offer_publish_ip_change(session: SetupSession, change: ConfigEntry) -> None:
+    """Offer the address the player reaches this host on as the Published IP address."""
+    hint = ConfigEntry(
+        key=CONF_PUBLISH_IP_HINT,
+        type=ConfigEntryType.LABEL,
+        translation_params=[session.mass.streams.publish_ip, str(change.value)],
+    )
+    await offer_changes(
+        session,
+        [change],
+        step_id=PUBLISH_IP_STEP_ID,
+        hint=hint,
+        finish_step_id=STREAMS_SAVED_STEP_ID,
+    )
+
+
 async def _get_playback_settings(
     mass: MusicAssistant,
     player: Player,
@@ -357,18 +467,23 @@ async def _get_playback_settings(
             for key in (*PLAYBACK_SETTING_KEYS, *extra_keys)
             if f"{prefix}{key}" in config.values
         },
+        output_protocol=config.values.get(CONF_PREFERRED_OUTPUT_PROTOCOL),
     )
 
 
-def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bool) -> list[str]:
+def _get_problems(
+    settings: _PlaybackSettings, declared: list[str], describe: bool, publish_ip_change: bool
+) -> list[str]:
     """
     Return the problems that apply to a player, in the order to offer them.
 
     :param settings: The playback settings of the player.
     :param declared: The ids of the problems the protocol it plays through declares.
     :param describe: Whether to offer to describe the problem to an AI engine.
+    :param publish_ip_change: Whether the Published IP address is offered for the player.
     """
-    problems = [PROBLEM_DROPOUTS]
+    problems = [PROBLEM_NO_SOUND] if publish_ip_change or _get_no_sound_changes(settings) else []
+    problems.append(PROBLEM_DROPOUTS)
     # a protocol that offers no other method than the continuous stream plays the queue as one
     # stream already
     playback_method = settings.entries.get(CONF_PLAYBACK_METHOD)
@@ -378,10 +493,37 @@ def _get_problems(settings: _PlaybackSettings, declared: list[str], describe: bo
     ):
         problems.append(PROBLEM_PAUSE_BETWEEN_TRACKS)
     problems.extend(problem for problem in declared if problem not in problems)
+    if _get_output_protocol_changes(settings):
+        problems.append(PROBLEM_OUTPUT_PROTOCOL)
+    problems.append(PROBLEM_NOT_UPDATING)
     if describe:
         problems.append(PROBLEM_DESCRIBE)
     problems.append(PROBLEM_NOT_LISTED)
     return problems
+
+
+def _get_no_sound_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
+    """
+    Return the playback quality entries, set to the next level down that the player can play.
+
+    Radio and live sources on the level in effect, or a higher one, are set to follow it. Empty
+    when the player has no lower level to go to.
+
+    :param settings: The playback settings of the player.
+    """
+    quality = settings.entries.get(CONF_PLAYBACK_QUALITY)
+    if quality is None:
+        return []
+    # PlaybackQuality lists the levels from high to low
+    levels = list(PlaybackQuality)
+    below_in_effect = levels.index(PlaybackQuality(str(get_effective_value(quality)))) + 1
+    next_level = first_offered(quality, *(level.value for level in levels[below_in_effect:]))
+    if next_level is None:
+        return []
+    return [
+        replace(quality, value=next_level),
+        *_get_radio_and_live_changes(settings, levels[:below_in_effect], next_level),
+    ]
 
 
 def _get_dropout_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
@@ -402,14 +544,29 @@ def _get_dropout_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
         changes.append(replace(quality, value=compressed))
     # radio and live sources follow the playback quality, unless they are set to a lossless
     # level of their own (or default to one)
+    changes.extend(_get_radio_and_live_changes(settings, LOSSLESS_LEVELS, compressed))
+    return changes
+
+
+def _get_radio_and_live_changes(
+    settings: _PlaybackSettings, levels: Collection[PlaybackQuality], level: ConfigValueType
+) -> list[ConfigEntry]:
+    """
+    Return the radio and live source entries on one of the levels, set to follow playback quality.
+
+    :param settings: The playback settings of the player.
+    :param levels: The playback quality levels to move radio and live sources off.
+    :param level: The level live sources take when they cannot follow the playback quality.
+    """
+    changes: list[ConfigEntry] = []
     radio = settings.entries.get(CONF_RADIO_PLAYBACK_QUALITY)
-    if radio is not None and get_effective_value(radio) in LOSSLESS_LEVELS:
+    if radio is not None and get_effective_value(radio) in levels:
         changes.append(replace(radio, value=FOLLOW_THE_STATION))
     live = settings.entries.get(CONF_LIVE_SOURCE_PLAYBACK_QUALITY)
     if (
         live is not None
-        and get_effective_value(live) in LOSSLESS_LEVELS
-        and (live_value := first_offered(live, SAME_AS_PLAYBACK_QUALITY, compressed)) is not None
+        and get_effective_value(live) in levels
+        and (live_value := first_offered(live, SAME_AS_PLAYBACK_QUALITY, level)) is not None
     ):
         changes.append(replace(live, value=live_value))
     return changes
@@ -432,6 +589,33 @@ def _get_continuous_stream_changes(settings: _PlaybackSettings) -> list[ConfigEn
     ):
         return []
     return [replace(playback_method, value=continuous)]
+
+
+def _get_output_protocol_changes(settings: _PlaybackSettings) -> list[ConfigEntry]:
+    """
+    Return the preferred output protocol entry, set to another protocol the player can play through.
+
+    That is the first one in the order the player prefers its protocols. Empty when the player has
+    no other protocol to play through.
+
+    :param settings: The playback settings of the player.
+    """
+    entry, protocol = settings.output_protocol, settings.protocol
+    if entry is None or protocol is None or protocol.player is None:
+        return []
+    # the protocol the player plays through is offered by its id, or as native for its own
+    in_use = (
+        OUTPUT_PROTOCOL_NATIVE if protocol is protocol.player.own_protocol else protocol.protocol_id
+    )
+    other = next(
+        (
+            option.value
+            for option in entry.options
+            if not option.disabled and option.value not in (in_use, "auto")
+        ),
+        None,
+    )
+    return [] if other is None else [replace(entry, value=other)]
 
 
 def _get_report_details(mass: MusicAssistant, player: Player, settings: _PlaybackSettings) -> str:

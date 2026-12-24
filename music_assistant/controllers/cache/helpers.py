@@ -226,7 +226,8 @@ def use_cache(
             # the cache write; callers get a clone each because they do mutate results in
             # place (per-user podcast resume state, for one)
             try:
-                return deepcopy(cast("R", outcome.result))
+                # copying a long listing takes long enough to hold up the event loop
+                return await asyncio.to_thread(deepcopy, cast("R", outcome.result))
             except Exception as err:  # noqa: BLE001 - any object may refuse to be copied
                 LOGGER.warning(
                     "Cannot copy the shared result for %s/%s, callers share one object: %s",

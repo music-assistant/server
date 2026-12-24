@@ -7,15 +7,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import pytest
 from music_assistant_models.config_entries import ConfigActionResult
 
 from music_assistant.mass import MusicAssistant
-from music_assistant.models.troubleshoot import TroubleshootProblem
 from music_assistant.providers.filesystem_local.constants import (
     CONF_CONTENT_TYPE,
-    CONF_ENTRY_MISSING_ALBUM_ARTIST,
-    CONF_MISSING_ALBUM_ARTIST_ACTION,
     CONF_REREAD_ALL_FILES,
 )
 from tests.providers.filesystem_local.conftest import make_provider
@@ -60,21 +56,3 @@ async def test_the_options_offer_to_read_all_files_again(
         translation_owner=provider.translation_owner,
     )
     assert localize(result)["message"].startswith("All files of this source are read again")
-
-
-@pytest.mark.parametrize(("content_type", "offered"), [("music", True), ("audiobooks", False)])
-async def test_troubleshoot_offers_the_album_artist_choice_for_music(
-    mass_minimal: MusicAssistant, tmp_path: Path, content_type: str, offered: bool
-) -> None:
-    """A music folder offers the album artist of untagged tracks for an album that is split up."""
-    provider = make_provider(mass_minimal, tmp_path / "Music")
-    provider.config.values = {CONF_MISSING_ALBUM_ARTIST_ACTION: CONF_ENTRY_MISSING_ALBUM_ARTIST}
-    provider.media_content_type = content_type
-
-    problems = await provider.get_troubleshoot_problems()
-
-    assert problems == (
-        [TroubleshootProblem("album_split", settings={CONF_MISSING_ALBUM_ARTIST_ACTION: None})]
-        if offered
-        else []
-    )

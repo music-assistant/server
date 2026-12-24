@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import ProviderUnavailableError, RetriesExhausted
-from music_assistant_models.media_items import PodcastEpisode
+from music_assistant_models.media_items import BrowseFolder, PodcastEpisode
 
-from music_assistant.providers.pocketcasts import PocketCastsProvider
+from music_assistant.providers.pocketcasts import SPECIAL_FOLDERS, PocketCastsProvider
 from music_assistant.providers.pocketcasts.api_client import PocketCastsClient
 from tests.common import use_real_create_task
 
@@ -386,6 +386,19 @@ async def test_single_episode_names_its_podcast(
     episode = await provider.get_podcast_episode("podcast-1:episode-1")
 
     assert episode.podcast.name == "Podcast One"
+
+
+async def test_special_folders_are_playable(
+    provider: PocketCastsProvider, client: AsyncMock
+) -> None:
+    """The special folders at the root, such as Up Next, can be played as a whole."""
+    client.get_subscribed_podcasts.return_value = []
+
+    items = await provider.browse("pocketcasts://")
+
+    folders = [item for item in items if isinstance(item, BrowseFolder)]
+    assert [folder.item_id for folder in folders] == list(SPECIAL_FOLDERS)
+    assert all(folder.is_playable for folder in folders)
 
 
 async def test_special_folder_episodes_name_their_podcast(

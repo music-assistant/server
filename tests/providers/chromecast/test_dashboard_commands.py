@@ -10,10 +10,15 @@ import pytest
 from music_assistant_models.dashboard import DashboardDevice
 from music_assistant_models.enums import DashboardType
 from music_assistant_models.errors import PlayerUnavailableError
-from pychromecast.const import CAST_TYPE_CHROMECAST
-from pychromecast.models import CastInfo, HostServiceInfo
+from pychromecast.const import CAST_TYPE_AUDIO, CAST_TYPE_CHROMECAST
+from pychromecast.models import CastInfo, HostServiceInfo, MDNSServiceInfo
+from zeroconf import ServiceInfo
+from zeroconf._cache import DNSCache
 
-from music_assistant.providers.chromecast.dashboard import ChromecastDashboards
+from music_assistant.providers.chromecast.dashboard import (
+    CAST_MDNS_SERVICE_TYPE,
+    ChromecastDashboards,
+)
 from music_assistant.providers.chromecast.player import ChromecastPlayer
 from music_assistant.providers.chromecast.provider import ChromecastProvider
 
@@ -120,6 +125,76 @@ def test_register_host_discovered_device_by_known_model(
     assert dashboards.mass.dashboard.register_dashboard_handler.called is registered  # type: ignore[attr-defined]
 
 
+@pytest.mark.parametrize(
+    ("model_name", "manufacturer", "cast_type", "capabilities", "registered"),
+    [
+        ("Google Nest Hub", "Google Inc.", CAST_TYPE_CHROMECAST, "231941", True),
+        ("QN90F", "Unknown manufacturer", CAST_TYPE_CHROMECAST, "268293", True),
+        ("QN90F", None, None, "268293", True),
+        ("WiiM Pro Receiver", "Linkplay Technology Inc", CAST_TYPE_CHROMECAST, "199172", False),
+        ("Chromecast Audio", "Google Inc.", CAST_TYPE_AUDIO, "199172", False),
+    ],
+)
+def test_register_mdns_device_by_advertised_video_output(
+    model_name: str,
+    manufacturer: str | None,
+    cast_type: str | None,
+    capabilities: str,
+    registered: bool,
+) -> None:
+    """The video output a device advertises over mDNS decides, whatever its device info says."""
+    dashboards = _make_dashboards()
+    service_name = f"{model_name}-1234.{CAST_MDNS_SERVICE_TYPE}"
+    zeroconf = dashboards.mass.discovery.aiozc.zeroconf
+    zeroconf.cache = DNSCache()
+    zeroconf.cache.async_add_records(
+        [
+            ServiceInfo(
+                CAST_MDNS_SERVICE_TYPE,
+                service_name,
+                port=8009,
+                properties={"md": model_name, "ca": capabilities},
+            ).dns_text()
+        ]
+    )
+    uuid = uuid4()
+    cast_info = CastInfo(
+        {MDNSServiceInfo(service_name)},
+        uuid,
+        model_name,
+        "Living room",
+        "192.168.1.20",
+        8009,
+        cast_type,
+        manufacturer,
+    )
+
+    dashboards.register(uuid, cast_info)
+
+    assert dashboards.mass.dashboard.register_dashboard_handler.called is registered  # type: ignore[attr-defined]
+
+
+def test_register_mdns_device_without_cached_record_uses_device_info() -> None:
+    """An mDNS device whose record is no longer cached falls back to its device info."""
+    dashboards = _make_dashboards()
+    dashboards.mass.discovery.aiozc.zeroconf.cache = DNSCache()
+    uuid = uuid4()
+    cast_info = CastInfo(
+        {MDNSServiceInfo(f"WiiM-Pro-1234.{CAST_MDNS_SERVICE_TYPE}")},
+        uuid,
+        "WiiM Pro",
+        "Kitchen speaker",
+        "192.168.1.20",
+        8009,
+        CAST_TYPE_CHROMECAST,
+        "Unknown manufacturer",
+    )
+
+    dashboards.register(uuid, cast_info)
+
+    dashboards.mass.dashboard.register_dashboard_handler.assert_not_called()  # type: ignore[attr-defined]
+
+
 ### Unregistration on removal
 
 
@@ -178,6 +253,10 @@ async def test_on_show_reuses_connected_player_cc() -> None:
         await dashboards._on_show(str(device_uuid), DashboardType.PARTY, None)
 
     mock_send_show_dashboard.assert_called_once_with(connected_chromecast, url, force_launch=False)
+    # the url carries the endpoint's dashboard id so the viewer can identify its session
+    dashboards.mass.dashboard.resolve_dashboard_url.assert_called_once_with(
+        DashboardType.PARTY, None, dashboard_id=f"chromecast_{device_uuid}"
+    )
 
 
 async def test_on_show_keeps_the_player_from_releasing_the_device() -> None:

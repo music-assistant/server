@@ -257,7 +257,7 @@ def _member_media(scenario: Scenario, group: Player, member_id: str) -> PlayerMe
         uri=f"{base_url}?player_id={member_id}",
         media_type=MediaType.FLOW_STREAM,
         title=group.name,
-        source_id=group.player_id,
+        source_id=scenario.mass.player_queues.queue_id_for(group.player_id),
         queue_session_id="session_a",
         custom_data={"ugp_player_id": group.player_id},
     )
@@ -285,14 +285,19 @@ async def test_a_member_gets_the_stream_of_a_group_with_a_minted_id(scenario: Sc
 
     assert raw is stream.subscribe_raw.return_value
     assert converted is stream.get_stream.return_value
-    stream.get_stream.assert_called_once_with(output_format=other_format)
+    # the stream knows its subscriber by the name of the member
+    stream.subscribe_raw.assert_called_once_with("Player A")
+    stream.get_stream.assert_called_once_with(output_format=other_format, member="Player A")
 
 
 async def test_the_queue_of_a_group_is_no_stream_it_shares(scenario: Scenario) -> None:
     """The group fetching the stream of its own queue does not get its own shared stream."""
     group = await _create_group(scenario, await _members(scenario))
     stream = _group_protocol(scenario, group.player_id).stream = _live_stream()
-    media = PlayerMedia(uri="http://radio.local/stream.mp3", source_id=group.player_id)
+    media = PlayerMedia(
+        uri="http://radio.local/stream.mp3",
+        source_id=scenario.mass.player_queues.queue_id_for(group.player_id),
+    )
 
     with patch(
         "music_assistant.controllers.streams.controller.get_ffmpeg_stream",

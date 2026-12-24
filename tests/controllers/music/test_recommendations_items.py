@@ -19,6 +19,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     PodcastEpisode,
     RecommendationFolder,
+    Track,
     UniqueList,
 )
 
@@ -317,6 +318,51 @@ async def test_items_of_a_plugin_row_leave_out_hidden_sources(
     items = await mass.music.recommendations.get_recommendation_items("plugin_1", "row1")
 
     assert [item.item_id for item in items] == ["t1"]
+
+
+@patch("music_assistant.controllers.music.recommendations.controller.get_current_user")
+async def test_items_of_a_plugin_row_play_from_the_users_own_account(
+    mock_get_user: Mock, mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A track the row found on another member's private account plays from the user's own one."""
+    user = User(user_id="user-a", username="user-a", role=UserRole.USER)
+    mock_get_user.return_value = user
+    set_music_source_access(
+        mass,
+        {
+            "spotify_theirs": ProviderAccess(owner="user-b", sharing=ProviderSharing.PRIVATE),
+            "spotify_mine": ProviderAccess(owner="user-a", sharing=ProviderSharing.PRIVATE),
+        },
+    )
+    row = UniqueList([create_track("spotify_theirs", "t1")])
+    accounts = [
+        Mock(
+            instance_id=instance_id,
+            domain="spotify",
+            type=ProviderType.MUSIC,
+            available=True,
+            is_streaming_provider=True,
+        )
+        for instance_id in ("spotify_theirs", "spotify_mine")
+    ]
+    providers = {account.instance_id: account for account in accounts}
+    providers["plugin_1"] = Mock(
+        instance_id="plugin_1",
+        type=ProviderType.PLUGIN,
+        supported_features={ProviderFeature.RECOMMENDATIONS},
+        get_recommendation_items=AsyncMock(return_value=row),
+    )
+    monkeypatch.setattr(
+        mass, "get_provider", lambda instance_id, *_a, **_k: providers.get(instance_id)
+    )
+    monkeypatch.setattr(mass, "get_provider_instances", lambda *_a, **_k: accounts)
+
+    (item,) = await mass.music.recommendations.get_recommendation_items("plugin_1", "row1")
+
+    assert item.uri == "spotify_mine://track/t1"
+    assert isinstance(item, Track)
+    assert mass.music.is_item_playable_for_user(item, user)
+    assert row[0].uri == "spotify_theirs://track/t1"
 
 
 def _episode(item_id: str, fully_played: bool | None) -> PodcastEpisode:

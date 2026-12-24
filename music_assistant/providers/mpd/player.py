@@ -26,7 +26,8 @@ from music_assistant.constants import (
     CONF_PASSWORD,
     PlaybackQuality,
 )
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.setup_flow import SetupFlowError
 
 from .constants import (
@@ -126,13 +127,10 @@ class MPDPlayer(PlayerProtocol):
         return HEALTHCHECK_POLL_INTERVAL
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codec for each playback quality level the player can play."""
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs the player plays, WAV and MP3."""
         # FLAC does not work for infinite HTTP streams - MPD cannot probe the header.
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.COMPRESSED: ContentType.MP3,
-        }
+        return [fmt for fmt in super().playable_formats if fmt.codec != ContentType.FLAC]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -280,7 +278,10 @@ class MPDPlayer(PlayerProtocol):
             self._attr_setup_reason = None
             self._attr_device_info.model = f"MPD {client.mpd_version}"
             self.logger.info("Connected to MPD at %s:%s", self.host, self.port)
-            self._idle_task = self.mass.create_task(self._idle_loop())
+            # a task keeps the context it is created in: what MPD reports is handled as the
+            # server, not as the user whose command or settings change connected it
+            with system_auth_context():
+                self._idle_task = self.mass.create_task(self._idle_loop())
             await self._sync_state(status)
             self.update_state()
 
@@ -419,11 +420,10 @@ class MPDPlayer(PlayerProtocol):
         if self._idle_client is None:
             return
         try:
-            # MPD's idle command blocks until a subsystem changes, then yields
-            # the subsystem name. We act on player/mixer/playlist changes.
-            async for subsystem in self._idle_client.idle():
-                if subsystem in ("player", "mixer", "playlist"):
-                    await self._fetch_and_sync_state()
+            # MPD's idle command blocks until one of these subsystems changes, then
+            # yields the list of subsystems that changed.
+            async for _changed in self._idle_client.idle(("player", "mixer", "playlist")):
+                await self._fetch_and_sync_state()
         except (MPDError, OSError) as err:
             self._handle_connection_lost(err)
 

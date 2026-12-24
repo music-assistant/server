@@ -96,6 +96,20 @@ class MusicQuizPlaybackSummary(TypedDict):
     venue_player_name: str | None
 
 
+class MusicQuizFastestAnswer(TypedDict):
+    """The quickest correct answer of a round."""
+
+    name: str
+    seconds: float
+
+
+class MusicQuizRoundResult(TypedDict):
+    """How many of a round's players got it right."""
+
+    correct: int
+    total: int
+
+
 @dataclass
 class MusicQuizConfig(DataClassDictMixin):
     """Configuration for a Music Quiz game."""
@@ -481,6 +495,9 @@ class MusicQuizRound(DataClassDictMixin):
     audio_started_at: float | None = None
     ended_at: float | None = None
     auto_advance_at: float | None = None
+    # set once at reveal so players leaving afterwards don't change them
+    fastest: MusicQuizFastestAnswer | None = None
+    result: MusicQuizRoundResult | None = None
 
     class Config(BaseConfig):
         """Mashumaro configuration."""

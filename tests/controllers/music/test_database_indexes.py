@@ -55,7 +55,6 @@ async def test_migration_replaces_legacy_name_index(
             await database.execute(f"CREATE INDEX {table}_search_name_idx ON {table}(search_name)")
 
     mass = MagicMock()
-    mass.cache.clear = AsyncMock()
     for _ in range(2):
         await migrate_database(
             mass, database, MagicMock(), prev_version=72, create_tables=AsyncMock()

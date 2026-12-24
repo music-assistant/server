@@ -16,13 +16,14 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
 
 def _controller() -> PlayerQueuesController:
     """Build a bare controller with a single queue."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue_data = PlayerQueueData(queue=MagicMock())
     queue_data.session_id = "session1"
     ctrl._queue_data = {QUEUE_ID: queue_data}

@@ -11,7 +11,11 @@ from music_assistant_models.enums import (
     MediaType,
     StreamType,
 )
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    MusicAssistantError,
+    ProviderUnavailableError,
+)
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -26,6 +30,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.datetime import now
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.models.music_provider import MusicProvider
 
 from .constants import (
@@ -45,12 +50,28 @@ from .helpers import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from music_assistant_models.config_entries import ConfigEntry
+    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
+    from music_assistant_models.enums import ProviderFeature
     from music_assistant_models.media_items import MediaItemType
+    from music_assistant_models.provider import ProviderManifest
+
+    from music_assistant.mass import MusicAssistant
 
 
 class PhishInProvider(MusicProvider):
     """Phish.in music provider."""
+
+    def __init__(
+        self,
+        mass: MusicAssistant,
+        manifest: ProviderManifest,
+        config: ProviderConfig,
+        supported_features: set[ProviderFeature],
+    ) -> None:
+        """Initialize the provider."""
+        super().__init__(mass, manifest, config, supported_features)
+        # phish.in names no rate limit, so keep to a polite pace of our own
+        self.throttler = ThrottlerManager(rate_limit=10, period=5)
 
     @property
     def max_concurrent_streams(self) -> None:
@@ -150,7 +171,7 @@ class PhishInProvider(MusicProvider):
                 tracks=tracks[:limit] if MediaType.TRACK in media_types else [],
                 playlists=playlists[:limit] if MediaType.PLAYLIST in media_types else [],
             )
-        except MediaNotFoundError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Search failed for query '%s': %s", search_query, err)
@@ -204,7 +225,7 @@ class PhishInProvider(MusicProvider):
 
             return albums
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get artist albums: %s", err)
@@ -279,7 +300,7 @@ class PhishInProvider(MusicProvider):
 
             return show_to_album(self, show_data)
 
-        except MediaNotFoundError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get album %s: %s", prov_album_id, err)
@@ -300,7 +321,7 @@ class PhishInProvider(MusicProvider):
 
             return track_to_ma_track(self, track_data, show_data)
 
-        except MediaNotFoundError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get track %s: %s", prov_track_id, err)
@@ -323,7 +344,7 @@ class PhishInProvider(MusicProvider):
 
             return tracks
 
-        except MediaNotFoundError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get album tracks for %s: %s", prov_album_id, err)
@@ -362,7 +383,7 @@ class PhishInProvider(MusicProvider):
                 can_seek=True,
             )
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get stream details for %s: %s", item_id, err)
@@ -374,7 +395,7 @@ class PhishInProvider(MusicProvider):
             for playlist_data in await self._get_playlists():
                 if playlist_data.get("tracks_count", 0) > 0:
                     yield playlist_to_ma_playlist(self, playlist_data)
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get library playlists: %s", err)
@@ -388,7 +409,7 @@ class PhishInProvider(MusicProvider):
             if not playlist_info:
                 raise MediaNotFoundError(f"Playlist {prov_playlist_id} not found")  # noqa: TRY301 - re-raised by except below
             return playlist_to_ma_playlist(self, playlist_info)
-        except MediaNotFoundError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get playlist %s: %s", prov_playlist_id, err)
@@ -415,7 +436,7 @@ class PhishInProvider(MusicProvider):
 
             return tracks
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get playlist tracks for %s: %s", prov_playlist_id, err)
@@ -562,7 +583,7 @@ class PhishInProvider(MusicProvider):
 
                 return sorted(folders, key=lambda x: x.name, reverse=True)
 
-            except MediaNotFoundError, ProviderUnavailableError:
+            except MusicAssistantError:
                 raise
             except Exception as err:
                 self.logger.error("Failed to browse years: %s", err)
@@ -583,7 +604,7 @@ class PhishInProvider(MusicProvider):
 
             return albums
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to browse recent shows: %s", err)
@@ -598,7 +619,7 @@ class PhishInProvider(MusicProvider):
                 return [album]
             return []
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get random show: %s", err)
@@ -630,7 +651,7 @@ class PhishInProvider(MusicProvider):
         except MediaNotFoundError:
             self.logger.info("No shows found for %s", today.strftime("%B %d"))
             return []
-        except ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get today's shows: %s", err)
@@ -662,7 +683,7 @@ class PhishInProvider(MusicProvider):
 
                 return folders[:50]
 
-            except MediaNotFoundError, ProviderUnavailableError:
+            except MusicAssistantError:
                 raise
             except Exception as err:
                 self.logger.error("Failed to browse venues: %s", err)
@@ -707,7 +728,7 @@ class PhishInProvider(MusicProvider):
 
                 return sorted(folders, key=lambda x: x.name)
 
-            except MediaNotFoundError, ProviderUnavailableError:
+            except MusicAssistantError:
                 raise
             except Exception as err:
                 self.logger.error("Failed to browse tags: %s", err)
@@ -752,7 +773,7 @@ class PhishInProvider(MusicProvider):
 
                 return subfolders
 
-            except MediaNotFoundError, ProviderUnavailableError:
+            except MusicAssistantError:
                 raise
             except Exception as err:
                 self.logger.error("Failed to get tag subfolders: %s", err)
@@ -788,7 +809,7 @@ class PhishInProvider(MusicProvider):
 
             return tracks
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get tracks for tag %s: %s", tag_slug, err)
@@ -815,7 +836,7 @@ class PhishInProvider(MusicProvider):
 
             return albums
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get top shows: %s", err)
@@ -842,7 +863,7 @@ class PhishInProvider(MusicProvider):
 
             return tracks
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get top tracks: %s", err)
@@ -875,7 +896,7 @@ class PhishInProvider(MusicProvider):
 
             return sorted(albums, key=lambda x: x.name)
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to browse period %s: %s", period, err)
@@ -904,7 +925,7 @@ class PhishInProvider(MusicProvider):
 
             return albums
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get shows for venue %s: %s", venue_slug, err)
@@ -933,7 +954,7 @@ class PhishInProvider(MusicProvider):
 
             return albums
 
-        except MediaNotFoundError, ProviderUnavailableError:
+        except MusicAssistantError:
             raise
         except Exception as err:
             self.logger.error("Failed to get shows for tag %s: %s", tag_slug, err)

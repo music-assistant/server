@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 # stands in for "the speaker named no ceiling", so our own window size decides
 _NO_CEILING = 1000
+# how long a speaker plays on in an item after it reported a failure in an update, before its
+# final report counts as one of an item it played on in rather than one it gave up on
+_PLAYED_ON_AFTER_FAILURE_MS = 10_000
 
 
 def _requested_max(requested: str | None) -> int:
@@ -67,12 +70,14 @@ class SonosCloudQueue:
             request.path,
             request.query,
         )
+        # sonos_queue/<queue>/<tag>/v2.3/<endpoint>, or sonos_queue/<speaker>/v2.3/<endpoint>
         path_parts = request.path.strip("/").split("/")
-        if len(path_parts) != 4 or path_parts[0] != "sonos_queue":
+        if len(path_parts) not in (4, 5) or path_parts[0] != "sonos_queue":
             return web.Response(status=404)
-        if not (sonos_player := self._speaker_for(path_parts[1])):
+        tag = path_parts[2] if len(path_parts) == 5 else None
+        if not (sonos_player := self._speaker_for(path_parts[1], tag)):
             return web.Response(status=501)
-        endpoint = path_parts[3]
+        endpoint = path_parts[-1]
         if endpoint == "itemWindow":
             return await self._handle_sonos_queue_itemwindow(sonos_player, request)
         if endpoint == "version":
@@ -213,7 +218,7 @@ class SonosCloudQueue:
                 "canSkipToItem": True,  # unsure
                 "canSkipBack": True,
                 # a seek asks for a part of the track, which only an item that is served
-                # as a file answers: such an item allows it in its own policies
+                # in parts answers: such an item allows it in its own policies
                 "canSeek": False,
                 "canRepeat": False,  # handled by MA queue controller
                 "canRepeatOne": False,  # handled by MA queue controller
@@ -279,23 +284,22 @@ class SonosCloudQueue:
                 else None,
             },
         }
-        if player.is_served_as_file(media.queue_item_id):
+        if player.is_served_in_parts(media.queue_item_id):
             item["policies"] = {"canSeek": True}
         return item
 
-    def _speaker_for(self, path_id: str) -> SonosPlayer | None:
-        """
-        Return the speaker a cloud queue path is served for.
-
-        :param path_id: The id the path names: a speaker, or a group whose queue a speaker
-            has loaded.
-        """
+    def _speaker_for(self, path_id: str, tag: str | None) -> SonosPlayer | None:
+        """Return the speaker that holds the tag of a path, or that a path without a tag names."""
         return next(
             (
                 speaker
                 for speaker in self.provider.protocols
                 if isinstance(speaker, SonosPlayer)
-                and path_id in (speaker.protocol_id, speaker.group_queue_id)
+                and (
+                    speaker.cloud_queue_path_tag == tag
+                    if tag is not None
+                    else speaker.protocol_id == path_id
+                )
             ),
             None,
         )
@@ -323,25 +327,35 @@ class SonosCloudQueue:
             return
         report_id = item.get("reportId")
         playing_on = item.get("type") == "update"
-        reported_before = False
+        played_ms = int(item.get("durationPlayedMillis") or 0)
+        # what the speaker had played when it sent the other report of this failure
+        played_ms_before: int | None = None
         if report_id:
             # the speaker reports a failure in an update while it plays on in the item, and
             # again under the same report id in its final report once it is done with it
-            if (report_id, playing_on) in player.reported_playback_errors:
+            earlier = {
+                was_update: played
+                for reported_id, was_update, played in player.reported_playback_errors
+                if reported_id == report_id
+            }
+            if playing_on in earlier:
                 return
-            reported_before = (report_id, not playing_on) in player.reported_playback_errors
-            player.reported_playback_errors.append((report_id, playing_on))
+            played_ms_before = earlier.get(not playing_on)
+            player.reported_playback_errors.append((report_id, playing_on, played_ms))
+        reported_before = played_ms_before is not None
         wire_id = item.get("id", "")
         title = (
             player.current_media.title
             if player.current_media and player.reports_current_item(wire_id)
             else wire_id
         )
+        self.logger.debug("Speaker %s reported failed item %s", player.display_name, item)
         # nothing else tells us of a real failure. Playback stops while Music Assistant
         # still believes the track is playing
         self.logger.log(
             logging.DEBUG
-            if reported_before or player.lost_connection_to_file(error.get("status"), wire_id)
+            if reported_before
+            or player.lost_connection_to_item_in_parts(error.get("status"), wire_id)
             else logging.WARNING,
             "Speaker %s reported %s (%s) for %s",
             player.display_name,
@@ -349,6 +363,11 @@ class SonosCloudQueue:
             error.get("type", "unknown"),
             title,
         )
-        player.note_failure(error.get("status"), wire_id)
+        # a speaker that gives up on an item can send an update just before its final report
+        played_on = playing_on or (
+            played_ms_before is not None
+            and played_ms - played_ms_before >= _PLAYED_ON_AFTER_FAILURE_MS
+        )
+        player.note_failure(error.get("status"), wire_id, played_on=played_on)
         if wire_id:
             player.release_failed_item(wire_id, playing_on=playing_on)

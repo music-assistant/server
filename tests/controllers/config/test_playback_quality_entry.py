@@ -18,6 +18,7 @@ from music_assistant.constants import (
     CONF_RADIO_PLAYBACK_QUALITY,
     PlaybackQuality,
 )
+from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.common import MockProtocol
 
@@ -34,12 +35,12 @@ class _LossyOnlyProtocol(MockProtocol):
     """A protocol that plays the uncompressed and the compressed level only."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return the codecs of the levels it plays."""
-        return {
-            PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV,
-            PlaybackQuality.COMPRESSED: ContentType.AAC,
-        }
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs it plays."""
+        return [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.AAC, (44100,), (16,)),
+        ]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -51,9 +52,9 @@ class _NoLevelsProtocol(MockProtocol):
     """A protocol that picks its format with its own settings."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return no levels."""
-        return {}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return no formats."""
+        return []
 
 
 class _UncompressedLiveProtocol(MockProtocol):
@@ -83,18 +84,22 @@ class _OneLevelProtocol(MockProtocol):
     """A protocol that plays one compressed level only."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return its one level."""
-        return {PlaybackQuality.COMPRESSED: ContentType.MP3}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codec of its one level."""
+        return [
+            PlayableFormat(ContentType.MP3, (44100,), (16,)),
+        ]
 
 
 class _UncompressedOnlyProtocol(MockProtocol):
     """A protocol that plays uncompressed audio only."""
 
     @property
-    def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
-        """Return its one level."""
-        return {PlaybackQuality.LOSSLESS_UNCOMPRESSED: ContentType.WAV}
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codec of its one level."""
+        return [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+        ]
 
 
 class _OwnEntryProtocol(MockProtocol):
@@ -103,6 +108,15 @@ class _OwnEntryProtocol(MockProtocol):
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return its own setting."""
         return [ConfigEntry(key="own_entry", type=ConfigEntryType.BOOLEAN, label="Own entry")]
+
+
+class _PushedProtocol(MockProtocol):
+    """A protocol that is fed its audio over a protocol of its own, not over HTTP."""
+
+    @property
+    def uses_http_streaming(self) -> bool:
+        """Return False: the audio is pushed to it."""
+        return False
 
 
 async def _playback_quality_entry(
@@ -129,7 +143,7 @@ async def _playback_quality_entry(
 async def test_entry_lists_every_level_with_the_protocol_default(
     mass_minimal: MusicAssistant,
 ) -> None:
-    """A protocol with the default codecs can pick every level, lossless compressed by default."""
+    """A protocol with the default codecs can pick every level, lossless uncompressed by default."""
     entry = await _playback_quality_entry(mass_minimal, MockProtocol)
 
     assert entry is not None
@@ -138,7 +152,7 @@ async def test_entry_lists_every_level_with_the_protocol_default(
         ("lossless_compressed", False),
         ("compressed", False),
     ]
-    assert entry.default_value == "lossless_compressed"
+    assert entry.default_value == "lossless_uncompressed"
     assert entry.advanced is False
     assert entry.hidden is False
     assert entry.requires_reload is True
@@ -220,18 +234,18 @@ async def test_live_source_entry_of_a_compressed_only_protocol(
     assert entry.default_value == "compressed"
 
 
-def test_sonos_explains_why_it_plays_no_live_source_lossless_compressed() -> None:
-    """The level a Sonos speaker disables for live sources has a reason of its own."""
+def test_sonos_plays_a_live_source_at_every_level() -> None:
+    """A Sonos speaker disables no level for live sources, so it explains none."""
     strings_path = (
         Path(__file__).parents[3] / "music_assistant" / "providers" / "sonos" / "strings.json"
     )
     strings = json.loads(strings_path.read_text(encoding="utf-8"))
-    reasons = strings["config_entries"][CONF_LIVE_SOURCE_PLAYBACK_QUALITY]["disabled_reasons"]
+    entry = strings["config_entries"].get(CONF_LIVE_SOURCE_PLAYBACK_QUALITY, {})
     speaker = SonosPlayer.__new__(SonosPlayer)
     disabled = {level.value for level in PlaybackQuality if level not in speaker.live_source_codecs}
 
-    assert disabled == {"lossless_compressed"}
-    assert set(reasons) == disabled
+    assert disabled == set()
+    assert "disabled_reasons" not in entry
 
 
 async def test_radio_entry_follows_the_station_by_default(mass_minimal: MusicAssistant) -> None:
@@ -307,4 +321,4 @@ async def test_no_radio_or_live_source_entry_for_a_non_http_protocol(
     mass_minimal: MusicAssistant, key: str
 ) -> None:
     """A protocol that does not stream over HTTP gets neither entry."""
-    assert await _playback_quality_entry(mass_minimal, MockProtocol, "airplay", key) is None
+    assert await _playback_quality_entry(mass_minimal, _PushedProtocol, "airplay", key) is None

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 from music_assistant_models.enums import (
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -30,11 +31,13 @@ from soco.data_structures import DidlAudioBroadcast
 
 from music_assistant.constants import (
     VERBOSE_LOG_LEVEL,
+    IcyMetadata,
     PlaybackQuality,
 )
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 from .constants import (
     AVAILABILITY_TIMEOUT,
@@ -46,6 +49,7 @@ from .constants import (
     PLAYER_SOURCE_MAP,
     POLL_INTERVAL,
     POSITION_SECONDS,
+    RADIO_URI_SCHEME,
     RESUB_COOLDOWN_SECONDS,
     SONOS_STATE_TRANSITIONING,
     SOURCE_LINEIN,
@@ -98,8 +102,6 @@ class SonosPlayer(PlayerProtocol):
         # rejects volume commands, so it is left without volume and mute control at all
         if not fixed_volume:
             self._attr_supported_features |= {PlayerFeature.VOLUME_SET, PlayerFeature.VOLUME_MUTE}
-        # S1 hardware is fixed to 16-bit at 44.1/48 kHz
-        self._attr_supported_sample_rates = [(44100, 16), (48000, 16)]
         self._attr_name = soco.player_name
         self._attr_device_info = DeviceInfo(
             model=soco.speaker_info["model_name"],
@@ -123,6 +125,9 @@ class SonosPlayer(PlayerProtocol):
         self._last_activity: float = NEVER_TIME
         self._resub_cooldown_expires_at: float | None = None
         self._poll_task_id: str = f"sonos_poll_{self.protocol_id}"
+        # the stream without an end the speaker was given to play as radio, and its position
+        self._radio_stream_url: str | None = None
+        self._stream_position = StreamPositionCounter()
         self._unloaded: bool = False
 
     @property
@@ -153,9 +158,33 @@ class SonosPlayer(PlayerProtocol):
         return True
 
     @property
+    def requires_complete_files(self) -> bool:
+        """Return True: a WAV file that ends short of its length makes a speaker beep."""
+        return True
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata:
+        """Return basic: a speaker shows the titles in an endless MP3 stream it plays as radio."""
+        return IcyMetadata.BASIC
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in 16 bit at 44.1 and 48 kHz."""
+        # S1 hardware is fixed to 16-bit at 44.1/48 kHz
+        return [
+            PlayableFormat(codec, (44100, 48000), (16,))
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the speaker plays."""
+        return True
 
     @property
     def default_live_source_quality(self) -> PlaybackQuality:
@@ -309,9 +338,13 @@ class SonosPlayer(PlayerProtocol):
         # the radio path plays an endless MP3 stream, but stops on an endless WAV or FLAC one
         force_radio = not is_announcement and endless and urlparse(stream_url).path.endswith(".mp3")
 
+        self._radio_stream_url = None
         await asyncio.to_thread(
             self.soco.play_uri, stream_url, meta=didl_metadata, force_radio=force_radio
         )
+        if force_radio:
+            self._stream_position.start()
+            self._radio_stream_url = stream_url
         self.schedule_poll()
 
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
@@ -433,6 +466,7 @@ class SonosPlayer(PlayerProtocol):
 
         if new_status == SONOS_STATE_TRANSITIONING:
             self._attr_poll_interval = TRANSITION_POLL_INTERVAL
+            self._stream_position.interrupt()
             return
         self._attr_poll_interval = POLL_INTERVAL
 
@@ -810,6 +844,7 @@ class SonosPlayer(PlayerProtocol):
         # Ignore transitions, we should get the target state soon
         if new_status == SONOS_STATE_TRANSITIONING:
             self._attr_poll_interval = TRANSITION_POLL_INTERVAL
+            self._stream_position.interrupt()
             return
         self._attr_poll_interval = POLL_INTERVAL
 
@@ -918,7 +953,7 @@ class SonosPlayer(PlayerProtocol):
             return
 
         current_media = PlayerMedia(
-            uri=uri,
+            uri=_stream_url(uri),
             artist=track_info.get("artist"),
             album=track_info.get("album"),
             title=track_info.get("title"),
@@ -926,10 +961,16 @@ class SonosPlayer(PlayerProtocol):
         )
         self._attr_current_media = current_media
         self._attr_active_source = None
+        position = track_info[POSITION_SECONDS]
+        if position is not None and current_media.uri == self._radio_stream_url:
+            # the speaker starts its count at 0 again at every new title in the stream
+            track_info[POSITION_SECONDS] = self._stream_position.count_on(
+                position, is_playing=self._attr_playback_state == PlaybackState.PLAYING
+            )
         self._update_media_position(track_info, force_update=update_position)
 
     def _update_media_position(
-        self, position_info: dict[str, int], force_update: bool = False
+        self, position_info: dict[str, Any], force_update: bool = False
     ) -> None:
         """Update state when playing music tracks."""
         duration = position_info.get(DURATION_SECONDS)
@@ -1000,6 +1041,18 @@ def _convert_state(sonos_state: str | None) -> PlayerState:
     if sonos_state == "PAUSED_PLAYBACK":
         return PlayerState.PAUSED
     return PlayerState.IDLE
+
+
+def _stream_url(uri: str) -> str:
+    """Return the url the speaker fetches, also for a stream SoCo started as radio."""
+    # play_uri with force_radio swaps the scheme for x-rincon-mp3radio, which the speaker
+    # reports back and which the queue cannot match to its stream url
+    prefix = f"{RADIO_URI_SCHEME}://"
+    if not uri.startswith(prefix):
+        return uri
+    # a speaker can report the scheme of the url as well: x-rincon-mp3radio://http://...
+    url = uri.removeprefix(prefix)
+    return url if url.startswith("http://") else f"http://{url}"
 
 
 def _timespan_secs(timespan: str | None) -> int | None:

@@ -306,6 +306,30 @@ async def test_verify_item_uri_denies_provider_the_user_may_not_use(mock_get_use
         get_item.assert_not_awaited()
 
 
+@patch("music_assistant.controllers.music.controller.get_current_user")
+async def test_verify_item_uri_bypasses_filter_for_live_source(mock_get_user: Mock) -> None:
+    """The live source of a plugin is no music source, so a user with limited sources verifies it."""
+    mock_get_user.return_value = _user(USER_A)
+    connect = _make_prov("spotify_connect--CoNnEcT1", ProviderType.PLUGIN)
+    connect.domain = "spotify_connect"
+    controller = MusicController.__new__(MusicController)
+    controller.mass = Mock(providers=[connect])
+    set_music_source_access(
+        controller.mass,
+        {"spotify--TPf9JZ2K": _private(USER_A), "tidal--HidDeN01": _private(USER_B)},
+    )
+    uri = "spotify_connect--CoNnEcT1://audio_source/player_a"
+
+    with patch.object(MusicController, "get_item", AsyncMock(return_value=Mock())) as get_item:
+        assert await controller._handle_verify_item_uri(uri) is True
+        get_item.assert_awaited_once_with(
+            media_type=MediaType.AUDIO_SOURCE,
+            item_id="player_a",
+            provider_instance_id_or_domain="spotify_connect--CoNnEcT1",
+            allow_update_metadata=False,
+        )
+
+
 def _controller_with_sources(
     access: dict[str, ProviderAccess | None], providers: list[Mock] | None = None
 ) -> MusicController:
@@ -764,6 +788,11 @@ async def test_refresh_item_fetches_from_the_account_serving_the_mapping(
     search.assert_not_awaited()
     ctrl.get_provider_item.assert_any_await(mapping.item_id, "spotify--mine", force_refresh=True)
     assert all(call.args[1] == "spotify--mine" for call in ctrl.get_provider_item.await_args_list)
+
+
+def test_refresh_item_accepts_a_user() -> None:
+    """Home Assistant can refresh an item as one of its users, so it reaches their playlists."""
+    assert getattr(MusicController.refresh_item, "api_allow_impersonation", False)
 
 
 def _mapping(provider_instance: str) -> ProviderMapping:

@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
 
 def _tracker() -> PlayerQueuesController:
     """Build a bare controller with the two reported queues registered."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl._queue_data = {
         queue_id: PlayerQueueData(queue=cast("PlayerQueue", Mock(queue_id=queue_id)))
         for queue_id in ("q1", "q2")

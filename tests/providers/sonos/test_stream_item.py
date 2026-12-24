@@ -61,7 +61,7 @@ class _Speaker:
         self.mass = cast("MagicMock", self.player.mass)
         # the source is selected on its player, under the session the media names
         self.session = SimpleNamespace(playback_session_id="source-session", paused=False)
-        self.mass.players.get_audio_source_session.side_effect = lambda player_id: (
+        self.mass.players.audio_sources.get.side_effect = lambda player_id: (
             self.session if player_id == "line_in" else None
         )
         self.locked: list[str] = []
@@ -320,7 +320,7 @@ async def test_a_source_that_ended_or_paused_is_not_loaded_again(
     """The speaker plays out what it holds of a stream that is not wanted any more."""
     speaker = await _playing(monkeypatch)
     if change == "deselected":
-        speaker.mass.players.get_audio_source_session.side_effect = lambda _player_id: None
+        speaker.mass.players.audio_sources.get.side_effect = lambda _player_id: None
     elif change == "selected_anew":
         speaker.session.playback_session_id = "another-session"
     else:
@@ -345,7 +345,7 @@ async def test_the_reload_leaves_a_stream_that_changed_meanwhile(
     elif change == "loaded_anew":
         await speaker.play()
     else:
-        speaker.mass.players.get_audio_source_session.side_effect = lambda _player_id: None
+        speaker.mass.players.audio_sources.get.side_effect = lambda _player_id: None
     loads = speaker.group.play_cloud_queue.await_count
 
     await speaker.run_reloads()
@@ -450,13 +450,11 @@ async def test_a_queue_loaded_after_the_stream_item_is_a_cloud_queue_of_tracks_a
     assert [x.queue_item_id for x in window.items] == ["item0"]
 
 
-@pytest.mark.parametrize(
-    ("playback_quality", "extension"), [(None, "wav"), ("lossless_compressed", "flac")]
-)
+@pytest.mark.parametrize("playback_quality", [None, "lossless_uncompressed", "lossless_compressed"])
 async def test_the_stream_item_of_a_group_member_is_the_group_stream_in_its_own_codec(
-    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None, extension: str
+    monkeypatch: pytest.MonkeyPatch, playback_quality: str | None
 ) -> None:
-    """The one item is the stream of the group in the speaker's lossless codec, without an end."""
+    """The one item is the stream of the group as WAV, without an end: FLAC is only HLS."""
     speaker = await _playing_group(monkeypatch, playback_quality)
 
     body = await speaker.read_window("load")
@@ -464,8 +462,8 @@ async def test_the_stream_item_of_a_group_member_is_the_group_stream_in_its_own_
     assert (body["includesBeginningOfQueue"], body["includesEndOfQueue"]) == (True, True)
     [item] = body["items"]
     assert item["id"] == speaker.wire_id
-    assert item["track"]["mediaUrl"] == f"{GROUP_STREAM_URL}.{extension}?player_id=sonos_member"
-    assert item["track"]["contentType"] == f"audio/{extension}"
+    assert item["track"]["mediaUrl"] == f"{GROUP_STREAM_URL}.wav?player_id=sonos_member"
+    assert item["track"]["contentType"] == "audio/wav"
     assert item["track"]["durationMillis"] == 0
     assert item["track"]["name"] == "Group"
     assert "policies" not in item

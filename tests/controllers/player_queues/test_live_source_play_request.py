@@ -3,24 +3,23 @@ Tests for what a play request naming a live audio source does to the queue.
 
 A live source is not queue content: it plays on the player while the queue keeps
 its own items, so selecting it is the real operation and a play request naming one
-is forwarded there. Replaces the queue-release tests, which covered a source
-leaving a queue it can no longer be in.
+is forwarded there.
 """
 
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import QueueOption
-from music_assistant_models.errors import InvalidCommand
+from music_assistant_models.enums import PlayerType, QueueOption
+from music_assistant_models.errors import InvalidCommand, PlayerCommandFailed
 from music_assistant_models.media_items import AudioSource, Track
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 SOURCE_URI = "spotify_connect--test://audio_source/main"
@@ -55,9 +54,10 @@ def _audio_source() -> AudioSource:
 
 def _controller(*items: QueueItem) -> Any:
     """Build a bare controller holding a queue with the given items."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
+    ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.logger = MagicMock()
     ctrl.mass.players.select_source = AsyncMock()
     queue = PlayerQueue(
@@ -101,8 +101,20 @@ async def test_a_source_media_item_is_selected_too() -> None:
     ctrl._handle_play_media.assert_not_awaited()
 
 
-async def test_ordinary_media_still_goes_to_the_queue() -> None:
-    """Anything that is not a live source is enqueued as before."""
+async def test_a_source_is_not_selected_on_a_player_that_plays_no_audio() -> None:
+    """A light is refused, so selecting the source does not take it out of its group."""
+    ctrl = _controller()
+    ctrl.mass.players.get_player.return_value.type = PlayerType.LIGHT
+    ctrl.mass.players.get_player.return_value.name = "Lamp"
+
+    with pytest.raises(PlayerCommandFailed, match="Player Lamp is not capable of playback"):
+        await ctrl.play_media(QUEUE_ID, SOURCE_URI, QueueOption.PLAY)
+
+    ctrl.mass.players.select_source.assert_not_awaited()
+
+
+async def test_ordinary_media_goes_to_the_queue() -> None:
+    """Anything that is not a live source is enqueued."""
     ctrl = _controller()
 
     await ctrl.play_media(QUEUE_ID, _track(), QueueOption.PLAY)

@@ -126,6 +126,23 @@ class DLNAPlayer(PlayerProtocol):
         return True
 
     @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the renderer offers a seek in what it plays now."""
+        return self.device is not None and self.device.can_seek_rel_time
+
+    @property
+    def requires_complete_files(self) -> bool:
+        """Return whether the renderer needs every file to reach the length it declared."""
+        if self.device is None:
+            return False
+        # most renderers take a file that ends early as the end of the track and play on
+        # gapless, so silence to fill it up would be a gap. A Sonos S1 speaker beeps at such a
+        # file instead, and AirScreen (which ends the name of its renderer with [DMR]) plays
+        # the track again
+        manufacturer = (self.device.manufacturer or "").lower()
+        return "sonos" in manufacturer or (self.device.name or "").endswith("[DMR]")
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
@@ -133,10 +150,28 @@ class DLNAPlayer(PlayerProtocol):
     @property
     def stops_on_pause(self) -> bool:
         """Return whether a pause stops the renderer, as its user set it to."""
+        # having the Stop action suffices: stop() gets through with stale transport actions too
         return (
             self.device is not None
-            and self.device.can_stop
+            and self.device.has_stop
             and self.get_config_value("replace_pause_with_stop", return_type=bool)
+        )
+
+    @property
+    def listed_formats(self) -> list[str]:
+        """Return the formats other than video and images that the renderer lists for HTTP."""
+        if self.device is None:
+            return []
+        # an entry reads protocol:network:format:info, such as http-get:*:audio/flac:*
+        entries = (entry.split(":", 3) for entry in self.device.sink_protocol_info)
+        return sorted(
+            {
+                parts[2]
+                for parts in entries
+                if len(parts) == 4
+                and parts[0] == "http-get"
+                and not parts[2].startswith(("video/", "image/"))
+            }
         )
 
     def set_available(self, available: bool) -> None:
@@ -291,18 +326,18 @@ class DLNAPlayer(PlayerProtocol):
         self._cancel_file_start_check()
         if self.device.can_stop:
             await self.device.async_stop()
-            return
-        # Some devices report stale/empty CurrentTransportActions while still
-        # accepting AVTransport Stop. Force-call Stop when action exists.
-        action = self.device._action("AVT", "Stop")
-        if action is not None:
-            await action.async_call(InstanceID=0)
+        else:
+            # Some devices report stale/empty CurrentTransportActions while still
+            # accepting AVTransport Stop. Force-call Stop when action exists.
+            await self._force_avt_action("Stop")
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def play(self) -> None:
         """Send PLAY command to given player."""
         assert self.device is not None  # for type checking
         await self.device.async_play()
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def play_media(self, media: PlayerMedia) -> None:
@@ -312,6 +347,8 @@ class DLNAPlayer(PlayerProtocol):
         # always clear queue (by sending stop) first
         if self.device.can_stop:
             await self.stop()
+        # a state read back from before the renderer plays would show it idle while it starts
+        self._cancel_state_refresh()
         # a renderer keeps the next track it was handed, also after a stop, and would go on
         # into that one when this media ends
         await self._clear_next_media()
@@ -375,12 +412,11 @@ class DLNAPlayer(PlayerProtocol):
 
         if self.device.can_pause:
             await self.device.async_pause()
-            return
-
         # Some devices expose Pause but report stale CurrentTransportActions.
         # Force-call Pause when action exists; otherwise fallback to Stop.
-        if not await self._force_avt_action("Pause"):
+        elif not await self._force_avt_action("Pause"):
             await self._force_avt_action("Stop")
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def next_track(self) -> None:
@@ -566,6 +602,10 @@ class DLNAPlayer(PlayerProtocol):
             # Indicates a failure to resubscribe, check if device is still available
             self.force_poll = True
             return
+        if any(state_variable.name == "SinkProtocolInfo" for state_variable in state_variables):
+            self.logger.debug(
+                "%s lists these formats: %s", self.display_name, ", ".join(self.listed_formats)
+            )
         poll_first = False
         if service.service_id == "urn:upnp-org:serviceId:AVTransport":
             current_uri = self._attr_current_media.uri if self._attr_current_media else ""
@@ -629,9 +669,9 @@ class DLNAPlayer(PlayerProtocol):
         # Passive speakers (like stereo pair satellites) don't have play capability
         if self.device.has_play_media:
             supported_features.add(PlayerFeature.PLAY_MEDIA)
-            # a renderer without the action to set its next track plays a queue in flow mode.
-            # One that lists it may still refuse it or stop at the end of a track: the queue
-            # then starts the next track on it (see end_of_item_advance_delay)
+            # a renderer without the action to set its next track plays a queue in flow mode
+            # by default. One that lists it may still refuse it or stop at the end of a track:
+            # the queue then starts the next track on it (see end_of_item_advance_delay)
             if self.device.has_next_transport_uri:
                 supported_features.add(PlayerFeature.ENQUEUE)
                 supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
@@ -861,13 +901,18 @@ class DLNAPlayer(PlayerProtocol):
         await self._update_player()
 
     def _schedule_state_refresh(self) -> None:
-        """Read the transport state back shortly after a skip or seek."""
-        # many devices send no event for these, which would leave the old track and
+        """Read the transport state back shortly after a transport command."""
+        # many devices send no event for these, which would leave the old state, track and
         # position on display until the next regular poll
         for index, delay in enumerate(COMMAND_REFRESH_DELAYS):
             self.mass.call_later(
                 delay, self._refresh_state, task_id=f"dlna_refresh_{index}_{self.protocol_id}"
             )
+
+    def _cancel_state_refresh(self) -> None:
+        """Call off the pending reads of the transport state after a transport command."""
+        for index in range(len(COMMAND_REFRESH_DELAYS)):
+            self.mass.cancel_timer(f"dlna_refresh_{index}_{self.protocol_id}")
 
     async def _refresh_state(self) -> None:
         """Poll the full device state and update the player."""

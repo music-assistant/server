@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from json import JSONDecodeError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 from music_assistant_models.enums import AlbumType
@@ -24,6 +25,7 @@ from music_assistant_models.errors import InvalidDataError
 if TYPE_CHECKING:
     from mutagen._vorbis import VCommentDict
     from mutagen.apev2 import APEv2
+    from mutagen.asf import ASFTags
     from mutagen.id3 import ID3Tags
     from mutagen.mp4 import MP4Tags
 
@@ -68,6 +70,29 @@ _ALBUM_DATE_TAGS = ("date", "originaldate", "tdor", "originalyear", "tory")
 _NARRATOR_TAGS = ("narrator", "narratedby")
 _WRITER_TAGS = ("writers", "writer")
 
+# ASF attributes ffprobe leaves under their raw name or cuts down to their first value:
+# (attribute, result key)
+_ASF_SINGLE_ATTRIBUTES = (
+    ("WM/Year", "date"),
+    ("WM/OriginalReleaseTime", "originaldate"),
+    ("WM/OriginalReleaseYear", "originalyear"),
+    ("WM/Lyrics", "lyrics"),
+    ("WM/TitleSortOrder", "titlesort"),
+    ("WM/AlbumSortOrder", "albumsort"),
+    ("WM/SetSubTitle", "discsubtitle"),
+)
+_ASF_LIST_ATTRIBUTES = (
+    ("WM/ARTISTS", "artists"),
+    ("WM/ALBUMARTISTS", "albumartists"),
+    ("WM/Genre", "genre"),
+    ("MusicBrainz/Artist Id", "musicbrainzartistid"),
+    ("MusicBrainz/Album Artist Id", "musicbrainzalbumartistid"),
+    ("WM/Barcode", "barcode"),
+    ("WM/ISRC", "isrc"),
+    ("WM/ArtistSortOrder", "artistsort"),
+    ("WM/AlbumArtistSortOrder", "albumartistsort"),
+)
+
 # MP4 atoms copied straight into the result: (atom, result key)
 _MP4_SINGLE_ATOMS = (
     ("©nam", "title"),
@@ -94,6 +119,7 @@ _MP4_FREEFORM_SINGLE_TAGS = (
     ("MusicBrainz Track Id", "musicbrainztrackid"),
     ("MusicBrainz Recording Id", "musicbrainzrecordingid"),
     ("MusicBrainz Release Track Id", "musicbrainzreleasetrackid"),
+    ("Acoustid Id", "acoustidid"),
     ("REPLAYGAIN_TRACK_GAIN", "replaygaintrackgain"),
     ("REPLAYGAIN_ALBUM_GAIN", "replaygainalbumgain"),
 )
@@ -106,6 +132,8 @@ _MP4_FREEFORM_LIST_TAGS = (
     ("BARCODE", "barcode"),
     ("ISRC", "tsrc"),
 )
+# _parse_mp4_tags reports cover art under this key, which _parse_tags_output takes out again
+_MP4_COVER_KEY = "covr"
 
 
 def clean_tuple(values: Iterable[str]) -> tuple[str, ...]:
@@ -337,6 +365,29 @@ def split_artists(
     return tuple(final_artists) if final_artists else artists
 
 
+def track_from_file_name(name: str) -> int | None:
+    """
+    Return the track number a file name starts or ends with, if any.
+
+    :param name: The name of the file, without its extension.
+    """
+    # this can be in the form of 01 - title.mp3
+    # or 01-title.mp3
+    # or 01.title.mp3
+    # or 01 title.mp3
+    # or 1. title.mp3
+    for splitpos in (4, 3, 2, 1):
+        firstpart = name[:splitpos].strip()
+        if firstpart.isnumeric():
+            return try_parse_int(firstpart, None)
+    # fallback to parsing from last part of filename (if present)
+    # this can be in the form of title 01.mp3
+    lastpart = name.rsplit(" ", maxsplit=1)[-1]
+    if lastpart.isnumeric():
+        return try_parse_int(lastpart, None)
+    return None
+
+
 @dataclass
 class AudioTagsChapter:
     """Chapter data from an audio file."""
@@ -368,7 +419,7 @@ class AudioTags:
         if tag := self.tags.get("title"):
             return str(tag)
         # fallback to parsing from filename
-        title = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        title = self._filename_stem
         if " - " in title:
             title_parts = title.split(" - ")
             if len(title_parts) >= 2:
@@ -423,7 +474,7 @@ class AudioTags:
                 return split_items(tag)
             return split_artists(tag, expected_count=mb_id_count or None)
         # fallback to parsing from filename
-        title = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        title = self._filename_stem
         if " - " in title:
             title_parts = title.split(" - ")
             if len(title_parts) >= 2:
@@ -534,23 +585,7 @@ class AudioTags:
         """Return track tag if present."""
         if tag := self.tags.get("track"):
             return try_parse_int(tag.split("/")[0], None)
-        # fallback to parsing from filename (if present)
-        # this can be in the form of 01 - title.mp3
-        # or 01-title.mp3
-        # or 01.title.mp3
-        # or 01 title.mp3
-        # or 1. title.mp3
-        filename = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
-        for splitpos in (4, 3, 2, 1):
-            firstpart = filename[:splitpos].strip()
-            if firstpart.isnumeric():
-                return try_parse_int(firstpart, None)
-        # fallback to parsing from last part of filename (if present)
-        # this can be in the form of title 01.mp3
-        lastpart = filename.split(" ")[-1]
-        if lastpart.isnumeric():
-            return try_parse_int(lastpart, None)
-        return None
+        return track_from_file_name(self._filename_stem)
 
     @property
     def year(self) -> int | None:
@@ -629,9 +664,14 @@ class AudioTags:
         return split_items(self.tags.get("albumartistsort"), False)
 
     @property
+    def is_compilation(self) -> bool:
+        """Return whether the file is flagged as part of a compilation."""
+        return bool(self.tags.get("compilation", "") == "1")
+
+    @property
     def album_type(self) -> AlbumType:
         """Return albumtype tag if present."""
-        if self.tags.get("compilation", "") == "1":
+        if self.is_compilation:
             return AlbumType.COMPILATION
 
         tag = (
@@ -665,6 +705,11 @@ class AudioTags:
                 # sometimes the field contains multiple values
                 return split_items(tag, True)
         return ()
+
+    @property
+    def acoustid(self) -> str | None:
+        """Return the AcoustID tag if present (never the AcoustID fingerprint)."""
+        return self.tags.get("acoustidid")
 
     @property
     def barcode(self) -> str | None:
@@ -802,6 +847,15 @@ class AudioTags:
     def get(self, key: str, default: Any | None = None) -> Any:
         """Get tag by key."""
         return self.tags.get(key, default)
+
+    @property
+    def _filename_stem(self) -> str:
+        """Return the name of the file without its extension, the fallback for missing tags."""
+        name = self.filename
+        if "://" in name:
+            # a stream: the last part of its path, without the query that may hold dots
+            name = urlparse(name).path.rstrip("/").rsplit("/", 1)[-1]
+        return Path(name).stem
 
 
 async def async_parse_tags(
@@ -949,6 +1003,9 @@ def _parse_tags_output(
         # but we also try to extract some extra tags for local files using mutagen
         if not input_file.startswith("http") and Path(source).is_file():
             extra_tags = parse_tags_mutagen(input_file, fd)
+            # FFmpeg skips MP4 cover art that has no image type, as Chapter and Verse writes it
+            if extra_tags.pop(_MP4_COVER_KEY, False):
+                tags.has_cover_image = True
             if extra_tags:
                 tags.tags.update(extra_tags)
             # APEv2 cover art is not exposed as video streams by FFmpeg
@@ -1191,6 +1248,9 @@ def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:
     )
     _store_series_tags(result, freeform)
 
+    if tags.get("covr"):  # type: ignore[no-untyped-call]
+        result[_MP4_COVER_KEY] = True
+
     return result
 
 
@@ -1317,7 +1377,7 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
     # Additional tags
     if barcode := _id3_get_tag_text(tags, "TXXX:BARCODE"):
         result["barcode"] = barcode
-    if tsrc := _id3_get_tag_text(tags, "TXXX:TSRC"):
+    if tsrc := _id3_get_tag_text(tags, "TSRC"):
         result["tsrc"] = tsrc
 
     # Sort tags (multi-value to support multiple artists)
@@ -1698,12 +1758,59 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:
     return result
 
 
+def _asf_get_values(tags: ASFTags, name: str) -> list[str]:
+    """
+    Get the values of an ASF attribute as text.
+
+    :param tags: ASFTags from mutagen.
+    :param name: Attribute name (case sensitive).
+    """
+    values = tags.get(name, [])  # type: ignore[no-untyped-call]
+    return [text for value in values if (text := str(value))]
+
+
+def _parse_asf_tags(tags: ASFTags) -> dict[str, Any]:
+    """
+    Parse ASF tags (WMA files) from mutagen ASFTags object.
+
+    Only the tags ffprobe does not read in full are parsed here.
+    See: https://picard-docs.musicbrainz.org/en/appendices/tag_mapping.html
+
+    :param tags: The ASFTags object from mutagen.
+    """
+    result: dict[str, Any] = {}
+
+    # Author and WM/AlbumArtist may hold one value per artist, of which ffprobe keeps the first
+    if len(artists := _asf_get_values(tags, "Author")) > 1:
+        result["artists"] = artists
+    if len(albumartists := _asf_get_values(tags, "WM/AlbumArtist")) > 1:
+        result["albumartists"] = albumartists
+
+    # the explicit WM/ARTISTS and WM/ALBUMARTISTS take precedence over these
+    for name, key in _ASF_LIST_ATTRIBUTES:
+        if values := _asf_get_values(tags, name):
+            result[key] = values
+    for name, key in _ASF_SINGLE_ATTRIBUTES:
+        if values := _asf_get_values(tags, name):
+            result[key] = values[0]
+
+    # Compilation flag, which Picard writes as text instead of a bool
+    if compilation := _asf_get_values(tags, "WM/IsCompilation"):
+        result["compilation"] = "1" if compilation[0] in ("1", "True") else "0"
+
+    # album type may be multi-value; join them
+    if albumtypes := _asf_get_values(tags, "MusicBrainz/Album Type"):
+        result["musicbrainzalbumtype"] = ";".join(albumtypes)
+
+    return result
+
+
 def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]:
     """
     Parse tags from an audio file using Mutagen.
 
     Supports Vorbis comments (FLAC, OGG), ID3 tags (MP3), MP4 tags (AAC/M4A/ALAC),
-    and APEv2 tags (WavPack, Musepack, Monkey's Audio).
+    APEv2 tags (WavPack, Musepack, Monkey's Audio) and ASF tags (WMA).
 
     :param input_file: Path to the audio file.
     :param fd: An open descriptor of the audio file to read it through instead of its path.
@@ -1711,6 +1818,7 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
     import mutagen  # noqa: PLC0415
     from mutagen._vorbis import VCommentDict  # noqa: PLC0415
     from mutagen.apev2 import APEv2  # noqa: PLC0415
+    from mutagen.asf import ASFTags  # noqa: PLC0415
     from mutagen.id3 import ID3Tags  # noqa: PLC0415
     from mutagen.mp4 import MP4Tags  # noqa: PLC0415
 
@@ -1737,6 +1845,9 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
         # Check if ID3 tags (MP3, AIFF, WAV, etc.)
         elif isinstance(audio.tags, ID3Tags):
             result = _parse_id3_tags(audio.tags)
+        # Check if ASF tags (WMA)
+        elif isinstance(audio.tags, ASFTags):
+            result = _parse_asf_tags(audio.tags)
 
         return result
     except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
@@ -1844,6 +1955,11 @@ async def _get_embedded_image(
         if _format_uses_apev2(ext):
             if img_data := await asyncio.to_thread(get_apev2_image, source):
                 return img_data
+        # FFmpeg skips MP4 cover art that has no image type, as Chapter and Verse writes it
+        if ext in ("m4a", "m4b", "mp4") and (
+            img_data := await asyncio.to_thread(_get_mp4_image, source)
+        ):
+            return img_data
 
     # Use FFmpeg for all other cases (URLs, ID3 tags, Vorbis comments, etc.)
     args = [
@@ -2190,3 +2306,16 @@ def _parse_release_date(value: str) -> datetime | None:
         with suppress(ValueError):
             return datetime(year, 1, 1, tzinfo=UTC)
     return None
+
+
+def _get_mp4_image(path: str) -> bytes | None:
+    """Return the first cover image of an MP4 file, or None when it has none or cannot be read."""
+    from mutagen.mp4 import MP4  # noqa: PLC0415
+
+    try:
+        audio = MP4(path)  # type: ignore[no-untyped-call]
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
+        LOGGER.debug("Error reading cover art from %s: %s", path, err)
+        return None
+    covers = audio.tags.get("covr") if audio.tags else None
+    return bytes(covers[0]) if covers else None

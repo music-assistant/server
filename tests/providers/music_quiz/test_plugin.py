@@ -28,10 +28,13 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
 )
 from music_assistant_models.media_items import Playlist, ProviderMapping, Track
+from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.music.recency import RecencySnapshot
-from music_assistant.controllers.player_queues.state import QueueSnapshot
+from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.state import PlayerQueueData, QueueSnapshot
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     current_user,
     impersonated_user,
@@ -87,6 +90,7 @@ from music_assistant.providers.music_quiz.models import (
 )
 from music_assistant.providers.music_quiz.quiz_types.guess_the_song import GuessTheSongQuizType
 from music_assistant.providers.music_quiz.quiz_types.trivia import TriviaQuizType
+from tests.common import bare_queue_controller, use_queue_id_binding
 
 INSTANCE_ID = "music_quiz--test"
 
@@ -332,6 +336,7 @@ def _create_plugin(
     """Create a minimally configured Music Quiz plugin for unit tests."""
     plugin = MusicQuizPlugin.__new__(MusicQuizPlugin)
     plugin.mass = MagicMock()
+    use_queue_id_binding(plugin.mass.player_queues)
     plugin.logger = MagicMock()
     plugin.config = MagicMock()
     plugin.config.instance_id = INSTANCE_ID
@@ -755,7 +760,7 @@ async def test_api_command_scopes_lock_out_guests_from_host_commands() -> None:
     for command in GUEST_COMMANDS:
         assert registered[command] is None
     for command in LISTEN_IN_COMMANDS:
-        assert registered[command] == Scope.PLAYERS_CONTROL
+        assert registered[command] == Scope.PLAYERS_READ
 
 
 @pytest.mark.asyncio
@@ -4031,6 +4036,8 @@ async def test_public_state_redacts_answer_data_before_reveal() -> None:
         "duration",
         "audio_started_at",
         "ended_at",
+        "fastest",
+        "result",
     }
     assert current_round["correct_suggestion_id"] == "correct_0"
     assert current_round["track_uri"] == "library://track/0"
@@ -4038,6 +4045,84 @@ async def test_public_state_redacts_answer_data_before_reveal() -> None:
     alice = next(player for player in state["players"] if player["name"] == "Alice")
     assert set(alice) == {*public_player_keys, "last_answer"}
     assert set(alice["last_answer"]) == {"suggestion_id", "correct", "points"}
+
+
+@pytest.mark.asyncio
+async def test_stats_are_sent_once_revealed_and_awards_once_finished() -> None:
+    """Send a round's fastest answer from its reveal, and stats and awards only when finished."""
+    plugin = _create_plugin()
+    clock = "music_assistant.providers.music_quiz.time.time"
+    with patch(clock, return_value=1000.0):
+        player_ids = await _create_started_game(plugin)
+    with patch(clock, return_value=1002.5):
+        await plugin.answer(player_ids["Alice"], "correct_0")
+    answering = _broadcast_states(plugin)[-1]
+    assert "fastest" not in answering["current_round"]
+    assert "result" not in answering["current_round"]
+    with patch(clock, return_value=1004.0):
+        await plugin.answer(player_ids["Bob"], "wrong_0_1")
+
+    revealed = _broadcast_states(plugin)[-1]
+    assert revealed["phase"] == MusicQuizPhase.REVEAL
+    assert revealed["current_round"]["fastest"] == {"name": "Alice", "seconds": 2.5}
+    assert revealed["current_round"]["result"] == {"correct": 1, "total": 2}
+    assert "awards" not in revealed
+    assert all("stats" not in player for player in revealed["players"])
+    assert "stats" not in (await plugin.get_player_state(player_ids["Alice"]))["you"]
+
+    with patch(clock, return_value=1100.0):
+        await plugin.next_round()
+    with patch(clock, return_value=1103.0):
+        await plugin.answer(player_ids["Bob"], "correct_1")
+        await plugin.answer(player_ids["Alice"], "wrong_1_1")
+        await plugin.next_round()
+
+    finished = _broadcast_states(plugin)[-1]
+    assert finished["phase"] == MusicQuizPhase.FINISHED
+    assert finished["current_round"]["fastest"] == {"name": "Bob", "seconds": 3.0}
+    assert finished["current_round"]["result"] == {"correct": 1, "total": 2}
+    alice_stats = {
+        "rounds_played": 2,
+        "rounds_correct": 1,
+        "fastest_seconds": 2.5,
+        "longest_streak": 1,
+    }
+    assert [player["stats"] for player in finished["players"]] == [
+        alice_stats,
+        {"rounds_played": 2, "rounds_correct": 1, "fastest_seconds": 3.0, "longest_streak": 1},
+    ]
+    assert finished["awards"] == [
+        {"kind": "fastest", "names": ["Alice"], "value": 2.5},
+        {"kind": "most_correct", "names": ["Alice", "Bob"], "value": 1},
+    ]
+    assert (await plugin.get_player_state(player_ids["Alice"]))["you"]["stats"] == alice_stats
+
+
+@pytest.mark.asyncio
+async def test_round_fastest_and_result_stay_fixed_when_a_player_leaves_during_reveal() -> None:
+    """Keep the revealed round's fastest answer and result when a player expires afterwards."""
+    plugin = _create_plugin()
+    clock = "music_assistant.providers.music_quiz.time.time"
+    with patch(clock, return_value=1000.0):
+        player_ids = await _create_started_game(plugin)
+    with patch(clock, return_value=1002.5):
+        await plugin.answer(player_ids["Alice"], "correct_0")
+    with patch(clock, return_value=1004.0):
+        await plugin.answer(player_ids["Bob"], "wrong_0_1")
+    revealed = _broadcast_states(plugin)[-1]["current_round"]
+    game = plugin._game
+    assert game is not None
+    assert game.phase == MusicQuizPhase.REVEAL
+    game.players[player_ids["Alice"]].last_seen = 1000.0
+    game.players[player_ids["Bob"]].last_seen = 1004.0
+
+    with patch(clock, return_value=1000.0 + PLAYER_RECONNECT_GRACE_SECONDS + 1):
+        await plugin._expire_inactive_players()
+
+    assert player_ids["Alice"] not in game.players
+    current_round = _broadcast_states(plugin)[-1]["current_round"]
+    assert current_round["fastest"] == revealed["fastest"] == {"name": "Alice", "seconds": 2.5}
+    assert current_round["result"] == revealed["result"] == {"correct": 1, "total": 2}
 
 
 @pytest.mark.asyncio
@@ -6693,10 +6778,8 @@ async def test_cancelling_the_prefetch_before_its_track_is_known_cancels_the_war
 
 def _held_venue_snapshot(plugin: MusicQuizPlugin) -> QueueSnapshot:
     """Give the plugin a snapshot of the venue queue, which still holds the quiz's item."""
-    snapshot_mock = MagicMock(spec=QueueSnapshot)
-    snapshot_mock.queue_id = "venue_player"
-    snapshot = cast("QueueSnapshot", snapshot_mock)
-    plugin._venue_snapshot = snapshot
+    snapshot = cast("QueueSnapshot", MagicMock(spec=QueueSnapshot))
+    plugin._venue_snapshot = ("venue_player", snapshot)
     plugin._quiz_item_id = "item-quiz"
     queues = cast("MagicMock", plugin.mass.player_queues)
     queues.index_by_id = MagicMock(return_value=0)
@@ -6717,7 +6800,7 @@ async def test_lobby_staging_snapshots_the_venue_queue_before_taking_it_over() -
 
     queues.snapshot.assert_called_once_with("venue_player")
     assert [name for name, *_ in queues.mock_calls][:2] == ["snapshot", "clear"]
-    assert plugin._venue_snapshot is snapshot
+    assert plugin._venue_snapshot == ("venue_player", snapshot)
     assert plugin._quiz_item_id == "item-staged"
 
 
@@ -6791,7 +6874,7 @@ async def test_mid_game_reset_keeps_the_snapshot_from_before_the_game() -> None:
     queues.snapshot.assert_called_once_with("venue_player")
     assert queues.clear.call_count == 2
     queues.restore.assert_not_awaited()
-    assert plugin._venue_snapshot is snapshot
+    assert plugin._venue_snapshot == ("venue_player", snapshot)
 
 
 @pytest.mark.asyncio
@@ -6864,7 +6947,7 @@ async def test_venue_played_on_since_the_lobby_is_snapshotted_again_at_the_first
     party_snapshot = MagicMock(spec=QueueSnapshot)
     queues.snapshot = MagicMock(side_effect=[lobby_snapshot, party_snapshot])
     await plugin._stage_first_track("library://track/0")
-    assert plugin._venue_snapshot is lobby_snapshot
+    assert plugin._venue_snapshot == ("venue_player", lobby_snapshot)
     # party music replaced the staged track on the venue while the lobby was open
     party_item = MagicMock()
     party_item.queue_item_id = "item-party"
@@ -6874,7 +6957,7 @@ async def test_venue_played_on_since_the_lobby_is_snapshotted_again_at_the_first
     await plugin._play_track("library://track/0")
 
     assert queues.snapshot.call_count == 2
-    assert plugin._venue_snapshot is party_snapshot
+    assert plugin._venue_snapshot == ("venue_player", party_snapshot)
 
 
 @pytest.mark.asyncio
@@ -6978,6 +7061,115 @@ async def test_moving_the_game_to_another_venue_restores_the_previous_one() -> N
     queues.restore.assert_awaited_once_with("venue_player", snapshot)
     assert staging_cancelled == [True]
     assert plugin._venue_snapshot is None
+
+
+def _queue_track(item_id: str, provider: str = "test") -> Track:
+    """Return a track to fill a queue with."""
+    return Track(
+        item_id=item_id,
+        provider=provider,
+        name=f"Track {item_id}",
+        provider_mappings={
+            ProviderMapping(item_id=item_id, provider_domain="test", provider_instance="test")
+        },
+    )
+
+
+def _install_venue_and_other_queues(plugin: MusicQuizPlugin) -> PlayerQueuesController:
+    """
+    Give the plugin a queue controller with real queues for the venue and another player.
+
+    The venue's queue holds its own music and the other player's queue other music. The lobby
+    stages the first round's track on the queue the venue holds.
+    """
+    queues = bare_queue_controller()
+    queues.logger = MagicMock()
+    queues.mass = MagicMock()
+    queues._managed_pool = MagicMock()
+    queues._queue_data = {}
+    for player_id, queue_id, item_ids in (
+        ("venue_player", "mq_000000000000000a", ("own-1", "own-2")),
+        ("other_player", "mq_000000000000000b", ("other-1",)),
+    ):
+        queues._bind_queue_id(player_id, queue_id)
+        queue = PlayerQueue(
+            queue_id=queue_id, active=True, display_name=player_id, available=True, items=0
+        )
+        queues._queue_data[queue_id] = PlayerQueueData(queue=queue)
+        queues.update_items(
+            queue_id,
+            [QueueItem.from_media_item(queue_id, _queue_track(item_id)) for item_id in item_ids],
+        )
+
+    async def _stage(queue_id: str, track_uri: str, option: QueueOption) -> None:
+        assert (track_uri, option) == ("library://track/0", QueueOption.REPLACE_NEXT)
+        quiz_track = _queue_track("0", provider="library")
+        queues.update_items(queue_id, [QueueItem.from_media_item(queue_id, quiz_track)])
+
+    queues.play_media = AsyncMock(side_effect=_stage)  # type: ignore[method-assign]
+    plugin.mass.player_queues = queues
+    session = SharedPlaybackSession(plugin.mass, SharedPlaybackMode.VENUE, "venue_player")
+    plugin._get_playback_session = AsyncMock(return_value=session)  # type: ignore[method-assign]
+    plugin._stage_first_track = (  # type: ignore[method-assign]
+        MusicQuizPlugin._stage_first_track.__get__(plugin, MusicQuizPlugin)
+    )
+    return queues
+
+
+def _move_queue(queues: PlayerQueuesController, source_id: str, target_id: str) -> None:
+    """
+    Give one player's queue to another, and the other player's queue, emptied, to the first.
+
+    :param queues: The queue controller.
+    :param source_id: The player whose queue goes to the target.
+    :param target_id: The player that gets the source's queue.
+    """
+    source_queue_id = queues.queue_id_for(source_id)
+    target_queue_id = queues.queue_id_for(target_id)
+    queues._bind_queue_id(target_id, source_queue_id)
+    queues._bind_queue_id(source_id, target_queue_id)
+    queues.clear(target_queue_id, skip_stop=True)
+
+
+def _uris_on(queues: PlayerQueuesController, player_id: str) -> list[str]:
+    """Return the uris of the items in the queue a player holds."""
+    return [item.uri for item in queues.items(queues.queue_id_for(player_id))]
+
+
+@pytest.mark.asyncio
+async def test_venue_queue_moved_away_in_the_lobby_is_restored_on_the_venue() -> None:
+    """The venue gets its own music back; the player the staged queue moved to keeps that queue."""
+    plugin = _create_plugin()
+    queues = _install_venue_and_other_queues(plugin)
+    await plugin.create_game(round_count=1, source_uris=["library://playlist/1"])
+    assert plugin._upcoming_track_task is not None
+    await plugin._upcoming_track_task
+    assert _uris_on(queues, "venue_player") == ["library://track/0"]
+
+    _move_queue(queues, "venue_player", "other_player")
+    await plugin.delete_game()
+
+    venue_queue_id = queues.queue_id_for("venue_player")
+    assert _uris_on(queues, "venue_player") == ["test://track/own-1", "test://track/own-2"]
+    assert {item.queue_id for item in queues.items(venue_queue_id)} == {venue_queue_id}
+    assert _uris_on(queues, "other_player") == ["library://track/0"]
+
+
+@pytest.mark.asyncio
+async def test_music_moved_onto_the_venue_in_the_lobby_counts_as_played_on_since() -> None:
+    """Music moved onto the venue stays there, and the venue's old music goes nowhere else."""
+    plugin = _create_plugin()
+    queues = _install_venue_and_other_queues(plugin)
+    await plugin.create_game(round_count=1, source_uris=["library://playlist/1"])
+    assert plugin._upcoming_track_task is not None
+    await plugin._upcoming_track_task
+    assert _uris_on(queues, "venue_player") == ["library://track/0"]
+
+    _move_queue(queues, "other_player", "venue_player")
+    await plugin.delete_game()
+
+    assert _uris_on(queues, "venue_player") == ["test://track/other-1"]
+    assert _uris_on(queues, "other_player") == []
 
 
 @pytest.mark.asyncio

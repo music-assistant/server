@@ -358,7 +358,7 @@ async def test_pin_gesture_submit_success() -> None:
     assert provider.session is not None
     provider.session.pin_request_event.set()
 
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_for(lambda: session.finished)
@@ -391,7 +391,7 @@ async def test_confirming_wait_failure_after_deadline_logs_no_loop_error(
 
     with collect_loop_errors() as reported:
         flow = asyncio.create_task(player.run_setup_flow(session))
-        await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+        await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
         assert provider.session is not None
         attempt = asyncio.create_task(_failing_attempt())
         provider.session.task = attempt
@@ -416,11 +416,11 @@ async def test_pin_mismatch_retries_in_place_then_succeeds() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_pin_mismatch"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -440,12 +440,12 @@ async def test_rejected_pin_round_asks_again_in_the_same_attempt() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     first_session = provider.session
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_pin_mismatch"}
     assert provider.session is first_session
@@ -477,11 +477,11 @@ async def test_trusted_unpaired_pin_mismatch_still_retries() -> None:
 
     task = asyncio.create_task(player.run_setup_flow(session))
     # trusted-unpaired devices are not offered the unpaired option again
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_pin_mismatch"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -500,11 +500,11 @@ async def test_mismatch_with_an_unusable_record_still_retries() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_pin_mismatch"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -544,7 +544,7 @@ async def test_guest_device_with_a_lost_pairing_pairs_without_the_consent_step()
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_for(lambda: session.finished)
@@ -675,7 +675,7 @@ async def test_consent_opting_into_pairing_pairs_instead() -> None:
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="approve_device")
     session.handle_submit({CONF_CONNECT_METHOD: CONNECT_METHOD_PAIR})
 
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_for(lambda: session.finished)
@@ -823,7 +823,7 @@ async def test_pairing_a_line_sensing_device_offers_line_in_autostart() -> None:
     task = asyncio.create_task(player.run_setup_flow(session))
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="approve_device_source")
     session.handle_submit({CONF_CONNECT_METHOD: CONNECT_METHOD_PAIR})
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
 
     await _wait_step(session, step_type=FlowStepType.FORM, step_id="source_autostart")
@@ -859,11 +859,11 @@ async def test_submit_pin_session_lost_rerenders() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "000000"})
 
     error_step = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert error_step.errors == {"base": "pairing_error_no_pin_session"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -896,9 +896,9 @@ async def test_pin_form_expiry_retries_in_place(monkeypatch: pytest.MonkeyPatch)
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     retry = await _wait_step(
-        session, step_type=FlowStepType.FORM, step_id="enter_pin", with_errors=True
+        session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin", with_errors=True
     )
     assert retry.errors == {"base": "pairing_error_timeout"}
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
@@ -914,7 +914,7 @@ async def test_pin_form_encodes_the_negotiated_length() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     pin_entry = next(entry for entry in step.entries if entry.key == CONF_PAIRING_PIN)
     assert pin_entry.type is ConfigEntryType.PAIRING_CODE
     assert pin_entry.format == "###-###"
@@ -931,7 +931,7 @@ async def test_pin_form_accepts_a_separator_in_the_submitted_pin() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     session.handle_submit({CONF_PAIRING_PIN: "123-456"})
 
     await _wait_for(lambda: session.finished)
@@ -947,7 +947,7 @@ async def test_pin_form_rejects_a_short_pin() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     step = session.handle_submit({CONF_PAIRING_PIN: "123"})
     assert step is not None
     assert step.errors == {CONF_PAIRING_PIN: "invalid_value"}
@@ -987,7 +987,7 @@ async def test_dynamic_pin_form_hints_how_the_pin_arrives() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     # "other" says nothing an operator can act on, so it renders no hint.
     assert [entry.key for entry in step.entries] == [CONF_PAIRING_PIN]
     assert step.entries[0].translation_key == "dynamic_pin_channel_speaker"
@@ -1004,7 +1004,7 @@ async def test_dynamic_pin_form_names_both_channels_when_the_device_offers_both(
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    step = await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     assert step.entries[0].translation_key == "dynamic_pin_channel_display_speaker"
     session.handle_submit({CONF_PAIRING_PIN: "123456"})
     await _wait_for(lambda: session.finished)
@@ -1019,7 +1019,7 @@ async def test_abort_mid_pairing_runs_cleanup() -> None:
     player = _make_player(api, provider)
 
     task = asyncio.create_task(player.run_setup_flow(session))
-    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_pin")
+    await _wait_step(session, step_type=FlowStepType.FORM, step_id="enter_dynamic_pin")
     assert provider.session is not None
 
     task.cancel()

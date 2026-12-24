@@ -8,8 +8,10 @@ import pytest
 from aiohttp import ClientPayloadError, ClientResponseError, ServerDisconnectedError
 from aiohttp.client_reqrep import RequestInfo
 from multidict import CIMultiDict, CIMultiDictProxy
+from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import (
     LoginFailed,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
@@ -262,6 +264,141 @@ async def test_get_all_items_persistent_truncation_raises() -> None:
     )
     with pytest.raises(ResourceTemporarilyUnavailable):
         await client.get_all_items("me/library/songs")
+
+
+def _library_with_bad_items(total: int, bad: set[int]) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Return a get_data stand-in for a library whose pages fail on any of the bad items."""
+
+    async def _get_data(_endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        limit, offset = kwargs["limit"], kwargs.get("offset", 0)
+        if bad & set(range(offset, offset + limit)) and "offset" in kwargs:
+            raise RetriesExhausted("Retries exhausted, failed after 3 attempts")
+        result: dict[str, Any] = {
+            "data": [{"id": str(i)} for i in range(offset, min(offset + limit, total))],
+            "meta": {"total": total},
+        }
+        if offset + limit < total:
+            result["next"] = f"/v1/me/library/songs?offset={offset + limit}"
+        return result
+
+    return _get_data
+
+
+@pytest.mark.parametrize(("total", "bad_item"), [(250, 137), (201, 200)])
+@pytest.mark.asyncio
+async def test_iter_all_items_skips_only_the_items_apple_cannot_serve(
+    total: int, bad_item: int
+) -> None:
+    """A page that keeps failing costs only its unservable items, which hold back deletions."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_library_with_bad_items(total, {bad_item})
+    )
+    items = [
+        item async for item in client.iter_all_items("me/library/songs", media_type=MediaType.TRACK)
+    ]
+    assert [item["id"] for item in items] == [str(i) for i in range(total) if i != bad_item]
+    provider.report_skipped_sync_item.assert_called_once()
+    assert provider.report_skipped_sync_item.call_args.args[:2] == (MediaType.TRACK, None)
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_failing_page_aborts_when_apple_is_down() -> None:
+    """When even a lean request fails, the listing aborts instead of slicing every page."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RetriesExhausted("Retries exhausted, failed after 3 attempts")
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    assert client.get_data.call_count == 2
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_page_without_servable_items_aborts() -> None:
+    """A page Apple cannot serve a single item of aborts the listing as before."""
+    client, _ = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_library_with_bad_items(250, set(range(100, 200)))
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_stops_slicing_when_no_first_slice_is_servable() -> None:
+    """When only the lean request works, a page costs its first-level slices, not every item."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=_library_with_bad_items(250, set(range(250)))
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    # the page, the lean total request and the four 25-item slices
+    assert client.get_data.call_count == 6
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_slices_page_that_timed_out_before_a_rate_limit() -> None:
+    """A page that keeps timing out is sliced, also when its last attempt hit a short rate limit."""
+    client, provider = _make_client()
+    # an own throttler, so this test's cooldown does not leak into the class-level one
+    client.throttler = ThrottlerManager(rate_limit=1, period=0.001, retry_attempts=3)
+    total = 250
+    page_statuses = iter([504, 504, 429])
+
+    def _get(_url: str, *, params: dict[str, Any], **_kwargs: Any) -> _FakeRequestCtx:
+        limit, offset = params["limit"], params.get("offset", 0)
+        if (limit, offset) == (_LIBRARY_PAGE_SIZE, 100):
+            return _FakeRequestCtx(_make_response(status=next(page_statuses)))
+        data: dict[str, Any] = {
+            "data": [{"id": str(i)} for i in range(offset, min(offset + limit, total))],
+            "meta": {"total": total},
+        }
+        if offset + limit < total:
+            data["next"] = f"/v1/me/library/songs?offset={offset + limit}"
+        return _FakeRequestCtx(_make_response(json_data=data))
+
+    provider.mass.http_session.get = MagicMock(side_effect=_get)
+    with patch(_SLEEP_TARGET, new=AsyncMock()):
+        items = await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    assert [item["id"] for item in items] == [str(i) for i in range(total)]
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_rate_limited_slice_aborts() -> None:
+    """A slice that is rate limited aborts the listing instead of skipping its items."""
+    client, provider = _make_client()
+    limited = RetriesExhausted("limited", translation_key=RateLimited.translation_key)
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[
+            limited,  # the page
+            {"meta": {"total": 250}},  # the lean total request
+            {"data": [{"id": str(i)} for i in range(25)]},  # the first slice
+            limited,  # the second slice
+        ]
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    assert client.get_data.call_count == 4
+    provider.report_skipped_sync_item.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_iter_all_items_rate_limited_page_is_not_sliced() -> None:
+    """A page that stays rate limited aborts the listing at the lean request, before any slice."""
+    client, provider = _make_client()
+    client.get_data = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RetriesExhausted("limited", translation_key=RateLimited.translation_key)
+    )
+    with pytest.raises(RetriesExhausted):
+        await client.get_all_items("me/library/songs", media_type=MediaType.TRACK)
+    # the page and the lean total request
+    assert client.get_data.call_count == 2
+    provider.report_skipped_sync_item.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

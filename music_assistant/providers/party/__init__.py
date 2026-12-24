@@ -40,7 +40,11 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers import guest_access
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
-from music_assistant.helpers.shared_playback import SharedPlaybackMode, SharedPlaybackSession
+from music_assistant.helpers.shared_playback import (
+    SharedPlaybackMode,
+    SharedPlaybackSession,
+    check_listen_in_access,
+)
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
@@ -176,10 +180,10 @@ class PartyPlugin(PluginProvider):
                 key=CONF_PARTY_MODE,
                 type=ConfigEntryType.STRING,
                 required=True,
-                default_value=SharedPlaybackMode.VENUE.value,
+                default_value=SharedPlaybackMode.VENUE,
                 options=[
-                    ConfigValueOption(SharedPlaybackMode.VENUE.value),
-                    ConfigValueOption(SharedPlaybackMode.REMOTE.value),
+                    ConfigValueOption(SharedPlaybackMode.VENUE),
+                    ConfigValueOption(SharedPlaybackMode.REMOTE),
                 ],
             ),
             ConfigEntry(
@@ -188,7 +192,7 @@ class PartyPlugin(PluginProvider):
                 required=False,
                 default_value=CONF_PARTY_PLAYER_AUTO,
                 depends_on=CONF_PARTY_MODE,
-                depends_on_value=SharedPlaybackMode.VENUE.value,
+                depends_on_value=SharedPlaybackMode.VENUE,
                 options=[
                     ConfigValueOption(CONF_PARTY_PLAYER_AUTO),
                     *[
@@ -429,7 +433,7 @@ class PartyPlugin(PluginProvider):
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/player", self.get_party_player, required_scope=Scope.PLAYERS_READ
+                "party/player", self.get_party_player_for_api, required_scope=Scope.PLAYERS_READ
             )
         )
         self._unregister_handles.append(
@@ -437,37 +441,38 @@ class PartyPlugin(PluginProvider):
                 "party/config", self.get_party_config, required_scope=Scope.PROVIDERS_READ
             )
         )
-        # Guest action commands - these are called by the guest frontend
+        # Guest action commands - these are called by the guest frontend. Guests hold no
+        # control scope, the handlers check guest access and the feature toggles.
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_CONTROL
+                "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/boost_queue_item", self.boost_queue_item, required_scope=Scope.QUEUES_CONTROL
+                "party/boost_queue_item", self.boost_queue_item, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/skip", self.skip_current, required_scope=Scope.QUEUES_CONTROL
+                "party/skip", self.skip_current, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/listen_in", self.listen_in, required_scope=Scope.PLAYERS_CONTROL
+                "party/listen_in", self.listen_in, required_scope=Scope.PLAYERS_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
                 "party/stop_listen_in",
                 self.stop_listen_in,
-                required_scope=Scope.PLAYERS_CONTROL,
+                required_scope=Scope.PLAYERS_READ,
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/can_listen_in", self.can_listen_in, required_scope=Scope.PLAYERS_CONTROL
+                "party/can_listen_in", self.can_listen_in, required_scope=Scope.PLAYERS_READ
             )
         )
 
@@ -558,7 +563,7 @@ class PartyPlugin(PluginProvider):
             return session.queue_id if session else None
 
         if player_id := self._configured_player_id():
-            return player_id
+            return self.mass.player_queues.queue_id_for(player_id)
 
         # Auto-select: prefer playing queue, then paused, then any active queue
         best_queue: str | None = None
@@ -575,6 +580,16 @@ class PartyPlugin(PluginProvider):
                 best_queue = queue.queue_id
                 best_priority = 0
         return best_queue
+
+    async def get_party_player_for_api(self) -> str | None:
+        """
+        Get the party player the way an API client names it.
+
+        :returns: The id of the player whose queue the party plays on, or None if no player
+            is available.
+        """
+        queue_id = await self.get_party_player()
+        return self.mass.player_queues.player_id_for(queue_id) if queue_id else None
 
     async def get_party_config(self) -> PartyConfig:
         """
@@ -649,7 +664,9 @@ class PartyPlugin(PluginProvider):
 
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
 
         # Handle different scenarios based on queue state and boost mode
         started_playback = False
@@ -704,7 +721,7 @@ class PartyPlugin(PluginProvider):
 
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
             "boosted": boost,
             "started_playback": started_playback,
         }
@@ -730,7 +747,9 @@ class PartyPlugin(PluginProvider):
 
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
 
         started_playback = False
 
@@ -803,7 +822,7 @@ class PartyPlugin(PluginProvider):
 
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
             "started_playback": started_playback,
         }
 
@@ -834,10 +853,11 @@ class PartyPlugin(PluginProvider):
 
         # A vote counts towards skipping, so it needs the same player access as skipping
         current_user = get_current_user()
+        player_id = self.mass.player_queues.player_id_for(queue_id)
         if current_user and not has_player_access(
-            current_user, queue_id, self.mass.players.get_player(queue_id)
+            current_user, player_id, self.mass.players.get_player(player_id)
         ):
-            msg = f"{current_user.username} does not have access to player {queue_id}"
+            msg = f"{current_user.username} does not have access to player {player_id}"
             raise InsufficientPermissions(msg)
 
         votes_required = cast("int", self.config.get_value(CONF_PARTY_SKIP_VOTES_REQUIRED))
@@ -853,7 +873,7 @@ class PartyPlugin(PluginProvider):
             )
             return {
                 "success": True,
-                "queue_id": queue_id,
+                "queue_id": player_id,
                 "skipped": False,
                 "vote_counted": False,
                 "song_changed": True,
@@ -890,7 +910,7 @@ class PartyPlugin(PluginProvider):
 
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": player_id,
             "skipped": skipped,
             "vote_counted": vote_counted,
             "song_changed": False,
@@ -908,7 +928,7 @@ class PartyPlugin(PluginProvider):
         """
         if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
             raise InvalidDataError("Party guest access is disabled")
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
 
         # hold the session lock across resolving and joining the session so a
         # guest can never be attached to a session that is being torn down
@@ -922,7 +942,7 @@ class PartyPlugin(PluginProvider):
         self.logger.info("Guest player %s is now listening in", web_player_id)
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
         }
 
     async def stop_listen_in(self, web_player_id: str) -> dict[str, Any]:
@@ -933,7 +953,7 @@ class PartyPlugin(PluginProvider):
         :returns: Result dict with success status.
         :raises InsufficientPermissions: if the current user may not use the web player.
         """
-        self.mass.players.check_player_access(web_player_id)
+        check_listen_in_access(self.mass, web_player_id)
         async with self._session_lock:
             if self._session is not None:
                 await self._session.remove_guest_listener(web_player_id)
@@ -1132,7 +1152,9 @@ class PartyPlugin(PluginProvider):
         """
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
         if queue.state != PlaybackState.PLAYING or not queue.current_item:
             raise InvalidDataError("Nothing is currently playing")
         return queue.current_item

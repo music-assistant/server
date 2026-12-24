@@ -8,7 +8,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.enums import ExternalID, ImageType, LinkType
+from music_assistant_models.enums import ExternalID, ImageType, LinkType, MediaType
 from music_assistant_models.errors import InvalidDataError, ResourceTemporarilyUnavailable
 from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import (
@@ -21,6 +21,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.metadata.enrichment import MetadataEnrichmentMixin
+from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.metadata_provider import MetadataProvider
@@ -265,6 +266,23 @@ async def test_artist_of_a_local_source_keeps_its_ids(library: MusicAssistant) -
     musicbrainz.get_artist_details.assert_not_called()
     stored = await library.music.artists.get_library_item(artist.item_id)
     assert stored.mbid == FACES_MBID
+
+
+async def test_stored_artist_is_read_through_its_aggregate(library: MusicAssistant) -> None:
+    """The stored artist is read within the aggregate of its id, as its forced refresh is."""
+    artist = await _broken_artist(library, OWN_TIDAL, OWN_YTMUSIC, FACES_SPOTIFY)
+
+    with _musicbrainz(GEORGIA_SATELLITES) as musicbrainz:
+        musicbrainz.aggregate_evidence.side_effect = lambda item: AggregateEvidence(mbid=item.mbid)
+        scope = musicbrainz.aggregate_answer.return_value
+        scope.__aenter__.side_effect = lambda: musicbrainz.get_artist_details.assert_not_awaited()
+        await library.metadata.follow_musicbrainz_relink(artist)
+
+    musicbrainz.aggregate_answer.assert_called_once_with(
+        MediaType.ARTIST, AggregateEvidence(mbid=FACES_MBID)
+    )
+    scope.__aexit__.assert_awaited_once()
+    musicbrainz.get_artist_details.assert_awaited_once_with(FACES_MBID)
 
 
 @pytest.mark.parametrize(

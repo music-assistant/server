@@ -102,7 +102,7 @@ def parse_album(album_obj: dict[str, Any], provider: SpotifyProvider) -> Album:
                 item_id=album_obj["id"],
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(content_type=ContentType.OGG, bit_rate=320),
+                audio_format=provider.catalog_audio_format,
                 url=album_obj["external_urls"]["spotify"],
             )
         },
@@ -159,7 +159,7 @@ def parse_track(
                 item_id=track_obj["id"],
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(content_type=ContentType.OGG, bit_rate=320),
+                audio_format=provider.catalog_audio_format,
                 url=track_obj["external_urls"]["spotify"],
                 available=not track_obj["is_local"] and track_obj["is_playable"],
             )
@@ -182,11 +182,10 @@ def parse_track(
     track.metadata.explicit = track_obj["explicit"]
     if "preview_url" in track_obj:
         track.metadata.preview = track_obj["preview_url"]
-    if "album" in track_obj:
-        track.album = parse_album(track_obj["album"], provider)
-        track.metadata.images = parse_images(
-            track_obj["album"].get("images", []), provider.instance_id
-        )
+    # Spotify can send a placeholder album without an id
+    if (album_obj := track_obj.get("album")) and album_obj.get("id"):
+        track.album = parse_album(album_obj, provider)
+        track.metadata.images = parse_images(album_obj.get("images", []), provider.instance_id)
     if track_obj.get("copyright"):
         track.metadata.copyright = track_obj["copyright"]
     if track_obj.get("explicit"):

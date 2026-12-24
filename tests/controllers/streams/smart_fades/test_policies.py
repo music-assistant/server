@@ -21,6 +21,7 @@ from music_assistant.controllers.streams.smart_fades.planner.policies import (
     AnchorAlignmentPolicy,
     AudibleTrimPolicy,
     DeadAirPolicy,
+    IncomingWindowPolicy,
     OverlapPreferencePolicy,
     RhythmClashPolicy,
     Verdict,
@@ -35,7 +36,7 @@ from music_assistant.controllers.streams.smart_fades.vocal import (
     VocalMask,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
-from tests.controllers.streams.smart_fades.conftest import build_test_candidate as _candidate
+from tests.controllers.streams.smart_fades.planner_rig import build_test_candidate as _candidate
 
 
 def _ctx(
@@ -477,11 +478,20 @@ class TestAnchorAlignmentPolicy:
         assert self.policy.evaluate(candidate, ctx).penalty == pytest.approx(6.0)
 
 
-def test_default_policies_returns_the_seven_standard_policies() -> None:
-    """The standard policy tuple contains one instance of each of the seven policies."""
+def test_incoming_window_accounts_for_trimmed_audio() -> None:
+    """A two-second cue leaves exactly seven seconds of a nine-second head."""
+    ctx = dataclasses.replace(_ctx(), fade_in_duration=9.0)
+    policy = IncomingWindowPolicy()
+    assert not policy.evaluate(_candidate(fadein_trim=2.0, duration=7.0), ctx).rejected
+    assert policy.evaluate(_candidate(fadein_trim=2.0, duration=8.0), ctx).rejected
+
+
+def test_default_policies_cover_each_guard_once() -> None:
+    """The standard policy tuple contains one instance of each policy."""
     policies = default_policies()
 
     assert [type(p) for p in policies] == [
+        IncomingWindowPolicy,
         VocalCollisionPolicy,
         RhythmClashPolicy,
         VocalTruncationPolicy,

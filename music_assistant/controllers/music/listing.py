@@ -88,6 +88,7 @@ def apply_listing[ItemT: ListingItem](
     limit: int | None = None,
     offset: int = 0,
     random_seed: int | None = None,
+    presorted: bool = False,
 ) -> list[ItemT]:
     """
     Search, sort and page a listing assembled in memory.
@@ -104,6 +105,7 @@ def apply_listing[ItemT: ListingItem](
     :param limit: Maximum number of items to return; None (or 0) returns them all.
     :param offset: Number of items to skip.
     :param random_seed: Keep random ordering stable across pages with the same seed.
+    :param presorted: The source already lists the items in the asked order; they keep it.
     :raises InvalidDataError: When the listing does not offer the sort field.
     """
     field, direction = resolve_listing_sort(listing, sort_field, sort_direction)
@@ -123,7 +125,7 @@ def apply_listing[ItemT: ListingItem](
                 )
             )
             random.Random(random_seed).shuffle(result)  # noqa: S311 - reproducible order, not security
-    elif field != SortField.ORIGINAL:
+    elif field != SortField.ORIGINAL and not presorted:
         if (sort_key := _SORT_KEYS.get(field)) is None:
             raise InvalidDataError(f"Sort field {field.value} cannot be sorted in memory")
         if tie_key := _TIE_KEYS.get(field):

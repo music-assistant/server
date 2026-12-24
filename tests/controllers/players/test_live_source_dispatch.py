@@ -3,8 +3,7 @@ Tests for routing player commands to whatever is producing the audio.
 
 A player command applies to what the player is actually playing: a live external
 source handles it in its own session, and Music Assistant's queue handles it for
-its own items. This replaces the queue-delegation tests, which covered the same
-forwarding while a live source was a queue item.
+its own items.
 """
 
 import time
@@ -30,10 +29,10 @@ from music_assistant_models.player import PlayerSoundMode, PlayerSource
 
 from music_assistant.controllers.player_queues.constants import SKIP_END_MARGIN
 from music_assistant.controllers.players import PlayerController
-from music_assistant.controllers.players.audio_sources import AudioSourceSession
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
-from tests.common import MockProtocol, MockProvider, attach_mock
+from tests.common import MockProtocol, MockProvider, attach_mock, use_queue_id_binding
 
 PLAYER_ID = "player_1"
 PROVIDER_INSTANCE = "spotify_connect--abc"
@@ -68,6 +67,7 @@ def _controller(source: AudioSource | None) -> tuple[Any, MagicMock]:
     """Build a controller with (or without) a live source on PLAYER_ID."""
     mass = MagicMock()
     mass.config.get_raw_core_config_value.return_value = "INFO"
+    use_queue_id_binding(mass.player_queues)
     controller = PlayerController(mass)
     provider = MagicMock(spec=PluginProvider)
     provider.instance_id = PROVIDER_INSTANCE
@@ -75,7 +75,7 @@ def _controller(source: AudioSource | None) -> tuple[Any, MagicMock]:
     provider.on_source_control = AsyncMock()
     mass.get_provider.return_value = provider
     if source is not None:
-        controller._source_sessions[PLAYER_ID] = AudioSourceSession(
+        controller.audio_sources._source_sessions[PLAYER_ID] = AudioSourceSession(
             player_id=PLAYER_ID,
             source=source,
             provider_instance_id=PROVIDER_INSTANCE,
@@ -185,7 +185,7 @@ async def test_a_group_member_is_playing_its_groups_source() -> None:
     """A member hearing its group's audio resolves to the group's source, not its own."""
     controller, provider = _controller(None)
     group_source = _source(can_seek=True)
-    controller._source_sessions["group_1"] = AudioSourceSession(
+    controller.audio_sources._source_sessions["group_1"] = AudioSourceSession(
         player_id="group_1",
         source=group_source,
         provider_instance_id=PROVIDER_INSTANCE,
@@ -386,6 +386,7 @@ def _native_source_controller(
     controller = PlayerController(mass)
     mass.players = controller
     mass.player_queues = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     mass.player_queues.get = MagicMock(return_value=queue)
     provider = MockProvider("test_provider", instance_id="test", mass=mass)
     player, protocol = attach_mock(
@@ -419,6 +420,24 @@ async def test_a_device_native_source_orders_its_own_content() -> None:
 
     assert protocol.shuffle_calls == [True]
     assert protocol.repeat_calls == [RepeatMode.ONE]
+
+
+async def test_a_refusal_names_the_player_an_input_of_another_player_belongs_to() -> None:
+    """An input of another player is named with that player, its own name alone is ambiguous."""
+    controller, protocol = _native_source_controller(active_source="line-in")
+    other = MockProvider(
+        "test_provider", instance_id="test_2", mass=cast("MagicMock", controller.mass)
+    )
+    attach_mock(other, "device_2", "Kitchen", player_id="kitchen")
+    protocol._attr_source_list = [
+        PlayerSource(id="line-in", name="Line-in", owner_player_id="kitchen", can_seek=False)
+    ]
+    player = controller.get_player(PLAYER_ID)
+    assert player is not None
+    player.update_state(signal_event=False)
+
+    with pytest.raises(PlayerCommandFailed, match=r"active source \(Line-in \(Kitchen\)\)"):
+        await controller.cmd_seek(PLAYER_ID, 10)
 
 
 @pytest.mark.parametrize(
@@ -506,8 +525,11 @@ async def test_a_device_that_can_not_seek_says_so() -> None:
     assert error.value.translation_args == ["Player 1"]
 
 
-async def test_a_skip_in_a_device_native_source_seeks_the_device_from_where_it_plays() -> None:
+async def test_a_skip_in_a_device_native_source_seeks_the_device_from_where_it_plays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A source the device runs itself has no session, so the device seeks."""
+    monkeypatch.setattr(time, "time", lambda: 1_000.0)
     controller, protocol = _native_source_controller()
     protocol._attr_source_list = [PlayerSource(id=NATIVE_SOURCE_ID, name="Spotify", can_seek=True)]
     protocol._attr_supported_features.add(PlayerFeature.SEEK)

@@ -14,7 +14,6 @@ from music_assistant_models.player import OutputProtocol
 from music_assistant import constants as _constants
 from music_assistant.constants import (
     CONF_ENABLED,
-    CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYER_PROTOCOLS,
     CONF_PREFERRED_OUTPUT_PROTOCOL,
@@ -278,39 +277,49 @@ async def test_unresolvable_dependency_drops_its_value_condition(
         mass_minimal,
         [
             ConfigEntry(
-                key="flow_mode_sample_rate",
+                key="enable_icy_metadata",
                 type=ConfigEntryType.STRING,
-                default_value="smart",
+                default_value="disabled",
                 depends_on=CONF_PLAYBACK_METHOD,
                 depends_on_value="continuous",
             )
         ],
     )
-    entry = entries[f"{_DLNA_PREFIX}flow_mode_sample_rate"]
+    entry = entries[f"{_DLNA_PREFIX}enable_icy_metadata"]
     assert entry.depends_on == f"{_DLNA_PREFIX}{CONF_ENABLED}"
     # the condition was written for the playback method; against the toggle it never holds
     assert entry.depends_on_value is None
 
 
-async def test_crossfade_entry_still_tracks_the_playback_method(
+async def test_protocol_entry_keeps_inverted_dependency_on_its_own_sibling(
     mass_minimal: MusicAssistant,
 ) -> None:
-    """The shared 'only without a continuous stream' entries keep their meaning in a block."""
+    """An entry that holds unless a sibling has a value keeps that condition in a block."""
+    inverted = ConfigEntry(
+        key="only_without_a_continuous_stream",
+        type=ConfigEntryType.BOOLEAN,
+        default_value=True,
+        depends_on=CONF_PLAYBACK_METHOD,
+        depends_on_value_not="continuous",
+    )
     entries = await _protocol_block_entries(
         mass_minimal,
         [
             ConfigEntry(
                 key=CONF_PLAYBACK_METHOD, type=ConfigEntryType.STRING, default_value="player_queue"
             ),
-            CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
+            inverted,
         ],
     )
-    crossfade = entries[f"{_DLNA_PREFIX}{CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.key}"]
-    assert crossfade.depends_on == f"{_DLNA_PREFIX}{CONF_PLAYBACK_METHOD}"
-    assert crossfade.depends_on in entries
-    assert crossfade.depends_on_value_not == "continuous"
-    # the shared constant is reused across players, so the block must not have mutated it
-    assert CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.depends_on == CONF_PLAYBACK_METHOD
+    entry = entries[f"{_DLNA_PREFIX}only_without_a_continuous_stream"]
+    assert entry.depends_on == f"{_DLNA_PREFIX}{CONF_PLAYBACK_METHOD}"
+    assert entry.depends_on in entries
+    assert entry.depends_on_value_not == "continuous"
+    # shared entry constants are reused across players, so the block must not mutate them
+    assert (inverted.key, inverted.depends_on) == (
+        "only_without_a_continuous_stream",
+        CONF_PLAYBACK_METHOD,
+    )
 
 
 async def test_protocol_dependency_never_binds_to_the_players_own_setting(
@@ -329,17 +338,17 @@ async def test_protocol_dependency_never_binds_to_the_players_own_setting(
                 key=CONF_PLAYBACK_METHOD, type=ConfigEntryType.STRING, default_value="player_queue"
             ),
             ConfigEntry(
-                key="flow_mode_sample_rate",
+                key="enable_icy_metadata",
                 type=ConfigEntryType.STRING,
-                default_value="smart",
+                default_value="disabled",
                 depends_on=CONF_PLAYBACK_METHOD,
                 depends_on_value="continuous",
             ),
         ],
     )
-    sample_rate = entries[f"{_DLNA_PREFIX}flow_mode_sample_rate"]
-    assert sample_rate.depends_on == f"{_DLNA_PREFIX}{CONF_PLAYBACK_METHOD}"
-    assert sample_rate.depends_on_value == "continuous"
+    icy_metadata = entries[f"{_DLNA_PREFIX}enable_icy_metadata"]
+    assert icy_metadata.depends_on == f"{_DLNA_PREFIX}{CONF_PLAYBACK_METHOD}"
+    assert icy_metadata.depends_on_value == "continuous"
     # both settings are rendered side by side on this player, so a bare key would have
     # gated the protocol's entry on the player's own playback method instead of the protocol's
     assert entries[f"{_DLNA_PREFIX}{CONF_PLAYBACK_METHOD}"].default_value == "player_queue"

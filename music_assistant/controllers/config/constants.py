@@ -122,6 +122,8 @@ AUTOMATIC_VALUE_KEYS: Final = frozenset(
         "sendspin_opt_out_pending",
         "sendspin_unsupported",
         "stored_volume",
+        "stored_power",
+        "stored_muted",
         CONF_PROTOCOL_EXPERIMENTAL_NOTE,
         CONF_PROTOCOL_OFF_BY_DEFAULT,
         CONF_UNDERLYING_PLAYER_ID,

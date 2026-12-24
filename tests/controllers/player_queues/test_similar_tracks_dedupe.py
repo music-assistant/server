@@ -8,9 +8,9 @@ from music_assistant_models.media_items import ProviderMapping, Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.helpers.provider_access import PlaybackSources
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 LOADER = "music_assistant.controllers.player_queues.queue_loader"
@@ -37,7 +37,7 @@ def _track(
 
 async def _similar_tracks(queued: Track, similar: list[Track]) -> list[Track]:
     """Run the similar-tracks refill for a queue holding a single track."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=1)
     queue_data = PlayerQueueData(queue=queue)
     queue_data.items = [

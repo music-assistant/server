@@ -109,7 +109,7 @@ def _mass(in_library: set[int], on_service: set[int]) -> Mock:
 
     mass = Mock()
     mass.cache = _FakeCache()
-    mass.get_provider = Mock(return_value=None)
+    mass.metadata.musicbrainz = None
     mass.music.providers = [service]
     mass.config.get_provider_configs = AsyncMock(return_value=[Mock(status=ProviderStatus.LOADED)])
     for ctrl in (mass.music.tracks, mass.music.artists):

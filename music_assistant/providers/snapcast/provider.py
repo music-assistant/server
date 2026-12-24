@@ -49,6 +49,7 @@ from music_assistant.providers.snapcast.constants import (
     DEFAULT_SNAPSERVER_PORT,
     DEFAULT_SNAPSTREAM_IDLE_THRESHOLD,
     MASS_ANNOUNCEMENT_POSTFIX,
+    MASS_GROUP_POSTFIX,
     MASS_STREAM_PREFIX,
     SHIPPED_SNAPSERVER_CONFIG_FILE,
     SNAPCAST_BIT_DEPTHS,
@@ -578,7 +579,8 @@ class SnapCastProvider(PlayerProvider):
         Behavior:
         - Announcement and generic media streams use a hashed name.
         - Plugin and queue-backed sources reuse a stable stream name.
-        - Queue-backed streams may persist across playback sessions.
+        - Queue-backed streams may persist across playback sessions; a reused one plays
+          with the DSP settings of `filter_settings_owner`.
         - If `existing_only` is True, no new stream will be created.
 
         Newly created streams are registered with the Snapcast server and fully
@@ -603,13 +605,11 @@ class SnapCastProvider(PlayerProvider):
             stream_name += hashlib.md5(media.uri.encode()).hexdigest()[:6]
             name_suffix = MASS_ANNOUNCEMENT_POSTFIX
         elif media.media_type == MediaType.AUDIO_SOURCE and media.source_id:
-            # AudioSource queue items: scope the stream to the queue (media.source_id).
-            # Append a short hash of the queue_item_id so a queue rapidly
-            # re-selecting the same source (AudioSource A → track → AudioSource A
-            # again) cannot collide with a half-torn-down stream of the same
-            # name (destroy_on_stop is async; the create lookup can run before
-            # the delete completes). queue_item_id is fresh per play_media so
-            # this gives us a unique key per selection.
+            # a live source: scope the stream to the player that owns it (media.source_id).
+            # A queue_item_id, which a selected source does not carry, would add a
+            # short hash so a quick re-select cannot collide with a half-torn-down
+            # stream of the same name (destroy_on_stop is async; the create lookup
+            # can run before the delete completes).
             uniq = (
                 hashlib.md5(media.queue_item_id.encode()).hexdigest()[:6]
                 if media.queue_item_id
@@ -619,6 +619,8 @@ class SnapCastProvider(PlayerProvider):
             source_id = media.source_id
         elif media.source_id and await self._is_shared_group_stream(media):
             stream_name += media.source_id
+            # apart from the stream of the queue itself, which a player of its own plays
+            name_suffix = MASS_GROUP_POSTFIX
         elif media.source_id and media.queue_item_id:
             stream_name += media.source_id
             queue_id = media.source_id
@@ -646,6 +648,9 @@ class SnapCastProvider(PlayerProvider):
                 self._snapcast_ma_streams[stream_name] = stream
             else:
                 stream.update_media(media)
+                # a stream shared by players at once (group, announcement) keeps its first settings
+                if queue_id and filter_settings_owner != stream.filter_settings_owner:
+                    stream.update_filter_settings(from_player=filter_settings_owner)
         await stream.setup()
         return stream
 
@@ -994,7 +999,11 @@ class SnapCastProvider(PlayerProvider):
 
     async def _is_shared_group_stream(self, media: PlayerMedia) -> bool:
         """Return whether media is the one stream a group renders for all of its members."""
-        if not media.source_id or not (group := self.mass.players.get_player(media.source_id)):
+        if not media.source_id or not (
+            group := self.mass.players.get_player(
+                self.mass.player_queues.player_id_for(media.source_id)
+            )
+        ):
             return False
         if (protocol := group.own_protocol) is None:
             return False

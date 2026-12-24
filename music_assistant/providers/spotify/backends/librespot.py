@@ -6,7 +6,7 @@ import asyncio
 import os
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError, LoginFailed
@@ -29,6 +29,13 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.helpers.json import SerializableType
+    from music_assistant.providers.spotify.provider import SpotifyProvider
+
+# librespot's log line when Spotify refuses the audio key of an item
+_AUDIO_KEY_REFUSED_MARKER: Final[str] = "error audio key"
+# Spotify also refuses an odd item on accounts that still play, so only this many different
+# items refused in a row (none playing in between) mean it refuses the account
+_REFUSED_ITEMS_BEFORE_UNLOAD: Final[int] = 3
 
 
 class LibrespotBackend(SpotifyPlaybackBackend):
@@ -40,6 +47,16 @@ class LibrespotBackend(SpotifyPlaybackBackend):
     """
 
     _librespot_bin: str | None = None
+
+    def __init__(self, provider: SpotifyProvider) -> None:
+        """
+        Initialize the backend.
+
+        :param provider: The owning Spotify provider instance.
+        """
+        super().__init__(provider)
+        # items whose audio key Spotify refused since an item last played
+        self._refused_uris: set[str] = set()
 
     def source_audio_format(self, media_type: MediaType) -> AudioFormat:
         """
@@ -135,6 +152,7 @@ class LibrespotBackend(SpotifyPlaybackBackend):
             log_history: deque[str] = deque(maxlen=10)
             logger = self.logger
             provider = self.provider
+            refused_uris = self._refused_uris
 
             async def log_librespot_output() -> None:
                 """Log librespot's output, and end the process when it reports a fatal error."""
@@ -154,6 +172,19 @@ class LibrespotBackend(SpotifyPlaybackBackend):
                                     translation_owner="provider.spotify",
                                 )
                             )
+                        if _AUDIO_KEY_REFUSED_MARKER in line:
+                            refused_uris.add(spotify_uri)
+                            if (
+                                len(refused_uris) >= _REFUSED_ITEMS_BEFORE_UNLOAD
+                                and provider.available
+                            ):
+                                provider.unload_with_error(
+                                    LoginFailed(
+                                        "Spotify refused this account's audio keys",
+                                        translation_key="librespot_account_refused",
+                                        translation_owner="provider.spotify",
+                                    )
+                                )
                         if "unable to" in line.lower() or "skipping" in line.lower():
                             # if librespot reports a fatal error (e.g. unable to load
                             # or read audio), terminate the process to avoid hanging
@@ -170,6 +201,8 @@ class LibrespotBackend(SpotifyPlaybackBackend):
             librespot_proc.attach_stderr_reader(asyncio.create_task(log_librespot_output()))
             # yield from librespot's stdout
             async for chunk in librespot_proc.iter_chunked():
+                # an item that plays shows Spotify still serves this account
+                refused_uris.clear()
                 yield chunk
 
             if librespot_proc.returncode != 0:

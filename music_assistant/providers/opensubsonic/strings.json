@@ -33,8 +33,8 @@
       "description": "Should the provider query for radio stations?"
     },
     "enable_legacy_auth": {
-      "label": "Enable Legacy Auth",
-      "description": "Enable OpenSubsonic \"legacy\" auth support"
+      "label": "Send Password Instead of Token",
+      "description": "Send your password itself instead of a secure token when signing in, for servers that don't support token sign-in. Without HTTPS, others on your network can then read your password. Not used with an API key."
     },
     "recommend_favorites": {
       "label": "Recommend Favorites",

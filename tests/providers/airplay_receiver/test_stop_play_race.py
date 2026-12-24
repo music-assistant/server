@@ -10,6 +10,7 @@ import pytest
 from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.providers.airplay_receiver import AirPlayReceiverProvider
+from tests.common import use_queue_id_binding
 
 
 @pytest.fixture
@@ -18,10 +19,11 @@ def provider() -> MagicMock:
     mock = MagicMock()
     mock.logger = MagicMock()
     mock.mass.players.resolve_player_id.side_effect = lambda player_id: player_id
+    use_queue_id_binding(mock.mass.player_queues)
     daemon = MagicMock()
     daemon.first_volume_event_received = False
-    # queue_id == player_id in MA: the stop and the follow-up play target the same
-    # player, which is the same-player reconnect scenario the race can actually break.
+    # the stop and the follow-up play target the same player, which is the same-player
+    # reconnect scenario the race can actually break.
     daemon.player_id = "player1"
     daemon.in_use_by_player = "player1"
     daemon.active_player_id = "player1"

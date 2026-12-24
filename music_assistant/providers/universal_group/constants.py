@@ -23,6 +23,16 @@ EXTRA_FEATURES_FROM_MEMBERS: Final[set[PlayerFeature]] = {
 # them. Matches the SyncGroup grace window.
 IDLE_GRACE_SECONDS: Final[float] = 10.0
 
+# Longest the stream of a group waits for a member that does not take its audio while another
+# member does, before it plays on without that member. A speaker that is paused on the device
+# itself, or that lost its network, keeps its connection open without reading from it. Short
+# enough for the head start of a queue to bridge for the other members, long enough not to
+# leave a speaker behind over a hiccup.
+MEMBER_WAIT_SECONDS: Final[float] = 5.0
+
+# Seconds of audio in each chunk the stream of a group hands to its members.
+STREAM_CHUNK_SECONDS: Final[float] = 0.1
+
 # Sample rate of the PCM the group shares with its members. UGP is a heterogeneous-protocol
 # compatibility group, not a hi-res delivery path; each member's encoder converts it to the
 # rates that member plays.

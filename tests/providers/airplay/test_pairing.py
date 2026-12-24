@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -157,3 +157,15 @@ async def test_raop_pin_start_sends_receiver_headers() -> None:
     headers = session.post.call_args.kwargs["headers"]
     assert headers == PAIR_PIN_START_HEADERS
     assert headers["X-Apple-Client-Name"] == "Music Assistant"
+
+
+async def test_pair_setup_names_the_client() -> None:
+    """The pair-setup process names Music Assistant, which the receiver shows next to its PIN."""
+    pairing = _make_pairing()
+    pairing._cli_binary = "cliairplay"
+    with patch("music_assistant.providers.airplay.pairing.AsyncProcess") as process_cls:
+        process_cls.return_value.start = AsyncMock()
+        await pairing._start_pair_setup_process()
+
+    args = process_cls.call_args.args[0]
+    assert args[args.index("--client-name") + 1] == "Music Assistant"

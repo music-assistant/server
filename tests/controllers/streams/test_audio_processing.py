@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import cmath
+import logging
 import math
-from collections.abc import AsyncGenerator, Sequence
+import time
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -27,14 +29,17 @@ from music_assistant_models.dsp import (
     AudioChannel,
     ConvolutionFilter,
     DSPConfig,
+    DSPFilter,
     DSPState,
+    GainFilter,
+    SafetyLimiterFilter,
     ToneControlFilter,
 )
 from music_assistant_models.enums import (
+    ChannelLayout,
     ContentType,
     CrossfadeMode,
     MediaType,
-    PlayerType,
     ProtocolRole,
     SpeakerChannel,
     VolumeNormalizationMode,
@@ -51,6 +56,7 @@ from music_assistant_models.player_queue import PlayLogEntry
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
     CONF_CROSSOVER_FREQUENCY,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_SUBWOOFER_LEVEL,
@@ -63,9 +69,33 @@ from music_assistant.controllers.streams.audio_processing import (
     get_audio_quality,
     get_normalization_details,
 )
-from music_assistant.controllers.streams.controller import StreamsController
-from music_assistant.helpers.dsp import ComplexFilter
-from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
+from music_assistant.helpers import dsp
+from music_assistant.helpers.dsp import (
+    ComplexFilter,
+    RoomCorrectionPreview,
+    RoomCorrectionStage,
+    VirtualBass,
+    filter_to_ffmpeg_params,
+    room_correction_params,
+)
+from music_assistant.models.player_protocol import PlayableFormat
+from tests.common import (
+    MockProtocol,
+    MockProvider,
+    attach_mock,
+    mock_player_mass,
+    use_queue_id_binding,
+)
+from tests.controllers.streams.route_rig import (
+    OutputPlanRequested,
+    codec_audio_format,
+    hi_res_stream_details,
+    native_handler_stopping_at_output_plan,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Sequence
 
 
 def _bare_buffer(**attributes: Any) -> SimpleNamespace:
@@ -77,34 +107,15 @@ def _bare_buffer(**attributes: Any) -> SimpleNamespace:
     return SimpleNamespace(release_if_unneeded=lambda: None, **attributes)
 
 
-def _format(
-    content_type: ContentType,
-    sample_rate: int = 44100,
-    bit_depth: int = 16,
-    *,
-    channels: int = 2,
-    bit_rate: int | None = None,
-) -> AudioFormat:
-    """Return an AudioFormat with matching container and codec."""
-    return AudioFormat(
-        content_type=content_type,
-        codec_type=content_type,
-        sample_rate=sample_rate,
-        bit_depth=bit_depth,
-        channels=channels,
-        bit_rate=bit_rate,
-    )
-
-
 @pytest.mark.parametrize(
     ("audio_format", "expected"),
     [
-        (_format(ContentType.FLAC, 44100, 16), AudioQuality.LOSSLESS),
-        (_format(ContentType.FLAC, 96000, 24), AudioQuality.HI_RES),
-        (_format(ContentType.MP3, bit_rate=320), AudioQuality.STANDARD),
-        (_format(ContentType.AAC, bit_rate=128), AudioQuality.LOW),
-        (_format(ContentType.MP3, bit_rate=128000), AudioQuality.LOW),
-        (_format(ContentType.AAC), AudioQuality.UNKNOWN),
+        (codec_audio_format(ContentType.FLAC, 44100, 16), AudioQuality.LOSSLESS),
+        (codec_audio_format(ContentType.FLAC, 96000, 24), AudioQuality.HI_RES),
+        (codec_audio_format(ContentType.MP3, bit_rate=320), AudioQuality.STANDARD),
+        (codec_audio_format(ContentType.AAC, bit_rate=128), AudioQuality.LOW),
+        (codec_audio_format(ContentType.MP3, bit_rate=128000), AudioQuality.LOW),
+        (codec_audio_format(ContentType.AAC), AudioQuality.UNKNOWN),
     ],
 )
 def test_get_audio_quality(audio_format: AudioFormat, expected: AudioQuality) -> None:
@@ -114,7 +125,7 @@ def test_get_audio_quality(audio_format: AudioFormat, expected: AudioQuality) ->
 
 def test_get_normalization_details_uses_album_measurement() -> None:
     """Album normalization reports the selected measurement and applied gain."""
-    streamdetails = _streamdetails()
+    streamdetails = hi_res_stream_details()
     streamdetails.volume_normalization_mode = VolumeNormalizationMode.MEASUREMENT_ONLY
     streamdetails.prefer_album_loudness = True
     streamdetails.loudness = -12.0
@@ -183,7 +194,7 @@ def test_lossy_source_can_have_bit_perfect_lossless_output() -> None:
         channels=2,
         bit_rate=320,
     )
-    pcm_format = _format(ContentType.PCM_S16LE)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE)
     manager.update_item_runtime(
         "queue-1",
         "session-1",
@@ -194,9 +205,9 @@ def test_lossy_source_can_have_bit_perfect_lossless_output() -> None:
         playback_speed=1.0,
     )
     lossless_plan.input_format = pcm_format
-    lossless_plan.output_details.output_format = _format(ContentType.FLAC)
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC)
     lossy_plan.input_format = pcm_format
-    lossy_plan.output_details.output_format = _format(ContentType.MP3, bit_rate=320)
+    lossy_plan.output_details.output_format = codec_audio_format(ContentType.MP3, bit_rate=320)
 
     manager.update_output(
         "lossless-player",
@@ -233,7 +244,7 @@ def test_lossy_source_can_have_bit_perfect_lossless_output() -> None:
 
 def test_a_wider_provider_handoff_preserves_the_source_samples() -> None:
     """A provider that decodes upstream into wider PCM does not lose the source samples."""
-    streamdetails = _source_handled_soloist_item(_format(ContentType.FLAC, 44100, 24))
+    streamdetails = _source_handled_soloist_item(codec_audio_format(ContentType.FLAC, 44100, 24))
 
     chain = cast("AudioProcessingChain", streamdetails.audio_processing)
     assert chain.input_fidelity.quality == AudioQuality.HI_RES
@@ -242,7 +253,7 @@ def test_a_wider_provider_handoff_preserves_the_source_samples() -> None:
 
 def test_an_output_narrower_than_the_source_is_not_bit_perfect() -> None:
     """Dropping a 24-bit source to a 16-bit output loses bits, wide handoff or not."""
-    streamdetails = _source_handled_soloist_item(_format(ContentType.FLAC, 44100, 16))
+    streamdetails = _source_handled_soloist_item(codec_audio_format(ContentType.FLAC, 44100, 16))
 
     chain = cast("AudioProcessingChain", streamdetails.audio_processing)
     assert chain.outputs[0].fidelity.bit_perfect is False
@@ -251,8 +262,8 @@ def test_an_output_narrower_than_the_source_is_not_bit_perfect() -> None:
 def test_an_internal_stage_narrower_than_the_source_is_not_bit_perfect() -> None:
     """A narrowed internal stage loses bits the output cannot bring back."""
     manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
-    streamdetails.audio_format = _format(ContentType.FLAC, 44100, 24)
-    narrowed = _format(ContentType.PCM_S16LE, 44100, 16)
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    narrowed = codec_audio_format(ContentType.PCM_S16LE, 44100, 16)
     manager.update_item_runtime(
         "queue-1",
         "session-1",
@@ -263,7 +274,7 @@ def test_an_internal_stage_narrower_than_the_source_is_not_bit_perfect() -> None
         playback_speed=1.0,
     )
     lossless_plan.input_format = narrowed
-    lossless_plan.output_details.output_format = _format(ContentType.FLAC, 44100, 24)
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 44100, 24)
     manager.update_output(
         "player-1",
         lossless_plan,
@@ -279,8 +290,8 @@ def test_an_internal_stage_narrower_than_the_source_is_not_bit_perfect() -> None
 def test_float_headroom_alone_does_not_break_the_bit_perfect_claim() -> None:
     """DSP enabled with no filters gets F32 headroom but leaves the samples alone."""
     manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
-    streamdetails.audio_format = _format(ContentType.FLAC, 44100, 24)
-    headroom = _format(ContentType.PCM_F32LE, 44100, 32)
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    headroom = codec_audio_format(ContentType.PCM_F32LE, 44100, 32)
     manager.update_item_runtime(
         "queue-1",
         "session-1",
@@ -292,7 +303,7 @@ def test_float_headroom_alone_does_not_break_the_bit_perfect_claim() -> None:
     )
     lossless_plan.input_format = headroom
     lossless_plan.output_details.dsp = AudioDSPDetails(state=DSPState.ENABLED)
-    lossless_plan.output_details.output_format = _format(ContentType.FLAC, 44100, 24)
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 44100, 24)
     manager.update_output(
         "player-1",
         lossless_plan,
@@ -309,8 +320,8 @@ def test_float_headroom_alone_does_not_break_the_bit_perfect_claim() -> None:
 def test_an_output_with_a_hidden_transform_is_not_bit_perfect(alters_audio: bool) -> None:
     """An output whose plan alters the samples with a transform it does not list is not bit perfect."""
     manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
-    streamdetails.audio_format = _format(ContentType.FLAC, 44100, 24)
-    headroom = _format(ContentType.PCM_F32LE, 44100, 32)
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    headroom = codec_audio_format(ContentType.PCM_F32LE, 44100, 32)
     manager.update_item_runtime(
         "queue-1",
         "session-1",
@@ -321,7 +332,7 @@ def test_an_output_with_a_hidden_transform_is_not_bit_perfect(alters_audio: bool
         playback_speed=1.0,
     )
     lossless_plan.input_format = headroom
-    lossless_plan.output_details.output_format = _format(ContentType.FLAC, 44100, 24)
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 44100, 24)
     lossless_plan.alters_audio = alters_audio
     manager.update_output(
         "player-1",
@@ -333,6 +344,40 @@ def test_an_output_with_a_hidden_transform_is_not_bit_perfect(alters_audio: bool
 
     chain = cast("AudioProcessingChain", streamdetails.audio_processing)
     assert chain.outputs[0].fidelity.bit_perfect is not alters_audio
+
+
+@pytest.mark.parametrize(("loudness_bass_db", "bit_perfect"), [(None, True), (0.0, False)])
+def test_an_output_that_plays_loudness_is_not_bit_perfect(
+    loudness_bass_db: float | None, bit_perfect: bool
+) -> None:
+    """Loudness alters the samples also at no boost, though it is not one of the DSP filters."""
+    manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    headroom = codec_audio_format(ContentType.PCM_F32LE, 44100, 32)
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=headroom,
+        pcm_format=headroom,
+        normalization=None,
+        playback_speed=1.0,
+    )
+    lossless_plan.input_format = headroom
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    lossless_plan.output_details.dsp = AudioDSPDetails(
+        state=DSPState.ENABLED, loudness_bass_db=loudness_bass_db
+    )
+    manager.update_output(
+        "player-1",
+        lossless_plan,
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
 
 
 def test_shared_output_destinations_are_registered_atomically() -> None:
@@ -541,9 +586,9 @@ def test_a_player_that_cannot_take_the_source_rate_is_not_bit_perfect() -> None:
     """A source rate the player cannot take is snapped down, which loses samples."""
     manager, _mass, source_session, lossless_plan = _source_manager_context()
     # the source arrives at 96 kHz but the player tops out at 48 kHz
-    snapped = _format(ContentType.PCM_S24LE, 48000, 24)
+    snapped = codec_audio_format(ContentType.PCM_S24LE, 48000, 24)
     lossless_plan.input_format = snapped
-    lossless_plan.output_details.output_format = _format(ContentType.FLAC, 48000, 24)
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 48000, 24)
     manager.update_output(
         "player-1",
         lossless_plan,
@@ -569,7 +614,7 @@ def test_a_player_that_cannot_take_the_source_rate_is_not_bit_perfect() -> None:
 def test_a_live_source_output_narrower_than_the_source_is_not_bit_perfect() -> None:
     """Dropping a 24-bit source to a 16-bit output loses bits for a live source too."""
     manager, _mass, source_session, lossless_plan = _source_manager_context()
-    lossless_plan.output_details.output_format = _format(ContentType.FLAC, 96000, 16)
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 96000, 16)
     manager.update_output(
         "player-1",
         lossless_plan,
@@ -728,6 +773,28 @@ def test_preset_identity_update_republishes_current_chain() -> None:
     mass.player_queues.signal_update.assert_called_once_with("queue-1")
 
 
+def test_a_renamed_room_correction_shows_its_new_name_where_it_plays() -> None:
+    """A rename reaches the outputs that play the profile, an output without one keeps none."""
+    manager, mass, _queue_data, streamdetails, output_plan, _lossy_plan = _manager_context()
+    output_plan.dsp_config_id = "player-1"
+    paused = deepcopy(output_plan)
+    output_plan.output_details.dsp.room_correction_name = "Sofa"
+    for player_id, plan in (("player-1", output_plan), ("player-2", paused)):
+        manager.update_output(
+            player_id, plan, queue_id="queue-1", session_id="session-1", queue_item_id="item-1"
+        )
+    mass.player_queues.signal_update.reset_mock()
+
+    manager.update_player_room_correction_name("player-1", "Couch")
+
+    assert streamdetails.audio_processing is not None
+    assert {
+        output.player_ids[0]: output.dsp.room_correction_name
+        for output in streamdetails.audio_processing.outputs
+    } == {"player-1": "Couch", "player-2": None}
+    mass.player_queues.signal_update.assert_called_once_with("queue-1")
+
+
 def test_retain_outputs_signals_current_chain_change() -> None:
     """Pruning a current output publishes the reduced chain."""
     manager, mass, _queue_data, streamdetails, output_plan, _lossy_plan = _manager_context()
@@ -751,7 +818,7 @@ def test_retain_outputs_signals_current_chain_change() -> None:
 def test_prefetched_output_does_not_replace_current_chain() -> None:
     """An output prepared for the next item does not change the current item."""
     manager, mass, queue_data, streamdetails, lossless_plan, lossy_plan = _manager_context()
-    next_streamdetails = _streamdetails(item_id="item-2")
+    next_streamdetails = hi_res_stream_details(item_id="item-2")
     next_item = SimpleNamespace(queue_item_id="item-2", streamdetails=next_streamdetails)
     queue_data.items.append(next_item)
     mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: (
@@ -888,7 +955,7 @@ def test_manager_prunes_played_item_chains() -> None:
         queue_item_id="item-1",
     )
     assert streamdetails.audio_processing is not None
-    next_streamdetails = _streamdetails(item_id="item-2")
+    next_streamdetails = hi_res_stream_details(item_id="item-2")
     next_item = SimpleNamespace(queue_item_id="item-2", streamdetails=next_streamdetails)
     queue_data.items.append(next_item)
     queue_data.queue.current_index = 1
@@ -921,7 +988,7 @@ def test_hidden_and_intermediate_processing_prevents_bit_perfect_claim() -> None
     manager, _mass, _queue_data, streamdetails, output_plan, _lossy_plan = _manager_context(
         alters_audio=True
     )
-    output_plan.handoff_format = _format(ContentType.PCM_S24LE, 48000, 24)
+    output_plan.handoff_format = codec_audio_format(ContentType.PCM_S24LE, 48000, 24)
 
     manager.update_output(
         "player-1",
@@ -941,15 +1008,17 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(
         enabled=True,
-        input_gain=-1.0,
-        filters=[ToneControlFilter(enabled=True, bass_level=2.0)],
-        output_gain=-0.5,
+        filters=[
+            GainFilter(enabled=True, gain=-1.0),
+            ToneControlFilter(enabled=True, bass_level=2.0),
+        ],
         preset_id="night",
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "left"
     audio = StreamsAudio(cast("Any", mass))
-    input_format = _format(ContentType.PCM_F32LE, 96000, 32)
-    output_format = _format(ContentType.FLAC, 48000, 16, channels=1)
+    input_format = codec_audio_format(ContentType.PCM_F32LE, 96000, 32)
+    output_format = codec_audio_format(ContentType.FLAC, 48000, 16, channels=1)
 
     plan = audio.get_player_output_plan(
         "player-1",
@@ -964,9 +1033,10 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
     assert plan.filter_params[-1] == "pan=mono|c0=FL"
     assert plan.output_details.dsp == AudioDSPDetails(
         state=DSPState.ENABLED,
-        input_gain=-1.0,
-        filters=[ToneControlFilter(enabled=True, bass_level=2.0)],
-        output_gain=-0.5,
+        filters=[
+            GainFilter(enabled=True, gain=-1.0),
+            ToneControlFilter(enabled=True, bass_level=2.0),
+        ],
         preset_id="night",
     )
     assert plan.dsp_config_id == "player-1"
@@ -982,15 +1052,102 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
     )
 
 
+class _PlanReads:
+    """Output plans of player-1, each read a second after the one before."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Initialize a streams audio controller on a clock that only a read moves."""
+        self.mass = MagicMock()
+        self.mass.players.get_output_protocol.return_value = None
+        self.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+        self.mass.room_correction.playing_profile.return_value = None
+        self.mass.config.get_protocol_value.return_value = "stereo"
+        self.audio = StreamsAudio(cast("Any", self.mass))
+        self.now = 1.0
+        monkeypatch.setattr(time, "monotonic", lambda: self.now)
+
+    def read(self, session_id: str, queue_item_id: str | None, current_session_id: str) -> None:
+        """
+        Read an output plan for a queue item.
+
+        :param session_id: The queue or live source session the plan is read for.
+        :param queue_item_id: The queue item the plan is read for, None for a live source.
+        :param current_session_id: The session the queue is in.
+        """
+        self.now += 1.0
+        self.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
+            session_id=current_session_id
+        )
+        pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+        self.audio.get_player_output_plan(
+            "player-1",
+            pcm_format,
+            pcm_format,
+            queue_id="queue-1",
+            session_id=session_id,
+            queue_item_id=queue_item_id,
+        )
+
+
+def test_only_the_first_output_plan_of_a_session_tells_what_its_stream_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plan read later in a session, as for its next item, is no sign of a restarted stream."""
+    plans = _PlanReads(monkeypatch)
+    plans.read("session-1", "item-1", current_session_id="session-1")
+    changed_at = plans.now + 0.5
+
+    plans.read("session-1", "item-2", current_session_id="session-1")
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+    plans.read("session-2", "item-1", current_session_id="session-2")
+    assert plans.audio.dsp_read_since("player-1", changed_at)
+
+
+def test_an_output_plan_of_a_session_the_queue_left_tells_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late request of an earlier session does not pass for the stream the queue plays now."""
+    plans = _PlanReads(monkeypatch)
+    plans.read("session-2", "item-1", current_session_id="session-2")
+    changed_at = plans.now + 0.5
+
+    plans.read("session-1", "item-9", current_session_id="session-2")
+    plans.read("session-2", "item-2", current_session_id="session-2")
+
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+
+
+def test_the_first_output_plan_of_a_live_source_tells_what_its_stream_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live source streams in a session of its own, which no queue is in."""
+    plans = _PlanReads(monkeypatch)
+    sources = plans.mass.players.audio_sources
+    sources.get.return_value = SimpleNamespace(playback_session_id="source-1")
+    plans.read("source-1", None, current_session_id="session-1")
+    changed_at = plans.now + 0.5
+
+    plans.read("source-1", None, current_session_id="session-1")
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+    # the source selected again plays in a new session, a late plan of the one before tells nothing
+    sources.get.return_value = SimpleNamespace(playback_session_id="source-2")
+    plans.read("source-1", None, current_session_id="session-1")
+    assert not plans.audio.dsp_read_since("player-1", changed_at)
+    plans.read("source-2", None, current_session_id="session-1")
+    assert plans.audio.dsp_read_since("player-1", changed_at)
+    sources.get.assert_called_with("queue-1")
+
+
 def test_player_output_plan_downmixes_to_mono() -> None:
     """The mono output mode folds both source channels into a single channel."""
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
-    input_format = _format(ContentType.PCM_F32LE, 48000, 32)
-    output_format = _format(ContentType.FLAC, 48000, 16, channels=1)
+    input_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    output_format = codec_audio_format(ContentType.FLAC, 48000, 16, channels=1)
 
     plan = audio.get_player_output_plan(
         "player-1",
@@ -1010,9 +1167,10 @@ def test_player_output_plan_feeds_every_output_channel() -> None:
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
-    audio_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan(
         "player-1",
@@ -1045,10 +1203,13 @@ def test_player_output_plan_plays_the_channel_of_a_speaker(
     """
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
-    mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=True, input_gain=-2.0)
+    mass.config.get_player_dsp_config.return_value = DSPConfig(
+        enabled=True, filters=[GainFilter(enabled=True, gain=-2.0)]
+    )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
-    audio_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan("set-1", audio_format, audio_format, channel=channel)
 
@@ -1063,18 +1224,19 @@ LOW_PASS_80 = "low-pass 80 Hz Q 0.707"
 HIGH_PASS_80 = "high-pass 80 Hz Q 0.707"
 
 
-def _set_mass(values: dict[str, Any], *, input_gain: float = 0.0) -> MagicMock:
+def _set_mass(values: dict[str, Any], *, gain: float = 0.0) -> MagicMock:
     """
     Return a mocked server whose multi-channel player stores these settings.
 
     :param values: The stored values of the protocol of the player, by key.
-    :param input_gain: The input gain of the DSP of the player, which is off without one.
+    :param gain: The gain of the Gain filter in the DSP of the player, which is off without one.
     """
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(
-        enabled=bool(input_gain), input_gain=input_gain
+        enabled=bool(gain), filters=[GainFilter(enabled=True, gain=gain)] if gain else []
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.side_effect = lambda _id, key, default=None: values.get(
         key, default
     )
@@ -1240,15 +1402,15 @@ def test_player_output_plan_splits_the_bass_between_a_subwoofer_and_the_main_spe
     alters the audio of the player: every speaker reports that, also one it leaves as it is.
     The mono sum is reported as one.
     """
-    audio = StreamsAudio(cast("Any", _set_mass(values, input_gain=-2.0)))
-    audio_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    audio = StreamsAudio(cast("Any", _set_mass(values, gain=-2.0)))
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan(
         "set-1", audio_format, audio_format, channel=channel, with_subwoofer=with_subwoofer
     )
 
     assert _describe(plan.filter_params, 48000) == ["volume=-2.0dB", *filters]
-    assert plan.output_details.dsp.filters == []
+    assert plan.output_details.dsp.filters == [GainFilter(enabled=True, gain=-2.0)]
     assert plan.output_details.source_channel == (AudioChannel.ALL if MONO_SUM in filters else None)
     splits_bass = (channel == SpeakerChannel.LFE or with_subwoofer) and (
         values.get(CONF_HIGH_PASS_MAIN_SPEAKERS, True)
@@ -1267,7 +1429,7 @@ def test_the_crossover_of_a_subwoofer_and_its_main_speakers_sums_flat(sample_rat
     than 24 dB down.
     """
     audio = StreamsAudio(cast("Any", _set_mass({})))
-    audio_format = _format(ContentType.PCM_F32LE, sample_rate, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, sample_rate, 32)
 
     subwoofer = audio.get_player_output_plan(
         "set-1", audio_format, audio_format, channel=SpeakerChannel.LFE, with_subwoofer=True
@@ -1298,7 +1460,7 @@ def test_a_subwoofer_next_to_main_speakers_at_full_range_leaves_no_dip_at_the_cr
     above it.
     """
     audio = StreamsAudio(cast("Any", _set_mass({CONF_HIGH_PASS_MAIN_SPEAKERS: False})))
-    audio_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     subwoofer = audio.get_player_output_plan(
         "set-1", audio_format, audio_format, channel=SpeakerChannel.LFE, with_subwoofer=True
@@ -1315,9 +1477,10 @@ def test_player_output_plan_skips_channel_selection_for_mono_source() -> None:
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
-    audio_format = _format(ContentType.PCM_F32LE, 48000, 32, channels=1)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=1)
 
     plan = audio.get_player_output_plan(
         "player-1",
@@ -1337,14 +1500,15 @@ def test_player_output_plan_pans_for_the_handoff_format() -> None:
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
-    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan(
         "player-1",
         pcm_format,
-        _format(ContentType.FLAC, 48000, 16, channels=1),
+        codec_audio_format(ContentType.FLAC, 48000, 16, channels=1),
         handoff_format=pcm_format,
         queue_id="queue-1",
         session_id="session-1",
@@ -1379,9 +1543,10 @@ def test_player_output_plan_excludes_neutral_filters() -> None:
         enabled=True,
         filters=[ToneControlFilter(enabled=True)],
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "stereo"
     audio = StreamsAudio(cast("Any", mass))
-    audio_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan(
         "player-1",
@@ -1398,7 +1563,9 @@ def test_player_output_plan_excludes_neutral_filters() -> None:
     )
 
 
-def _convolution_plan(known_ir_ids: list[str]) -> AudioOutputPlan:
+def _convolution_plan(
+    known_ir_ids: list[str], ir_rate: int = 0, stream_rate: int = 48000
+) -> AudioOutputPlan:
     """Build an output plan for a player convolving with impulse response "abc123"."""
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
@@ -1407,10 +1574,13 @@ def _convolution_plan(known_ir_ids: list[str]) -> AudioOutputPlan:
         enabled=True,
         filters=[ConvolutionFilter(enabled=True, ir_id="abc123")],
     )
-    mass.config.get_dsp_irs.return_value = [{"ir_id": ir_id} for ir_id in known_ir_ids]
+    mass.room_correction.playing_profile.return_value = None
+    mass.config.get_dsp_irs.return_value = [
+        {"ir_id": ir_id, "sample_rate": ir_rate} for ir_id in known_ir_ids
+    ]
     mass.config.get_protocol_value.return_value = "stereo"
     audio = StreamsAudio(cast("Any", mass))
-    audio_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, stream_rate, 32)
     return audio.get_player_output_plan(
         "player-1",
         audio_format,
@@ -1438,6 +1608,24 @@ def test_player_output_plan_keeps_convolution_with_known_ir() -> None:
     assert [f.inputs[0].path for f in complex_filters] == ["/storage/dsp_irs/abc123.wav"]
 
 
+def test_player_output_plan_convolves_at_the_rate_of_the_stored_impulse_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream at another rate than its impulse response is convolved at the IR's rate."""
+    # an ffmpeg with libsoxr, which the server then resamples every stream with
+    monkeypatch.setattr(
+        dsp, "get_global_cache_value", lambda key: key == CACHE_ATTR_LIBSOXR_PRESENT
+    )
+    plan = _convolution_plan(known_ir_ids=["abc123"], ir_rate=44100, stream_rate=96000)
+
+    convolution = next(
+        index for index, param in enumerate(plan.filter_params) if isinstance(param, ComplexFilter)
+    )
+    soxr = "aresample=resampler=soxr:precision=30"
+    assert plan.filter_params[convolution - 1] == f"{soxr}:osr=44100"
+    assert plan.filter_params[convolution + 1] == f"{soxr}:osr=96000"
+
+
 def test_player_output_plan_prefers_rendering_player_channels() -> None:
     """Output channels stored on the rendering protocol win over its player's own value."""
     mass = mock_player_mass()
@@ -1446,12 +1634,13 @@ def test_player_output_plan_prefers_rendering_player_channels() -> None:
     )
     attach_mock(MockProvider("audio", mass=mass), "child-1", role=ProtocolRole.AUDIO, player=player)
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default: {
         "child-1": "left",
         "native-1": "right",
     }.get(protocol_id, default)
     audio = StreamsAudio(cast("Any", mass))
-    audio_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan(
         "child-1",
@@ -1478,7 +1667,7 @@ async def test_output_format_prefers_rendering_player_channels() -> None:
     _player, protocol = attach_mock(
         MockProvider("audio", mass=mass), "child-1", role=ProtocolRole.AUDIO, player=player
     )
-    protocol._attr_supported_sample_rates = [(48000, 24)]
+    protocol.declared_sample_rates = [(48000, 24)]
     mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default: {
         "child-1": "left",
         "native-1": "stereo",
@@ -1494,8 +1683,36 @@ def _hires_capable_audio() -> tuple[StreamsAudio, MockProtocol]:
     """Return a StreamsAudio and the protocol of a player that can take 96 kHz / 24 bit."""
     mass = mock_player_mass()
     _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
-    protocol._attr_supported_sample_rates = [(96000, 24)]
+    protocol.declared_sample_rates = [(96000, 24)]
     return StreamsAudio(cast("Any", mass)), protocol
+
+
+@pytest.mark.parametrize(("codec", "expected"), [("wav", 16), ("flac", 24)])
+@pytest.mark.asyncio
+async def test_output_format_takes_the_bit_depth_the_player_plays_the_codec_in(
+    codec: str, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 24 bit source goes out in the most bits the player takes in that codec."""
+    mass = mock_player_mass()
+    _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
+    protocol.declared_sample_rates = [(48000, 16), (48000, 24)]
+    monkeypatch.setattr(
+        type(protocol),
+        "playable_formats",
+        property(
+            lambda _self: [
+                PlayableFormat(ContentType.WAV, (48000,), (16,)),
+                PlayableFormat(ContentType.FLAC, (48000,), (16, 24)),
+            ]
+        ),
+    )
+    audio = StreamsAudio(cast("Any", mass))
+
+    fmt = await audio.get_output_format(
+        codec, protocol, 48000, 24, MediaType.TRACK, source_bit_depth=24
+    )
+
+    assert (fmt.sample_rate, fmt.bit_depth) == (48000, expected)
 
 
 @pytest.mark.parametrize(
@@ -1539,19 +1756,46 @@ async def test_output_format_ignores_source_depth_for_full_range_media(
     assert fmt.bit_depth == 24
 
 
+@pytest.mark.parametrize(
+    ("reads_wav_header", "content_type", "output_format_str"),
+    [
+        (True, ContentType.WAV, "wav;rate=96000;bitrate=24;channels=2"),
+        (False, ContentType.PCM_S24LE, "pcm;codec=pcm;rate=96000;bitrate=24;channels=2"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_output_format_sends_wav_as_raw_pcm_to_a_player_that_does_not_read_its_header(
+    reads_wav_header: bool,
+    content_type: ContentType,
+    output_format_str: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Such a player gets the PCM in the chosen format, which the Content-Type states."""
+    audio, player = _hires_capable_audio()
+    monkeypatch.setattr(type(player), "reads_wav_header", property(lambda _self: reads_wav_header))
+
+    fmt = await audio.get_output_format("wav", player, 96000, 32, MediaType.FLOW_STREAM)
+
+    assert fmt.content_type == content_type
+    assert (fmt.sample_rate, fmt.bit_depth, fmt.channels) == (96000, 24, 2)
+    assert fmt.output_format_str == output_format_str
+
+
 @pytest.mark.asyncio
 async def test_single_stream_handler_uses_declared_source_bit_depth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The source depth comes from what the provider declares, not the PCM it hands over."""
-    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
     queue_item = controller.mass.player_queues.get_item.return_value
     queue_item.media_type = MediaType.PODCAST_EPISODE
     queue_item.streamdetails.media_type = MediaType.PODCAST_EPISODE
-    queue_item.streamdetails.audio_format = _format(ContentType.OGG, 44100, 16)
-    queue_item.streamdetails.decoded_audio_format = _format(ContentType.PCM_S32LE, 44100, 32)
+    queue_item.streamdetails.audio_format = codec_audio_format(ContentType.OGG, 44100, 16)
+    queue_item.streamdetails.decoded_audio_format = codec_audio_format(
+        ContentType.PCM_S32LE, 44100, 32
+    )
 
-    with pytest.raises(_OutputPlanRequested):
+    with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_item_stream(request)
 
     assert controller.audio.get_output_format.call_args.kwargs["source_bit_depth"] == 16
@@ -1560,23 +1804,34 @@ async def test_single_stream_handler_uses_declared_source_bit_depth(
 @pytest.mark.parametrize(
     ("audio_format", "decoded_audio_format", "content_bit_depth", "player_bit_depth", "expected"),
     [
-        pytest.param(_format(ContentType.FLAC, 44100, 16), None, 32, 24, 16, id="16-bit-processed"),
+        pytest.param(
+            codec_audio_format(ContentType.FLAC, 44100, 16), None, 32, 24, 16, id="16-bit-processed"
+        ),
         # a lossy source its provider hands over as 32 bit PCM, and processing on top
         pytest.param(
-            _format(ContentType.OGG, 44100, 16),
-            _format(ContentType.PCM_S32LE, 44100, 32),
+            codec_audio_format(ContentType.OGG, 44100, 16),
+            codec_audio_format(ContentType.PCM_S32LE, 44100, 32),
             32,
             24,
             16,
             id="lossy-processed",
         ),
-        pytest.param(_format(ContentType.FLAC, 96000, 24), None, 32, 24, 24, id="24-bit-processed"),
-        pytest.param(_format(ContentType.FLAC, 96000, 24), None, 32, 16, 16, id="16-bit-player"),
         pytest.param(
-            _format(ContentType.FLAC, 44100, 16), None, 16, 24, 16, id="16-bit-unprocessed"
+            codec_audio_format(ContentType.FLAC, 96000, 24), None, 32, 24, 24, id="24-bit-processed"
+        ),
+        pytest.param(
+            codec_audio_format(ContentType.FLAC, 96000, 24), None, 32, 16, 16, id="16-bit-player"
+        ),
+        pytest.param(
+            codec_audio_format(ContentType.FLAC, 44100, 16),
+            None,
+            16,
+            24,
+            16,
+            id="16-bit-unprocessed",
         ),
         # DSD is probed as 8 bit and decodes to more
-        pytest.param(_format(ContentType.DSF, 88200, 8), None, 32, 24, 24, id="dsd"),
+        pytest.param(codec_audio_format(ContentType.DSF, 88200, 8), None, 32, 24, 24, id="dsd"),
     ],
 )
 @pytest.mark.asyncio
@@ -1589,15 +1844,15 @@ async def test_single_stream_sends_no_more_bits_than_the_source_has(
     expected: int,
 ) -> None:
     """A player gets the bits of the source, also when processing works on it in float."""
-    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
     streamdetails = controller.mass.player_queues.get_item.return_value.streamdetails
     streamdetails.audio_format = audio_format
     streamdetails.decoded_audio_format = decoded_audio_format
-    controller.audio.select_pcm_format.return_value = _format(
+    controller.audio.select_pcm_format.return_value = codec_audio_format(
         ContentType.from_bit_depth(content_bit_depth), 48000, content_bit_depth
     )
     audio, protocol = _hires_capable_audio()
-    protocol._attr_supported_sample_rates = [(48000, player_bit_depth)]
+    protocol.declared_sample_rates = [(48000, player_bit_depth)]
     picked: list[AudioFormat] = []
 
     async def _get_output_format(**kwargs: Any) -> AudioFormat:
@@ -1605,7 +1860,7 @@ async def test_single_stream_sends_no_more_bits_than_the_source_has(
         return picked[-1]
 
     controller.audio.get_output_format = _get_output_format
-    with pytest.raises(_OutputPlanRequested):
+    with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_item_stream(request)
 
     assert picked[0].bit_depth == expected
@@ -1615,28 +1870,19 @@ class _FlowStreamRequested(Exception):
     """Signal that a flow stream handler asked for the audio of its flow."""
 
 
-@pytest.mark.parametrize(
-    ("start_bit_depth", "output_bit_depth", "restart_bit_depth"),
-    [
-        # a flow that starts at a 16 bit item restarts for an item with more bits
-        (16, 16, 16),
-        # and comes back with 24 bit when it starts at that item
-        (24, 24, None),
-    ],
-)
+@pytest.mark.parametrize(("start_bit_depth", "output_bit_depth"), [(16, 16), (24, 24)])
 @pytest.mark.asyncio
-async def test_processed_flow_stream_restarts_for_more_bits_than_it_has(
+async def test_processed_flow_stream_carries_the_bits_of_its_first_item(
     monkeypatch: pytest.MonkeyPatch,
     start_bit_depth: int,
     output_bit_depth: int,
-    restart_bit_depth: int | None,
 ) -> None:
-    """A processed flow carries the bits of its first item and restarts for more."""
-    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    """A processed flow carries the bits of its first item."""
+    controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
     streamdetails = controller.mass.player_queues.get_item.return_value.streamdetails
-    streamdetails.audio_format = _format(ContentType.FLAC, 48000, start_bit_depth)
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 48000, start_bit_depth)
     audio, protocol = _hires_capable_audio()
-    protocol._attr_supported_sample_rates = [(48000, 24)]
+    protocol.declared_sample_rates = [(48000, 24)]
     picked: list[AudioFormat] = []
 
     async def _get_output_format(**kwargs: Any) -> AudioFormat:
@@ -1650,9 +1896,7 @@ async def test_processed_flow_stream_restarts_for_more_bits_than_it_has(
     with pytest.raises(_FlowStreamRequested):
         await controller.serve_queue_flow_stream(request)
 
-    assert picked[0].bit_depth == output_bit_depth
-    kwargs = controller.audio.get_queue_flow_stream.call_args.kwargs
-    assert kwargs.get("restart_bit_depth") == restart_bit_depth
+    assert [output_format.bit_depth for output_format in picked] == [output_bit_depth]
 
 
 @pytest.mark.asyncio
@@ -1660,9 +1904,9 @@ async def test_single_stream_handler_shares_native_group_members(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The regular single-item HTTP stream registers native group members."""
-    controller, request, group_members = _native_stream_handler_context(monkeypatch)
+    controller, request, group_members = native_handler_stopping_at_output_plan(monkeypatch)
 
-    with pytest.raises(_OutputPlanRequested):
+    with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_item_stream(request)
 
     assert controller.audio.get_player_output_plan.call_args.kwargs["shared_player_ids"] is (
@@ -1675,9 +1919,9 @@ async def test_flow_stream_handler_shares_native_group_members(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The regular flow HTTP stream registers native group members."""
-    controller, request, group_members = _native_stream_handler_context(monkeypatch)
+    controller, request, group_members = native_handler_stopping_at_output_plan(monkeypatch)
 
-    with pytest.raises(_OutputPlanRequested):
+    with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_flow_stream(request)
 
     assert controller.audio.get_player_output_plan.call_args.kwargs["shared_player_ids"] is (
@@ -1702,13 +1946,13 @@ async def test_flow_stream_handler_continues_a_repeat_request_at_the_current_ite
     expected_item_id: str,
 ) -> None:
     """A repeat flow request starts at the item that plays now instead of the url item."""
-    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
     controller.mass.player_queues.get.return_value.current_item = (
         SimpleNamespace(queue_item_id=current_item_id) if current_item_id else None
     )
     controller.mass.player_queues.queue_data.return_value.flow_mode_stream_log = flow_log
 
-    with pytest.raises(_OutputPlanRequested):
+    with pytest.raises(OutputPlanRequested):
         await controller.serve_queue_flow_stream(request)
 
     controller.mass.player_queues.get_item.assert_called_once_with("queue-1", expected_item_id)
@@ -1727,7 +1971,7 @@ async def test_item_stream_handler_keeps_an_item_whose_provider_backs_off(
     monkeypatch: pytest.MonkeyPatch, error: MusicAssistantError, available: bool
 ) -> None:
     """A provider asking to back off fails the request but leaves the item available."""
-    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
     queue_item = controller.mass.player_queues.get_item.return_value
     queue_item.streamdetails = None
     queue_item.available = True
@@ -1739,12 +1983,46 @@ async def test_item_stream_handler_keeps_an_item_whose_provider_backs_off(
     assert queue_item.available is available
 
 
+@pytest.mark.parametrize(
+    ("method", "error", "level"),
+    [
+        ("HEAD", MediaNotFoundError("gone"), logging.DEBUG),
+        ("GET", RetriesExhausted("Not retrying, asked to wait 3600 seconds"), logging.WARNING),
+        ("GET", MediaNotFoundError("gone"), logging.ERROR),
+    ],
+    ids=["probe", "transient_on_get", "failure_on_get"],
+)
+@pytest.mark.asyncio
+async def test_item_stream_handler_logs_an_error_only_for_a_real_failure_on_a_get(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+    error: MusicAssistantError,
+    level: int,
+) -> None:
+    """A failed streamdetails lookup on a probe or with a transient error logs no error."""
+    controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
+    controller.logger = logging.getLogger("test.streams.item_stream_handler")
+    request.method = method
+    controller.mass.player_queues.get_item.return_value.streamdetails = None
+    controller.audio.get_stream_details = AsyncMock(side_effect=error)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger=controller.logger.name),
+        pytest.raises(web.HTTPNotFound),
+    ):
+        await controller.serve_queue_item_stream(request)
+
+    logged = [r for r in caplog.records if "Failed to get streamdetails" in r.message]
+    assert [r.levelno for r in logged] == [level]
+
+
 @pytest.mark.asyncio
 async def test_flow_stream_handler_refuses_a_session_that_streamed_to_its_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A flow request for a session whose stream already ended gets a 404 instead of audio."""
-    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
     controller.mass.player_queues.flow_stream_finished.return_value = True
 
     with pytest.raises(web.HTTPNotFound):
@@ -1764,7 +2042,7 @@ async def test_flow_stream_handler_ends_a_range_continuation_of_a_finished_sessi
     Cast receivers reconnect with a Range request when the stream closes short of its
     declared length; a 404 makes them drop their buffer, a 416 lets them play it out.
     """
-    controller, request, _ = _native_stream_handler_context(monkeypatch)
+    controller, request, _ = native_handler_stopping_at_output_plan(monkeypatch)
     controller.mass.player_queues.flow_stream_finished.return_value = True
     request.headers = {"Range": "bytes=2401175-"}
     request.http_range = slice(2401175, None)
@@ -1780,13 +2058,14 @@ def test_flow_get_stream_continues_a_repeat_call_at_the_current_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A repeat raw flow stream of a session starts at the item that plays now."""
-    controller, _, _ = _native_stream_handler_context(monkeypatch)
+    controller, _, _ = native_handler_stopping_at_output_plan(monkeypatch)
     controller.mass.player_queues.get.return_value.current_item = SimpleNamespace(
         queue_item_id="item-2"
     )
     controller.mass.player_queues.queue_data.return_value.flow_mode_stream_log = [
         PlayLogEntry("item-1")
     ]
+    controller.mass.players.get_output_protocol.return_value.flow_mode = True
 
     controller.get_stream(
         PlayerMedia(
@@ -1796,14 +2075,14 @@ def test_flow_get_stream_continues_a_repeat_call_at_the_current_item(
             queue_item_id="item-1",
             queue_session_id="session-1",
         ),
-        _format(ContentType.PCM_F32LE, 48000, 32),
-        force_flow_mode=True,
+        codec_audio_format(ContentType.PCM_F32LE, 48000, 32),
+        player_id="protocol-1",
     )
 
     controller.mass.player_queues.get_item.assert_called_once_with("queue-1", "item-2")
 
 
-def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_protocol_output_uses_player_settings() -> None:
     """Output details of an audio protocol use the configuration of its player."""
     mass = mock_player_mass()
     native = MockProvider("native", mass=mass)
@@ -1812,17 +2091,15 @@ def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -
     attach_mock(audio_provider, "protocol-1", role=ProtocolRole.AUDIO, player=player)
     shared_player, _native_2 = attach_mock(native, "native-2", player_id="player-2")
     attach_mock(audio_provider, "protocol-2", role=ProtocolRole.AUDIO, player=shared_player)
-    mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.config.get_player_dsp_config.side_effect = lambda player_id: DSPConfig(
+        preset_id=f"{player_id}-preset"
+    )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.side_effect = lambda _protocol_id, _key, default: (
         False if isinstance(default, bool) else "right"
     )
     audio = StreamsAudio(cast("Any", mass))
-    monkeypatch.setattr(
-        audio,
-        "_resolve_player_dsp_config",
-        lambda _player: DSPConfig(preset_id="parent-preset"),
-    )
-    pcm_format = _format(ContentType.PCM_S16LE, 44100, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 44100, 16)
 
     plan = audio.get_player_output_plan(
         "protocol-1",
@@ -1834,7 +2111,7 @@ def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -
     )
 
     assert plan.output_details.player_ids == ["player-1", "player-2"]
-    assert plan.output_details.dsp.preset_id == "parent-preset"
+    assert plan.output_details.dsp.preset_id == "player-1-preset"
     assert plan.dsp_config_id == "player-1"
     assert plan.output_details.source_channel == AudioChannel.FR
     # the output channels are looked up on the rendering protocol first (no value
@@ -1853,36 +2130,6 @@ def test_protocol_output_uses_player_settings(monkeypatch: pytest.MonkeyPatch) -
     )
 
 
-def test_single_member_group_uses_child_dsp_preset() -> None:
-    """A single-member player group reports the child's effective preset."""
-    mass = mock_player_mass()
-    _group, group_protocol = attach_mock(
-        MockProvider("player_group", mass=mass),
-        "group-protocol-1",
-        role=ProtocolRole.VIRTUAL,
-        player_id="group-1",
-        player_type=PlayerType.GROUP,
-    )
-    attach_mock(MockProvider("test", mass=mass), "child-protocol-1", player_id="child-1")
-    # a group names its members by player id
-    group_protocol._attr_group_members = ["child-1"]
-    group_protocol._attr_supported_features = set()
-    mass.config.get_player_dsp_config.side_effect = lambda player_id: (
-        DSPConfig(enabled=True, preset_id="child-preset")
-        if player_id == "child-1"
-        else DSPConfig(enabled=False)
-    )
-    mass.config.get_protocol_value.return_value = "stereo"
-    audio = StreamsAudio(cast("Any", mass))
-    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
-
-    plan = audio.get_player_output_plan("group-1", pcm_format, pcm_format)
-
-    assert plan.dsp_config_id == "child-1"
-    assert plan.output_details.dsp.state == DSPState.ENABLED
-    assert plan.output_details.dsp.preset_id == "child-preset"
-
-
 def test_unsupported_group_preserves_configured_preset() -> None:
     """Runtime DSP suppression retains the selected preset identity."""
     mass = mock_player_mass()
@@ -1895,15 +2142,331 @@ def test_unsupported_group_preserves_configured_preset() -> None:
         enabled=True,
         preset_id="group-preset",
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "stereo"
     audio = StreamsAudio(cast("Any", mass))
-    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan("leader-1", pcm_format, pcm_format)
 
     assert plan.dsp_config_id == "leader-1"
     assert plan.output_details.dsp.state == DSPState.DISABLED_BY_UNSUPPORTED_GROUP
     assert plan.output_details.dsp.preset_id == "group-preset"
+
+
+ROOM_CORRECTION_STAGE = RoomCorrectionStage("/rc/correction.wav", 48000, 2, delay=2880)
+ROOM_CORRECTION_FILTERS: list[DSPFilter] = [
+    ToneControlFilter(enabled=True, bass_level=2.0),
+    GainFilter(enabled=True, gain=-3.0),
+]
+
+
+ROOM_CORRECTION_LIMITER = SafetyLimiterFilter(enabled=True)
+
+
+def _room_correction_mass(
+    *,
+    playing: bool = True,
+    dsp_enabled: bool = True,
+    grouped: bool = False,
+    filters: list[DSPFilter] = ROOM_CORRECTION_FILTERS,
+) -> MagicMock:
+    """
+    Return a server double whose player has two filters and may play room correction.
+
+    :param playing: Whether the player plays a room correction profile.
+    :param dsp_enabled: Whether the player's DSP is switched on.
+    :param grouped: Whether the player leads a group that keeps it from DSP.
+    :param filters: The filters of the player's DSP config.
+    """
+    mass = mock_player_mass()
+    provider = MockProvider("test", mass=mass)
+    _player, protocol = attach_mock(provider, "protocol-1", player_id="player-1")
+    if grouped:
+        attach_mock(provider, "child-protocol-1", player_id="child-1")
+        protocol._attr_group_members = ["protocol-1", "child-protocol-1"]
+        protocol._attr_supported_features = set()
+    mass.config.get_player_dsp_config.side_effect = lambda _player_id: DSPConfig(
+        enabled=dsp_enabled, filters=deepcopy(filters)
+    )
+    mass.config.get_protocol_value.return_value = "stereo"
+    profile = SimpleNamespace(profile_id="profile-1", name="Sofa")
+    mass.room_correction.playing_profile.return_value = profile if playing else None
+    mass.room_correction.correction_stage.return_value = ROOM_CORRECTION_STAGE
+    return mass
+
+
+def _dsp_params(filters: list[DSPFilter], pcm_format: AudioFormat) -> list[str | ComplexFilter]:
+    """Return the filter params of DSP filters that play."""
+    return [
+        param
+        for dsp_filter in filters
+        if dsp_filter.enabled
+        for param in filter_to_ffmpeg_params(dsp_filter, pcm_format, ir_dir="", irs={})
+    ]
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        ROOM_CORRECTION_FILTERS,
+        [ROOM_CORRECTION_FILTERS[0], SafetyLimiterFilter(enabled=False)],
+        [*ROOM_CORRECTION_FILTERS, SafetyLimiterFilter(enabled=True, ceiling=-1.0)],
+    ],
+    ids=["no_safety_limiter", "safety_limiter_off", "safety_limiter_on"],
+)
+def test_room_correction_plays_first_and_leaves_the_limiting_to_a_dsp_that_is_on(
+    filters: list[DSPFilter],
+) -> None:
+    """With the DSP on the chain after the correction is the user's own, with or without a limiter."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass(filters=filters)))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    playing = [dsp_filter for dsp_filter in filters if dsp_filter.enabled]
+
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert plan.filter_params == [
+        *room_correction_params(ROOM_CORRECTION_STAGE, pcm_format),
+        *_dsp_params(playing, pcm_format),
+    ]
+    assert plan.dsp_param_count == len(plan.filter_params)
+    # the correction is reported by its own field only
+    assert plan.output_details.dsp == AudioDSPDetails(
+        state=DSPState.ENABLED, filters=playing, room_correction_name="Sofa"
+    )
+
+
+def test_room_correction_plays_with_its_limiter_while_the_dsp_is_off() -> None:
+    """With the DSP switched off the room correction still plays, followed by a limiter."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass(dsp_enabled=False)))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert plan.filter_params == [
+        *room_correction_params(ROOM_CORRECTION_STAGE, pcm_format),
+        *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
+    ]
+    assert plan.output_details.dsp == AudioDSPDetails(
+        state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER], room_correction_name="Sofa"
+    )
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["saved", "preview"])
+@pytest.mark.parametrize(
+    ("layout", "channel", "with_subwoofer", "virtual_bass"),
+    [
+        (None, None, False, True),
+        (ChannelLayout.STEREO, SpeakerChannel.FRONT_LEFT, False, True),
+        # the speakers of a set whose subwoofer plays, each with a stream of its own
+        (None, SpeakerChannel.LFE, True, False),
+        (None, SpeakerChannel.FRONT_LEFT, True, False),
+        # a set that splits the bass of its one stream itself, or whose subwoofer is away
+        (ChannelLayout.LAYOUT_2_1, None, False, False),
+        (ChannelLayout.LAYOUT_5_1, None, False, False),
+    ],
+)
+def test_a_set_with_a_subwoofer_plays_its_room_correction_without_virtual_bass(
+    layout: ChannelLayout | None,
+    channel: SpeakerChannel | None,
+    with_subwoofer: bool,
+    virtual_bass: bool,
+    preview: bool,
+) -> None:
+    """No speaker of such a set plays virtual bass, since the subwoofer plays those notes itself."""
+    mass = _room_correction_mass(filters=[])
+    protocol = mass.players.get_output_protocol("protocol-1")
+    protocol._attr_channel_layout = layout
+    protocol.player.update_state()
+    audio = StreamsAudio(cast("Any", mass))
+    stage = replace(ROOM_CORRECTION_STAGE, virtual_bass=VirtualBass(120.0))
+    mass.room_correction.correction_stage.return_value = stage
+    if preview:
+        audio.set_room_correction_preview("player-1", RoomCorrectionPreview(stage))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    plan = audio.get_player_output_plan(
+        "protocol-1", pcm_format, pcm_format, channel=channel, with_subwoofer=with_subwoofer
+    )
+
+    played = room_correction_params(stage if virtual_bass else ROOM_CORRECTION_STAGE, pcm_format)
+    assert plan.filter_params[: plan.dsp_param_count] == played
+
+
+def test_a_room_correction_switched_off_takes_its_limiter_along() -> None:
+    """The limiter of a correction leaves the output with the correction."""
+    mass = _room_correction_mass(dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    limiter = _dsp_params([ROOM_CORRECTION_LIMITER], pcm_format)
+    corrected = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    mass.room_correction.playing_profile.return_value = None
+
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert corrected.filter_params[-1:] == limiter
+    assert plan.filter_params == []
+    assert plan.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
+
+
+@pytest.mark.parametrize(
+    ("grouped", "playing", "dsp_enabled", "state", "filters"),
+    [
+        (True, True, False, DSPState.DISABLED_BY_UNSUPPORTED_GROUP, []),
+        (False, False, True, DSPState.ENABLED, ROOM_CORRECTION_FILTERS),
+    ],
+    ids=["grouped", "not_playing"],
+)
+def test_room_correction_stays_off_when_it_cannot_play(
+    grouped: bool, playing: bool, dsp_enabled: bool, state: DSPState, filters: list[Any]
+) -> None:
+    """A group that prevents DSP, or a room correction without a profile, plays none."""
+    mass = _room_correction_mass(playing=playing, dsp_enabled=dsp_enabled, grouped=grouped)
+    audio = StreamsAudio(cast("Any", mass))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert not any(isinstance(param, ComplexFilter) for param in plan.filter_params)
+    assert plan.output_details.dsp.state == state
+    assert plan.output_details.dsp.filters == filters
+    assert plan.output_details.dsp.room_correction_name is None
+
+
+def test_a_room_correction_the_stream_cannot_carry_is_not_reported() -> None:
+    """A stereo profile on a mono stream plays nothing, so the details name no profile."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    mono_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=1)
+
+    plan = audio.get_player_output_plan("player-1", mono_format, mono_format)
+
+    assert not any(isinstance(param, ComplexFilter) for param in plan.filter_params)
+    assert plan.output_details.dsp.room_correction_name is None
+
+
+def test_a_bypassed_player_streams_without_its_dsp_and_room_correction() -> None:
+    """A bypass leaves the DSP filters and the room correction out until it is switched back."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    audio.set_dsp_bypass("player-1", True)
+    bypassed = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    audio.set_dsp_bypass("player-1", False)
+    restored = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert bypassed.filter_params == []
+    assert bypassed.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
+    assert restored.output_details.dsp.room_correction_name == "Sofa"
+    assert restored.output_details.dsp.filters == ROOM_CORRECTION_FILTERS
+
+
+def test_a_preview_plays_in_place_of_the_stored_room_correction() -> None:
+    """A preview replaces the stored profile ahead of the DSP filters, and names no profile."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    preview_stage = RoomCorrectionStage("/rc/preview.wav", 48000, 2)
+
+    audio.set_room_correction_preview("player-1", RoomCorrectionPreview(preview_stage, -1.5))
+    previewing = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    audio.set_room_correction_preview("player-1", None)
+    restored = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert previewing.filter_params == [
+        *room_correction_params(preview_stage, pcm_format),
+        "volume=-1.5dB",
+        *_dsp_params(ROOM_CORRECTION_FILTERS, pcm_format),
+    ]
+    assert previewing.output_details.dsp.room_correction_name is None
+    assert restored.output_details.dsp.room_correction_name == "Sofa"
+
+
+def test_a_preview_without_correction_plays_at_its_gain_through_the_limiter() -> None:
+    """The version without correction is level matched and limited as every other version is."""
+    mass = _room_correction_mass(playing=False, dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    audio.set_room_correction_preview("player-1", RoomCorrectionPreview(None, -3.0))
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert plan.filter_params == [
+        "volume=-3.0dB",
+        *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
+    ]
+    assert plan.output_details.dsp == AudioDSPDetails(
+        state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER]
+    )
+
+
+@pytest.mark.parametrize(
+    ("dsp_enabled", "playing", "preview", "bit_perfect"),
+    [
+        (True, False, None, True),
+        (True, True, None, False),
+        (True, False, RoomCorrectionPreview(ROOM_CORRECTION_STAGE), False),
+        (True, False, RoomCorrectionPreview(None, -3.0), False),
+        (True, False, RoomCorrectionPreview(None, 0.0), True),
+        (False, False, None, True),
+        (False, True, None, False),
+        (False, False, RoomCorrectionPreview(None, 0.0), False),
+    ],
+    ids=[
+        "none",
+        "profile",
+        "preview",
+        "preview_gain_only",
+        "preview_changes_nothing",
+        "dsp_off_none",
+        "dsp_off_profile",
+        "dsp_off_preview_limiter_only",
+    ],
+)
+def test_an_output_that_plays_room_correction_is_not_bit_perfect(
+    dsp_enabled: bool, playing: bool, preview: RoomCorrectionPreview | None, bit_perfect: bool
+) -> None:
+    """With a DSP that changes nothing, only what a correction, preview or its limiter alters counts."""
+    mass = _room_correction_mass(playing=playing, dsp_enabled=dsp_enabled, filters=[])
+    audio = StreamsAudio(cast("Any", mass))
+    source_format = codec_audio_format(ContentType.FLAC, 48000, 24)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    audio.set_room_correction_preview("player-1", preview)
+    manager, _mass, _queue_data, streamdetails, _lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = source_format
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=pcm_format,
+        pcm_format=pcm_format,
+        normalization=None,
+        playback_speed=1.0,
+    )
+
+    manager.update_output(
+        "player-1",
+        audio.get_player_output_plan("player-1", pcm_format, source_format),
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
+
+
+def test_a_preview_without_correction_stays_out_where_the_corrections_cannot_play() -> None:
+    """A mono stream plays the stereo versions unchanged, so the one without correction too."""
+    mass = _room_correction_mass(playing=False, dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    mono_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=1)
+
+    audio.set_room_correction_preview(
+        "player-1", RoomCorrectionPreview(None, -3.0, stereo_only=True)
+    )
+    plan = audio.get_player_output_plan("player-1", mono_format, mono_format)
+
+    assert plan.filter_params == []
+    assert plan.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
 
 
 @pytest.mark.asyncio
@@ -1917,7 +2480,7 @@ async def test_stale_flow_generator_does_not_mutate_active_session() -> None:
     stream = audio.get_queue_flow_stream(
         cast("Any", queue),
         MagicMock(),
-        _format(ContentType.PCM_F32LE, 48000, 32),
+        codec_audio_format(ContentType.PCM_F32LE, 48000, 32),
         session_id="session-1",
     )
 
@@ -1949,7 +2512,7 @@ async def test_duplicate_flow_producer_does_not_interleave_the_play_log() -> Non
                 buffer=None,
                 seconds_streamed=None,
                 is_realtime=False,
-                audio_format=_format(ContentType.PCM_F32LE, 48000, 32),
+                audio_format=codec_audio_format(ContentType.PCM_F32LE, 48000, 32),
             ),
         )
 
@@ -1983,7 +2546,7 @@ async def test_duplicate_flow_producer_does_not_interleave_the_play_log() -> Non
             overlay_source=None,
         ),
     )
-    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     # the probing connection opens the flow url and logs its first track
     first = audio.get_queue_flow_stream(queue, items["item-1"], pcm_format, session_id="session-1")
@@ -2026,7 +2589,7 @@ async def test_dropped_second_flow_producer_hands_back_the_play_log(
 
     mass.player_queues.load_next_queue_item = _load_next
     queue_data = mass.player_queues.queue_data.return_value
-    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     first = audio.get_queue_flow_stream(queue, items["item-1"], pcm_format, session_id="session-1")
     await anext(first)
@@ -2093,7 +2656,7 @@ async def test_flow_producer_ends_once_its_consumer_left(produces_audio: bool) -
     stream = audio.get_queue_flow_stream(
         queue,
         items[0],
-        _format(ContentType.PCM_F32LE, 48000, 32),
+        codec_audio_format(ContentType.PCM_F32LE, 48000, 32),
         session_id="session-1",
         consumer_connected=lambda: connected,
     )
@@ -2117,7 +2680,7 @@ async def test_flow_producer_without_a_consumer_leaves_the_play_log_alone() -> N
     stream = audio.get_queue_flow_stream(
         queue,
         _flow_queue_item("item-1"),
-        _format(ContentType.PCM_F32LE, 48000, 32),
+        codec_audio_format(ContentType.PCM_F32LE, 48000, 32),
         session_id="session-1",
         consumer_connected=lambda: False,
     )
@@ -2152,7 +2715,7 @@ async def test_flow_producer_ends_when_its_consumer_leaves_during_the_next_item_
     stream = audio.get_queue_flow_stream(
         queue,
         _flow_queue_item("item-1"),
-        _format(ContentType.PCM_F32LE, 48000, 32),
+        codec_audio_format(ContentType.PCM_F32LE, 48000, 32),
         session_id="session-1",
         consumer_connected=lambda: connected,
     )
@@ -2174,7 +2737,8 @@ async def test_flow_source_error_skips_item_without_completing_it() -> None:
         stream_error=False,
         tail_overlap=None,
         uri="audiobookshelf://book",
-        seek_position=0,
+        # resumed so close to its end that a pass ending without an error measures its length
+        seek_position=3599,
         duration=3600,
         is_realtime=False,
     )
@@ -2212,7 +2776,7 @@ async def test_flow_source_error_skips_item_without_completing_it() -> None:
             ),
         ),
         cast("Any", queue_item),
-        _format(ContentType.PCM_F32LE, 48000, 32),
+        codec_audio_format(ContentType.PCM_F32LE, 48000, 32),
         session_id="session-1",
     )
 
@@ -2227,6 +2791,8 @@ async def test_flow_source_error_skips_item_without_completing_it() -> None:
     assert entry.queue_item_id == "item-1"
     assert entry.seconds_streamed is not None
     assert entry.seconds_streamed > 0
+    # what an item streamed before its error is not taken as its length
+    assert streamdetails.duration == 3600
 
 
 @pytest.mark.asyncio
@@ -2235,7 +2801,7 @@ async def test_flow_zero_audio_skip_restores_seek_position(
 ) -> None:
     """A zero-audio item keeps its original seek position when its crossfade is skipped."""
     mass = MagicMock()
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     first_streamdetails = SimpleNamespace(
         audio_format=pcm_format,
         fade_in=False,
@@ -2312,10 +2878,7 @@ async def test_flow_zero_audio_skip_restores_seek_position(
     audio.setup()
     build = AsyncMock(
         return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
-                fadein_trimmed_duration=2,
-                crossfade_duration=8,
-            )
+            timing_info=CrossfadeTimingInfo(fadein_trimmed_duration=2, crossfade_duration=8)
         )
     )
     monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
@@ -2365,7 +2928,7 @@ async def test_flow_ends_unfinished_when_its_source_is_released(
 ) -> None:
     """A released buffer ends in a clean EOF that must not book the item as finished."""
     mass = MagicMock()
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     streamdetails = SimpleNamespace(
         audio_format=pcm_format,
         buffer=_bare_buffer(cancelled=source_cancelled and not detached),
@@ -2568,7 +3131,7 @@ def _flow_smart_fade(
     """
     build = AsyncMock(
         return_value=SimpleNamespace(
-            timing_info=SimpleNamespace(
+            timing_info=CrossfadeTimingInfo(
                 fadein_trimmed_duration=fadein_trimmed,
                 crossfade_duration=crossfade,
                 pre_crossfade_duration=pre_crossfade,
@@ -2649,7 +3212,7 @@ async def test_flow_crossfade_keeps_the_length_of_an_item_whose_source_ends_earl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A crossfaded item whose source ends mid-track keeps its own length in the play log."""
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     declared_duration = 300
     delivered_seconds = 40
     first_item = _flow_track(pcm_format, "item-1", duration=declared_duration)
@@ -2693,7 +3256,7 @@ async def test_flow_end_does_not_hand_the_held_tail_a_duration_for_a_short_sourc
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The tail held at the flow end is played out, but does not invent a length for it."""
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     declared_duration = 300
     delivered_seconds = 40
     first_item = _flow_track(pcm_format, "item-1", duration=declared_duration)
@@ -2734,7 +3297,7 @@ async def test_flow_keeps_the_declared_length_of_a_resumed_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A resumed item's length is not rebuilt from a seek that the source did not take."""
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     declared_duration = 4
     first_item = _flow_track(pcm_format, "item-1", duration=declared_duration)
     # the source did not take the seek, so it serves the whole item from its start
@@ -2765,7 +3328,7 @@ async def test_flow_measures_an_item_that_is_longer_than_declared(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An item that was not resumed and plays on past a too short declared length is measured."""
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     delivered_seconds = 6
     first_item = _flow_track(pcm_format, "item-1", duration=1)
     queued_item = _flow_track(pcm_format, "item-2", duration=1, still_delivering=True)
@@ -2790,7 +3353,7 @@ async def test_flow_end_hands_the_held_tail_to_the_item_it_belongs_to(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The tail held for a fade is credited to its own item, not to a later one without audio."""
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     delivered_seconds = 40
     first_item = _flow_track(pcm_format, "item-1", duration=300)
     silent_item = _flow_track(pcm_format, "item-2", duration=300, still_delivering=True)
@@ -2816,7 +3379,7 @@ async def test_flow_end_does_not_give_an_aborted_last_item_the_previous_items_le
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An aborted last item does not inherit the previous item's measured length."""
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     declared_duration = 300
     delivered_seconds = 40
     measured_item = _flow_track(pcm_format, "item-1", duration=declared_duration)
@@ -2874,7 +3437,7 @@ async def test_flow_keeps_the_declared_length_of_a_trimmed_but_fully_delivered_i
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A track whose head the mixer trims keeps its own length, and the trim stays out of it."""
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     declared_duration = 180
     # the plan trims 5 s of the incoming head and blends 3 s: more than the guard's tolerance
     fadein_trimmed = 5
@@ -2963,7 +3526,7 @@ async def test_item_stream_does_not_write_back_a_duration_for_a_released_source(
 ) -> None:
     """A single item whose buffer a stop released keeps its length, as in the flow."""
     mass = MagicMock()
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
     streamdetails = SimpleNamespace(
         audio_format=pcm_format,
         buffer=SimpleNamespace(cancelled=False, eof=False),
@@ -3025,7 +3588,7 @@ async def test_item_stream_keeps_its_duration_when_a_repeat_loads_the_item_again
 ) -> None:
     """A pass started by a seek writes back the full length after its repeat was loaded."""
     mass = MagicMock()
-    pcm_format = _format(ContentType.PCM_S16LE, 8000, 16)
+    pcm_format = codec_audio_format(ContentType.PCM_S16LE, 8000, 16)
 
     def _details(seek_position: int) -> SimpleNamespace:
         return SimpleNamespace(
@@ -3037,7 +3600,8 @@ async def test_item_stream_keeps_its_duration_when_a_repeat_loads_the_item_again
             uri="test://track",
             seek_position=seek_position,
             seconds_streamed=0,
-            duration=434,
+            # a second more than the audio holds
+            duration=435,
             is_realtime=False,
         )
 
@@ -3048,7 +3612,7 @@ async def test_item_stream_keeps_its_duration_when_a_repeat_loads_the_item_again
         media_type=MediaType.TRACK,
         media_item=None,
         streamdetails=_details(431),
-        duration=434,
+        duration=435,
         extra_attributes={},
     )
     mass.player_queues.get.return_value = SimpleNamespace(
@@ -3072,6 +3636,7 @@ async def test_item_stream_keeps_its_duration_when_a_repeat_loads_the_item_again
     )
 
     assert len([chunk async for chunk in stream]) == 3
+    # measured from where this pass started: 431 s plus the 3 s it streamed
     assert queue_item.duration == 434
 
 
@@ -3088,7 +3653,8 @@ def _manager_context(
 ]:
     """Return one prepared queue item and two output plan templates."""
     mass = MagicMock()
-    streamdetails = _streamdetails()
+    use_queue_id_binding(mass.player_queues)
+    streamdetails = hi_res_stream_details()
     queue_item = SimpleNamespace(queue_item_id="item-1", streamdetails=streamdetails)
     queue = SimpleNamespace(
         queue_id="queue-1",
@@ -3102,7 +3668,7 @@ def _manager_context(
     mass.player_queues.get_item.return_value = queue_item
     mass.player_queues.queue_data_or_none.return_value = queue_data
     manager = AudioProcessingManager(mass)
-    pcm_format = _format(ContentType.PCM_S24LE, 96000, 24)
+    pcm_format = codec_audio_format(ContentType.PCM_S24LE, 96000, 24)
     manager.start_session("queue-1", "session-1")
     manager.update_item_context(
         "queue-1",
@@ -3115,7 +3681,7 @@ def _manager_context(
         filter_params=[],
         output_details=AudioOutputDetails(
             dsp=AudioDSPDetails(state=DSPState.DISABLED),
-            output_format=_format(ContentType.FLAC, 96000, 24),
+            output_format=codec_audio_format(ContentType.FLAC, 96000, 24),
         ),
         input_format=pcm_format,
     )
@@ -3123,7 +3689,7 @@ def _manager_context(
         filter_params=[],
         output_details=AudioOutputDetails(
             dsp=AudioDSPDetails(state=DSPState.DISABLED),
-            output_format=_format(ContentType.MP3, 48000, 16, bit_rate=128),
+            output_format=codec_audio_format(ContentType.MP3, 48000, 16, bit_rate=128),
         ),
         input_format=pcm_format,
     )
@@ -3138,10 +3704,11 @@ def _source_manager_context() -> tuple[
 ]:
     """Return one active live source and a lossless output plan for it."""
     mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     streamdetails = StreamDetails(
         provider="source-provider",
         item_id="main",
-        audio_format=_format(ContentType.FLAC, 96000, 24, bit_rate=3200),
+        audio_format=codec_audio_format(ContentType.FLAC, 96000, 24, bit_rate=3200),
         media_type=MediaType.AUDIO_SOURCE,
     )
     source_session: Any = SimpleNamespace(
@@ -3149,7 +3716,7 @@ def _source_manager_context() -> tuple[
         streamdetails=streamdetails,
         active_source_audio=None,
     )
-    mass.players.get_audio_source_session.side_effect = lambda player_id: (
+    mass.players.audio_sources.get.side_effect = lambda player_id: (
         source_session if player_id == "source-player" else None
     )
     manager = AudioProcessingManager(mass)
@@ -3162,9 +3729,9 @@ def _source_consumer_plan(sample_rate: int) -> AudioOutputPlan:
         filter_params=[],
         output_details=AudioOutputDetails(
             dsp=AudioDSPDetails(state=DSPState.DISABLED),
-            output_format=_format(ContentType.FLAC, sample_rate, 24),
+            output_format=codec_audio_format(ContentType.FLAC, sample_rate, 24),
         ),
-        input_format=_format(ContentType.PCM_S24LE, sample_rate, 24),
+        input_format=codec_audio_format(ContentType.PCM_S24LE, sample_rate, 24),
     )
 
 
@@ -3184,9 +3751,9 @@ def _source_handled_soloist_item(
 ) -> StreamDetails:
     """Prepare a Spotify-soloist-shaped item: a 24-bit tier delivered as 32-bit PCM."""
     manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
-    streamdetails.audio_format = _format(ContentType.FLAC, 44100, 24)
-    streamdetails.decoded_audio_format = _format(ContentType.PCM_S32LE, 44100, 32)
-    pcm_format = _format(ContentType.PCM_S32LE, 44100, 32)
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    streamdetails.decoded_audio_format = codec_audio_format(ContentType.PCM_S32LE, 44100, 32)
+    pcm_format = codec_audio_format(ContentType.PCM_S32LE, 44100, 32)
     manager.update_item_runtime(
         "queue-1",
         "session-1",
@@ -3214,106 +3781,6 @@ def _source_handled_soloist_item(
     return streamdetails
 
 
-def _streamdetails(item_id: str = "item-1") -> StreamDetails:
-    """Return hi-res lossless stream details."""
-    return StreamDetails(
-        provider="provider",
-        item_id=item_id,
-        audio_format=_format(ContentType.FLAC, 96000, 24, bit_rate=3200),
-        media_type=MediaType.TRACK,
-    )
-
-
-class _OutputPlanRequested(Exception):
-    """Signal that a stream handler reached output planning."""
-
-
-def _native_stream_handler_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[Any, MagicMock, list[str]]:
-    """Return a native HTTP stream handler prepared to stop at output planning."""
-    mass = MagicMock()
-    streamdetails = _streamdetails()
-    queue_item = SimpleNamespace(
-        queue_id="queue-1",
-        queue_item_id="item-1",
-        name="Track",
-        duration=180,
-        streamdetails=streamdetails,
-        media_item=None,
-        media_type=MediaType.TRACK,
-        extra_attributes={},
-        image=None,
-    )
-    queue = SimpleNamespace(
-        queue_id="queue-1",
-        display_name="Queue",
-        current_item=queue_item,
-        crossfade_enabled=False,
-        overlay_enabled=False,
-        overlay_source=None,
-    )
-    queue_data = SimpleNamespace(
-        session_id="session-1",
-        flow_mode_stream_log=[],
-        last_served_item_id=None,
-    )
-    mass.player_queues.get.return_value = queue
-    mass.player_queues.queue_data.return_value = queue_data
-    mass.player_queues.flow_stream_finished.return_value = False
-    mass.player_queues.get_item.return_value = queue_item
-    mass.config.get_raw_core_config_value.return_value = 8
-    mass.config.get_protocol_value.return_value = "disabled"
-
-    group_members = ["protocol-1", "protocol-2"]
-    protocol = MagicMock(protocol_id="protocol-1", display_name="Player")
-    protocol.group_members = group_members
-    protocol.supported_features = set()
-    protocol.requires_content_length = False
-    mass.players.get_output_protocol.return_value = protocol
-    # the queue's player is no group that shares one stream with its members
-    mass.players.get_player.return_value.own_protocol.get_shared_stream.return_value = None
-
-    pcm_format = _format(ContentType.PCM_F32LE, 48000, 32)
-    output_format = _format(ContentType.FLAC, 48000, 24)
-    audio = MagicMock()
-    audio.select_pcm_format = AsyncMock(return_value=pcm_format)
-    audio.select_flow_pcm_format = AsyncMock(return_value=pcm_format)
-    audio.get_output_format = AsyncMock(return_value=output_format)
-    audio.get_player_output_plan.side_effect = _OutputPlanRequested
-
-    controller = cast("Any", object.__new__(StreamsController))
-    controller._open_item_streams = {}
-    controller._ended_item_streams = {}
-    controller._flow_bytes_sent = {}
-    controller.mass = mass
-    controller.audio = audio
-    controller.logger = MagicMock()
-    controller._log_request = MagicMock()
-    controller._update_audio_processing_context = MagicMock()
-    controller._active_output_streams = 0
-    controller._flow_mode_owners = {}
-    controller._boundary_mix_owners = {}
-
-    response = MagicMock()
-    response.prepare = AsyncMock()
-    monkeypatch.setattr(
-        "music_assistant.controllers.streams.controller.web.StreamResponse",
-        MagicMock(return_value=response),
-    )
-    request = MagicMock()
-    request.method = "GET"
-    request.headers = {}
-    request.match_info = {
-        "queue_id": "queue-1",
-        "session_id": "session-1",
-        "queue_item_id": "item-1",
-        "player_id": "protocol-1",
-        "fmt": "flac",
-    }
-    return controller, request, group_members
-
-
 def _flow_queue_item(item_id: str) -> Any:
     """Return a queue item a flow stream can play."""
     return SimpleNamespace(
@@ -3332,7 +3799,7 @@ def _flow_queue_item(item_id: str) -> Any:
             buffer=None,
             seconds_streamed=None,
             is_realtime=False,
-            audio_format=_format(ContentType.PCM_F32LE, 48000, 32),
+            audio_format=codec_audio_format(ContentType.PCM_F32LE, 48000, 32),
         ),
     )
 

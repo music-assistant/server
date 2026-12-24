@@ -14,7 +14,6 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     RateLimited,
     ResourceTemporarilyUnavailable,
-    RetriesExhausted,
 )
 from music_assistant_models.media_items import Playlist
 
@@ -208,44 +207,79 @@ async def test_get_album(
     mock_parse_album.assert_called_once_with(provider_mock, doc, doc.data)
 
 
-@patch("music_assistant.providers.tidal.media.parse_track_v2")
-async def test_get_track(
-    mock_parse_track: Mock, media_manager: TidalMediaManager, provider_mock: Mock
-) -> None:
-    """Test get_track fetches the official track and applies unofficial lyrics."""
-    doc = Mock()
-    provider_mock.api.get_jsonapi.return_value = doc
-    track = Mock(item_id="1")
-    track.metadata = Mock()
-    mock_parse_track.return_value = track
-    provider_mock.api.get.return_value = {"lyrics": "Test Lyrics", "subtitles": "Synced"}
+async def test_get_track(media_manager: TidalMediaManager, provider_mock: Mock) -> None:
+    """Test get_track fetches the track and its lyrics from the official API only."""
+    provider_mock.api.get_jsonapi.return_value = _load_doc("track.json")
 
-    result = await media_manager.get_track("1")
+    track = await media_manager.get_track("58756128")
 
-    assert result.item_id == "1"
-    provider_mock.api.get_jsonapi.assert_called_with(
-        "tracks/1", include=["artists", "albums", "albums.coverArt", "genres", "credits"]
+    assert track.item_id == "58756128"
+    provider_mock.api.get_jsonapi.assert_called_once_with(
+        "tracks/58756128",
+        include=["artists", "albums", "albums.coverArt", "genres", "credits", "lyrics"],
     )
-    provider_mock.api.get.assert_called_with("tracks/1/lyrics")
-    assert track.metadata.lyrics == "Test Lyrics"
-    assert track.metadata.lrc_lyrics == "Synced"
+    provider_mock.api.get.assert_not_called()
 
 
-@patch("music_assistant.providers.tidal.media.parse_track_v2")
-async def test_get_track_tolerates_lyrics_failure(
-    mock_parse_track: Mock, media_manager: TidalMediaManager, provider_mock: Mock
+@pytest.mark.parametrize(
+    ("attributes", "expected_lyrics", "expected_lrc_lyrics"),
+    [
+        (
+            {"text": "Plain", "lrcText": "[00:01.00]Synced", "technicalStatus": "OK"},
+            "Plain",
+            "[00:01.00]Synced",
+        ),
+        ({"text": "Plain", "lrcText": "[00:01.00]Synced"}, "Plain", "[00:01.00]Synced"),
+        ({"text": "Plain", "technicalStatus": "OK"}, "Plain", None),
+        ({"lrcText": "[00:01.00]Synced", "technicalStatus": "OK"}, None, "[00:01.00]Synced"),
+        (
+            {"text": "Plain", "lrcText": "[00:01.00]Synced", "technicalStatus": "ERROR"},
+            None,
+            None,
+        ),
+        (None, None, None),
+    ],
+    ids=["ok", "no_status", "text_only", "lrc_only", "not_ok", "null_attributes"],
+)
+async def test_get_track_lyrics(
+    media_manager: TidalMediaManager,
+    provider_mock: Mock,
+    attributes: dict[str, Any] | None,
+    expected_lyrics: str | None,
+    expected_lrc_lyrics: str | None,
 ) -> None:
-    """Test get_track still returns the track when the lyrics lookup fails."""
-    doc = Mock()
-    provider_mock.api.get_jsonapi.return_value = doc
-    track = Mock(item_id="1")
-    mock_parse_track.return_value = track
-    provider_mock.api.get.side_effect = RetriesExhausted("lyrics lookup failed")
+    """Test get_track applies the lyrics resource included with the track."""
+    raw = _load_raw("track.json")
+    raw["data"]["relationships"]["lyrics"] = {"data": [{"id": "1", "type": "lyrics"}]}
+    raw["included"].append({"id": "1", "type": "lyrics", "attributes": attributes})
+    provider_mock.api.get_jsonapi.return_value = JsonApiDocument(raw)
 
-    result = await media_manager.get_track("1")
+    track = await media_manager.get_track("58756128")
 
-    assert result.item_id == "1"
-    mock_parse_track.assert_called_once_with(provider_mock, doc, doc.data)
+    assert track.metadata.lyrics == expected_lyrics
+    assert track.metadata.lrc_lyrics == expected_lrc_lyrics
+
+
+@pytest.mark.parametrize(
+    "relationship",
+    [None, {"data": []}, {"data": [{"id": "1", "type": "lyrics"}]}],
+    ids=["no_relationship", "empty_linkage", "not_included"],
+)
+async def test_get_track_without_lyrics(
+    media_manager: TidalMediaManager,
+    provider_mock: Mock,
+    relationship: dict[str, Any] | None,
+) -> None:
+    """Test get_track returns a track without lyrics when none are available."""
+    raw = _load_raw("track.json")
+    if relationship is not None:
+        raw["data"]["relationships"]["lyrics"] = relationship
+    provider_mock.api.get_jsonapi.return_value = JsonApiDocument(raw)
+
+    track = await media_manager.get_track("58756128")
+
+    assert track.metadata.lyrics is None
+    assert track.metadata.lrc_lyrics is None
 
 
 async def test_get_track_id_by_isrc(media_manager: TidalMediaManager, provider_mock: Mock) -> None:

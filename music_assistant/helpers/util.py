@@ -24,6 +24,7 @@ import urllib.request
 import weakref
 from collections.abc import (
     AsyncGenerator,
+    AsyncIterable,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -34,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
-from ipaddress import IPv4Address, IPv6Address, ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_interface
 from itertools import islice
 from pathlib import Path
 from types import ModuleType, TracebackType
@@ -78,14 +79,10 @@ MAC_LOOKUP_TIMEOUT = 3.0
 _PENDING_MAC_LOOKUPS: dict[str, asyncio.Future[str | None]] = {}
 
 
-async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
-    """
-    Log a deprecation warning if the CPU lacks x86-64-v2 support.
-
-    :param logger: Logger instance to write the warning to.
-    """
+async def cpu_lacks_x86_64_v2() -> bool:
+    """Return True when this is an x86_64 CPU that is known to lack x86-64-v2 support."""
     if platform.machine() not in ("x86_64", "AMD64"):
-        return
+        return False
 
     def _check() -> bool | None:
         try:
@@ -108,32 +105,40 @@ async def warn_if_missing_x86_64_v2(logger: logging.Logger) -> None:
         has_sse3 = bool({"sse3", "pni"} & flags)
         return required.issubset(flags) and has_sse3
 
-    if await asyncio.to_thread(_check) is False:
-        logger.warning(
-            "\n\n"
-            "########################################################"
-            "########################\n"
-            "###               CPU DEPRECATION WARNING"
-            "                                    ###\n"
-            "########################################################"
-            "########################\n"
-            "\n"
-            "Your CPU does not support the x86-64-v2 instruction "
-            "set, which will be\n"
-            "required starting with Music Assistant 2.9.\n"
-            "\n"
-            "If you are running in a virtual machine (e.g. Proxmox),"
-            " change the CPU type\n"
-            "to 'host' or select a more modern CPU type preset "
-            "(e.g. x86-64-v2 or newer).\n"
-            "\n"
-            "If your physical CPU predates 2009, you will likely "
-            "need to upgrade\n"
-            "your hardware before updating Music Assistant to 2.9.\n"
-            "\n"
-            "########################################################"
-            "########################\n"
-        )
+    return await asyncio.to_thread(_check) is False
+
+
+def log_cpu_deprecation_warning(logger: logging.Logger) -> None:
+    """
+    Log a deprecation warning that the CPU lacks x86-64-v2 support.
+
+    :param logger: Logger instance to write the warning to.
+    """
+    logger.warning(
+        "\n\n"
+        "########################################################"
+        "########################\n"
+        "###               CPU DEPRECATION WARNING"
+        "                                    ###\n"
+        "########################################################"
+        "########################\n"
+        "\n"
+        "Your CPU does not support the x86-64-v2 instruction "
+        "set, which will be\n"
+        "required starting with Music Assistant 2.12.\n"
+        "\n"
+        "If you are running in a virtual machine (e.g. Proxmox),"
+        " change the CPU type\n"
+        "to 'host' or select a more modern CPU type preset "
+        "(e.g. x86-64-v2 or newer).\n"
+        "\n"
+        "If your physical CPU predates 2009, you will likely "
+        "need to upgrade\n"
+        "your hardware before updating Music Assistant to 2.12.\n"
+        "\n"
+        "########################################################"
+        "########################\n"
+    )
 
 
 def get_total_system_memory() -> float:
@@ -457,7 +462,7 @@ async def verify_cpu_supports_ml_inference() -> None:
         the required instructions.
     """
     if platform.machine().lower() not in ("x86_64", "amd64", "i386", "i686", "x86"):
-        # non-x86 (ARM) machines run quantized inference via QNNPACK instead of FBGEMM
+        # AVX2 and x86 VM CPU-passthrough faults apply only to x86 hosts
         return
     from music_assistant.helpers import _ml_inference_probe  # noqa: PLC0415
 
@@ -527,7 +532,10 @@ keyword_pattern = re.compile("title=|artist=")
 title_pattern = re.compile(r"title=\"(?P<title>.*?)\"")
 artist_pattern = re.compile(r"artist=\"(?P<artist>.*?)\"")
 dot_com_pattern = re.compile(r"(?P<netloc>\(?\w+\.(?:\w+\.)?(\w{2,3})\)?)")
-ad_pattern = re.compile(r"((ad|advertisement)_)|^AD\s\d+$|ADBREAK", flags=re.IGNORECASE)
+# 'text="Spot Block' is the iHeartRadio cart of an ad break
+ad_pattern = re.compile(
+    r'((ad|advertisement)_)|^AD\s\d+$|ADBREAK|text="Spot Block', flags=re.IGNORECASE
+)
 title_artist_order_pattern = re.compile(r"(?P<title>.+)\sBy:\s(?P<artist>.+)", flags=re.IGNORECASE)
 # German format used by some stations: "Track" von Artist
 german_von_pattern = re.compile(r'^"(?P<title>[^"]+)"\s+von\s+(?P<artist>.+)$', flags=re.IGNORECASE)
@@ -538,6 +546,8 @@ english_by_pattern = re.compile(
     r'^"(?P<title>[^"]+)"\s+by\s+(?P<artist>.+?)(?:\s+from\s+"(?P<album>[^"]*)")?$',
     flags=re.IGNORECASE,
 )
+# iHeartRadio ICY cart: Artist - text="Track" song_spot="M" MediaBaseId="..." ...
+iheart_cart_pattern = re.compile(r'^(?P<artist>.+?)\s+-\s+text="(?P<title>.*?)"\s+song_spot=')
 multi_space_pattern = re.compile(r"\s{2,}")
 end_junk_pattern = re.compile(r"(.+?)(\s\W+)$")
 
@@ -796,7 +806,7 @@ def parse_title_and_version(
     for extract_parts in (
         lambda t: _balanced_bracket_groups(t, "(", ")"),
         lambda t: _balanced_bracket_groups(t, "[", "]"),
-        lambda t: re.findall(r" - .*", t),
+        _hyphen_suffix_outside_brackets,
     ):
         for title_part in extract_parts(title):
             # skip parts already consumed by an earlier removal in this pass
@@ -859,6 +869,19 @@ def _balanced_bracket_groups(text: str, open_char: str, close_char: str) -> list
     return groups
 
 
+def _hyphen_suffix_outside_brackets(text: str) -> list[str]:
+    """Return the part of the text from its first " - " outside brackets, if any."""
+    depth = 0
+    for idx, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]" and depth > 0:
+            depth -= 1
+        elif depth == 0 and text.startswith(" - ", idx):
+            return [text[idx:]]
+    return []
+
+
 def _strip_outer_markers(part: str) -> str:
     """
     Strip the outer brackets or leading hyphen from a parsed title part.
@@ -889,6 +912,9 @@ _DISC_DIR_RE = re.compile(r"^(?:disc|disk|cd|dvd|vol(?:ume)?)[\s._-]*\d+\b", re.
 _DISC_MARKER_RE = re.compile(
     r"(?<![a-z])(?:(?:disc|disk|vol(?:ume)?)(?![a-z])|(?:cd|dvd)[\s._-]*\d)", re.IGNORECASE
 )
+# a volume is left out, as "Vol. 2" in a longer name mostly belongs to the album title
+_NUMBERED_DISC_RE = re.compile(r"(?<![a-z])(?:disc|disk|cd|dvd)[\s._-]*\d", re.IGNORECASE)
+_DISC_FOLDER_RE = re.compile(r"^(?:disc|disk|cd|dvd)[\s._-]*(\d+)\b", re.IGNORECASE)
 
 
 def is_disc_dir(name: str) -> bool:
@@ -899,6 +925,23 @@ def is_disc_dir(name: str) -> bool:
 def has_disc_marker(name: str) -> bool:
     """Return True when a folder name mentions a disc anywhere (e.g. ``Album CD1``, ``Bonus Disc``)."""
     return bool(_DISC_MARKER_RE.search(name))
+
+
+def has_numbered_disc(name: str) -> bool:
+    """Return True when a folder name numbers a CD, disc or DVD (e.g. ``CD1``, ``Album Disc 2``)."""
+    return bool(_NUMBERED_DISC_RE.search(name))
+
+
+def disc_folder_number(name: str) -> int | None:
+    """
+    Return the disc number of a folder name that starts with a numbered CD, disc or DVD.
+
+    ``CD1``, ``Disc 2``, ``CD 02`` and ``Disc 1 - Title`` give a number; a volume (``Vol. 2``)
+    or a disc elsewhere in the name (``Album CD1``) gives None.
+
+    :param name: The name of the folder.
+    """
+    return int(match.group(1)) if (match := _DISC_FOLDER_RE.match(name.strip())) else None
 
 
 def strip_ads(line: str) -> str:
@@ -959,14 +1002,21 @@ def parse_station_stream_title(line: str) -> tuple[str, str, str | None] | None:
     Parse stream titles that name the track in a known station format.
 
     Recognises '"Track" by Artist from "Album"' (album optional), the German
-    '"Track" von Artist' and the "Artist~Track~Album~Year~..." fields of the Italian
-    RadioMediaset stations.
+    '"Track" von Artist', the "Artist~Track~Album~Year~..." fields of the Italian
+    RadioMediaset stations and the 'Artist - text="Track" song_spot=...' cart of
+    iHeartRadio stations.
 
     :param line: Raw (uncleaned) stream title.
     :returns: Tuple of (title, artist, album), or None when the line is not in one of
         these formats. ``album`` is None when the station omits it.
     """
     stripped = line.strip()
+    if match := iheart_cart_pattern.match(stripped):
+        # the fields are already clean, and stripping a dotcom would cut a "97.1WASH" ID
+        title = match.group("title").strip()
+        artist = match.group("artist").strip()
+        if title and artist:
+            return title, artist, None
     if match := english_by_pattern.match(stripped):
         title = multi_strip(match.group("title"))
         artist = multi_strip(match.group("artist")).strip('"')
@@ -1328,6 +1378,16 @@ async def get_source_ip_for_target(target_ip: str) -> str:
     return await asyncio.to_thread(_get_source_ip, target_ip)
 
 
+async def is_on_local_subnet(local_ip: str, target_ip: str) -> bool:
+    """
+    Return whether ``target_ip`` lies in the subnet of the local interface address ``local_ip``.
+
+    :param local_ip: An address of this host.
+    :param target_ip: IP address of the device to check.
+    """
+    return await asyncio.to_thread(_is_on_local_subnet, local_ip, target_ip)
+
+
 async def get_ip_pton(ip_string: str) -> bytes:
     """Return socket pton for a local ip."""
     try:
@@ -1682,16 +1742,32 @@ def get_primary_ip_address_from_zeroconf(
     :param discovery_info: The zeroconf service info to extract the address from.
     :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
     """
+    addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+    return addresses[0] if addresses else None
+
+
+def get_ip_addresses_from_zeroconf(
+    discovery_info: AsyncServiceInfo,
+    prefer_ipv6: bool = False,
+) -> list[str]:
+    """
+    Get the usable IP addresses from zeroconf discovery info, the preferred one first.
+
+    Loopback, link-local and unspecified addresses are left out.
+
+    :param discovery_info: The zeroconf service info to extract the addresses from.
+    :param prefer_ipv6: If True, prefer IPv6 addresses over IPv4.
+    """
     if prefer_ipv6:
         order = [IPVersion.V6Only, IPVersion.V4Only]
     else:
         order = [IPVersion.V4Only, IPVersion.V6Only]
-    for version in order:
-        for addr in discovery_info.ip_addresses_by_version(version):
-            if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-                continue
-            return str(addr)
-    return None
+    return [
+        str(addr)
+        for version in order
+        for addr in discovery_info.ip_addresses_by_version(version)
+        if not (addr.is_loopback or addr.is_link_local or addr.is_unspecified)
+    ]
 
 
 def get_port_from_zeroconf(discovery_info: AsyncServiceInfo) -> int | None:
@@ -1780,6 +1856,19 @@ async def close_async_generator(agen: AsyncGenerator[Any]) -> None:
     with suppress(asyncio.CancelledError, StopAsyncIteration):
         await task
     await agen.aclose()
+
+
+async def collect_cooperatively[T](items: AsyncIterable[T]) -> list[T]:
+    """
+    Return all items of an async iterable, letting other tasks run between items.
+
+    :param items: The async iterable to read to its end, such as a provider's listing.
+    """
+    collected: list[T] = []
+    async for item in items:
+        collected.append(item)
+        await asyncio.sleep(0)  # yield to eventloop
+    return collected
 
 
 async def detect_charset(data: bytes, fallback: str = "utf-8", preferred: str | None = None) -> str:
@@ -2405,6 +2494,21 @@ def _on_mac_lookup_done(ip_address: str, lookup: asyncio.Future[str | None]) -> 
     _PENDING_MAC_LOOKUPS.pop(ip_address, None)
     if not lookup.cancelled():
         lookup.exception()
+
+
+def _is_on_local_subnet(local_ip: str, target_ip: str) -> bool:
+    """Return whether the target lies in the subnet of a local interface address (blocking)."""
+    try:
+        target = ip_address(target_ip)
+    except ValueError:
+        return False
+    for adapter in ifaddr.get_adapters():
+        for ip in adapter.ips:
+            # ifaddr returns IPv6 addresses as (address, flowinfo, scope_id) tuples
+            ip_str = ip.ip[0] if isinstance(ip.ip, tuple) else ip.ip
+            if ip_str == local_ip:
+                return target in ip_interface(f"{ip_str}/{ip.network_prefix}").network
+    return False
 
 
 def _get_source_ip(target_ip: str) -> str:

@@ -16,6 +16,10 @@ If the PR references an issue, read it before reviewing the diff. Then judge two
 
 Check whether `music_assistant/helpers/` already covers what new code does; providers are expected to use the shared helpers rather than reimplement. A music provider parsing PLS itself instead of calling `parse_pls` from `music_assistant.helpers.playlists` is a `[PROBLEM]`.
 
+## Event loop
+
+A loop over a listing that can grow large (podcast episodes, a library, a long playlist) with no suspending `await` in its body is a `[PROBLEM]`, whether it builds the items in an async generator or reads all items of one. An `await` that returns without suspending, such as a cache hit, does not count. The fix is `await asyncio.sleep(0)` per item, or `collect_cooperatively` from `music_assistant/helpers/util.py` to read a whole listing. The event loop section in `AGENTS.md` has the rule.
+
 ## README files
 
 Controllers and several providers keep their architecture in a `README.md` next to the code. When a change touches such a folder, read its README: one that the change makes wrong or incomplete is a `[PROBLEM]`, and so is a new controller without one.

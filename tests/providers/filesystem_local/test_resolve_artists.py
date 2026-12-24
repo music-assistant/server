@@ -31,14 +31,14 @@ def _create_provider(mb_provider: object | None = None) -> LocalFileSystemProvid
     """
     Create a bare LocalFileSystemProvider with a mocked MusicBrainz lookup.
 
-    :param mb_provider: Object returned by ``mass.get_provider("musicbrainz")``;
+    :param mb_provider: Object returned by ``mass.metadata.musicbrainz``;
         ``None`` simulates the provider not being loaded.
     """
     with patch.object(LocalFileSystemProvider, "__init__", lambda *_a, **_kw: None):
         provider = LocalFileSystemProvider.__new__(LocalFileSystemProvider)
 
     provider.mass = MagicMock()
-    provider.mass.get_provider = MagicMock(return_value=mb_provider)
+    provider.mass.metadata.musicbrainz = mb_provider
     provider.logger = MagicMock()
     return provider
 
@@ -56,7 +56,8 @@ class TestResolveArtistsWithMbids:
     @pytest.mark.asyncio
     async def test_counts_match_uses_tags_without_lookup(self) -> None:
         """When name and MBID counts agree, tag data is used and MB is not queried."""
-        provider = _create_provider()
+        mb_provider = _make_mb_provider([])
+        provider = _create_provider(mb_provider)
         result = await provider._resolve_artists_with_mbids(
             parsed_names=("Artist A", "Artist B"),
             mbids=("mbid-a", "mbid-b"),
@@ -67,12 +68,13 @@ class TestResolveArtistsWithMbids:
             ("Artist A", "mbid-a", "A, Artist"),
             ("Artist B", "mbid-b", "B, Artist"),
         ]
-        provider.mass.get_provider.assert_not_called()  # type: ignore[attr-defined]
+        mb_provider.resolve_artists_from_mbids.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_mbids_uses_tags_without_lookup(self) -> None:
         """With no MBIDs at all, tag-parsed names are returned with None MBIDs."""
-        provider = _create_provider()
+        mb_provider = _make_mb_provider([])
+        provider = _create_provider(mb_provider)
         result = await provider._resolve_artists_with_mbids(
             parsed_names=("Artist A", "Artist B"),
             mbids=(),
@@ -83,7 +85,7 @@ class TestResolveArtistsWithMbids:
             ("Artist A", None, "A, Artist"),
             ("Artist B", None, "B, Artist"),
         ]
-        provider.mass.get_provider.assert_not_called()  # type: ignore[attr-defined]
+        mb_provider.resolve_artists_from_mbids.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_short_sort_names_pad_with_none(self) -> None:

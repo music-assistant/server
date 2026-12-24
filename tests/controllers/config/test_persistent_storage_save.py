@@ -26,6 +26,12 @@ from music_assistant_models.enums import PlayerType
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
+    CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_PLAYERS,
@@ -41,7 +47,13 @@ RECOVERED = {
     CONF_PLAYER_SPLIT_TREE: True,
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED: True,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: True,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED: True,
     CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: True,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: True,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: True,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: True,
+    CONF_DSP_GAINS_MIGRATED: True,
+    CONF_DSP_LIMITER_MIGRATED: True,
 }
 
 
@@ -185,3 +197,17 @@ async def test_player_config_summary_read_does_not_rewrite_settings(
     assert controller._data[CONF_PLAYERS][player_id] == raw_config
     saved = json.loads(Path(controller.filename).read_text())
     assert saved[CONF_PLAYERS][player_id] == raw_config
+
+
+async def test_a_new_install_never_runs_the_dsp_migrations(tmp_path: Path) -> None:
+    """A new install adds no second Gain filter and no Safety Limiter to the configs it saved."""
+    controller = _make_controller(tmp_path)
+    await controller._load()
+    gain_first = {"enabled": False, "filters": [{"type": "gain", "enabled": True, "gain": 0.0}]}
+    controller._data["player_dsp"] = {"player-1": gain_first}
+    await controller.async_save()
+
+    restarted = _make_controller(tmp_path)
+    await restarted._load()
+
+    assert restarted._data["player_dsp"] == {"player-1": gain_first}

@@ -60,6 +60,8 @@ if TYPE_CHECKING:
 INGRESS_IP = "172.30.32.1"
 INTERNAL_HA_URL = "http://192.168.1.5:8123"
 EXTERNAL_HA_URL = "https://ha.example.com"
+BASE_MA_URL = "http://192.168.1.10:8095"
+EXTERNAL_MA_URL = "https://music.example.com"
 
 
 @pytest.fixture
@@ -347,16 +349,15 @@ async def test_ingress_links_a_username_match_keeping_its_role(
     "headers",
     [
         {},
-        {"X-Remote-User-ID": "ha_alice"},
         {"X-Remote-User-Name": "Alice"},
     ],
-    ids=["no_headers", "no_username", "no_user_id"],
+    ids=["no_headers", "no_user_id"],
 )
-async def test_ingress_without_both_user_headers_authenticates_no_user(
+async def test_ingress_without_a_user_id_header_authenticates_no_user(
     auth_manager: AuthenticationManager, headers: dict[str, str]
 ) -> None:
     """
-    An Ingress request missing either user header authenticates nobody.
+    An Ingress request without the user id header authenticates nobody.
 
     :param headers: The incomplete set of ingress headers on the request.
     """
@@ -364,6 +365,87 @@ async def test_ingress_without_both_user_headers_authenticates_no_user(
         user = await get_authenticated_user(request)
 
     assert user is None
+
+
+async def test_ingress_creates_a_user_for_a_home_assistant_account_without_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    An HA account without a username (such as an OpenID Connect one) gets a user of its own.
+
+    The Supervisor sends no username header for it, and Home Assistant confirms the user id.
+    """
+    mass = auth_manager.mass
+    hass_provider = _ready_hass_provider(
+        mass, "ha_oidc", admin=False, details=(None, "Jonas", None)
+    )
+    headers = {"X-Remote-User-ID": "ha_oidc", "X-Remote-User-Display-Name": "Jonas"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is not None
+    assert user.username == "ha_oidc"
+    assert user.display_name == "Jonas"
+    assert user.role == UserRole.USER
+    linked = await auth_manager.get_user_by_provider_link(
+        AuthProviderType.HOME_ASSISTANT, "ha_oidc"
+    )
+    assert linked is not None
+    assert linked.user_id == user.user_id
+
+
+async def test_ingress_signs_in_the_linked_user_of_an_account_without_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A linked HA account without a username signs in as its linked user."""
+    mass = auth_manager.mass
+    created = await _create_user(auth_manager, "jonas", ha_user_id="ha_oidc")
+    hass_provider = _ready_hass_provider(
+        mass, "ha_oidc", admin=False, details=(None, "Jonas", None)
+    )
+    headers = {"X-Remote-User-ID": "ha_oidc"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is not None
+    assert user.user_id == created.user_id
+
+
+async def test_ingress_never_links_an_account_without_username_by_name(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An HA account without a username is refused when a user already holds its fallback name."""
+    mass = auth_manager.mass
+    await auth_manager.create_user(username="ha_oidc", role=UserRole.ADMIN)
+    user_count = len(await auth_manager.list_users())
+    hass_provider = _ready_hass_provider(mass, "ha_oidc", admin=True)
+    headers = {"X-Remote-User-ID": "ha_oidc"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is None
+    assert await _get_ha_link(auth_manager, "ha_oidc") is None
+    assert len(await auth_manager.list_users()) == user_count
+
+
+async def test_ingress_refuses_an_account_without_username_unknown_to_home_assistant(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A user id without username that Home Assistant does not list signs in nobody."""
+    mass = auth_manager.mass
+    user_count = len(await auth_manager.list_users())
+    hass_provider = _ready_hass_provider(mass, "ha_someone_else", admin=False)
+    headers = {"X-Remote-User-ID": "ha_unknown"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is None
+    assert await _get_ha_link(auth_manager, "ha_unknown") is None
+    assert len(await auth_manager.list_users()) == user_count
 
 
 async def test_a_non_ingress_request_ignores_the_ingress_headers(
@@ -981,6 +1063,75 @@ async def test_ha_login_for_the_remote_app_needs_a_public_home_assistant_url(
     assert query["code_challenge_method"] == ["S256"]
 
 
+@pytest.mark.parametrize(
+    ("callback_base", "network_urls", "expected_ha_url"),
+    [
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL},
+            EXTERNAL_HA_URL,
+        ),
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "cloud": "https://cloud.example.com"},
+            "https://cloud.example.com",
+        ),
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "external": "https://ha.lan"},
+            "http://ha.local:8123",
+        ),
+        (EXTERNAL_MA_URL, None, "http://ha.local:8123"),
+        (
+            BASE_MA_URL,
+            {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL},
+            "http://ha.local:8123",
+        ),
+    ],
+    ids=[
+        "external_url",
+        "cloud_url",
+        "no_public_ha_url",
+        "home_assistant_unreachable",
+        "base_url_callback",
+    ],
+)
+async def test_ha_login_returning_to_the_external_url_opens_a_public_home_assistant_url(
+    auth_manager: AuthenticationManager,
+    callback_base: str,
+    network_urls: dict[str, str | None] | None,
+    expected_ha_url: str,
+) -> None:
+    """
+    A HA login that returns to the External URL opens Home Assistant on a public URL, if any.
+
+    Without one, and for a login that returns to the base URL, the browser opens the URL the
+    hass provider is configured with.
+
+    :param callback_base: The URL of this server the sign-in returns to.
+    :param network_urls: What Home Assistant reports as its URLs, None when not connected.
+    :param expected_ha_url: The Home Assistant URL the browser is sent to.
+    """
+    mass = auth_manager.mass
+    provider = _oauth_provider(mass)
+    redirect_uri = f"{callback_base}/auth/callback?provider_id=homeassistant"
+    pending = auth_manager.pending_logins.start(
+        "homeassistant", AuthTransport.DIRECT, redirect_uri, idp_code_verifier="ha_verifier"
+    )
+
+    with (
+        _webserver_urls(BASE_MA_URL, EXTERNAL_MA_URL),
+        patch.object(mass, "get_provider", return_value=_connected_hass_provider(network_urls)),
+    ):
+        auth_url = await provider.build_authorization_url(pending)
+
+    assert auth_url is not None
+    assert auth_url.startswith(f"{expected_ha_url}/auth/authorize?")
+    query = parse_qs(urlparse(auth_url).query)
+    assert query["client_id"] == [callback_base]
+    assert query["redirect_uri"] == [redirect_uri]
+
+
 async def test_ha_network_urls_are_reused_between_sign_in_listings(
     auth_manager: AuthenticationManager,
 ) -> None:
@@ -1161,6 +1312,138 @@ async def test_a_refused_ha_login_start_returns_429(auth_manager: Authentication
         response = await webserver._handle_auth_authorize(request)
 
     assert response.status == 429
+
+
+async def _link_by_username(
+    auth_manager: AuthenticationManager, ha_user_id: str, username: str, *, ha_admin: bool
+) -> User | None:
+    """
+    Sign in the given Home Assistant user through get_or_create_ha_user.
+
+    :param auth_manager: The authentication manager the user signs in with.
+    :param ha_user_id: The Home Assistant user id signing in.
+    :param username: The Home Assistant username.
+    :param ha_admin: Whether Home Assistant reports the user as an admin.
+    """
+    mass = auth_manager.mass
+    hass_provider = _ready_hass_provider(mass, ha_user_id, admin=ha_admin)
+    with patch.object(mass, "get_provider", return_value=hass_provider):
+        return await auth_providers.get_or_create_ha_user(
+            mass, ha_user_id, username, None, None, allow_create=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("ha_admin", "ma_role", "allowed"),
+    [
+        (False, UserRole.ADMIN, False),
+        (True, UserRole.ADMIN, True),
+        (False, UserRole.USER, True),
+    ],
+    ids=["non_admin_to_admin", "admin_to_admin", "non_admin_to_user"],
+)
+async def test_ha_username_link_needs_ha_admin_for_an_admin_account(
+    auth_manager: AuthenticationManager, ha_admin: bool, ma_role: UserRole, allowed: bool
+) -> None:
+    """
+    Only a Home Assistant admin is linked by username to an admin account.
+
+    :param ha_admin: Whether Home Assistant reports the user as an admin.
+    :param ma_role: The role of the account with the same username.
+    :param allowed: Whether the link is expected to be made.
+    """
+    existing = await auth_manager.create_user(username="alice", role=ma_role)
+
+    if allowed:
+        user = await _link_by_username(auth_manager, "ha_alice", "Alice", ha_admin=ha_admin)
+        assert user is not None
+        assert user.user_id == existing.user_id
+        assert user.role == ma_role
+    else:
+        with pytest.raises(auth_providers.HomeAssistantLinkRefused):
+            await _link_by_username(auth_manager, "ha_alice", "Alice", ha_admin=ha_admin)
+    assert (await _get_ha_link(auth_manager, "ha_alice") is not None) is allowed
+    assert len(await auth_manager.database.get_rows("users")) == 1
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["system_user", "reserved_name_only"])
+async def test_ha_username_link_refuses_the_system_account(
+    auth_manager: AuthenticationManager, exists: bool
+) -> None:
+    """
+    A Home Assistant user named like the system account is neither linked nor created.
+
+    :param exists: Whether the Home Assistant system user exists already.
+    """
+    if exists:
+        await auth_manager.get_homeassistant_system_user()
+
+    with pytest.raises(auth_providers.HomeAssistantLinkRefused) as err:
+        await _link_by_username(auth_manager, "ha_sys", HOMEASSISTANT_SYSTEM_USER, ha_admin=True)
+
+    assert err.value.translation_key == "home_assistant_link_refused"
+
+    assert await _get_ha_link(auth_manager, "ha_sys") is None
+    assert len(await auth_manager.database.get_rows("users")) == int(exists)
+
+
+async def test_ha_username_link_refuses_an_account_linked_to_another_ha_user(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An account already linked to one Home Assistant user is not linked to another."""
+    await _create_user(auth_manager, "alice", ha_user_id="ha_alice")
+
+    with pytest.raises(auth_providers.HomeAssistantLinkRefused):
+        await _link_by_username(auth_manager, "ha_other", "alice", ha_admin=True)
+
+    assert await _get_ha_link(auth_manager, "ha_other") is None
+
+
+async def test_ha_username_link_leaves_an_already_linked_admin_signing_in(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An admin already linked to a non-admin Home Assistant user signs in as before."""
+    existing = await auth_manager.create_user(username="alice", role=UserRole.ADMIN)
+    await auth_manager.link_user_to_provider(existing, AuthProviderType.HOME_ASSISTANT, "ha_alice")
+
+    user = await _link_by_username(auth_manager, "ha_alice", "renamed", ha_admin=False)
+
+    assert user is not None
+    assert user.user_id == existing.user_id
+    assert user.role == UserRole.ADMIN
+
+
+async def test_ha_username_link_returns_a_disabled_match_unlinked(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A disabled account matched by username is returned for the caller to refuse."""
+    existing = await _create_user(auth_manager, "alice", disabled=True)
+
+    user = await _link_by_username(auth_manager, "ha_alice", "alice", ha_admin=False)
+
+    assert user is not None
+    assert user.user_id == existing.user_id
+    assert not user.enabled
+    assert await _get_ha_link(auth_manager, "ha_alice") is None
+
+
+async def test_ingress_refuses_a_non_admin_matching_an_admin_account(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An Ingress sign-in of a non-admin named like an admin account authenticates nobody."""
+    mass = auth_manager.mass
+    await auth_manager.create_user(username="alice", role=UserRole.ADMIN)
+    hass_provider = _ready_hass_provider(
+        mass, "ha_alice", admin=False, details=("alice", None, None)
+    )
+    headers = {"X-Remote-User-ID": "ha_alice", "X-Remote-User-Name": "alice"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is None
+    assert await _get_ha_link(auth_manager, "ha_alice") is None
+    assert len(await auth_manager.database.get_rows("users")) == 1
 
 
 def _connected_hass_provider(network_urls: dict[str, str | None] | None) -> MagicMock:

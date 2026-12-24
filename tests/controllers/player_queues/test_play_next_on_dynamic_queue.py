@@ -6,11 +6,11 @@ instance wired to a real ``ManagedPool``, mirroring ``test_user_initiated_plays`
 ``test_enqueue_options``. On a dynamic queue, a NEXT of a finite item must be carved out of the
 pool: its tracks are inserted literally after the buffered index, as a block in their own order,
 instead of the item being folded into the pool as a source (which would place its tracks at random
-positions and subject them to the pool's recency gate). A control test proves the linear
-(non-dynamic) path already does this correctly for a track. Further tests prove an ADD keeps
-feeding the pool without dropping any upcoming item, that the play-next picks stay in front of
-what is mixed in later, and that the enqueue transitioning a queue to dynamic plays the track
-exactly once.
+positions and subject them to the pool's recency gate). Control tests prove the linear
+(non-dynamic) path does the same, for a single track and for several tracks under shuffle.
+Further tests prove an ADD keeps feeding the pool without dropping any upcoming item, that the
+play-next picks stay in front of what is mixed in later, and that the enqueue transitioning a
+queue to dynamic plays the track exactly once.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from music_assistant.controllers.player_queues.constants import MANAGED_POOL_TAR
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 NOW = 1_000_000
 DAY = 86_400
@@ -95,7 +96,7 @@ def _queue_item(queue_id: str, track: Track) -> QueueItem:
 
 def _controller(snapshot: RecencySnapshot) -> PlayerQueuesController:
     """Build a bare controller wired to drive ``_handle_play_media`` with a real ``ManagedPool``."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.music.recency.snapshot = AsyncMock(return_value=snapshot)
@@ -251,6 +252,27 @@ async def test_play_next_on_linear_queue_inserts_after_current() -> None:
     ids = [item.media_item.item_id for item in items if item.media_item is not None]
     assert ids[0] == "current"
     assert ids[1] == "wish", f"expected 'wish' at index 1: {ids}"
+
+
+async def test_play_next_of_several_tracks_on_a_shuffled_linear_queue_keeps_their_order() -> None:
+    """NEXT of a list of tracks on a shuffled linear queue plays them next, in the given order."""
+    random.seed(4)
+    ctrl = _controller(RecencySnapshot(now=NOW))
+    queue = _linear_playing_queue(ctrl)
+    queue.shuffle_enabled = True
+    tail_ids = _add_tail(ctrl, [_track(f"t{i}", artist=f"Tail{i}") for i in range(5)])
+    # a shuffle of the inserted items would show up as a reversed order
+    ctrl._smart_shuffle.arrange = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda _queue, items, **_kw: list(reversed(items))
+    )
+    wishes = [_track(f"w{i}", artist=f"Wish{i}") for i in range(5)]
+
+    await ctrl._handle_play_media("q1", list(wishes), QueueOption.NEXT)
+
+    queue_data = ctrl._queue_data["q1"]
+    assert _ids(ctrl) == ["current", *(track.item_id for track in wishes), *tail_ids]
+    assert queue_data.play_next_item_ids == {item.queue_item_id for item in queue_data.items[1:6]}
+    assert queue.shuffle_enabled
 
 
 async def test_add_track_on_dynamic_queue_feeds_pool_without_a_rebuild() -> None:
@@ -464,7 +486,13 @@ async def test_transfer_keeps_the_play_next_picks() -> None:
     ctrl._queue_data["target"] = PlayerQueueData(queue=target)
     ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
     ctrl.mass.players.get_player = Mock(  # type: ignore[method-assign]
-        return_value=SimpleNamespace(type=PlayerType.PLAYER, active_group=None, synced_to=None)
+        return_value=SimpleNamespace(
+            type=PlayerType.PLAYER,
+            active_group=None,
+            synced_to=None,
+            active_source=None,
+            fake_paused=False,
+        )
     )
     ctrl.stop = AsyncMock()  # type: ignore[method-assign]
     ctrl.load = AsyncMock()  # type: ignore[method-assign]
@@ -474,7 +502,10 @@ async def test_transfer_keeps_the_play_next_picks() -> None:
     await ctrl.transfer_queue("q1", "target", auto_play=False)
 
     assert picks
-    assert ctrl._queue_data["target"].play_next_item_ids == picks
+    # the player "target" holds the queue "q1" now
+    assert ctrl.queue_id_for("target") == "q1"
+    assert ctrl._queue_data["q1"].play_next_item_ids == picks
+    assert ctrl._queue_data[ctrl.queue_id_for("q1")].play_next_item_ids == set()
 
 
 async def test_play_next_mixed_batch_transition_plays_track_once() -> None:

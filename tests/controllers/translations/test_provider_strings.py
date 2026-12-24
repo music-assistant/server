@@ -41,6 +41,9 @@ async def ctrl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TranslationCo
     _write_json(translations / "de.json", BUILTIN_DE)
     monkeypatch.setattr(translations_module, "TRANSLATIONS_PATH", str(translations))
     monkeypatch.setattr(translations_module, "SOURCE_FILE", str(translations / "en.json"))
+    monkeypatch.setattr(
+        translations_module, "REFERENCES_FILE", str(translations / "references.json")
+    )
     mass = MagicMock()
     mass.config.get_raw_core_config_value.return_value = "GLOBAL"
     controller = TranslationController(mass)
@@ -58,7 +61,7 @@ def provider_path(tmp_path: Path) -> Path:
             "manifest": {"name": "Demo"},
             "settings": {
                 "token": {"label": "Token"},
-                "username": {"label": "[%key:common::settings::username::label%]"},
+                "email": {"label": "[%key:common::settings::username::label%]"},
             },
         },
     )
@@ -105,17 +108,15 @@ async def test_prefix_is_forced(ctrl: TranslationController, tmp_path: Path) -> 
     assert ctrl._source["provider.evil.common.settings.username.label"] == "Hijacked"
 
 
-async def test_reference_falls_back_to_common(
-    ctrl: TranslationController, provider_path: Path
-) -> None:
-    """A reference value is not loaded, so the key resolves to the common text."""
+async def test_reference_is_followed(ctrl: TranslationController, provider_path: Path) -> None:
+    """A key with a reference value resolves to the text it reuses, in every locale."""
     await ctrl.ensure_locale_loaded("nl")
 
     await ctrl.load_provider_strings("demo", str(provider_path))
 
-    assert "provider.demo.settings.username.label" not in ctrl._source
-    assert ctrl.get_translation("provider.demo.settings.username.label") == "Username"
-    assert ctrl.get_translation("provider.demo.settings.username.label", "nl") == "Gebruikersnaam"
+    assert "provider.demo.settings.email.label" not in ctrl._source
+    assert ctrl.get_translation("provider.demo.settings.email.label") == "Username"
+    assert ctrl.get_translation("provider.demo.settings.email.label", "nl") == "Gebruikersnaam"
 
 
 async def test_locale_file_merged_before_and_after_the_locale_loads(
@@ -147,6 +148,8 @@ async def test_unload_removes_everything(ctrl: TranslationController, provider_p
     assert ctrl._source == BUILTIN_EN
     assert ctrl._locales == {"nl": BUILTIN_NL, "de": BUILTIN_DE}
     assert ctrl._provider_strings == {}
+    assert ctrl._references == {}
+    assert ctrl._provider_references == {}
     # a locale loaded after the unload gets no provider texts either
     ctrl._locales.pop("de")
     await ctrl.ensure_locale_loaded("de")
@@ -163,6 +166,7 @@ async def test_load_again_replaces(ctrl: TranslationController, provider_path: P
     await ctrl.load_provider_strings("demo", str(provider_path))
 
     assert ctrl._source == {**BUILTIN_EN, "provider.demo.manifest.name": "Demo 2"}
+    assert ctrl._references == {}
 
 
 @pytest.mark.parametrize("broken", ["strings.json", "translations/nl.json"])
@@ -183,6 +187,7 @@ async def test_broken_file_loads_nothing(
     assert ctrl._source == BUILTIN_EN
     assert ctrl._locales == {"nl": BUILTIN_NL}
     assert ctrl._provider_strings == {}
+    assert ctrl._references == {}
 
 
 async def test_provider_without_texts(ctrl: TranslationController, tmp_path: Path) -> None:

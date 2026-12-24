@@ -38,6 +38,7 @@ def _provider(*, wanted: bool = True) -> tuple[SendspinProvider, MagicMock]:
     provider._pending_unregisters = {}
     provider._client_event_versions = {}
     provider._client_event_task_counts = {}
+    provider._clients_to_add_after_event = set()
     provider._multi_channel_speakers = {}
     provider._await_client_hello = AsyncMock(return_value=True)  # type: ignore[method-assign]
     provider._auto_trust_guest_access = AsyncMock()  # type: ignore[method-assign]
@@ -188,7 +189,6 @@ async def test_a_bridge_output_whose_protocol_is_switched_off_lets_its_device_go
 async def test_a_changed_config_reaches_the_cast_app(attached: bool) -> None:
     """A config change of a Cast bridge client is pushed to its Cast app, not at attach."""
     protocol, tasks = _bridge_client(wanted=True)
-    protocol._reported_static_delay = None
     # subscribed to its client once it is attached
     protocol.unsub_event_cb = MagicMock() if attached else None
     bridge = MagicMock(is_cast_app_active=True)

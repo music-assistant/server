@@ -144,6 +144,7 @@ def _syncing_provider(
     provider._handle_sync_item_failure = Mock()
     provider._check_provider_mappings = Mock(return_value=True)
     mass.music.database.deferred_commit = _commit
+    mass.cache.delete = AsyncMock()
     podcasts = mass.music.podcasts
     podcasts.get_library_item_sync_details = AsyncMock(return_value=sync_details)
     podcasts.episode_count_to_store = PodcastsController.episode_count_to_store
@@ -158,6 +159,7 @@ def _sync_details(total_episodes: int, *instances: str) -> PodcastSyncDetails:
     return PodcastSyncDetails(
         item_id=1,
         date_added=ADDED,
+        images=[],
         provider_mappings={_mapping(instance) for instance in instances},
         genres=set(),
         total_episodes=total_episodes,

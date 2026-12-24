@@ -3,6 +3,8 @@ Music Assistant
 
 **Music Assistant Server**
 
+[![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/music-assistant/server?utm_source=badge)
+
 Music Assistant is a free, opensource Media library manager that connects to your streaming services and a wide range of connected speakers. The server is the beating heart, the core of Music Assistant and must run on an always-on device like a Raspberry Pi, a NAS or an Intel NUC or alike.
 
 **Documentation and support**
@@ -44,6 +46,24 @@ For local development you provide the system dependencies yourself — **Python 
 - `scripts/setup.sh` — create the virtualenv and install dependencies and pre-commit hooks
 - `python -m music_assistant --log-level debug` — run the server locally (listens on http://localhost:8095)
 - `pytest` runs the tests; `pre-commit run --all-files` runs the linters
+
+## Sponsors
+
+<a href="https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=music-assistant">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://codspeed.io/codspeed-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://codspeed.io/codspeed-logo-light.svg">
+    <img alt="CodSpeed logo" src="https://codspeed.io/codspeed-logo-light.svg" width="400">
+  </picture>
+</a>
+
+## Translation management
+
+We use Lokalise to manage the translations of the Music Assistant server.
+
+[<img src="https://github.com/lokalise/i18n-ally/raw/screenshots/lokalise-logo.png?raw=true" alt="Lokalise logo" width="275px">](https://lokalise.com)
+
+To help translate Music Assistant into your language, see https://contributors.music-assistant.io/without-code/translate/.
 
 ---
 

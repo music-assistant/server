@@ -204,7 +204,19 @@ class Audibleprovider(MusicProvider):
 
         media_item is the full media item details of the played/playing track.
         """
-        await self.helper.set_last_position(prov_item_id, position, media_type)
+        lookup_acr = True
+        if media_type == MediaType.AUDIOBOOK:
+            library_instances = {
+                mapping.provider_instance
+                for mapping in media_item.provider_mappings
+                if mapping.provider_domain == self.domain
+                and mapping.item_id == prov_item_id
+                and mapping.in_library
+            }
+            lookup_acr = not library_instances or self.instance_id in library_instances
+        await self.helper.set_last_position(
+            prov_item_id, position, media_type, lookup_acr=lookup_acr
+        )
 
     async def get_resume_position(
         self, item_id: str, media_type: MediaType

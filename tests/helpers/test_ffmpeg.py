@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import struct
 import subprocess
 from array import array
 from collections.abc import AsyncGenerator, Sequence
@@ -12,17 +13,30 @@ from math import sqrt
 from pathlib import Path
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
+from music_assistant_models.dsp import ConvolutionFilter
 from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import MASS_USER_AGENT
-from music_assistant.helpers.audio import create_streaming_wave_header
-from music_assistant.helpers.dsp import ComplexFilter, ComplexFilterInput
+from music_assistant.constants import MASS_USER_AGENT, VERBOSE_LOG_LEVEL
+from music_assistant.helpers import ffmpeg as ffmpeg_helper
+from music_assistant.helpers.audio import (
+    build_concat_filelist,
+    create_streaming_wave_header,
+    decoded_pcm_format,
+)
+from music_assistant.helpers.dsp import (
+    ComplexFilter,
+    ComplexFilterInput,
+    filter_to_ffmpeg_params,
+)
 from music_assistant.helpers.ffmpeg import (
     _INPUT_READ_ARGS,
+    _URL_INPUT_READ_ARGS,
     CACHE_ATTR_FFMPEG_VERSION,
     FFMpeg,
     FFMpegStreamInfo,
@@ -35,11 +49,13 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_args,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stream,
+    mask_ffmpeg_log,
     parse_ffmpeg_duration,
     parse_ffmpeg_stream_info,
     probe_audio_stream,
     seeks_by_byte_offset,
 )
+from music_assistant.helpers.process import AsyncProcess
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
 
@@ -83,7 +99,7 @@ def test_get_ffmpeg_args_downmixes_multichannel_for_single_channel_output() -> N
     args = get_ffmpeg_args(input_format, output_format, ["pan=mono|c0=0.5*FL+0.5*FR"])
 
     filter_graph = args[args.index("-af") + 1]
-    assert filter_graph.index("aformat=channel_layouts=stereo") < filter_graph.index(
+    assert filter_graph.index("aresample=ochl=stereo:rematrix_maxval=1") < filter_graph.index(
         "pan=mono|c0=0.5*FL+0.5*FR"
     )
 
@@ -350,6 +366,205 @@ def test_multichannel_pcm_folds_down_without_stretching(tmp_path: Path) -> None:
     ).stdout
     assert float(duration) == pytest.approx(1.0, abs=0.05)
     assert _rms_db(out) > -40
+
+
+_FOLD_RATE = 48000
+_FORMAT_FOLD = "aformat=channel_layouts=stereo"
+_STEREO_OUTPUTS = {
+    ContentType.PCM_S16LE: 16,
+    ContentType.PCM_S32LE: 32,
+    ContentType.PCM_F32LE: 32,
+}
+
+
+def _tone_pcm(channels: int) -> tuple[list[int], bytes]:
+    """
+    Return the tone of each channel and one second of s16 PCM with that tone per channel.
+
+    Every tone completes a whole number of cycles, so each sits in one bin of the spectrum.
+
+    :param channels: Channel count of the PCM.
+    """
+    freqs = [300 + 100 * channel for channel in range(channels)]
+    t = np.arange(_FOLD_RATE) / _FOLD_RATE
+    tones = np.stack([0.5 * np.sin(2 * np.pi * freq * t) for freq in freqs], axis=1)
+    return freqs, np.rint(tones * 32767).astype("<i2").tobytes()
+
+
+def _decode_stereo(pcm: bytes, content_type: ContentType) -> np.ndarray:
+    """Return PCM of two channels as float frames scaled to full scale."""
+    dtype, full_scale = {
+        ContentType.PCM_S16LE: ("<i2", 2**15),
+        ContentType.PCM_S32LE: ("<i4", 2**31),
+        ContentType.PCM_F32LE: ("<f4", 1),
+    }[content_type]
+    return np.frombuffer(pcm, dtype=dtype).astype(np.float64).reshape(-1, 2) / full_scale
+
+
+def _tone_levels_db(frames: np.ndarray, freqs: Sequence[int], rate: int) -> np.ndarray:
+    """
+    Return the level in dB of each tone on each channel of the frames.
+
+    :param frames: Float frames, one column per channel.
+    :param freqs: The tones to measure.
+    :param rate: Sample rate of the frames.
+    """
+    window = np.hanning(len(frames))
+    spectrum = np.abs(np.fft.rfft(frames * window[:, None], axis=0)) * 2 / window.sum()
+    bins = np.rint(np.asarray(freqs) * len(frames) / rate).astype(int)
+    levels: np.ndarray = 20 * np.log10(np.maximum(spectrum[bins], 1e-12))
+    return levels
+
+
+def _fold_to_stereo(channels: int, content_type: ContentType) -> tuple[list[int], bytes]:
+    """
+    Run multi-channel s16 tones through the command get_ffmpeg_args builds for a stereo output.
+
+    :param channels: Channel count of the source.
+    :param content_type: PCM format of the stereo output.
+    """
+    freqs, source = _tone_pcm(channels)
+    input_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=_FOLD_RATE, bit_depth=16, channels=channels
+    )
+    output_format = AudioFormat(
+        content_type=content_type,
+        sample_rate=_FOLD_RATE,
+        bit_depth=_STEREO_OUTPUTS[content_type],
+        channels=2,
+    )
+    args = get_ffmpeg_args(input_format, output_format, [])
+    return freqs, subprocess.run(args, input=source, capture_output=True, check=True).stdout  # noqa: S603
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_fold_to_stereo_has_one_level_in_every_format(channels: int) -> None:
+    """A 5.1 or 7.1 source folded to stereo comes out at the same level in s16, s32 and f32."""
+    levels = {}
+    for content_type in _STEREO_OUTPUTS:
+        freqs, pcm = _fold_to_stereo(channels, content_type)
+        levels[content_type] = _tone_levels_db(_decode_stereo(pcm, content_type), freqs, _FOLD_RATE)
+    reference = levels[ContentType.PCM_S16LE]
+    # the front left tone reaches the left channel: the fold is not silent
+    assert reference[0, 0] > -20
+    audible = reference > -100
+    for content_type, measured in levels.items():
+        np.testing.assert_allclose(
+            measured[audible],
+            reference[audible],
+            atol=0.01,
+            err_msg=f"{content_type} differs from s16 in dB",
+        )
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+@pytest.mark.parametrize("content_type", [ContentType.PCM_S16LE, ContentType.PCM_S32LE])
+def test_fold_to_stereo_keeps_the_integer_output_of_the_format_fold(
+    monkeypatch: pytest.MonkeyPatch, channels: int, content_type: ContentType
+) -> None:
+    """Into an integer format the fold gives the same bytes as FFmpeg's default stereo fold."""
+    _, folded = _fold_to_stereo(channels, content_type)
+    monkeypatch.setattr(ffmpeg_helper, "_get_channel_conform_filter", lambda *_: _FORMAT_FOLD)
+    _, format_folded = _fold_to_stereo(channels, content_type)
+
+    assert folded == format_folded
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_mono_and_stereo_reach_a_stereo_output_unchanged(channels: int) -> None:
+    """Stereo passes without a channel filter; mono is duplicated at its own level."""
+    _, source = _tone_pcm(channels)
+    input_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=_FOLD_RATE, bit_depth=16, channels=channels
+    )
+    output_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=_FOLD_RATE, bit_depth=16, channels=2
+    )
+    args = get_ffmpeg_args(input_format, output_format, [])
+    output = subprocess.run(args, input=source, capture_output=True, check=True).stdout  # noqa: S603
+
+    if channels == 2:
+        assert "-af" not in args
+        assert output == source
+    else:
+        assert args[args.index("-af") + 1] == "pan=stereo|c0=c0|c1=c0"
+        samples = array("h", source)
+        assert output == bytes(array("h", [sample for sample in samples for _ in range(2)]))
+
+
+def _write_dsf(path: Path, freqs: Sequence[int], blocks: int = 43) -> None:
+    """
+    Write a 5.1 DSF file with a tone per channel; a frequency of 0 leaves a channel silent.
+
+    :param path: File to write.
+    :param freqs: The tone of each channel, in DSF order (FL, FR, C, LFE, BL, BR).
+    :param blocks: Length in blocks of 4096 bytes per channel.
+    """
+    dsd_rate, block_size = 2822400, 4096
+    bits = block_size * 8 * blocks
+    t = np.arange(bits) / dsd_rate
+    channels = []
+    for freq in freqs:
+        signal = 0.5 * np.sin(2 * np.pi * freq * t) if freq else np.zeros(bits)
+        # a first order sigma-delta modulator: a one wherever the running sum of the
+        # signal (as a density from 0 to 1) passes the next integer
+        density = np.floor(np.cumsum((signal + 1) / 2))
+        stream = np.diff(density, prepend=0).astype(np.uint8)
+        channels.append(np.packbits(stream, bitorder="little").reshape(-1, block_size))
+    data = np.stack(channels, axis=1).tobytes()
+    data_chunk = b"data" + struct.pack("<Q", 12 + len(data)) + data
+    # format version 1, DSD raw, channel type 7 (5.1), 1 bit LSB first, no reserved bits
+    fmt_chunk = b"fmt " + struct.pack(
+        "<QIIIIIIQII", 52, 1, 0, 7, len(freqs), dsd_rate, 1, bits, block_size, 0
+    )
+    size = 28 + len(fmt_chunk) + len(data_chunk)
+    path.write_bytes(b"DSD " + struct.pack("<QQQ", 28, size, 0) + fmt_chunk + data_chunk)
+
+
+def test_multichannel_dsd_folds_to_the_integer_level(tmp_path: Path) -> None:
+    """A 5.1 DSD file decoded to the float PCM a buffer holds has the level of a 16-bit fold."""
+    dsf = tmp_path / "surround.dsf"
+    freqs = [1000, 1500, 2000, 0, 2500, 3000]
+    _write_dsf(dsf, freqs)
+    streamdetails = StreamDetails(
+        provider="test",
+        item_id="1",
+        audio_format=AudioFormat(
+            content_type=ContentType.DSF,
+            codec_type=ContentType.DSD_LSBF_PLANAR,
+            sample_rate=352800,
+            bit_depth=8,
+            channels=6,
+        ),
+        path=str(dsf),
+    )
+    buffer_format = decoded_pcm_format(streamdetails)
+    assert buffer_format.content_type == ContentType.PCM_F32LE
+    assert buffer_format.channels == 2
+    integer_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=buffer_format.sample_rate,
+        bit_depth=16,
+        channels=2,
+    )
+    tones = [freq for freq in freqs if freq]
+    levels = []
+    for output_format in (buffer_format, integer_format):
+        args = get_ffmpeg_args(streamdetails.audio_format, output_format, [], input_path=str(dsf))
+        pcm = subprocess.run(args, capture_output=True, check=True).stdout  # noqa: S603
+        frames = _decode_stereo(pcm, output_format.content_type)
+        # leave out the start, where the decoder's filters settle
+        levels.append(_tone_levels_db(frames[len(frames) // 4 :], tones, output_format.sample_rate))
+    buffer_levels, integer_levels = levels
+    audible = integer_levels > -60
+    # every tone reaches a stereo channel: the fold drops no channel
+    assert audible.any(axis=1).all()
+    np.testing.assert_allclose(
+        buffer_levels[audible],
+        integer_levels[audible],
+        atol=0.05,
+        err_msg="the float decode differs from the 16-bit fold in dB",
+    )
 
 
 def _output_args(args: list[str]) -> list[str]:
@@ -819,6 +1034,26 @@ async def test_ffmpeg_stream_surfaces_stdin_feeder_error(source_error: Exception
     assert err.value.__cause__ is source_error
 
 
+async def test_ffmpeg_stream_masks_the_source_in_the_error_of_a_failed_stream(
+    tmp_path: Path,
+) -> None:
+    """The ffmpeg log tail in the error of a failed stream names no source."""
+    missing_source = str(tmp_path / "missing.mp3")
+
+    with pytest.raises(AudioError) as err:
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=missing_source,
+                input_format=AudioFormat(content_type=ContentType.MP3),
+                output_format=_PCM_FORMAT,
+            )
+        )
+
+    assert "<FILE>" in str(err.value)
+    assert str(tmp_path) not in str(err.value)
+    assert "missing.mp3" not in str(err.value)
+
+
 @pytest.mark.parametrize("bit_depth", [16, 24])
 async def test_ffmpeg_stream_writes_plain_wave_header(bit_depth: int) -> None:
     """A WAV stream starts with the plain PCM header, also above 16 bit."""
@@ -921,6 +1156,25 @@ async def test_ffmpeg_stream_keeps_provider_stream_limit_through_nested_stages()
     assert err.value is limit_error
 
 
+@pytest.mark.parametrize("content_type", [ContentType.MP3, ContentType.FLAC])
+async def test_ffmpeg_stream_keeps_provider_stream_limit_of_a_compressed_input(
+    content_type: ContentType,
+) -> None:
+    """A capacity error before any compressed audio surfaces as itself, not as ffmpeg's exit."""
+    limit_error = _limit_error()
+
+    with pytest.raises(ProviderStreamLimitError) as err:
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=_busy_input(limit_error),
+                input_format=AudioFormat(content_type=content_type),
+                output_format=_PCM_FORMAT,
+            )
+        )
+
+    assert err.value is limit_error
+
+
 async def test_overlay_stream_keeps_provider_stream_limit(overlay_file: Path) -> None:
     """A capacity error in the main input surfaces as itself from the overlay mixer."""
     limit_error = _limit_error()
@@ -1009,6 +1263,25 @@ async def test_cancelled_stdin_feeder_does_not_hang_on_a_full_pipe() -> None:
         feeder.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(feeder, timeout=2)
+    finally:
+        await ffmpeg.close()
+
+
+@pytest.mark.parametrize("buffer_stdin", [True, False])
+async def test_ffmpeg_passes_buffer_stdin_on_to_its_process(buffer_stdin: bool) -> None:
+    """The stdin of ffmpeg keeps a write buffer of ours unless it is started without one."""
+    ffmpeg = FFMpeg(
+        audio_input="-",
+        input_format=_PCM_FORMAT,
+        output_format=_PCM_FORMAT,
+        buffer_stdin=buffer_stdin,
+    )
+    await ffmpeg.start()
+    try:
+        assert ffmpeg.proc is not None
+        assert ffmpeg.proc.stdin is not None
+        _, high = ffmpeg.proc.stdin.transport.get_write_buffer_limits()
+        assert (high == 0) is not buffer_stdin
     finally:
         await ffmpeg.close()
 
@@ -1248,6 +1521,78 @@ def test_read_args_lead_the_main_input(extra_input_args: list[str]) -> None:
     assert args.count("-i") == 1
 
 
+def _write_tone(path: Path) -> None:
+    """Write a 1 second stereo sine tone wav to the given path."""
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-ac",
+            "2",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_template", "opens"),
+    [
+        ("{tone}", True),
+        ("file://{tone}", False),
+        ("file:{tone}", False),
+        ("concat:{tone}|{tone}", False),
+    ],
+    ids=["local-path", "file-url", "file-url-without-host", "concat-protocol"],
+)
+def test_url_input_does_not_open_local_files(
+    tmp_path: Path, input_template: str, opens: bool
+) -> None:
+    """Only a plain local path opens a local file: a URL input stays on the network."""
+    tone = tmp_path / "tone.wav"
+    _write_tone(tone)
+    wav_format = AudioFormat(content_type=ContentType.WAV)
+    args = get_ffmpeg_args(
+        wav_format,
+        _PCM_FORMAT,
+        [],
+        input_path=input_template.format(tone=tone),
+        output_path=str(tmp_path / "out.wav"),
+    )
+
+    result = subprocess.run([*args, "-y"], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert (result.returncode == 0) is opens, result.stderr
+
+
+def test_concat_demuxer_plays_local_parts(tmp_path: Path) -> None:
+    """A list of parts plays through the concat demuxer without the concat protocol."""
+    parts = [tmp_path / "part1.wav", tmp_path / "part2.wav"]
+    for part in parts:
+        _write_tone(part)
+    filelist = tmp_path / "parts.txt"
+    filelist.write_text(build_concat_filelist([str(part) for part in parts]))
+    out = tmp_path / "out.wav"
+    args = get_ffmpeg_args(
+        AudioFormat(content_type=ContentType.WAV),
+        _PCM_FORMAT,
+        [],
+        input_path=str(filelist),
+        output_path=str(out),
+        extra_input_args=["-safe", "0", "-f", "concat", "-i", str(filelist)],
+    )
+
+    result = subprocess.run([*args, "-y"], capture_output=True, text=True, check=False)  # noqa: S603
+
+    assert result.returncode == 0, result.stderr
+    # both parts of one second each made it into the output
+    assert out.stat().st_size > 1.9 * _BYTES_PER_SECOND
+
+
 # -- _log_reader_task (decode-error flood guard) --
 
 
@@ -1402,6 +1747,162 @@ async def test_abort_survives_send_signal_racing_process_exit() -> None:
     assert ffmpeg.closed
 
 
+# -- _log_reader_task (source duration) --
+
+
+@pytest.mark.parametrize(
+    ("extra_input_args", "expected_duration"),
+    [([], 30.0), (["-stream_loop", "-1"], None)],
+)
+async def test_log_reader_takes_no_duration_from_a_looping_input(
+    extra_input_args: list[str], expected_duration: float | None
+) -> None:
+    """The duration of an input is parsed, unless it loops: then it is that of one pass."""
+    ffmpeg = FFMpeg(
+        audio_input="-",
+        input_format=_PCM_FORMAT,
+        output_format=_PCM_FORMAT,
+        extra_input_args=extra_input_args,
+    )
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[mp3 @ 0x7c91010000] Estimating duration from bitrate, this may be inaccurate"
+        yield "  Duration: 00:00:30.00, start: 0.000000, bitrate: 1103 kb/s"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+
+    await ffmpeg._log_reader_task()
+
+    assert ffmpeg.parsed_duration == expected_duration
+    assert ffmpeg.duration_estimated is (expected_duration is not None)
+
+
+# -- _log_reader_task (relayed ffmpeg lines) --
+
+
+async def test_log_reader_relays_opened_sources_masked_and_reconnects_as_is() -> None:
+    """An opened url or file is logged masked, a reconnect line unchanged."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[in#0/hls @ 0x76b2c20000] Opening 'https://example.com/live/seg1.ts?token=abc' for reading"
+        yield "[in#0/hls @ 0x761ec1c000] Opening '/media/music/live/seg0.ts' for reading"
+        yield "[in#0 @ 0x761ec1c000] Opening '/media/My Music/AC - Live/01 Song.flac' for reading"
+        yield '[in#0 @ 0x761ec1c000] Opening "https://example.com/live/my station.m3u8" for reading'
+        yield "[http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s)."
+        yield "[http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s), error='Connection refused'."
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+
+    debug_lines: list[str] = []
+    ffmpeg.logger.debug = lambda msg, *args: debug_lines.append(msg % args if args else msg)  # type: ignore[method-assign]
+
+    await ffmpeg._log_reader_task()
+
+    assert debug_lines == [
+        "FFmpeg: [in#0/hls @ 0x76b2c20000] Opening '<URL>' for reading",
+        "FFmpeg: [in#0/hls @ 0x761ec1c000] Opening '<FILE>' for reading",
+        "FFmpeg: [in#0 @ 0x761ec1c000] Opening '<FILE>' for reading",
+        'FFmpeg: [in#0 @ 0x761ec1c000] Opening "<URL>" for reading',
+        "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s).",
+        "FFmpeg: [http @ 0x7a5d018000] Will reconnect at 0 in 1 second(s), error='Connection refused'.",
+    ]
+
+
+async def test_log_reader_masks_the_url_of_an_http_request_at_verbose(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The path and query of a url that ffmpeg requests are masked, also without a dot."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        yield "[http @ 0x74fac0c540] request: GET /universal?UserId=u1&api_key=abc123 HTTP/1.1"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg._log_reader_task()
+
+    assert "request: GET <URL> " in caplog.text
+    assert "abc123" not in caplog.text
+
+
+async def test_log_reader_masks_the_decryption_key_and_credential_headers_at_verbose(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The key and the credential headers that ffmpeg echoes or sends are masked."""
+    ffmpeg = FFMpeg(audio_input="-", input_format=_PCM_FORMAT, output_format=_PCM_FORMAT)
+
+    async def fake_stderr() -> AsyncGenerator[str]:
+        # the option echoes and the headers of a request, as ffmpeg logs them at debug level
+        yield "Reading option '-decryption_key' ... matched as AVOption 'decryption_key' with argument '00112233445566778899aabbccddeeff'."
+        yield "Reading option '-headers' ... matched as AVOption 'headers' with argument 'Cookie: domand_bid=secret1"
+        yield "Authorization: Bearer secret2"
+        yield "'."
+        yield "Accept: */*"
+        yield "cookie: domand_bid=secret1"
+
+    ffmpeg.iter_stderr = fake_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg._log_reader_task()
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Reading option '-decryption_key' ... matched as AVOption 'decryption_key' with argument '<KEY>'.",
+        "Reading option '-headers' ... matched as AVOption 'headers' with argument 'Cookie: <SECRET>",
+        "Authorization: <SECRET>",
+        "'.",
+        "Accept: */*",
+        "cookie: <SECRET>",
+    ]
+
+
+def test_mask_ffmpeg_log_masks_a_credential_header_up_to_the_end_of_its_line() -> None:
+    """A credential header in a log tail of several lines leaves the lines after it intact."""
+    log_tail = "Cookie: domand_bid=secret1\n[http @ 0x7a5d018000] HTTP error 403 Forbidden"
+
+    assert mask_ffmpeg_log(log_tail) == (
+        "Cookie: <SECRET>\n[http @ 0x7a5d018000] HTTP error 403 Forbidden"
+    )
+
+
+async def test_start_logs_the_args_with_the_secret_option_values_masked(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The logged command line shows a placeholder for the decryption key and the headers."""
+
+    async def start_without_process(self: AsyncProcess) -> None:
+        """Leave the process unstarted."""
+
+    async def no_stderr() -> AsyncGenerator[str]:
+        return
+        yield
+
+    monkeypatch.setattr(AsyncProcess, "start", start_without_process)
+    ffmpeg = FFMpeg(
+        audio_input="https://example.com/track.mp4?token=abc",
+        input_format=AudioFormat(content_type=ContentType.MP4, codec_type=ContentType.AAC),
+        output_format=_PCM_FORMAT,
+        extra_input_args=[
+            "-decryption_key",
+            "00112233445566778899aabbccddeeff",
+            "-headers",
+            "User-Agent: test\r\nCookie: domand_bid=secret1\r\n",
+        ],
+    )
+    ffmpeg.iter_stderr = no_stderr  # type: ignore[method-assign]
+    caplog.set_level(VERBOSE_LOG_LEVEL, logger=ffmpeg.logger.name)
+
+    await ffmpeg.start()
+    assert ffmpeg._stderr_reader_task is not None
+    await ffmpeg._stderr_reader_task
+
+    assert " -decryption_key <KEY> -headers <HEADERS> " in caplog.text
+    assert " -i <URL> " in caplog.text
+    assert "00112233445566778899aabbccddeeff" not in caplog.text
+    assert "secret1" not in caplog.text
+
+
 # -- _log_reader_task (concat-demuxer demux-error gating) --
 
 
@@ -1489,6 +1990,14 @@ def test_build_filtergraph_complex_between_simple_runs() -> None:
             "[dsp4]",
         ],
     )
+
+
+def test_build_filtergraph_url_input_stays_on_the_network() -> None:
+    """An extra input read from a URL gets the network-only read args."""
+    input_args, _ = _build_filtergraph_args(
+        [ComplexFilter("amix", [ComplexFilterInput("https://example.com/chime.mp3")])]
+    )
+    assert input_args == [*_URL_INPUT_READ_ARGS, "-i", "https://example.com/chime.mp3"]
 
 
 def test_build_filtergraph_multiple_inputs() -> None:
@@ -1627,6 +2136,84 @@ def test_filtergraph_complex_runs_in_ffmpeg(tmp_path: Path) -> None:
     assert out.exists()
     # identity IR => output level matches input level
     assert abs(_rms_db(out) - _rms_db(main)) < 0.5
+
+
+@pytest.mark.parametrize("stream_rate", [44100, 96000])
+def test_convolution_keeps_its_level_at_another_stream_rate(
+    tmp_path: Path, stream_rate: int
+) -> None:
+    """A one tap identity IR stored at 48 kHz passes a stream of any rate at its own level."""
+    main = tmp_path / "main.wav"
+    out = tmp_path / "out.wav"
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            # a tone on the left only, so a stream narrowed to mono changes its level
+            f"aevalsrc=0.5*sin(2*PI*1000*t)|0:duration=1:sample_rate={stream_rate}",
+            str(main),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-y",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            "-",
+            "-c:a",
+            "pcm_f32le",
+            str(tmp_path / "abc123.wav"),
+        ],
+        input=array("f", [1.0]).tobytes(),
+        check=True,
+        capture_output=True,
+    )
+    stream_format = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=stream_rate, bit_depth=32, channels=2
+    )
+    input_args, filter_args = _build_filtergraph_args(
+        [
+            *filter_to_ffmpeg_params(
+                ConvolutionFilter(enabled=True, ir_id="abc123"),
+                stream_format,
+                ir_dir=str(tmp_path),
+                irs={"abc123": {"channels": 1, "sample_rate": 48000}},
+            )
+        ]
+    )
+    # afir spins without output when its IR reaches it empty, so the run is bounded
+    result = subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(main),
+            *input_args,
+            *filter_args,
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert abs(_rms_db(out) - _rms_db(main)) < 0.1
 
 
 def test_mono_source_keeps_its_level_when_widened_to_stereo(tmp_path: Path) -> None:
@@ -1805,8 +2392,9 @@ async def test_probe_audio_stream_opens_the_input_like_the_decoder(
         codec=ContentType.FLAC, sample_rate=96000, bit_depth=24, channels=2
     )
     assert proc.args[0] == "ffprobe"
-    read_args_start = proc.args.index(_INPUT_READ_ARGS[0])
-    assert proc.args[read_args_start : read_args_start + len(_INPUT_READ_ARGS)] == _INPUT_READ_ARGS
+    read_args_start = proc.args.index(_URL_INPUT_READ_ARGS[0])
+    read_args_end = read_args_start + len(_URL_INPUT_READ_ARGS)
+    assert proc.args[read_args_start:read_args_end] == _URL_INPUT_READ_ARGS
     assert proc.args.index("-user_agent") < proc.args.index("-i")
     # the source's own user agent replaces ours
     assert _user_agents(proc.args) == ["test"]

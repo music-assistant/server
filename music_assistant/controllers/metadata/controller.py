@@ -395,11 +395,15 @@ class MetaDataController(
         """
         Schedule metadata update for given MediaItem.
 
-        An artist whose metadata is up to date is linked to the music providers loaded since
-        it was last looked up on MusicBrainz instead.
+        Only an item in the library is updated. An artist whose metadata is up to date is
+        linked to the music providers loaded since it was last looked up on MusicBrainz instead.
         """
         if item.provider != "library":
             # this shouldn't happen but just in case.
+            return
+        if not any(mapping.in_library for mapping in item.provider_mappings):
+            # a row outside the library, such as an album stored for a lookup or kept for a
+            # library track, is not worth the lookups an update makes
             return
         last_refresh = item.metadata.last_refresh or 0
         needs_update = (time() - last_refresh) > REFRESH_INTERVAL or (
@@ -734,7 +738,7 @@ class MetaDataController(
 
     async def _link_library_to_musicbrainz(self) -> None:
         """Identify a batch of library items on MusicBrainz and link them to the music providers."""
-        if (musicbrainz := self._musicbrainz_provider()) is None:
+        if (musicbrainz := self.musicbrainz) is None:
             update_current_task_progress_text("The MusicBrainz provider is not loaded")
             self.logger.debug(
                 "MusicBrainz link run skipped, the MusicBrainz provider is not loaded"
@@ -971,7 +975,7 @@ class MetaDataController(
         """Return whether an artist misses the links of a music provider loaded since its lookup."""
         if not self.link_providers_via_musicbrainz or self.mass.music.active_sync_tasks:
             return False
-        if (musicbrainz := self._musicbrainz_provider()) is None or musicbrainz.rate_limited:
+        if (musicbrainz := self.musicbrainz) is None or musicbrainz.rate_limited:
             return False
         # a provider the link run has not recorded yet is left to that run
         stored = self._stored_musicbrainz_linked_domains() or {}

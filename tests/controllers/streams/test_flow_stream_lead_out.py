@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
-from music_assistant.controllers.streams.constants import FLOW_STREAM_MAX_LEAD_OUT_SECONDS
+from music_assistant.controllers.streams import controller as controller_mod
+from music_assistant.controllers.streams.constants import STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
+from tests.controllers.streams.route_rig import FakeStreamResponse, flow_handler_stopping_at_encode
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
 SESSION_ID = "session-1"
 QUEUE_ID = "queue-1"
@@ -69,12 +74,36 @@ async def _finish(
     """Finish a flow stream against a stub response, returning the sleep and the response."""
     resp = MagicMock()
     with patch(
-        "music_assistant.controllers.streams.controller.asyncio.sleep", new=AsyncMock()
+        "music_assistant.controllers.streams.queue_stream_requests.asyncio.sleep",
+        new=AsyncMock(),
     ) as sleep:
-        await controller._finish_flow_stream(
+        await controller._queue_stream_requests.finish_flow_stream(
             request or _request(), resp, QUEUE_ID, session_id, player or MagicMock()
         )
     return sleep, resp
+
+
+def _flow_route(
+    monkeypatch: pytest.MonkeyPatch, *, requires_content_length: bool
+) -> tuple[Any, MagicMock]:
+    """
+    Return a flow route whose encode yields a few chunks, and a GET request for it.
+
+    :param monkeypatch: The pytest monkeypatch fixture.
+    :param requires_content_length: Whether the player needs a content length.
+    """
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
+    controller.mass.players.get_output_protocol.return_value.requires_content_length = (
+        requires_content_length
+    )
+    controller._queue_stream_requests.finish_flow_stream = AsyncMock()
+
+    async def _encoded(**_kwargs: Any) -> AsyncGenerator[bytes]:
+        for _ in range(3):
+            yield b"\0" * 1024
+
+    monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", _encoded)
+    return controller, request
 
 
 @pytest.mark.asyncio
@@ -106,7 +135,7 @@ async def test_stops_holding_at_the_lead_out_cap() -> None:
     """A player that never plays out its buffer is cut off after the maximum lead-out."""
     sleep, resp = await _finish(_controller(exhausted=True))
 
-    assert sleep.await_count == FLOW_STREAM_MAX_LEAD_OUT_SECONDS
+    assert sleep.await_count == STREAM_MAX_LEAD_OUT_SECONDS
     resp.force_close.assert_called_once()
 
 
@@ -136,7 +165,9 @@ async def test_a_lead_out_in_progress_can_be_cancelled() -> None:
     controller = _controller(exhausted=True)
     resp = MagicMock()
     task = asyncio.create_task(
-        controller._finish_flow_stream(_request(), resp, QUEUE_ID, SESSION_ID, MagicMock())
+        controller._queue_stream_requests.finish_flow_stream(
+            _request(), resp, QUEUE_ID, SESSION_ID, MagicMock()
+        )
     )
     await asyncio.sleep(0)
 
@@ -144,3 +175,32 @@ async def test_a_lead_out_in_progress_can_be_cancelled() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requires_content_length", [True, False], ids=["trait", "no trait"])
+async def test_a_flow_stream_read_to_its_end_gets_a_lead_out_only_with_the_trait(
+    monkeypatch: pytest.MonkeyPatch, requires_content_length: bool
+) -> None:
+    """Only a player that needs a content length is held open after the flow stream ran out."""
+    controller, request = _flow_route(monkeypatch, requires_content_length=requires_content_length)
+
+    await controller.serve_queue_flow_stream(request)
+
+    if requires_content_length:
+        controller._queue_stream_requests.finish_flow_stream.assert_awaited_once()
+    else:
+        controller._queue_stream_requests.finish_flow_stream.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_flow_stream_the_player_left_gets_no_lead_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that disconnected mid-stream is not held open, even with the trait."""
+    controller, request = _flow_route(monkeypatch, requires_content_length=True)
+    monkeypatch.setattr(FakeStreamResponse, "write", AsyncMock(side_effect=ConnectionResetError))
+
+    await controller.serve_queue_flow_stream(request)
+
+    controller._queue_stream_requests.finish_flow_stream.assert_not_awaited()

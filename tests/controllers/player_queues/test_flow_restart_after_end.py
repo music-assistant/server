@@ -14,6 +14,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player-1"
 SESSION_ID = "sess-1"
@@ -32,7 +33,7 @@ def _controller(
         QueueItem(queue_id=QUEUE_ID, queue_item_id=item_id, name=item_id, duration=track_s[item_id])
         for item_id in item_ids
     ]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.streams.is_smart_fades_active.return_value = False
@@ -150,7 +151,7 @@ async def test_restart_at_zero_after_a_format_restart_plays_the_next_track_once(
 
 
 async def test_fully_streamed_session_still_follows_the_player_from_its_start() -> None:
-    """A short queue streamed in full before it plays (or a seek to its start) moves on as before."""
+    """A short queue streamed in full before it plays (or a seek to its start) still moves on."""
     ctrl, _tasks = _controller(position=0.5)
     queue = ctrl._queue_data[QUEUE_ID].queue
     ctrl.queue_buffer_completed(QUEUE_ID, queue_exhausted=True)

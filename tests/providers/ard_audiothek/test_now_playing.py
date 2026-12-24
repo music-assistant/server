@@ -11,9 +11,9 @@ from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-from music_assistant.controllers.streams.audio import STREAMDETAILS_HLS_START_SECONDS_KEY
 from music_assistant.controllers.streams.constants import (
     HLS_RADIO_LIVE_START_SECONDS,
+    STREAMDETAILS_HLS_START_SECONDS_KEY,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
 )
 from music_assistant.helpers.throttle_retry import ThrottlerManager

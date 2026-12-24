@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from music_assistant_models.enums import MediaType
-from music_assistant_models.media_items import Audiobook, ItemMapping, ProviderMapping
+from music_assistant_models.media_items import Audiobook, ItemMapping, ProviderMapping, Track
 
 from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PLAY_HISTORY
 from music_assistant.mass import MusicAssistant
@@ -225,3 +226,31 @@ async def test_manual_mark_played_does_not_append_history_or_increment_count(
 
     assert not await mass.music.database.get_rows(DB_TABLE_PLAY_HISTORY, {"userid": user.user_id})
     assert await _play_count(mass, db_item_id) == 0
+
+
+@pytest.mark.parametrize(("duration", "stored"), [(215, 215), (0, None)])
+async def test_history_holds_the_length_of_a_played_track(
+    mass: MusicAssistant, duration: int, stored: int | None
+) -> None:
+    """A completed play stores the length of its track, or nothing when it is unknown."""
+    user = await mass.webserver.auth.create_user("tracklength")
+    track = Track(
+        item_id="streamed-1",
+        provider="test-provider",
+        name="Streamed",
+        duration=duration,
+        provider_mappings={
+            ProviderMapping(
+                item_id="streamed-1",
+                provider_domain="test",
+                provider_instance="test-provider",
+            )
+        },
+    )
+
+    await mass.music.mark_item_played(
+        track, seconds_played=200, userid=user.user_id, queue_id="queue"
+    )
+
+    rows = await mass.music.database.get_rows(DB_TABLE_PLAY_HISTORY, {"userid": user.user_id})
+    assert [row["duration"] for row in rows] == [stored]

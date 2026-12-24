@@ -67,6 +67,7 @@ _CLIENT_CODE = (
     "_is_current_client_event",
     "_await_client_hello",
     "_apply_hass_esphome_enrichment",
+    "_look_for_set_of",
 )
 
 
@@ -108,6 +109,7 @@ def _sendspin(scenario: Scenario) -> Any:
     provider._pending_unregisters = {}
     provider._client_event_versions = {}
     provider._client_event_task_counts = {}
+    provider._clients_to_add_after_event = set()
     provider._bridge_identifiers = {}
     provider._bridge_underlying_protocols = {}
     provider._bridge_static_delay_defaults = {}

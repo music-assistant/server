@@ -831,6 +831,10 @@ async def test_get_recommendations_returns_static_rows_without_backend_calls(
     rows = await YandexMusicProvider.get_recommendations(provider_mock)
 
     assert [row.item_id for row in rows] == ROW_IDS
+    assert {row.item_id for row in rows if row.enabled_by_default} == {
+        MY_WAVE_PLAYLIST_ID,
+        "new_releases",
+    }
     assert all(not row.items for row in rows)
     assert provider_mock.client.mock_calls == []
 

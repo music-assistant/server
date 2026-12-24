@@ -26,6 +26,13 @@ class TroubleshootProblem:
     ``option_descriptions.<id>``) and the explanation above the settings is
     ``config_entries.troubleshoot_<id>.label``. A problem the troubleshooter shares between
     providers, such as ``out_of_sync``, has its card label in the common strings already.
+
+    A problem with a hand-over first asks the user to pick between that and the settings, under
+    ``config_entries.troubleshoot_<id>_fix``: its ``label`` is the question and its ``options``
+    (with optional ``option_descriptions``) are ``<handover_step_id>`` and ``change_settings``.
+    The step the hand-over finishes on has its title and description under
+    ``setup_flow.<handover_step_id>``, which also tell where to find what it hands over to, for a
+    client that does not know the step.
     """
 
     # id: the slug of the problem
@@ -33,3 +40,7 @@ class TroubleshootProblem:
     # settings: the settings that help, by their bare config key, each with the value to propose;
     # None leaves the value to the user, who starts from the current one
     settings: dict[str, ConfigValueType] = field(default_factory=dict)
+    # handover_step_id: for a problem of a player protocol, the FINISH step a client hands over
+    # on to something else that helps, such as a page of the provider, offered next to the
+    # settings; its result holds the player_id
+    handover_step_id: str | None = None

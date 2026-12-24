@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections import deque
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
@@ -15,24 +15,22 @@ from aiosendspin.models.types import AudioCodec as SendspinAudioCodec
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream, StreamStoppedError
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
-from music_assistant_models.enums import ContentType, MediaType, SpeakerChannel
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, SpeakerChannel
+from music_assistant_models.errors import AudioError, MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
-from music_assistant.constants import (
-    CONF_FLOW_MODE_SAMPLE_RATE,
-    FLOW_MODE_SAMPLE_RATE_BIT_PERFECT,
-    FLOW_MODE_SAMPLE_RATE_SMART,
-    PlaybackMethod,
-)
-from music_assistant.controllers.streams.audio import overlay_mixed_in
+from music_assistant.constants import PlaybackMethod
+from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.helpers.audio import arriving_audio_format, iter_pcm_slices, resample_pcm_audio
+from music_assistant.helpers.dsp_loudness import plays_loudness
 from music_assistant.helpers.ffmpeg import FFMpeg
+from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import NativeAnnouncementUnavailable
 from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_BIT_DEPTH,
     BRIDGE_CHANNELS,
@@ -41,15 +39,17 @@ from music_assistant.providers.sendspin.bridge_role import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable
+    import logging
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Sequence
 
-    from music_assistant_models.config_entries import PlayerConfig
+    from aiosendspin.server.client import SendspinClient
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
-    from music_assistant.controllers.streams.controller import AudioSourceStream
+    from music_assistant.controllers.streams.live_sources import AudioSourceStream
     from music_assistant.helpers.dsp import ComplexFilter
 
+    from .announce_overlay import AnnouncementOverlay
     from .player import SendspinPlayer
     from .provider import SendspinProvider
 
@@ -93,12 +93,32 @@ _PRODUCER_SLICE_US = 100_000
 _PRODUCER_BACKLOG_SIZE = 64
 # Backpressure threshold: push stream sleeps when buffered audio exceeds this.
 _PRODUCER_BUFFER_LIMIT_US = 30_000_000
+# A source that hands its audio over just-in-time (StreamDetails.is_realtime) delivers only a
+# little faster than it plays, and on a queue that crossfades the streams controller holds the
+# end of its track back out of what it delivered beyond what the session read. So on such a
+# queue the session reads ahead of such a source at this lead for the hold, which then grows
+# evenly to the limit above over the ramp.
+_REALTIME_START_LEAD_US = 5_000_000
+_REALTIME_LEAD_HOLD_US = 300_000_000
+_REALTIME_LEAD_RAMP_US = 600_000_000
+# The session always reads such a source this much further ahead than the push stream schedules
+# new audio. A stall of the source, such as the cold start of its next track, may last this long
+# before the push stream moves the play timeline on, which every player hears as a gap.
+_REALTIME_LEAD_HEADROOM_US = 2_000_000
+# A session buffers this little while it follows DSP changes live, so a change is heard within
+# seconds, though never less than a client's lead plus the margin
+_SWITCHING_BUFFER_LIMIT_US = 2_000_000
+_SWITCHING_BUFFER_MARGIN_US = 1_000_000
 # PCM a buffered source queues before its first commit, which carries all of it. That schedules
 # this much audio ahead of real time at once, so neither a producer that lags right after the
 # start nor a slow first commit moves the play timeline.
 _START_QUEUE_US = 500_000
-# Commits from the start of a stream in which a moved play timeline is logged.
+# Commits from the start of a stream in which a moved play timeline is a debug line. A later
+# move is a gap on every player, so it is a warning.
 _START_LOG_COMMITS = 20
+# The least time between two warnings about a moved play timeline, so a producer that lags all
+# the time does not fill the log. A warning counts the moves since the one before it.
+_MOVE_WARNING_INTERVAL_US = 60_000_000
 # How long the session waits, after its audio played out, for a next item the queue still names.
 _LATE_HANDOVER_TIMEOUT_S = 10
 # How long before its audio plays out a session stops waiting for an item added after its last
@@ -112,6 +132,14 @@ _JOIN_PROMOTE_TOLERANCE_US = 50_000
 _JOIN_PROMOTION_TIMEOUT_S = 15.0
 # Anchor movement that publishes elapsed time and refreshes beats right away.
 ANCHOR_REBASE_SIGNIFICANT_US = 500_000
+# On top of the lead time the players need: how far ahead of now an announcement is mixed
+# into audio that was sent already. It covers what a player's encoder holds back and the
+# time the cut itself takes.
+_ANNOUNCEMENT_MARGIN_US = 300_000
+# Audio that cannot be sent again plays out before an announcement starts: what a live
+# source was sent ahead, or the rest of an item before one in another format. This is the
+# longest such wait. An announcement that would start later than that is not mixed in.
+_ANNOUNCEMENT_MAX_WAIT_US = 3_000_000
 # Retain committed history this far behind real-time for late-join backfill.
 # This pre-history also warms up ffmpeg's internal filter buffers so the DSP
 # output has settled by the time the member's channel goes live.
@@ -121,7 +149,7 @@ _HISTORY_KEEP_PAST_US = 1_000_000
 class _BufferedFfmpegProcessor:
     """FFmpeg wrapper with small output carry-over buffer and duration-based reads."""
 
-    def __init__(self, ffmpeg: FFMpeg, audio_format: AudioFormat) -> None:
+    def __init__(self, ffmpeg: FFMpeg | FilterHandover, audio_format: AudioFormat) -> None:
         self._ffmpeg = ffmpeg
         self._output_buffer = bytearray()
         bytes_per_sample = max(1, int(audio_format.bit_depth // 8))
@@ -131,11 +159,22 @@ class _BufferedFfmpegProcessor:
         # ~25ms worth of audio per read syscall.
         self._read_quantum_bytes = max(1, int(self._bytes_per_second * 0.025))
         self._produced_output_us = 0
+        # output still to drop, see discard_output_us
+        self._discard_bytes = 0
+        self._frames_out = 0
+        # the frames handed out when a commit was scheduled last, and the session clock time
+        # the frame after them plays at
+        self._play_anchor: tuple[int, int] | None = None
+        # set when a commit was scheduled and when the process closes
+        self._committed = asyncio.Event()
+        self._closed = False
 
     async def start(self) -> None:
         await self._ffmpeg.start()
 
     async def close(self) -> None:
+        self._closed = True
+        self._committed.set()
         await self._ffmpeg.close()
 
     async def push(self, pcm: bytes) -> None:
@@ -144,6 +183,51 @@ class _BufferedFfmpegProcessor:
     async def write_eof(self) -> None:
         """Signal no more input, causing ffmpeg to flush its internal buffers."""
         await self._ffmpeg.write_eof()
+
+    def discard_output_us(self, duration_us: int) -> None:
+        """
+        Drop the next output of ffmpeg, for audio it is only pushed to settle its filters on.
+
+        :param duration_us: The length of the output to drop.
+        """
+        discard_bytes = self._target_bytes_for_duration_us(duration_us)
+        self._discard_bytes += discard_bytes
+        # a frame a handover plays from counts the dropped output too
+        self._frames_out += discard_bytes // self._frame_size
+
+    async def hand_over(self, filter_params: tuple[str | ComplexFilter, ...]) -> int | None:
+        """
+        Play another filter chain from now on, without a gap in the output.
+
+        :param filter_params: The filter chain to play.
+        :return: The frame of the output the chain plays from, None when no crossfade to it
+            started.
+        """
+        if not isinstance(self._ffmpeg, FilterHandover):
+            raise AudioError("This filter process cannot switch its chain")
+        return await self._ffmpeg.hand_over(filter_params)
+
+    def mark_played_until(self, time_us: int) -> None:
+        """Note the session clock time at which the output handed out so far has played."""
+        self._play_anchor = (self._frames_out, time_us)
+        self._committed.set()
+
+    async def play_time_us(self, frame: int) -> int | None:
+        """
+        Return the session clock time a frame of the output plays at.
+
+        The time is told from a commit that carries the frame, which the call waits for.
+
+        :param frame: The frame of the output.
+        :return: None when the process closed before such a commit.
+        """
+        while not self._closed and (self._play_anchor is None or self._play_anchor[0] <= frame):
+            self._committed.clear()
+            await self._committed.wait()
+        if self._closed or self._play_anchor is None:
+            return None
+        anchor_frame, anchor_us = self._play_anchor
+        return anchor_us + (frame - anchor_frame) * 1_000_000 // self._sample_rate
 
     @property
     def produced_output_us(self) -> int:
@@ -162,10 +246,11 @@ class _BufferedFfmpegProcessor:
             chunk = await self._ffmpeg.readexactly(read_size)
             if not chunk:
                 break
-            self._output_buffer.extend(chunk)
+            self._buffer_output(chunk)
 
         out = bytes(self._output_buffer[:target_bytes])
         del self._output_buffer[:target_bytes]
+        self._frames_out += len(out) // self._frame_size
         return out
 
     async def drain_available(self) -> int:
@@ -185,8 +270,7 @@ class _BufferedFfmpegProcessor:
                 break
             if not chunk:
                 break
-            self._produced_output_us += self._duration_us_for_bytes(len(chunk))
-            self._output_buffer.extend(chunk)
+            self._produced_output_us += self._duration_us_for_bytes(self._buffer_output(chunk))
             if len(chunk) < self._read_quantum_bytes:
                 break
         return self._produced_output_us
@@ -197,8 +281,7 @@ class _BufferedFfmpegProcessor:
             chunk = await self._ffmpeg.read(self._read_quantum_bytes)
             if not chunk:
                 break
-            self._produced_output_us += self._duration_us_for_bytes(len(chunk))
-            self._output_buffer.extend(chunk)
+            self._produced_output_us += self._duration_us_for_bytes(self._buffer_output(chunk))
 
     def pop_duration_us(self, duration_us: int) -> bytes | None:
         """Pop exactly `duration_us` from already buffered output, or None if insufficient."""
@@ -209,11 +292,26 @@ class _BufferedFfmpegProcessor:
             return None
         out = bytes(self._output_buffer[:target_bytes])
         del self._output_buffer[:target_bytes]
+        self._frames_out += len(out) // self._frame_size
         return out
 
     def buffered_duration_us(self) -> int:
         """Return buffered output duration currently available for immediate pop."""
         return self._duration_us_for_bytes(len(self._output_buffer))
+
+    def _buffer_output(self, chunk: bytes) -> int:
+        """
+        Buffer output read from ffmpeg, without what is to be dropped.
+
+        :param chunk: The output read.
+        :return: The number of bytes that were buffered.
+        """
+        if self._discard_bytes:
+            dropped = min(self._discard_bytes, len(chunk))
+            self._discard_bytes -= dropped
+            chunk = chunk[dropped:]
+        self._output_buffer.extend(chunk)
+        return len(chunk)
 
     def _duration_us_for_bytes(self, byte_count: int) -> int:
         if byte_count <= 0 or self._sample_rate <= 0 or self._frame_size <= 0:
@@ -248,6 +346,35 @@ class _PendingChunk:
     starts_item: PlayerMedia | None = None
 
 
+class _PendingQueue(asyncio.Queue[_PendingChunk | None]):
+    """The chunks waiting for commit, which also takes chunks back in front."""
+
+    _requeueing = False
+
+    def requeue(self, chunks: Sequence[_PendingChunk]) -> None:
+        """
+        Put chunks back in front of the queue, also beyond its size.
+
+        :param chunks: The chunks, in the order they are committed in.
+        """
+        self._requeueing = True
+        try:
+            for chunk in reversed(chunks):
+                self.put_nowait(chunk)
+        finally:
+            self._requeueing = False
+
+    def full(self) -> bool:
+        """Return whether the queue takes no more chunks from its producer."""
+        return not self._requeueing and super().full()
+
+    def _put(self, item: _PendingChunk | None) -> None:
+        if self._requeueing:
+            self._queue.appendleft(item)  # type: ignore[attr-defined]
+        else:
+            super()._put(item)
+
+
 @dataclass(slots=True)
 class _ItemReplacement:
     media: PlayerMedia
@@ -273,6 +400,8 @@ class _JoinCatchupState:
     writer_task: asyncio.Task[None]
     drainer_task: asyncio.Task[None]
     snapshot_task: asyncio.Task[None] | None = None
+    # The filter chain the processor was started with.
+    filter_params: tuple[str | ComplexFilter, ...] = ()
     # Timeline position of the first history chunk fed into the processor.
     first_history_start_us: int | None = None
     # Timeline position up to which PCM has been enqueued into the processor.
@@ -290,6 +419,9 @@ class _JoinCatchupState:
 class _PipelineConfig:
     requires_transform: bool
     filter_params: tuple[str | ComplexFilter, ...]
+    dsp_config_id: str | None = None
+    # the chain follows the player's volume, so it switches also in a session that buffers far
+    follows_volume: bool = False
 
     @property
     def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...]]:
@@ -304,6 +436,57 @@ class _MemberPipeline:
     processor: _BufferedFfmpegProcessor | None = None
     ready: bool = False
     push_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # held while the processor is handed over to a changed filter chain
+    hand_over_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # the event loop time the member plays the chain it was handed over to last, when known
+    chain_heard_at: float | None = None
+
+
+class _TimelineMoveWarnings:
+    """Warn about the moves of a stream's play timeline, at most once a minute."""
+
+    def __init__(self, logger: logging.Logger) -> None:
+        """
+        Initialize the warnings for one stream.
+
+        :param logger: The logger of the player that plays the stream.
+        """
+        self._logger = logger
+        self._moves = 0
+        self._moved_us = 0
+        self._lead_us = 0
+        self._last_warning_us: int | None = None
+
+    def add(self, moved_us: int, lead_us: int, now_us: int) -> None:
+        """
+        Count a move, and warn about the moves since the last warning once that is long enough ago.
+
+        :param moved_us: How far the play timeline moved.
+        :param lead_us: How far ahead of now the audio after the move is scheduled.
+        :param now_us: The time of the move on the clock of the push stream.
+        """
+        self._moves += 1
+        self._moved_us += moved_us
+        self._lead_us = lead_us
+        if (
+            self._last_warning_us is None
+            or now_us - self._last_warning_us >= _MOVE_WARNING_INTERVAL_US
+        ):
+            self.flush()
+            self._last_warning_us = now_us
+
+    def flush(self) -> None:
+        """Warn about the moves that no warning reported yet."""
+        if not self._moves:
+            return
+        self._logger.warning(
+            "Play timeline moved %d time(s), %+.1f ms in all: the audio came later than the "
+            "%.1f ms ahead the players need it, so they all played a gap",
+            self._moves,
+            self._moved_us / 1000,
+            self._lead_us / 1000,
+        )
+        self._moves = self._moved_us = 0
 
 
 class SendspinPlaybackSession:
@@ -377,6 +560,31 @@ class SendspinPlaybackSession:
         self._faded_in_offsets: set[int] = set()
         self._producer_task: asyncio.Task[None] | None = None
         self._replacement: _ItemReplacement | None = None
+        # the announcement mixed into the session audio
+        self._announcement: AnnouncementOverlay | None = None
+        # wakes a commit loop that waits for audio, while a playback runs
+        self._wake_commit_loop: Callable[[], None] | None = None
+        # Held while the member DSP processes are (re)started or fed: they take the session
+        # audio in order, also the audio an announcement has them process again.
+        self._dsp_feed_lock = asyncio.Lock()
+        # bumped when the member DSP processes were fed all queued audio again
+        self._dsp_generation = 0
+        self._dsp_refeed_task: asyncio.Task[None] | None = None
+        # the queued chunks that task still has to feed, the one it feeds now first
+        self._dsp_refeed_chunks: deque[_PendingChunk] = deque()
+        # where in the session audio the audio starts that every member got in the format
+        # it has now: a member takes no cut in audio it was sent in another format
+        self._member_format_offset_us = 0
+        # whether the session started while the DSP of one of its clients was live, which
+        # gives its filter processes a chain that can be switched
+        self._switching = False
+        # whether the session still follows DSP changes live, with a short buffer. Once no
+        # DSP of its clients is live any more it buffers far ahead until it ends
+        self._short_buffer = False
+        # the DSP configs that were live at some time in the session, by their id
+        self._live_dsp_ids: set[str] = set()
+        # the handovers of members that joined on an older filter chain than their config names
+        self._join_handovers: set[asyncio.Task[LiveDspAnswer | None]] = set()
 
     def flow_track_anchor_us(self, track_start_offset_us: int) -> int | None:
         """
@@ -489,6 +697,77 @@ class SendspinPlaybackSession:
         task.cancel()
         return await asyncio.shield(replacement.done)
 
+    @property
+    def plays_audio(self) -> bool:
+        """Return whether the session is sending audio that has not come to its end."""
+        push_stream = self._push_stream
+        return (
+            self._wake_commit_loop is not None
+            and push_stream is not None
+            and not push_stream.is_stopped
+            and self._timeline_start_us is not None
+            and not self._audio_ended
+        )
+
+    def can_mix_announcement(self) -> bool:
+        """Return whether an announcement can be mixed into the audio the session sends."""
+        return self.earliest_announcement_us() is not None
+
+    def earliest_announcement_us(self) -> int | None:
+        """
+        Return the server-clock time an announcement can start at.
+
+        None when it cannot be mixed in: nothing plays, the audio is about to end, or the
+        audio that was sent would keep the announcement waiting too long.
+        """
+        push_stream = self._push_stream
+        if push_stream is None or not self.plays_audio:
+            return None
+        earliest_us, sent_until_us, resend = self._replaceable_audio(push_stream)
+        # without audio to send again, it starts with the audio that is sent next
+        start_us = resend[0].start_time_us if resend else sent_until_us
+        if start_us - earliest_us > _ANNOUNCEMENT_MAX_WAIT_US:
+            return None
+        # a start between two chunks waits for the next one
+        return max(earliest_us + _PRODUCER_SLICE_US, start_us)
+
+    def mix_announcement(self, overlay: AnnouncementOverlay) -> bool:
+        """
+        Mix an announcement into the session audio, as soon as the players can take it.
+
+        The overlay tells when it starts and ends. End it with end_announcement.
+
+        :param overlay: The announcement, in the audio format of the session.
+        :return: False when the session cannot mix it in (any more), or plays another one.
+        """
+        wake_commit_loop = self._wake_commit_loop
+        if (
+            self._announcement is not None
+            or wake_commit_loop is None
+            or not self.can_mix_announcement()
+            or overlay.pcm_format != self._pcm_format
+        ):
+            return False
+        self._announcement = overlay
+        wake_commit_loop()
+        return True
+
+    def end_announcement(self, overlay: AnnouncementOverlay) -> None:
+        """
+        Stop mixing an announcement into the session audio.
+
+        :param overlay: The announcement, as given to mix_announcement.
+        """
+        if self._announcement is overlay:
+            self._announcement = None
+            # also one that was not placed yet, which nothing waits for any longer then
+            overlay.cancel()
+
+    @property
+    def pcm_format(self) -> AudioFormat:
+        """Return the audio format of the session."""
+        return self._pcm_format
+
     # -- Public API ------------------------------------------------------------
 
     async def transfer_to(self, new_player: SendspinPlayer) -> None:
@@ -497,8 +776,8 @@ class SendspinPlaybackSession:
 
         Used during dynamic leader switching to keep the push stream alive
         while the old leader is removed from the sendspin group. The PushStream
-        and all internal state (pipelines, history, join-catchup) stay intact;
-        only the owning player reference is updated and the new leader leaves the member set.
+        and all internal state (pipelines, history, join-catchup) stay intact; the new
+        leader takes over the playing media and its position, and leaves the member set.
 
         Cleans up the old leader's pipeline/channel state so its FFmpeg
         processor is released.
@@ -508,6 +787,9 @@ class SendspinPlaybackSession:
         old_leader_id = self.player.protocol_id
         # the session follows its items through the player's current media
         new_player._attr_current_media = self.player.current_media
+        # only the owner is given the position, so the new owner's own is stale
+        new_player._attr_elapsed_time = self.player.elapsed_time
+        new_player._attr_elapsed_time_last_updated = self.player.elapsed_time_last_updated
         self.player = new_player
         # Release the old leader's DSP pipeline -- it's no longer in the group
         # and _refresh_member_mappings won't touch it since it only iterates
@@ -528,8 +810,8 @@ class SendspinPlaybackSession:
 
         :param reason: Why the task is being cancelled, for logging and the cancel message.
         :param keep_stream: Keep the stream active for a track change and only have clients
-            clear their buffers. Ignored while legacy clients are allowed, since they might
-            mishandle stream/clear.
+            clear their buffers. Unencrypted clients and clients on a wire from before Sendspin
+            spec #177 get their stream ended instead.
         """
         task = self.playback_task
         if task is None:
@@ -538,9 +820,6 @@ class SendspinPlaybackSession:
             if self.playback_task is task:
                 self.playback_task = None
             return
-        provider = cast("SendspinProvider", self.player.provider)
-        if provider.server_api.allow_noncompliant_clients:
-            keep_stream = False
         self.player.logger.debug("Cancelling playback task (%s)", reason)
         self._cancel_requested = True
         task.cancel(msg=reason)
@@ -711,7 +990,10 @@ class SendspinPlaybackSession:
 
         await self._stop_join_catchup(player_id)
 
-        ffmpeg_obj = self._create_member_ffmpeg(pipeline.config.filter_params)
+        # read once, as a change made while the processor starts replaces the config
+        config = pipeline.config
+        filter_params = config.filter_params
+        ffmpeg_obj = self._create_member_ffmpeg(config)
         pcm_format = self._pcm_format
         processor = _BufferedFfmpegProcessor(ffmpeg_obj, pcm_format)
         await processor.start()
@@ -759,6 +1041,7 @@ class SendspinPlaybackSession:
                         input_queue=input_queue,
                         writer_task=writer_task,
                         drainer_task=drainer_task,
+                        filter_params=filter_params,
                         history_end_us=history_end_us,
                     )
                     self._join_catchup[player_id] = state
@@ -899,6 +1182,11 @@ class SendspinPlaybackSession:
                     return
                 old_processor = pipeline.processor
                 pipeline.processor = state.processor
+                joined_with_older_chain = state.filter_params != pipeline.config.filter_params
+                if joined_with_older_chain:
+                    # the config names the chain that plays, which the handover below starts from
+                    pipeline.config = replace(pipeline.config, filter_params=state.filter_params)
+                    self._pipeline_config_cache[player_id] = pipeline.config
             if state.snapshot_task is not None:
                 state.snapshot_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
@@ -913,6 +1201,12 @@ class SendspinPlaybackSession:
             state.drainer_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await state.drainer_task
+        if joined_with_older_chain:
+            # not awaited, as the chain lands in the reads of the caller
+            handing_over = asyncio.create_task(self._hand_over_member(player_id))
+            self._join_handovers.add(handing_over)
+            handing_over.add_done_callback(self._join_handovers.discard)
+            self._attach_task_exception_logger(handing_over, f"join_handover_{player_id}")
         if self._producer_eof_sent and pipeline.config.requires_transform:
             with suppress(Exception):
                 await pipeline.processor.write_eof()
@@ -938,7 +1232,7 @@ class SendspinPlaybackSession:
 
     # -- Playback pipeline -----------------------------------------------------
 
-    async def _run_playback(self, media: PlayerMedia) -> None:  # noqa: C901, PLR0915
+    async def _run_playback(self, media: PlayerMedia) -> None:  # noqa: C901, PLR0912, PLR0915
         """
         Run the playback pipeline for a single media session.
 
@@ -970,11 +1264,12 @@ class SendspinPlaybackSession:
                 else self._get_item_streamdetails(media)
             )
             self._start_mixes = self._get_start_mixes(media)
+            self._live_dsp_ids = set()
+            self._switching = self._short_buffer = self._has_live_switch()
             await self._follow_session_sample_rate(
                 [client.client_id for client in self.player.api.group.clients]
             )
             self._pcm_format, self._sendspin_pcm_format = self._select_session_pcm_formats()
-            flow_restart = self._flow_restart_of_this_playback()
             self._queue_id = media.source_id
             self._queue_session_id = get_media_session_id(media)
             self._pipeline_config_cache.clear()
@@ -982,6 +1277,8 @@ class SendspinPlaybackSession:
                 "Sendspin session PCM format: %d Hz / F32",
                 self._pcm_format.sample_rate,
             )
+            # the group this playback streams to, which stays behind when its leader leaves it
+            group = self.player.api.group
             push_stream = self._create_push_stream()
             push_stream.set_live_source(self._is_live_source(media))
             async with self._state_lock:
@@ -990,6 +1287,7 @@ class SendspinPlaybackSession:
                 self._producer_eof_sent = False
                 self._history.clear()
                 self._produced_audio_us = 0
+                self._member_format_offset_us = 0
                 self._timeline_start_us = None
                 self._mapping_dirty = True
             setup_done = True
@@ -1006,12 +1304,19 @@ class SendspinPlaybackSession:
             if not setup_done and source_stream is not None:
                 await source_stream.aclose()
         # Bounded queue between producer (stream reader) and consumer (committer).
-        pending_chunks: asyncio.Queue[_PendingChunk | None] = asyncio.Queue(
-            maxsize=_PRODUCER_BACKLOG_SIZE
-        )
+        pending_chunks = _PendingQueue(maxsize=_PRODUCER_BACKLOG_SIZE)
         # Shadow deque mirroring pending_chunks for join-catchup backlog peeking.
         pending_backlog: deque[_PendingChunk] = deque()
         pending_duration_us = 0
+
+        def _wake_commit_loop() -> None:
+            # a commit loop that waits for audio does not see an announcement to start
+            if pending_chunks.empty():
+                wake_up = _PendingChunk(pcm=b"", duration_us=0)
+                pending_chunks.put_nowait(wake_up)
+                pending_backlog.append(wake_up)
+
+        self._wake_commit_loop = _wake_commit_loop
         # Set once the first commit may go out. Live audio has nothing ahead to wait for.
         start_queued = asyncio.Event()
         if self._plays_live_audio(media):
@@ -1054,7 +1359,54 @@ class SendspinPlaybackSession:
                         item_media.source_id, item_media.queue_item_id
                     )
                 item_media = await _next_item_media(item_media)
+            await _play_out_announcement()
             self._audio_ended = True
+
+        async def _play_out_announcement() -> None:
+            # an announcement that runs past the last audio plays on over silence
+            if (overlay := self._announcement) is None:
+                return
+            placed = asyncio.create_task(overlay.wait_placed())
+            try:
+                await asyncio.wait({placed, commit_task}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                placed.cancel()
+                await asyncio.gather(placed, return_exceptions=True)
+            while (
+                self._announcement is overlay
+                and not overlay.cancelled
+                and (end_offset_us := overlay.end_offset_us) is not None
+                and (
+                    silence := self._silence_for_duration_us(
+                        min(_PRODUCER_SLICE_US, end_offset_us - produced_us)
+                    )
+                )
+            ):
+                await _queue_chunk(
+                    _PendingChunk(silence, self._duration_us(silence, self._pcm_format))
+                )
+
+        async def _queue_chunk(pending: _PendingChunk) -> None:
+            nonlocal pending_duration_us, produced_us
+            async with self._dsp_feed_lock:
+                await self._refresh_member_mappings()
+            await pending_chunks.put(pending)
+            if (overlay := self._announcement) is not None:
+                pending.pcm = overlay.mix(pending.pcm, produced_us, self._pcm_format)
+            pending_backlog.append(pending)
+            pending_duration_us += pending.duration_us
+            # A full queue blocks the producer, so it cannot grow any further.
+            if pending_duration_us >= _START_QUEUE_US or pending_chunks.full():
+                start_queued.set()
+            produced_us += pending.duration_us
+            dsp_generation = self._dsp_generation
+            async with self._dsp_feed_lock:
+                # an announcement that started meanwhile had the member DSP processes take
+                # all queued audio again, this chunk included
+                if dsp_generation == self._dsp_generation:
+                    await self._transform_member_chunks(
+                        await self._live_transform_pipelines(), pending.pcm
+                    )
 
         async def _next_item_media(item_media: PlayerMedia) -> PlayerMedia | None:
             while True:
@@ -1113,13 +1465,15 @@ class SendspinPlaybackSession:
                 await asyncio.sleep((remaining_us - lead_us) / 1_000_000)
 
         async def _produce_item_chunks(item_media: PlayerMedia) -> None:
-            nonlocal pending_duration_us, produced_us
             starts_item = item_media if self._item_starts else None
             self._item_starts.append((produced_us, item_media))
             audio_source: AsyncGenerator[bytes] | None = None
             completed = False
             try:
                 await self._load_item_streamdetails(item_media)
+                realtime_since_us = (
+                    push_stream.now_us() if self._leaves_source_room_for_fade(item_media) else None
+                )
                 if starts_item is not None:
                     await _switch_to_item_format(item_media)
                 audio_source = (
@@ -1129,7 +1483,6 @@ class SendspinPlaybackSession:
                         item_media,
                         self._pcm_format,
                         self.player.protocol_id,
-                        flow_restart=flow_restart,
                     )
                 )
                 async for chunk in audio_source:
@@ -1143,40 +1496,19 @@ class SendspinPlaybackSession:
                         duration_us = self._duration_us(slice_chunk, self._pcm_format)
                         if duration_us <= 0:
                             continue
-                        await self._refresh_member_mappings()
                         pending = _PendingChunk(
                             pcm=slice_chunk, duration_us=duration_us, starts_item=starts_item
                         )
                         starts_item = self._opening_item = None
-                        await pending_chunks.put(pending)
-                        pending_backlog.append(pending)
-                        pending_duration_us += duration_us
-                        # A full queue blocks the producer, so it cannot grow any further.
-                        if pending_duration_us >= _START_QUEUE_US or pending_chunks.full():
-                            start_queued.set()
-                        produced_us += duration_us
-                        join_pending_ids, pipelines = await self._snapshot_active_pipelines()
-                        transform_pipelines: list[_MemberPipeline] = []
-                        for member_id, pipeline in pipelines:
-                            if not pipeline.config.requires_transform:
-                                continue
-                            if member_id in join_pending_ids:
-                                continue
-                            transform_pipelines.append(pipeline)
-                        results = await asyncio.gather(
-                            *(
-                                self._transform_member_chunk(pipeline, slice_chunk)
-                                for pipeline in transform_pipelines
-                            ),
-                            return_exceptions=True,
+                        await _queue_chunk(pending)
+                    if realtime_since_us is not None:
+                        await _play_out(
+                            max(
+                                _realtime_send_ahead_us(push_stream.now_us() - realtime_since_us),
+                                self._announcement_lead_us(),
+                                self._scheduled_lead_us() + _REALTIME_LEAD_HEADROOM_US,
+                            )
                         )
-                        for pipeline, result in zip(transform_pipelines, results, strict=True):
-                            if isinstance(result, BaseException):
-                                self.player.logger.warning(
-                                    "Transform push failed for channel %s: %s",
-                                    pipeline.channel_id,
-                                    result,
-                                )
                 completed = True
             except MusicAssistantError as err:
                 # an item that fails after another one keeps that one's audio playing
@@ -1209,6 +1541,8 @@ class SendspinPlaybackSession:
                 self._sendspin_pcm_format = sendspin_pcm_format
                 self._producer_eof_sent = False
             await self._restart_member_pipelines()
+            if (overlay := self._announcement) is not None:
+                await overlay.convert(pcm_format)
             self.player.logger.debug(
                 "Sendspin session PCM format: %d Hz / F32", pcm_format.sample_rate
             )
@@ -1237,14 +1571,19 @@ class SendspinPlaybackSession:
             queued = [pending_chunks.get_nowait() for _ in range(pending_chunks.qsize())]
             for _ in queued:
                 pending_chunks.task_done()
+            dropped: list[_PendingChunk] = []
             while pending_backlog and produced_us > offset_us:
-                produced_us -= pending_backlog.pop().duration_us
-            for pending in queued[: len(pending_backlog)]:
-                pending_chunks.put_nowait(pending)
+                dropped.append(pending_backlog.pop())
+                produced_us -= dropped[-1].duration_us
+            # audio an announcement has sent again can be more than the queue takes
+            pending_chunks.requeue(
+                [pending for pending in queued[: len(pending_backlog)] if pending is not None]
+            )
             produced_us = offset_us
             if pending_backlog:
                 # nothing from the cut on was committed, so the cut needs no stream/clear
                 replacement.done.set_result(True)
+            await self._drop_from_dsp_refeed(dropped)
             # the member DSP processes hold back their last chunk until their input ends
             self._producer_eof_sent = True
             await self._write_eof_to_member_pipelines()
@@ -1258,7 +1597,10 @@ class SendspinPlaybackSession:
                     ),
                     None,
                 )
-            if cut_us is not None and not await push_stream.clear_from(cut_us):
+            if cut_us is not None and (
+                cut_us < push_stream.now_us() + self._announcement_lead_us()
+                or not await push_stream.clear_from(cut_us)
+            ):
                 return False
             async with self._state_lock:
                 self._history = deque(
@@ -1446,6 +1788,10 @@ class SendspinPlaybackSession:
                 pending = await pending_chunks.get()
                 if pending is None:
                     break
+                if await self._start_pending_announcement(
+                    pending, push_stream, pending_chunks, pending_backlog
+                ):
+                    continue
                 pending_backlog.popleft()
                 pending_duration_us = max(0, pending_duration_us - pending.duration_us)
                 # a member that joined before the start gets its audio in the commits after
@@ -1456,9 +1802,7 @@ class SendspinPlaybackSession:
                 if pending.starts_item is not None:
                     client_ids = [client.client_id for client in self.player.api.group.clients]
                     if streamdetails := self._get_item_streamdetails(pending.starts_item):
-                        # each player's new format starts where the audio it was sent ends
-                        self._item_streamdetails = streamdetails
-                        await self._follow_session_sample_rate(client_ids, later_item=True)
+                        await self._follow_later_item(client_ids, streamdetails)
                     for client_id in client_ids:
                         self._get_output_plan(client_id, pending.starts_item.queue_item_id)
                 push_stream.prepare_audio(
@@ -1503,7 +1847,20 @@ class SendspinPlaybackSession:
                     # Stream stopped since it was replaced by another stream
                     self.player.logger.debug("Stopping commit loop due to stopped push stream")
                     break
-                await push_stream.sleep_to_limit_buffer(_PRODUCER_BUFFER_LIMIT_US)
+                # a commit in flight when the stream stopped returns without sending its audio
+                if not push_stream.is_stopped:
+                    for pipeline in transform_pipelines:
+                        if pipeline.processor is not None:
+                            pipeline.processor.mark_played_until(
+                                int(commit_start_us) + pending.duration_us
+                            )
+                if self._short_buffer and not self._has_live_switch():
+                    self._short_buffer = False
+                await push_stream.sleep_to_limit_buffer(
+                    self._switching_buffer_limit_us()
+                    if self._short_buffer
+                    else _PRODUCER_BUFFER_LIMIT_US
+                )
                 commit_now_us = push_stream.now_us()
                 committed_history_chunk = _HistoryChunk(
                     start_time_us=int(commit_start_us),
@@ -1525,6 +1882,10 @@ class SendspinPlaybackSession:
                     self._history.append(committed_history_chunk)
                     anchor_us = self._playing_timeline_start_us_locked(commit_now_us)
                     self._timeline_start_us = anchor_us
+                    if (overlay := self._announcement) is not None:
+                        overlay.on_committed(
+                            self._produced_audio_us, int(commit_start_us), pending.duration_us
+                        )
                     self._produced_audio_us += pending.duration_us
                     self._prune_history_locked(commit_now_us)
                 commit_count += 1
@@ -1533,32 +1894,40 @@ class SendspinPlaybackSession:
                 if commit_count == 1:
                     first_lead_us = lead_us
                 elif (
-                    commit_count <= _START_LOG_COMMITS
-                    and previous_timeline_start_us is not None
+                    previous_timeline_start_us is not None
                     # anything smaller is rounding
-                    and abs(timeline_start_us - previous_timeline_start_us) >= 1_000
+                    and abs(moved_us := timeline_start_us - previous_timeline_start_us) >= 1_000
                 ):
-                    self.player.logger.debug(
-                        "Play timeline moved %+.1f ms at commit %d of the stream: the commit "
-                        "before it and what follows it took %.1f ms, then getting the audio "
-                        "of this one ready %.1f ms; scheduled %.1f ms ahead, the first commit "
-                        "%.1f ms",
-                        (timeline_start_us - previous_timeline_start_us) / 1000,
-                        commit_count,
-                        (waiting_since_us - previous_commit_called_us) / 1000,
-                        (commit_called_us - waiting_since_us) / 1000,
-                        lead_us / 1000,
-                        first_lead_us / 1000,
-                    )
+                    if commit_count <= _START_LOG_COMMITS:
+                        self.player.logger.debug(
+                            "Play timeline moved %+.1f ms at commit %d of the stream: the commit "
+                            "before it and what follows it took %.1f ms, then getting the audio "
+                            "of this one ready %.1f ms; scheduled %.1f ms ahead, the first "
+                            "commit %.1f ms",
+                            moved_us / 1000,
+                            commit_count,
+                            (waiting_since_us - previous_commit_called_us) / 1000,
+                            (commit_called_us - waiting_since_us) / 1000,
+                            lead_us / 1000,
+                            first_lead_us / 1000,
+                        )
+                    else:
+                        timeline_moves.add(moved_us, lead_us, commit_now_us)
                 previous_timeline_start_us = timeline_start_us
                 previous_commit_called_us = commit_called_us
                 await _report_timeline(anchor_us, commit_now_us)
                 await self._fanout_history_chunk_to_join_processors(committed_history_chunk)
                 pending_chunks.task_done()
 
+        timeline_moves = _TimelineMoveWarnings(self.player.logger)
         commit_task = asyncio.create_task(_commit_pending_chunks())
         self._attach_task_exception_logger(commit_task, "commit_pending_chunks")
+        # however the stream ends, the moves since the last warning are reported too
+        commit_task.add_done_callback(lambda _task: timeline_moves.flush())
         producer_stopped_cleanly = False
+        remove_dsp_handler = self.player.mass.streams.audio.add_live_dsp_handler(
+            self._hand_over_dsp, self._takes_dsp_changes
+        )
         try:
             item_media: PlayerMedia | None = media
             while item_media is not None:
@@ -1593,6 +1962,7 @@ class SendspinPlaybackSession:
                 self._replacement = None
                 if not replacement.done.done():
                     replacement.done.set_result(True)
+            remove_dsp_handler()
             if producer_stopped_cleanly and not self._cancel_requested and not commit_task.done():
                 # Mark EOF so that catchup processors promoted after this
                 # point also get flushed (see _promote_join_catchup_processor).
@@ -1637,11 +2007,12 @@ class SendspinPlaybackSession:
             for task_id in (anchor_move_task_id, first_heard_task_id, item_start_task_id):
                 self.player.mass.cancel_timer(task_id)
                 self.player.mass.cancel_task(task_id)
+            self._wake_commit_loop = None
+            await self._stop_dsp_refeed()
             with suppress(Exception):
-                # Same condition as the group.stop() below, so we snapshot on exactly the
-                # paths where a group STOP is already emitted. That stop resets the reported
-                # position to 0 (spec: stop rewinds), so the snapshot only carries the
-                # position if the stop below raises.
+                # Same condition as the group.stop() at a natural end below. That stop resets
+                # the reported position to 0 (spec: stop rewinds), so the snapshot only
+                # carries the position if the stop below raises.
                 self._stop_push_stream(
                     snapshot_progress=producer_stopped_cleanly and not self._cancel_requested,
                 )
@@ -1649,12 +2020,18 @@ class SendspinPlaybackSession:
             await self._clear_member_pipelines()
             await self._reset_session_state()
             self.player.on_upcoming_item_changed()
-            # Only emit a group STOP when MA stream playback reached natural EOF.
-            # Skip this on cancellation/error paths to avoid stop-event races with transitions.
             if producer_stopped_cleanly and not self._cancel_requested:
                 with suppress(Exception):
                     # the clip of an announcement ends where the held track stands still
-                    await self.player.api.group.stop(keep_progress=self.player.announcement_held())
+                    await group.stop(keep_progress=self.player.announcement_held())
+            elif not group.has_active_stream and (
+                not self._cancel_requested or group is not self.player.api.group
+            ):
+                # Nothing takes over from a playback that failed, or whose leader left the
+                # group, so its players would keep reporting playing without a stream. A cancel
+                # for new media, a seek or a stop leaves the group to its caller.
+                with suppress(Exception):
+                    await group.stop(keep_progress=True)
 
     # -- Join injection --------------------------------------------------------
 
@@ -1863,13 +2240,11 @@ class SendspinPlaybackSession:
                 self._preassigned_channels.pop(player_id, None)
             processor: _BufferedFfmpegProcessor | None = None
             if config.requires_transform:
-                ffmpeg_obj = self._create_member_ffmpeg(config.filter_params)
+                ffmpeg_obj = self._create_member_ffmpeg(config)
                 processor = _BufferedFfmpegProcessor(ffmpeg_obj, self._pcm_format)
-                if (
-                    self._push_stream is not None
-                    and PlaybackMethod.PLAYER_QUEUE in self.player.playback_methods
-                ):
-                    # a player switching format resumes from this cache where its sent audio ends
+                if self._push_stream is not None:
+                    # An announcement is cut into the audio a player was sent, and a player
+                    # switching format resumes where its sent audio ends, from this cache.
                     self._push_stream.enable_pcm_cache_for_channel(channel_id)
                 start_processor = processor
             pipeline = _MemberPipeline(
@@ -1896,6 +2271,130 @@ class SendspinPlaybackSession:
             await self._close_member_ffmpeg(release_processor)
         return pipeline
 
+    def _takes_dsp_changes(self, dsp_config_id: str) -> bool:
+        """Return whether a member plays a DSP config and takes a change of it while it plays."""
+        return self._short_buffer and any(
+            pipeline.config.dsp_config_id == dsp_config_id
+            for pipeline in self._member_pipelines.values()
+        )
+
+    async def _hand_over_dsp(
+        self, dsp_config_id: str, heard_late: bool = False
+    ) -> LiveDspAnswer | None:
+        """
+        Switch the members that play a changed DSP config to it without a gap.
+
+        :param dsp_config_id: The player whose DSP config changed.
+        :param heard_late: Whether the change may be heard once the buffered audio has played.
+        :return: None when no member plays it, else whether every member that does took it and
+            the event loop time the first of them plays it.
+        """
+        async with self._state_lock:
+            player_ids = [
+                player_id
+                for player_id, pipeline in self._member_pipelines.items()
+                if pipeline.config.dsp_config_id == dsp_config_id
+            ]
+            # a member that is still joining reads the changed config once it gets its pipeline
+            for player_id, config in list(self._pipeline_config_cache.items()):
+                if (
+                    config.dsp_config_id == dsp_config_id
+                    and player_id not in self._member_pipelines
+                ):
+                    del self._pipeline_config_cache[player_id]
+        if not player_ids:
+            return None
+        if not (self._short_buffer or heard_late):
+            # the change would be heard only once the long buffer has played
+            return LiveDspAnswer(taken=False)
+        # together, so the speakers of a multi-channel player switch at about the same audio
+        results = await asyncio.gather(
+            *(self._hand_over_member(player_id, heard_late) for player_id in player_ids)
+        )
+        answers = [result for result in results if result is not None]
+        if not answers:
+            return None
+        return LiveDspAnswer(
+            all(answer.taken for answer in answers),
+            min(
+                (answer.heard_at for answer in answers if answer.heard_at is not None), default=None
+            ),
+        )
+
+    async def _hand_over_member(
+        self, player_id: str, heard_late: bool = False
+    ) -> LiveDspAnswer | None:
+        """
+        Switch one member to the filter chain its config names now, without a gap in its audio.
+
+        :param player_id: The member whose DSP config changed.
+        :param heard_late: Whether the change may be heard once the buffered audio has played,
+            which is then told without a time.
+        :return: None when its pipeline is gone, else whether the member plays that chain from
+            now on and the event loop time it does, when that can be told.
+        """
+        pipeline = self._member_pipelines.get(player_id)
+        if pipeline is None:
+            return None
+        # one change after the other, so the member ends on the newest one
+        async with pipeline.hand_over_lock:
+            config = self._read_pipeline_config(player_id, publish=False)
+            while True:
+                async with self._state_lock:
+                    if self._member_pipelines.get(player_id) is not pipeline:
+                        # the member left, or its next pipeline reads the config again
+                        return None
+                    if pipeline.config.signature == config.signature:
+                        self._read_pipeline_config(player_id)
+                        # the chain may be one it took before and does not play yet
+                        heard_at = pipeline.chain_heard_at
+                        if heard_at is not None and heard_at <= self.player.mass.loop.time():
+                            heard_at = None
+                        return LiveDspAnswer(True, heard_at)
+                    processor = pipeline.processor
+                    if processor is None or not (
+                        pipeline.config.requires_transform and config.requires_transform
+                    ):
+                        # more than the filter chain changed
+                        return LiveDspAnswer(taken=False)
+                try:
+                    frame = await processor.hand_over(config.filter_params)
+                except AudioError as err:
+                    if (
+                        pipeline.processor is processor
+                        and self._member_pipelines.get(player_id) is pipeline
+                    ):
+                        self.player.logger.warning(
+                            "Could not change the DSP of %s live: %s", player_id, err
+                        )
+                        return LiveDspAnswer(taken=False)
+                    # the member left, or a join catch-up promoted meanwhile replaced the processor
+                    continue
+                async with self._state_lock:
+                    if (
+                        pipeline.processor is processor
+                        and self._member_pipelines.get(player_id) is pipeline
+                    ):
+                        pipeline.config = config
+                        self._pipeline_config_cache[player_id] = config
+                        break
+            pipeline.chain_heard_at = None
+            # the playback details show a plan once its member plays it
+            self._read_pipeline_config(player_id)
+            if heard_late:
+                # the time is told from a commit, which the next change would have to wait for
+                return LiveDspAnswer(taken=True)
+            if frame is not None and (push_stream := self._push_stream) is not None:
+                # a commit that does not come leaves the change without a time
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(_HANDOVER_LAND_TIMEOUT_SECONDS):
+                        play_time_us = await processor.play_time_us(frame)
+                    if play_time_us is not None:
+                        ahead_us = max(0, play_time_us - push_stream.now_us())
+                        now = self.player.mass.loop.time()
+                        pipeline.chain_heard_at = now + ahead_us / 1_000_000
+            return LiveDspAnswer(True, pipeline.chain_heard_at)
+
     def _get_pipeline_config_cached(
         self,
         player_id: str,
@@ -1909,8 +2408,14 @@ class SendspinPlaybackSession:
         self._pipeline_config_cache[player_id] = config
         return config
 
-    def _read_pipeline_config(self, player_id: str) -> _PipelineConfig:
-        """Read MA config and determine if member needs a dedicated DSP channel."""
+    def _read_pipeline_config(self, player_id: str, *, publish: bool = True) -> _PipelineConfig:
+        """
+        Read MA config and determine if member needs a dedicated DSP channel.
+
+        :param player_id: The member the config is for.
+        :param publish: False to keep its output plan out of the playback details, for a
+            config the member has not taken yet.
+        """
         provider = cast("SendspinProvider", self.player.provider)
         if provider.is_silent_client(player_id):
             # a client that renders nothing takes the audio as it is
@@ -1929,24 +2434,30 @@ class SendspinPlaybackSession:
         queue_item_id = (
             newest.queue_item_id if newest is not None and self._takes_handovers(newest) else None
         )
-        output_plan = self._get_output_plan(player_id, queue_item_id)
+        output_plan = self._get_output_plan(player_id, queue_item_id, publish=publish)
         filter_params = tuple(output_plan.filter_params) if output_plan is not None else ()
         # a ComplexFilter (e.g. convolution) is never a plain string, so it always counts
         custom_filter_graph = any(
             not isinstance(param, str) or param.strip() for param in filter_params
         )
-        requires_transform = dsp_enabled or custom_filter_graph
+        requires_transform = dsp_enabled or custom_filter_graph or self._has_dsp_stage(player_id)
         return _PipelineConfig(
             requires_transform=requires_transform,
             filter_params=filter_params,
+            dsp_config_id=output_plan.dsp_config_id if output_plan is not None else None,
+            follows_volume=output_plan is not None
+            and plays_loudness(output_plan.output_details.dsp),
         )
 
-    def _get_output_plan(self, player_id: str, queue_item_id: str | None) -> AudioOutputPlan | None:
+    def _get_output_plan(
+        self, player_id: str, queue_item_id: str | None, *, publish: bool = True
+    ) -> AudioOutputPlan | None:
         """
         Return a player's output plan at the session format, and report it for a queue item.
 
         :param player_id: The player the plan is for.
         :param queue_item_id: The queue item the plan is reported for, or None for the session.
+        :param publish: False to return the plan without reporting it.
         """
         provider = cast("SendspinProvider", self.player.provider)
         if provider.is_silent_client(player_id):
@@ -1965,6 +2476,7 @@ class SendspinPlaybackSession:
                 queue_item_id=queue_item_id,
                 channel=channel,
                 with_subwoofer=with_subwoofer,
+                publish=publish,
             )
         except Exception as err:  # noqa: BLE001 - any failure means no dedicated dsp channel
             self.player.logger.debug("Could not build the output plan for %s: %s", player_id, err)
@@ -1976,6 +2488,36 @@ class SendspinPlaybackSession:
             return None
         queue_item = self.player.mass.player_queues.get_item(media.source_id, media.queue_item_id)
         return queue_item.streamdetails if queue_item else None
+
+    def _leaves_source_room_for_fade(self, media: PlayerMedia) -> bool:
+        """Return whether a queue item is a track from a just-in-time source on a queue that fades."""
+        streamdetails = self._get_item_streamdetails(media)
+        if (
+            not media.source_id
+            or streamdetails is None
+            or not streamdetails.is_realtime
+            or streamdetails.media_type != MediaType.TRACK
+        ):
+            return False
+        mass = self.player.mass
+        queue = mass.player_queues.get(media.source_id)
+        return (
+            queue is not None and mass.streams.get_crossfade_mode(queue) != CrossfadeMode.DISABLED
+        )
+
+    async def _follow_later_item(self, client_ids: list[str], streamdetails: StreamDetails) -> None:
+        """
+        Let the players' formats follow a later item, whose first audio is committed next.
+
+        :param client_ids: The clients of the group.
+        :param streamdetails: Stream details of the item.
+        """
+        formats = [self._get_member_preferred_format(client_id) for client_id in client_ids]
+        # each player's new format starts where the audio it was sent ends
+        self._item_streamdetails = streamdetails
+        await self._follow_session_sample_rate(client_ids, later_item=True)
+        if formats != [self._get_member_preferred_format(client_id) for client_id in client_ids]:
+            self._member_format_offset_us = self._produced_audio_us
 
     def _get_start_mixes(self, media: PlayerMedia) -> tuple[bool, bool]:
         """
@@ -2067,40 +2609,9 @@ class SendspinPlaybackSession:
         :param streamdetails: Stream details of the item.
         """
         return later_item_sample_rate(
-            self.player.config,
             await self.get_session_sample_rate(streamdetails),
             self._pcm_format.sample_rate,
         )
-
-    def _flow_restart_of_this_playback(self) -> Callable[[StreamDetails], Awaitable[bool]]:
-        """
-        Return what tells the flow stream of the running playback whether it restarts for an item.
-
-        It restarts when a session starting with the item would run at a higher rate, or at
-        another rate while the leader of the group as it is then plays bit-perfect. Call from
-        the playback task. Once that playback has ended the answer is no, so a flow that is
-        being torn down plays out.
-        """
-        playback_task = asyncio.current_task()
-        stream_rate = self._pcm_format.sample_rate
-
-        async def _flow_restart(streamdetails: StreamDetails) -> bool:
-            if (
-                playback_task is None
-                or playback_task.done()
-                or self.playback_task is not playback_task
-            ):
-                return False
-            sample_rate = await self.get_session_sample_rate(streamdetails)
-            # a fixed sample rate setting fixes only the leader's own output
-            leader_mode = self.player.config.get_value(
-                CONF_FLOW_MODE_SAMPLE_RATE, FLOW_MODE_SAMPLE_RATE_SMART
-            )
-            if leader_mode == FLOW_MODE_SAMPLE_RATE_BIT_PERFECT:
-                return sample_rate != stream_rate
-            return sample_rate > stream_rate
-
-        return _flow_restart
 
     def _pick_session_sample_rate(self, source_rate: int, member_rates: list[int]) -> int:
         """
@@ -2178,13 +2689,15 @@ class SendspinPlaybackSession:
 
     # -- FFmpeg lifecycle ------------------------------------------------------
 
-    def _create_member_ffmpeg(self, filter_params: tuple[str | ComplexFilter, ...]) -> FFMpeg:
+    def _create_member_ffmpeg(self, config: _PipelineConfig) -> FFMpeg | FilterHandover:
         """Create per-member FFMpeg for DSP pipeline."""
+        if self._switching or config.follows_volume:
+            return FilterHandover(self._pcm_format, config.filter_params, self.player.logger)
         return FFMpeg(
             audio_input="-",
             input_format=self._pcm_format,
             output_format=self._pcm_format,
-            filter_params=list(filter_params),
+            filter_params=list(config.filter_params),
         )
 
     async def _transform_member_chunk(self, pipeline: _MemberPipeline, chunk: bytes) -> None:
@@ -2212,12 +2725,14 @@ class SendspinPlaybackSession:
 
     async def _write_eof_to_member_pipelines(self) -> None:
         """Flush the member DSP processes, so their last reads return instead of blocking."""
-        _, pipelines = await self._snapshot_active_pipelines()
-        for _, pipeline in pipelines:
-            async with pipeline.push_lock:
-                if pipeline.processor is not None and pipeline.config.requires_transform:
-                    with suppress(Exception):
-                        await pipeline.processor.write_eof()
+        # after the audio an announcement has them process again
+        async with self._dsp_feed_lock:
+            _, pipelines = await self._snapshot_active_pipelines()
+            for _, pipeline in pipelines:
+                async with pipeline.push_lock:
+                    if pipeline.processor is not None and pipeline.config.requires_transform:
+                        with suppress(Exception):
+                            await pipeline.processor.write_eof()
 
     async def _close_member_ffmpeg(self, processor: _BufferedFfmpegProcessor) -> None:
         """Close an ffmpeg processor, suppressing errors."""
@@ -2236,11 +2751,13 @@ class SendspinPlaybackSession:
     async def _restart_member_pipelines(self) -> None:
         """Start the member DSP processes and DSP catch-ups over from the next produced audio."""
         async with self._state_lock:
-            self._pipeline_config_cache.clear()
             self._mapping_dirty = True
             joining = list(self._join_catchup)
         await self._clear_join_catchup()
         await self._clear_member_pipelines()
+        # cleared once the pipelines are gone, as a handover of theirs records its config
+        async with self._state_lock:
+            self._pipeline_config_cache.clear()
         # a member still catching up starts over in the session's current format
         for player_id in joining:
             try:
@@ -2250,6 +2767,321 @@ class SendspinPlaybackSession:
                     "Restarting the DSP catch-up of %s failed: %s", player_id, err
                 )
 
+    async def _start_pending_announcement(
+        self,
+        pending: _PendingChunk,
+        push_stream: PushStream,
+        pending_chunks: _PendingQueue,
+        pending_backlog: deque[_PendingChunk],
+    ) -> bool:
+        """
+        Place an announcement that waits for it in the session audio, from the commit loop.
+
+        :param pending: The chunk taken from the queue for commit.
+        :param push_stream: The stream of the running playback.
+        :param pending_chunks: The chunks waiting for commit.
+        :param pending_backlog: The mirror of that queue.
+        :return: True when the chunk is not to commit now: it went back to the queue
+            behind the audio that is sent again, or it only woke the loop.
+        """
+        overlay = self._announcement
+        if overlay is not None and overlay.pending:
+            pending_chunks.requeue([pending])
+            pending_chunks.task_done()
+            await self._place_announcement(overlay, push_stream, pending_chunks, pending_backlog)
+            return True
+        if pending.pcm:
+            return False
+        pending_backlog.popleft()
+        pending_chunks.task_done()
+        return True
+
+    async def _place_announcement(
+        self,
+        overlay: AnnouncementOverlay,
+        push_stream: PushStream,
+        pending_chunks: _PendingQueue,
+        pending_backlog: deque[_PendingChunk],
+    ) -> None:
+        """
+        Place an announcement in the session audio, at the first audio the players can take.
+
+        Audio that was sent from there on is taken back and queued again, with the
+        announcement mixed in.
+
+        :param overlay: The announcement to place.
+        :param push_stream: The stream of the running playback.
+        :param pending_chunks: The chunks waiting for commit.
+        :param pending_backlog: The mirror of that queue.
+        """
+        async with self._state_lock:
+            earliest_us, sent_until_us, resend = self._replaceable_audio(push_stream)
+        not_before_us = overlay.not_before_us or 0
+        # the last chunk that starts before the announcement does is the first sent again
+        resend = resend[max(0, sum(chunk.start_time_us <= not_before_us for chunk in resend) - 1) :]
+        requeued: list[_PendingChunk] = []
+        if overlay.pcm_format == self._pcm_format and (
+            resend := await self._cut_sent_audio(
+                push_stream, resend, max(earliest_us, not_before_us) + _ANNOUNCEMENT_MAX_WAIT_US
+            )
+        ):
+            cut_us = resend[0].start_time_us
+            cut_offset_us = cut_us - resend[0].timeline_start_us
+            async with self._state_lock:
+                self._history = deque(
+                    chunk for chunk in self._history if chunk.start_time_us < cut_us
+                )
+                self._produced_audio_us = cut_offset_us
+            requeued = [_PendingChunk(chunk.pcm, chunk.duration_us) for chunk in resend]
+            pending_chunks.requeue(requeued)
+            pending_backlog.extendleft(reversed(requeued))
+            start_offset_us = cut_offset_us + max(0, not_before_us - cut_us)
+        elif (
+            overlay.pcm_format != self._pcm_format
+            or sent_until_us - earliest_us > _ANNOUNCEMENT_MAX_WAIT_US
+        ):
+            if self._announcement is overlay:
+                self._announcement = None
+            overlay.fail(
+                NativeAnnouncementUnavailable(
+                    "the audio it was sent cannot be replaced by audio with the announcement"
+                )
+            )
+            return
+        else:
+            # a live source: what was sent plays out and the announcement starts with
+            # the audio that is sent next
+            start_offset_us = self._produced_audio_us + max(0, not_before_us - sent_until_us)
+        if self._announcement is overlay:
+            overlay.start(start_offset_us)
+            # all audio that is (again) waiting for commit was produced without the announcement
+            offset_us = self._produced_audio_us
+            for chunk in pending_backlog:
+                chunk.pcm = overlay.mix(chunk.pcm, offset_us, self._pcm_format)
+                offset_us += chunk.duration_us
+        elif not requeued:
+            # withdrawn while it waited, and nothing was taken back for it
+            return
+        await self._feed_member_pipelines_again(pending_backlog)
+
+    def _replaceable_audio(self, push_stream: PushStream) -> tuple[int, int, list[_HistoryChunk]]:
+        """
+        Return which of the audio that was sent to the players can still be replaced.
+
+        :param push_stream: The stream of the running playback.
+        :return: The server-clock time from which the players can take other audio than
+            they were sent, the time the audio that was sent ends at, and the chunks sent
+            for in between that can be sent again, in order: those the session and every
+            member got in the format they have now.
+        """
+        earliest_us = push_stream.now_us() + self._announcement_lead_us() + _ANNOUNCEMENT_MARGIN_US
+        sent_until_us = (
+            self._history[-1].start_time_us + self._history[-1].duration_us
+            if self._history
+            else earliest_us
+        )
+        pcm_format = self._pcm_format
+        resend: list[_HistoryChunk] = []
+        for chunk in reversed(self._history):
+            if (
+                chunk.start_time_us < earliest_us
+                or chunk.start_time_us - chunk.timeline_start_us < self._member_format_offset_us
+                # mostly the very same format object, which spares comparing all of its fields
+                or (chunk.pcm_format is not pcm_format and chunk.pcm_format != pcm_format)
+            ):
+                break
+            resend.append(chunk)
+        resend.reverse()
+        return earliest_us, sent_until_us, resend
+
+    async def _cut_sent_audio(
+        self, push_stream: PushStream, resend: list[_HistoryChunk], latest_us: int
+    ) -> list[_HistoryChunk]:
+        """
+        Have the players drop audio that was sent to them, to send it again.
+
+        The cut is at the first chunk the stream takes it at: the first one given, else
+        the start of a later item. A player that changes format with an item only takes a
+        cut from that item on.
+
+        :param push_stream: The stream of the running playback.
+        :param resend: The sent chunks that may be sent again, in order.
+        :param latest_us: The latest server-clock time to cut at.
+        :return: The chunks from the cut on, none when the stream takes no cut in time.
+        """
+        item_offsets_us = [offset_us for offset_us, _ in self._item_starts]
+        previous_offset_us = 0
+        for index, chunk in enumerate(resend):
+            if chunk.start_time_us > latest_us:
+                break
+            offset_us = chunk.start_time_us - chunk.timeline_start_us
+            starts_item = any(
+                previous_offset_us < item_offset_us <= offset_us
+                for item_offset_us in item_offsets_us
+            )
+            previous_offset_us = offset_us
+            if (index == 0 or starts_item) and await push_stream.clear_from(chunk.start_time_us):
+                return resend[index:]
+        return []
+
+    async def _feed_member_pipelines_again(self, pending_backlog: deque[_PendingChunk]) -> None:
+        """
+        Start the member DSP processes over with the audio that is waiting for commit.
+
+        Returns once the processes are started. They take the audio in the background,
+        ahead of what the producer feeds them next.
+
+        :param pending_backlog: The chunks waiting for commit, in order.
+        """
+        await self._take_dsp_feed_lock()
+        feeding = False
+        try:
+            # Both with the lock held and in one go: the producer feeds a chunk itself
+            # only when it queued that chunk after this.
+            self._dsp_generation += 1
+            queued = deque(pending_backlog)
+            if any(
+                pipeline.config.requires_transform for pipeline in self._member_pipelines.values()
+            ):
+                await self._restart_member_pipelines()
+            # Processes that were flushed at the end of the queue are only there again once
+            # the mappings are resolved, which the producer leaves to the next chunk it queues.
+            await self._refresh_member_mappings()
+            if pipelines := await self._live_transform_pipelines():
+                # A filter that starts over without the audio before it clicks. So the
+                # processes first take the audio that was sent last, and what they make
+                # of it is dropped.
+                async with self._state_lock:
+                    warm_up = self._dsp_warm_up_chunks()
+                for pipeline in pipelines:
+                    if pipeline.processor is not None:
+                        for chunk in warm_up:
+                            pipeline.processor.discard_output_us(chunk.duration_us)
+                queued.extendleft(reversed(warm_up))
+                self._dsp_refeed_chunks = queued
+                self._dsp_refeed_task = asyncio.create_task(self._feed_queued_chunks(pipelines))
+                self._attach_task_exception_logger(self._dsp_refeed_task, "dsp_refeed")
+                feeding = True
+        finally:
+            if not feeding:
+                self._dsp_feed_lock.release()
+
+    def _dsp_warm_up_chunks(self) -> list[_PendingChunk]:
+        """Return the audio that was sent last, for member DSP processes that start over."""
+        warm_up: list[_PendingChunk] = []
+        duration_us = 0
+        for chunk in reversed(self._history):
+            if chunk.pcm_format != self._pcm_format or duration_us >= _HISTORY_KEEP_PAST_US:
+                break
+            warm_up.append(_PendingChunk(chunk.pcm, chunk.duration_us))
+            duration_us += chunk.duration_us
+        warm_up.reverse()
+        return warm_up
+
+    async def _feed_queued_chunks(self, pipelines: list[_MemberPipeline]) -> None:
+        """
+        Feed the queued chunks to DSP pipelines and release the feed lock the caller holds.
+
+        :param pipelines: The DSP pipelines to feed.
+        """
+        queued = self._dsp_refeed_chunks
+        try:
+            while queued:
+                chunk = queued[0]
+                await self._transform_member_chunks(pipelines, chunk.pcm)
+                if queued and queued[0] is chunk:
+                    queued.popleft()
+            if self._producer_eof_sent:
+                # the processes they replace were flushed, and what waits for that flush
+                # waits for the audio these hold back
+                for pipeline in pipelines:
+                    if pipeline.processor is not None:
+                        with suppress(Exception):
+                            await pipeline.processor.write_eof()
+        finally:
+            self._dsp_feed_lock.release()
+
+    async def _drop_from_dsp_refeed(self, dropped: list[_PendingChunk]) -> None:
+        """
+        Keep chunks that are no longer queued out of the member DSP processes.
+
+        :param dropped: The chunks that were dropped from the end of the queue.
+        """
+        refeed_task, queued = self._dsp_refeed_task, self._dsp_refeed_chunks
+        if refeed_task is None or refeed_task.done() or not queued:
+            return
+        dropped_ids = {id(chunk) for chunk in dropped}
+        while queued and id(queued[-1]) in dropped_ids:
+            queued.pop()
+        if not queued:
+            # It was feeding a dropped chunk. Nothing reads what the processes make of
+            # that audio, so they may never take it.
+            await self._stop_dsp_refeed()
+
+    async def _stop_dsp_refeed(self) -> None:
+        """Stop feeding the queued chunks to the member DSP processes again."""
+        if (refeed_task := self._dsp_refeed_task) is not None:
+            self._dsp_refeed_task = None
+            refeed_task.cancel()
+            await asyncio.gather(refeed_task, return_exceptions=True)
+            # what it did not feed is not kept
+            self._dsp_refeed_chunks.clear()
+
+    async def _live_transform_pipelines(self) -> list[_MemberPipeline]:
+        """Return the member DSP pipelines that take the session audio as it is produced."""
+        join_pending_ids, pipelines = await self._snapshot_active_pipelines()
+        return [
+            pipeline
+            for member_id, pipeline in pipelines
+            if pipeline.config.requires_transform and member_id not in join_pending_ids
+        ]
+
+    async def _transform_member_chunks(
+        self, pipelines: list[_MemberPipeline], chunk: bytes
+    ) -> None:
+        """
+        Push one PCM chunk into member DSP pipelines, logging the ones that fail.
+
+        :param pipelines: The DSP pipelines to push the chunk into.
+        :param chunk: The PCM chunk.
+        """
+        results = await asyncio.gather(
+            *(self._transform_member_chunk(pipeline, chunk) for pipeline in pipelines),
+            return_exceptions=True,
+        )
+        for pipeline, result in zip(pipelines, results, strict=True):
+            if isinstance(result, BaseException):
+                self.player.logger.warning(
+                    "Transform push failed for channel %s: %s", pipeline.channel_id, result
+                )
+
+    async def _take_dsp_feed_lock(self) -> None:
+        """Take the lock on the input of the member DSP processes, for the commit loop."""
+        acquire = asyncio.ensure_future(self._dsp_feed_lock.acquire())
+        try:
+            while not acquire.done():
+                # A producer that holds the lock can be waiting for a process to take its
+                # audio, which that process only does once its output is read.
+                _, pipelines = await self._snapshot_active_pipelines()
+                for _, pipeline in pipelines:
+                    if pipeline.processor is not None and pipeline.config.requires_transform:
+                        await pipeline.processor.drain_available()
+                await asyncio.wait({acquire}, timeout=0.005)
+        except BaseException:
+            if acquire.done() and not acquire.cancelled():
+                self._dsp_feed_lock.release()
+            acquire.cancel()
+            raise
+
+    def _announcement_lead_us(self) -> int:
+        """Return how far ahead of now the players need audio that replaces what they were sent."""
+        return _players_lead_us(self.player.api.group.clients, with_replace_lead=True)
+
+    def _scheduled_lead_us(self) -> int:
+        """Return how far ahead of now the push stream schedules new audio of a buffered source."""
+        # PushStream moves the play timeline on when audio comes later than this
+        return _players_lead_us(self.player.api.group.clients, with_replace_lead=False)
+
     # -- Push stream -----------------------------------------------------------
 
     def _create_push_stream(self) -> PushStream:
@@ -2258,30 +3090,29 @@ class SendspinPlaybackSession:
 
     async def _wait_for_buffer_drain(self) -> None:
         """
-        Wait for clients to finish playing buffered audio.
+        Wait until every player of the group has handed the committed audio to its output.
 
         Called before stopping the push stream on natural EOF to prevent
         stream/end from clearing client buffers while audio is still playing.
-
-        Uses the push stream's public backpressure API with a zero buffer
-        target to sleep until the clock catches up with all committed audio.
-        Each internal sleep is capped at 1 second, so we loop until drained.
 
         Raises asyncio.CancelledError if a new playback request interrupts.
         """
         ps = self._push_stream
         if ps is None or ps.is_stopped:
             return
+        async with self._state_lock:
+            if not self._history:
+                return
+            committed_end_us = self._history[-1].start_time_us + self._history[-1].duration_us
         self.player.logger.debug("Waiting for client buffer drain before stream/end")
-        # Safety timeout: never wait longer than the max buffer depth.
-        deadline = time.monotonic() + (_PRODUCER_BUFFER_LIMIT_US / 1_000_000)
-        while time.monotonic() < deadline:
-            t0 = time.monotonic()
-            await ps.sleep_to_limit_buffer(0)
-            # sleep_to_limit_buffer returns immediately when the clock has
-            # caught up with all committed audio (nothing left to drain).
-            if time.monotonic() - t0 < 0.05:
+        # A player hands each chunk to its output early by its output delay,
+        # so the player with the smallest delay is the last to finish.
+        while output_delays_us := _players_output_delays_us(self.player.api.group.clients):
+            remaining_us = committed_end_us - min(output_delays_us) - ps.now_us()
+            if remaining_us <= 0:
                 break
+            # Wake every second to read the delays again, since players can leave or change them.
+            await asyncio.sleep(min(remaining_us, 1_000_000) / 1_000_000)
         self.player.logger.debug("Client buffer drain complete")
 
     def _stop_push_stream(
@@ -2292,7 +3123,8 @@ class SendspinPlaybackSession:
 
         :param snapshot_progress: Freeze the group's playback progress first. Pass this
             only for a natural end of stream, never for one being superseded.
-        :param keep_stream: Clear buffered audio without ending the client stream.
+        :param keep_stream: Clear buffered audio without ending the client stream, apart from
+            unencrypted clients and clients on a wire from before Sendspin spec #177.
         """
         ps = self._push_stream
         if ps is None or ps.is_stopped:
@@ -2302,11 +3134,26 @@ class SendspinPlaybackSession:
             # it is down the freeze can just re-emit the last anchor that was pushed.
             metadata_role.freeze_progress()
         if keep_stream:
-            ps.clear()
+            server_api = cast("SendspinProvider", self.player.provider).server_api
+            # Unencrypted and pre-spec-#177 clients predate reliable stream/clear handling.
+            # All server clients are checked, since the stream stays with its group when its
+            # leader leaves.
+            ps.clear(
+                end_roles={
+                    role
+                    for client in server_api.clients
+                    if (connection := client.connection) is not None
+                    and connection.uses_pre_spec_177_wire
+                    for role in client.active_roles
+                }
+            )
         ps.stop(keep_stream=keep_stream)
 
     async def _reset_session_state(self) -> None:
         """Drop all per-session playback state so the next session starts clean."""
+        if (overlay := self._announcement) is not None:
+            self._announcement = None
+            overlay.cancel()
         async with self._state_lock:
             self._push_stream = None
             self._playback_running = False
@@ -2316,6 +3163,8 @@ class SendspinPlaybackSession:
             self._item_streamdetails = None
             self._start_mixes = (False, False)
             self._item_starts = []
+            self._switching = self._short_buffer = False
+            self._live_dsp_ids = set()
             # Drop cached DSP decisions so next playback reflects latest config.
             self._pipeline_config_cache.clear()
 
@@ -2483,28 +3332,117 @@ class SendspinPlaybackSession:
         if media.media_type != MediaType.FLOW_STREAM or not media.source_id:
             return False
         # A group that streams one source to all its members (a Universal Group) hands each
-        # member a flow stream of it, under the id of the group player as source_id.
-        group_player = self.player.mass.players.get_player(media.source_id)
+        # member a flow stream of it, under the id of the group player's queue as source_id.
+        group_player = self.player.mass.players.get_player(
+            self.player.mass.player_queues.player_id_for(media.source_id)
+        )
         group_protocol = group_player.own_protocol if group_player else None
         group_media = group_protocol.current_media if group_protocol else None
         return group_media is not None and self._is_live_source(group_media)
 
+    def _has_dsp_stage(self, player_id: str) -> bool:
+        """
+        Return whether a client plays through a filter process also while its DSP is off.
 
-def later_item_sample_rate(config: PlayerConfig, sample_rate: int, session_sample_rate: int) -> int:
+        A client gets one once its DSP is live while the session follows DSP changes, so that
+        DSP on and off are a chain handover. It keeps the process until the session ends.
+
+        :param player_id: The client, a multi-channel player for its speakers.
+        """
+        dsp_config_id = self._member_dsp_config_id(player_id)
+        if dsp_config_id is None:
+            return False
+        if self._short_buffer and self.player.mass.streams.audio.is_dsp_live(dsp_config_id):
+            self._live_dsp_ids.add(dsp_config_id)
+        return dsp_config_id in self._live_dsp_ids
+
+    def _has_live_switch(self) -> bool:
+        """Return whether the DSP of a client in the group of the session is live."""
+        is_dsp_live = self.player.mass.streams.audio.is_dsp_live
+        # the group holds a client before the session has it as a member
+        return any(
+            is_dsp_live(self._member_dsp_config_id(client.client_id))
+            for client in self.player.api.group.clients
+        )
+
+    def _member_dsp_config_id(self, player_id: str) -> str | None:
+        """Return the player whose DSP config a client plays with, None for a virtual player."""
+        provider = cast("SendspinProvider", self.player.provider)
+        if provider.is_virtual_player(player_id):
+            return None
+        # a speaker of a multi-channel player plays with the settings of that player, which
+        # stands for its speakers while they are still to join
+        protocol_id = provider.speaker_output(player_id)[0]
+        protocol = self.player.mass.players.get_output_protocol(protocol_id)
+        if protocol is None:
+            return protocol_id
+        return self.player.mass.streams.audio.resolve_player_dsp_config_id(protocol)
+
+    def _switching_buffer_limit_us(self) -> int:
+        """Return how far ahead a session buffers while it follows DSP changes, above every lead."""
+        # sleep_to_limit_buffer adds the longest output delay of the members to this limit
+        lead_us = max(
+            (
+                max(role.get_min_buffer_us(), role.get_required_lead_time_us())
+                for client in self.player.api.group.clients
+                for role in client.roles_by_family("player")
+            ),
+            default=0,
+        )
+        return max(_SWITCHING_BUFFER_LIMIT_US, lead_us + _SWITCHING_BUFFER_MARGIN_US)
+
+
+def later_item_sample_rate(sample_rate: int, session_sample_rate: int) -> int:
     """
-    Return the sample rate a session plays a later item at, per a player's sample rate setting.
+    Return the sample rate a session plays a later item at: it switches only up, to a higher rate.
 
-    :param config: The config of the player whose setting applies.
     :param sample_rate: The rate a session starting with the item would play at.
     :param session_sample_rate: The rate the session plays at now.
     """
-    if (
-        config.get_value(CONF_FLOW_MODE_SAMPLE_RATE, FLOW_MODE_SAMPLE_RATE_SMART)
-        != FLOW_MODE_SAMPLE_RATE_SMART
-    ):
-        return sample_rate
-    # smart switches a session only up, to a higher-rate item
     return max(sample_rate, session_sample_rate)
+
+
+def _realtime_send_ahead_us(streamed_us: int) -> int:
+    """
+    Return how far a session reads ahead of a just-in-time source it has streamed for a while.
+
+    :param streamed_us: How long the session has streamed the source.
+    """
+    ramp = min(max(streamed_us - _REALTIME_LEAD_HOLD_US, 0) / _REALTIME_LEAD_RAMP_US, 1.0)
+    return _REALTIME_START_LEAD_US + int(
+        ramp * (_PRODUCER_BUFFER_LIMIT_US - _REALTIME_START_LEAD_US)
+    )
+
+
+def _players_lead_us(clients: Iterable[SendspinClient], *, with_replace_lead: bool) -> int:
+    """Return the longest lead ahead of now that the players of a group need their audio."""
+    return max(
+        (
+            max(
+                role.get_min_buffer_us(),
+                role.get_required_lead_time_us(),
+                # closer than this, a bridged player plays on what it was handed
+                role.get_replace_lead_us()
+                if with_replace_lead and isinstance(role, BridgePlayerRole)
+                else 0,
+            )
+            + role.get_output_delay_us()
+            for client in clients
+            for role in client.active_roles
+            if role.get_audio_requirements() is not None
+        ),
+        default=0,
+    )
+
+
+def _players_output_delays_us(clients: Iterable[SendspinClient]) -> list[int]:
+    """Return the output delays of the players of a group that take audio."""
+    return [
+        role.get_output_delay_us()
+        for client in clients
+        for role in client.active_roles
+        if role.get_audio_requirements() is not None
+    ]
 
 
 def _session_pcm_formats(sample_rate: int) -> tuple[AudioFormat, SendspinAudioFormat]:

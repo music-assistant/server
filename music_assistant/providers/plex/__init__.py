@@ -40,6 +40,7 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
+    ProviderUnavailableError,
     SetupFailedError,
 )
 from music_assistant_models.media_items import (
@@ -110,6 +111,7 @@ from music_assistant.providers.plex.constants import (
     ERR_ITEM_NOT_FOUND,
     ERR_NO_ARTIST_FOR_TRACK,
     ERR_SERVER_ACCESS_DENIED,
+    ERR_SERVER_CONNECTION_LOST,
     ERR_TRACK_NOT_FOUND,
     FAKE_ARTIST_PREFIX,
     MAX_TOP_TRACKS,
@@ -218,7 +220,9 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     _unsubscribe_sync_completed: Callable[[], None] | None = None
     _content_changed_at: str | None = None
     _recheck_after_sync: bool = False
+    _refresh_recommendations_after_sync: bool = False
     _verify_ssl: bool = True
+    _server_lost: bool = False
 
     def __init__(
         self,
@@ -763,7 +767,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         try:
             await self._run_async(plex_album.reload)
-        except plexapi.exceptions.PlexApiException, requests.exceptions.RequestException:
+        except (
+            plexapi.exceptions.PlexApiException,
+            requests.exceptions.RequestException,
+            ProviderUnavailableError,
+        ):
             self.logger.warning(
                 "Failed to reload metadata for position check (%s), using cached metadata",
                 item_id,
@@ -1441,6 +1449,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         changed_at = await self._get_content_changed_at()
         if changed_at is not None and changed_at == self._content_changed_at:
             return
+        self._refresh_recommendations_after_sync = True
         if any(
             task.metadata.get("provider_instance") == self.instance_id
             for task in self.mass.music.active_sync_tasks
@@ -1453,7 +1462,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         await self.mass.music.start_sync(providers=[self.instance_id])
 
     async def _on_music_sync_completed(self, _event: MassEvent) -> None:
-        """Check the library again if it changed while it was being synced."""
+        """Refresh the hub rows once a change is synced, and check again for a newer change."""
+        if self._refresh_recommendations_after_sync:
+            self._refresh_recommendations_after_sync = False
+            self._schedule_recommendation_refresh()
         if self._recheck_after_sync:
             self._recheck_after_sync = False
             await self._sync_if_library_changed()
@@ -1462,7 +1474,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         """Return when Plex last saw the content of this library change, if available."""
         try:
             sections = await self._run_async(self._plex_server.query, "/library/sections")
-        except (plexapi.exceptions.PlexApiException, requests.RequestException) as err:
+        except (
+            plexapi.exceptions.PlexApiException,
+            requests.RequestException,
+            ProviderUnavailableError,
+        ) as err:
             self.logger.debug("Could not read the Plex library content version: %s", err)
             return None
         for directory in sections.findall("Directory"):
@@ -1473,8 +1489,37 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     async def _run_async(
         self, call: Callable[Param, RetType], *args: Param.args, **kwargs: Param.kwargs
     ) -> RetType:
+        if self._server_lost:
+            raise ProviderUnavailableError(ERR_SERVER_CONNECTION_LOST)
         await self.get_myplex_account_and_refresh_token(str(self.get_setup_value(CONF_AUTH_TOKEN)))
-        return await asyncio.to_thread(call, *args, **kwargs)
+        # only the Plex server itself counts here, the token check above goes to plex.tv
+        try:
+            return await asyncio.to_thread(call, *args, **kwargs)
+        except requests.exceptions.ConnectionError as err:
+            if not self._server_lost:
+                if not self.available:
+                    # still loading: setup reports the unreachable server itself
+                    raise
+                self._take_offline_after_lost_server(err)
+            raise ProviderUnavailableError(ERR_SERVER_CONNECTION_LOST) from err
+
+    def _take_offline_after_lost_server(self, err: requests.exceptions.ConnectionError) -> None:
+        """
+        Take this instance offline and have the core reload the provider until the server answers.
+
+        :param err: The error the connection to the server failed with.
+        """
+        self._server_lost = True
+        self.available = False
+        self.logger.info("Lost the connection to the Plex server, retrying later: %s", err)
+        # armed under the load path's task id so any (re)load starting before it fires cancels it
+        self.mass.call_later(
+            5,
+            self.mass.load_provider,
+            self.instance_id,
+            allow_retry=True,
+            task_id=f"load_provider_{self.instance_id}",
+        )
 
     async def _get_data(self, key: str, cls: type[PlexObjectT] | None = None) -> PlexObjectT:
         try:
@@ -2062,7 +2107,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         try:
             content = await self._run_async(_fetch)
-        except (requests.RequestException, plexapi.exceptions.PlexApiException) as err:
+        except (
+            requests.RequestException,
+            plexapi.exceptions.PlexApiException,
+            ProviderUnavailableError,
+        ) as err:
             self.logger.debug("Failed to fetch lyrics for %s: %s", plex_track.key, err)
             return
         if not content or (parsed := parse_plex_lyrics_payload(content)) is None:
@@ -2403,17 +2452,19 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         folders = []
         for hub in hubs:
+            is_mixes_hub = "music.mixes" in (hub.hubIdentifier or "")
             # Create a recommendation folder for each hub
             folder = RecommendationFolder(
                 name=hub.title,
                 item_id=f"{self.instance_id}_{hub.hubIdentifier}",
                 provider=self.instance_id,
                 icon="mdi-music",
+                enabled_by_default=is_mixes_hub,
             )
 
             # Mixes For You are synthetic smart playlists; build them from
             # their partial hub items (see _mix_playlist_fields).
-            if "music.mixes" in (hub.hubIdentifier or ""):
+            if is_mixes_hub:
                 folder.items.extend(
                     self._build_mix_playlist(*self._mix_playlist_fields(plex_mix))
                     for plex_mix in hub._partialItems

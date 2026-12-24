@@ -85,10 +85,20 @@ async def test_parse_track_accepts_plain_track(provider: SoundcloudMusicProvider
     assert track.name == "Lofi Beat"
 
 
-async def test_library_tracks_skip_drm_and_log_count(
+async def test_parse_track_allow_drm_marks_mapping_unavailable(
+    provider: SoundcloudMusicProvider,
+) -> None:
+    """A DRM protected track can be parsed on request, with its mapping unavailable."""
+    track = await provider._parse_track(
+        _track_obj(1, "Danceteria", DRM_TRANSCODINGS), allow_drm=True
+    )
+    assert [mapping.available for mapping in track.provider_mappings] == [False]
+
+
+async def test_library_tracks_yield_drm_unavailable_and_log_count(
     provider: SoundcloudMusicProvider, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """DRM protected tracks are not imported and the number skipped is logged."""
+    """DRM protected tracks are yielded unavailable and the number of them is logged."""
 
     async def _liked_tracks(_user_id: str) -> AsyncGenerator[dict[str, Any]]:
         yield _track_obj(1, "Danceteria", DRM_TRANSCODINGS)
@@ -100,7 +110,12 @@ async def test_library_tracks_skip_drm_and_log_count(
     with caplog.at_level(logging.INFO):
         tracks = [track async for track in provider.get_library_tracks()]
 
-    assert [track.item_id for track in tracks] == ["2"]
+    assert [track.item_id for track in tracks] == ["1", "2", "3"]
+    assert [mapping.available for track in tracks for mapping in track.provider_mappings] == [
+        False,
+        True,
+        False,
+    ]
     assert "2" in caplog.text
     assert "DRM" in caplog.text
 
@@ -109,7 +124,7 @@ async def test_library_drm_tracks_are_not_reported_as_sync_failures(
     provider: SoundcloudMusicProvider, sync_run: SyncRunState
 ) -> None:
     """
-    A DRM protected track is left out without counting as a failed sync item.
+    A DRM protected track is yielded unavailable without counting as a failed sync item.
 
     Soundcloud never allows those to be imported, so they are a permanent and expected
     category rather than something that went wrong, and the count is logged in one go.
@@ -123,7 +138,7 @@ async def test_library_drm_tracks_are_not_reported_as_sync_failures(
 
     tracks = [track async for track in provider.get_library_tracks()]
 
-    assert [track.item_id for track in tracks] == ["2"]
+    assert [track.item_id for track in tracks] == ["1", "2"]
     assert sync_run.skipped_item_ids == {}
     assert sync_run.failures == 0
     assert not sync_run.incomplete_media_types

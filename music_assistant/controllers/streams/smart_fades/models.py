@@ -58,8 +58,12 @@ class TransitionStyle(StrEnum):
 
     # beatmatched DJ blend on a FULL_BLEND or TEMPO_BLEND tier
     BLEND = "blend"
+    # the incoming bass takes over before the rest of the beatmatched blend
+    BASS_BLEND = "bass_blend"
     # loudness segue: the next track starts where the outgoing one has gone quiet
     SEGUE = "segue"
+    # a single vocal holds its level longer against a quiet edge
+    VOCAL_SEGUE = "vocal_segue"
     # unsynced short volume fade
     CUT = "cut"
     # short fade whose outgoing low end is swept away by a rising high-pass
@@ -98,8 +102,8 @@ class Deck:
 
     analysis: AudioAnalysisData
     bpm: float
-    beats: npt.NDArray[np.float32]
-    downbeats: npt.NDArray[np.float32]
+    beats: npt.NDArray[np.float64]
+    downbeats: npt.NDArray[np.float64]
     # time signature numerator; callers fall back to 4 when analysis omits it
     beats_per_bar: int = 4
 

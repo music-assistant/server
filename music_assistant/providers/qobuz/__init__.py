@@ -154,7 +154,7 @@ RECOMMENDATION_ROWS = {
         "press-awards", "Press Awards", "mdi-trophy", "press_awards"
     ),
     "editor_picks": QobuzRecommendationRow(
-        "editor-picks", "Editor's Picks", "mdi-star", "editor_picks", enabled_by_default=True
+        "editor-picks", "Editor's Picks", "mdi-star", "editor_picks"
     ),
     # "qobuzissims" is the actual API type value; Qobuzissime is a brand name, so not translated
     "qobuzissime": QobuzRecommendationRow(
@@ -345,7 +345,7 @@ class QobuzProvider(MusicProvider):
             fetch_item=self.get_track,
         )
 
-    @use_cache(3600 * 24 * 7, allow_expired_cache=True)  # Cache for 7 days
+    @use_cache(3600 * 24 * 7, cache_checksum="ean13", allow_expired_cache=True)  # Cache for 7 days
     async def get_album_by_external_id(
         self, external_id: str, external_id_type: ExternalID
     ) -> Album | None:
@@ -354,7 +354,8 @@ class QobuzProvider(MusicProvider):
             return None
         barcode = normalize_external_id(ExternalID.BARCODE, external_id)
         return await self._get_item_by_external_id(
-            query=barcode_to_upc(barcode),
+            # Qobuz search only finds an album by the 13-digit EAN form of its barcode
+            query=barcode_to_upc(barcode).zfill(13),
             canonical=barcode,
             external_id_type=ExternalID.BARCODE,
             search_type="albums",
@@ -809,7 +810,7 @@ class QobuzProvider(MusicProvider):
                     available=album_obj["streamable"] and album_obj["displayable"],
                     audio_format=AudioFormat(
                         content_type=ContentType.FLAC,
-                        sample_rate=album_obj["maximum_sampling_rate"] * 1000,
+                        sample_rate=int(album_obj["maximum_sampling_rate"] * 1000),
                         bit_depth=album_obj["maximum_bit_depth"],
                     ),
                     url=f"https://open.qobuz.com/album/{album_obj['id']}",
@@ -883,7 +884,7 @@ class QobuzProvider(MusicProvider):
                     available=track_obj["streamable"] and track_obj["displayable"],
                     audio_format=AudioFormat(
                         content_type=ContentType.FLAC,
-                        sample_rate=track_obj["maximum_sampling_rate"] * 1000,
+                        sample_rate=int(track_obj["maximum_sampling_rate"] * 1000),
                         bit_depth=track_obj["maximum_bit_depth"],
                     ),
                     url=f"https://open.qobuz.com/track/{track_obj['id']}",

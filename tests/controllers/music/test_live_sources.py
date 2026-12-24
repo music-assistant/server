@@ -265,16 +265,15 @@ async def test_an_input_of_another_player_carries_its_own_name_and_that_player()
     """
     Kitchen lists the line-in of Living Room by its own name, with Living Room as its player.
 
-    Kitchen's source list names it with Living Room after it; the list shows Living Room on a
-    line of its own.
+    Kitchen's source list and the list of live sources name it alike.
     """
     home = _Home()
     _kitchen_offers_the_line_in_of_living_room(home)
     kitchen = home.players.get_player("kitchen")
     assert kitchen is not None
 
-    assert [x.name for x in kitchen.source_list if x.id == "line_in@lr"] == [
-        "Line-in (Living Room)"
+    assert [(x.name, x.owner_player_id) for x in kitchen.source_list if x.id == "line_in@lr"] == [
+        ("Line-in", "living_room")
     ]
     assert await home.live_sources("kitchen") == _entries(
         LINE_IN_ENTRY,
@@ -300,8 +299,8 @@ async def test_a_restricted_user_gets_no_input_of_a_player_they_may_not_use() ->
     assert LINE_IN_OF_LIVING_ROOM_ENTRY in both
 
 
-async def test_the_browse_folder_names_each_source_for_outside_a_player() -> None:
-    """The folder holds the live sources of the list, each named with the player it belongs to."""
+async def test_the_browse_folder_gives_each_source_by_its_name_with_its_player() -> None:
+    """The folder holds the live sources of the list, each by its own name and its player."""
     home = _Home()
 
     root = await home.music.browse(path=None)
@@ -310,9 +309,11 @@ async def test_the_browse_folder_names_each_source_for_outside_a_player() -> Non
     assert [(x.path, x.name) for x in root if isinstance(x, BrowseFolder)] == [
         ("live_sources://", "Live sources")
     ]
-    assert sorted(x.name for x in listing[1:]) == [
-        "Line-in (Living Room)",
-        "Record player",
-        "Spotify Connect (Kitchen)",
-        "VBAN Receiver",
+    assert sorted(
+        ((x.name, getattr(x, "owner_player_id", None)) for x in listing[1:]), key=str
+    ) == [
+        ("Line-in", "living_room"),
+        ("Record player", "record_player"),
+        ("Spotify Connect", "kitchen"),
+        ("VBAN Receiver", None),
     ]

@@ -9,6 +9,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, ProviderStatus
 
 if TYPE_CHECKING:
+    from music_assistant_models.auth import Scope
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
 
     from music_assistant.mass import MusicAssistant
@@ -27,6 +28,11 @@ REPORT_STEP_ID: Final[str] = "report_issue"
 PLAYER_SAVED_STEP_ID: Final[str] = "saved"
 # FINISH step once the chosen settings of a provider are saved; its result holds the instance_id
 PROVIDER_SAVED_STEP_ID: Final[str] = "provider_saved"
+# FINISH step once the chosen settings of the stream server are saved; its result holds the
+# player_id
+STREAMS_SAVED_STEP_ID: Final[str] = "streams_saved"
+# FINISH step once the user says the guidance of a guidance step helps, with nothing saved
+GUIDANCE_HELPED_STEP_ID: Final[str] = "helped"
 
 PROBLEM_NOT_LISTED: Final[str] = "not_listed"
 # the problem the user describes in their own words, to ask an AI engine about
@@ -36,8 +42,14 @@ NOT_LISTED: Final[str] = "not_listed"
 
 CONF_PROBLEM: Final[str] = "troubleshoot_problem"
 CONF_GROUP_LEADER_NOTE: Final[str] = "troubleshoot_group_leader_note"
+CONF_GUIDANCE_ACTION: Final[str] = "troubleshoot_guidance_action"
+GUIDANCE_DONE: Final[str] = "done"
+GUIDANCE_REPORT: Final[str] = "report"
 # the step that offers the settings of a problem a provider or player protocol declares
 DECLARED_PROBLEM_STEP_ID: Final[str] = "change_settings"
+# the step that asks how to fix a declared problem with a hand-over: on the FINISH step it
+# declares, whose result holds the player_id, or with its settings
+DECLARED_FIX_STEP_ID: Final[str] = "choose_fix"
 
 # the statuses of a provider that failed to load
 PROVIDER_ERROR_STATUSES: Final = (
@@ -45,6 +57,23 @@ PROVIDER_ERROR_STATUSES: Final = (
     ProviderStatus.AUTH_REQUIRED,
     ProviderStatus.INCOMPATIBLE,
 )
+
+
+def caller_has_scope(scope: Scope) -> bool:
+    """
+    Return whether the calling user holds a scope; an internal caller holds every scope.
+
+    :param scope: The scope.
+    """
+    # imported here: the webserver helpers pull in the full auth stack,
+    # which must not be imported with the config controller at startup
+    from music_assistant.controllers.webserver.helpers.auth_middleware import (  # noqa: PLC0415
+        get_current_user,
+        has_scope,
+    )
+
+    user = get_current_user()
+    return user is None or has_scope(user, scope)
 
 
 def set_target(
@@ -123,6 +152,26 @@ def create_declared_hint(problem: TroubleshootProblem, translation_owner: str) -
     )
 
 
+def create_declared_fix_entry(problem: TroubleshootProblem, translation_owner: str) -> ConfigEntry:
+    """
+    Return the entry that asks how to fix a declared problem with a hand-over, picked by its card.
+
+    :param problem: The declared problem, which has a hand-over.
+    :param translation_owner: The namespace of the provider that declares it.
+    """
+    return ConfigEntry(
+        key=f"troubleshoot_{problem.id}_fix",
+        type=ConfigEntryType.STRING,
+        required=True,
+        options=[
+            ConfigValueOption(str(problem.handover_step_id)),
+            ConfigValueOption(DECLARED_PROBLEM_STEP_ID),
+        ],
+        expanded_options=True,
+        translation_owner=translation_owner,
+    )
+
+
 async def offer_changes(
     session: SetupSession,
     changes: list[ConfigEntry],
@@ -162,6 +211,35 @@ async def offer_changes(
     values = await session.form(entries, step_id=step_id, last_step=True)
     session.finish_step_id = finish_step_id
     await session.finish(values)
+
+
+async def offer_guidance(session: SetupSession, step_id: str) -> bool:
+    """
+    Show what the user can do about a problem, and finish the flow when that helps.
+
+    The guidance is the description of the step, under ``setup_flow.<step_id>``.
+
+    :param session: The session of the flow.
+    :param step_id: The id of the form step.
+    :return: Whether the flow finished; False when the user goes on to report the problem.
+    """
+    values = await session.form(
+        [
+            ConfigEntry(
+                key=CONF_GUIDANCE_ACTION,
+                type=ConfigEntryType.STRING,
+                required=True,
+                options=[ConfigValueOption(GUIDANCE_DONE), ConfigValueOption(GUIDANCE_REPORT)],
+                expanded_options=True,
+            )
+        ],
+        step_id=step_id,
+    )
+    if values[CONF_GUIDANCE_ACTION] != GUIDANCE_DONE:
+        return False
+    session.finish_step_id = GUIDANCE_HELPED_STEP_ID
+    await session.finish({})
+    return True
 
 
 async def finish_with_report(

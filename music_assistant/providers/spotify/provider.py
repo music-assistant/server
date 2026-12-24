@@ -19,6 +19,7 @@ import aiohttp
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     ExternalID,
     ImageType,
     MediaType,
@@ -39,6 +40,7 @@ from music_assistant_models.media_items import (
     Album,
     Artist,
     Audiobook,
+    AudioFormat,
     BrowseFolder,
     ItemMapping,
     MediaItemImage,
@@ -71,7 +73,7 @@ from music_assistant.helpers.throttle_retry import (
     ThrottlerManager,
     current_priority,
 )
-from music_assistant.helpers.util import lock
+from music_assistant.helpers.util import collect_cooperatively, lock
 from music_assistant.models.music_provider import (
     ARTIST_ALBUMS_LIMIT,
     MusicProvider,
@@ -104,6 +106,10 @@ from .constants import (
     CONF_SYNC_AUDIOBOOK_PROGRESS,
     CONF_SYNC_PODCAST_PROGRESS,
     CREDENTIALS_FILE,
+    EPISODE_LIST_CHECK_INTERVAL,
+    EPISODE_LIST_EXPIRATION,
+    EPISODE_PAGE_SIZE,
+    EPISODE_PROGRESS_CHECK_INTERVAL,
     GLOBAL_SEARCH_LIMIT,
     GLOBAL_SEARCH_TIMEOUT,
     LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX,
@@ -119,6 +125,7 @@ from .parsers import (
     parse_album,
     parse_artist,
     parse_audiobook,
+    parse_images,
     parse_playlist,
     parse_podcast,
     parse_podcast_episode,
@@ -152,6 +159,7 @@ class SpotifyProvider(MusicProvider):
     _sp_user: dict[str, Any] | None = None
     _audiobooks_supported = False
     _playlist_pagination_states: OrderedDict[str, _PlaylistPaginationState]
+    _episode_list_locks: dict[str, asyncio.Lock]
     # True if user has configured a custom client ID with valid authentication
     dev_session_active: bool = False
     _global_session: SpotifySession
@@ -221,6 +229,7 @@ class SpotifyProvider(MusicProvider):
         """Handle async initialization of the provider."""
         self.cache_dir = os.path.join(self.mass.cache_path, self.instance_id)
         self._playlist_pagination_states = OrderedDict()
+        self._episode_list_locks = {}
         # global session (heavy rate limited) and developer session (custom client id)
         self._global_session = self._create_session(
             "global",
@@ -230,6 +239,7 @@ class SpotifyProvider(MusicProvider):
             self._clear_auth_info_global,
             rate_limit=1,
             period=2,
+            shared_app=True,
         )
         self._dev_session = self._create_session(
             "dev",
@@ -321,6 +331,21 @@ class SpotifyProvider(MusicProvider):
             # not the entry's default, if the key was never parsed into the config
             self.config.get_value(CONF_SPOTIFY_NORMALIZATION, True)
         )
+
+    @property
+    def catalog_audio_format(self) -> AudioFormat:
+        """Return the audio format the tracks and albums of this instance are listed at."""
+        quality = self.config.get_value(CONF_AUDIO_QUALITY) or AUDIO_QUALITY_LOSSLESS
+        if quality == AUDIO_QUALITY_LOSSLESS and self._soloist_configured:
+            # the bit depth Spotify serves is never reported, so lossless is not claimed as hi-res
+            return AudioFormat(
+                content_type=ContentType.FLAC,
+                codec_type=ContentType.FLAC,
+                sample_rate=44100,
+                bit_depth=16,
+                channels=2,
+            )
+        return AudioFormat(content_type=ContentType.OGG, bit_rate=320)
 
     def delivers_normalized_audio(self, streamdetails: StreamDetails) -> bool:
         """
@@ -466,16 +491,36 @@ class SpotifyProvider(MusicProvider):
         Retrieve playlists from the provider.
 
         Note: We use the global session here because playlists like "Daily Mix"
-        are only returned when using the non-dev (global) token.
+        are only returned when using the non-dev (global) token. When the global session
+        is rate limited and a custom Client ID is set, the playlists are listed with that
+        one instead, without the playlists Spotify generates.
         """
         yield await self._get_liked_songs_playlist()
-        # the page cache only checks the first playlist for changes, so it would miss a
-        # rename or new cover of any playlist further down the list
-        async for item in self._get_all_items(
-            "me/playlists", use_cache=False, use_global_session=True
-        ):
-            if item and item["id"]:
-                yield parse_playlist(item, self)
+        listed_ids: set[str] = set()
+        try:
+            # the page cache only checks the first playlist for changes, so it would miss a
+            # rename or new cover of any playlist further down the list
+            async for item in self._get_all_items(
+                "me/playlists", use_cache=False, use_global_session=True
+            ):
+                if item and item["id"]:
+                    listed_ids.add(item["id"])
+                    yield parse_playlist(item, self)
+        except RetriesExhausted as err:
+            if not self.dev_session_active:
+                raise
+            self.logger.info(
+                "The shared client could not list the library playlists (%s), "
+                "listing them with the custom Client ID",
+                err,
+            )
+            # the custom Client ID leaves out the playlists Spotify generates (Daily Mix and
+            # the like), so this run must not read them as removed from the library
+            self.report_skipped_sync_item(MediaType.PLAYLIST, None, err)
+            # from the start: the offsets of the two listings do not line up
+            async for item in self._get_all_items("me/playlists", use_cache=False):
+                if item and item["id"] and item["id"] not in listed_ids:
+                    yield parse_playlist(item, self)
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
@@ -554,6 +599,7 @@ class SpotifyProvider(MusicProvider):
                 name="Recently played on Spotify",
                 translation_key="recently_played",
                 icon="mdi-history",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="recently_played_collections",
@@ -561,6 +607,23 @@ class SpotifyProvider(MusicProvider):
                 name="Recently played albums and playlists on Spotify",
                 translation_key="recently_played_collections",
                 icon="mdi-history",
+                enabled_by_default=False,
+            ),
+            RecommendationFolder(
+                item_id="new_releases",
+                provider=self.instance_id,
+                name="New Releases",
+                translation_key="new_releases",
+                icon="mdi-album",
+                enabled_by_default=False,
+            ),
+            RecommendationFolder(
+                item_id="genres_and_moods",
+                provider=self.instance_id,
+                name="Genres & Moods",
+                translation_key="genres_and_moods",
+                icon="mdi-star-four-points",
+                enabled_by_default=False,
             ),
         ]
 
@@ -576,6 +639,10 @@ class SpotifyProvider(MusicProvider):
             return UniqueList(await self._get_recently_played())
         if item_id == "recently_played_collections":
             return UniqueList(await self._get_recently_played_collections())
+        if item_id == "new_releases":
+            return UniqueList(await self._get_new_releases())
+        if item_id == "genres_and_moods":
+            return UniqueList(await self._get_categories(self.mass.metadata.locale))
         return UniqueList()
 
     @use_cache(cache_checksum="global_session_v1")
@@ -741,7 +808,7 @@ class SpotifyProvider(MusicProvider):
                 raise NotImplementedError("Spotify podcast resume sync disabled in settings")
 
             try:
-                episode_obj = await self._get_data(f"episodes/{item_id}", market="from_token")
+                episode_obj = await self._get_data(f"episodes/{item_id}")
             except MediaNotFoundError:
                 raise NotImplementedError("Episode not found on Spotify")
             except (ResourceTemporarilyUnavailable, RetriesExhausted, aiohttp.ClientError) as e:
@@ -771,9 +838,7 @@ class SpotifyProvider(MusicProvider):
                 fully_played = True
                 has_chapters = False
 
-                chapters = self._get_all_items(
-                    f"audiobooks/{item_id}/chapters", use_cache=False, market="from_token"
-                )
+                chapters = self._get_all_items(f"audiobooks/{item_id}/chapters", use_cache=False)
                 async with aclosing(chapters):
                     async for chapter in chapters:
                         if not chapter.get("id"):
@@ -937,12 +1002,26 @@ class SpotifyProvider(MusicProvider):
                         use_global_session=use_global,
                         **page_kwargs,
                     )
-                break
             except MediaNotFoundError:
                 if use_global or not self.dev_session_active:
                     raise
                 # Development Mode exposes metadata but restricts items for non-owned playlists.
                 use_global = True
+                continue
+            entries = spotify_result.get("items") or []
+            # Development Mode can also list the entries of a non-owned playlist with the
+            # track of each entry left out
+            if (
+                self.dev_session_active
+                and not use_global
+                and entries
+                and not any(
+                    entry and (entry.get("item") or entry.get("track")) for entry in entries
+                )
+            ):
+                use_global = True
+                continue
+            break
 
         if use_global and not known_global:
             await self._set_playlist_requires_global_token(prov_playlist_id)
@@ -1063,8 +1142,15 @@ class SpotifyProvider(MusicProvider):
         track_uris = []
         for pos in positions_to_remove:
             uri = f"playlists/{prov_playlist_id}/items"
+            # With a market Spotify replaces a track that is unavailable there by a playable
+            # copy, and silently ignores a removal that names the copy.
             spotify_result = await self._get_data(
-                uri, limit=1, offset=pos - 1, additional_types=PLAYLIST_ITEM_TYPES
+                uri,
+                limit=1,
+                offset=pos - 1,
+                additional_types=PLAYLIST_ITEM_TYPES,
+                market=None,
+                country=None,
             )
             for item in spotify_result["items"]:
                 item_data = item and (item.get("item") or item.get("track"))
@@ -1074,6 +1160,15 @@ class SpotifyProvider(MusicProvider):
                 track_uris.append({"uri": f"spotify:{item_type}:{item_data['id']}"})
         data = {"items": track_uris}
         await self._delete_data(f"playlists/{prov_playlist_id}/items", data=data)
+
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop the kept pages of a playlist, so the next read fetches them anew."""
+        # Spotify still hands out the old snapshot id up to a minute after an edit, so that id
+        # does not tell that the pages kept under it are outdated
+        await self.mass.cache.delete_prefix(
+            f"playlists/{prov_playlist_id}/items.", provider=self.instance_id
+        )
+        await super().forget_playlist_tracks(prov_playlist_id)
 
     async def move_playlist_track(
         self, prov_playlist_id: str, from_position: int, to_position: int
@@ -1182,18 +1277,6 @@ class SpotifyProvider(MusicProvider):
             can_seek=True,
         )
 
-    async def hint_next_item(self, playing: StreamDetails, upcoming: StreamDetails) -> None:
-        """
-        Let the playback backend line up the item that follows the one being streamed.
-
-        :param playing: Stream details of the item being streamed.
-        :param upcoming: Stream details of the item that follows it.
-        """
-        # an audiobook's next chapter follows it, not the queue's next item
-        if MediaType.AUDIOBOOK in (playing.media_type, upcoming.media_type):
-            return
-        await self.backend.feed_next(playing.uri, _spotify_uri(upcoming))
-
     async def playing_elsewhere(self, alternative_available: bool) -> str | None:
         """
         Return the device outside Music Assistant this account plays on, unless it is taken over.
@@ -1201,9 +1284,9 @@ class SpotifyProvider(MusicProvider):
         :param alternative_available: Whether another source can still play the item.
         """
         backend = self._soloist_backend
-        # librespot never takes the account over, and while a run is up Music Assistant
+        # librespot never takes the account over, and while a queue plays Music Assistant
         # is the device the account plays on
-        if backend is None or backend.run_active:
+        if backend is None or backend.holds_account:
             return None
         if not alternative_available and not self._leaves_playback_elsewhere:
             return None
@@ -1711,6 +1794,7 @@ class SpotifyProvider(MusicProvider):
                 provider=self.instance_id,
                 path=f"{self.instance_id}://categories/{cat['id']}",
                 name=cat["name"],
+                image=next(iter(parse_images(cat.get("icons") or [], self.instance_id)), None),
                 is_playable=False,
             )
             for cat in result.get("categories", {}).get("items", [])
@@ -1962,40 +2046,199 @@ class SpotifyProvider(MusicProvider):
         except (MediaNotFoundError, ResourceTemporarilyUnavailable, ProviderUnavailableError) as e:
             self.logger.warning("Failed to get chapters for audiobook %s: %s", audiobook.item_id, e)
 
-    @use_cache(43200)  # 12 hours - balances freshness with performance
     async def _get_podcast_episodes_data(self, prov_podcast_id: str) -> list[dict[str, Any]]:
         """
-        Get raw episode data from Spotify API (cached).
+        Get raw episode data from Spotify API, newest first.
 
         :param prov_podcast_id: Spotify podcast ID.
         """
-        episodes_data: list[dict[str, Any]] = []
-
-        try:
-            async for item in self._get_all_items(
-                f"shows/{prov_podcast_id}/episodes", market="from_token"
-            ):
-                if item and item.get("id"):
-                    episodes_data.append(item)
-        except MediaNotFoundError:
-            self.logger.warning("Podcast %s not found", prov_podcast_id)
-            return []
-        except ResourceTemporarilyUnavailable as err:
-            self.logger.warning(
-                "Temporary error fetching episodes for %s: %s", prov_podcast_id, err
+        # simultaneous callers, such as browsing and playback, share one update
+        async with self._episode_list_locks.setdefault(prov_podcast_id, asyncio.Lock()):
+            cache_key = f"podcast_episodes.{prov_podcast_id}"
+            stored = await self.mass.cache.get(
+                cache_key, provider=self.instance_id, allow_bypass=False
             )
-            raise
+            # a refresh, or a sync that saw the episode count change, skips the recent check
+            if stored and await self.mass.cache.get(
+                f"{cache_key}.checked", provider=self.instance_id, allow_bypass=True
+            ):
+                return await self._update_episode_progress(prov_podcast_id, stored)
+            try:
+                updated, read_whole = await self._update_podcast_episodes(prov_podcast_id, stored)
+            except MediaNotFoundError:
+                self.logger.warning("Podcast %s not found", prov_podcast_id)
+                return []
+            except ResourceTemporarilyUnavailable as err:
+                self.logger.warning(
+                    "Temporary error fetching episodes for %s: %s", prov_podcast_id, err
+                )
+                raise
+            await self.mass.cache.set(
+                cache_key,
+                updated,
+                expiration=EPISODE_LIST_EXPIRATION,
+                provider=self.instance_id,
+            )
+            await self.mass.cache.set(
+                f"{cache_key}.checked",
+                True,
+                expiration=EPISODE_LIST_CHECK_INTERVAL,
+                provider=self.instance_id,
+            )
+            if read_whole:
+                # the pages just read carry the played state of every episode
+                await self.mass.cache.set(
+                    f"{cache_key}.progress_checked",
+                    True,
+                    expiration=EPISODE_PROGRESS_CHECK_INTERVAL,
+                    provider=self.instance_id,
+                )
+                return cast("list[dict[str, Any]]", updated["episodes"])
+            return await self._update_episode_progress(prov_podcast_id, updated)
 
-        return episodes_data
+    async def _update_podcast_episodes(
+        self, prov_podcast_id: str, stored: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], bool]:
+        """
+        Return the cache entry of an episode list, brought up to date with Spotify.
 
-    @use_cache(43200)  # 12 hours, as the episode listing, since it carries the progress
+        :param prov_podcast_id: Spotify podcast ID.
+        :param stored: The cache entry held so far, None when there is none.
+        :return: The cache entry, and whether the whole listing was read for it.
+        """
+        endpoint = f"shows/{prov_podcast_id}/episodes"
+        # the listing is newest first, so new episodes show up on its first page; the whole
+        # listing is only requested when that page and the last cannot explain a change
+        first_page = await self._get_data(endpoint, limit=EPISODE_PAGE_SIZE, offset=0)
+        total = int(first_page.get("total", 0))
+        page_episodes = self._page_episodes(first_page)
+        if total <= EPISODE_PAGE_SIZE:
+            return {"total": total, "episodes": page_episodes}, True
+        if stored:
+            page_ids = [episode["id"] for episode in page_episodes]
+            held_ids = [episode["id"] for episode in stored["episodes"]]
+            known_ids = set(held_ids)
+            new_count = next(
+                (idx for idx, item_id in enumerate(page_ids) if item_id in known_ids),
+                None,
+            )
+            # new episodes come on top of the listing and the rest of the page repeats the
+            # start of the held list; otherwise an episode was replaced, removed or can no
+            # longer be resolved, which the first page alone cannot sort out
+            if (
+                new_count is not None
+                and page_ids[new_count:] == held_ids[: len(page_ids) - new_count]
+            ):
+                episodes = page_episodes + stored["episodes"][len(page_ids) - new_count :]
+                dropped = stored["total"] + new_count - total
+                if dropped == 0:
+                    return {**stored, "total": total, "episodes": episodes}, False
+                # a feed that keeps a fixed number of episodes drops its oldest for a new one
+                if dropped > 0 and await self._last_page_matches(
+                    endpoint, total, episodes[:-dropped]
+                ):
+                    return {**stored, "total": total, "episodes": episodes[:-dropped]}, False
+        other_episodes = await collect_cooperatively(
+            self._get_all_items(
+                endpoint, limit=EPISODE_PAGE_SIZE, use_cache=False, start=EPISODE_PAGE_SIZE
+            )
+        )
+        episodes = page_episodes + [item for item in other_episodes if item.get("id")]
+        return {"total": total, "episodes": episodes}, True
+
+    async def _update_episode_progress(
+        self, prov_podcast_id: str, entry: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """
+        Return the episodes of an episode list, with the played state a person needs.
+
+        Playing a podcast starts at its oldest unplayed episode, so for a person's request the
+        page of the listing that ends with that episode is read again, at most once an hour.
+
+        :param prov_podcast_id: Spotify podcast ID.
+        :param entry: The cache entry of the podcast's episode list.
+        """
+        episodes = cast("list[dict[str, Any]]", entry["episodes"])
+        if (
+            not self.podcast_progress_sync_enabled
+            or current_priority() is RequestPriority.LOW
+            or len(episodes) <= EPISODE_PAGE_SIZE
+        ):
+            return episodes
+        oldest_unplayed = next(
+            (
+                idx
+                for idx in range(len(episodes) - 1, -1, -1)
+                if not (episodes[idx].get("resume_point") or {}).get("fully_played")
+            ),
+            None,
+        )
+        # the first page is read on every check of the list
+        if oldest_unplayed is None or oldest_unplayed < EPISODE_PAGE_SIZE:
+            return episodes
+        cache_key = f"podcast_episodes.{prov_podcast_id}"
+        if await self.mass.cache.get(
+            f"{cache_key}.progress_checked", provider=self.instance_id, allow_bypass=True
+        ):
+            return episodes
+        await self.mass.cache.set(
+            f"{cache_key}.progress_checked",
+            True,
+            expiration=EPISODE_PROGRESS_CHECK_INTERVAL,
+            provider=self.instance_id,
+        )
+        # Spotify counts the entries it cannot resolve, which the list leaves out, so the
+        # episode can be that many places further down the listing
+        missing = min(max(entry["total"] - len(episodes), 0), EPISODE_PAGE_SIZE - 1)
+        try:
+            page = await self._get_data(
+                f"shows/{prov_podcast_id}/episodes",
+                limit=EPISODE_PAGE_SIZE,
+                offset=oldest_unplayed + missing - EPISODE_PAGE_SIZE + 1,
+            )
+        except (
+            MediaNotFoundError,
+            ResourceTemporarilyUnavailable,
+            RetriesExhausted,
+            aiohttp.ClientError,
+        ) as err:
+            self.logger.debug("Error fetching episode progress of %s: %s", prov_podcast_id, err)
+            return episodes
+        fresh = {episode["id"]: episode for episode in self._page_episodes(page)}
+        episodes = [fresh.get(episode["id"], episode) for episode in episodes]
+        await self.mass.cache.set(
+            cache_key,
+            {**entry, "episodes": episodes},
+            expiration=EPISODE_LIST_EXPIRATION,
+            provider=self.instance_id,
+        )
+        return episodes
+
+    async def _last_page_matches(
+        self, endpoint: str, total: int, episodes: list[dict[str, Any]]
+    ) -> bool:
+        """Return whether the last page of an episode listing ends like the given episodes."""
+        last_page = await self._get_data(
+            endpoint, limit=EPISODE_PAGE_SIZE, offset=total - EPISODE_PAGE_SIZE
+        )
+        last_ids = [episode["id"] for episode in self._page_episodes(last_page)]
+        return (
+            bool(last_ids) and [episode["id"] for episode in episodes[-len(last_ids) :]] == last_ids
+        )
+
+    @staticmethod
+    def _page_episodes(page: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return the episodes of one page, without the entries Spotify could not resolve."""
+        return [item for item in page.get("items") or [] if item and item.get("id")]
+
+    @use_cache(43200)  # 12 hours, as the episode carries the playback progress
     async def _get_podcast_episode_data(self, prov_episode_id: str) -> dict[str, Any]:
         """
         Get raw episode data from Spotify API (cached).
 
         :param prov_episode_id: Spotify episode ID.
         """
-        return await self._get_data(f"episodes/{prov_episode_id}", market="from_token")
+        return await self._get_data(f"episodes/{prov_episode_id}")
 
     def _apply_resume_point(self, episode: PodcastEpisode, episode_obj: dict[str, Any]) -> None:
         """
@@ -2024,7 +2267,7 @@ class SpotifyProvider(MusicProvider):
         try:
             # the result cache lasts as long as the page cache, which would only add a request
             async for item in self._get_all_items(
-                f"audiobooks/{prov_audiobook_id}/chapters", use_cache=False, market="from_token"
+                f"audiobooks/{prov_audiobook_id}/chapters", use_cache=False
             ):
                 if item and item.get("id"):
                     chapters_data.append(item)
@@ -2184,6 +2427,7 @@ class SpotifyProvider(MusicProvider):
                 raise
             msg = f"Spotify refused to move tracks of playlist {prov_playlist_id}"
             raise InvalidDataError(msg) from err
+        await self.forget_playlist_tracks(prov_playlist_id)
 
     async def _request_on_session[T](
         self, use_global_session: bool, request: Callable[[SpotifySession], Awaitable[T]]
@@ -2246,6 +2490,7 @@ class SpotifyProvider(MusicProvider):
         rate_limit: int,
         period: float,
         has_fallback: bool = False,
+        shared_app: bool = False,
     ) -> SpotifySession:
         """
         Return a session of this instance on its stored throttler, created on first use.
@@ -2259,6 +2504,8 @@ class SpotifyProvider(MusicProvider):
         :param period: Length of the period in seconds.
         :param has_fallback: Whether another session serves user actions and playback while
             this one is rate limited.
+        :param shared_app: Whether the session speaks for Music Assistant's own Spotify app,
+            whose catalog requests the provider proxy may answer.
         """
         # entries of apps this instance spoke for before stay until the instance is removed:
         # a failed reconfiguration rolls the setup back to the previous app, limit included
@@ -2280,7 +2527,9 @@ class SpotifyProvider(MusicProvider):
             throttler,
             get_auth,
             on_unauthorized,
+            lambda: self._sp_user.get("country") if self._sp_user else None,
             has_fallback=has_fallback,
+            shared_app=shared_app,
         )
 
     def _stored_account(self) -> dict[str, Any] | None:

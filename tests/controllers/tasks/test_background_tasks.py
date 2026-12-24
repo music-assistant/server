@@ -1076,7 +1076,7 @@ async def test_genre_scan_queues_managed_background_task(
     maintenance_hour, maintenance_minute = local_clock_time_to_utc(4, 0)
     maintenance_schedule = TaskSchedule.daily(hour=maintenance_hour, minute=maintenance_minute)
     genre_controller = GenreController(mass_minimal)
-    mass_minimal.music = cast("Any", SimpleNamespace(active_sync_tasks=[]))
+    mass_minimal.music = cast("Any", SimpleNamespace(active_sync_tasks=[], domain="music"))
     monkeypatch.setattr(genre_controller, "_bulk_scan_unmapped_genres", AsyncMock(return_value=3))
 
     result = await genre_controller.scan_mappings()
@@ -1111,6 +1111,7 @@ async def test_schedule_update_metadata_uses_managed_background_task(
         provider="library",
         uri="artist://library/123",
         metadata=SimpleNamespace(last_refresh=0),
+        provider_mappings=[SimpleNamespace(in_library=True)],
     )
 
     async def fake_update_metadata(item: object, force_refresh: bool = False) -> object:

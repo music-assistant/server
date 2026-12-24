@@ -26,6 +26,17 @@ class QuizAnswerSubmission(ABC):
     answer_type: ClassVar[MusicQuizAnswerType]
 
 
+@dataclass(frozen=True, slots=True)
+class QuizAnswerOutcome:
+    """A player's main answer in one round, used for the game statistics."""
+
+    correct: bool
+    # seconds from the moment the answer type's scoring counts from
+    seconds: float
+    # seconds left before the round's answer window closed
+    seconds_to_spare: float
+
+
 class QuizAnswerType(ABC):
     """Strategy for a reusable Music Quiz answer type."""
 
@@ -136,6 +147,22 @@ class QuizAnswerType(ABC):
         :param game: Game being revealed.
         :param state: Round answer state being revealed.
         :return: Timestamp of the latest submitted answer, if any.
+        """
+
+    @abstractmethod
+    def answer_outcomes(
+        self,
+        state: QuizRoundAnswerState,
+        started_at: float,
+        deadline: float,
+    ) -> dict[str, QuizAnswerOutcome]:
+        """
+        Return the main-answer outcome of every player who answered a round.
+
+        :param state: Answer state of a revealed round.
+        :param started_at: Timestamp at which the round started.
+        :param deadline: Timestamp at which the round stopped accepting answers.
+        :return: Outcomes keyed by player_id.
         """
 
     @abstractmethod

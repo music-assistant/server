@@ -12,6 +12,7 @@ from music_assistant_models.auth import Scope, UserRole, UserSummary
 from music_assistant_models.config_entries import (
     ConfigActionResult,
     ConfigEntry,
+    ConfigValueOption,
     ConfigValueType,
     ProviderAccess,
     ProviderConfig,
@@ -785,10 +786,18 @@ class ProviderConfigMixin:
         await self.mass.load_provider_config(config)
 
     async def _update_provider_config(
-        self, instance_id: str, values: dict[str, ConfigValueType]
+        self,
+        instance_id: str,
+        values: dict[str, ConfigValueType],
+        also_offer: dict[str, ConfigValueOption] | None = None,
     ) -> ProviderConfig:
-        """Update ProviderConfig."""
+        """Update ProviderConfig, also accepting the choices in also_offer for their entries."""
         config = await self.get_provider_config(instance_id)
+        for key, option in (also_offer or {}).items():
+            entry = config.values.get(key)
+            # an entry without options takes any value already
+            if entry and entry.options and option.value not in {o.value for o in entry.options}:
+                entry.options = [*entry.options, option]
         conf_key = f"{CONF_PROVIDERS}/{config.instance_id}"
         stored_values = (self.get(conf_key) or {}).get("values", {})
         changed_keys = config.update(values)

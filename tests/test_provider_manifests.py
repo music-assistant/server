@@ -271,4 +271,4 @@ async def test_provider_manifests_api_hands_out_what_they_provide(
     }
     assert manifests["somafm"]["provides"] == ["radio"]
     assert manifests["lastfm_scrobble"]["provides"] == ["scrobble"]
-    assert manifests["filesystem_local"]["provides"] == []
+    assert manifests["builtin"]["provides"] == []

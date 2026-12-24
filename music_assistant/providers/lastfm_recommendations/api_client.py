@@ -471,7 +471,15 @@ class LastFMAPIClient:
                     response.raise_for_status()
 
         if "error" in data:
-            error_code = int(data.get("error", 0))
+            try:
+                error_code = int(data["error"])
+            except TypeError, ValueError:
+                # the provider proxy relays a failed call with a message in place of the code
+                msg = (
+                    f"Last.fm request failed with status {response.status}: "
+                    f"{data['error']} (method: {method})"
+                )
+                raise InvalidDataError(msg) from None
             if error_code == self._ERROR_NOT_FOUND:
                 return {}
             if error_code == self._ERROR_RATE_LIMIT:

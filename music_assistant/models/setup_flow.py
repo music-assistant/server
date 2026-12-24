@@ -179,6 +179,8 @@ class SetupSession:
         # i18n slug of the terminal FINISH step; the engine swaps in a variant when the
         # target warrants extra closing copy (e.g. a music provider's initial library import)
         self.finish_step_id = "finish"
+        # the namespace the strings of the FINISH step resolve under, None for that of the flow
+        self.finish_translation_owner: str | None = None
         # the (options) config values handed to finish(), which the engine stores on the target
         self.finish_options: dict[str, ConfigValueType] = {}
         self._finish_handler = finish_handler
@@ -388,6 +390,8 @@ class SetupSession:
         result = await self._finish_handler(self, values)
         self.finished = True
         step = self._build_step(FlowStepType.FINISH, self.finish_step_id, result=result)
+        if self.finish_translation_owner is not None:
+            step.translation_owner = self.finish_translation_owner
         self._publish_step(step)
         return result
 

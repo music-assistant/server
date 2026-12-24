@@ -15,21 +15,23 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.streams import file_stream
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import ALLOWANCE_RATE
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.file_stream import (
     HEAD_SIZE,
     PRECISE_LENGTH_MARGIN,
-    FileKey,
     FileStream,
-    FileStreams,
     declared_frames,
+    fits_in_file,
     mp3_frame_at,
     mp3_frame_count,
     mp3_frame_offset,
     mp3_silent_frame,
     parse_range,
 )
+from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.helpers.ffmpeg import get_ffmpeg_args
+from tests.controllers.streams.route_rig import ManualMonotonicTime
 
 FILE_SIZE = 1000
 HEADER_SIZE = 44
@@ -96,6 +98,7 @@ def _buffer(
     eof: bool = True,
     has_error: bool = False,
     source_duration: float | None = None,
+    source_duration_exact: bool = False,
 ) -> MagicMock:
     """
     Build a buffer that holds decoded audio from the start of a track.
@@ -104,6 +107,8 @@ def _buffer(
     :param eof: Whether the source of the buffer was read out.
     :param has_error: Whether that source failed.
     :param source_duration: The length the source of the buffer reports, if it reports one.
+    :param source_duration_exact: Whether that length was measured or reported by the
+        provider, rather than read by ffmpeg.
     """
     return MagicMock(
         eof=eof,
@@ -111,6 +116,7 @@ def _buffer(
         first_buffered_chunk=0,
         duration_available=seconds,
         source_duration=source_duration,
+        source_duration_exact=source_duration_exact,
     )
 
 
@@ -538,22 +544,10 @@ def test_a_player_that_asks_again_in_what_was_sent_ends_only_its_own_encode() ->
     assert file.readers == {PLAYER_ADDRESS: reading, OTHER_ADDRESS: again}
 
 
-class _Clock:
-    """The clock of the files of a test, which moves only when the test moves it."""
-
-    def __init__(self) -> None:
-        """Initialize the clock."""
-        self.now = 1000.0
-
-    def monotonic(self) -> float:
-        """Return the time."""
-        return self.now
-
-
 @pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+def clock(monkeypatch: pytest.MonkeyPatch) -> ManualMonotonicTime:
     """Return the clock that the files of a test read."""
-    clock = _Clock()
+    clock = ManualMonotonicTime()
     monkeypatch.setattr(file_stream, "time", clock)
     return clock
 
@@ -570,7 +564,9 @@ def _at(seconds: float) -> int:
 class _Player:
     """A player that takes the audio of a file as fast as the encode of its request hands it over."""
 
-    def __init__(self, file: FileStream, clock: _Clock, address: str = PLAYER_ADDRESS) -> None:
+    def __init__(
+        self, file: FileStream, clock: ManualMonotonicTime, address: str = PLAYER_ADDRESS
+    ) -> None:
         """
         Initialize the player.
 
@@ -636,14 +632,16 @@ def _new_audio(*players: _Player) -> float:
 
 
 @pytest.mark.parametrize("head_start", [12, 60])
-def test_the_first_request_gets_the_head_start_of_the_file(clock: _Clock, head_start: int) -> None:
+def test_the_first_request_gets_the_head_start_of_the_file(
+    clock: ManualMonotonicTime, head_start: int
+) -> None:
     """A player that asks for a file gets its head start at once."""
     file = _file(head_start=head_start)
 
     assert _Player(file, clock).ask(0) == head_start
 
 
-def test_a_request_dropped_before_it_got_audio_costs_nothing(clock: _Clock) -> None:
+def test_a_request_dropped_before_it_got_audio_costs_nothing(clock: ManualMonotonicTime) -> None:
     """
     A Sonos speaker drops the first of two requests 20 ms apart at every start, resume and seek.
 
@@ -668,7 +666,7 @@ def test_a_request_dropped_before_it_got_audio_costs_nothing(clock: _Clock) -> N
 
 
 def test_a_new_leader_gets_what_the_file_has_sent_at_once_any_number_of_times(
-    clock: _Clock,
+    clock: ManualMonotonicTime,
 ) -> None:
     """A speaker that takes a group over asks a few seconds behind where the file has got."""
     file = _file(frames=600 * 44100, head_start=12)
@@ -691,7 +689,7 @@ def test_a_new_leader_gets_what_the_file_has_sent_at_once_any_number_of_times(
 
 @pytest.mark.parametrize(("head_start", "credit"), [(60, 39), (12, 12)])
 def test_a_request_that_goes_on_after_a_pause_gets_the_credit_the_clock_built(
-    clock: _Clock, head_start: int, credit: float
+    clock: ManualMonotonicTime, head_start: int, credit: float
 ) -> None:
     """A tenth of a second builds per second since the first request, at most the head start."""
     file = _file(frames=600 * 44100, head_start=head_start)
@@ -707,7 +705,7 @@ def test_a_request_that_goes_on_after_a_pause_gets_the_credit_the_clock_built(
 
 
 def test_a_seek_back_gets_what_was_sent_at_once_up_to_where_that_stretch_ends(
-    clock: _Clock,
+    clock: ManualMonotonicTime,
 ) -> None:
     """Audio that left before goes as fast as the player takes it, the rest within the allowance."""
     file = _file(frames=600 * 44100, head_start=12)
@@ -726,7 +724,7 @@ def test_a_seek_back_gets_what_was_sent_at_once_up_to_where_that_stretch_ends(
 
 
 def test_a_seek_forward_into_audio_never_sent_gets_only_the_credit_there_is(
-    clock: _Clock,
+    clock: ManualMonotonicTime,
 ) -> None:
     """Right after a start the head start is spent, and the credit grows with the listening."""
     file = _file(frames=600 * 44100, head_start=12)
@@ -754,7 +752,7 @@ def test_a_seek_forward_into_audio_never_sent_gets_only_the_credit_there_is(
     ],
 )
 def test_new_audio_never_leaves_faster_than_the_allowance(
-    clock: _Clock, asks: str, pause: float
+    clock: ManualMonotonicTime, asks: str, pause: float
 ) -> None:
     """
     However a client asks for the parts of a file, it gets no more audio it never had before.
@@ -767,7 +765,7 @@ def test_new_audio_never_leaves_faster_than_the_allowance(
     first_request = clock.now
 
     def allowance() -> float:
-        return HEAD_START + file_stream.ALLOWANCE_RATE * (clock.now - first_request)
+        return HEAD_START + ALLOWANCE_RATE * (clock.now - first_request)
 
     for turn in range(200):
         furthest = max(player.got for player in players)
@@ -966,8 +964,35 @@ def test_a_longer_listed_length_or_none_from_the_source_keeps_the_second(
     assert declared_frames(queue_item, 44100) == round(seconds * 44100)
 
 
+@pytest.mark.parametrize(
+    ("duration", "source_duration", "exact", "seconds"),
+    [
+        (215, 215.487, True, 215.487),
+        (215, 215.0, True, 215.0),
+        (216, 215.6, True, 215.6),
+        (215, 215.48, False, 215.5),
+        (216, 210.3, True, 217),
+    ],
+    ids=[
+        "exact",
+        "exact-in-whole-seconds",
+        "exact-and-the-item-rounded-up",
+        "read-by-ffmpeg",
+        "exact-but-the-item-lists-more",
+    ],
+)
+def test_an_exact_length_is_declared_without_a_margin(
+    duration: float, source_duration: float, exact: bool, seconds: float
+) -> None:
+    """A length that was measured or reported by the provider is the length of the audio."""
+    buffer = _buffer(40.0, eof=False, source_duration=source_duration, source_duration_exact=exact)
+    queue_item = _queue_item(duration=duration, buffer=buffer)
+
+    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+
+
 @pytest.mark.parametrize("seek_position", [0, 45], ids=["from-its-start", "from-a-position"])
-def test_the_length_a_provider_reports_for_its_stream_is_declared_with_a_small_margin(
+def test_the_length_a_provider_reports_for_its_stream_is_declared_as_it_is(
     seek_position: int,
 ) -> None:
     """A provider that is the source of its audio itself tells the length no header has."""
@@ -981,8 +1006,7 @@ def test_the_length_a_provider_reports_for_its_stream_is_declared_with_a_small_m
 
     streamdetails.buffer = AudioBuffer(PCM_FORMAT)
     StreamsController.report_source_length(controller, streamdetails, 215.487)
-    seconds = 215.487 + PRECISE_LENGTH_MARGIN - seek_position
-    assert declared_frames(queue_item, 44100) == round(seconds * 44100)
+    assert declared_frames(queue_item, 44100) == round((215.487 - seek_position) * 44100)
 
 
 def test_a_track_from_a_position_declares_what_its_stream_details_have_left_of_it() -> None:
@@ -1019,8 +1043,8 @@ def test_a_track_that_starts_at_a_position_declares_what_is_left_of_it() -> None
 
 def test_a_player_keeps_three_files_at_most() -> None:
     """A new file takes the place of the oldest one of its player."""
-    files = FileStreams()
-    keys = [FileKey("s1", "q1", f"item{index}", 0) for index in range(4)]
+    files = KeptStreams()
+    keys = [KeptStreamKey("s1", "q1", f"item{index}", 0) for index in range(4)]
     for key in keys[:3]:
         files.add("player1", key, _file())
     files.add("player2", keys[0], _file())
@@ -1034,8 +1058,8 @@ def test_a_player_keeps_three_files_at_most() -> None:
 
 def test_a_file_that_a_player_reads_keeps_its_place() -> None:
     """The track that plays is not the one that makes room, however old its file is."""
-    files = FileStreams()
-    keys = [FileKey("s1", "q1", f"item{index}", 0) for index in range(4)]
+    files = KeptStreams()
+    keys = [KeptStreamKey("s1", "q1", f"item{index}", 0) for index in range(4)]
     playing = _file()
     playing.add_reader(MagicMock(remote=PLAYER_ADDRESS), 0)
     files.add("player1", keys[0], playing)
@@ -1051,24 +1075,24 @@ def test_a_file_that_a_player_reads_keeps_its_place() -> None:
 
 def test_a_file_is_one_track_of_one_playback_from_one_position() -> None:
     """Another session, track or start position is another file."""
-    files = FileStreams()
-    key = FileKey("s1", "q1", "item1", 0)
+    files = KeptStreams()
+    key = KeptStreamKey("s1", "q1", "item1", 0)
     file = _file()
     files.add("player1", key, file)
 
     assert files.get("player1", key) is file
     assert files.get("player1", key._replace(session_id="s2")) is None
-    assert files.get("player1", key._replace(queue_item_id="item2")) is None
+    assert files.get("player1", key._replace(item_id="item2")) is None
     assert files.get("player1", key._replace(start_position=30)) is None
     assert files.get("player2", key) is None
 
 
 def test_a_queue_that_stops_releases_its_files() -> None:
     """The files of a queue go with their session, those of another queue stay."""
-    files = FileStreams()
-    stopped = FileKey("s1", "q1", "item1", 0)
-    current = FileKey("s2", "q1", "item1", 30)
-    other_queue = FileKey("s3", "q2", "item9", 0)
+    files = KeptStreams()
+    stopped = KeptStreamKey("s1", "q1", "item1", 0)
+    current = KeptStreamKey("s2", "q1", "item1", 30)
+    other_queue = KeptStreamKey("s3", "q2", "item9", 0)
     for player_id, key in (("p1", stopped), ("p1", current), ("p2", other_queue)):
         files.add(player_id, key, _file())
 
@@ -1082,3 +1106,52 @@ def test_a_queue_that_stops_releases_its_files() -> None:
 
     assert files.get("p1", current) is None
     assert files.get("p2", other_queue) is not None
+
+
+def test_a_file_that_is_discarded_is_found_under_no_start_of_its_track() -> None:
+    """A file a track is no longer fetched as gives up what it keeps, and is gone."""
+    files = KeptStreams()
+    key = KeptStreamKey("s1", "q1", "item1", 0)
+    mixed = _file()
+    mixed.mix = MagicMock()
+    files.add("player1", key, mixed)
+    # a fade into the track moved its start
+    moved = key._replace(start_position=5)
+    assert files.get("player1", moved) is mixed
+
+    files.discard("player1", mixed)
+
+    assert files.get("player1", moved) is None
+    assert files.get("player1", key) is None
+    mixed.mix.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("output_format", "seconds", "fits"),
+    [
+        # 4 GiB of WAV is 6 hours and 45 minutes at 44.1 kHz in 16 bit
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16), 24347, True),
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16), 24348, False),
+        # and a little over 4 hours at 48 kHz in 24 bit
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24), 14913, True),
+        (AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24), 14914, False),
+        (AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16), 200000, True),
+    ],
+)
+def test_a_wav_file_holds_what_its_header_can_count(
+    output_format: AudioFormat, seconds: int, fits: bool
+) -> None:
+    """A WAV file ends where the 32 bit sizes in its header do, an MP3 file has no such end."""
+    assert fits_in_file(seconds * output_format.sample_rate, output_format) is fits
+
+
+def test_the_largest_wav_file_has_a_header_that_holds_its_size() -> None:
+    """The size check and the header agree on the last frame that fits."""
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+    frames = file_stream.WAV_MAX_DATA_SIZE // 4
+
+    assert fits_in_file(frames, output_format)
+    assert not fits_in_file(frames + 1, output_format)
+    header = FileStream(output_format, output_format, frames, 60).head(range(44))
+    assert struct.unpack("<L", header[4:8])[0] == 36 + frames * 4 <= 0xFFFFFFFF
+    assert struct.unpack("<L", header[40:44])[0] == frames * 4

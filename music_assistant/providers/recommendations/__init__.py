@@ -21,6 +21,7 @@ from music_assistant.controllers.tasks.context import (
 )
 from music_assistant.helpers.audio import get_probed_duration
 from music_assistant.helpers.provider_access import exact_provider
+from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
 
@@ -433,7 +434,7 @@ class LibraryRecommendationsProvider(PluginProvider):
         """Return the newest episode of a podcast on one provider, None when it has none."""
         # read straight from the provider so only its own played state is kept,
         # never the playlog of whichever user the controller would fall back to
-        episodes = [x async for x in prov.get_podcast_episodes(prov_podcast_id)]
+        episodes = await collect_cooperatively(prov.get_podcast_episodes(prov_podcast_id))
         latest = max(episodes, key=lambda x: x.position, default=None)
         if latest is None:
             return None

@@ -40,7 +40,7 @@ from music_assistant.providers.raumfeld.player import (
     _near_track_end,
 )
 from music_assistant.providers.raumfeld.upnp import SERVICE_AV_TRANSPORT, SERVICE_RENDERING_CONTROL
-from tests.common import MockProvider
+from tests.common import MockProvider, use_queue_id_binding
 
 BASE_URL = "http://mass.local:8097"
 # a track of the room's queue with flow mode off, in a codec that can be a file
@@ -83,6 +83,7 @@ def _flow_player() -> RaumfeldPlayer:
     mass = MagicMock()
     mass.streams.base_url = BASE_URL
     player.mass = mass
+    use_queue_id_binding(mass.player_queues)
     player._provider = MagicMock(get_protocol=lambda pid: player.mass.players.get_protocol(pid))
     return player
 
@@ -169,7 +170,7 @@ def test_sample_rates_are_chosen_per_room() -> None:
 
 def test_a_room_plays_the_rates_chosen_for_it() -> None:
     """The player declares no rates of its own, so the room's sample rate setting applies."""
-    assert _host_room_player().supported_sample_rates is None
+    assert _host_room_player().declares_supported_sample_rates is False
 
 
 def test_continuous_stream_is_the_default_playback_method() -> None:
@@ -177,7 +178,11 @@ def test_continuous_stream_is_the_default_playback_method() -> None:
     player = _host_room_player()
 
     assert player.default_playback_method is PlaybackMethod.CONTINUOUS
-    assert player.playback_methods == {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    assert player.playback_methods == {
+        PlaybackMethod.TRACK_BY_TRACK,
+        PlaybackMethod.PLAYER_QUEUE,
+        PlaybackMethod.CONTINUOUS,
+    }
     # the core adds the setting, with this default
     assert CONF_PLAYBACK_METHOD not in {entry.key for entry in PLAYER_CONFIG_ENTRIES}
 
@@ -188,7 +193,7 @@ def test_a_room_fetches_files() -> None:
 
 
 def test_a_room_plays_flac_by_default() -> None:
-    """Only WAV and MP3 are files, so a room gets none until its user picks such a quality."""
+    """A room starts on lossless compressed (FLAC), so a room joining the relay locks on cleanly."""
     assert _flow_player().output_codec is ContentType.FLAC
 
 
@@ -1274,13 +1279,14 @@ async def test_resuming_an_external_source_does_not_count_the_pause() -> None:
     player._attr_playback_state = PlaybackState.PAUSED
     player._attr_elapsed_time = 70.0
     player._attr_elapsed_time_last_updated = time.time() - 10
+    started = time.time()
     with (
         patch.object(player, "update_state"),
         patch.object(player, "_transport_action", AsyncMock()),
     ):
         await player.play()
     assert player._attr_elapsed_time == 70.0
-    assert time.time() - player._attr_elapsed_time_last_updated < 1
+    assert started <= player._attr_elapsed_time_last_updated <= time.time()
 
 
 async def test_a_poll_older_than_a_play_command_is_not_applied() -> None:
@@ -1521,6 +1527,7 @@ def _zone_player() -> tuple[RaumfeldPlayer, AsyncMock]:
     mass = MagicMock()
     mass.streams.base_url = BASE_URL
     mass.streams.resolve_stream_url = AsyncMock(return_value=f"{BASE_URL}/flow/x.flac")
+    use_queue_id_binding(mass.player_queues)
     player.mass = mass
     action = AsyncMock()
     player._transport_action = action  # type: ignore[method-assign]
@@ -1704,6 +1711,7 @@ def _taken_leader(queue_state: PlaybackState) -> tuple[RaumfeldPlayer, MagicMock
     mass = MagicMock()
     mass.players.get_active_queue.return_value = queue
     player.mass = mass
+    use_queue_id_binding(mass.player_queues)
     return player, mass
 
 

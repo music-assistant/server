@@ -12,11 +12,7 @@ from aiosendspin.models.player import PlayerStatePayload, SupportedAudioFormat
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from music_assistant_models.enums import ContentType
 
-from music_assistant.constants import (
-    CONF_FLOW_MODE_SAMPLE_RATE,
-    CONF_PLAYBACK_QUALITY,
-    PlaybackQuality,
-)
+from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackQuality
 from music_assistant.providers.sendspin.player import SendspinBasePlayer
 from tests.providers.sendspin.test_session_sample_rate import (
     FLAC_44K,
@@ -99,12 +95,12 @@ async def test_entry_lists_the_levels_the_client_offers() -> None:
     ]
     assert quality.default_value == "compressed"
     assert quality.requires_reload is False
-    # the sample rate setting applies to every level
-    assert entries[CONF_FLOW_MODE_SAMPLE_RATE].depends_on is None
+    # the session follows the rate of what it plays, without a sample rate setting
+    assert "flow_mode_sample_rate" not in entries
 
 
 async def test_no_levels_while_the_formats_of_the_client_are_unknown() -> None:
-    """A client without a player role has no levels, so neither setting is offered."""
+    """A client without a player role has no levels, so the setting is not offered."""
     player, _ = _player([FLAC_48K])
     cast("MagicMock", player.api).roles_by_family.return_value = []
 
@@ -113,7 +109,6 @@ async def test_no_levels_while_the_formats_of_the_client_are_unknown() -> None:
 
     assert player.playback_quality_codecs == {}
     assert CONF_PLAYBACK_QUALITY not in keys
-    assert CONF_FLOW_MODE_SAMPLE_RATE not in keys
 
 
 @pytest.mark.parametrize(

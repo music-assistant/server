@@ -17,8 +17,10 @@ from auntie_sounds.models import PlayableItem, Segment
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 import music_assistant.helpers.datetime as dt
-from music_assistant.controllers.streams.audio import STREAMDETAILS_HLS_START_SECONDS_KEY
-from music_assistant.controllers.streams.constants import HLS_RADIO_LIVE_START_SECONDS
+from music_assistant.controllers.streams.constants import (
+    HLS_RADIO_LIVE_START_SECONDS,
+    STREAMDETAILS_HLS_START_SECONDS_KEY,
+)
 from music_assistant.providers.bbc_sounds.constants import Constants
 from music_assistant.providers.bbc_sounds.live_rewind import LIVE_EDGE_TOLERANCE, LiveProgrammeId
 from music_assistant.providers.bbc_sounds.naming import (

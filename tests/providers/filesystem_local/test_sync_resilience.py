@@ -14,7 +14,10 @@ from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_CONTENT_TYPE,
     CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
+    CONF_FILE_NAMES_REREAD_DUE,
+    CONF_FOLDER_NAMES_REREAD_DUE,
     CONF_REREAD_ALL_FILES_DUE,
+    CONF_VARIOUS_ARTISTS_REREAD_DUE,
 )
 from music_assistant.providers.filesystem_local.cue import make_cue_track_id
 from music_assistant.providers.filesystem_local.helpers import ScanErrors
@@ -45,6 +48,7 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
     provider.config = mock_config
     provider.media_content_type = "music"
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.logger = MagicMock()
     provider.available = True
     provider.base_path = "/media"
@@ -52,14 +56,23 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
     # the one-time sync steps are done, reading all files again only when asked for
     provider.mass.config.get_raw_provider_config_value = MagicMock(
         side_effect=lambda _instance_id, key, _default=None: (
-            reread_all_files_due if key == CONF_REREAD_ALL_FILES_DUE else True
+            reread_all_files_due
+            if key == CONF_REREAD_ALL_FILES_DUE
+            else key
+            not in (
+                CONF_VARIOUS_ARTISTS_REREAD_DUE,
+                CONF_FILE_NAMES_REREAD_DUE,
+                CONF_FOLDER_NAMES_REREAD_DUE,
+            )
         )
     )
     provider.mass.storage.get_unavailable_locations = AsyncMock(return_value=[])
+    # no folder was read for its album before, and no lyrics file for its track
+    provider.cache = MagicMock(get=AsyncMock(return_value=None), get_all=AsyncMock(return_value={}))
     provider.mass.music.database.get_rows_from_query = AsyncMock(
         return_value=[
-            {"provider_item_id": FOUND_FILE, "details": "1"},
-            {"provider_item_id": MISSING_FILE, "details": "1"},
+            {"provider_item_id": FOUND_FILE, "details": "1", "available": 1},
+            {"provider_item_id": MISSING_FILE, "details": "1", "available": 1},
         ]
     )
     provider._process_deletions = AsyncMock()  # type: ignore[method-assign]

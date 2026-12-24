@@ -110,15 +110,15 @@ class MusicAssistantControl:
             params = request["params"].get("params", {})
             logger.debug("Control command: %s, params: %s", command, params)
             if command == "next":
-                self.send_request("player_queues/next", queue_id=queue_id)
+                self.send_request("players/cmd/next", player_id=queue_id)
             elif command == "previous":
-                self.send_request("player_queues/previous", queue_id=queue_id)
+                self.send_request("players/cmd/previous", player_id=queue_id)
             elif command == "play":
-                self.send_request("player_queues/play", queue_id=queue_id)
+                self.send_request("players/cmd/play", player_id=queue_id)
             elif command == "pause":
-                self.send_request("player_queues/pause", queue_id=queue_id)
+                self.send_request("players/cmd/pause", player_id=queue_id)
             elif command == "playPause":
-                self.send_request("player_queues/play_pause", queue_id=queue_id)
+                self.send_request("players/cmd/play_pause", player_id=queue_id)
             elif command == "stop":
                 self.send_request("player_queues/stop", queue_id=queue_id)
             elif command == "setPosition":
@@ -304,7 +304,7 @@ class MusicAssistantControl:
         }
         image_url: str | None = None
         if current_queue_item and (media_item := current_queue_item.get("media_item")):
-            if proxy_id := current_queue_item.get("image", {}).get("proxy_id"):
+            if proxy_id := (current_queue_item.get("image") or {}).get("proxy_id"):
                 image_url = (
                     # we prefer the streamserver for the imageproxy because it is enabled by default
                     # where the api server is by default protected

@@ -50,6 +50,7 @@ from music_assistant.helpers.podcast_parsers import (
     get_publisher_number,
     rank_episodes_by_date,
 )
+from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.models.music_provider import MusicProvider
 
 from .api_client import PocketCastsClient
@@ -306,7 +307,7 @@ class PocketCastsProvider(MusicProvider):
         if item_path in SPECIAL_FOLDERS:
             return await self._get_special_folder_episodes(item_path)
 
-        return [episode async for episode in self.get_podcast_episodes(item_path)]
+        return await collect_cooperatively(self.get_podcast_episodes(item_path))
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """
@@ -790,6 +791,7 @@ class PocketCastsProvider(MusicProvider):
                 provider=self.instance_id,
                 path=f"{self.instance_id}://{folder_id}",
                 name=name,
+                is_playable=True,
                 image=MediaItemImage(
                     type=ImageType.THUMB,
                     path=BROWSE_FOLDER_ICONS[folder_id],
