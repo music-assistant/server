@@ -467,14 +467,26 @@ replaces the layout its audio is made in.
 - **A stream keeps the layout of each member until its next start.** The layout a member is
   streamed in is the one the server gave its client at the start of the stream or when it
   joined (`SendspinPlayer.streamed_layout`); the session pulls, converts and sends by it. A
-  member that is sent audio keeps its pipeline, its channel and its format when its layout
-  changes (another output channels setting, a playback quality whose codec it lists no such
-  format in, other formats after a reconnect): the new layout and format come with the
-  start that follows, which the session asks for. A change that keeps the layout, such as
-  another codec or sample rate, is set at once, as for a member without a layout.
+  member that is sent audio keeps its pipeline, its channel and its format when a saved
+  setting gives it another layout (another output channels setting, a playback quality that
+  takes its layout away or brings it): its format is left as it is, and the new layout and
+  format come with the start that follows, which the session asks for. A change that keeps
+  the layout, such as another codec or sample rate, is set at once, as for a member without
+  a layout.
+- **A client that comes back while it is sent audio** may list other formats, and its role
+  drops a format of the server that is no longer listed. Once the roles of the new connection
+  are attached, before the client is sent audio again, the provider sets its format again
+  (`SendspinPlayer.on_reconnected()`). A client that still lists the layout it is streamed
+  in gets that layout, at a sample rate it lists now. One that does not is given the stereo
+  audio of the session (the main channel) instead of its own channel, so its role never
+  mixes down 5.1 or 7.1 audio, and the session is asked to start the stream again.
 - **A live input** is one source, so it is pulled as an item of its channels is, also where a
   queue plays as a continuous stream: a 5.1 or 7.1 input in its layout while a member has
   one. It is opened once, and no member that joins starts it again.
+- **A radio station** is a stream of its own on a continuous player too: the session asks the
+  streams controller whether an item plays in the flow stream (`plays_as_flow()`), so a
+  station is pulled in its own width and a member that joins starts it again only as it
+  would an item.
 - **An announcement** is mixed into the stereo audio and, on a 5.1 or 7.1 item, also into the
   pulled audio: the clip on the front pair, the music ducked on every channel.
 - **When a stream starts again.** A member with a layout that joins plays at once, whatever
@@ -508,6 +520,8 @@ Limits that are accepted:
   with the next chunk the session sends. A member with DSP has the same.
 - A member with a layout that joins a live input that was opened in stereo plays it in
   stereo, placed by its "Stereo sources" setting, until the input starts again.
+- A fixed sync group that has no leader yet when it starts opens its first 5.1 or 7.1 item
+  twice: the first time in stereo, before its members are grouped.
 
 ## Multi-channel players
 
