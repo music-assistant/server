@@ -860,8 +860,7 @@ another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
   the listener earlier than that of the farthest speaker, in whole samples at the speed of sound
   (`SPEED_OF_SOUND_M_S`), with one `adelay`. A speaker without a distance is not delayed and
   does not count as the farthest. The filters put out the largest delay more than they take
-  in; a delivery of a fixed length and the live DSP stage, which puts out as much as it takes
-  in, end before those last samples. The delays are
+  in; a delivery of a fixed length ends before those last samples. The delays are
   reported apart from the filters, in milliseconds per speaker
   (`speaker_delays_ms` of the DSP details), as a client on an older models version fails to
   read a filter list that holds the filter; such an output is never reported bit perfect.
