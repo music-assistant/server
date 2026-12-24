@@ -363,6 +363,7 @@ class JellyfinProvider(MusicProvider):
             )
             synced_tracks: list[Track] = []
             async for track in stream:
+                await asyncio.sleep(0)  # yield to eventloop
                 if not len(track.get(ITEM_KEY_MEDIA_STREAMS, [])):
                     self.logger.warning(
                         "Invalid track %s: Does not have any media streams", track[ITEM_KEY_NAME]
