@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.config_entries import ProviderConfig
@@ -45,6 +45,7 @@ ALBUM_NAME = "Chocolate Starfish and the Hot Dog Flavored Water"
 ARTIST_NAME = "Limp Bizkit"
 YTMUSIC = "ytmusic--test"
 SPOTIFY = "spotify--test"
+DEEZER = "deezer--test"
 FS = "filesystem_local--test"
 YTMUSIC_ALBUM = "MPREb_isdHayivN53"
 GROUP_ID = "5a0f2f0c-3a0b-3c5b-8d0a-0d6f1b8c7e11"
@@ -201,7 +202,9 @@ class _ServiceStub(MusicProvider):
         )
         self.available = True
         # album id: the ids of its two tracks, whether it is explicit and its external ids
-        self.albums: dict[str, tuple[tuple[str, str], bool, set[tuple[ExternalID, str]]]] = {}
+        self.albums: dict[
+            str, tuple[tuple[str, str], bool | None, set[tuple[ExternalID, str]]]
+        ] = {}
         self.isrcs: dict[str, str] = {}
 
     async def get_album(self, prov_album_id: str) -> Album:
@@ -250,7 +253,9 @@ class _ServiceStub(MusicProvider):
         """Return the bit rate, which makes Spotify the preferred copy."""
         return 320 if self.domain == "spotify" else 128
 
-    def _album(self, album_id: str) -> tuple[tuple[str, str], bool, set[tuple[ExternalID, str]]]:
+    def _album(
+        self, album_id: str
+    ) -> tuple[tuple[str, str], bool | None, set[tuple[ExternalID, str]]]:
         if album_id not in self.albums:
             raise MediaNotFoundError(album_id)
         return self.albums[album_id]
@@ -337,6 +342,22 @@ class _Rig:
             )
         return await self.mass.music.albums.get_library_item(album.item_id)
 
+    def add_deezer(self, album_id: str, explicit: bool, barcode: str) -> None:
+        """Load a Deezer that has the album under the given id."""
+        deezer = _ServiceStub(self.mass, DEEZER)
+        deezer.albums[album_id] = (
+            (f"{album_id}-1", f"{album_id}-2"),
+            explicit,
+            {(ExternalID.BARCODE, barcode)},
+        )
+        self.mass._providers[DEEZER] = deezer
+
+    async def link_first_track(self, album: Album, mapping: ProviderMapping) -> None:
+        """Give the first track of a library album another copy."""
+        tracks = await self.mass.music.albums.get_library_album_tracks(album.item_id)
+        track = next(track for track in tracks if track.track_number == 1)
+        await self.mass.music.tracks.add_provider_mappings(track.item_id, [mapping])
+
     async def state(self, album: Album) -> tuple[object, ...]:
         """Return the ids and copies of a library album and its tracks."""
         stored = await self.mass.music.albums.get_library_item(album.item_id)
@@ -407,6 +428,56 @@ async def test_refresh_moves_an_explicit_album_to_the_explicit_edition(rig: _Rig
         }
 
 
+@pytest.mark.parametrize("evidence", ["barcode", "flags"])
+async def test_a_clean_copy_the_release_does_not_link_goes_too(rig: _Rig, evidence: str) -> None:
+    """A clean copy found by barcode or a search does not bring the clean edition back."""
+    barcode = CLEAN.barcode if evidence == "barcode" else "0000000000017"
+    rig.add_deezer("dz-clean", evidence == "barcode", barcode)
+    album = await rig.add_broken_album(_mapping(DEEZER, "dz-clean", in_library=False))
+    await rig.link_first_track(album, _mapping(DEEZER, "dz-clean-1", in_library=False))
+
+    await rig.mass.music.refresh_item(album)
+
+    stored = await rig.mass.music.albums.get_library_item(album.item_id)
+    assert stored.mbid == EXPLICIT.release_id
+    copies = {
+        x.item_id
+        for item in (stored, *await rig.mass.music.albums.get_library_album_tracks(album.item_id))
+        for x in item.provider_mappings
+    }
+    assert not {"dz-clean", "dz-clean-1"} & copies
+
+
+async def test_a_linked_copy_without_flags_or_barcode_goes(rig: _Rig) -> None:
+    """The release's own link is enough to tell that a copy is the clean edition."""
+    rig.spotify.albums[CLEAN.spotify_album] = (CLEAN.spotify_tracks, None, set())
+    album = await rig.add_broken_album()
+
+    unlinked = await rig.mass.metadata.unlink_clean_edition(album)
+
+    assert {x.item_id for x in unlinked.provider_mappings} == {YTMUSIC_ALBUM}
+
+
+async def test_a_clean_album_in_the_library_is_kept(rig: _Rig) -> None:
+    """A clean copy of the album the user has in the library as well stays linked."""
+    rig.add_deezer("dz-clean", False, "0000000000017")
+    album = await rig.add_broken_album(_mapping(DEEZER, "dz-clean", in_library=True))
+
+    unlinked = await rig.mass.metadata.unlink_clean_edition(album)
+
+    assert {x.item_id for x in unlinked.provider_mappings} == {YTMUSIC_ALBUM, "dz-clean"}
+
+
+async def test_an_explicit_copy_is_kept(rig: _Rig) -> None:
+    """A copy that is no clean edition stays linked."""
+    rig.add_deezer("dz-explicit", True, EXPLICIT.barcode)
+    album = await rig.add_broken_album(_mapping(DEEZER, "dz-explicit", in_library=False))
+
+    unlinked = await rig.mass.metadata.unlink_clean_edition(album)
+
+    assert {x.item_id for x in unlinked.provider_mappings} == {YTMUSIC_ALBUM, "dz-explicit"}
+
+
 async def test_unlinking_twice_changes_nothing_more(rig: _Rig) -> None:
     """An album without the clean edition's ids and copies is left as it is."""
     album = await rig.add_broken_album()
@@ -467,6 +538,7 @@ async def test_a_track_with_only_a_clean_copy_is_kept(rig: _Rig) -> None:
         "musicbrainz fails",
         "own service fails",
         "linked service is gone",
+        "account is hidden",
     ],
 )
 async def test_album_is_left_as_it_is(rig: _Rig, case: str) -> None:
@@ -515,9 +587,24 @@ async def test_album_is_left_as_it_is(rig: _Rig, case: str) -> None:
     )
     state = await rig.state(album)
 
-    with patch(
-        "music_assistant.controllers.metadata.enrichment.get_global_cache_value",
-        return_value={FS},
+    user = Mock()
+    hidden = {SPOTIFY} if case == "account is hidden" else set()
+    with (
+        patch(
+            "music_assistant.controllers.metadata.enrichment.get_global_cache_value",
+            return_value={FS},
+        ),
+        patch("music_assistant.controllers.music.controller.get_current_user", return_value=user),
+        patch(
+            "music_assistant.controllers.music.controller.visible_provider",
+            side_effect=lambda mass, instance_id, *_: (
+                None if instance_id in hidden else mass.get_provider(instance_id)
+            ),
+        ),
+        patch(
+            "music_assistant.controllers.music.controller.hidden_music_sources",
+            return_value=hidden,
+        ),
     ):
         await rig.mass.metadata.unlink_clean_edition(album)
 
