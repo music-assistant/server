@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock, PropertyMock, patch
 import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
-from music_assistant_models.media_items import Audiobook, ProviderMapping
+from music_assistant_models.media_items import Audiobook, MediaItemChapter, ProviderMapping
 
 from music_assistant.constants import (
     CONF_PROVIDERS,
-    DB_TABLE_AUDIOBOOKS,
     DB_TABLE_FAVORITES,
+    DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PROVIDER_MAPPINGS,
 )
 from music_assistant.helpers.tags import AudioTags
@@ -470,12 +470,18 @@ async def test_a_new_book_reads_the_books_next_to_it_at_most_once(
         await provider.sync_library(MediaType.AUDIOBOOK)
         parse_tags.reset_mock()
         _write_files(folder, "New Book.m4b")
-        await provider.sync_library(MediaType.AUDIOBOOK)
+        with patch.object(provider.cache, "set", wraps=provider.cache.set) as cache_set:
+            await provider.sync_library(MediaType.AUDIOBOOK)
 
     read = [Path(call.args[0]).name for call in parse_tags.await_args_list]
-    assert "New Book.m4b" in read
-    # reading the new book looks for its chapter files once, the other books add nothing to that
-    assert len([name for name in read if name != "New Book.m4b"]) <= len(stored_books)
+    assert sorted(read) == sorted([*stored_books, "New Book.m4b"])
+    # the chapters of the other books are left as they are
+    written = [
+        call.kwargs["key"]
+        for call in cache_set.await_args_list
+        if call.kwargs["category"] == CACHE_CATEGORY_AUDIOBOOK_CHAPTERS
+    ]
+    assert written == ["Books/New Book.m4b"]
     assert len(await _library_mappings(mass)) == len(stored_books) + 1
 
 
@@ -904,9 +910,13 @@ async def test_a_mixed_audiobook_is_repaired_once(mass: MusicAssistant, tmp_path
         ),
     )
     await mass.music.audiobooks.add_provider_mapping(audiobook.item_id, _copy_elsewhere())
-    await mass.music.database.update(
-        DB_TABLE_AUDIOBOOKS, {"item_id": int(audiobook.item_id)}, {"duration": CHAPTER_DURATION}
-    )
+    audiobook = await mass.music.audiobooks.get_library_item(audiobook.item_id)
+    audiobook.duration = CHAPTER_DURATION
+    audiobook.metadata.chapters = [
+        MediaItemChapter(position=x, name="wrong", start=0, end=CHAPTER_DURATION)
+        for x in range(1, 5)
+    ]
+    await mass.music.audiobooks.update_item_in_library(audiobook.item_id, audiobook, overwrite=True)
     mass.config.set_raw_provider_config_value(INSTANCE_ID, CONF_MIXED_AUDIOBOOK_REPARSE_DONE, False)
 
     read, added = await _sync(provider)
@@ -915,7 +925,10 @@ async def test_a_mixed_audiobook_is_repaired_once(mass: MusicAssistant, tmp_path
     assert added == ["Tagged Author/Book/part1.mp3"]
     audiobook = await mass.music.audiobooks.get_library_item(audiobook.item_id)
     assert audiobook.duration == 3 * CHAPTER_DURATION
-    assert len(audiobook.metadata.chapters or []) == 3
+    assert [(x.name, x.start, x.end) for x in audiobook.metadata.chapters or []] == [
+        (f"part{number}", (number - 1) * CHAPTER_DURATION, number * CHAPTER_DURATION)
+        for number in (1, 2, 3)
+    ]
     assert {x.item_id for x in audiobook.provider_mappings} == {
         "Tagged Author/Book/part1.mp3",
         "copy",
@@ -926,10 +939,10 @@ async def test_a_mixed_audiobook_is_repaired_once(mass: MusicAssistant, tmp_path
     assert mass.config.get_raw_provider_config_value(INSTANCE_ID, CONF_MIXED_AUDIOBOOK_REPARSE_DONE)
 
 
-async def test_a_copy_at_another_source_stays_with_the_whole_book(
+async def test_a_whole_book_keeps_everything_else_on_the_item_of_a_part(
     mass: MusicAssistant, tmp_path: Path
 ) -> None:
-    """A book keeps its copy at another source when it takes over a part and when it changes."""
+    """A book that takes over the item of a part keeps its copy, its synopsis and its position."""
     book = tmp_path / "Tagged Author" / "Book"
     _write_files(book, "part3.m4b")
     provider = await _load_provider(mass, tmp_path)
@@ -939,16 +952,39 @@ async def test_a_copy_at_another_source_stays_with_the_whole_book(
     )
     assert audiobook is not None
     await mass.music.audiobooks.add_provider_mapping(audiobook.item_id, _copy_elsewhere())
+    audiobook = await mass.music.audiobooks.get_library_item(audiobook.item_id)
+    audiobook.metadata.description = "The synopsis of the copy"
+    await mass.music.audiobooks.update_item_in_library(audiobook.item_id, audiobook)
+    listener = await mass.webserver.auth.create_user("listener")
+    await mass.webserver.auth.create_user("other")
+    await mass.music.database.insert(
+        DB_TABLE_MEDIA_PROGRESS,
+        {
+            "item_id": int(audiobook.item_id),
+            "provider": "library",
+            "media_type": MediaType.AUDIOBOOK.value,
+            "name": audiobook.name,
+            "fully_played": False,
+            "seconds_played": 20,
+            "timestamp": 1_700_000_000,
+            "userid": listener.user_id,
+        },
+    )
 
-    for name in ("part1.mp3", "part2.mp3"):
-        _write_files(book, name)
-        await _sync(provider)
-        audiobook = await mass.music.audiobooks.get_library_item(audiobook.item_id)
-        assert {x.item_id for x in audiobook.provider_mappings} == {
-            "Tagged Author/Book/part1.mp3",
-            "copy",
-        }
+    _write_files(book, "part1.mp3", "part2.mp3")
+    await _sync(provider)
+
+    audiobook = await mass.music.audiobooks.get_library_item(audiobook.item_id)
     assert audiobook.duration == 3 * CHAPTER_DURATION
+    assert audiobook.metadata.description == "The synopsis of the copy"
+    assert {x.item_id for x in audiobook.provider_mappings} == {
+        "Tagged Author/Book/part1.mp3",
+        "copy",
+    }
+    positions = await mass.music.database.get_rows(
+        DB_TABLE_MEDIA_PROGRESS, {"item_id": int(audiobook.item_id)}
+    )
+    assert [(x["userid"], x["seconds_played"]) for x in positions] == [(listener.user_id, 20)]
 
 
 async def test_a_part_that_kept_its_own_item_still_plays(
@@ -1015,10 +1051,10 @@ async def test_a_sync_that_stops_halfway_a_folder_is_done_again(
     assert read == []
 
 
-async def test_a_file_with_another_book_loses_the_copies_of_the_old_one(
+async def test_a_changed_file_loses_the_copies_of_its_earlier_recording(
     mass: MusicAssistant, tmp_path: Path
 ) -> None:
-    """The copy of a book at another source does not move to the book its file holds now."""
+    """A copy at another source goes when the file is replaced by another reading of the book."""
     file = tmp_path / "Author" / "Single.m4b"
     _write_files(file.parent, file.name)
     provider = await _load_provider(mass, tmp_path)
@@ -1031,12 +1067,12 @@ async def test_a_file_with_another_book_loses_the_copies_of_the_old_one(
 
     _change_file(file)
     tags = await _parse(str(file))
-    tags.tags["album"] = "Another Book"
+    tags.tags["narrator"] = "Another Narrator"
     with patch.object(provider, "_parse_tags", new=AsyncMock(return_value=tags)):
         await _sync(provider)
 
     audiobook = await mass.music.audiobooks.get_library_item(audiobook.item_id)
-    assert audiobook.name == "Another Book"
+    assert [x.name for x in audiobook.narrators if not isinstance(x, str)] == ["Another Narrator"]
     assert [x.item_id for x in audiobook.provider_mappings] == ["Author/Single.m4b"]
 
 
@@ -1070,3 +1106,52 @@ async def test_a_replaced_first_part_that_can_not_be_read_yet_keeps_the_book(
     audiobook = await mass.music.audiobooks.get_library_item(stored_book.item_id)
     assert [x.item_id for x in audiobook.provider_mappings] == ["Tagged Author/Book/part1.m4b"]
     assert audiobook.duration == 2 * CHAPTER_DURATION
+
+
+async def test_a_replaced_first_part_with_an_added_part_gets_the_new_length(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A book with a copy elsewhere follows its files when its first file gets another name."""
+    book = tmp_path / "Tagged Author" / "Book"
+    _write_files(book, "part1.mp3", "part2.mp3")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+    audiobook = await mass.music.audiobooks.get_library_item_by_prov_id(
+        "Tagged Author/Book/part1.mp3", INSTANCE_ID
+    )
+    assert audiobook is not None
+    await mass.music.audiobooks.add_provider_mapping(audiobook.item_id, _copy_elsewhere())
+
+    (book / "part1.mp3").rename(book / "part1.m4b")
+    _write_files(book, "part3.mp3")
+    await _sync(provider)
+
+    audiobook = await mass.music.audiobooks.get_library_item(audiobook.item_id)
+    assert audiobook.duration == 3 * CHAPTER_DURATION
+    assert len(audiobook.metadata.chapters or []) == 3
+    assert {x.item_id for x in audiobook.provider_mappings} == {
+        "Tagged Author/Book/part1.m4b",
+        "copy",
+    }
+
+
+async def test_a_file_that_can_not_be_read_does_not_keep_a_deleted_book(
+    mass: MusicAssistant, tmp_path: Path
+) -> None:
+    """A deleted book leaves the library, also when another new file next to it can not be read."""
+    _write_files(tmp_path, "Keep.m4b", "Delete.m4b")
+    provider = await _load_provider(mass, tmp_path)
+    await _sync(provider)
+
+    (tmp_path / "Delete.m4b").unlink()
+    _write_files(tmp_path, "Unfinished.m4b")
+    parse_tags = provider._parse_tags
+
+    async def _fail_unfinished(item: FileSystemItem) -> AudioTags:
+        if item.filename == "Unfinished.m4b":
+            raise InvalidDataError("still being copied")
+        return await parse_tags(item)
+
+    with patch.object(provider, "_parse_tags", new=_fail_unfinished):
+        await _sync(provider)
+    assert await _library_mappings(mass) == ["Keep.m4b"]

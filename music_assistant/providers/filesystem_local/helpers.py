@@ -268,6 +268,7 @@ class AudiobookFolder:
     - files: All audio files in the folder and its disc folders.
     - changed: Stored checksum of every file to read again, None for a file without library item.
     - stored: Stored checksum of every file with a library item.
+    - library_ids: Library item id of every file with a library item.
     - missing: Files with a library item that are no longer in the folder.
     - incomplete: True if the scan could not read all of the folder.
     """
@@ -277,6 +278,7 @@ class AudiobookFolder:
     files: list[FileSystemItem]
     changed: dict[str, str | None]
     stored: dict[str, str]
+    library_ids: dict[str, int]
     missing: list[str]
     incomplete: bool = False
 

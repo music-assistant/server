@@ -236,11 +236,13 @@ without one, a file without a track tag gives its title, and otherwise the book 
 
 The sync reads a book folder with new or changed files as a whole: every file once, then it finds
 all books in those tags, and only then it stores them. When a file or a disc folder can not be
-read, nothing of that folder is stored or removed and the next sync tries its new and changed files
-again. A part that was stored as a book of its own before the other parts arrived gives its library
-item to the whole book when both have the same name and author; the item gets the length, chapters
-and path of the whole book and keeps its favourite and its copies at other sources. Otherwise the
-part keeps an item of its own, and playing that plays just its file.
+read, no book of that folder is stored and the next sync tries its new and changed files again. A
+file that is gone is removed from the library as usual, unless a new file of the same name (`Part
+1.m4b` for `Part 1.mp3`) can take its place once it is read. A part that was stored as a book of
+its own before the other parts arrived gives its library item to the whole book when both have the
+same name and author: the item gets the length, chapters and path of the whole book, and everything
+else on it stays. Otherwise the part keeps an item of its own, and playing that plays just its
+file.
 
 A book of several files is stored with the signature of its book folder and disc folders, their
 audio files and artwork, so a change to any of them, on any disc, reads the folder again. The

@@ -2004,10 +2004,9 @@ class LocalFileSystemProvider(MusicProvider):
             # that are no book of their own (its chapters) are unchanged too
             folder_unchanged = signature in prev_checksums.values()
             # chapters without a first part belong to no book that can hold the signature
-            loose_chapters: list[str] = []
+            loose_chapters: set[str] = set()
             if not folder_unchanged and len(stored) < len(folder_files):
                 loose_chapters = await self._get_loose_chapters(folder, signature)
-            file_paths = [get_relative_path(folder, item.relative_path) for item in folder_files]
             # a multi-file book stored before folder signatures existed only carries the
             # checksum of its own file, so a folder with chapter files is read once more
             reparse = (
@@ -2026,11 +2025,18 @@ class LocalFileSystemProvider(MusicProvider):
                 or (
                     self._reparse_file_name_order_folders
                     and folder_unchanged
-                    and sorted(file_paths, key=str.lower)
-                    != sorted(file_paths, key=natural_sort_key)
+                    and self._sort_audiobook_files(folder_files, folder)
+                    != sorted(
+                        folder_files,
+                        key=lambda x: get_relative_path(folder, x.relative_path).lower(),
+                    )
                 )
             )
-            files_per_item = Counter(library_ids[path] for path in stored)
+            files_per_item = (
+                Counter(library_ids[path] for path in stored)
+                if self._reparse_mixed_audiobooks
+                else Counter()
+            )
             changed: dict[str, str | None] = {}
             for item in folder_files:
                 path = item.relative_path
@@ -2041,11 +2047,7 @@ class LocalFileSystemProvider(MusicProvider):
                     unchanged = prev_checksum in (item.checksum, signature)
                 # an earlier version could store a multi-file book in the library item of one of
                 # its chapter files, with the length and chapters of that file
-                mixed = (
-                    self._reparse_mixed_audiobooks
-                    and prev_checksum == signature
-                    and files_per_item[library_ids[path]] > 1
-                )
+                mixed = prev_checksum == signature and files_per_item[library_ids[path]] > 1
                 if unchanged and not reparse and not mixed:
                     cur_filenames.add(path)
                 else:
@@ -2058,6 +2060,7 @@ class LocalFileSystemProvider(MusicProvider):
                         files=folder_files,
                         changed=changed,
                         stored=stored,
+                        library_ids={path: library_ids[path] for path in stored},
                         missing=missing_by_folder.get(folder, []),
                         incomplete=folder in failed_folders,
                     )
@@ -3249,11 +3252,16 @@ class LocalFileSystemProvider(MusicProvider):
             # we don't want the whole sync to crash on one folder so we catch all exceptions here
             self._report_failed_item(folder.path or ".", err)
         cur_filenames.update(folder.changed)
-        # also those that are gone: a file that could not be read may be what replaced them
-        cur_filenames.update(folder.missing)
+        # a file that is gone may be replaced by a new one of the same name that is not read yet
+        new_names = {
+            PurePosixPath(x).with_suffix("") for x in folder.changed if x not in folder.stored
+        }
+        cur_filenames.update(
+            x for x in folder.missing if PurePosixPath(x).with_suffix("") in new_names
+        )
         for path, checksum in folder.stored.items():
             if checksum == folder.signature:
-                await self._set_audiobook_checksum(path, None)
+                await self._set_audiobook_checksum(folder.library_ids[path], path, None)
 
     async def _store_audiobook_folder(self, folder: AudiobookFolder) -> set[str] | None:
         """
@@ -3283,38 +3291,46 @@ class LocalFileSystemProvider(MusicProvider):
 
         # find all books before storing one, so a book knows which files are its chapters
         books: list[Audiobook] = []
-        book_files: set[str] = set()
+        multi_file_books: set[str] = set()
         for item, item_tags in folder_files:
+            if item.relative_path not in folder.changed:
+                continue
             await asyncio.sleep(0)
-            path = item.relative_path
             with contextlib.suppress(IsChapterFile):
-                if path not in folder.changed:
-                    if path not in folder.stored:
-                        continue
-                    # an unchanged file is only stored again when it became a multi-file book
+                book = await self._parse_audiobook(item, item_tags, folder_files)
+                books.append(book)
+                if any(mapping.details is None for mapping in book.provider_mappings):
+                    multi_file_books.add(book.item_id)
+        book_files = {book.item_id for book in books}
+        unchanged_files = folder.stored.keys() - folder.changed.keys()
+        if multi_file_books or len(book_files) < len(folder.changed):
+            # the changed files are more than books of their own, so an unchanged book can be a
+            # chapter now, or have got chapters from them
+            for item, item_tags in folder_files:
+                path = item.relative_path
+                if path not in unchanged_files:
+                    continue
+                await asyncio.sleep(0)
+                with contextlib.suppress(IsChapterFile):
                     *_, embedded_chapters = await self._get_chapters_for_audiobook(
                         item, item_tags, folder_files
                     )
-                    if embedded_chapters:
-                        book_files.add(path)
-                        continue
-                books.append(await self._parse_audiobook(item, item_tags, folder_files))
-                book_files.add(path)
+                    if not embedded_chapters:
+                        books.append(await self._parse_audiobook(item, item_tags, folder_files))
+                        multi_file_books.add(path)
+                    book_files.add(path)
+        else:
+            book_files |= unchanged_files
 
         for item in files:
             await self._drop_stale_artwork(item, folder.changed.get(item.relative_path))
         chapter_files = {item.relative_path for item in files} - book_files
-        multi_file_books = [
-            mapping.item_id
-            for book in books
-            for mapping in book.provider_mappings
-            if mapping.details is None
-        ]
-        for book in books:
-            await self._store_audiobook(book, folder, chapter_files)
+        library_ids = {
+            book.item_id: await self._store_audiobook(book, folder, chapter_files) for book in books
+        }
         # the signature marks the whole folder as read, so it comes after everything else
         for path in multi_file_books:
-            await self._set_audiobook_checksum(path, folder.signature)
+            await self._set_audiobook_checksum(library_ids[path], path, folder.signature)
         if chapter_files and not multi_file_books:
             await self.cache.set(
                 key=folder.path or ".",
@@ -3347,63 +3363,62 @@ class LocalFileSystemProvider(MusicProvider):
 
     async def _store_audiobook(
         self, book: Audiobook, folder: AudiobookFolder, chapter_files: set[str]
-    ) -> None:
+    ) -> str:
         """
         Store an audiobook in the library, also when its item is stored for one of its chapters.
 
         :param book: The audiobook to store.
         :param folder: The audiobook folder of the book.
         :param chapter_files: The files of the folder that hold no book.
+        :return: The id of the library item that holds the book.
         """
         audiobooks = self.mass.music.audiobooks
-        library_item: Audiobook | None
-        if book.item_id in folder.stored:
-            library_item = await audiobooks.get_library_item_by_prov_id(
-                book.item_id, self.instance_id
-            )
-            # the copies of another book do not belong to the book this file holds now
-            if library_item and not compare_strings(library_item.name, book.name):
-                library_item = None
-        else:
-            library_item = await audiobooks.add_item_to_library(book)
-            if not any(
-                x.provider_instance == self.instance_id and x.item_id in chapter_files
-                for x in library_item.provider_mappings
-            ):
-                return
-        if library_item:
-            # an overwrite keeps no mapping it is not given
-            book.provider_mappings |= {
-                x
-                for x in library_item.provider_mappings
-                if x.provider_instance != self.instance_id
-                or x.item_id not in {book.item_id, *chapter_files}
-            }
-        await audiobooks.add_item_to_library(book, overwrite_existing=True)
+        library_id = folder.library_ids.get(book.item_id)
+        mixed = folder.stored.get(book.item_id) == folder.signature and any(
+            folder.library_ids.get(path) == library_id for path in chapter_files
+        )
+        if library_id is not None and not mixed:
+            library_item = await audiobooks.add_item_to_library(book, overwrite_existing=True)
+            return library_item.item_id
+        library_item = await audiobooks.add_item_to_library(book)
+        local_files = {
+            x.item_id
+            for x in library_item.provider_mappings
+            if x.provider_instance == self.instance_id
+        }
+        if local_files.isdisjoint([*chapter_files, *folder.missing]):
+            return library_item.item_id
+        # the item was stored for a chapter or for the file this one replaces, so its length and
+        # chapters are those of that file. Everything else, such as its copies, belongs to the book
+        library_item.duration = book.duration
+        library_item.metadata.chapters = book.metadata.chapters
+        library_item.provider_mappings = {
+            x
+            for x in library_item.provider_mappings
+            if x.provider_instance != self.instance_id or x.item_id not in chapter_files
+        }
+        # read for one user, while an update sets it for all of them
+        library_item.fully_played = library_item.resume_position_ms = None
+        await audiobooks.update_item_in_library(library_item.item_id, library_item, overwrite=True)
+        return library_item.item_id
 
-    async def _set_audiobook_checksum(self, path: str, checksum: str | None) -> None:
+    async def _set_audiobook_checksum(
+        self, library_id: str | int, path: str, checksum: str | None
+    ) -> None:
         """
         Set the stored checksum of the library item of an audiobook file.
 
+        :param library_id: Id of the library item.
         :param path: Relative path of the file.
         :param checksum: The checksum, or None to read the audiobook folder in the next sync.
         """
-        library_item = await self.mass.music.audiobooks.get_library_item_by_prov_id(
-            path, self.instance_id
-        )
         # the item may be removed from the library while the sync runs
-        if library_item is None:
-            return
         with contextlib.suppress(MediaNotFoundError):
             await self.mass.music.update_provider_mapping(
-                MediaType.AUDIOBOOK,
-                library_item.item_id,
-                self.instance_id,
-                path,
-                details=checksum,
+                MediaType.AUDIOBOOK, library_id, self.instance_id, path, details=checksum
             )
 
-    async def _get_loose_chapters(self, folder: str, signature: str) -> list[str]:
+    async def _get_loose_chapters(self, folder: str, signature: str) -> set[str]:
         """
         Return the files of an audiobook folder without books that are known as chapters.
 
@@ -3416,7 +3431,7 @@ class LocalFileSystemProvider(MusicProvider):
             category=CACHE_CATEGORY_LOOSE_CHAPTERS,
             checksum=signature,
         )
-        return chapter_files or []
+        return set(chapter_files or ())
 
     def _keep_failed_item(
         self,
