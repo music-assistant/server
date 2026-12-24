@@ -22,6 +22,7 @@ from music_assistant.constants import DB_TABLE_PLAY_HISTORY, DB_TABLE_TRACKS
 from music_assistant.controllers.cache import use_cache
 from music_assistant.controllers.statistics.base import MAX_STATISTICS_RESULT_LIMIT
 from music_assistant.controllers.statistics.queries import (
+    PLAY_SECONDS,
     PLAYED_ITEM_KEY_COLUMNS,
     PLAYED_ITEM_MAPPING_JOIN,
     TRACK_ALBUMS_CTE,
@@ -154,25 +155,27 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
         self, user_ids: list[str], period: date, start_timestamp: float, end_timestamp: float
     ) -> ListeningSummary:
         """Return the completed track plays, listening time and unique counts of a period."""
-        # tracks and artists count as in their rankings; the history holds no duration or
-        # album, so listening time and albums only cover plays of library tracks
+        # tracks and artists count as in their rankings; the history holds no album, so
+        # albums only cover plays of library tracks
         query = f"""
-            WITH {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}, {TRACK_ARTISTS_CTE}
+            WITH {TRACK_HISTORY_CTE}, {TRACK_ALBUMS_CTE}, {TRACK_ARTISTS_CTE}, played_items AS (
+                SELECT {PLAYED_ITEM_KEY_COLUMNS}, played_pairs.play_count, played_pairs.duration
+                FROM played_pairs
+                {PLAYED_ITEM_MAPPING_JOIN}
+            )
             SELECT
                 (SELECT COALESCE(SUM(play_count), 0) FROM played_pairs) AS total_plays,
                 (
-                    SELECT COALESCE(SUM(history_tracks.play_count * tracks.duration), 0)
-                    FROM history_tracks
-                    INNER JOIN {DB_TABLE_TRACKS} AS tracks
-                        ON tracks.item_id = history_tracks.track_id
-                    WHERE tracks.duration > 0
+                    SELECT COALESCE(
+                        SUM(played_items.play_count * {PLAY_SECONDS.format(plays="played_items")}), 0
+                    )
+                    FROM played_items
+                    LEFT JOIN {DB_TABLE_TRACKS} AS tracks
+                        ON played_items.provider = 'library'
+                        AND tracks.item_id = CAST(played_items.item_id AS INTEGER)
                 ) AS total_listening_seconds,
                 (
-                    SELECT COUNT(*) FROM (
-                        SELECT DISTINCT {PLAYED_ITEM_KEY_COLUMNS}
-                        FROM played_pairs
-                        {PLAYED_ITEM_MAPPING_JOIN}
-                    )
+                    SELECT COUNT(*) FROM (SELECT DISTINCT item_id, provider FROM played_items)
                 ) AS unique_tracks,
                 (SELECT COUNT(DISTINCT item_id) FROM track_albums) AS unique_albums,
                 (
@@ -210,8 +213,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
                 MAX(track_artists.image) AS image,
                 SUM(track_artists.play_count) AS play_count,
                 SUM(
-                    CASE WHEN tracks.duration > 0
-                        THEN tracks.duration * track_artists.play_count END
+                    track_artists.play_count * {PLAY_SECONDS.format(plays="track_artists")}
                 ) AS listening_seconds
             FROM track_artists
             LEFT JOIN {DB_TABLE_TRACKS} AS tracks
