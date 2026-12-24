@@ -1695,6 +1695,8 @@ async def _changed_while_kitchen_steps_out(
     leave = await scenario.command(_uncheck(scenario, kitchen_id))
     assert stepping_out.is_set()
     asked = await scenario.command(change)
+    # the speakers take a while, so the place of the change is not the place the clock is at
+    await scenario.advance(1)
     changed.set()
     await scenario.settle()
     await scenario.report(

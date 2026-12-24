@@ -1007,7 +1007,7 @@ leader steps out of its group (`set_members` with only its own id to remove), it
 member that leads on, and the protocol moves the queue to that member's player while it plays
 (`move_playing_queue`) before the call returns. Nothing
 is regrouped, and a power off that follows finds the leader with the emptied queue. When the call
-returns with the queue still on the leader, the queue starts again on the elected member as below;
+returns with the queue still on the leader, the elected member takes it over as above;
 when it fails, the command fails. When the new leader can lead the session on
 (`_session_to_hand_over`), the leader steps out of the session and nothing stops: the queue moves to
 the new leader while it plays (`move_playing_queue`), in the same playback session, and the new
@@ -1020,8 +1020,8 @@ and the same output channels) and no overlay on the leader's queue or the new le
 of stepping out, with the check before them, run under the playback locks of the leader and of
 every member that stays. When the step-out of a session fails, the queue stays with the leader; when
 the take-over fails, it stays with the new leader. Either way both queues follow what their players
-report from then on. In every other case the leader stops and the new leader starts the queue again
-where it was, with a short gap.
+report from then on. In every other case the leader stops and the new leader takes the queue over as
+above, with a short gap when it plays on.
 
 ## Locking
 
