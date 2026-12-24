@@ -370,9 +370,9 @@ class AirPlayReceiverProvider(PluginProvider):
                 "AirPlay receiver has no active client — start playback from your "
                 "AirPlay-capable device first"
             )
-        source_format, decoded_format = _create_audio_formats(
-            daemon.source_codec, await self._get_pcm_format(daemon)
-        )
+        pcm_format = await self._get_pcm_format(daemon)
+        # the client's codec is known no earlier than its first audio
+        source_format, decoded_format = _create_audio_formats(daemon.source_codec, pcm_format)
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
@@ -1165,6 +1165,13 @@ class AirPlayReceiverProvider(PluginProvider):
 
         if "source_codec" in metadata:
             daemon.source_codec = ContentType.try_parse(metadata["source_codec"])
+            if daemon.in_use_by_player:
+                self.mass.players.audio_sources.update_codec(
+                    daemon.in_use_by_player,
+                    daemon.player_id,
+                    self.instance_id,
+                    daemon.source_codec,
+                )
             return
 
         # Handle metadata start (new track starting)

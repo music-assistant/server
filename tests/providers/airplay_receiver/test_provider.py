@@ -751,6 +751,40 @@ async def test_stream_has_the_format_the_client_sends(
     )
 
 
+async def test_stream_names_the_codec_that_arrives_with_the_first_audio() -> None:
+    """The codec of the previous client doesn't stick when the new one is reported late."""
+    prov, _ = _session_provider("p1", {"p1": "Kitchen"})
+    daemon = prov._daemons["p1"]
+    daemon.client_active = True
+    prov._on_metadata_update(daemon, {"source_codec": "ALAC"})
+
+    async def _first_audio() -> PcmFormat:
+        prov._on_metadata_update(daemon, {"source_codec": "AAC"})
+        return PcmFormat(48000, 2, 24)
+
+    daemon.audio_reader = MagicMock(wait_for_format=_first_audio)
+
+    streamdetails = await prov.get_stream_details("p1", MediaType.AUDIO_SOURCE)
+
+    assert streamdetails.audio_format.content_type is ContentType.AAC
+
+
+async def test_codec_reported_during_a_stream_reaches_its_player() -> None:
+    """A client that switches codec during a stream updates what the player shows."""
+    prov, mocks = _session_provider("p1", {"p1": "Kitchen", "p2": "Bedroom"})
+    daemon = prov._daemons["p1"]
+    daemon.client_active = True
+    update_codec = mocks.mass.players.audio_sources.update_codec
+
+    prov._on_metadata_update(daemon, {"source_codec": "ALAC"})
+    update_codec.assert_not_called()
+
+    await prov.on_source_selected("p1", "p2", "p2", "session1")
+    prov._on_metadata_update(daemon, {"source_codec": "AAC"})
+
+    update_codec.assert_called_once_with("p2", "p1", "airplay_receiver", ContentType.AAC)
+
+
 async def test_stream_opens_without_audio_in_the_usual_format() -> None:
     """A client that connects without sending audio doesn't hold up the stream."""
     prov, _ = _session_provider("p1", {"p1": "Kitchen"})
