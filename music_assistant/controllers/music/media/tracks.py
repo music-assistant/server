@@ -1275,6 +1275,7 @@ class TracksController(MediaControllerBase[Track]):
         ref_albums: list[Album] | None = None,
         *,
         match_remasters: bool = False,
+        first_match_only: bool = False,
     ) -> list[ProviderMapping]:
         """
         Try to find match on (streaming) provider for the provided track.
@@ -1284,6 +1285,7 @@ class TracksController(MediaControllerBase[Track]):
 
         :param match_remasters: Ignore the option that keeps remastered versions apart. Do not
             link such a match to the track.
+        :param first_match_only: Stop at the first playable match instead of collecting every copy.
         """
         if ref_albums is None:
             ref_albums = await self.albums(base_track.item_id, base_track.provider, limit=None)
@@ -1309,12 +1311,15 @@ class TracksController(MediaControllerBase[Track]):
                 # do a basic compare first
                 if not compare_media_item(base_track, search_result_item, strict=False):
                     continue
-                # we must fetch the full version, search results can be simplified objects
-                prov_track = await self.get_provider_item(
-                    search_result_item.item_id,
-                    search_result_item.provider,
-                    fallback=search_result_item,
-                )
+                prov_track = search_result_item
+                # a search result that holds all the compare needs saves a provider request
+                if not self._search_result_is_complete(base_track, search_result_item):
+                    # we must fetch the full version, search results can be simplified objects
+                    prov_track = await self.get_provider_item(
+                        search_result_item.item_id,
+                        search_result_item.provider,
+                        fallback=search_result_item,
+                    )
                 if compare_track(
                     base_track,
                     prov_track,
@@ -1323,6 +1328,9 @@ class TracksController(MediaControllerBase[Track]):
                     match_remasters=match_remasters,
                 ):
                     matches.extend(prov_track.provider_mappings)
+                    # a fetched copy can turn out unplayable: only a playable one ends the search
+                    if first_match_only and prov_track.available:
+                        break
 
         if not matches:
             self.logger.debug(
@@ -1415,6 +1423,21 @@ class TracksController(MediaControllerBase[Track]):
             ):
                 return list(prov_track.provider_mappings)
         return []
+
+    @staticmethod
+    def _search_result_is_complete(base_track: Track, search_result: Track) -> bool:
+        """Return whether a search result holds what the strict track compare decides on."""
+        if any(kind == ExternalID.ISRC for kind, _ in base_track.external_ids) and not any(
+            kind == ExternalID.ISRC for kind, _ in search_result.external_ids
+        ):
+            return False
+        # an album known only by name is compared less thoroughly than a full one
+        return bool(
+            isinstance(search_result.album, Album)
+            and search_result.duration
+            and search_result.track_number
+            and search_result.metadata.explicit is not None
+        )
 
     async def _search_provider_track_matches(
         self,
