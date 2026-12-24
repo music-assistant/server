@@ -368,6 +368,7 @@
   "common.errors.config_value_required": "{0} is required.",
   "common.errors.connect_failed": "Failed to connect to {0}.",
   "common.errors.connection_timeout": "Connection timed out: {0}.",
+  "common.errors.email_taken": "This email address is already in use by another user.",
   "common.errors.guest_account_disabled": "Guest access is unavailable because the {0} account is disabled.",
   "common.errors.home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
   "common.errors.host_unresolvable": "Unable to resolve {0}, make sure the address is resolvable.",
