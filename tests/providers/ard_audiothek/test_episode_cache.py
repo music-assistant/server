@@ -4,12 +4,16 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import aiohttp
 import pytest
 from gql.transport.aiohttp import AIOHTTPTransport
+from gql.transport.exceptions import TransportServerError
 from graphql import ExecutionResult
+from music_assistant_models.errors import RateLimited
 
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.ard_audiothek import (
     SUPPORTED_FEATURES,
@@ -79,6 +83,26 @@ def _provider(mass: MusicAssistant, api: _FakeApi) -> ARDAudiothek:
     return provider
 
 
+def _signed_out_provider() -> ARDAudiothek:
+    """Return a provider without an account, whose clients send over the real transport."""
+    config = Mock(instance_id="ard_audiothek--test", enabled=True)
+    config.get_value.side_effect = lambda key, default=None: CONFIG.get(key, default)
+    provider = ARDAudiothek(Mock(), Mock(domain="ard_audiothek"), config, SUPPORTED_FEATURES)
+    provider.get_setup_value = Mock(return_value=None)  # type: ignore[method-assign]
+    return provider
+
+
+def _refused_answer(status: int, headers: dict[str, str]) -> MagicMock:
+    """Return the HTTP answer of a request that ARD refused with the given status."""
+    response = MagicMock(status=status, headers=headers)
+    response.json = AsyncMock(side_effect=ValueError)
+    response.raise_for_status.side_effect = aiohttp.ClientResponseError(Mock(), (), status=status)
+    answer = MagicMock()
+    answer.__aenter__ = AsyncMock(return_value=response)
+    answer.__aexit__ = AsyncMock(return_value=None)
+    return answer
+
+
 async def test_graphql_requests_take_a_slot_of_the_rate_limit() -> None:
     """Every GraphQL request a client sends waits for a free slot of the shared rate limit."""
     events: list[str] = []
@@ -92,10 +116,7 @@ async def test_graphql_requests_take_a_slot_of_the_rate_limit() -> None:
         events.append("request")
         return ExecutionResult(data={"permanentLivestreamByCoreId": None})
 
-    config = Mock(instance_id="ard_audiothek--test", enabled=True)
-    config.get_value.side_effect = lambda key, default=None: CONFIG.get(key, default)
-    provider = ARDAudiothek(Mock(), Mock(domain="ard_audiothek"), config, SUPPORTED_FEATURES)
-    provider.get_setup_value = Mock(return_value=None)  # type: ignore[method-assign]
+    provider = _signed_out_provider()
     with (
         patch(f"{MODULE}.GRAPHQL_THROTTLER.acquire", _acquire),
         patch.object(AIOHTTPTransport, "execute", _send),
@@ -120,10 +141,7 @@ async def test_request_waiting_for_a_slot_is_sent_with_its_own_variables() -> No
         sent.append(request.variable_values["coreId"])
         return ExecutionResult(data={"permanentLivestreamByCoreId": None})
 
-    config = Mock(instance_id="ard_audiothek--test", enabled=True)
-    config.get_value.side_effect = lambda key, default=None: CONFIG.get(key, default)
-    provider = ARDAudiothek(Mock(), Mock(domain="ard_audiothek"), config, SUPPORTED_FEATURES)
-    provider.get_setup_value = Mock(return_value=None)  # type: ignore[method-assign]
+    provider = _signed_out_provider()
 
     async def _request(core_id: str) -> None:
         async with await provider.get_client() as session:
@@ -137,6 +155,67 @@ async def test_request_waiting_for_a_slot_is_sent_with_its_own_variables() -> No
         await asyncio.gather(_request("first"), _request("second"))
 
     assert sent == ["first", "second"]
+
+
+async def test_wait_asked_by_ard_holds_back_the_next_requests() -> None:
+    """After an answer that names a time to wait, no request is sent while that time runs."""
+    post = Mock(return_value=_refused_answer(429, {"Retry-After": "120"}))
+    provider = _signed_out_provider()
+
+    with (
+        patch(f"{MODULE}.GRAPHQL_THROTTLER", ThrottlerManager(rate_limit=5, period=1)),
+        patch.object(aiohttp.ClientSession, "post", post),
+    ):
+        async with await provider.get_client() as session:
+            with pytest.raises(TransportServerError):
+                await session.execute(livestream_query)
+            with pytest.raises(RateLimited):
+                await session.execute(livestream_query)
+
+    assert post.call_count == 1
+
+
+async def test_wait_for_a_slot_is_not_part_of_the_time_limit_of_a_request() -> None:
+    """A request that waited for the rate limit longer than a request may take is still sent."""
+
+    @asynccontextmanager
+    async def _acquire() -> AsyncGenerator[float]:
+        await asyncio.sleep(0.02)
+        yield 0.02
+
+    async def _send(*_args: Any, **_kwargs: Any) -> ExecutionResult:
+        return ExecutionResult(data={"permanentLivestreamByCoreId": None})
+
+    provider = _signed_out_provider()
+    with (
+        patch(f"{MODULE}.GRAPHQL_REQUEST_TIMEOUT", 0.01),
+        patch(f"{MODULE}.GRAPHQL_THROTTLER.acquire", _acquire),
+        patch.object(AIOHTTPTransport, "execute", _send),
+    ):
+        client = await provider.get_client()
+        async with client as session:
+            result = await session.execute(livestream_query)
+
+    assert result == {"permanentLivestreamByCoreId": None}
+    assert client.execute_timeout is None
+
+
+async def test_request_without_an_answer_times_out() -> None:
+    """A request that gets no answer within the time limit of a request fails."""
+
+    async def _send(*_args: Any, **_kwargs: Any) -> ExecutionResult:
+        await asyncio.sleep(1)
+        return ExecutionResult(data={})
+
+    provider = _signed_out_provider()
+    with (
+        patch(f"{MODULE}.GRAPHQL_REQUEST_TIMEOUT", 0.01),
+        patch(f"{MODULE}.GRAPHQL_THROTTLER", ThrottlerManager(rate_limit=5, period=1)),
+        patch.object(AIOHTTPTransport, "execute", _send),
+    ):
+        async with await provider.get_client() as session:
+            with pytest.raises(TimeoutError):
+                await session.execute(livestream_query)
 
 
 async def test_unchanged_show_is_served_from_the_cache_with_live_progress(

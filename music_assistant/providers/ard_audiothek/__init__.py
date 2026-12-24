@@ -6,7 +6,7 @@ import asyncio
 import copy
 import math
 import time
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -145,6 +145,8 @@ EPISODE_LISTING_EXPIRATION = 3600 * 24 * 7
 
 # shared by all instances, as they all talk to the same ARD API
 GRAPHQL_THROTTLER = ThrottlerManager(rate_limit=5, period=1)
+# seconds a GraphQL request may take once it has a slot of the rate limit
+GRAPHQL_REQUEST_TIMEOUT = 10
 
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
@@ -178,12 +180,26 @@ class _ThrottledTransport(AIOHTTPTransport):
         extra_args: dict[str, Any] | None = None,
         upload_files: bool = False,
     ) -> ExecutionResult:
-        """Execute the request once a slot of the rate limit is free."""
+        """
+        Execute the request once a slot of the rate limit is free.
+
+        :raises RateLimited: While ARD has asked to wait for longer than a request waits.
+        """
         # the query objects are shared, so a request that runs while this one waits for
         # a slot sets its own variables on the same object: keep the ones of this request
         request = GraphQLRequest(request)
         async with GRAPHQL_THROTTLER.acquire():
-            return await super().execute(request, extra_args=extra_args, upload_files=upload_files)
+            self.response_headers = None
+            try:
+                async with asyncio.timeout(GRAPHQL_REQUEST_TIMEOUT):
+                    return await super().execute(
+                        request, extra_args=extra_args, upload_files=upload_files
+                    )
+            finally:
+                headers: Mapping[str, str] = self.response_headers or {}
+                if retry_after := parse_retry_after(headers.get("Retry-After")):
+                    # the wait holds for every request to the API, not only this one
+                    GRAPHQL_THROTTLER.set_cooldown(retry_after)
 
 
 def _create_aiohttptransport(headers: dict[str, str] | None = None) -> AIOHTTPTransport:
@@ -256,8 +272,9 @@ class ARDAudiothek(MusicProvider):
             headers = {"Authorization": f"Bearer {self.token}"}
         # a client holds one connection at a time, so requests that run at the same time
         # each need their own. No schema is fetched: ARD checks each query itself, and the
-        # schema it publishes does not pass local validation
-        return Client(transport=_create_aiohttptransport(headers))
+        # schema it publishes does not pass local validation. The transport limits the time
+        # of a request itself, so that its wait for the rate limit is not part of it
+        return Client(transport=_create_aiohttptransport(headers), execute_timeout=None)
 
     async def handle_async_init(self) -> None:
         """Pass config values to client and initialize."""
