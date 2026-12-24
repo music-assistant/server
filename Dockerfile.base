@@ -131,9 +131,11 @@ RUN PYAV_VERSION=$(python -c "import json; reqs=json.load(open('/tmp/sendspin_ma
 
 # Build shairport-sync (airplay receiver provider) from source on top of the FFmpeg build,
 # so its ALAC decoder links against the FFmpeg libraries this image ships: an AirPlay 2
-# build with stdout/pipe outputs and a metadata pipe. It needs no mDNS daemon: it hands its
-# service to the provider over the metadata pipe, and the provider publishes it. Its
-# AirPlay 2 clock comes from the AirPlay provider's PTP daemon, which can stand in for nqptp.
+# build with stdout/pipe/blockaudio outputs and a metadata pipe. The blockaudio output's
+# blocks of audio carry their play times, so the server plays each frame when the sender
+# wants it. It needs no mDNS daemon: it hands its service to the provider over the metadata
+# pipe, and the provider publishes it. Its AirPlay 2 clock comes from the AirPlay provider's
+# PTP daemon, which can stand in for nqptp.
 FROM ffmpeg-builder AS shairport-builder
 
 # the FFmpeg build already provides the compiler, git, pkg-config and OpenSSL
@@ -169,6 +171,7 @@ RUN set -x \
     && autoreconf -fi \
     && ./configure \
         --with-pipe \
+        --with-blockaudio \
         --with-metadata \
         --with-metadata-pipe \
         --with-ffmpeg \
@@ -337,6 +340,7 @@ COPY --from=pyav-builder /wheels/ /usr/local/share/pyav-wheels/
 # available.
 RUN ldconfig && ffmpeg -version && ffprobe -version \
     && shairport-sync --version | tee /dev/stderr | grep -q -- "-AirPlay2-smi11-" \
+    && shairport-sync --version | grep -q -- "-blockaudio-" \
     && python -m pip install --no-cache-dir --no-index --no-deps \
         --target /tmp/pyav-check /usr/local/share/pyav-wheels/av*.whl \
     && PYTHONPATH=/tmp/pyav-check python -c "import av; print(av.library_versions)" \
