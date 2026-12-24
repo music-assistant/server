@@ -123,6 +123,7 @@ from music_assistant.providers.sendspin.calibration import (
     SendspinCalibration,
 )
 from music_assistant.providers.sendspin.constants import (
+    BUILTIN_CLIENT_ROLE,
     CONF_ALLOW_LEGACY_CLIENTS,
     CONF_BRIDGE_RECEIVER_KEY,
     CONF_MULTI_CHANNEL_GROUP_ID,
@@ -2594,7 +2595,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             client_id=player_id,
             name=display_name,
             version=1,
-            supported_roles=[BRIDGE_ROLE_ID],
+            supported_roles=[BRIDGE_ROLE_ID, BUILTIN_CLIENT_ROLE],
             device_info=SendspinDeviceInfo(
                 product_name=product_name,
                 manufacturer="Music Assistant",
