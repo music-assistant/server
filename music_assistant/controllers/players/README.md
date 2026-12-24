@@ -318,6 +318,12 @@ while that protocol is away. It waits, however long that takes, while there is n
 that player has a protocol of the same domain already: attached, or away and not switched off by
 the user. Once that one is removed or switched off, it attaches.
 
+It never holds the place of its domain against a protocol that does not ride on another one, such as
+the Sendspin client a device runs itself next to a Sendspin bridge on its AirPlay receiver. When that
+one attaches to the player, the protocol that rides is detached first and waits like above, so the
+player never has both attached. Its record stays, with its settings, and is never taken over as an
+earlier id of the device.
+
 An audio protocol that matches no player and has no globally administered MAC address yet waits up
 to 15 seconds for identifiers that tie it to other protocols of its device; it attaches as soon as
 one arrives or another protocol creates the player of its device, and gets a player of its own when
@@ -387,7 +393,8 @@ which is detached to move: one that leaves its stream when it is detached, as Ai
 silent until it joins the playback again, at the latest when the group or the player is started
 again. The attach rules decide whether two players can be one: not when
 both have a protocol that stands for the device and neither ranks above the other, or both have a
-protocol of the same domain, when a strong
+protocol of the same domain (one that rides on another protocol does not count against one that does
+not: it waits on the merged player), when a strong
 identifier of one rules the other out, and never for a group or a player that only exists while
 connected. What is stored changes in one step, right after that check, and is saved before
 anything else of the player that goes is deleted, so after a crash either both players are as
