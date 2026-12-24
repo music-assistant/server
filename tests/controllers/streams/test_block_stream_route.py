@@ -3,8 +3,9 @@ Tests for the routes when a player reads a stream without a length in blocks.
 
 A Cambridge Audio NP30 reads the stream of a live source as it reads a file: it asks for
 bytes 0-127999, then for 127871-127999, then for 0-127999 again, and goes on in blocks of
-128000 bytes. Such a player gets every part it asks for of one stream. Every other request is
-answered as for any player.
+128000 bytes. Of a station in WAV it asks for 0-127999 twice and then for 12-127999, behind
+the RIFF header. Such a player gets every part it asks for of one stream. Every other
+request is answered as for any player.
 """
 
 from __future__ import annotations
@@ -57,6 +58,11 @@ DECLARED_SIZE = 1_728_000_000
 AUDIO = bytes(place % 251 for place in range(600_000))
 # what the Cambridge Audio NP30 asks of a stream before it plays, and the two blocks after
 NP30_REQUESTS = ("0-127999", "127871-127999", "0-127999", "128000-255999", "256000-383999")
+WAV_FORMAT = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16, channels=2)
+# 12170 seconds of WAV at 44.1 kHz and 16 bits: what a stream in it declares, below 2 GiB
+WAV_DECLARED_SIZE = 2_146_788_044
+# what the NP30 asks of a station in WAV before it plays, and the block after
+NP30_WAV_REQUESTS = ("0-127999", "0-127999", "12-127999", "128000-255999")
 
 
 class _Encoder:
@@ -117,7 +123,12 @@ def _live_source_rig(
 
 
 async def _fetch_source(
-    ctrl: Any, session: AudioSourceSession, byte_range: str | None, *, wanted: int | None = None
+    ctrl: Any,
+    session: AudioSourceSession,
+    byte_range: str | None,
+    *,
+    wanted: int | None = None,
+    fmt: str = "mp3",
 ) -> tuple[web.StreamResponse, bytes]:
     """
     Let the player fetch the stream of a live source, and return the response and its body.
@@ -126,17 +137,18 @@ async def _fetch_source(
     :param session: The session of the source.
     :param byte_range: The value of the Range header, if the request has one.
     :param wanted: The bytes after which the player hangs up, None for all it gets.
+    :param fmt: The format the url of the stream names.
     """
     download = Download(wanted)
     request = make_mocked_request(
         "GET",
-        f"/source/{session.playback_session_id}/{OWNER_ID}/{CONSUMER_ID}.mp3",
+        f"/source/{session.playback_session_id}/{OWNER_ID}/{CONSUMER_ID}.{fmt}",
         headers={"Range": byte_range} if byte_range else None,
         match_info={
             "session_id": session.playback_session_id,
             "source_player_id": OWNER_ID,
             "player_id": CONSUMER_ID,
-            "fmt": "mp3",
+            "fmt": fmt,
         },
         writer=download.writer,
         protocol=download.protocol,
@@ -146,14 +158,18 @@ async def _fetch_source(
     return resp, bytes(download.body)
 
 
-def _radio_rig(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, MagicMock, _Encoder]:
+def _radio_rig(
+    monkeypatch: pytest.MonkeyPatch, output_format: AudioFormat = MP3_FORMAT
+) -> tuple[Any, MagicMock, _Encoder]:
     """
-    Build a streams controller that serves a radio station as MP3 to a player.
+    Build a streams controller that serves a radio station to a player.
 
     :param monkeypatch: The fixture that stands in for the encoder.
+    :param output_format: The format the station goes out in.
     :return: The controller, the protocol of the player and the encoder.
     """
     ctrl = _radio_controller()
+    ctrl.audio.get_output_format.return_value = output_format
     ctrl._file_streams = KeptStreams()
     ctrl._hls_streams = KeptStreams()
     ctrl._live_hls_streams = KeptStreams()
@@ -170,7 +186,7 @@ def _radio_rig(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, MagicMock, _Encode
 
 
 async def _fetch_station(
-    ctrl: Any, byte_range: str | None, *, wanted: int | None = None
+    ctrl: Any, byte_range: str | None, *, wanted: int | None = None, fmt: str = "mp3"
 ) -> tuple[web.StreamResponse, bytes]:
     """
     Let the player fetch the stream of the radio station, and return the response and its body.
@@ -178,11 +194,12 @@ async def _fetch_station(
     :param ctrl: The streams controller.
     :param byte_range: The value of the Range header, if the request has one.
     :param wanted: The bytes after which the player hangs up, None for all it gets.
+    :param fmt: The format the url of the stream names.
     """
     download = Download(wanted)
     request = make_mocked_request(
         "GET",
-        f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.mp3",
+        f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.{fmt}",
         # the player asks for the titles of the station in its stream
         headers={"Icy-MetaData": "1"} | ({"Range": byte_range} if byte_range else {}),
         match_info={
@@ -190,7 +207,7 @@ async def _fetch_station(
             "queue_id": QUEUE_ID,
             "queue_item_id": ITEM_ID,
             "player_id": PLAYER_ID,
-            "fmt": "mp3",
+            "fmt": fmt,
         },
         writer=download.writer,
         protocol=download.protocol,
@@ -321,6 +338,24 @@ async def test_a_live_source_no_longer_read_lets_its_source_go(
     await _released(encoder)
 
 
+async def test_a_live_source_in_wav_declares_a_size_a_file_reader_can_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live source in WAV declares a size below 2 GiB, as a station in WAV does."""
+    ctrl, _provider, _player, session, encoder = _live_source_rig(monkeypatch)
+    ctrl.audio.get_output_format.return_value = WAV_FORMAT
+    # a filter, so the audio of the source goes through the encoder
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=["volume=0.5"])
+
+    resp, body = await _fetch_source(ctrl, session, "bytes=0-127999", wanted=128_000, fmt="wav")
+
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == f"bytes 0-127999/{WAV_DECLARED_SIZE}"
+    assert body == AUDIO[:128_000]
+    ctrl.release_live_source_streams(OWNER_ID)
+    await _released(encoder)
+
+
 @pytest.mark.parametrize(
     ("byte_range", "reads_in_blocks"),
     [
@@ -393,6 +428,34 @@ async def test_a_radio_station_read_in_blocks_is_one_stream(
     stream_claim.assert_called_once()
     assert ctrl._active_output_streams == 0
     assert not ctrl.served_to_end(QUEUE_ID, SESSION_ID, ITEM_ID)
+
+
+async def test_a_station_in_wav_read_in_blocks_declares_a_size_a_file_reader_can_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The requests of the NP30 for a station in WAV are parts of one stream below 2 GiB."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch, WAV_FORMAT)
+    bodies = []
+
+    for byte_range in NP30_WAV_REQUESTS:
+        first, last = (int(end) for end in byte_range.split("-"))
+        resp, body = await _fetch_station(
+            ctrl, f"bytes={byte_range}", wanted=last - first + 1, fmt="wav"
+        )
+        assert resp.status == 206
+        assert resp.headers["Content-Range"] == f"bytes {byte_range}/{WAV_DECLARED_SIZE}"
+        assert resp.content_length == last - first + 1
+        assert body == AUDIO[first : last + 1]
+        bodies.append(body)
+
+    # a size that a reader which counts in 32 bits with a sign can hold
+    assert WAV_DECLARED_SIZE < 2**31
+    assert encoder.starts == 1
+    assert bodies[2] + bodies[3] == AUDIO[12:256_000]
+    # a part that starts behind the header is no request to continue a lost stream
+    ctrl.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+    ctrl.release_queue_streams(QUEUE_ID, None)
+    await _released(encoder)
 
 
 @pytest.mark.parametrize(

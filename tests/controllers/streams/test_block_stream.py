@@ -15,12 +15,15 @@ from unittest.mock import MagicMock
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.enums import ContentType
+from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.streams.block_stream import (
     IDLE_TIMEOUT,
     TAIL_PROBE_BYTES,
     BlockStream,
     asked_block,
+    declared_block_stream_size,
     serve_block,
 )
 from tests.controllers.streams.route_rig import Download, always_connected
@@ -198,6 +201,36 @@ def test_any_other_request_is_no_block(
     )
 
     assert asked_block(request, _player(reads_in_blocks=reads_in_blocks)) is None
+
+
+@pytest.mark.parametrize(
+    ("content_type", "sample_rate", "bit_depth", "header", "second", "seconds"),
+    [
+        (ContentType.MP3, 44100, 16, 0, 40_000, 12 * 3600),
+        (ContentType.WAV, 44100, 16, 44, 176_400, 12_170),
+        (ContentType.WAV, 96000, 24, 44, 576_000, 3_727),
+    ],
+    ids=["mp3", "wav", "wav_at_a_high_rate"],
+)
+def test_a_stream_declares_no_more_bytes_than_a_file_reader_counts(
+    content_type: ContentType,
+    sample_rate: int,
+    bit_depth: int,
+    header: int,
+    second: int,
+    seconds: int,
+) -> None:
+    """The declared size is twelve hours of audio, or fewer whole seconds below 2 GiB."""
+    output_format = AudioFormat(
+        content_type=content_type, sample_rate=sample_rate, bit_depth=bit_depth, channels=2
+    )
+
+    size = declared_block_stream_size(output_format)
+
+    # whole seconds, so the size ends on a frame of the audio
+    assert size == header + seconds * second
+    # what a player that counts the bytes of a file in 32 bits with a sign can hold
+    assert size < 2**31
 
 
 async def test_blocks_asked_in_order_join_to_the_output_of_the_encode() -> None:

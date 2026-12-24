@@ -17,11 +17,15 @@ from typing import TYPE_CHECKING, Final
 
 from aiohttp import web
 
+from music_assistant.controllers.streams.constants import DECLARED_STREAM_LENGTH_SECONDS
 from music_assistant.controllers.streams.file_stream import is_connected
+from music_assistant.helpers.audio import calculate_content_length
 
 if TYPE_CHECKING:
     import logging
     from collections.abc import AsyncGenerator, Callable
+
+    from music_assistant_models.media_items import AudioFormat
 
     from music_assistant.controllers.streams.mixed_track import MixedTrack
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -35,8 +39,12 @@ WINDOW_BYTES: Final[int] = 8 * 1024 * 1024
 # block every few seconds, so a stream nobody reads is one its player let go.
 IDLE_TIMEOUT: Final[int] = 30
 
+# The most bytes a stream declares as its size. A player that reads a stream as a file
+# counts its bytes as a file's, an old one in 32 bits with a sign.
+MAX_DECLARED_BYTES: Final[int] = 2**31 - 1
+
 # The most bytes at the end of the declared size that are answered with zeros. A renderer
-# looks there for a tag before it plays, and the stream never gets that far.
+# looks there for a tag before it plays, hours before the stream gets that far.
 TAIL_PROBE_BYTES: Final[int] = 128 * 1024
 
 # Seconds between two looks at whether the stream, or a request that waits, goes on.
@@ -61,6 +69,22 @@ def asked_block(request: web.Request, player: PlayerProtocol) -> range | None:
     if match is None or int(match[2]) < int(match[1]):
         return None
     return range(int(match[1]), int(match[2]) + 1)
+
+
+def declared_block_stream_size(output_format: AudioFormat) -> int:
+    """
+    Return the size in bytes a stream declares to a player that reads it in blocks.
+
+    That is the audio of DECLARED_STREAM_LENGTH_SECONDS, or fewer whole seconds of audio in a
+    format in which those pass MAX_DECLARED_BYTES.
+
+    :param output_format: The format of the stream.
+    """
+    seconds = min(
+        DECLARED_STREAM_LENGTH_SECONDS,
+        MAX_DECLARED_BYTES // calculate_content_length(output_format, 1),
+    )
+    return calculate_content_length(output_format, seconds)
 
 
 async def serve_block(
@@ -122,7 +146,7 @@ async def serve_block(
         request.path,
         sent,
         len(part),
-        " (zeros, past what the stream gets to)" if tail_probe else "",
+        " (zeros, the end of the declared size)" if tail_probe else "",
         blocks.window.start,
         blocks.window.stop,
     )
@@ -156,7 +180,7 @@ class BlockStream:
         """
         Initialize the stream, on the first request for its first bytes.
 
-        :param declared_size: The size the stream declares, in bytes: one it never reaches.
+        :param declared_size: The size the stream declares, in bytes.
         :param headers: The response headers every part of the stream is answered with.
         :param still_wanted: Reports whether the stream is still wanted, as when the playback
             session it belongs to still plays.
@@ -227,7 +251,7 @@ class BlockStream:
 
     def is_tail_probe(self, part: range) -> bool:
         """
-        Return whether a part is the last bytes of the declared size, which no encode writes.
+        Return whether a part is a look at the last bytes of the declared size.
 
         :param part: The bytes asked for.
         """

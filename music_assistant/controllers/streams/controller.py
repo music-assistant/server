@@ -88,7 +88,12 @@ from music_assistant.controllers.streams.audio_analysis import AudioAnalysisCont
 from music_assistant.controllers.streams.audio_processing import (
     AudioProcessingManager,
 )
-from music_assistant.controllers.streams.block_stream import BlockStream, asked_block, serve_block
+from music_assistant.controllers.streams.block_stream import (
+    BlockStream,
+    asked_block,
+    declared_block_stream_size,
+    serve_block,
+)
 from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     CONF_BUFFER_SIZE,
@@ -3217,7 +3222,7 @@ class StreamsController(CoreController):
             session_id = request.match_info["session_id"]
             queue_data = self.mass.player_queues.queue_data(queue.queue_id)
             blocks = BlockStream(
-                calculate_content_length(plan.output_format, DECLARED_STREAM_LENGTH_SECONDS),
+                declared_block_stream_size(plan.output_format),
                 # a part is cut by its place in the stream, which titles framed in would shift
                 {name: value for name, value in plan.headers.items() if name != "icy-metaint"},
                 lambda: queue_data.session_id == session_id,

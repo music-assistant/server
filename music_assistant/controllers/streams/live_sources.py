@@ -18,7 +18,12 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 
 from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
-from music_assistant.controllers.streams.block_stream import BlockStream, asked_block, serve_block
+from music_assistant.controllers.streams.block_stream import (
+    BlockStream,
+    asked_block,
+    declared_block_stream_size,
+    serve_block,
+)
 from music_assistant.controllers.streams.constants import (
     DECLARED_STREAM_LENGTH_SECONDS,
     LIVE_SOURCE_INPUT_BURST,
@@ -824,7 +829,7 @@ class LiveSources:
                     await source_stream.aclose()
                     raise
                 blocks = BlockStream(
-                    calculate_content_length(output_format, DECLARED_STREAM_LENGTH_SECONDS),
+                    declared_block_stream_size(output_format),
                     _audio_source_headers(
                         self._audio_source_name(session, player), output_format.output_format_str
                     ),
