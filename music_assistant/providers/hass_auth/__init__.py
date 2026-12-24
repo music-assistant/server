@@ -13,8 +13,13 @@ from hass_client import HomeAssistantClient
 from hass_client.exceptions import BaseHassClientError
 from hass_client.utils import base_url, get_auth_url, get_token, get_websocket_url
 from music_assistant_models.auth import AuthProviderType
+from music_assistant_models.errors import AuthenticationFailed
 
-from music_assistant.controllers.webserver.helpers.auth_providers import get_ha_user_details
+from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION
+from music_assistant.controllers.webserver.helpers.auth_providers import (
+    get_ha_user_details,
+    get_or_create_ha_user,
+)
 from music_assistant.controllers.webserver.helpers.login_flow import (
     ExternalIdentity,
     LoginFlowError,
@@ -27,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from hass_client.models import TokenDetails
+    from music_assistant_models.auth import User
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
@@ -193,6 +199,56 @@ class HomeAssistantAuthProvider(AuthProvider):
             display_name=display_name,
             avatar_url=avatar_url,
         )
+
+    async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:
+        """
+        Return the user of a Home Assistant account, found by its id or else its username.
+
+        :param identity: The Home Assistant account that complete_authorization returned.
+        :param pending: The sign-in the account was verified for.
+        :raises AuthenticationFailed: If no user may sign in with the account.
+        """
+        auth = self.mass.webserver.auth
+        if pending.purpose == "link":
+            link_user = await auth.get_linkable_user(pending.link_user_id)
+            linked_user = await auth.get_user_by_provider_link(
+                AuthProviderType.HOME_ASSISTANT, identity.subject, include_disabled=True
+            )
+            if linked_user and linked_user.user_id != link_user.user_id:
+                raise AuthenticationFailed(
+                    "This sign-in is linked to another user",
+                    translation_key="login_identity_linked_elsewhere",
+                )
+            await auth.link_user_to_provider(
+                link_user, AuthProviderType.HOME_ASSISTANT, identity.subject
+            )
+            return link_user
+        allow_create = bool(self.mass.webserver.config.get_value(CONF_AUTH_ALLOW_SELF_REGISTRATION))
+        try:
+            user = await get_or_create_ha_user(
+                self.mass,
+                identity.subject,
+                identity.username or identity.subject,
+                identity.display_name,
+                identity.avatar_url,
+                allow_create=allow_create,
+            )
+        except AuthenticationFailed:
+            raise
+        except Exception as err:
+            self.logger.exception("Error during Home Assistant OAuth callback")
+            raise AuthenticationFailed("The Home Assistant sign-in could not be completed") from err
+
+        if not user:
+            raise AuthenticationFailed(
+                "Self-registration is disabled. Please contact an administrator.",
+                translation_key="self_registration_disabled",
+            )
+        if not user.enabled:
+            raise AuthenticationFailed(
+                "User account is disabled", translation_key="user_account_disabled"
+            )
+        return user
 
     @property
     def _hass_provider(self) -> HomeAssistantProvider | None:

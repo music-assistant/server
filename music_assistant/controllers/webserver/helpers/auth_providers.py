@@ -27,6 +27,7 @@ from music_assistant.helpers.util import join_task
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.controllers.webserver.auth import AuthenticationManager
+    from music_assistant.controllers.webserver.helpers.login_flow import LoginPurpose
     from music_assistant.providers.hass import HomeAssistantProvider
 
 
@@ -409,6 +410,8 @@ class AuthResult:
     return_url: str | None = None
     # the sign-in method id of the provider that completed a redirect sign-in
     provider_id: str | None = None
+    # what a redirect sign-in was for; only a login signs a user in
+    purpose: LoginPurpose = "login"
 
 
 @dataclass

@@ -86,7 +86,7 @@ from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.helpers.redirect_validation import is_allowed_redirect_url_for_host
 from music_assistant.mass import MusicAssistant
-from music_assistant.models.auth_provider import AuthProvider
+from music_assistant.models.auth_provider import AuthProvider, ProvisioningSettings
 from tests.common import set_music_source_access
 
 # the port of every stub websocket connection, so that one from the address the stub gateway
@@ -1703,26 +1703,31 @@ def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
         supports_remote_app=True,
     )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")
+
+    async def resolve_user(identity: ExternalIdentity, pending: PendingLogin) -> User:
+        return await auth_manager.resolve_federated_user(identity, pending, ProvisioningSettings())
+
+    provider.resolve_user = resolve_user
     auth_manager.mass._providers["oauth"] = provider
     return provider
 
 
-async def _ha_identity(auth_manager: AuthenticationManager, user: User) -> ExternalIdentity:
+async def _linked_identity(auth_manager: AuthenticationManager, user: User) -> ExternalIdentity:
     """
-    Link the user to a Home Assistant account and return the identity of that account.
+    Link the user to an account at the stub provider and return the identity of that account.
 
     :param auth_manager: The authentication manager of the user.
     :param user: The user to link.
     """
-    ha_user_id = f"ha_{user.username}"
-    await auth_manager.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, ha_user_id)
-    return ExternalIdentity(
-        provider_type=AuthProviderType.HOME_ASSISTANT,
-        issuer="http://ha.local:8123",
-        subject=ha_user_id,
+    identity = ExternalIdentity(
+        provider_type=AuthProviderType.OIDC,
+        issuer="https://idp.example.com",
+        subject=f"sub_{user.username}",
         username=user.username,
         display_name=user.display_name,
     )
+    await auth_manager.add_identity(user.user_id, "oauth", identity)
+    return identity
 
 
 @pytest.mark.parametrize("return_url", ["javascript:alert(1)", "https:///no-host"])
@@ -2182,7 +2187,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
     """An app sign-in is exchanged once, with the matching verifier, for a token of its user."""
     user = await auth_manager.create_user(username="remote", display_name="Remote User")
     oauth_provider.complete_authorization = AsyncMock(
-        return_value=await _ha_identity(auth_manager, user)
+        return_value=await _linked_identity(auth_manager, user)
     )
     pending = _start_app_sign_in(auth_manager)
 
@@ -2298,7 +2303,7 @@ async def test_failed_exchanges_are_rate_limited_per_connection(
     """After repeated failures a connection is throttled, while other connections are not."""
     user = await auth_manager.create_user(username="remote")
     oauth_provider.complete_authorization = AsyncMock(
-        return_value=await _ha_identity(auth_manager, user)
+        return_value=await _linked_identity(auth_manager, user)
     )
     set_current_client_id("connection-a")
     try:

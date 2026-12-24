@@ -421,7 +421,7 @@ async def _complete(
     :param auth_manager: The authentication manager the sign-in was started with.
     :param callback: The parameters the browser returns with.
     """
-    with patch.object(auth_manager, "_get_external_identity_user", AsyncMock()) as get_user:
+    with patch.object(auth_manager, "resolve_federated_user", AsyncMock()) as get_user:
         result = await auth_manager.handle_oauth_callback(
             callback["code"], callback["state"], callback.get("iss")
         )

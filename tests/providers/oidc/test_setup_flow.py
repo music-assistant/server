@@ -161,7 +161,7 @@ async def test_set_up_and_sign_in(mass: MusicAssistant, idp: IdentityProvider) -
     request = make_mocked_request(
         "GET", f"/auth/callback?{urlencode(callback)}", app=web.Application()
     )
-    with patch.object(auth, "_get_external_identity_user", AsyncMock(return_value=user)) as resolve:
+    with patch.object(auth, "resolve_federated_user", AsyncMock(return_value=user)) as resolve:
         response = await mass.webserver._handle_auth_callback(request)
     assert response.status == 200
     assert resolve.call_args.args[0].subject == "subject-1"
