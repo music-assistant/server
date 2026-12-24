@@ -126,6 +126,7 @@ class _Rig:
         player: Player | None = None,
         role: ProtocolRole = ProtocolRole.NATIVE,
         player_type: PlayerType = PlayerType.PLAYER,
+        protocol_class: type[_Protocol] = _Protocol,
     ) -> _Protocol:
         """
         Attach a protocol that plays the given formats.
@@ -137,6 +138,7 @@ class _Rig:
         :param player: The player to attach it to, a new one by default.
         :param role: The role it attaches in.
         :param player_type: The type of player it reports.
+        :param protocol_class: The class of the protocol.
         """
         provider = self._providers.setdefault(domain, MockProvider(domain, domain, self.mass))
         _, protocol = attach_mock(
@@ -145,9 +147,9 @@ class _Rig:
             role=role,
             player=player,
             player_type=player_type,
-            protocol_class=_Protocol,
+            protocol_class=protocol_class,
         )
-        assert isinstance(protocol, _Protocol)
+        assert isinstance(protocol, protocol_class)
         protocol.formats = formats
         protocol._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
         if output_channels is not None:

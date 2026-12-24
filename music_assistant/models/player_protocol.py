@@ -655,6 +655,22 @@ class PlayerProtocol(ABC):
         """
         return False
 
+    def pull_channel_count(self, source_channels: int | None) -> int | None:
+        """
+        Return the channel count this protocol pulls the audio of a source in, or None.
+
+        None, the default, is for a protocol that plays the stream of the streams controller
+        as it is (see `StreamsAudio.stream_channel_count`). A protocol that pulls raw PCM
+        (`StreamsController.get_stream()`) and converts it for each of its players itself
+        returns the count it asks for there: 2, 6 (5.1) or 8 (7.1). The audio of a queue
+        item is kept ready for that count, and two items are mixed into each other only when
+        they are pulled in the same count.
+
+        :param source_channels: Channel count of the source, None for the most channels the
+            protocol pulls any source in.
+        """
+        return None
+
     def live_stream_head_start(self, codec: ContentType) -> float:
         """
         Return the seconds of silence a live stream in the given codec starts with for this player.

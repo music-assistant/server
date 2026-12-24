@@ -1902,16 +1902,15 @@ class StreamsAudio:
             player, player.protocol_id, CONF_STEREO_SOURCES, STEREO_SOURCES_FRONT_SPEAKERS
         )
 
-    def stream_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
+    def requested_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
         """
-        Return the channel count of the stream a player gets in a codec: 2, 6 (5.1) or 8 (7.1).
+        Return the channel count a player asks for in a codec: 2, 6 (5.1) or 8 (7.1).
 
-        More than two only for a player that plays alone at this moment, whose output
-        channels setting asks for that layout and whose playable formats list it for the
-        codec. Every item of such a stream plays in that layout.
+        More than two when its output channels setting asks for that layout and its playable
+        formats list it for the codec, whoever it plays with (see `stream_channel_count`).
 
-        :param player: The protocol that renders the stream.
-        :param codec: The codec the stream goes out in.
+        :param player: The protocol that renders the audio.
+        :param codec: The codec the audio goes out in.
         """
         output_channels = self.get_output_channels(player, player.protocol_id)
         channels = next(
@@ -1922,6 +1921,22 @@ class StreamsAudio:
             playable.codec == codec and channels in playable.channels
             for playable in player.playable_formats
         ):
+            return 2
+        return channels
+
+    def stream_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
+        """
+        Return the channel count of the stream a player gets in a codec: 2, 6 (5.1) or 8 (7.1).
+
+        More than two only for a player that plays alone at this moment and asks for that
+        layout in the codec (see `requested_channel_count`). Every item of such a stream
+        plays in that layout.
+
+        :param player: The protocol that renders the stream.
+        :param codec: The codec the stream goes out in.
+        """
+        channels = self.requested_channel_count(player, codec)
+        if channels == 2:
             return 2
         # one stream for several players stays stereo: that of a group, of a player that
         # leads others and of one that plays along
@@ -1937,6 +1952,9 @@ class StreamsAudio:
         """
         Return the channel count of the stream a queue item plays in (see `stream_channel_count`).
 
+        For a protocol that pulls its audio in a channel count of its own
+        (`PlayerProtocol.pull_channel_count`), the most it pulls a source in.
+
         :param queue_item: The queue item, which plays on the player of its queue.
         """
         protocol = self._get_next_play_protocol(
@@ -1944,6 +1962,9 @@ class StreamsAudio:
         )
         if protocol is None:
             return 2
+        # the stream of a group is pulled by the protocol of its leader
+        if (pulled := protocol.resolve_output_protocol().pull_channel_count(None)) is not None:
+            return pulled
         return self.stream_channel_count(
             protocol, self.mass.streams.queue_item_codec(protocol, queue_item)
         )
@@ -2539,7 +2560,7 @@ class StreamsAudio:
             self._item_claims.move_claim(claim, None)
             buffer_user.release()
 
-    async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912, PLR0915
+    async def get_queue_item_stream_with_smartfade(  # noqa: C901, PLR0912, PLR0913, PLR0915
         self,
         player: PlayerProtocol,
         queue_item: QueueItem,
@@ -2551,6 +2572,7 @@ class StreamsAudio:
         start_ms: int | None = None,
         marks: ItemStreamMarks | None = None,
         player_id: str | None = None,
+        pulled: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Return one queue item with a crossfade into the next item.
@@ -2574,6 +2596,10 @@ class StreamsAudio:
         :param player_id: The id the stream was asked for under. The fade into the next item
             is made for the player that renders under that id by then, such as the new
             leader of a group.
+        :param pulled: Whether a protocol pulls the stream as raw PCM
+            (`StreamsController.get_stream()`). The next item is then mixed in only when the
+            protocol pulls it in the channel count of this stream
+            (`PlayerProtocol.pull_channel_count`).
         """
         queue = self.mass.player_queues.get(queue_item.queue_id)
         if not queue:
@@ -2844,19 +2870,25 @@ class StreamsAudio:
                     crossfade_enabled=True,
                     output_codec=self.mass.streams.queue_item_codec(renderer, next_queue_item),
                 )
+                next_channels = next_pcm.channels
+                if pulled:
+                    # a protocol that pulls its audio picks the width of each item itself
+                    next_channels = (
+                        renderer.pull_channel_count(
+                            arriving_audio_format(next_queue_item.streamdetails).channels
+                        )
+                        or next_channels
+                    )
                 # a mix has one layout and its end is the start of the next stream, so two
                 # streams of different widths play gapless instead
-                crossfade_allowed = (
-                    next_pcm.channels == pcm_format.channels
-                    and self.crossfade_allowed(
-                        queue_item,
-                        crossfade_mode=crossfade_mode,
-                        protocol_id=renderer.protocol_id,
-                        flow_mode=False,
-                        next_queue_item=next_queue_item,
-                        sample_rate=pcm_format.sample_rate,
-                        next_sample_rate=next_pcm.sample_rate,
-                    )
+                crossfade_allowed = next_channels == pcm_format.channels and self.crossfade_allowed(
+                    queue_item,
+                    crossfade_mode=crossfade_mode,
+                    protocol_id=renderer.protocol_id,
+                    flow_mode=False,
+                    next_queue_item=next_queue_item,
+                    sample_rate=pcm_format.sample_rate,
+                    next_sample_rate=next_pcm.sample_rate,
                 )
                 if crossfade_allowed:
                     # the incoming track's audio may still be on its way: make sure it is

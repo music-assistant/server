@@ -3269,6 +3269,7 @@ class StreamsController(CoreController):
             mix_overlay,
             session_id,
             player_id,
+            pulled=True,
         )
         # the HTTP route and the flow stream record the first chunk that goes out to the
         # player; this stream is handed to the player provider itself, so record it here, on
@@ -3282,7 +3283,7 @@ class StreamsController(CoreController):
         )
         return self._count_as_output_stream(inner_stream)
 
-    def _item_audio_input(
+    def _item_audio_input(  # noqa: PLR0913
         self,
         queue: PlayerQueue,
         queue_item: QueueItem,
@@ -3294,6 +3295,8 @@ class StreamsController(CoreController):
         session_id: str | None,
         player_id: str | None,
         consumer_connected: Callable[[], bool] | None = None,
+        *,
+        pulled: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of the single item stream of a queue item, as PCM.
@@ -3309,6 +3312,7 @@ class StreamsController(CoreController):
         :param session_id: The playback session the stream belongs to.
         :param player_id: The id the player fetches the stream under.
         :param consumer_connected: Reports whether the consumer of the stream is still there.
+        :param pulled: Whether a protocol pulls the stream as raw PCM.
         """
         audio_input: AsyncGenerator[bytes]
         if player is not None and _item_mix_mode(crossfade_mode, fade_in_pending) is not None:
@@ -3325,6 +3329,7 @@ class StreamsController(CoreController):
                 session_id=session_id,
                 consumer_connected=consumer_connected,
                 player_id=player_id,
+                pulled=pulled,
             )
         else:
             # no crossfade, just a regular single item stream
