@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 import math
 import os
+from asyncio import sleep
 from collections import Counter, defaultdict
-from functools import partial
+from functools import partial, wraps
 from time import monotonic
-from typing import TYPE_CHECKING, Final, NoReturn
+from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 from aiohttp import ClientError, hdrs
 from music_assistant_models.errors import RateLimited, ResourceTemporarilyUnavailable
@@ -18,6 +19,7 @@ from music_assistant.controllers.cache.constants import BYPASS_CACHE
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.throttle_retry import (
     MAX_RETRY_AFTER,
+    MAX_WAIT_TIME,
     RequestPriority,
     current_priority,
     parse_retry_after,
@@ -54,7 +56,7 @@ from .constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection
+    from collections.abc import Awaitable, Callable, Collection, Coroutine
 
     from aiohttp import (
         ClientHandlerType,
@@ -81,6 +83,34 @@ class ProxyBudgetUsedUpError(ResourceTemporarilyUnavailable):
     """
 
     translation_key = RateLimited.translation_key
+
+
+def wait_for_background_share[**P, R](
+    func: Callable[P, Awaitable[R]],
+) -> Callable[P, Coroutine[Any, Any, R]]:
+    """
+    Repeat a background call the proxy budget holds back for a short wait, until it answers.
+
+    For the request method of a provider without retries of its own, whose background lookup
+    would otherwise fail while the share of background work refills. A call that is not
+    background work, or one held back for longer than MAX_WAIT_TIME, raises
+    ProxyBudgetUsedUpError.
+    """
+
+    @wraps(func)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        while True:
+            try:
+                return await func(*args, **kwargs)
+            except ProxyBudgetUsedUpError as err:
+                if (
+                    current_priority() is not RequestPriority.LOW
+                    or err.backoff_time > MAX_WAIT_TIME
+                ):
+                    raise
+                await sleep(err.backoff_time)
+
+    return wrapper
 
 
 # the state of the aggregate (refusal, breaker, counters) is kept under this route, which no

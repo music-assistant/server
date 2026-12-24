@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from music_assistant.controllers.provider_proxy import routes
+from music_assistant.controllers.provider_proxy import controller as controller_module
+from music_assistant.controllers.provider_proxy import routes, wait_for_background_share
 from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
 from music_assistant.helpers.throttle_retry import (
+    MAX_WAIT_TIME,
     RequestPriority,
     ThrottlerManager,
     request_priority,
@@ -37,6 +40,34 @@ class ThrottledProvider:
     async def get_json(self, path: str) -> Any:
         """Send a GET to the fake provider, return the JSON body."""
         return await self.rig.get_json(path)
+
+
+class HeldBackLookup:
+    """A lookup that the proxy budget holds back with the given waits, then answers."""
+
+    def __init__(self, *waits: int) -> None:
+        """Initialize."""
+        self.waits = list(waits)
+        self.calls = 0
+
+    async def __call__(self) -> str:
+        """Raise the next wait, or answer once none is left."""
+        self.calls += 1
+        if self.waits:
+            raise ProxyBudgetUsedUpError("held back", backoff_time=self.waits.pop(0))
+        return "answer"
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the waits of wait_for_background_share instead of sleeping them."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(controller_module, "sleep", fake_sleep)
+    return slept
 
 
 @pytest.fixture
@@ -221,3 +252,61 @@ async def test_throttled_background_call_sits_out_the_refill(
         assert await provider.get_json("/api/get") == PROXIED_BODY
     assert rig.counters() == {"miss": 31, "background_share_limited": 1}
     assert provider.throttler.cooldown_remaining == 0
+
+
+async def test_held_back_background_call_waits_and_is_repeated_until_it_answers(
+    sleeps: list[float],
+) -> None:
+    """A background call held back for a short wait sleeps that wait and is sent again."""
+    lookup = HeldBackLookup(7, MAX_WAIT_TIME)
+    with request_priority(RequestPriority.LOW):
+        assert await wait_for_background_share(lookup)() == "answer"
+    assert lookup.calls == 3
+    assert sleeps == [7, MAX_WAIT_TIME]
+
+
+@pytest.mark.parametrize("priority", [RequestPriority.NORMAL, RequestPriority.HIGH])
+async def test_held_back_user_call_raises_at_once(
+    sleeps: list[float], priority: RequestPriority
+) -> None:
+    """A call that is not background work raises the wait instead of sitting it out."""
+    lookup = HeldBackLookup(7)
+    with request_priority(priority), pytest.raises(ProxyBudgetUsedUpError):
+        await wait_for_background_share(lookup)()
+    assert lookup.calls == 1
+    assert sleeps == []
+
+
+async def test_background_call_held_back_for_longer_than_max_wait_raises(
+    sleeps: list[float],
+) -> None:
+    """A background call held back for longer than MAX_WAIT_TIME raises, as a used-up budget."""
+    lookup = HeldBackLookup(MAX_WAIT_TIME + 1)
+    with request_priority(RequestPriority.LOW), pytest.raises(ProxyBudgetUsedUpError):
+        await wait_for_background_share(lookup)()
+    assert lookup.calls == 1
+    assert sleeps == []
+
+
+async def test_background_burst_beyond_the_share_answers_every_lookup(
+    registered: Rig, clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """40 background lookups of 5 points sent at once all answer, the last ones after the refill."""
+    rig = registered
+
+    async def fake_sleep(delay: float) -> None:
+        clock.now += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(controller_module, "sleep", fake_sleep)
+
+    @wait_for_background_share
+    async def lookup() -> Any:
+        return await rig.get_json("/api/get")
+
+    with request_priority(RequestPriority.LOW):
+        answers = await asyncio.gather(*(lookup() for _ in range(40)))
+    assert answers == [PROXIED_BODY] * 40
+    assert len(rig.proxy.requests) == 40
+    assert rig.counters()["miss"] == 40
+    assert rig.counters()["background_share_limited"] >= 10
