@@ -14,7 +14,11 @@ from music_assistant.providers.airplay.constants import (
     PTP_DAEMON_WARN_BURST,
     PTP_DAEMON_WARN_WINDOW,
 )
-from music_assistant.providers.airplay.ptp_daemon import PTP_DAEMON_EXIT_NQPTP, PtpDaemon
+from music_assistant.providers.airplay.ptp_daemon import (
+    PTP_DAEMON_EXIT_NQPTP,
+    PtpDaemon,
+    _Hold,
+)
 
 if TYPE_CHECKING:
     import pytest
@@ -154,10 +158,9 @@ async def test_spawn_quiet_at_debug_level() -> None:
     """A normal debug session keeps the daemon quiet (no per-packet tracing)."""
     daemon = _daemon()
     daemon.logger.setLevel(logging.DEBUG)
-    daemon._trace = True
 
     with _spawn() as process_cls:
-        await daemon._start()
+        await daemon.acquire("airplay", daemon.logger, trace=True)
 
     assert "--debug" not in process_cls.call_args.args[0]
 
@@ -166,17 +169,16 @@ async def test_spawn_traces_at_verbose_level_with_the_opt_in() -> None:
     """The daemon's per-packet trace needs verbose logging AND a holder's opt-in."""
     daemon = _daemon()
     daemon.logger.setLevel(VERBOSE_LOG_LEVEL)
-    daemon._trace = True
 
     with _spawn() as process_cls:
-        await daemon._start()
+        await daemon.acquire("airplay", daemon.logger, trace=True)
     assert process_cls.call_args.args[0][-2:] == ["--debug", "10"]
+    await daemon.release("airplay")
 
     # Without the opt-in the daemon stays quiet even on a verbose session
     # (its ~10 lines/s timing trace would otherwise flood every verbose log).
-    daemon._trace = False
     with _spawn() as process_cls:
-        await daemon._start()
+        await daemon.acquire("airplay", daemon.logger)
     assert "--debug" not in process_cls.call_args.args[0]
 
 
@@ -240,6 +242,42 @@ async def test_last_release_unregisters_from_the_timeline_clock() -> None:
 
 
 # --- nqptp compatibility ------------------------------------------------------------
+
+
+async def test_reloading_holders_move_the_daemon_to_a_new_address() -> None:
+    """Holders that reload one by one on a new address share one daemon on that address."""
+    daemon = _daemon(source_ip="192.168.1.5")
+    with _spawn():
+        await daemon.acquire("airplay", daemon.logger)
+        await daemon.acquire("airplay_receiver", daemon.logger, nqptp_compat=True)
+
+    _mass_of(daemon).streams.get_source_ip.return_value = "10.0.0.5"
+    with _spawn() as process_cls:
+        for holder, compat in (("airplay", False), ("airplay_receiver", True)):
+            await daemon.release(holder)
+            await daemon.acquire(holder, daemon.logger, nqptp_compat=compat)
+
+    assert process_cls.call_count == 1
+    args = process_cls.call_args.args[0]
+    assert args[args.index("--if") + 1] == "10.0.0.5"
+    assert "--nqptp-compat" in args
+
+
+async def test_trace_opt_in_reaches_a_daemon_someone_else_holds() -> None:
+    """Switching the trace on or off counts while another holder keeps the daemon running."""
+    daemon = _daemon()
+    verbose = logging.getLogger("test.airplay.verbose")
+    verbose.setLevel(VERBOSE_LOG_LEVEL)
+    with _spawn():
+        await daemon.acquire("airplay_receiver", daemon.logger)
+        await daemon.acquire("airplay", verbose)
+
+    for trace in (True, False):
+        await daemon.release("airplay")
+        with _spawn() as process_cls:
+            await daemon.acquire("airplay", verbose, trace=trace)
+        assert process_cls.call_count == 1
+        assert ("--debug" in process_cls.call_args.args[0]) is trace
 
 
 async def test_nqptp_holder_restarts_a_daemon_without_it() -> None:
@@ -413,7 +451,7 @@ def test_restart_gets_a_fresh_warning_budget(caplog: pytest.LogCaptureFixture) -
 async def test_taken_nqptp_port_keeps_ptp_without_compat() -> None:
     """With a real nqptp on the host, the daemon restarts for the sender only."""
     daemon = _daemon()
-    daemon._holders = {"airplay_receiver": True}
+    daemon._holders = {"airplay_receiver": _Hold(nqptp_compat=True, trace=False)}
     daemon._compat = True
     process = MagicMock()
     process.wait = AsyncMock(return_value=PTP_DAEMON_EXIT_NQPTP)

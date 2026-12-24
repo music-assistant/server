@@ -7,7 +7,7 @@ import logging
 import time
 import weakref
 from contextlib import suppress
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.process import AsyncProcess, check_output
@@ -35,6 +35,14 @@ PTP_DAEMON_READY_TIMEOUT: Final[float] = 3.0
 # Exit code of a daemon whose nqptp control port (UDP 9000) is taken.
 PTP_DAEMON_EXIT_NQPTP: Final[int] = 3
 
+
+class _Hold(NamedTuple):
+    """What a holder needs from the daemon."""
+
+    nqptp_compat: bool
+    trace: bool
+
+
 _DAEMONS: weakref.WeakKeyDictionary[MusicAssistant, PtpDaemon] = weakref.WeakKeyDictionary()
 
 
@@ -54,9 +62,7 @@ class PtpDaemon:
         """
         self.mass = mass
         self.logger = logging.getLogger(__name__)
-        # holder -> whether it needs the daemon to stand in for nqptp
-        self._holders: dict[str, bool] = {}
-        self._trace = False
+        self._holders: dict[str, _Hold] = {}
         self._lock = asyncio.Lock()
         self._process: AsyncProcess | None = None
         self._stdout_task: asyncio.Task[None] | None = None
@@ -67,6 +73,9 @@ class PtpDaemon:
         self._restart_task: asyncio.Task[None] | None = None
         self._compat = False
         self._compat_blocked = False
+        # what the running daemon was started with: its interface and whether it traces
+        self._source_ip: str | None = None
+        self._trace = False
         self._nqptp_active = False
         self._supports_compat: bool | None = None
         # Set once the running daemon reports it has bound 319/320 and opened its
@@ -124,7 +133,7 @@ class PtpDaemon:
         trace: bool = False,
     ) -> None:
         """
-        Hold the daemon, starting it (or restarting it with nqptp compatibility) if needed.
+        Hold the daemon, starting it (or restarting it on other settings) if needed.
 
         A holder that runs something that cannot follow a new rate of the timeline
         registers that with the timeline clock itself: the daemon restarts on a new
@@ -136,17 +145,28 @@ class PtpDaemon:
         :param trace: Run the daemon with its per-packet PTP trace.
         """
         async with self._lock:
-            self._holders[holder] = nqptp_compat
-            self._trace = self._trace or trace
+            # The daemon runs quiet by default: its per-packet PTP tracing
+            # (Announce/Sync/Delay_Req, ~10 lines/s) needs BOTH verbose logging and
+            # the dedicated opt-in, so ordinary verbose sessions are not flooded
+            # with timing chatter that only matters for clock-sync debugging.
+            self._holders[holder] = _Hold(
+                nqptp_compat, trace and logger.isEnabledFor(VERBOSE_LOG_LEVEL)
+            )
             if self._unsub_timeline_rate is None:
                 self._unsub_timeline_rate = self.mass.timeline_clock.add_rate_listener(
                     self._on_timeline_rate_changed
                 )
             want_compat = self._wants_compat() and await self._compat_supported()
-            if self.running and (self._compat or not want_compat):
-                return
             if self.running:
-                self.logger.info("Restarting the PTP clock daemon to serve shairport-sync")
+                # the holders reload one by one on a new address, so the daemon never stops
+                # by itself for it
+                if (
+                    (self._compat or not want_compat)
+                    and self._trace == self._wants_trace()
+                    and self._source_ip == await self.mass.streams.get_source_ip()
+                ):
+                    return
+                self.logger.info("Restarting the PTP clock daemon on new settings")
                 await self._stop()
             self.logger = logger
             self._restarted = False
@@ -165,7 +185,6 @@ class PtpDaemon:
                 self._unsub_timeline_rate()
                 self._unsub_timeline_rate = None
             await self._stop()
-            self._trace = False
             self._compat_blocked = False
 
     async def wait_ready(self, timeout: float = PTP_DAEMON_READY_TIMEOUT) -> bool:
@@ -209,7 +228,13 @@ class PtpDaemon:
 
     def _wants_compat(self) -> bool:
         """Return whether any holder needs nqptp compatibility (and it is not blocked)."""
-        return any(self._holders.values()) and not self._compat_blocked
+        return not self._compat_blocked and any(
+            hold.nqptp_compat for hold in self._holders.values()
+        )
+
+    def _wants_trace(self) -> bool:
+        """Return whether any holder wants the per-packet trace."""
+        return any(hold.trace for hold in self._holders.values())
 
     async def _compat_supported(self) -> bool:
         """Return whether the cliairplay binary knows `--nqptp-compat`."""
@@ -251,11 +276,7 @@ class PtpDaemon:
         # finds no daemon to restart, so the timeline is checked again once it runs.
         clock_args = cli_clock_args(self.mass.timeline_clock)
         args += clock_args
-        # The daemon runs quiet by default: its per-packet PTP tracing
-        # (Announce/Sync/Delay_Req, ~10 lines/s) needs BOTH verbose logging and
-        # the dedicated opt-in, so ordinary verbose sessions are not flooded
-        # with timing chatter that only matters for clock-sync debugging.
-        if self._trace and self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
+        if trace := self._wants_trace():
             args += ["--debug", "10"]
         # The binding the daemon ends up with is the first thing needed when triaging
         # timing issues from a user's log, and it is invisible otherwise: --if is left
@@ -274,6 +295,8 @@ class PtpDaemon:
             self._ready.clear()
         self._nqptp_active = False
         self._compat = nqptp_compat
+        self._source_ip = if_arg
+        self._trace = trace
         self._stop_requested = False
         self._reset_warn_budget()
         await daemon.start()
