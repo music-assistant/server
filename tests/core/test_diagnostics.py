@@ -20,12 +20,18 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.player_control import PlayerControl
 
-from music_assistant.constants import CONF_POWER_CONTROL, CONF_POWER_CONTROL_CUTS_POWER
+from music_assistant.constants import (
+    CONF_PLAYERS,
+    CONF_POWER_CONTROL,
+    CONF_POWER_CONTROL_CUTS_POWER,
+)
 from music_assistant.controllers.diagnostics import DiagnosticsController
 from music_assistant.helpers.diagnostics import (
     LOG_RING_MAXLEN,
     MAX_EXCEPTION_FINGERPRINTS,
     DiagnosticsLogHandler,
+    PersonalData,
+    get_placeholder,
     install_diagnostics_log_handler,
     sanitize_data,
     sanitize_text,
@@ -88,6 +94,67 @@ if TYPE_CHECKING:
         ("connection.20:F8:3B:09:03:E2 closed", ["20:F8:3B"], ["<mac-"]),
         ("device 20-f8-3b-09-03-e2 offline", ["20-f8-3b"], ["<mac-"]),
         ("scan done at 01:06:02 (took 12:34:56)", [], ["01:06:02", "12:34:56"]),
+        # MAC addresses inside player ids and other names
+        ("player ap20f83b0903e2 left", ["20f83b0903e2"], ["player ap<mac-", "left"]),
+        ("player up20f83b0903e2 left", ["20f83b0903e2"], ["player up<mac-"]),
+        ("RINCON_20F83B0903E201400 left", ["20F83B0903E2"], ["RINCON_<mac-"]),
+        ("device 20f83b0903e2 left", ["20f83b0903e2"], ["device <mac-", "left"]),
+        ("GET /20%3AF8%3A3B%3A09%3A03%3AE2/x", ["20%3AF8"], ["<mac-"]),
+        ("item 202612241530 at 0x55ec20f83b09", [], ["202612241530", "0x55ec20f83b09"]),
+        # cookies, also those a captured message cuts off
+        (
+            "bad header ' SID=abc; HSID=def; SSID=ghi; APISID=jk",
+            ["abc", "def", "ghi", "jk"],
+            ["bad header", "<redacted-cookies>"],
+        ),
+        ("Accept: image/webp,*/*;q=0.8,a/b;q=0.7;x=1", [], ["*/*;q=0.8,a/b;q=0.7;x=1"]),
+        ("password='hunter2 and mo", ["hunter2", "and mo"], ["password=<redacted>"]),
+        # names a failed sign-in or a device reports
+        ("Login failed for username 'alice'", ["alice"], ["<redacted-username>"]),
+        (
+            "no answer from 'Alices Bedroom._googlecast._tcp.local.'",
+            ["Alices", "Bedroom"],
+            ["<device-", "._googlecast._tcp.local."],
+        ),
+        (
+            "[[Den] Alices Hub(192.168.1.10):8009] Failed to connect",
+            ["Alices", "Den", "192.168.1.10"],
+            ["[<player-", "(<redacted-ip>):8009] Failed to connect"],
+        ),
+        (
+            "[client] non-compliant client Alices Room (Cast) (Google Inc.): old state",
+            ["Alices", "Room"],
+            ["[client] non-compliant client <player-", "(Cast) (Google Inc.): old state"],
+        ),
+        (
+            "non-compliant client Hall (ESPHome alices-hall, software 1.0): old state",
+            ["Hall", "alices-hall"],
+            ["(ESPHome <player-", ", software 1.0): old state"],
+        ),
+        # hosts of a home network, and the one of Home Assistant
+        ("connect to alices-nas.local:445", ["alices-nas"], ["<host-", ".local:445"]),
+        ("connect to nas.alice.lan failed", ["nas.alice"], ["<host-", ".lan failed"]),
+        ("wss://ha.alice.example:8123/api", ["alice"], ["wss://<host-", ":8123/api"]),
+        ("http://homeassistant.local:8123", [], ["http://homeassistant.local:8123"]),
+        ("await self.local() in asyncio.home", [], ["self.local()"]),
+        # Home Assistant entities
+        ("media_player.alices_room is gone", ["alices_room"], ["media_player.<entity-"]),
+        # folders of the library, and network shares
+        ("cannot scan /media/Alice Music/Pink Floyd", ["Alice", "Floyd"], ["/media/<path-"]),
+        ("cannot scan '/mnt/Alice's Music'", ["Alice", "Music"], ["'/mnt/<path-"]),
+        ("mount //nas/alice failed", ["nas", "alice"], ["mount //<share-", "failed"]),
+        ("mount smb://nas/alice failed", ["nas", "alice"], ["mount smb://<share-", "failed"]),
+        ("Error parsing Alice/Song.flac", ["Alice", "Song"], ["Error parsing <path-", ".flac"]),
+        (
+            "Error processing Pink Floyd/The Wall/02 - Pink Floyd - Hey You.mp3 - No access",
+            ["Pink", "Wall", "Hey"],
+            ["Error processing <path-", ".mp3 - No access"],
+        ),
+        (
+            "Skipping: 2 folder(s) could not be read (e.g. Pink Floyd (UK)/Scans, Abba)",
+            ["Pink", "Scans", "Abba"],
+            ["2 folder(s) could not be read (e.g. <path-"],
+        ),
         # timestamps and version numbers must survive
         ("at 12:34:56.789 version 1.2.3 happened", [], ["12:34:56.789", "1.2.3"]),
     ],
@@ -105,6 +172,45 @@ def test_sanitize_text(raw: str, must_not_contain: list[str], must_contain: list
         assert fragment not in result, f"{fragment!r} leaked into {result!r}"
     for fragment in must_contain:
         assert fragment in result, f"{fragment!r} missing from {result!r}"
+
+
+def test_placeholders_correlate() -> None:
+    """Test that one value gets one placeholder, in whatever way a text writes it."""
+    placeholder = get_placeholder("mac", "20f83b0903e2")
+    for text in (
+        "20:F8:3B:09:03:E2",
+        "20-f8-3b-09-03-e2",
+        "20f83b0903e2",
+        "20%3Af8%3A3b%3A09%3A03%3Ae2",
+    ):
+        assert sanitize_text(text) == placeholder
+    assert sanitize_text("ap20f83b0903e2") == f"ap{placeholder}"
+    assert sanitize_text("20:F8:3B:09:03:E3") != placeholder
+
+
+def test_sanitize_text_personal_data() -> None:
+    """Test that the names, folders and secrets of an install are replaced."""
+    personal_data = PersonalData(
+        names={"Kitchen": "<player-1>", "Kitchen Left": "<player-2>", "C++ (den)": "<player-3>"},
+        folders=["/data/tunes"],
+        secret_values={"hunter2": "<redacted-password>", "https://feed.example/alice": "<url>"},
+    )
+    for raw, expected in (
+        ("Kitchen Left follows Kitchen", "<player-2> follows <player-1>"),
+        ("Kitchen's queue, C++ (den)", "<player-1>'s queue, <player-3>"),
+        # a name inside another word is not the name
+        ("Kitchens", "Kitchens"),
+        ("login with hunter2 failed", "login with <redacted-password> failed"),
+        ("GET https://feed.example/alice failed", "GET <url> failed"),
+    ):
+        assert sanitize_text(raw, personal_data) == expected
+    folder = sanitize_text("cannot scan /data/tunes/Pink Floyd/The Wall: gone", personal_data)
+    assert folder.startswith("cannot scan <path-")
+    assert folder.endswith(": gone")
+    assert "Floyd" not in folder
+    assert "Wall" not in folder
+    assert sanitize_text("/data/tunesmith", personal_data) == "/data/tunesmith"
+    assert sanitize_data({"Kitchen": ["Kitchen"]}, personal_data) == {"<player-1>": ["<player-1>"]}
 
 
 def test_sanitize_text_code_paths() -> None:
@@ -301,9 +407,41 @@ async def test_get_report(mass: MusicAssistant) -> None:
     messages = [record["message"] for record in report_with_tail["log_tail"]]
     assert "test warning for the ring" in messages
     loggers = [record["logger"] for record in report_with_tail["log_tail"]]
-    assert "aiosendspin.server.connection.<mac-7f85b52c>" in loggers
+    assert f"aiosendspin.server.connection.{get_placeholder('mac', '20f83b0903e2')}" in loggers
     # the whole report must be JSON serializable and stay small
     assert len(json_dumps(report_with_tail)) < 100_000
+
+
+async def test_report_holds_no_personal_data(mass: MusicAssistant) -> None:
+    """
+    Test that every part of the report goes without the names of this install.
+
+    :param mass: Full Music Assistant test instance.
+    """
+    name = "Alices Bedroom"
+    mass.config.set(f"{CONF_PLAYERS}/some_player", {"name": name})
+    logging.getLogger(f"music_assistant.{name}").warning("%s left", name)
+    try:
+        raise RuntimeError(f"{name} broke")  # noqa: TRY301 - simulates a failure
+    except RuntimeError:
+        logging.getLogger("music_assistant.test").exception("Lost %s", name)
+    unregister = [
+        mass.diagnostics.register_section("names", lambda: {name: [name]}),
+        mass.diagnostics.register_section("failing", MagicMock(side_effect=ValueError(name))),
+    ]
+    try:
+        report = await mass.diagnostics.get_report(include_log_tail=True)
+    finally:
+        for callback in unregister:
+            callback()
+        mass.config.remove(f"{CONF_PLAYERS}/some_player")
+
+    placeholder = get_placeholder("player", name)
+    assert name not in json_dumps(report)
+    assert f"{placeholder} left" in [record["message"] for record in report["log_tail"]]
+    assert any(f"{placeholder} broke" in entry["traceback"] for entry in report["exceptions"])
+    assert report["sections"]["names"] == {placeholder: [placeholder]}
+    assert report["sections"]["failing"] == {"error": f"ValueError: {placeholder}"}
 
 
 async def _seed_library_track(mass: MusicAssistant) -> None:
@@ -431,7 +569,7 @@ async def test_get_recent_exceptions(mass: MusicAssistant) -> None:
         except error_type:
             logging.getLogger(logger_name).exception(message)
 
-    exceptions = mass.diagnostics.get_recent_exceptions(["music_assistant.Alice"], 5)
+    exceptions = await mass.diagnostics.get_recent_exceptions(["music_assistant.Alice"], 5)
 
     assert [(entry["type"], entry["count"]) for entry in exceptions] == [
         ("KeyError", 1),
@@ -440,7 +578,8 @@ async def test_get_recent_exceptions(mass: MusicAssistant) -> None:
     assert exceptions[0]["message"] == "second"
     assert "john.doe@example.com" not in str(exceptions[1]["message"])
     assert str(exceptions[1]["origin"]).endswith("in test_get_recent_exceptions")
-    assert mass.diagnostics.get_recent_exceptions(["music_assistant.Alice"], 1) == exceptions[:1]
+    latest = await mass.diagnostics.get_recent_exceptions(["music_assistant.Alice"], 1)
+    assert latest == exceptions[:1]
 
 
 async def test_get_report_command_admin_only(mass: MusicAssistant) -> None:
