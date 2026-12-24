@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
 from music_assistant_models.enums import ContentType, PlayerFeature
+from music_assistant_models.translations import TRANSLATION_RESOLVER
 
-import music_assistant
 from music_assistant.constants import CONF_ENTRY_OUTPUT_CHANNELS, CONF_OUTPUT_CHANNELS
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol
@@ -145,9 +144,50 @@ async def test_a_stored_layout_stays_a_choice(
     assert mass_minimal.config.get_protocol_value("community_1", CONF_OUTPUT_CHANNELS) == stored
 
 
-def test_every_choice_has_its_text() -> None:
-    """Each value the setting can offer is named in the strings."""
-    strings = json.loads((Path(music_assistant.__file__).parent / "strings.json").read_text())
-    named = strings["config_entries"]["output_channels"]["options"]
+def _texts(mass: MusicAssistant, entry: ConfigEntry) -> tuple[str, str, dict[str, str]]:
+    """Return the label, the description and the option titles a client gets of an entry."""
+    token = TRANSLATION_RESOLVER.set(partial(mass.translations.get_translation, locale=None))
+    try:
+        shown = entry.to_dict()
+    finally:
+        TRANSLATION_RESOLVER.reset(token)
+    titles = {option["value"]: option["title"] for option in shown["options"]}
+    return shown["label"], shown["description"], titles
 
-    assert list(named) == ["stereo", "5.1", "7.1", "left", "right", "mono"]
+
+async def test_a_stereo_player_reads_nothing_about_5_1_and_7_1(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """The setting of a protocol that lists two channels only has the texts it always had."""
+    await mass_minimal.translations.setup(None)  # type: ignore[arg-type]
+    _, entry = await _entry(mass_minimal, _formats(2))
+
+    assert _texts(mass_minimal, entry) == (
+        "Output channel mode",
+        "You can configure this player to play only the left or right channel, for example "
+        "to create a stereo pair with 2 players.",
+        {
+            "stereo": "Stereo (both channels)",
+            "left": "Left channel only",
+            "right": "Right channel only",
+            "mono": "Mono (both channels)",
+        },
+    )
+
+
+async def test_a_player_that_is_offered_a_layout_reads_what_it_does(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """The setting with 5.1 and 7.1 in it explains them and names every choice."""
+    await mass_minimal.translations.setup(None)  # type: ignore[arg-type]
+    _, stereo_entry = await _entry(mass_minimal, _formats(2))
+    label, description, titles = _texts(mass_minimal, stereo_entry)
+    _, entry = await _entry(mass_minimal, _formats(2, 6, 8))
+
+    wide_label, wide_description, wide_titles = _texts(mass_minimal, entry)
+
+    assert wide_label == label
+    assert wide_description.startswith(description)
+    assert "5.1 or 7.1" in wide_description.removeprefix(description)
+    assert wide_titles == {**titles, "5.1": "5.1 surround", "7.1": "7.1 surround"}
+    assert list(wide_titles) == ["stereo", "5.1", "7.1", "left", "right", "mono"]

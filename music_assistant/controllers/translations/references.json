@@ -1,4 +1,9 @@
 {
+  "common.config_entries.output_channels_multi_channel.label": "common.config_entries.output_channels.label",
+  "common.config_entries.output_channels_multi_channel.options.left": "common.config_entries.output_channels.options.left",
+  "common.config_entries.output_channels_multi_channel.options.mono": "common.config_entries.output_channels.options.mono",
+  "common.config_entries.output_channels_multi_channel.options.right": "common.config_entries.output_channels.options.right",
+  "common.config_entries.output_channels_multi_channel.options.stereo": "common.config_entries.output_channels.options.stereo",
   "core.streams.config_entries.smart_fades_log_level.options.DEBUG": "common.config_entries.log_level.options.DEBUG",
   "core.streams.config_entries.smart_fades_log_level.options.ERROR": "common.config_entries.log_level.options.ERROR",
   "core.streams.config_entries.smart_fades_log_level.options.GLOBAL": "common.config_entries.log_level.options.GLOBAL",

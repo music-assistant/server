@@ -2130,6 +2130,8 @@ def _create_output_channels_config_entry(
         CONF_ENTRY_OUTPUT_CHANNELS,
         options=[stereo, *(ConfigValueOption(layout) for layout in layouts), *single_channel],
         advanced=not offered,
+        # the texts of the setting with these choices in it
+        translation_key="output_channels_multi_channel",
     )
 
 
