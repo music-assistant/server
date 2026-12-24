@@ -687,12 +687,19 @@ PAGE_HTML: Final = """<!doctype html>
 
   // Show the media items of these uris, with a button that opens each one in the app.
   async function showItems(uris, heading) {
-    const response = await fetch("api/items", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ uris }),
-    });
-    const answer = await response.json();
+    let response, answer;
+    try {
+      response = await fetch("api/items", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ uris }),
+      });
+      answer = await response.json();
+    } catch {
+      // not JSON, such as the text of an address that expired in a tab of its own
+      response = { ok: false };
+      answer = { error: "The demo plugin can not be reached, reload the page." };
+    }
     const title = document.createElement("h3");
     title.textContent = response.ok ? heading : answer.error;
     itemsCard.replaceChildren(title);
@@ -723,7 +730,7 @@ PAGE_HTML: Final = """<!doctype html>
       const uris = await ma.pick({ mediaTypes: ["track"], multiple: true });
       if (!uris.length) return;
       const items = await showItems(uris, "You picked");
-      ma.toast(`Picked ${items.length} track(s)`, "success");
+      if (items.length) ma.toast(`Picked ${items.length} track(s)`, "success");
     };
   }
 
