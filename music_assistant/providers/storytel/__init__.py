@@ -522,7 +522,8 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
             consumable_id = str(episode.get("id") or "").strip()
             if not consumable_id:
                 return None
-            async with episode_semaphore:
+            # a refresh of the episode list leaves the cached details of its episodes valid
+            async with episode_semaphore, self.mass.cache.handle_refresh(False):
                 try:
                     return await self.get_podcast_episode(consumable_id, use_cache=True)
                 except (MediaNotFoundError, ProviderUnavailableError, InvalidDataError) as err:

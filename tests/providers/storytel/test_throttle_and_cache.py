@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,9 +12,9 @@ from aiohttp import ClientError
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import Audiobook, Podcast, PodcastEpisode
 
+from music_assistant.controllers.cache.constants import BYPASS_CACHE
 from music_assistant.providers.storytel import Storytel
 from music_assistant.providers.storytel.constants import (
-    API_RATE_LIMIT,
     CACHE_CATEGORY_AUDIOBOOK,
     CACHE_CATEGORY_PODCAST_EPISODE,
     CACHE_EXPIRATION_PODCAST,
@@ -25,7 +25,7 @@ PROVIDER_ID = "storytel--test"
 
 
 class _FakeCache:
-    """In-memory stand-in for the cache controller, with its checksum semantics."""
+    """In-memory stand-in for the cache controller, with its checksum and refresh semantics."""
 
     def __init__(self) -> None:
         self.entries: dict[tuple[str, int, str], tuple[Any, str | None, int]] = {}
@@ -40,7 +40,7 @@ class _FakeCache:
         **_kwargs: Any,
     ) -> Any:
         entry = self.entries.get((provider, category, key))
-        if entry is None or (checksum and entry[1] != checksum):
+        if BYPASS_CACHE.get() or entry is None or (checksum and entry[1] != checksum):
             return default
         return entry[0]
 
@@ -55,6 +55,14 @@ class _FakeCache:
         **_kwargs: Any,
     ) -> None:
         self.entries[(provider, category, key)] = (data, checksum, expiration)
+
+    @asynccontextmanager
+    async def handle_refresh(self, bypass: bool) -> AsyncGenerator[None]:
+        token = BYPASS_CACHE.set(bypass)
+        try:
+            yield
+        finally:
+            BYPASS_CACHE.reset(token)
 
     def expiration(self, category: int, key: str) -> int:
         return self.entries[(PROVIDER_ID, category, key)][2]
@@ -77,18 +85,15 @@ def _helper(session: MagicMock) -> StorytelHelper:
     )
 
 
-async def _requests_sent_in_a_burst(
-    call: Callable[[], Coroutine[Any, Any, Any]], sent: Callable[[], int], burst: int
-) -> int:
-    """Start a burst of concurrent calls and return how many requests went out right away."""
-    tasks = [asyncio.create_task(call()) for _ in range(burst)]
-    try:
-        await asyncio.sleep(0.1)
-        return sent()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+def _record_slots(helper: StorytelHelper, events: list[str]) -> None:
+    """Let the helper's rate limiter note every slot it hands out, without waiting."""
+
+    @asynccontextmanager
+    async def _acquire(*_args: Any, **_kwargs: Any) -> AsyncGenerator[float]:
+        events.append("slot")
+        yield 0.0
+
+    helper.throttler.acquire = _acquire  # type: ignore[method-assign]
 
 
 @pytest.fixture
@@ -107,38 +112,44 @@ def sync_interval(provider: Storytel) -> int:
     return schedule.every * 3600
 
 
-async def test_api_requests_queue_within_the_rate_limit() -> None:
-    """A burst of API calls sends no more requests than the rate limit allows at once."""
+async def test_api_request_takes_a_slot_of_the_rate_limit() -> None:
+    """Every API request waits for a free slot of the rate limit before it is sent."""
+    events: list[str] = []
     response = MagicMock(status=200)
     response.json = AsyncMock(return_value={})
+
+    def _send(*_args: Any, **_kwargs: Any) -> MagicMock:
+        events.append("request")
+        return _response_cm(response)
+
     session = MagicMock()
-    session.request.side_effect = lambda *_args, **_kwargs: _response_cm(response)
+    session.request.side_effect = _send
     helper = _helper(session)
+    _record_slots(helper, events)
 
-    sent = await _requests_sent_in_a_burst(
-        lambda: helper.get_consumable_details("book-1"),
-        lambda: session.request.call_count,
-        burst=4 * API_RATE_LIMIT,
-    )
+    await helper.get_consumable_details("book-1")
+    await helper.get_consumable_details("book-2")
 
-    assert sent == API_RATE_LIMIT
+    assert events == ["slot", "request", "slot", "request"]
 
 
-async def test_stream_info_requests_queue_within_the_rate_limit() -> None:
-    """A burst of stream lookups sends no more stream info requests than the rate limit allows."""
+async def test_stream_info_request_takes_a_slot_of_the_rate_limit() -> None:
+    """The stream info request of a playback start waits for a free slot of the rate limit."""
+    events: list[str] = []
+
+    def _send(*_args: Any, **_kwargs: Any) -> MagicMock:
+        events.append("request")
+        return _response_cm(error=ClientError("down"))
+
     session = MagicMock()
-    session.get.side_effect = lambda *_args, **_kwargs: _response_cm(error=ClientError("down"))
+    session.get.side_effect = _send
     helper = _helper(session)
+    _record_slots(helper, events)
 
-    async def resolve_stream() -> None:
-        with pytest.raises(Exception, match="Failed to fetch stream details"):
-            await helper.get_stream_details("book-1", MediaType.AUDIOBOOK)
+    with pytest.raises(Exception, match="Failed to fetch stream details"):
+        await helper.get_stream_details("book-1", MediaType.AUDIOBOOK)
 
-    sent = await _requests_sent_in_a_burst(
-        resolve_stream, lambda: session.get.call_count, burst=4 * API_RATE_LIMIT
-    )
-
-    assert sent == API_RATE_LIMIT
+    assert events == ["slot", "request"]
 
 
 async def test_audiobook_details_outlive_the_library_sync(
@@ -219,3 +230,41 @@ async def test_cached_episode_list_is_reused_until_the_episode_count_changes(
     podcast.total_episodes = 2
     await list_episodes()
     assert api.get_podcast_episodes.await_count == 2
+
+
+async def test_refreshed_episode_list_keeps_the_cached_episode_details(
+    provider: Storytel, cache: _FakeCache
+) -> None:
+    """A refresh reads the episode list of a podcast again, but not the details of its episodes."""
+    podcast = Podcast(
+        item_id="podcast-1",
+        provider=PROVIDER_ID,
+        name="Podcast",
+        provider_mappings=set(),
+        total_episodes=1,
+    )
+    api = MagicMock()
+    api.languages_query = "en"
+    api.get_podcast_episodes = AsyncMock(return_value=[{"id": "episode-1"}])
+    api.get_consumable_details = AsyncMock(return_value={"type": "detailedPodcastEpisode"})
+    api.parse_media_item = AsyncMock(
+        return_value=PodcastEpisode(
+            item_id="episode-1",
+            provider=PROVIDER_ID,
+            name="Episode",
+            provider_mappings=set(),
+            podcast=podcast,
+            position=1,
+            duration=60,
+        )
+    )
+    provider._api = api
+    provider.get_podcast = AsyncMock(return_value=podcast)  # type: ignore[method-assign]
+    _ = [x async for x in provider.get_podcast_episodes("podcast-1")]
+
+    async with cache.handle_refresh(True):
+        episodes = [x async for x in provider.get_podcast_episodes("podcast-1")]
+
+    assert [episode.item_id for episode in episodes] == ["episode-1"]
+    assert api.get_podcast_episodes.await_count == 2
+    assert api.get_consumable_details.await_count == 1

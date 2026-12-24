@@ -33,7 +33,7 @@ API_HEADER_STORYTEL_MEDIA_ACCEPT = "storytel-media-accept"
 API_HEADER_STORYTEL_MEDIA_FORMATS = "audio/mpeg,audio/mp4;codecs=mp4a.40.2,audio/mp4;codecs=ec-3"
 
 # API RATE LIMIT: requests allowed per period (seconds), shared by all Storytel API calls
-API_RATE_LIMIT = 5
+API_RATE_LIMIT = 10
 API_RATE_PERIOD = 1
 
 # API RESOURCE VERSION
