@@ -759,6 +759,16 @@ player playing 5.1 or 7.1 gets that stream until the leader's next start: no pro
 shared stream lists 5.1 or 7.1, and a protocol that converts per member is not affected. And a
 player whose last member left plays stereo until its next start.
 
+**A protocol that pulls its audio** as raw PCM (`StreamsController.get_stream()`) and converts
+it for each of its players itself picks the channel count of every pull, and says so in
+`PlayerProtocol.pull_channel_count()`: for a source of a given channel count, and without one
+for the most channels it pulls any source in. The core asks it in two places only, where it
+has to know the width of a pull before the pull is made: `queue_item_channel_count()`, so the
+buffer of an item holds what the pull reads, and the width check ahead of a crossfade in a
+stream that is pulled, so two items are mixed only when both are pulled in the same count and
+play gapless otherwise. `stream_channel_count()` and the selection of formats and sample rates
+never ask it: the players of such a protocol keep the formats they have without it.
+
 The buffer, the PCM format of an item, of a flow stream and of a live source, the output
 format and the announcement route all ask it. What a stream sends to its player has one
 layout from its start to its end, whatever its sources and their buffers hold. The sample

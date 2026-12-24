@@ -1225,7 +1225,10 @@ example.
    of width alone asks nothing of the protocol: the stream that plays keeps its layout, and
    the next one it is given has the layout the members give by then. That next one can be the
    restart a change of members brings a player with DSP on a protocol without
-   `MULTI_DEVICE_DSP`.
+   `MULTI_DEVICE_DSP`. A protocol that pulls raw PCM (`StreamsController.get_stream()`) and
+   converts it for each of its players itself overrides `pull_channel_count()` with the channel
+   count it asks for in each pull, so the audio of an item is kept ready in that count and two
+   items are mixed only when both are pulled in the same one.
 9. Leave the power of other players to the controller (see [Power](#power)). Whether another
    player takes part in what a protocol does (a member of its group, the target of a handover) is
    the `available` that player published. A player that is off or starting up at a power control
