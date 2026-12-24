@@ -1,5 +1,6 @@
 """Test the request budget of the ARD Audiothek provider: the rate limit and episode cache."""
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -104,6 +105,38 @@ async def test_graphql_requests_take_a_slot_of_the_rate_limit() -> None:
                 await session.execute(livestream_query)
 
     assert events == ["slot", "request", "slot", "request"]
+
+
+async def test_request_waiting_for_a_slot_is_sent_with_its_own_variables() -> None:
+    """A request that waits for the rate limit is not sent with the variables of a later one."""
+    sent: list[str] = []
+
+    @asynccontextmanager
+    async def _acquire() -> AsyncGenerator[float]:
+        await asyncio.sleep(0)
+        yield 0.0
+
+    async def _send(_transport: Any, request: Any, **_kwargs: Any) -> ExecutionResult:
+        sent.append(request.variable_values["coreId"])
+        return ExecutionResult(data={"permanentLivestreamByCoreId": None})
+
+    config = Mock(instance_id="ard_audiothek--test", enabled=True)
+    config.get_value.side_effect = lambda key, default=None: CONFIG.get(key, default)
+    provider = ARDAudiothek(Mock(), Mock(domain="ard_audiothek"), config, SUPPORTED_FEATURES)
+    provider.get_setup_value = Mock(return_value=None)  # type: ignore[method-assign]
+
+    async def _request(core_id: str) -> None:
+        async with await provider.get_client() as session:
+            livestream_query.variable_values = {"coreId": core_id}
+            await session.execute(livestream_query)
+
+    with (
+        patch(f"{MODULE}.GRAPHQL_THROTTLER.acquire", _acquire),
+        patch.object(AIOHTTPTransport, "execute", _send),
+    ):
+        await asyncio.gather(_request("first"), _request("second"))
+
+    assert sent == ["first", "second"]
 
 
 async def test_unchanged_show_is_served_from_the_cache_with_live_progress(

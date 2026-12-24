@@ -179,6 +179,9 @@ class _ThrottledTransport(AIOHTTPTransport):
         upload_files: bool = False,
     ) -> ExecutionResult:
         """Execute the request once a slot of the rate limit is free."""
+        # the query objects are shared, so a request that runs while this one waits for
+        # a slot sets its own variables on the same object: keep the ones of this request
+        request = GraphQLRequest(request)
         async with GRAPHQL_THROTTLER.acquire():
             return await super().execute(request, extra_args=extra_args, upload_files=upload_files)
 
