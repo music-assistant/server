@@ -121,7 +121,8 @@ async def test_a_source_keeps_its_channels_or_is_folded_without_clipping(
     PCM of one width comes out of FFmpeg in another with every channel where it belongs.
 
     A narrower source keeps its level on its own channels. A wider one is folded at the same
-    level in integers and in floats: 7.1 in a 5.1 stream is 4.65 dB lower on every channel.
+    level in integers and in floats: in a 5.1 stream the six 5.1 channels of 7.1 play 4.65 dB
+    lower and each side joins its back at -7.66 dB.
     """
     output_format = _pcm_format(stream_channels, sample_type)
 

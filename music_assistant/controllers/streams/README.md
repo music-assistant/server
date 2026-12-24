@@ -725,7 +725,11 @@ stream on a player that takes one, and is folded to stereo on every other player
 **Which width a stream gets** is answered in one place, `StreamsAudio.stream_channel_count()`
 (`queue_item_channel_count()` for a queue item). It is more than two only when all of this holds:
 
-- the output channels setting of the protocol that renders the audio asks for 5.1 or 7.1;
+- the output channels setting of the protocol that renders the audio asks for 5.1 or 7.1.
+  For a queue item that is the protocol a play request picks
+  (`PlayerController.get_next_play_protocol()`): the output of the session that plays or is
+  paused, else the one a fresh start selects, so audio prepared ahead of a start has the
+  layout the start plays;
 - the playable formats of that protocol list that channel count for the codec the stream goes
   out in. A layout the codec is not listed in gives stereo, never the next smaller layout;
 - the protocol plays on its own: a group, a protocol that syncs players itself and a player
@@ -742,7 +746,7 @@ layout. Every item of the stream plays in the layout, so a mixed queue never cha
 | Stereo | On front left and right | The same |
 | Four channels (quad) | Its own channels, centre and LFE silent | The same, sides silent too |
 | 5.1 | As it is | Its own channels, sides silent |
-| 7.1 | Folded: the sides join the backs and every channel plays 4.65 dB lower, so the sum can not clip | As it is |
+| 7.1 | Folded: its six 5.1 channels play 4.65 dB lower and each side joins its back at -7.66 dB, so the sum can not clip | As it is |
 
 **The buffer** holds the channels of its source: one and two channels as they are, whatever the
 stream, and a wider source in stereo for a stereo stream, in 5.1 up to six channels and in 7.1
@@ -761,11 +765,13 @@ than two channels that is read from a process as it comes is cut in whole frames
 (`iter_whole_pcm_frames()`), as a pipe read can end inside a frame of six or eight channels. An
 announcement and the audio overlay play on the front pair.
 
-**Analysis** always gets stereo. A buffer of more than two channels is folded per chunk in the
-analysis executor (`fold_pcm_to_stereo()`, the same mix as FFmpeg's fold), once for the
-providers of a session that read close together. A buffer that holds its source in another
-layout (a 7.1 source in a 5.1 buffer, four channels in a 5.1 buffer) is not analysed: its stereo
-mix is not the one a stereo play of the item measures.
+**Analysis** never gets more than two channels: a mono buffer is read as it is, and a buffer
+of more than two channels is folded to stereo per chunk in the analysis executor
+(`fold_pcm_to_stereo()`, the same mix as FFmpeg's fold), once for the providers of a session
+that read close together. A buffer that holds its source in another channel count (a 7.1
+source in a 5.1 buffer, four channels in a 5.1 buffer) is not analysed: its stereo mix is not
+the one a stereo play of the item measures. Only the count is compared, so six channels in
+another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
 
 **DSP** on a stream of more than two channels: the filters that take any channel count
 (equalizer bands, tone controls, gain, compressor, limiter) run on every channel. The preamp
