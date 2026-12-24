@@ -804,6 +804,31 @@ async def test_discover_tells_why_a_provider_can_not_be_used(
     assert err.value.reason is reason
 
 
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        "https://idp.example:port/",
+        "http://idp.example/",
+        "https://idp.example/?tenant=home",
+        "https://user@idp.example/",
+        "idp.example",
+        "",
+    ],
+)
+async def test_discover_asks_nothing_of_an_issuer_it_can_not_use(
+    idp: IdentityProvider, issuer: str
+) -> None:
+    """
+    An issuer the client would refuse is turned down before anything is requested.
+
+    :param issuer: The issuer as entered.
+    """
+    with pytest.raises(OIDCError) as err:
+        await discover(idp.session, issuer)
+    assert err.value.reason is OIDCErrorReason.INVALID_URL
+    assert idp.discovery_requests == 0
+
+
 async def test_discover_needs_a_provider_with_readable_keys(idp: IdentityProvider) -> None:
     """No provider, no document and no key set each have a reason of their own."""
     with pytest.raises(OIDCError) as err:
