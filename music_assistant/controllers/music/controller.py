@@ -27,6 +27,7 @@ from music_assistant_models.enums import (
     ProviderType,
     SortDirection,
     SortField,
+    TaskScheduleType,
     TaskStatus,
 )
 from music_assistant_models.errors import (
@@ -68,7 +69,9 @@ from music_assistant_models.player import PlayerSource
 from music_assistant_models.playlog_update import PlaylogUpdate
 
 from music_assistant.constants import (
+    CONF_CORE,
     CONF_ENTRY_LIBRARY_SYNC_BACK,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_PROVIDERS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
@@ -146,6 +149,7 @@ from music_assistant.controllers.music.recommendations.controller import (
     RecommendationsController,
 )
 from music_assistant.controllers.music.sorting import LISTING_SORT_OPTIONS
+from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.controllers.tasks.context import (
     report_current_task_failure,
     update_current_task_progress,
@@ -2968,6 +2972,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         ):
             return
         await self.unschedule_provider_sync(provider.instance_id, clear_persisted_state=False)
+        # TODO: remove after 2.13 release
+        self._migrate_library_sync_schedule(provider)
         for media_type in MediaType:
             if not self.library_supported(provider, media_type):
                 continue
@@ -4328,6 +4334,42 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             metadata=self._get_sync_task_metadata(provider, media_type),
             allow_retry=True,
         )
+
+    def _migrate_library_sync_schedule(self, provider: MusicProvider) -> None:
+        """
+        Move the stored sync schedules of a marked streaming provider from 12 hours to 24.
+
+        Acts once on the marker the config migration set on existing provider instances, so a
+        12 hour schedule the user picks afterwards is kept. Call it before the provider's sync
+        tasks are registered, so they start from the moved schedule.
+
+        :param provider: The loaded music provider whose sync tasks are about to be scheduled.
+        """
+        pending_key = (
+            f"{CONF_PROVIDERS}/{provider.instance_id}/values/{CONF_LIBRARY_SYNC_SCHEDULE_PENDING}"
+        )
+        if not self.mass.config.get(pending_key):
+            return
+        tasks_domain = self.mass.tasks.domain
+        states_key = f"{CONF_CORE}/{tasks_domain}/{TASK_STATE_CONFIG_KEY}"
+        task_states = deepcopy(self.mass.config.get(states_key))
+        if provider.is_streaming_provider and isinstance(task_states, dict):
+            moved = 0
+            # stored states cover every media type, also one whose sync is switched off
+            for media_type in MediaType:
+                state = task_states.get(self._get_sync_task_id(provider, media_type))
+                schedule = state.get("schedule") if isinstance(state, dict) else None
+                if (
+                    isinstance(schedule, dict)
+                    and schedule.get("type") == TaskScheduleType.HOURLY.value
+                    and schedule.get("every") == 12
+                ):
+                    schedule["every"] = 24
+                    moved += 1
+            if moved:
+                self.mass.config.ensure_core_config_base(tasks_domain)
+                self.mass.config.set(states_key, task_states)
+        self.mass.config.remove(pending_key)
 
     async def _get_user_for_provider(
         self, provider_mappings_or_instance_id: Iterable[ProviderMapping] | str
