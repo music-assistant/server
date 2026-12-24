@@ -878,6 +878,33 @@ another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
   crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
   restarts playback.
 
+**Bass management** (`CONF_BASS_MANAGEMENT`, off by default, stored and looked up like the output
+channels) plays the bass of the main speakers of a 5.1 or 7.1 stream on its LFE channel, for a
+player whose amplifier does not do that itself. The output plan (`get_player_output_plan()`)
+builds it for every stream of that width, so a stereo item that plays on the front pair has its
+bass on the LFE too. On a stereo stream the stored setting does nothing. In the order of the plan:
+
+- `bass_to_lfe_filter()` adds the main speakers below the crossover frequency
+  (`CONF_CROSSOVER_FREQUENCY`, 80 Hz by default) to the LFE, each 10 dB lower
+  (`BASS_MANAGEMENT_GAIN`), as a subwoofer plays the LFE 10 dB louder than a main speaker plays
+  its channel. The LFE keeps its own audio. The bass comes from a branch that is added back to
+  the stream, which keeps every main speaker bit for bit and the stream at its length.
+- Two high-pass sections of 12 dB per octave at that frequency take the bass off the main
+  speakers. With the two sections of the low-pass in the fragment they make a Linkwitz-Riley
+  crossover, so a speaker and the LFE add up to the source. The fragment comes first, as it
+  reads the main speakers with their bass.
+- The DSP filters of the player follow, so a filter, a trim or a distance of a speaker works on
+  what that speaker plays, the bass it got included.
+- `lfe_limiter_filter()` is the last filter of the plan. The bass of every main speaker together
+  takes the LFE over full scale, measured up to +5.3 dBFS in 5.1 and +7.5 dBFS in 7.1 with a
+  40 Hz tone at full scale on every channel. The limiter holds the LFE at full scale and never
+  turns another channel down. The Safety Limiter of the user's DSP sits ahead of it and has one
+  gain for all channels, so it turns every speaker down when the louder LFE passes its ceiling.
+
+Bass management is no filter of the user and is not listed with those, but its plan reports
+`alters_audio`, so the output is never reported bit perfect. A change of the setting or of its
+frequency restarts a stream that plays.
+
 ## Changing the DSP while a stream plays
 
 A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead

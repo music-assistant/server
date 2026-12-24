@@ -50,6 +50,9 @@ STREAM_SPEAKERS: Final[dict[int, tuple[str, ...]]] = {
 _FFMPEG_CHANNEL_NAMES: Final[dict[int, dict[str, str]]] = {6: {"SL": "BL", "SR": "BR"}}
 # turns the distance of a speaker into the time its sound takes to the listener
 SPEED_OF_SOUND_M_S: Final = 343.0
+# A subwoofer plays the LFE channel 10 dB louder than a main speaker plays its channel, so the
+# bass of a main speaker goes to the LFE channel 10 dB lower.
+BASS_MANAGEMENT_GAIN: Final = 0.316
 
 COOKBOOK_BAND_TYPES: Final = (
     ParametricEQBandType.PEAK,
@@ -601,6 +604,58 @@ def speaker_delays(dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat)
         for name, distance in distances.items()
     }
     return {name: samples for name, samples in delays.items() if samples}
+
+
+def bass_to_lfe_filter(input_format: AudioFormat, frequency: float) -> ComplexFilter:
+    """
+    Return the fragment that adds the bass of the main speakers of a stream to its LFE channel.
+
+    The LFE channel keeps its own audio and gets the sum of the other channels below the
+    crossover frequency on top, each of them 10 dB lower. Every other channel passes as it
+    is and the stream keeps its length. The LFE channel can pass full scale behind it
+    (see `lfe_limiter_filter`).
+
+    :param input_format: Format of the 5.1 or 7.1 stream it runs on.
+    :param frequency: The crossover frequency in Hz.
+    """
+    channels = input_format.channels
+    bass = "+".join(
+        f"{BASS_MANAGEMENT_GAIN}*{_ffmpeg_channel(name, channels)}"
+        for name in _stream_speakers(channels)
+        if name != "LFE"
+    )
+    # two 12 dB/oct Butterworth sections make the Linkwitz-Riley low-pass, which sums flat with
+    # the same two sections as the high-pass of the main speakers
+    w_0 = 2 * math.pi * frequency / input_format.sample_rate
+    q = 1 / (2 * math.cos(math.pi / 4))
+    low_pass = _pass_biquad_params(high_pass=False, w_0=w_0, alpha=math.sin(w_0) / (2 * q))
+    # the bass is added from a branch of its own, so every main speaker passes bit for bit.
+    # amix takes its length from the main path
+    return ComplexFilter(
+        body=";".join(
+            (
+                "[{in}]asplit=2[{out}main][{out}mains]",
+                f"[{{out}}mains]pan=mono|c0={bass},{low_pass},{low_pass},"
+                f"pan={MULTI_CHANNEL_LAYOUTS[channels]}|LFE=c0[{{out}}bass]",
+                "[{out}main][{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]",
+            )
+        )
+    )
+
+
+def lfe_limiter_filter(input_format: AudioFormat) -> ComplexFilter:
+    """
+    Return the fragment that holds the LFE channel of a stream at full scale.
+
+    Only the LFE channel is turned down, and only while it would pass full scale. Every
+    other channel passes as it is.
+
+    :param input_format: Format of the 5.1 or 7.1 stream it runs on.
+    """
+    (limiter,) = filter_to_ffmpeg_params(
+        SafetyLimiterFilter(enabled=True, ceiling=0), input_format, ir_dir="", irs={}
+    )
+    return _speaker_branches(input_format.channels, {"LFE": f"[{{out}}LFE]{limiter}[{{out}}LFEf]"})
 
 
 def get_resampler_filter() -> str:

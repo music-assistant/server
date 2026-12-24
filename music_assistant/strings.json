@@ -217,12 +217,20 @@
     },
     "stereo_sources": {
       "label": "Stereo sources",
-      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Front speakers only plays it on the front left and right speakers. All speakers also plays the left channel on every left speaker and the right channel on every right speaker. Surround spreads it over the speakers, which can sound a little quieter or louder than the original. The subwoofer (LFE) channel stays silent with stereo music, and music recorded in surround always plays as it is.",
+      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Front speakers only plays it on the front left and right speakers. All speakers also plays the left channel on every left speaker and the right channel on every right speaker. Surround spreads it over the speakers, which can sound a little quieter or louder than the original. The subwoofer (LFE) channel stays silent with stereo music unless \"Bass management\" is on, and music recorded in surround always plays as it is.",
       "options": {
         "front_speakers": "Front speakers only",
         "all_speakers": "All speakers",
         "upmix": "Surround"
       }
+    },
+    "bass_management": {
+      "label": "Bass management",
+      "description": "Plays the bass of every speaker on the subwoofer while the output channel mode is 5.1 or 7.1, for a player with small speakers. The sound below the crossover frequency then comes from the subwoofer (LFE) channel instead of from the other speakers, also with stereo music. Leave this off when the amplifier or receiver already does this itself. The subwoofer channel gets louder with it, so very loud bass is turned down a little to keep it from distorting."
+    },
+    "bass_management_frequency": {
+      "label": "Crossover frequency",
+      "description": "Sound below this frequency plays on the subwoofer, sound above it on the other speakers. 80 Hz suits most speakers, pick a higher value for very small ones."
     },
     "playback_quality": {
       "label": "Playback quality",

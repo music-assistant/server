@@ -200,10 +200,14 @@ CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
 CONF_SUBWOOFER_OWN_CROSSOVER: Final[str] = "subwoofer_own_crossover"
 CONF_HIGH_PASS_MAIN_SPEAKERS: Final[str] = "high_pass_main_speakers"  # noqa: S105 - config key
+# the crossover frequencies (Hz) a player offers
+CROSSOVER_FREQUENCIES: Final = range(40, 201, 10)
 DEFAULT_CROSSOVER_FREQUENCY: Final[int] = 80
 DEFAULT_SUBWOOFER_LEVEL: Final[int] = 0
 DEFAULT_SUBWOOFER_OWN_CROSSOVER: Final[bool] = False
 DEFAULT_HIGH_PASS_MAIN_SPEAKERS: Final[bool] = True
+# Whether a 5.1 or 7.1 player plays the bass of its main speakers on its LFE channel.
+CONF_BASS_MANAGEMENT: Final[str] = "bass_management"
 CONF_PLAYBACK_METHOD: Final[str] = "playback_method"
 CONF_LOG_LEVEL: Final[str] = "log_level"
 CONF_HIDE_GROUP_CHILDS: Final[str] = "hide_group_childs"
@@ -616,6 +620,31 @@ CONF_ENTRY_STEREO_SOURCES = ConfigEntry(
     depends_on=CONF_OUTPUT_CHANNELS,
     depends_on_value_not="stereo",
     requires_reload=True,
+)
+
+CONF_ENTRY_BASS_MANAGEMENT = ConfigEntry(
+    key=CONF_BASS_MANAGEMENT,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    category="protocol_generic",
+    # one value only can be named: left, right and mono enable it too, where it does nothing
+    depends_on=CONF_OUTPUT_CHANNELS,
+    depends_on_value_not="stereo",
+    requires_reload=True,
+)
+
+CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY = ConfigEntry(
+    key=CONF_CROSSOVER_FREQUENCY,
+    type=ConfigEntryType.INTEGER,
+    options=[
+        ConfigValueOption(frequency, title=f"{frequency} Hz") for frequency in CROSSOVER_FREQUENCIES
+    ],
+    default_value=DEFAULT_CROSSOVER_FREQUENCY,
+    category="protocol_generic",
+    depends_on=CONF_BASS_MANAGEMENT,
+    requires_reload=True,
+    # a provider has texts of its own under this key, for its multi-channel players
+    translation_key="bass_management_frequency",
 )
 
 CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(
