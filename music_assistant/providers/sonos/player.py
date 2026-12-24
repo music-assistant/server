@@ -3578,6 +3578,10 @@ class SonosPlayer(PlayerProtocol):
                             await self._stop_moved_copy(new_coordinator, queue_id)
                 else:
                     queues.move_playing_queue(queue_id, target_queue_id)
+                    # that speaker renders the queue itself now, as after a play on its
+                    # player, and this one plays nothing anymore
+                    target.set_active_output_protocol(OUTPUT_PROTOCOL_NATIVE)
+                    self.mass.players.schedule_active_output_protocol_clear(player)
                     self.logger.info(
                         "The speakers moved the group of %s to %s outside Music Assistant, "
                         "its queue plays on there",

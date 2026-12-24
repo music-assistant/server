@@ -31,7 +31,7 @@ from music_assistant_models.player import DeviceInfo, PlayerMedia
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.constants import ATTR_GROUP_MEMBERS
+from music_assistant.constants import ATTR_GROUP_MEMBERS, OUTPUT_PROTOCOL_NATIVE
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.state_updates import (
@@ -1240,12 +1240,19 @@ async def test_an_own_queue_moves_only_to_a_member_that_reports_the_role_in_time
     await asyncio.gather(*home.tasks)
 
     assert home.bathroom.client.player.is_coordinator is moves
+    bathroom_player = cast("MagicMock", home.bathroom.player)
+    clear_output = home.mass.players.schedule_active_output_protocol_clear
     if moves:
         home.queues.move_playing_queue.assert_called_once_with(KITCHEN_QUEUE, f"pl_{BATHROOM}")
+        # Bathroom renders the queue itself now, and Kitchen plays nothing anymore
+        bathroom_player.set_active_output_protocol.assert_called_once_with(OUTPUT_PROTOCOL_NATIVE)
+        clear_output.assert_called_once_with(home.kitchen.player)
     else:
         # the speakers play on from what Bathroom was handed, while the queue reads idle here
         home.queues.move_playing_queue.assert_not_called()
         assert home.mass.player_queues.queue_id_for(f"pl_{KITCHEN}") == KITCHEN_QUEUE
+        bathroom_player.set_active_output_protocol.assert_not_called()
+        clear_output.assert_not_called()
     home.queues.transfer_queue.assert_not_awaited()
     assert home.queues.changing == set()
     assert home.serving(home.queue_path) is home.bathroom
