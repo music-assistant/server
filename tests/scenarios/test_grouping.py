@@ -779,6 +779,32 @@ async def test_a_playing_leader_that_leaves_steps_out_of_its_session_which_plays
     assert _state(scenario, kitchen_id).group_members == []
 
 
+@pytest.mark.parametrize("layout", ["5.1", "7.1"])
+async def test_a_member_set_to_5_1_or_7_1_takes_the_playing_session_over(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """
+    A member whose output channels ask for 5.1 or 7.1 leads the session on as one set to stereo.
+
+    The stream of a session is stereo, which is what both speakers play of it, so it needs no
+    new start for Office. A member set to one channel does get one (see _office_plays_left).
+
+    :param layout: The output channels of Office.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    scenario.mass.config.set_protocol_value("sonos_office", CONF_OUTPUT_CHANNELS, layout)
+    session_id = scenario.mass.player_queues.queue_data(
+        scenario.mass.player_queues.queue_id_for(kitchen_id)
+    ).session_id
+
+    await _leader_leaves(scenario, kitchen_id, "ungroup")
+
+    assert scenario.timeline == [("sonos_kitchen", ("set_members", None, ["sonos_kitchen"]))]
+    queues = scenario.mass.player_queues
+    assert queues.queue_data(queues.queue_id_for(office_id)).session_id == session_id
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+
+
 def _record_sent_updates(scenario: Scenario, names: dict[str, str]) -> list[tuple[object, ...]]:
     """
     Record each player and queue update from now on, by value, as a client gets it.

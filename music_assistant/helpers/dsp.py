@@ -26,7 +26,11 @@ from music_assistant_models.dsp import (
 )
 from music_assistant_models.helpers import get_global_cache_value
 
-from music_assistant.constants import CACHE_ATTR_LIBSOXR_PRESENT, DSP_IR_ID_RE
+from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
+    DSP_IR_ID_RE,
+    MULTI_CHANNEL_LAYOUTS,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.enums import ChannelLayout
@@ -34,6 +38,8 @@ if TYPE_CHECKING:
 
 # a true stereo impulse response holds the paths L to L, R to R, R to L and L to R
 TRUE_STEREO_IR_CHANNELS: Final = 4
+# the channels of a 5.1 and of a 7.1 stream that follow the front pair, in their order
+_WIDE_CHANNELS: Final = ("FC", "LFE", "BL", "BR", "SL", "SR")
 
 COOKBOOK_BAND_TYPES: Final = (
     ParametricEQBandType.PEAK,
@@ -172,11 +178,15 @@ def room_correction_params(
 
     The stage keeps the timing and the length of the stream: the delay of the taps is taken
     out at the start, and as much silence is fed at the end to play out the last sound.
+    A stream the correction can not play on gets no parameters: one of more than two
+    channels, and one that is not stereo for a correction with taps per channel.
 
     :param stage: The room correction to play.
     :param input_format: Input audio format (sample rate/channels).
     """
-    if stage.channels > 1 and input_format.channels != 2:
+    # the taps are made for one or two speakers: afir leaves a wider stream with as many
+    # channels as the taps have
+    if input_format.channels > 2 or (stage.channels > 1 and input_format.channels != 2):
         return []
     true_stereo = stage.channels == TRUE_STEREO_IR_CHANNELS
     rate = stage.sample_rate
@@ -356,8 +366,15 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 else:
                     channel_config.append(f"{channel_id}={channel_id}")
 
-            # Could potentially also be expanded for more than 2 channels
-            filter_params.append("pan=stereo|" + "|".join(channel_config))
+            layout = "stereo"
+            if wide_layout := MULTI_CHANNEL_LAYOUTS.get(input_format.channels):
+                # a stereo pan would drop the other channels of a 5.1 or 7.1 stream,
+                # so the pan keeps the layout and passes each of them on as it is
+                layout = wide_layout
+                channel_config += [
+                    f"{name}={name}" for name in _WIDE_CHANNELS[: input_format.channels - 2]
+                ]
+            filter_params.append(f"pan={layout}|" + "|".join(channel_config))
         for b in dsp_filter.bands:
             if not b.enabled:
                 continue
@@ -477,7 +494,12 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
             )
 
     # the id rule also rejects the empty "no impulse response selected" value
-    if isinstance(dsp_filter, ConvolutionFilter) and DSP_IR_ID_RE.match(dsp_filter.ir_id):
+    if (
+        isinstance(dsp_filter, ConvolutionFilter)
+        # afir with a stereo impulse response drops every channel past the front pair
+        and input_format.channels <= 2
+        and DSP_IR_ID_RE.match(dsp_filter.ir_id)
+    ):
         ir_rate = irs.get(dsp_filter.ir_id, {}).get("sample_rate", 0)
         # resampling the IR changes the norm irnorm divides by, so the stream is convolved at
         # the IR's own rate

@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
@@ -21,6 +21,7 @@ from music_assistant_models.helpers import set_global_cache_values
 from music_assistant.constants import (
     CACHE_ATTR_LIBSOXR_PRESENT,
     MASS_USER_AGENT,
+    MULTI_CHANNEL_LAYOUTS,
     VERBOSE_LOG_LEVEL,
 )
 
@@ -564,7 +565,8 @@ async def get_ffmpeg_stream(
     :param output_format: The format to output the audio in.
     :param filter_params: The ffmpeg filters to apply to the audio.
     :param chunk_size: Read the output in chunks of exactly this many bytes (the last one may
-        be shorter); when omitted, as ffmpeg delivers it.
+        be shorter); when omitted, as ffmpeg delivers it, PCM of more than two channels in
+        whole frames.
     :param extra_input_args: Extra ffmpeg arguments for the input.
     :param extra_output_args: Extra ffmpeg arguments for the output.
     :param pass_fds: Descriptors ffmpeg needs to open its input(s).
@@ -576,8 +578,9 @@ async def get_ffmpeg_stream(
     wave_header = b""
     if output_format.content_type == ContentType.WAV:
         # ffmpeg writes a WAVE_FORMAT_EXTENSIBLE header above 16 bit or 48 kHz, which not
-        # every player accepts (a Sonos reports a corrupt file), so the plain header is
-        # written here and ffmpeg only delivers the samples that follow it
+        # every player accepts (a Sonos reports a corrupt file), so the header is written
+        # here (the plain one up to two channels) and ffmpeg only delivers the samples
+        # that follow it
         from .audio import create_streaming_wave_header  # noqa: PLC0415
 
         wave_header = create_streaming_wave_header(output_format)
@@ -595,7 +598,15 @@ async def get_ffmpeg_stream(
         verify_ssl=verify_ssl,
     ) as ffmpeg_proc:
         # read final chunks from stdout
-        iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
+        iterator: AsyncIterator[bytes]
+        if chunk_size:
+            iterator = ffmpeg_proc.iter_chunked(chunk_size)
+        elif output_format.content_type.is_pcm():
+            from .audio import iter_whole_pcm_frames  # noqa: PLC0415
+
+            iterator = iter_whole_pcm_frames(ffmpeg_proc.iter_any(), output_format)
+        else:
+            iterator = ffmpeg_proc.iter_any()
         async for chunk in iterator:
             if wave_header:
                 # sent with the first audio, so a stream without audio stays empty
@@ -632,15 +643,17 @@ async def get_ffmpeg_overlay_stream(
 
     The overlay is looped for the full duration of the main stream and the mixed
     output has the exact same PCM format and duration as the main input. For a stereo
-    output, a mono overlay mixes in at the same level as an equivalent stereo one. If
-    the overlay input fails mid-stream, the main audio continues unaffected.
+    output, a mono overlay mixes in at the same level as an equivalent stereo one. In a
+    5.1 or 7.1 output the overlay plays on the front pair. If the overlay input fails
+    mid-stream, the main audio continues unaffected.
 
     :param audio_input: The main audio stream (raw PCM in ``pcm_format``).
     :param overlay_input: File path or URL of the overlay audio.
     :param overlay_volume: Overlay loudness relative to the main audio in
         percent (100 = equally loud, max 200).
     :param pcm_format: PCM format of both the main input and the mixed output.
-    :param chunk_size: Optional exact chunk size for the yielded audio.
+    :param chunk_size: Optional exact chunk size for the yielded audio; when omitted, as
+        ffmpeg delivers it, more than two channels in whole frames.
     :param pass_fds: Descriptors ffmpeg needs to open the overlay input.
     :param verify_ssl: Whether the certificate of an https overlay must be verified.
     """
@@ -654,7 +667,13 @@ async def get_ffmpeg_overlay_stream(
         collect_log_history=True,
         pass_fds=pass_fds,
     ) as ffmpeg_proc:
-        iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
+        iterator: AsyncIterator[bytes]
+        if chunk_size:
+            iterator = ffmpeg_proc.iter_chunked(chunk_size)
+        else:
+            from .audio import iter_whole_pcm_frames  # noqa: PLC0415
+
+            iterator = iter_whole_pcm_frames(ffmpeg_proc.iter_any(), pcm_format)
         async for chunk in iterator:
             yield chunk
         # reap the process before trusting returncode: a stream aborted mid-decode (e.g.
@@ -1012,10 +1031,17 @@ def _get_channel_conform_filter(input_channels: int, output_channels: int) -> st
         # scales that mix to stay clip-safe only for an integer output, so
         # rematrix_maxval=1 asks for it and every output format gets the same level.
         return "aresample=ochl=stereo:rematrix_maxval=1"
+    layout = MULTI_CHANNEL_LAYOUTS.get(output_channels)
+    # into a 5.1 or 7.1 output a narrower source keeps its own channels (stereo is the
+    # front pair) and a wider one is folded, at the clip-safe level of the fold above
+    to_layout = f"aresample=ochl={layout}:rematrix_maxval=1" if layout else None
     if input_channels == 1 and output_channels > 1:
         # duplicate rather than leaving the widening to ffmpeg, whose rematrix
         # spreads the source at 1/sqrt(2) per channel and so costs 3 dB
-        return "pan=stereo|c0=c0|c1=c0"
+        duplicate = "pan=stereo|c0=c0|c1=c0"
+        return f"{duplicate},{to_layout}" if to_layout else duplicate
+    if input_channels != output_channels:
+        return to_layout
     return None
 
 
@@ -1027,9 +1053,9 @@ def _get_overlay_volume_filter(overlay_volume: int, output_channels: int) -> str
     :param output_channels: Channel count of the mixed output.
     """
     gain = overlay_volume / 100
-    if output_channels != 2:
-        # a mono source widened to more than two channels is routed to the centre at full
-        # level, so only a stereo output loses any. No overlay call site is non-stereo today.
+    if output_channels != 2 and output_channels not in MULTI_CHANNEL_LAYOUTS:
+        # only an overlay that is conformed to stereo, on its way to a 5.1 or 7.1 output
+        # too, loses level when a mono source is widened
         return f"volume={gain}"
     # nb_channels is evaluated where this filter sits, ahead of any layout conversion, so it
     # still reports the source's own count: only a mono source is scaled up, leaving a stereo
@@ -1065,6 +1091,9 @@ def _build_overlay_mixer(
     # an unnameable count is left to FFmpeg's own negotiation
     layout = _get_channel_layout_name(pcm_format.channels)
     conform_filter = f",aformat=channel_layouts={layout}" if layout else ""
+    if wide_layout := MULTI_CHANNEL_LAYOUTS.get(pcm_format.channels):
+        # by way of stereo, so the overlay plays on the front pair, a mono one too
+        conform_filter = f",aformat=channel_layouts=stereo,aformat=channel_layouts={wide_layout}"
     return ComplexFilter(
         # the main audio is amix's first input, so duration=first follows its length;
         # normalize=0 keeps the original levels (no averaging)

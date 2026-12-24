@@ -23,6 +23,7 @@ from music_assistant.controllers.streams.announcements import (
     AnnouncementRender,
     AnnouncementRenderer,
 )
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.controller import StreamsController
 from tests.controllers.streams.route_rig import Download
 
@@ -417,6 +418,7 @@ def _announcement_controller(fixed_content_length: bool) -> tuple[StreamsControl
     """Build a controller serving one pending announcement for player 'player1'."""
     controller = StreamsController.__new__(StreamsController)
     controller.mass = mass = MagicMock()
+    controller.audio = StreamsAudio(mass)
     controller.logger = logging.getLogger("test.streams.announcement")
     controller.announcement_renderer = AnnouncementRenderer()
     controller.announcement_renderer._by_player = {"player1": _announce_data(None)}

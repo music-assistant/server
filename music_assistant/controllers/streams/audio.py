@@ -91,6 +91,7 @@ from music_assistant.constants import (
     INTERNAL_PCM_FORMAT,
     MASS_LOGGER_NAME,
     MIN_CROSSFADE_DURATION,
+    MULTI_CHANNEL_LAYOUTS,
     STREAM_STALL_TIMEOUT,
     STREAM_START_TIMEOUT,
     VERBOSE_LOG_LEVEL,
@@ -184,6 +185,7 @@ from music_assistant.helpers.audio import (
     resample_pcm_audio,
     resolve_output_player_ids,
     store_measured_duration,
+    two_channel_output_mode,
 )
 from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import (
@@ -356,14 +358,33 @@ def _snap_supported_rate_up(target: int, supported_sample_rates: list[int]) -> i
     return max(same_family) if same_family else max(supported_sample_rates)
 
 
-def _item_sample_rate(player: PlayerProtocol, streamdetails: StreamDetails) -> int:
+def _stream_sample_rates(player: PlayerProtocol, codec: ContentType, channels: int) -> list[int]:
+    """
+    Return the sample rates the PCM of a stream can be read in for a player.
+
+    :param player: The player the stream is for.
+    :param codec: The codec the stream goes out in.
+    :param channels: The channel count of the stream (see `stream_channel_count`).
+    """
+    if channels > 2:
+        # only the formats that list this many channels in the codec carry the stream
+        return [sr for sr, _ in player.get_supported_sample_rates(codec, channels)]
+    # those of the formats that list two channels
+    return [sr for sr, _ in player.get_supported_sample_rates()]
+
+
+def _item_sample_rate(
+    player: PlayerProtocol, streamdetails: StreamDetails, codec: ContentType, channels: int
+) -> int:
     """
     Return the sample rate a single queue item is read in for a player.
 
     :param player: The player the item is streamed to.
     :param streamdetails: The stream details of the item.
+    :param codec: The codec the item goes out in.
+    :param channels: The channel count of its stream (see `stream_channel_count`).
     """
-    supported_sample_rates = [sr for sr, _ in player.get_supported_sample_rates()]
+    supported_sample_rates = _stream_sample_rates(player, codec, channels)
     # snap-down: pick the highest supported rate <= source. when the source rate
     # is below every supported rate (e.g. 22 kHz content on a 44.1k-only player),
     # fall back to the lowest supported rate instead of a hardcoded 48 kHz that
@@ -1837,6 +1858,56 @@ class StreamsAudio:
             source_id = player.underlying_protocol_id or player.protocol_id
         return self.mass.config.get_protocol_value(source_id, CONF_OUTPUT_CHANNELS, fallback)
 
+    def stream_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
+        """
+        Return the channel count of the stream a player gets in a codec: 2, 6 (5.1) or 8 (7.1).
+
+        More than two only for a player that plays on its own, whose output channels setting
+        asks for that layout and whose playable formats list it for the codec. Every item of
+        such a stream plays in that layout.
+
+        :param player: The protocol that renders the stream.
+        :param codec: The codec the stream goes out in.
+        """
+        output_channels = self.get_output_channels(player, player.protocol_id)
+        channels = next(
+            (count for count, layout in MULTI_CHANNEL_LAYOUTS.items() if layout == output_channels),
+            2,
+        )
+        if channels == 2 or not any(
+            playable.codec == codec and channels in playable.channels
+            for playable in player.playable_formats
+        ):
+            return 2
+        # one stream for several players stays stereo, and so does that of a protocol that
+        # syncs players itself: a member that joins it takes the stream that plays
+        if (
+            player.type == PlayerType.GROUP
+            or PlayerFeature.SET_MEMBERS in player.supported_features
+        ):
+            return 2
+        if (device := player.player) is not None and (device.active_group or device.synced_to):
+            return 2
+        return channels
+
+    def queue_item_channel_count(self, queue_item: QueueItem) -> int:
+        """
+        Return the channel count of the stream a queue item plays in (see `stream_channel_count`).
+
+        :param queue_item: The queue item, which plays on the player of its queue.
+        """
+        player = self.mass.players.get_player(
+            self.mass.player_queues.player_id_for(queue_item.queue_id)
+        )
+        # the output a play request picks, so that audio prepared ahead of a start is in the
+        # layout the start plays
+        protocol = self.mass.players.get_next_play_protocol(player) if player is not None else None
+        if protocol is None:
+            return 2
+        return self.stream_channel_count(
+            protocol, self.mass.streams.queue_item_codec(protocol, queue_item)
+        )
+
     def item_output_format(
         self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
     ) -> AudioFormat:
@@ -1852,7 +1923,12 @@ class StreamsAudio:
         return self._output_format(
             output_codec.value,
             player,
-            _item_sample_rate(player, streamdetails),
+            _item_sample_rate(
+                player,
+                streamdetails,
+                output_codec,
+                self.stream_channel_count(player, output_codec),
+            ),
             # the depth an item is processed in is never below that of its source
             INTERNAL_PCM_FORMAT.bit_depth,
             streamdetails.media_type,
@@ -1866,6 +1942,7 @@ class StreamsAudio:
         crossfade_enabled: bool,
         overlay_active: bool = False,
         dsp_stage: bool = False,
+        output_codec: ContentType | None = None,
     ) -> AudioFormat:
         """
         Select the internal PCM format for streaming a single queue item.
@@ -1874,7 +1951,9 @@ class StreamsAudio:
         rate the player supports that is <= the source rate, so the source is never
         upsampled. The bit depth follows the source unless audio processing
         (crossfade, the audio overlay, volume normalization, DSP) is active — those need
-        F32 headroom to avoid clipping/precision loss. Surround sources are folded down to stereo.
+        F32 headroom to avoid clipping/precision loss. Surround sources are folded down to
+        stereo, unless the stream plays in 5.1 or 7.1 (see `stream_channel_count`): every
+        source then plays in that layout.
         Realtime AudioSource items skip all processing and get a pure passthrough
         format (source rate/bit depth when the player supports them).
 
@@ -1883,10 +1962,20 @@ class StreamsAudio:
         :param crossfade_enabled: Whether crossfade is enabled for this stream.
         :param overlay_active: Whether an audio overlay will be mixed into this stream.
         :param dsp_stage: Whether the stream can get the live DSP stage, which takes float PCM.
+        :param output_codec: The codec the stream goes out in, as the url of its request
+            names it. When omitted, the codec the player is streamed this kind of media in.
         """
+        if output_codec is None:
+            output_codec = player.output_codec_for(streamdetails.media_type)
+        stream_channels = self.stream_channel_count(player, output_codec)
         if streamdetails.media_type == MediaType.AUDIO_SOURCE:
-            return self._select_audio_source_pcm_format(player, streamdetails)
-        output_sample_rate = _item_sample_rate(player, streamdetails)
+            return self._select_audio_source_pcm_format(
+                player,
+                streamdetails,
+                _stream_sample_rates(player, output_codec, stream_channels),
+                stream_channels,
+            )
+        output_sample_rate = _item_sample_rate(player, streamdetails, output_codec, stream_channels)
         content_type, bit_depth = self._pick_pcm_bit_depth(
             (player,),
             streamdetails,
@@ -1898,13 +1987,15 @@ class StreamsAudio:
             sample_rate=output_sample_rate,
             content_type=content_type,
             bit_depth=bit_depth,
-            # fold surround sources down to stereo right at the decode step: no
-            # output format carries more than two channels, so a wider PCM format
-            # only makes every bytes-to-seconds sum on the stream come out short
+            # fold surround sources down to stereo right at the decode step: unless the
+            # stream plays in 5.1 or 7.1 its output carries two channels, so a wider PCM
+            # format only makes every bytes-to-seconds sum on the stream come out short
             channels=min(streamdetails.audio_format.channels, 2),
         )
         if crossfade_enabled or overlay_active:
             pcm_format.channels = 2
+        if stream_channels > 2:
+            return replace(pcm_format, channels=stream_channels, output_format_str="")
         return pcm_format
 
     async def select_flow_pcm_format(
@@ -1916,6 +2007,7 @@ class StreamsAudio:
         fallback_sample_rate: int | None = None,
         output_players: Iterable[PlayerProtocol] | None = None,
         dsp_stage: bool = False,
+        output_codec: ContentType | None = None,
     ) -> AudioFormat:
         """
         Select the internal PCM format for a Queue Flow Mode stream.
@@ -1927,7 +2019,8 @@ class StreamsAudio:
         (then F32 for headroom), avoiding an unnecessary up-convert to 32-bit when none of
         the consumers will benefit from it. When the first item is a realtime AudioSource,
         a pure passthrough format is used so the source audio is delivered with minimum
-        overhead and latency.
+        overhead and latency. The stream is stereo, or 5.1 or 7.1 for a single player that
+        plays that layout (see `stream_channel_count`).
 
         :param player: The player the flow stream is being prepared for.
         :param start_streamdetails: Stream details of the first track in the flow. When
@@ -1939,16 +2032,18 @@ class StreamsAudio:
         :param output_players: All players consuming the shared PCM stream. Their common
             sample rates and processing requirements determine the session format.
         :param dsp_stage: Whether the stream can get the live DSP stage, which takes float PCM.
+        :param output_codec: The codec the stream goes out in, as the url of its request
+            names it. When omitted, the codec of the playback quality of the player.
         """
         players = tuple(output_players) if output_players is not None else (player,)
         if not players:
             raise AudioError("At least one output player is required")
+        if output_codec is None:
+            output_codec = player.output_codec
+        channels = self.stream_channel_count(players[0], output_codec) if len(players) == 1 else 2
         supported_sample_rates = sorted(
             set.intersection(
-                *(
-                    {sample_rate for sample_rate, _ in item.get_supported_sample_rates()}
-                    for item in players
-                )
+                *(set(_stream_sample_rates(item, output_codec, channels)) for item in players)
             )
         )
         if not supported_sample_rates:
@@ -1957,9 +2052,7 @@ class StreamsAudio:
             start_streamdetails.media_type == MediaType.AUDIO_SOURCE
         ):
             return self._select_audio_source_pcm_format(
-                player,
-                start_streamdetails,
-                supported_sample_rates=supported_sample_rates,
+                player, start_streamdetails, supported_sample_rates, channels
             )
         # anchor the flow at the starting track's sample rate; if the player doesn't
         # natively support it, upsample to the closest higher supported rate
@@ -1981,7 +2074,7 @@ class StreamsAudio:
             content_type=content_type,
             sample_rate=output_sample_rate,
             bit_depth=bit_depth,
-            channels=2,
+            channels=channels,
         )
 
     async def get_audio_source_stream(
@@ -2688,6 +2781,7 @@ class StreamsAudio:
                     player=renderer,
                     streamdetails=next_queue_item.streamdetails,
                     crossfade_enabled=True,
+                    output_codec=self.mass.streams.queue_item_codec(renderer, next_queue_item),
                 )
                 crossfade_allowed = self.crossfade_allowed(
                     queue_item,
@@ -4846,6 +4940,7 @@ class StreamsAudio:
                     may_release=partial(self._may_release_audio, queue_item),
                     on_created=partial(self.mass.player_queues.register_audio_buffer, queue_item),
                     wanted=partial(self.mass.player_queues.wants_audio, queue_item),
+                    stream_channels=partial(self.queue_item_channel_count, queue_item),
                 )
             except AudioNotWanted:
                 self.logger.debug(
@@ -5959,7 +6054,12 @@ class StreamsAudio:
         :param source_bit_depth: Bit depth of the source.
         """
         content_type: ContentType = ContentType.try_parse(output_format_str)
-        player_supported_rates = player.get_supported_sample_rates(content_type)
+        stream_channels = self.stream_channel_count(player, content_type)
+        player_supported_rates = (
+            player.get_supported_sample_rates(content_type, stream_channels)
+            if stream_channels > 2
+            else player.get_supported_sample_rates(content_type)
+        )
         supported_sample_rates = [sr for sr, _ in player_supported_rates]
         if content_sample_rate in supported_sample_rates:
             output_sample_rate = content_sample_rate
@@ -5989,12 +6089,16 @@ class StreamsAudio:
         ):
             content_type = ContentType.from_bit_depth(output_bit_depth)
 
-        output_channels_str = self.get_output_channels(player, player.protocol_id)
+        output_channels_str = two_channel_output_mode(
+            self.get_output_channels(player, player.protocol_id)
+        )
         fmt = AudioFormat(
             content_type=content_type,
             sample_rate=output_sample_rate,
             bit_depth=output_bit_depth,
-            channels=1 if output_channels_str != "stereo" else 2,
+            channels=stream_channels
+            if stream_channels > 2
+            else (1 if output_channels_str != "stereo" else 2),
         )
         fmt.bit_rate = get_bit_rate(fmt)
         return fmt
@@ -6305,6 +6409,7 @@ class StreamsAudio:
         player: PlayerProtocol,
         streamdetails: StreamDetails,
         supported_sample_rates: Iterable[int] | None = None,
+        stream_channels: int = 2,
     ) -> AudioFormat:
         """
         Return a passthrough PCM format for a realtime AudioSource item.
@@ -6314,11 +6419,12 @@ class StreamsAudio:
         not support the source's sample rate, it is snapped down to the
         closest supported rate. No F32 widening — realtime sources skip every
         processing stage that would otherwise need it. Surround sources are
-        still folded down to stereo, which every output path requires anyway.
+        still folded down to stereo, unless the stream plays in 5.1 or 7.1.
 
         :param player: The player requesting the stream.
         :param streamdetails: Stream details for the AudioSource item.
         :param supported_sample_rates: Rates shared by every output player, if applicable.
+        :param stream_channels: The channel count of the stream (see `stream_channel_count`).
         """
         resolved_sample_rates = (
             list(supported_sample_rates)
@@ -6344,7 +6450,7 @@ class StreamsAudio:
             # a realtime source may announce more channels than anything downstream can
             # carry (a VBAN stream can be configured up to 8), and player handoff formats
             # copy this count straight through, so fold it here
-            channels=min(source_format.channels, 2),
+            channels=(stream_channels if stream_channels > 2 else min(source_format.channels, 2)),
         )
 
     def _flow_stream_needs_restart(self, queue_track: QueueItem) -> bool:

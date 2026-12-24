@@ -1447,15 +1447,17 @@ async def test_overlay_stream_preserves_stereo_image(overlay_file_wide_stereo: P
 # -- overlay volume filter --
 
 
-def test_overlay_volume_filter_compensates_only_for_a_stereo_output() -> None:
-    """Only the widening to stereo costs a mono source level, so only there is it scaled up."""
+def test_overlay_volume_filter_compensates_where_a_mono_source_is_widened() -> None:
+    """The widening to a front pair costs a mono source level, so there it is scaled up."""
     stereo_output = _get_overlay_volume_filter(100, 2)
     assert "nb_channels" in stereo_output
     # a comma would read as the end of this filter in the graph
     assert "," not in stereo_output
-    # a mono source keeps its level when it is widened further, or not at all
+    # a mono source keeps its level when it is not widened
     assert _get_overlay_volume_filter(100, 1) == "volume=1.0"
-    assert _get_overlay_volume_filter(60, 6) == "volume=0.6"
+    # in 5.1 and 7.1 it plays on the front pair, widened as for stereo
+    assert _get_overlay_volume_filter(100, 6) == stereo_output
+    assert _get_overlay_volume_filter(100, 8) == stereo_output
 
 
 def test_overlay_mixer_loops_its_source() -> None:

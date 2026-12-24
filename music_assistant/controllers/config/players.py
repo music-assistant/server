@@ -57,6 +57,7 @@ from music_assistant.constants import (
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
+    CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_PROTOCOLS,
@@ -75,6 +76,7 @@ from music_assistant.constants import (
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
     FOLLOW_THE_STATION,
+    MULTI_CHANNEL_LAYOUTS,
     NATIVE_PRIORITY,
     OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
@@ -1208,6 +1210,20 @@ class PlayerConfigMixin:
             self.get(f"{conf_key}/values/{key}", self.get(f"{conf_key}/{key}", default)),
         )
 
+    def _get_value_of_protocol(self, protocol: PlayerProtocol, key: str) -> ConfigValueType:
+        """
+        Return the value of a key of the config of a protocol object, None when it has none.
+
+        The stored value, or the one the protocol holds in memory when nothing is stored of it.
+
+        :param protocol: The protocol object.
+        :param key: The key of a value of the protocol.
+        """
+        conf_key = f"{CONF_PLAYER_PROTOCOLS}/{protocol.protocol_id}"
+        if self.get(conf_key) is not None:
+            return self._get_stored_value(conf_key, key, None)
+        return protocol.config.get_value(key)
+
     def _set_stored_value(self, conf_key: str, key: str, value: ConfigValueType) -> None:
         """
         Store the value of a key of a stored config.
@@ -1311,7 +1327,11 @@ class PlayerConfigMixin:
             if not player.underlying_protocol_id:
                 # output channel is configurable per player(protocol), a protocol that rides
                 # on another one plays the output channels of that protocol
-                default_entries.append(CONF_ENTRY_OUTPUT_CHANNELS)
+                default_entries.append(
+                    _create_output_channels_config_entry(
+                        player, self._get_value_of_protocol(player, CONF_OUTPUT_CHANNELS)
+                    )
+                )
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
             default_entries.append(_create_playback_method_config_entry(player))
@@ -2082,6 +2102,36 @@ def _create_icy_metadata_config_entry(default: IcyMetadata) -> ConfigEntry:
     """Return the ICY metadata entry of a protocol with the given default."""
     return ConfigEntry.from_dict(
         {**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "default_value": default.value}
+    )
+
+
+def _create_output_channels_config_entry(
+    player: PlayerProtocol, stored_value: ConfigValueType
+) -> ConfigEntry:
+    """
+    Return the output channels config entry for a protocol.
+
+    :param player: The protocol the entry is for.
+    :param stored_value: The output channels stored for the protocol.
+    """
+    listed = {channels for playable in player.playable_formats for channels in playable.channels}
+    offered = [layout for channels, layout in MULTI_CHANNEL_LAYOUTS.items() if channels in listed]
+    # a stored layout stays a choice while the player lists stereo only (a client that is
+    # away), so saving the settings does not take it away
+    layouts = [
+        layout
+        for layout in MULTI_CHANNEL_LAYOUTS.values()
+        if layout in offered or layout == stored_value
+    ]
+    if not layouts:
+        return CONF_ENTRY_OUTPUT_CHANNELS
+    stereo, *single_channel = CONF_ENTRY_OUTPUT_CHANNELS.options
+    return replace(
+        CONF_ENTRY_OUTPUT_CHANNELS,
+        options=[stereo, *(ConfigValueOption(layout) for layout in layouts), *single_channel],
+        advanced=not offered,
+        # the texts of the setting with these choices in it
+        translation_key="output_channels_multi_channel",
     )
 
 

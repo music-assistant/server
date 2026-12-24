@@ -203,6 +203,18 @@
         "mono": "Mono (both channels)"
       }
     },
+    "output_channels_multi_channel": {
+      "label": "[%key:common::config_entries::output_channels::label%]",
+      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. With 5.1 or 7.1, music in surround plays on all speakers of this player, and stereo music on its front left and right speakers.",
+      "options": {
+        "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
+        "5.1": "5.1 surround",
+        "7.1": "7.1 surround",
+        "left": "[%key:common::config_entries::output_channels::options::left%]",
+        "right": "[%key:common::config_entries::output_channels::options::right%]",
+        "mono": "[%key:common::config_entries::output_channels::options::mono%]"
+      }
+    },
     "playback_quality": {
       "label": "Playback quality",
       "description": "How Music Assistant sends audio to this player. The default is the level that works best for this kind of player. Pick a lower level if playback stutters or the player is on weak Wi-Fi.",

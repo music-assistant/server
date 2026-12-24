@@ -17,6 +17,7 @@ from music_assistant_models.config_entries import (
 )
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
+    ChannelLayout,
     ConfigEntryType,
     ContentType,
     CrossfadeMode,
@@ -181,6 +182,12 @@ CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 # subdirectory under the storage path holding user-uploaded custom media item images
 CUSTOM_IMAGES_DIRNAME: Final[str] = "custom_images"
 CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
+# The layouts a stream of more than two channels plays in, by channel count. They are the
+# output channel choices next to stereo, and FFmpeg names the layouts by the same values.
+MULTI_CHANNEL_LAYOUTS: Final[dict[int, str]] = {
+    6: ChannelLayout.LAYOUT_5_1.value,
+    8: ChannelLayout.LAYOUT_7_1.value,
+}
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
