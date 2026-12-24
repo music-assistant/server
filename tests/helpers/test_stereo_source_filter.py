@@ -125,6 +125,20 @@ def test_the_upmix_plays_a_mono_source_on_the_centre(output_channels: int) -> No
     assert not tones[LFE]
 
 
+@pytest.mark.parametrize("output_channels", [6, 8])
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+def test_a_full_scale_source_stays_within_full_scale(
+    stereo_sources: str, output_channels: int
+) -> None:
+    """A source at full scale on both sides leaves no speaker above full scale."""
+    side = np.sin(2 * np.pi * LEFT * np.arange(RATE) / RATE)
+    pcm = np.stack([side, side], axis=1).astype("<f4").tobytes()
+
+    placed = _frames(_place(stereo_sources, pcm, 2, output_channels), output_channels)
+
+    assert np.abs(placed).max() <= 1.0
+
+
 @pytest.mark.parametrize("sample_rate", [44100, 48000, 88200, 96000, 192000])
 @pytest.mark.parametrize("output_channels", [6, 8])
 @pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
