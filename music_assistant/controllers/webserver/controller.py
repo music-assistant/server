@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlparse
 
 import aiofiles
-from aiohttp import web
+from aiohttp import hdrs, web
 from mashumaro.exceptions import MissingField
 from music_assistant_frontend import where as locate_frontend
 from music_assistant_models.api import CommandMessage, ErrorResultMessage
@@ -135,6 +135,7 @@ CONF_SSL_CERTIFICATE = "ssl_certificate"
 CONF_SSL_PRIVATE_KEY = "ssl_private_key"
 CONF_ACTION_VERIFY_SSL = "verify_ssl"
 MAX_PENDING_MSG = 512
+FRONTEND_ASSETS_ROUTE: Final = "/assets"
 CANCELLATION_ERRORS: Final = (asyncio.CancelledError, futures.CancelledError)
 # Sendspin role family that carries the media commands (play/pause/volume and group switch);
 # withheld from a browser/app player whose user may not control players.
@@ -535,12 +536,16 @@ class WebserverController(CoreController):
             bind_port=self.publish_port,
             static_routes=routes,
             # add assets subdir as static_content
-            static_content=("/assets", os.path.join(frontend_dir, "assets"), "assets"),
+            static_content=(
+                FRONTEND_ASSETS_ROUTE,
+                os.path.join(frontend_dir, "assets"),
+                "assets",
+            ),
             ingress_tcp_site_params=ingress_tcp_site_params,
             # Add mass object to app for use by the auth helpers
             app_state={"mass": self.mass},
             ssl_context=ssl_context,
-            response_prepare_hooks=[self.provider_pages.on_response_prepare],
+            response_prepare_hooks=[self.provider_pages.on_response_prepare, _cache_frontend_asset],
         )
         # adopt what the server actually bound to: a configured port of 0 is only resolved
         # by the OS at bind time and an unavailable bind IP falls back to all interfaces
@@ -1846,3 +1851,15 @@ def _list_files(directory: Path) -> list[str]:
     :param directory: The directory to list.
     """
     return next(os.walk(directory))[2]
+
+
+async def _cache_frontend_asset(request: web.Request, response: web.StreamResponse) -> None:
+    """
+    Let the browser keep a frontend asset for a year without asking for it again.
+
+    :param request: The request answered.
+    :param response: The response about to send its headers.
+    """
+    # the name of an asset holds a hash of its content, so a changed file has another name
+    if request.path.startswith(f"{FRONTEND_ASSETS_ROUTE}/") and response.status < 400:
+        response.headers[hdrs.CACHE_CONTROL] = "public, max-age=31536000, immutable"
