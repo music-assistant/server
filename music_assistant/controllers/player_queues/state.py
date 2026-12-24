@@ -429,14 +429,16 @@ FIELDS_THAT_MOVE: Final = frozenset(
         "announcement_position",
     }
 )
+# Of what mirrors the player, whether its player plays the queue: a queue that moves while it plays
+# keeps these, as the player it moves to plays it on.
+PLAY_STATE_OF_THE_PLAYER: Final = frozenset({"queue.active", "queue.state"})
 # What mirrors the player (its name, availability, state and the overlay its stream carries)
 # stays with the player: the two queues exchange these.
 FIELDS_OF_THE_PLAYER: Final = frozenset(
     {
-        "queue.active",
+        *PLAY_STATE_OF_THE_PLAYER,
         "queue.display_name",
         "queue.available",
-        "queue.state",
         "queue.overlay_enabled",
         "queue.overlay_source",
         "queue.overlay_volume",
@@ -469,14 +471,20 @@ FIELDS_RESET_BY_A_MOVE: Final = frozenset(
 )
 
 
-def exchange_fields_of_the_player(first: PlayerQueueData, second: PlayerQueueData) -> None:
+def exchange_fields_of_the_player(
+    first: PlayerQueueData, second: PlayerQueueData, *, play_state: bool = True
+) -> None:
     """
     Exchange the fields of `FIELDS_OF_THE_PLAYER` between two queues whose players swap them.
 
     :param first: One of the two queues.
     :param second: The other queue.
+    :param play_state: Exchange those of `PLAY_STATE_OF_THE_PLAYER` too; each queue keeps its
+        own when False.
     """
     for name in FIELDS_OF_THE_PLAYER:
+        if not play_state and name in PLAY_STATE_OF_THE_PLAYER:
+            continue
         first_owner, attribute = _field_owner(first, name)
         second_owner, _ = _field_owner(second, name)
         first_value = getattr(first_owner, attribute)

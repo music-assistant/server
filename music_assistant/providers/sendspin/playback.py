@@ -776,8 +776,8 @@ class SendspinPlaybackSession:
 
         Used during dynamic leader switching to keep the push stream alive
         while the old leader is removed from the sendspin group. The PushStream
-        and all internal state (pipelines, history, join-catchup) stay intact;
-        only the owning player reference is updated and the new leader leaves the member set.
+        and all internal state (pipelines, history, join-catchup) stay intact; the new
+        leader takes over the playing media and its position, and leaves the member set.
 
         Cleans up the old leader's pipeline/channel state so its FFmpeg
         processor is released.
@@ -787,6 +787,9 @@ class SendspinPlaybackSession:
         old_leader_id = self.player.protocol_id
         # the session follows its items through the player's current media
         new_player._attr_current_media = self.player.current_media
+        # only the owner is given the position, so the new owner's own is stale
+        new_player._attr_elapsed_time = self.player.elapsed_time
+        new_player._attr_elapsed_time_last_updated = self.player.elapsed_time_last_updated
         self.player = new_player
         # Release the old leader's DSP pipeline -- it's no longer in the group
         # and _refresh_member_mappings won't touch it since it only iterates
@@ -1923,7 +1926,7 @@ class SendspinPlaybackSession:
         commit_task.add_done_callback(lambda _task: timeline_moves.flush())
         producer_stopped_cleanly = False
         remove_dsp_handler = self.player.mass.streams.audio.add_live_dsp_handler(
-            self._hand_over_dsp
+            self._hand_over_dsp, self._takes_dsp_changes
         )
         try:
             item_media: PlayerMedia | None = media
@@ -2267,6 +2270,13 @@ class SendspinPlaybackSession:
         if release_processor is not None:
             await self._close_member_ffmpeg(release_processor)
         return pipeline
+
+    def _takes_dsp_changes(self, dsp_config_id: str) -> bool:
+        """Return whether a member plays a DSP config and takes a change of it while it plays."""
+        return self._short_buffer and any(
+            pipeline.config.dsp_config_id == dsp_config_id
+            for pipeline in self._member_pipelines.values()
+        )
 
     async def _hand_over_dsp(
         self, dsp_config_id: str, heard_late: bool = False

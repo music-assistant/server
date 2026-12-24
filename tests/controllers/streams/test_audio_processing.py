@@ -8,6 +8,7 @@ import logging
 import math
 import time
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -28,11 +29,14 @@ from music_assistant_models.dsp import (
     AudioChannel,
     ConvolutionFilter,
     DSPConfig,
+    DSPFilter,
     DSPState,
     GainFilter,
+    SafetyLimiterFilter,
     ToneControlFilter,
 )
 from music_assistant_models.enums import (
+    ChannelLayout,
     ContentType,
     CrossfadeMode,
     MediaType,
@@ -67,7 +71,14 @@ from music_assistant.controllers.streams.audio_processing import (
 )
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers import dsp
-from music_assistant.helpers.dsp import ComplexFilter
+from music_assistant.helpers.dsp import (
+    ComplexFilter,
+    RoomCorrectionPreview,
+    RoomCorrectionStage,
+    VirtualBass,
+    filter_to_ffmpeg_params,
+    room_correction_params,
+)
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import (
     MockProtocol,
@@ -762,6 +773,28 @@ def test_preset_identity_update_republishes_current_chain() -> None:
     mass.player_queues.signal_update.assert_called_once_with("queue-1")
 
 
+def test_a_renamed_room_correction_shows_its_new_name_where_it_plays() -> None:
+    """A rename reaches the outputs that play the profile, an output without one keeps none."""
+    manager, mass, _queue_data, streamdetails, output_plan, _lossy_plan = _manager_context()
+    output_plan.dsp_config_id = "player-1"
+    paused = deepcopy(output_plan)
+    output_plan.output_details.dsp.room_correction_name = "Sofa"
+    for player_id, plan in (("player-1", output_plan), ("player-2", paused)):
+        manager.update_output(
+            player_id, plan, queue_id="queue-1", session_id="session-1", queue_item_id="item-1"
+        )
+    mass.player_queues.signal_update.reset_mock()
+
+    manager.update_player_room_correction_name("player-1", "Couch")
+
+    assert streamdetails.audio_processing is not None
+    assert {
+        output.player_ids[0]: output.dsp.room_correction_name
+        for output in streamdetails.audio_processing.outputs
+    } == {"player-1": "Couch", "player-2": None}
+    mass.player_queues.signal_update.assert_called_once_with("queue-1")
+
+
 def test_retain_outputs_signals_current_chain_change() -> None:
     """Pruning a current output publishes the reduced chain."""
     manager, mass, _queue_data, streamdetails, output_plan, _lossy_plan = _manager_context()
@@ -981,6 +1014,7 @@ def test_player_output_plan_matches_ffmpeg_filters() -> None:
         ],
         preset_id="night",
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "left"
     audio = StreamsAudio(cast("Any", mass))
     input_format = codec_audio_format(ContentType.PCM_F32LE, 96000, 32)
@@ -1026,6 +1060,7 @@ class _PlanReads:
         self.mass = MagicMock()
         self.mass.players.get_output_protocol.return_value = None
         self.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+        self.mass.room_correction.playing_profile.return_value = None
         self.mass.config.get_protocol_value.return_value = "stereo"
         self.audio = StreamsAudio(cast("Any", self.mass))
         self.now = 1.0
@@ -1108,6 +1143,7 @@ def test_player_output_plan_downmixes_to_mono() -> None:
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
     input_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
@@ -1131,6 +1167,7 @@ def test_player_output_plan_feeds_every_output_channel() -> None:
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
@@ -1169,6 +1206,7 @@ def test_player_output_plan_plays_the_channel_of_a_speaker(
     mass.config.get_player_dsp_config.return_value = DSPConfig(
         enabled=True, filters=[GainFilter(enabled=True, gain=-2.0)]
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
@@ -1198,6 +1236,7 @@ def _set_mass(values: dict[str, Any], *, gain: float = 0.0) -> MagicMock:
     mass.config.get_player_dsp_config.return_value = DSPConfig(
         enabled=bool(gain), filters=[GainFilter(enabled=True, gain=gain)] if gain else []
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.side_effect = lambda _id, key, default=None: values.get(
         key, default
     )
@@ -1438,6 +1477,7 @@ def test_player_output_plan_skips_channel_selection_for_mono_source() -> None:
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=1)
@@ -1460,6 +1500,7 @@ def test_player_output_plan_pans_for_the_handoff_format() -> None:
     mass = MagicMock()
     mass.players.get_output_protocol.return_value = None
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "mono"
     audio = StreamsAudio(cast("Any", mass))
     pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
@@ -1502,6 +1543,7 @@ def test_player_output_plan_excludes_neutral_filters() -> None:
         enabled=True,
         filters=[ToneControlFilter(enabled=True)],
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "stereo"
     audio = StreamsAudio(cast("Any", mass))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
@@ -1532,6 +1574,7 @@ def _convolution_plan(
         enabled=True,
         filters=[ConvolutionFilter(enabled=True, ir_id="abc123")],
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_dsp_irs.return_value = [
         {"ir_id": ir_id, "sample_rate": ir_rate} for ir_id in known_ir_ids
     ]
@@ -1591,6 +1634,7 @@ def test_player_output_plan_prefers_rendering_player_channels() -> None:
     )
     attach_mock(MockProvider("audio", mass=mass), "child-1", role=ProtocolRole.AUDIO, player=player)
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default: {
         "child-1": "left",
         "native-1": "right",
@@ -2050,6 +2094,7 @@ def test_protocol_output_uses_player_settings() -> None:
     mass.config.get_player_dsp_config.side_effect = lambda player_id: DSPConfig(
         preset_id=f"{player_id}-preset"
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.side_effect = lambda _protocol_id, _key, default: (
         False if isinstance(default, bool) else "right"
     )
@@ -2097,6 +2142,7 @@ def test_unsupported_group_preserves_configured_preset() -> None:
         enabled=True,
         preset_id="group-preset",
     )
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "stereo"
     audio = StreamsAudio(cast("Any", mass))
     pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
@@ -2106,6 +2152,321 @@ def test_unsupported_group_preserves_configured_preset() -> None:
     assert plan.dsp_config_id == "leader-1"
     assert plan.output_details.dsp.state == DSPState.DISABLED_BY_UNSUPPORTED_GROUP
     assert plan.output_details.dsp.preset_id == "group-preset"
+
+
+ROOM_CORRECTION_STAGE = RoomCorrectionStage("/rc/correction.wav", 48000, 2, delay=2880)
+ROOM_CORRECTION_FILTERS: list[DSPFilter] = [
+    ToneControlFilter(enabled=True, bass_level=2.0),
+    GainFilter(enabled=True, gain=-3.0),
+]
+
+
+ROOM_CORRECTION_LIMITER = SafetyLimiterFilter(enabled=True)
+
+
+def _room_correction_mass(
+    *,
+    playing: bool = True,
+    dsp_enabled: bool = True,
+    grouped: bool = False,
+    filters: list[DSPFilter] = ROOM_CORRECTION_FILTERS,
+) -> MagicMock:
+    """
+    Return a server double whose player has two filters and may play room correction.
+
+    :param playing: Whether the player plays a room correction profile.
+    :param dsp_enabled: Whether the player's DSP is switched on.
+    :param grouped: Whether the player leads a group that keeps it from DSP.
+    :param filters: The filters of the player's DSP config.
+    """
+    mass = mock_player_mass()
+    provider = MockProvider("test", mass=mass)
+    _player, protocol = attach_mock(provider, "protocol-1", player_id="player-1")
+    if grouped:
+        attach_mock(provider, "child-protocol-1", player_id="child-1")
+        protocol._attr_group_members = ["protocol-1", "child-protocol-1"]
+        protocol._attr_supported_features = set()
+    mass.config.get_player_dsp_config.side_effect = lambda _player_id: DSPConfig(
+        enabled=dsp_enabled, filters=deepcopy(filters)
+    )
+    mass.config.get_protocol_value.return_value = "stereo"
+    profile = SimpleNamespace(profile_id="profile-1", name="Sofa")
+    mass.room_correction.playing_profile.return_value = profile if playing else None
+    mass.room_correction.correction_stage.return_value = ROOM_CORRECTION_STAGE
+    return mass
+
+
+def _dsp_params(filters: list[DSPFilter], pcm_format: AudioFormat) -> list[str | ComplexFilter]:
+    """Return the filter params of DSP filters that play."""
+    return [
+        param
+        for dsp_filter in filters
+        if dsp_filter.enabled
+        for param in filter_to_ffmpeg_params(dsp_filter, pcm_format, ir_dir="", irs={})
+    ]
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        ROOM_CORRECTION_FILTERS,
+        [ROOM_CORRECTION_FILTERS[0], SafetyLimiterFilter(enabled=False)],
+        [*ROOM_CORRECTION_FILTERS, SafetyLimiterFilter(enabled=True, ceiling=-1.0)],
+    ],
+    ids=["no_safety_limiter", "safety_limiter_off", "safety_limiter_on"],
+)
+def test_room_correction_plays_first_and_leaves_the_limiting_to_a_dsp_that_is_on(
+    filters: list[DSPFilter],
+) -> None:
+    """With the DSP on the chain after the correction is the user's own, with or without a limiter."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass(filters=filters)))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    playing = [dsp_filter for dsp_filter in filters if dsp_filter.enabled]
+
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert plan.filter_params == [
+        *room_correction_params(ROOM_CORRECTION_STAGE, pcm_format),
+        *_dsp_params(playing, pcm_format),
+    ]
+    assert plan.dsp_param_count == len(plan.filter_params)
+    # the correction is reported by its own field only
+    assert plan.output_details.dsp == AudioDSPDetails(
+        state=DSPState.ENABLED, filters=playing, room_correction_name="Sofa"
+    )
+
+
+def test_room_correction_plays_with_its_limiter_while_the_dsp_is_off() -> None:
+    """With the DSP switched off the room correction still plays, followed by a limiter."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass(dsp_enabled=False)))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert plan.filter_params == [
+        *room_correction_params(ROOM_CORRECTION_STAGE, pcm_format),
+        *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
+    ]
+    assert plan.output_details.dsp == AudioDSPDetails(
+        state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER], room_correction_name="Sofa"
+    )
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["saved", "preview"])
+@pytest.mark.parametrize(
+    ("layout", "channel", "with_subwoofer", "virtual_bass"),
+    [
+        (None, None, False, True),
+        (ChannelLayout.STEREO, SpeakerChannel.FRONT_LEFT, False, True),
+        # the speakers of a set whose subwoofer plays, each with a stream of its own
+        (None, SpeakerChannel.LFE, True, False),
+        (None, SpeakerChannel.FRONT_LEFT, True, False),
+        # a set that splits the bass of its one stream itself, or whose subwoofer is away
+        (ChannelLayout.LAYOUT_2_1, None, False, False),
+        (ChannelLayout.LAYOUT_5_1, None, False, False),
+    ],
+)
+def test_a_set_with_a_subwoofer_plays_its_room_correction_without_virtual_bass(
+    layout: ChannelLayout | None,
+    channel: SpeakerChannel | None,
+    with_subwoofer: bool,
+    virtual_bass: bool,
+    preview: bool,
+) -> None:
+    """No speaker of such a set plays virtual bass, since the subwoofer plays those notes itself."""
+    mass = _room_correction_mass(filters=[])
+    protocol = mass.players.get_output_protocol("protocol-1")
+    protocol._attr_channel_layout = layout
+    protocol.player.update_state()
+    audio = StreamsAudio(cast("Any", mass))
+    stage = replace(ROOM_CORRECTION_STAGE, virtual_bass=VirtualBass(120.0))
+    mass.room_correction.correction_stage.return_value = stage
+    if preview:
+        audio.set_room_correction_preview("player-1", RoomCorrectionPreview(stage))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    plan = audio.get_player_output_plan(
+        "protocol-1", pcm_format, pcm_format, channel=channel, with_subwoofer=with_subwoofer
+    )
+
+    played = room_correction_params(stage if virtual_bass else ROOM_CORRECTION_STAGE, pcm_format)
+    assert plan.filter_params[: plan.dsp_param_count] == played
+
+
+def test_a_room_correction_switched_off_takes_its_limiter_along() -> None:
+    """The limiter of a correction leaves the output with the correction."""
+    mass = _room_correction_mass(dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    limiter = _dsp_params([ROOM_CORRECTION_LIMITER], pcm_format)
+    corrected = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    mass.room_correction.playing_profile.return_value = None
+
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert corrected.filter_params[-1:] == limiter
+    assert plan.filter_params == []
+    assert plan.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
+
+
+@pytest.mark.parametrize(
+    ("grouped", "playing", "dsp_enabled", "state", "filters"),
+    [
+        (True, True, False, DSPState.DISABLED_BY_UNSUPPORTED_GROUP, []),
+        (False, False, True, DSPState.ENABLED, ROOM_CORRECTION_FILTERS),
+    ],
+    ids=["grouped", "not_playing"],
+)
+def test_room_correction_stays_off_when_it_cannot_play(
+    grouped: bool, playing: bool, dsp_enabled: bool, state: DSPState, filters: list[Any]
+) -> None:
+    """A group that prevents DSP, or a room correction without a profile, plays none."""
+    mass = _room_correction_mass(playing=playing, dsp_enabled=dsp_enabled, grouped=grouped)
+    audio = StreamsAudio(cast("Any", mass))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert not any(isinstance(param, ComplexFilter) for param in plan.filter_params)
+    assert plan.output_details.dsp.state == state
+    assert plan.output_details.dsp.filters == filters
+    assert plan.output_details.dsp.room_correction_name is None
+
+
+def test_a_room_correction_the_stream_cannot_carry_is_not_reported() -> None:
+    """A stereo profile on a mono stream plays nothing, so the details name no profile."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    mono_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=1)
+
+    plan = audio.get_player_output_plan("player-1", mono_format, mono_format)
+
+    assert not any(isinstance(param, ComplexFilter) for param in plan.filter_params)
+    assert plan.output_details.dsp.room_correction_name is None
+
+
+def test_a_bypassed_player_streams_without_its_dsp_and_room_correction() -> None:
+    """A bypass leaves the DSP filters and the room correction out until it is switched back."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    audio.set_dsp_bypass("player-1", True)
+    bypassed = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    audio.set_dsp_bypass("player-1", False)
+    restored = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert bypassed.filter_params == []
+    assert bypassed.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
+    assert restored.output_details.dsp.room_correction_name == "Sofa"
+    assert restored.output_details.dsp.filters == ROOM_CORRECTION_FILTERS
+
+
+def test_a_preview_plays_in_place_of_the_stored_room_correction() -> None:
+    """A preview replaces the stored profile ahead of the DSP filters, and names no profile."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    preview_stage = RoomCorrectionStage("/rc/preview.wav", 48000, 2)
+
+    audio.set_room_correction_preview("player-1", RoomCorrectionPreview(preview_stage, -1.5))
+    previewing = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    audio.set_room_correction_preview("player-1", None)
+    restored = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert previewing.filter_params == [
+        *room_correction_params(preview_stage, pcm_format),
+        "volume=-1.5dB",
+        *_dsp_params(ROOM_CORRECTION_FILTERS, pcm_format),
+    ]
+    assert previewing.output_details.dsp.room_correction_name is None
+    assert restored.output_details.dsp.room_correction_name == "Sofa"
+
+
+def test_a_preview_without_correction_plays_at_its_gain_through_the_limiter() -> None:
+    """The version without correction is level matched and limited as every other version is."""
+    mass = _room_correction_mass(playing=False, dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    audio.set_room_correction_preview("player-1", RoomCorrectionPreview(None, -3.0))
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert plan.filter_params == [
+        "volume=-3.0dB",
+        *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
+    ]
+    assert plan.output_details.dsp == AudioDSPDetails(
+        state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER]
+    )
+
+
+@pytest.mark.parametrize(
+    ("dsp_enabled", "playing", "preview", "bit_perfect"),
+    [
+        (True, False, None, True),
+        (True, True, None, False),
+        (True, False, RoomCorrectionPreview(ROOM_CORRECTION_STAGE), False),
+        (True, False, RoomCorrectionPreview(None, -3.0), False),
+        (True, False, RoomCorrectionPreview(None, 0.0), True),
+        (False, False, None, True),
+        (False, True, None, False),
+        (False, False, RoomCorrectionPreview(None, 0.0), False),
+    ],
+    ids=[
+        "none",
+        "profile",
+        "preview",
+        "preview_gain_only",
+        "preview_changes_nothing",
+        "dsp_off_none",
+        "dsp_off_profile",
+        "dsp_off_preview_limiter_only",
+    ],
+)
+def test_an_output_that_plays_room_correction_is_not_bit_perfect(
+    dsp_enabled: bool, playing: bool, preview: RoomCorrectionPreview | None, bit_perfect: bool
+) -> None:
+    """With a DSP that changes nothing, only what a correction, preview or its limiter alters counts."""
+    mass = _room_correction_mass(playing=playing, dsp_enabled=dsp_enabled, filters=[])
+    audio = StreamsAudio(cast("Any", mass))
+    source_format = codec_audio_format(ContentType.FLAC, 48000, 24)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    audio.set_room_correction_preview("player-1", preview)
+    manager, _mass, _queue_data, streamdetails, _lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = source_format
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=pcm_format,
+        pcm_format=pcm_format,
+        normalization=None,
+        playback_speed=1.0,
+    )
+
+    manager.update_output(
+        "player-1",
+        audio.get_player_output_plan("player-1", pcm_format, source_format),
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
+
+
+def test_a_preview_without_correction_stays_out_where_the_corrections_cannot_play() -> None:
+    """A mono stream plays the stereo versions unchanged, so the one without correction too."""
+    mass = _room_correction_mass(playing=False, dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    mono_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=1)
+
+    audio.set_room_correction_preview(
+        "player-1", RoomCorrectionPreview(None, -3.0, stereo_only=True)
+    )
+    plan = audio.get_player_output_plan("player-1", mono_format, mono_format)
+
+    assert plan.filter_params == []
+    assert plan.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
 
 
 @pytest.mark.asyncio

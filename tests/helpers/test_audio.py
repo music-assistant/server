@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -185,12 +186,12 @@ def test_build_concat_filelist_starts_the_first_part_at_the_inpoint() -> None:
 
 
 def test_no_code_builds_a_loudnorm_filter() -> None:
-    """Loudness is measured with ebur128 only, so no source names the loudnorm filter."""
+    """Reject FFmpeg's loudnorm filter, not the Python package pyloudnorm."""
     package = Path(audio_helper.__file__).parents[1]
     offenders = [
         str(path.relative_to(package))
         for path in sorted(package.rglob("*.py"))
-        if "loudnorm" in path.read_text(encoding="utf-8")
+        if re.search(r"\bloudnorm\b", path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
 
@@ -621,8 +622,11 @@ _FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
             VolumeNormalizationMode.FIXED_GAIN,
             id="fixed, album known",
         ),
-        # until the album has a value, Automatic plays each track on its own
-        pytest.param(_AUTOMATIC, -12.0, None, _MEASURED, id="automatic, track known"),
+        # until the album has a value, every method treats all of its tracks alike, also one with
+        # a value of its own
+        pytest.param(
+            _AUTOMATIC, -12.0, None, VolumeNormalizationMode.DYNAMIC, id="automatic, track known"
+        ),
         pytest.param(
             _AUTOMATIC, None, None, VolumeNormalizationMode.DYNAMIC, id="automatic, none known"
         ),
@@ -630,10 +634,9 @@ _FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
             VolumeNormalizationMode.DYNAMIC,
             -12.0,
             None,
-            _MEASURED,
+            VolumeNormalizationMode.DYNAMIC,
             id="stored dynamic, track known",
         ),
-        # the other methods treat the whole album alike, also a track with a value of its own
         pytest.param(
             _MEASURED, -12.0, None, VolumeNormalizationMode.DISABLED, id="measured, track known"
         ),

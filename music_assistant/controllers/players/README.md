@@ -378,7 +378,9 @@ taken off its player again (`players/unlink_protocol`), both in [merging.py](mer
 its id from then on: that id and the legacy ids of the player that goes become legacy ids of the
 kept player. Group member lists and allow-lists, the player filters of users and the edges of the
 protocols name the kept player. A name, a setting, DSP or queue settings only the player that goes
-has are kept; where both have one, the kept player's stays. The queue of the player that goes is
+has are kept; where both have one, the kept player's stays. Its room correction profiles move to
+the kept player, and so does its room correction setting when the kept player has chosen no
+profile. The queue of the player that goes is
 dropped, and stopped first when it plays its own queue. A group it plays for keeps playing and
 keeps it as a member, as the kept player. Whether its own audio goes on depends on its protocol,
 which is detached to move: one that leaves its stream when it is detached, as AirPlay does, is
@@ -396,9 +398,9 @@ that no player has anymore.
 Two players also merge by themselves: when a protocol attaches, or is attached again, and the
 identifiers of its player match another live player, while the attach rules allow it and the
 younger of the two is unused. Unused means nothing about it is the user's own yet: no custom name,
-no value the user set on it or on one of its protocols, no DSP switched on, no queue settings, no
-queue items, nothing playing right now, no place in the member list of a group, no sync leader or
-members, no group that holds it. Values the server or a provider stores by itself never count. The
+no value the user set on it or on one of its protocols, no DSP switched on, no room correction
+profile, no queue settings, no queue items, nothing playing right now, no place in the member list of
+a group, no sync leader or members, no group that holds it. Values the server or a provider stores by itself never count. The
 older player stays: by the moment it was created, a player without one counting as the oldest, and
 of two equally old ones the one whose id is not minted. Otherwise both stay, for the user to merge.
 
@@ -423,7 +425,7 @@ The lifecycle of players and protocols lives in [lifecycle.py](lifecycle.py).
 | A provider finds a device, or finds it again (`register`) | The protocol is attached to the player of its device, which is created when the device is new. `on_config_updated()` and `on_attach(player)` run. Another object under the same id replaces the attached one. Nothing attaches for a disabled player or an output the user switched off. |
 | A device goes away, or its provider unloads (`unregister`) | The protocol is detached and `on_detach()` runs. The player stays, unavailable while no other protocol is, and keeps its queue; the queue only stops when this protocol was the one that played. A player that only exists while connected and has no record goes with its last protocol, unless its queue has items: then it gets its record first (as `keep_player` gives it) and stays. |
 | A provider forgets a device (`remove_protocol`) | The protocol record goes, and so do the protocols that ride on it. An output or control choice of the player that names it falls back to its default. The player goes for good when no protocol record of it is left. |
-| The user removes a player | The player goes for good, with its protocol records, DSP and queue settings, saved queue, group memberships and user filter entries; `PLAYER_REMOVED` is sent once, also for a disabled player, which is not live. Every protocol gets `on_remove()`, also one whose player is not live, and its provider gets `on_protocol_removed()`, also when it holds no object for it. A device still on the network comes back as a new player. |
+| The user removes a player | The player goes for good, with its protocol records, DSP and queue settings, room correction profiles and setting, saved queue, group memberships and user filter entries; `PLAYER_REMOVED` is sent once, also for a disabled player, which is not live. Every protocol gets `on_remove()`, also one whose player is not live, and its provider gets `on_protocol_removed()`, also when it holds no object for it. A device still on the network comes back as a new player. |
 | A provider reports the other speakers of a set (`remove_absorbed_players`) | Their players are removed for good, as when the user removes them, except that their providers are not asked to look for their devices again; a speaker that leaves its set later is found again as a new player. The ids of another provider, of the set's own player and of a group are skipped, and a report while the server shuts down removes nothing. |
 | The user removes what is unavailable | Every player that no protocol reaches goes for good, once its providers are loaded and had time to find their devices again. While only players remain whose providers still need that time, the request is refused, also as a dry run. |
 | The user disables a player | It is powered off (or stopped, without a power control), its protocols are detached and the player leaves the registry with a last `PLAYER_UPDATED` that says it is disabled and unavailable, whatever its power control, followed by the `PLAYER_CONFIG_UPDATED` of the save; it is not removed. Its config, its id and its saved queue stay. |
@@ -876,6 +878,11 @@ reports what its source plays to it. The controller starts and ends a session as
 releases the source, and passes the transport commands for it to the provider that owns it; the
 queue keeps its items and goes inactive meanwhile.
 
+When an announcement replaces a live source, the player stops its output but keeps the selection.
+A provider that can pause upstream and resume on selection can implement `pause_for_announcement`.
+After the clip, if the selection is still current, `resume_after_announcement` can handle the
+resume or leave it to the controller to reselect the source. A native clip skips these steps.
+
 #### A Fake Pause
 
 A source that pauses upstream ends its stream: its provider has the player silenced
@@ -992,6 +999,20 @@ itself off, taken by an external source), the group dissolves and the leader sto
 group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
+A playing queue reaches the new leader in one of two ways. When the new leader can lead the
+session on (`_session_to_hand_over`), the leader steps out of the session and nothing stops: the
+queue moves to the new leader while it plays (`move_playing_queue`), in the same playback session,
+and the new leader takes the other members over. That needs a protocol that hands its session over
+(`can_hand_over_session`), a queue that plays the session as one stream (in flow mode, or a radio
+station or live source on a protocol that is handed no next item), a session that holds exactly the
+members that stay, each on the session's protocol and able to play on it, a new leader that can play
+that stream as it is (on a protocol without `MULTI_DEVICE_DSP`: no DSP or room correction of its own
+and the same output channels) and no overlay on the leader's queue or the new leader's. The check
+and the steps run under the playback locks of the leader and of every member that stays. When the
+step-out fails, the queue stays with the leader; when the take-over fails, it stays with the new
+leader. Either way both queues follow what their players report from then on. In every other case
+the leader stops and the new leader starts the queue again where it was, with a short gap.
+
 ## Locking
 
 Player commands are serialized per player and purpose with `get_player_lock` ([locks.py](locks.py)):
@@ -1107,6 +1128,9 @@ Group changes nobody issued as a command:
   free (`get_player_lock_if_free`), then the leader's, then each member's only when it is free. It
   holds them while it adds the members. A busy group is left as it is and a busy member is left
   out; the leader's next report tries again.
+- A provider whose player lost the stream of the session it leads calls
+  `handle_session_leader_loss` under that player's `get_group_and_player_lock`. The group
+  player's `on_session_leader_lost` runs inside it.
 - A change that comes from a device itself (speakers grouped in the vendor's app) holds no lock of
   ours. A command notices the new owner at its next check; a wait for that owner's lock ends in a
   busy error at the timeout, never in running without the lock.

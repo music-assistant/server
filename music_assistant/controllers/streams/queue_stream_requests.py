@@ -527,10 +527,12 @@ class QueueStreamRequests:
 def _opens_new_source(queue_item: QueueItem | None) -> bool:
     """Return whether playing a queue item needs a new source, and with it a stream slot."""
     streamdetails = queue_item.streamdetails if queue_item is not None else None
-    own_buffer = streamdetails.buffer if streamdetails is not None else None
+    if streamdetails is None or (own_buffer := streamdetails.buffer) is None:
+        return True
     # the position a request reads from is not known yet: only a buffer that still holds the
-    # item from its start serves any position the request may ask for
-    return own_buffer is None or not own_buffer.is_playable or not own_buffer.is_valid(0)
+    # item from where its stream starts serves any position the request may ask for
+    stream_start_ms = int(streamdetails.seek_position) * 1000
+    return not own_buffer.is_playable or not own_buffer.is_valid(stream_start_ms)
 
 
 def _still_fills(queue_item: QueueItem | None) -> bool:

@@ -27,8 +27,8 @@ dependencies = [
   "getmac==0.9.6",
   "hass-client==1.4.1",
   "mashumaro==3.23",
-  "music-assistant-models==1.1.271",
-  "music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.410/music_assistant_frontend-2.17.410-py3-none-any.whl#sha256=e18724ae9a7e274f72c710510012f6aa33dd8710c1b62b8a3bc29e12307e10dc",
+  "music-assistant-models==1.1.272",
+  "music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.411/music_assistant_frontend-2.17.411-py3-none-any.whl#sha256=e2c572b0689a5dd144c25ebb8700045647ca3b78e9ab5ff7b07ea35f33d23196",
   "mutagen==1.48.1",
   "orjson==3.11.6",
   # orjson has unpatched vulnerabilities; meteorjson-orjson redirects every `import orjson`
@@ -47,6 +47,8 @@ dependencies = [
   "uv>=0.8.0",
   "librosa==1.0.0",
   "numpy==2.3.5", # numpy 2.4.0+ uses X86_V2 CPU baseline (requires SSE4.2) which breaks older CPUs https://github.com/music-assistant/support/issues/5005#issuecomment-3972476728
+  "scipy==1.18.1",
+  "soundfile==0.14.0",
   "torch==2.13.0",
   "torchaudio==2.11.1",
   "gql[all]==4.4.0",
@@ -68,6 +70,7 @@ test = [
   "psutil==7.2.2",
   "pytest==9.1.1",
   "pytest-aiohttp==1.1.1",
+  "pytest-codspeed==5.0.3",
   "pytest-cov==7.1.0",
   "pytest-timeout==2.4.0",
   "pytest-xdist==3.8.0",

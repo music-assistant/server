@@ -1,8 +1,14 @@
 """Tests for the DSP helpers."""
 
 import math
+import subprocess
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
 
+import numpy as np
 import pytest
+import soundfile as sf
 from music_assistant_models.dsp import (
     AudioChannel,
     BalanceFilter,
@@ -29,9 +35,17 @@ from music_assistant.helpers import dsp
 from music_assistant.helpers.dsp import (
     ComplexFilter,
     ComplexFilterInput,
+    RoomCorrectionStage,
+    VirtualBass,
     filter_to_ffmpeg_params,
+    room_correction_params,
+    virtual_bass_params,
 )
-from music_assistant.helpers.ffmpeg import get_ffmpeg_args, get_ffmpeg_resample_filter
+from music_assistant.helpers.ffmpeg import (
+    _build_filtergraph_args,
+    get_ffmpeg_args,
+    get_ffmpeg_resample_filter,
+)
 
 INPUT_FORMAT = AudioFormat(sample_rate=48000)
 MONO_INPUT_FORMAT = AudioFormat(sample_rate=48000, channels=1)
@@ -493,3 +507,203 @@ def test_convolution_filter_unsafe_ir_id_skipped() -> None:
     for ir_id in ("../../etc/passwd", "ABC123", "abc\xe9", "\uff11\uff12\uff13"):
         dsp_filter = ConvolutionFilter(enabled=True, ir_id=ir_id)
         assert filter_to_ffmpeg_params(dsp_filter, INPUT_FORMAT, ir_dir=IR_DIR, irs={}) == []
+
+
+def _run_ffmpeg(
+    params: Sequence[str | ComplexFilter], audio: np.ndarray, tmp_path: Path
+) -> np.ndarray:
+    """Run audio at 48 kHz through a filter chain with the real ffmpeg and return the result."""
+    source, result = tmp_path / "in.wav", tmp_path / "out.wav"
+    sf.write(source, audio, 48000, subtype="FLOAT")
+    input_args, filter_args = _build_filtergraph_args(list(params))
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(source),
+            *input_args,
+            *filter_args,
+            "-c:a",
+            "pcm_f32le",
+            str(result),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    output, _ = sf.read(result, dtype="float32", always_2d=True)
+    return np.asarray(output)
+
+
+def test_room_correction_cancels_its_delay_and_keeps_the_stream_length(tmp_path: Path) -> None:
+    """An impulse comes out at its own sample, and the last one still plays out at the end."""
+    delay, length = 2880, 48000
+    taps = np.zeros((delay + 200, 2), dtype=np.float32)
+    taps[delay] = 1.0
+    taps[delay + 100] = 0.25
+    sf.write(tmp_path / "ir.wav", taps, 48000, subtype="FLOAT")
+    audio = np.zeros((length, 2), dtype=np.float32)
+    audio[0] = audio[length - 200] = 1.0
+    stage = RoomCorrectionStage(str(tmp_path / "ir.wav"), 48000, 2, delay=delay)
+
+    output = _run_ffmpeg(room_correction_params(stage, INPUT_FORMAT), audio, tmp_path)
+
+    expected = np.zeros(length, dtype=np.float32)
+    expected[[0, length - 200]] = 1.0
+    expected[[100, length - 100]] = 0.25
+    assert output.shape == (length, 2)
+    np.testing.assert_allclose(output[:, 0], expected, atol=1e-6)
+
+
+def test_mono_room_correction_keeps_both_sides_of_a_stereo_stream(tmp_path: Path) -> None:
+    """One channel of taps plays on each side separately, at its own level."""
+    taps = np.zeros((200, 1), dtype=np.float32)
+    taps[0] = 1.0
+    sf.write(tmp_path / "ir.wav", taps, 48000, subtype="FLOAT")
+    audio = np.zeros((4800, 2), dtype=np.float32)
+    audio[100, 0] = 1.0
+    stage = RoomCorrectionStage(str(tmp_path / "ir.wav"), 48000, 1)
+
+    output = _run_ffmpeg(room_correction_params(stage, INPUT_FORMAT), audio, tmp_path)
+
+    np.testing.assert_allclose(output, audio, atol=1e-6)
+
+
+def test_true_stereo_room_correction_mixes_each_side_into_the_other() -> None:
+    """Four channel taps convolve L, R, R, L and sum each side's direct and cross path."""
+    stage = RoomCorrectionStage("/rc/correction.wav", 48000, 4)
+
+    assert room_correction_params(stage, INPUT_FORMAT) == [
+        "pan=4c|c0=c0|c1=c1|c2=c1|c3=c0",
+        ComplexFilter(
+            body="afir=irnorm=-1", inputs=[ComplexFilterInput(path="/rc/correction.wav")]
+        ),
+        "pan=stereo|c0=c0+c2|c1=c1+c3",
+    ]
+
+
+@pytest.mark.parametrize("soxr_present", [True, False])
+def test_room_correction_resamples_a_stream_as_the_rest_of_the_server_does(
+    monkeypatch: pytest.MonkeyPatch, soxr_present: bool
+) -> None:
+    """The stream goes to the rate of the taps and back with the resampler of the output stage."""
+    monkeypatch.setattr(
+        dsp,
+        "get_global_cache_value",
+        lambda key: soxr_present and key == CACHE_ATTR_LIBSOXR_PRESENT,
+    )
+    stream_format = AudioFormat(sample_rate=96000, bit_depth=32)
+    taps_format = AudioFormat(sample_rate=48000, bit_depth=32)
+    stage = RoomCorrectionStage("/rc/correction.wav", 48000, 2)
+
+    params = room_correction_params(stage, stream_format)
+
+    assert [params[0], params[-1]] == [
+        get_ffmpeg_resample_filter(stream_format, taps_format),
+        get_ffmpeg_resample_filter(taps_format, stream_format),
+    ]
+
+
+def _tone(freq: float, level: float = 0.25, seconds: float = 2.0) -> np.ndarray:
+    """Return a mono sine at 48 kHz."""
+    return level * np.sin(2 * np.pi * freq * np.arange(int(seconds * 48000)) / 48000)
+
+
+def _tone_db(audio: np.ndarray, freq: float) -> float:
+    """Return the peak level of a tone in the second half of 48 kHz audio."""
+    part = audio[len(audio) // 2 :]
+    window = np.hanning(len(part))
+    wave = np.exp(-2j * np.pi * freq * np.arange(len(part)) / 48000)
+    return float(20 * np.log10(2 * abs(np.sum(part * window * wave)) / np.sum(window) + 1e-12))
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_virtual_bass_adds_overtones_to_a_deep_note(channels: int, tmp_path: Path) -> None:
+    """A 50 Hz note stays and its overtones above the cutoff come, with nothing between them."""
+    audio = np.column_stack([_tone(50)] * channels).astype(np.float32)
+
+    output = _run_ffmpeg(virtual_bass_params(VirtualBass(120.0), 48000, channels), audio, tmp_path)
+
+    assert output.shape == audio.shape
+    for channel in output.T:
+        assert _tone_db(channel, 50) == pytest.approx(-12.0, abs=0.1)
+        assert [_tone_db(channel, freq) for freq in (150, 200, 250)] == pytest.approx(
+            [-27.0, -28.0, -32.5], abs=1.0
+        )
+        assert max(_tone_db(channel, freq) for freq in (175, 225, 1000)) < -80.0
+
+
+@pytest.mark.parametrize("cutoff", [80.0, 250.0])
+def test_virtual_bass_keeps_higher_notes_and_silence_as_they_are(
+    cutoff: float, tmp_path: Path
+) -> None:
+    """Notes well above the cutoff come out on their side and at their sample, silence silent."""
+    audio = np.zeros((96000, 2), dtype=np.float32)
+    # each burst rises and falls slowly, which keeps it free of deep notes
+    burst = np.hanning(24000) * _tone(4000, seconds=0.5)
+    audio[24000:48000, 0] = burst
+    audio[60000:84000, 1] = 0.5 * burst
+    params = virtual_bass_params(VirtualBass(cutoff), 48000, 2)
+
+    output = _run_ffmpeg(params, audio, tmp_path)
+    silence = _run_ffmpeg(params, 0 * audio, tmp_path)
+
+    assert output.shape == audio.shape
+    np.testing.assert_allclose(output, audio, atol=1e-4)
+    np.testing.assert_array_equal(silence, 0 * audio)
+
+
+def test_virtual_bass_plays_its_overtones_to_the_end_of_the_stream(tmp_path: Path) -> None:
+    """The end of a track that stops on a deep note has no hole."""
+    note = _tone(50)
+    audio = np.column_stack([note, note]).astype(np.float32)
+
+    output = _run_ffmpeg(virtual_bass_params(VirtualBass(120.0), 48000, 2), audio, tmp_path)
+
+    # the time the overtones lag at this cutoff, and the same part of the note one period before
+    last, before = output[-590:, 0], output[-1550:-960, 0]
+    assert np.std(last) == pytest.approx(np.std(before), rel=0.1)
+
+
+def test_virtual_bass_stays_out_of_more_than_two_channels() -> None:
+    """A stream with more than two channels plays without virtual bass."""
+    assert virtual_bass_params(VirtualBass(120.0), 48000, 6) == []
+    assert virtual_bass_params(VirtualBass(120.0), 48000, 2)
+
+
+@pytest.mark.parametrize("stream_rate", [48000, 96000])
+def test_room_correction_plays_its_virtual_bass_ahead_of_the_taps_at_their_rate(
+    stream_rate: int,
+) -> None:
+    """Virtual bass runs between the resampler of the stage and its convolution."""
+    plain = RoomCorrectionStage("/rc/correction.wav", 48000, 2, delay=2880, gain_db=-3.0)
+    virtual_bass = VirtualBass(120.0)
+    stream_format = AudioFormat(sample_rate=stream_rate, channels=2)
+
+    params = room_correction_params(replace(plain, virtual_bass=virtual_bass), stream_format)
+
+    before = room_correction_params(plain, stream_format)
+    at = 0 if stream_rate == 48000 else 1
+    assert params == [*before[:at], *virtual_bass_params(virtual_bass, 48000, 2), *before[at:]]
+
+
+def test_room_correction_with_virtual_bass_keeps_the_timing_of_the_stream(tmp_path: Path) -> None:
+    """The delay of the taps and that of the overtones both leave the stream in place."""
+    taps = np.zeros((4096, 2), dtype=np.float32)
+    taps[2880] = 1.0
+    sf.write(tmp_path / "taps.wav", taps, 48000, subtype="FLOAT")
+    note = _tone(50) + _tone(1000, 0.1)
+    audio = np.column_stack([note, note]).astype(np.float32)
+    virtual_bass = VirtualBass(120.0)
+    stage = RoomCorrectionStage(
+        str(tmp_path / "taps.wav"), 48000, 2, delay=2880, virtual_bass=virtual_bass
+    )
+
+    output = _run_ffmpeg(room_correction_params(stage, INPUT_FORMAT), audio, tmp_path)
+
+    alone = _run_ffmpeg(virtual_bass_params(virtual_bass, 48000, 2), audio, tmp_path)
+    assert output.shape == audio.shape
+    np.testing.assert_allclose(output, alone, atol=1e-5)

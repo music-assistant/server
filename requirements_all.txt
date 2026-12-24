@@ -14,7 +14,7 @@ aiojellyfin==0.14.1
 aiolibdatachannel==2026.12.20
 aiomusiccast==0.16.0
 aiosendspin[server]==14.0.0
-aioslimproto==3.7.0
+aioslimproto==3.7.1
 aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
@@ -53,8 +53,8 @@ mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.410/music_assistant_frontend-2.17.410-py3-none-any.whl#sha256=e18724ae9a7e274f72c710510012f6aa33dd8710c1b62b8a3bc29e12307e10dc
-music-assistant-models==1.1.271
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.411/music_assistant_frontend-2.17.411-py3-none-any.whl#sha256=e2c572b0689a5dd144c25ebb8700045647ca3b78e9ab5ff7b07ea35f33d23196
+music-assistant-models==1.1.272
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
@@ -77,6 +77,7 @@ pycryptodome==3.24.0
 pyheos==1.0.6
 pyjwt[crypto]>=2.10.1
 pylast==7.1.0
+pyloudnorm==0.2.0
 python-fullykiosk==0.0.15
 python-google-drive-api==0.2.1
 python-mpd2>=3.1.1
@@ -88,11 +89,13 @@ PyYAML==6.0.5
 qqmusic-api-python==0.9.1
 radios==0.3.2
 rokuecp==0.19.5
+scipy==1.18.1
 segno==1.6.6
 shortuuid==1.0.13
 snapcast==2.3.8
 soco==0.32.0
 soundcloudpy==0.1.4
+soundfile==0.14.0
 soxr==1.1.0
 srptools==1.0.1
 torch==2.13.0+cpu; sys_platform == 'linux' and platform_machine == 'x86_64'
@@ -106,7 +109,7 @@ uv>=0.8.0
 websocket-client==1.9.2
 wiim==0.4.1
 xmltodict==1.0.4
-ya-passport-auth==2.2.1
+ya-passport-auth==2.3.0
 yadisk==3.4.1
 yandex-music[async]==3.2.3
 yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8

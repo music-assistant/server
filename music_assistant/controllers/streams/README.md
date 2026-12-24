@@ -135,11 +135,11 @@ Supporting modules in `helpers/`:
 ### Buffer Modes
 
 - **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size, keeping a fifth of the window, at most 60 seconds (`PLAYED_AUDIO_RETENTION`), of played audio for skipping back: 12 seconds on Minimal, 60 on Balanced and Maximum
-- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially. A radio station has no start: a request for any position joins its buffer where it is, while its source runs and no other request reads it, so a player that asks twice at the start (a Sonos does) gets one stream of the station. A request that would share the buffer with another reader gets a buffer of its own, as each chunk goes to one reader only. An item that can not seek but has a start gets a new buffer when asked for audio that was already read
+- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially. A radio station has no start: a request for any position joins its buffer where it is, while its source runs and no other request reads it, so a player that asks twice at the start (a Sonos does) gets one stream of the station. A new reader first gets the last seconds the reader before it took, as many as the station buffers before it starts: that player drops what its first request read, so its second one would start without a reserve otherwise. A request that would share the buffer with another reader gets a buffer of its own, as each chunk goes to one reader only. An item that can not seek but has a start gets a new buffer when asked for audio that was already read
 
 ### Filling and Reading
 
-Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns. For a realtime source enough is one second, as every second asked for is a second of delay. The first item of a playback session on a realtime source that allows a single stream banks `REALTIME_COLD_START_BANK` seconds when it has less than `REALTIME_COLD_START_MAX_REMAINING` seconds left: the next item can only start once it ended, and without a lead a player can drop out in the silence that restart leaves (a Sonos Era 100 does).
+Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns. For a realtime source enough is one second, as every second asked for is a second of delay. A radio station needs two: one that sends no burst at its start fills one chunk per second, so a player that starts on a single chunk runs dry before the next one is in. The first item of a playback session on a realtime source that allows a single stream banks `REALTIME_COLD_START_BANK` seconds when it has less than `REALTIME_COLD_START_MAX_REMAINING` seconds left: the next item can only start once it ended, and without a lead a player can drop out in the silence that restart leaves (a Sonos Era 100 does).
 
 Playback reads through `get_stream()`. It hands out the buffered chunks as they are, and runs them through ffmpeg only when filters apply or another PCM format is asked for. Underneath it, `get_raw_stream()` reads the stored PCM from the seek position on and applies the gain of volume normalization when it is given a gain stage.
 
@@ -163,9 +163,10 @@ Once its source is opened, a buffer also knows the length of the item: `source_d
 A player that moves on to another track by itself, after a skip on the speaker or a track it gave up
 on, leaves the old track's buffer filling. On a provider with a stream limit that buffer holds the
 slot the new track needs, so the single-item route cancels it once the player asks for another track
-and no open request still streams the old one. A track whose buffer still holds its audio from the start
-(`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request for it cancels nothing: a new
-leader of a group asks again for the track that plays now after the old leader fetched the next one.
+and no open request still streams the old one. A track whose buffer still holds its audio from
+where its stream starts (`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request
+for it cancels nothing: a new leader of a group asks again for the track that plays now after the old
+leader fetched the next one.
 
 - **Users**: a buffer keeps track of its users (`BufferUser`). `get_buffer()` lists whoever only waits for the first audio, `get_raw_stream()` every open read stream (a speaker's request, a direct PCM consumer, the flow stream and the fade-in it collects ahead of time, a fade into the next track), and `get_queue_item_stream()` holds one user from the moment it takes the buffer until it ends, so the wait for a source slot and the time before its first read count as well.
 - **Claims**: a stream also claims the queue item it decided to play (`ItemClaims`). The claim is on the item, so it holds whichever buffer the item has or gets, also before the stream has it and when someone else creates it: the item stream for its whole life, the flow stream from the moment it selects a track. The route that serves a single item to a speaker claims it as well (`claim_item()`), from the moment it accepts the request until the request ends, so a queue change while the response is set up leaves the track the speaker asked for alone. Every stream takes its own claim away when it ends. A claim counts for the playback session its stream is part of, and no longer once the queue the item is on plays in another session or in none.
@@ -296,7 +297,7 @@ A live source skips the buffer and the steps up to the encode: `get_audio_source
 
 The flow, single and source routes also serve the parts of an HLS stream, under their url plus `/index.m3u8`, `/init.mp4` or `/<n>.m4s`.
 
-In the flow and single routes `queue_id` names the queue that plays and `player_id` who renders it: the ids of two things, also when a queue plays on its own player. A stream is asked for under the id of a protocol (or a player), and `PlayerController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none. A leader that asks for the streams of its group's queue under the player of the group, as a Sonos speaker does, has them rendered by whoever leads the group at that moment.
+In the flow and single routes `queue_id` names the queue that plays and `player_id` who renders it: two roles, also when one queue id fills both. A stream is asked for under the id of a protocol, a player or a queue, and `PlayerController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none. A queue's id stands for the own protocol of the queue's player, whichever output the player has selected. A Sonos speaker names the queue's id in the items of a cloud load of its own queue or of a group's queue, so those of a group's queue follow a change of its leader; a stream over its stream url names the speaker.
 
 Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start by one rule, which `resolve_stream_url` and `get_stream` both apply. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. A radio station or a live source never plays in flow mode.
 
@@ -346,16 +347,20 @@ A player can close a stream that does not end by itself: the flow stream before 
 
 - A player that asks to continue the flow stream or the stream of a radio station after the bytes it holds (a `Range` request) gets a `416`, and the queue restarts: a new stream can not continue the old one. A Cast receiver sends such a request after it lost the connection; an Android player (such as Fully Kiosk) sends one when it reopens a radio station, and gives up on a `200`.
 - A flow stream that already went out to its end gets a `404`, as a player that opens it again (Sonos reconnects to a stream url that ended) would replay the current track. A range request gets a `416` instead, which lets a Cast receiver play out what it holds and finish.
+- So does a GET for a radio item whose audio already went out to a player in full in the session (`served_to_end()`), such as a station whose source ended, other than for a part of an HLS stream. The queue then moves past the item (`move_past_ended_item()`): a player that opens its stream again would replay it over and over.
 - A Cast receiver that reports a playback error has its queue restart the flow stream through `restart_lost_stream()`.
 
 ### Titles in the Stream
 
-A stream can carry the title of what it plays as ICY metadata, framed into its audio (`_IcyFraming`), when the player asks for it (`Icy-MetaData: 1`). The title is the one shown for the item the stream plays now, not for the item that is being buffered.
+A stream without an end plays more than one title, so it can carry the title of what it plays now as ICY metadata, framed into its audio (`_IcyFraming`). It does when the player asks for it (`Icy-MetaData: 1`) and the ICY metadata setting of its protocol (`PlayerProtocol.icy_metadata`) is on: basic for the title, full for the image too. That one setting counts for each of these streams:
 
-- The flow stream carries them as the ICY metadata setting of the protocol says: disabled (the default), basic, or full, with the image of the item.
-- The stream of a radio station carries them for a player that shows them (`PlayerProtocol.shows_stream_titles`), whatever that setting says.
-- So does the stream of a live source, with the title its plugin reports for what it plays now (`AudioSourceSession.stream_metadata`), or the name of the source until it reports one.
-- Any other stream carries none, and neither does a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)).
+- The flow stream, with the title shown for the item the stream plays now, not for the item that is being buffered.
+- The stream of a radio station.
+- The stream of a live source, with the title its plugin reports for what it plays now (`AudioSourceSession.stream_metadata`), or the name of the source until it reports one.
+
+The setting is off by default, as some players that ask for the metadata handle it badly. `PlayerProtocol.default_icy_metadata` turns it on for a player that is known to show the titles, and leaves the setting out for one that never asks for them or gets them in another way.
+
+Any other stream carries none, and neither does a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)).
 
 ### The Length of a Stream
 
@@ -382,10 +387,10 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 | `Delivery.STREAM` | A stream without a length, for what goes out in no other way | Every player, apart from a codec it takes only as HLS |
 | None: the provider calls `get_stream()` | Raw PCM of the same media | AirPlay, Sendspin, Snapcast, the MSX bridge and the universal group |
 | `requires_content_length` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
-| `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers, which beep at a WAV file that ends short, and DLNA renderers other than LinkPlay ones, some of which play the track again |
+| `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
-| `shows_stream_titles` | The titles of a radio station or a live source inside its stream (see [Titles in the Stream](#titles-in-the-stream)) | Sonos S1 and S2 speakers |
+| `default_icy_metadata` | The titles inside its streams without an end unless the user turns that off, or no setting for it when it is None (see [Titles in the Stream](#titles-in-the-stream)) | On: Sonos S1 and S2 speakers and Raumfeld rooms. None: Cast devices, squeezelite players, MusicCast devices, Samsung WAM speakers, Fully Kiosk and ESPHome media players |
 
 #### The Length of a Source
 
@@ -413,7 +418,7 @@ A file asks for a known duration, WAV or MP3 as output codec (the two whose size
 
 The choice is made once. What the first request for the audio of an item is answered with stands for the rest of the playback session of its queue: a duration that only becomes known while the item plays, or a setting that changes, does not turn the stream a player holds into a file, or its file into a stream. One thing is asked again at every request, because it is about the next play of an item within the same session: a track that comes around again with the mixes of its play before (see [A Track with Its Mixes](#a-track-with-its-mixes)) gets a stream, whatever it got before.
 
-Whoever asks before that request settles nothing. A probe (`HEAD`) is answered from what is known then.
+Whoever asks before that request settles nothing. A probe (`HEAD`) is answered from what is known then, and settles neither how the item goes out nor the length of its file: a later probe gets the same answer, but the first request for the audio from the first byte declares the length again, from what is known by then. A first request for another part keeps the size the probe told, as the player counts on it.
 
 A provider that tells its player whether an item can be fetched in parts (`stream_url_serves_as_file`) gets the answer the request is expected to get. That answer checks the size of the file too, in the format the item will be sent in (`StreamsAudio.item_output_format`), and in the largest format the player takes for an item whose stream details are not loaded yet, so it can turn out too careful for an item that is not loaded.
 
@@ -427,7 +432,7 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 
 #### The Declared Length
 
-- The declared length is exact when the track was decoded to its end before the first request. Else, when the source of the track reports its length to a fraction of a second (`AudioBuffer.source_duration`, which the provider of a custom stream reported, an earlier stream measured, or ffmpeg read from a header), that length is declared with `PRECISE_LENGTH_MARGIN` on top, for the little more audio a source decodes to. It is the length of the audio that plays. The duration of the item and the one its provider gives (the stream details) can be those of another version of the song, as with a library item that has several, so they only count when they say there is more: when one of them is longer than rounding the source's length explains (by more than half a second), or when the source reports no length or one in whole seconds and none was measured, was not opened yet when the first request comes, or starts at a position its seek only lands near, the longest of the three plus a second is declared. More audio than declared is cut off, and logged with how much it is.
+- The declared length is exact when the track was decoded to its end before the first request for its audio. Else the length of its source is declared (`AudioBuffer.source_duration`): as it is when that length is exact (`AudioBuffer.source_duration_exact`: the provider of a custom stream reported it, or an earlier stream measured it), and with `PRECISE_LENGTH_MARGIN` on top when ffmpeg read it from a header to a fraction of a second, for the little more audio a source decodes to. It is the length of the audio that plays. The duration of the item and the one its provider gives (the stream details) can be those of another version of the song, as with a library item that has several, so they only count when they say there is more: when one of them is longer than rounding the source's length explains (by more than half a second), or when the source reports no length or one ffmpeg read in whole seconds, was not opened yet when the first request comes, or starts at a position its seek only lands near, the longest of the three plus a second is declared. More audio than declared is cut off, and logged with how much it is.
 - A podcast episode does not go by its listed duration. A feed lists an episode without the ads its host adds to every download, so the audio that plays can be minutes longer.
   - The stream of an episode takes the length ffmpeg reads from its source whenever that is longer than the listed one (`take_source_length` in `source_length.py`), also when ffmpeg estimated it. Such an estimate is the size of the file divided by the bit rate of its first frames: exact for audio at a constant bit rate, and kept in whole seconds.
   - An episode is only a file once its source told a length (`AudioBuffer.source_length_read`, or a length of its own in `AudioBuffer.source_duration`) or was read to its end. Until its source is open only the feed's duration is known, which is why the first request for its audio waits for the source, and a source without a size (a stream its provider pipes in, a server that sends no size) gives ffmpeg nothing to estimate from: such an episode keeps the stream without a length.
@@ -470,7 +475,7 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 
 #### A Player that Resumes by Itself
 
-- A GET for a file the player asked for before, of the item the queue plays now, means the player resumed or seeked by itself: the stream calls `PlayerProtocol.on_file_requested_again`. A player that does not report its new position by itself (see [Players by Trait](#players-by-trait)) reads its state back from the device then.
+- A GET for a file the player fetched before (a probe does not count), of the item the queue plays now, means the player resumed or seeked by itself: the stream calls `PlayerProtocol.on_file_requested_again`. A player that does not report its new position by itself (see [Players by Trait](#players-by-trait)) reads its state back from the device then.
 - A stream without a length has no parts to ask for. A Sonos speaker that is told to play on at the speaker itself after a pause in such an item asks for the item again, and would go on to the next one. Its provider takes that second request (`on_queue_position_served`) as the sign to load the item again at the position the speaker reports, unless the item goes out as a live HLS stream that waits for the speaker (`StreamsController.pauses_in_place`): the speaker plays on in that by itself.
 
 #### A Track with Its Mixes
@@ -580,18 +585,19 @@ A provider can report what plays in a live source or on a radio station with `Au
 - Under Automatic a radio station counts as an item without a value of its own: what an earlier play measured is not put in its stream details but is its first estimate, so the station plays at a gain from it and the measurement of this play can correct that. Measured loudness and Fallback fixed gain apply a station's stored value as its own
 - That gain is an `ItemGain` (`item_gain.py`): a function of the position in the item, kept in `ItemGains` keyed on the item's stream details. Every stream of the item gets the same gain at the same position: a seek, a resume, another reader of the same item, a part of a file read again, the fade into a track and its own audio after the fade. It ends with the stream details: when they are replaced (expired, or another copy of the item chosen), the next stream chooses a gain again, from what is known by then. A station's rolling buffer counts positions from its own start, so a new one plays on at the gain the station reached
 - The gain may get one slow correction while the item plays (`NORMALIZATION_CORRECTION_RATE_DB` per second), always from the first second no reader has had yet, so audio once sent never changes: either way once the whole item (or its first 10 minutes; for an episode or audiobook resumed anywhere, any 10 minutes, which tell spoken word about as well as the whole) is measured; for music down only, once a minute of it measures more than `NORMALIZATION_CORRECTION_MIN_DB` louder than the estimate (a running measurement reads low early on and would turn quiet intros up); for a station, an episode or an audiobook either way after 45 seconds beyond that margin. The running value comes from the loudness provider (`AudioAnalysisProvider.running_loudness()`), read from ebur128's frame log, of which only the latest value is kept. A correction goes to the gain the measurement asks for, up or down. A correction that would change nothing does not use up the one correction
-- `GainStage` applies the gain to each whole second it reads from the buffer, before a seek trims it, and hands 32-bit float PCM on to the filters. It is checked for a correction before each second. An item with a loudness value of its own keeps the static `volume=` filter
+- `GainStage` applies the gain to each whole second it reads from the buffer, before a seek trims it, and hands 32-bit float PCM on to the filters. It is checked for a correction before each second. An item with a loudness value of its own and a track of an album keep the static `volume=` filter
 - Fixed gain and the fallback of Fallback fixed gain read `volume_normalization_fixed_gain_radio` for radio and `volume_normalization_fixed_gain_tracks` for everything else
 - A track played as part of an album (`StreamDetails.prefer_album_loudness`, set by the queue: played from an album, not picked by a mix, not repeated on its own) plays at the loudness of the whole album (`loudness_album`) once that is known: under every method but Disabled and Fixed gain that value is its measurement, also when the track has no value of its own. It comes from tags or the music provider, or else from the stored values of the tracks the queue plays of the album: the run of queue items around the track that play as part of the same album (a mixed-in item or another album ends it, an album enqueued twice in a row counts once), so the lookup makes no call to the music provider. `AudioAnalysisController.get_album_loudness()` reads their values in a few batched queries on the unique index, per track the value from tags or the provider over the measured one, and `album_loudness_from_tracks()` takes their mean energy weighted by duration. That comes within about 0.1 dB (median) of a measurement of the whole album, where a plain mean of the values can be several dB off. It needs tracks with a value covering `ALBUM_LOUDNESS_MIN_COVERAGE` (90%) of the playing time of that run, so an unplayable track, an interlude too short to measure or a silent hidden track does not keep the album from ever getting a value
 - That album value is worked out at each track start and never stored, so a new or deleted measurement needs no bookkeeping. It is looked up only when it would set the gain (not when normalization is off, under Disabled or Fixed gain, nor for an item that keeps the gain it started with), while the buffer gets ready, and waited for at most `LOUDNESS_ESTIMATE_WAIT_SECONDS` together with the estimate after that; a late or failed lookup plays the track as if the album had no value
-- Until the album has a value, Automatic plays each track on its own (its own value, else an estimate), Measured loudness plays all of the album's tracks unadjusted, and Fallback fixed gain plays them all at the fixed gain, also a track that has a value of its own: so the album keeps its balance
+- Until the album has a value, every method plays all of its tracks alike, also a track that has a value of its own, so the album keeps its balance: Automatic at one estimated gain, Measured loudness unadjusted, and Fallback fixed gain at the fixed gain
+- That estimated gain comes from what is known when the first of its tracks starts: the other tracks of the album, else the track's own value, else other related audio, else the fixed gain. Every other track of the run takes it over from a track that has it (`StreamsAudio._get_album_run_gain()`), in whatever order they play, unless the target loudness was changed in between. It is never corrected, and an estimate never turns an album up: a correction would move the level within the album, and without one a quiet intro would make the whole album far too loud
 - A run plays on as it started: a track whose previous item in the run started playing without the album's value (`StreamsAudio` notes each album item whose stream starts, by its stream details) plays without it too, without reading the stored values. So the first play of an album, whose tracks are measured while it plays, does not switch to the album's value for its last tracks; the next play of the album, or its first track again (repeat), gets the value. An item skipped before it started does not count
-- A positive gain is followed by a limiter (`NORMALIZATION_LIMITER_CEILING_DB`), and so is every stream of an item on an estimate, whose gain can still be corrected upwards; unless the player's DSP runs and owns the limiting. The limiter leaves audio under its ceiling untouched
+- A positive gain is followed by a limiter (`NORMALIZATION_LIMITER_CEILING_DB`), and so is every stream of an item whose gain can still be corrected upwards (one on an estimate that does not play as part of an album); unless the player's DSP runs and owns the limiting. The limiter leaves audio under its ceiling untouched
 
 **Known limits:**
 
 - Two queues that play the same unmeasured item at the same time share one analysis, whose final value reaches the stream details of only one of them; the other gets no correction from it
-- An item on an estimate always plays through the limiter, so on such a play its peaks above the ceiling are limited also when its gain ends between -2 and 0 dB
+- An item on an estimate, other than a track of an album, always plays through the limiter, so on such a play its peaks above the ceiling are limited also when its gain ends between -2 and 0 dB
 
 ### Smart Fades Analysis
 - Produced by the `smart_fades` audio analysis provider (`providers/smart_fades/`), for music tracks only (`MediaType.TRACK`): live through `AudioAnalysisController.start_analysis()` while a track streams, and by the background scan for local files
@@ -713,17 +719,36 @@ audio stream:
 
 A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead
 of the process that encodes the stream. A stream with the stage plays a DSP change without a
-restart. Any other stream runs in one process as before, and a DSP change restarts it.
+restart. Any other stream runs in one process as before, and a DSP change restarts it. The
+player's room correction runs in that process too, ahead of the filters, and a change of what
+it plays counts as a DSP change. A room correction session can replace it in memory by a
+version it previews (`set_room_correction_preview`), and switch it and the DSP off for a test
+signal (`set_dsp_bypass`). The DSP details name the profile that plays, and none for a preview.
+Their state is that of the player's DSP, so it is disabled while a correction plays with the DSP off.
+An output whose audio either one changes is never reported bit perfect.
+
+A correction can push audio at full scale over full scale, measured up to +1.5 dBFS for a level
+only version, +2.8 dBFS with the bass timing and +4.4 dBFS with the full timing corrected. So
+the output plan puts a limiter right after the correction while the player's DSP is off, built
+as a Safety Limiter filter at its defaults and listed as one in the DSP details. With the DSP
+on it adds none, the chain after the correction is the user's own. Every version of a preview
+follows the same rule, also the one without correction. The limiter of volume normalization
+sits ahead of the correction and follows its own rule: it stays while the player's DSP is off,
+so such a stream can have both.
 
 Which stream gets the stage:
 
 - A stream that starts within 5 minutes of the last time a user saved the player's DSP
-  (`config/players/dsp/save` or `config/players/dsp/apply_preset`). So the first save restarts
-  playback once, the stream that replaces it gets the stage, and later saves are seamless.
+  (`config/players/dsp/save` or `config/players/dsp/apply_preset`) or set its room correction
+  (`room_correction/set`). So the first save restarts playback once, the stream that replaces it
+  gets the stage, and later saves are seamless.
 - It keeps the stage until it ends, also when the 5 minutes are over. A stream that starts
   after them runs in one process again.
 - A DSP change that is no save, as after a group change or a removed impulse response, starts
   no such 5 minutes.
+- A stream that starts while a room correction session holds the player's DSP live
+  (`hold_dsp_live`): from its start or its last command until it is saved, ends or closes as
+  idle. A hold counts as those 5 minutes do, for a Sendspin session too.
 - A stream whose output plan plays the player's loudness (see
   [DSP loudness filter](#dsp-loudness-filter)), also without a save. A group that cannot run
   DSP plays no loudness, so its stream gets no stage for it.
@@ -798,8 +823,9 @@ How restarts for a DSP change behave:
 When a changed DSP config is heard:
 
 - The newest stored DSP config of a player is followed by one `PLAYER_DSP_APPLIED` for that
-  player: after a save, and after a removed preset or impulse response changed the config of
-  the player. Its data is the seconds (float) from the event until the listener hears the
+  player: after a save, after a removed preset or impulse response changed the config of the
+  player, and after a change of the room correction it plays, which publishes the unchanged
+  config again. Its data is the seconds (float) from the event until the listener hears the
   stored config. A config that a newer one replaced before its event was sent gets none, and
   so does the config of a player that was removed.
 - A client shows a change as pending from its own save, or from the

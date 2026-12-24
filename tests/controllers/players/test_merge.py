@@ -47,6 +47,7 @@ from music_assistant.controllers.config.player_split import (
     remove_player_records_of_older_versions,
 )
 from music_assistant.controllers.players.lifecycle import REMOVE_UNAVAILABLE_GRACE
+from music_assistant.controllers.room_correction.models import ProfileCorrection, ProfileDetails
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 from tests.scenarios.harness import (
@@ -756,6 +757,12 @@ async def _dsp(scenario: Scenario, tv: _TwoPlayers) -> None:
     await scenario.mass.config.save_dsp_config(tv.younger_id, DSPConfig(enabled=True))
 
 
+async def _room_correction_profile(scenario: Scenario, tv: _TwoPlayers) -> None:
+    correction = ProfileCorrection(sample_rate=48000, channels=1, delay_samples=0)
+    details = ProfileDetails(session_id="session-1", correction=correction, level_match_db=0.0)
+    await scenario.mass.room_correction.profiles.add(tv.younger_id, "Sofa", details, b"")
+
+
 async def _queue_settings(scenario: Scenario, tv: _TwoPlayers) -> None:
     await scenario.mass.config.save_player_queue_config(
         scenario.mass.player_queues.queue_id_for(tv.younger_id),
@@ -801,6 +808,7 @@ async def _in_active_group(scenario: Scenario, tv: _TwoPlayers) -> None:
         _protocol_setting,
         _protocol_setting_next_to_stored_state,
         _dsp,
+        _room_correction_profile,
         _queue_settings,
         _played,
         _group_member,
@@ -812,6 +820,7 @@ async def _in_active_group(scenario: Scenario, tv: _TwoPlayers) -> None:
         "protocol_setting",
         "protocol_setting_next_to_stored_state",
         "dsp",
+        "room_correction_profile",
         "queue_settings",
         "queue_items",
         "group_member",

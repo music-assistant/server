@@ -130,7 +130,13 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   of its protocols renders the audio, and a player whose protocols are all detached keeps its queue.
   A move of the music to another player (`transfer_queue`) swaps the queues of the two players: the
   target gets the queue that holds the music, with its items, position and play settings, and the
-  source gets the target's queue, emptied. A queue keeps its id; only the links change.
+  source gets the target's queue, emptied. A queue keeps its id; only the links change. A player
+  that took the source's playback session over gets the queue the same way while it plays
+  (`move_playing_queue`): the queue keeps its session, play state and position, and the source's
+  new queue is idle. Within `changing_hands` neither queue follows a report of any player, so the
+  stop of the player that steps out never reaches the moved queue; at the end each follows its
+  player again. A room correction session holds the queue of its player the same way while a test
+  signal plays, which the queue would take for its own item.
 - **Active means active-source.** A queue is considered active only when the player's active source
   is this queue's id (or none); when inactive with no prior state it is forced idle.
 - **Transitioning queues are skipped.** While a `queue_id` is marked as transitioning, incoming
@@ -279,11 +285,11 @@ cost is one `get_expiration` per registering player with nothing under its playe
 lookups of the items rows when there is a state row), and one awaited save of `settings.json` per
 player that gets a stored link, once.
 
-**A move.** `transfer_queue` stores the link of both players, also for a player without a stored
-config, whose queue is no longer the one its id derives from. It exchanges their settings nodes
-`player_queues/<queue id>`, each written with its `queue_id` rewritten, so every player keeps its
-own queue settings; when only one of the two has a node, it moves to the other key. The saved rows
-stay under their queue id, so they go with the queue.
+**A move.** `transfer_queue` and `move_playing_queue` store the link of both players, also for a
+player without a stored config, whose queue is no longer the one its id derives from. They exchange
+their settings nodes `player_queues/<queue id>`, each written with its `queue_id` rewritten, so
+every player keeps its own queue settings; when only one of the two has a node, it moves to the
+other key. The saved rows stay under their queue id, so they go with the queue.
 
 **Removal.** A player removed for good loses its saved queue under its queue id and its player id
 (`purge_saved_queue_of_player`), and its queue settings under both ids and its link
@@ -442,8 +448,16 @@ stream counts as lost is described in
 [A Request for a Queue Stream](../streams/README.md#a-request-for-a-queue-stream)). A session
 restarts once, and a queue at most `LOST_FLOW_RESTART_LIMIT` times within
 `LOST_FLOW_RESTART_WINDOW` seconds; a queue halted by a command, a step or start that has not
-played yet, a fully generated flow stream and a player switched off at its power control do not
-restart. The restart waits for the playback lock and gives up when a command went first.
+played yet, a fully generated flow stream, an item whose audio already went out in full and a
+player switched off at its power control do not restart. The restart waits for the playback lock and gives up when a command went first.
+
+When a player asks again for a radio item whose audio already went out to it in full in the
+session, such as a station whose source ended, the streams controller refuses the request and asks
+the queue to move past the item (`move_past_ended_item`). The queue starts the next item, or stops
+the player when there is none: the item stays the current one and the queue is not ended, as a
+station can be played again. Repeated requests share one move. The move waits for the playback
+lock and gives up when a command went first, a step or start has not played yet, or the queue
+moved to another item or session.
 
 A queue stops once `SOURCE_FAILURE_LIMIT` of its items in a row got no audio from their source
 (`report_source_failure`) without audio of an item reaching the player in between, so it does not
@@ -501,8 +515,8 @@ A buffer that still fills holds one of its provider's stream slots. Who uses a b
 stream claims the item it decided to play from before it has any of the item's audio, is described
 in [Buffer Lifecycle](../streams/README.md#buffer-lifecycle) in the streams README. A claim holds
 its item only for the playback session its stream is part of: once the queue stopped or started
-over, or moved to another player (which plays it in a session of its own), a stream that is still
-open from before holds nothing of the playback that followed.
+over, or moved to another player that starts it again (in a session of its own), a stream that is
+still open from before holds nothing of the playback that followed.
 The buffer such a stream still reads keeps it as a user. A queue keeps the
 audio that is in its scope and gives the rest up. A buffer is in scope while a stream reads it or
 holds it to read it. Otherwise it is in scope while it is still the buffer of its item and that item

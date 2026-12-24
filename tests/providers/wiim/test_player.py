@@ -2182,6 +2182,43 @@ class TestCommandSourceOverride:
 
         assert player._attr_active_source == "optical"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("play_mode", "source", "starts_it"),
+        [
+            ("Line In", "line_in", True),
+            (SOURCE_NETWORK, "line_in", False),
+            ("Optical In", "line_in", False),
+            ("Bluetooth", "bluetooth", False),
+        ],
+    )
+    async def test_select_source_starts_an_input_the_device_stopped_on(
+        self,
+        mock_provider: MagicMock,
+        mock_wiim_device: MagicMock,
+        play_mode: str,
+        source: str,
+        starts_it: bool,
+    ) -> None:
+        """Picking the input a stopped device is still on starts that input again."""
+        mock_wiim_device.play_mode = play_mode
+        mock_wiim_device.playing_status = PlayingStatus.STOPPED
+
+        async def _switch(mode: str) -> None:
+            mock_wiim_device.play_mode = mode
+
+        mock_wiim_device.async_set_play_mode.side_effect = _switch
+        player = _wiim_player(
+            provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device
+        )
+        player.update_state = MagicMock()  # type: ignore[misc,method-assign]
+        _attach(player)
+
+        await player.select_source(source)
+
+        mock_wiim_device.async_set_play_mode.assert_awaited_once()
+        assert mock_wiim_device.async_play.await_count == int(starts_it)
+
 
 class TestExternalSessionFromThePolledStatus:
     """A session another app started is named from the player status the SDK already polls."""

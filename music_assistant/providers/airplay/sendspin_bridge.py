@@ -1008,15 +1008,7 @@ class SendspinAirPlayBridge:
                 # or the group broke up meanwhile
                 if session.synced_to or len(session.group_members) <= 1:
                     return False
-                group = players.get_player(player.active_group) if player.active_group else None
-                if not (
-                    group
-                    and group.own_protocol
-                    and await group.own_protocol.on_session_leader_lost(session)
-                ):
-                    await players._handle_set_members(
-                        player, player_ids_to_remove=[player.player_id]
-                    )
+                await players.handle_session_leader_loss(player, session)
         except Exception as err:  # noqa: BLE001 - the speaker still leaves the session itself
             self.logger.warning(
                 "Could not hand the Sendspin session of %s over to its group: %s",

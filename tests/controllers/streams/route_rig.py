@@ -31,6 +31,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -896,6 +897,7 @@ def single_item_handler_stopping_early(
     mass.player_queues.get_item.return_value = queue_item
     mass.config.get_raw_core_config_value.return_value = 8
     protocol = MagicMock(protocol_id="player-1", display_name="Player")
+    protocol.icy_metadata = IcyMetadata.DISABLED
     protocol.provider.domain = player_provider_domain
     protocol.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
     mass.players.get_output_protocol.return_value = protocol
@@ -980,8 +982,8 @@ def flow_handler_stopping_at_encode(
     )
     mass.player_queues.flow_stream_finished.return_value = False
     mass.player_queues.get_item.return_value = start_queue_item
-    mass.config.get_protocol_value.return_value = "disabled"
     protocol = MagicMock(protocol_id="player-1", display_name="Player", group_members=[])
+    protocol.icy_metadata = IcyMetadata.DISABLED
     protocol.requires_content_length = False
     mass.players.get_output_protocol.return_value = protocol
 
@@ -1097,11 +1099,11 @@ def native_handler_stopping_at_output_plan(
     mass.player_queues.flow_stream_finished.return_value = False
     mass.player_queues.get_item.return_value = queue_item
     mass.config.get_raw_core_config_value.return_value = 8
-    mass.config.get_protocol_value.return_value = "disabled"
 
     group_members = ["protocol-1", "protocol-2"]
     protocol = MagicMock(protocol_id="protocol-1", display_name="Player")
     protocol.group_members = group_members
+    protocol.icy_metadata = IcyMetadata.DISABLED
     protocol.supported_features = set()
     protocol.requires_content_length = False
     mass.players.get_output_protocol.return_value = protocol

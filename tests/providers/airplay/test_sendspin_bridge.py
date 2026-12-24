@@ -38,6 +38,7 @@ import logging
 import time
 from collections.abc import Coroutine
 from contextlib import nullcontext, suppress
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,6 +49,7 @@ from aiosendspin.server.roles import AudioChunk
 from music_assistant_models.enums import IdentifierType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed, ResourceBusyError
 
+from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.providers.airplay.bridge_role import AirPlayBridgeRole
 from music_assistant.providers.airplay.constants import (
@@ -3772,6 +3774,9 @@ def _make_failed_bridge(
     cast("MagicMock", bridge.airplay_player).player.active_group = active_group
     group = players.get_player.return_value
     group.own_protocol.on_session_leader_lost = AsyncMock(return_value=handed_over)
+    players.handle_session_leader_loss = partial(
+        PlayerController.handle_session_leader_loss, players
+    )
     client = _make_grouped_client()
     bridge._sendspin_client = client
     bridge._release_streaming()

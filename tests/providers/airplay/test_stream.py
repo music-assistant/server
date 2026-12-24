@@ -3093,8 +3093,16 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "ready_in_ms=0 ready_at_unix_ms=0"
     )
     assert stream._clock_stall_warned is True
+    assert player.ptp_clock_stalled_mode == player.streaming_mode
     player.provider.mass.config.set_protocol_value.assert_not_called()
     player.provider.mass.create_task.assert_not_called()
+
+    # a later clock that the receiver answers takes the stall back
+    stream._handle_status_line(
+        "[STATUS] clock_ready mode=ptp state=ready streak_ms=2000 exchanges=8 "
+        "ready_in_ms=0 ready_at_unix_ms=1750000002300"
+    )
+    assert player.ptp_clock_stalled_mode is None
 
     # A superseded stream's stalled clock is the newer session resetting it on
     # the receiver, not a verdict about the device: it does not report a
@@ -3107,6 +3115,7 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "ready_in_ms=0 ready_at_unix_ms=0"
     )
     assert superseded._clock_stall_warned is False
+    assert superseded_player.ptp_clock_stalled_mode != superseded_player.streaming_mode
 
 
 def test_native_control_failure_warns_once_and_never_touches_config(
@@ -5902,7 +5911,7 @@ async def test_auth_failed_surfaces_authentication_failed_error() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["auth_required", "auth_failed"])
 async def test_refused_connection_is_not_reported_as_a_password_problem(code: str) -> None:
-    """A device that turns the handshake away points at pairing, not at a password."""
+    """A device that refuses the connection points at its speaker access and pairing, not at a password."""
     stream = AirPlayStream(_make_player())
     stream._handle_status_line(f'[STATUS] error code={code} http=403 detail="refused"')
     stream._process_ended.set()
@@ -5914,6 +5923,7 @@ async def test_refused_connection_is_not_reported_as_a_password_problem(code: st
         await stream.wait_for_connection()
 
     assert err.value.translation_key == "connection_refused"
+    assert "speaker access" in str(err.value)
 
 
 @pytest.mark.asyncio

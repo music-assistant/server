@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -305,6 +306,7 @@ async def test_a_snapcast_stream_tells_which_dsp_config_it_started_with(
     mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(session_id="session-1")
     mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     mass.config.get_protocol_value.return_value = "stereo"
+    mass.room_correction.playing_profile.return_value = None
     mass.streams.audio = StreamsAudio(cast("Any", mass))
     fake_provider._use_builtin_server = True
     fake_provider._snapcast_server_host = "127.0.0.1"
@@ -715,25 +717,100 @@ async def test_restart_kills_the_old_run_without_draining(fake_provider: MagicMo
     _running_ffmpegs[0].kill.assert_awaited_once()
 
 
-async def test_replay_during_an_explicit_stop_still_drains(fake_provider: MagicMock) -> None:
-    """A replay requested while an explicit stop drains must not skip the idle wait."""
+class _DrainingFFMpeg(_RunningFFMpeg):
+    """FFMpeg stand-in whose close plays out its input for a while, or ends once killed."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.returncode: int | None = None
+        self._exited = asyncio.Event()
+        self.proc = MagicMock()
+        self.proc.kill.side_effect = self._exited.set
+
+    async def __aexit__(self, *args: object) -> None:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self._exited.wait(), 0.3)
+        self.returncode = 0
+
+
+def _start_draining_run(
+    fake_provider: MagicMock,
+) -> tuple[SnapcastMAStream, asyncio.Task[None], AsyncMock, AsyncMock]:
+    """
+    Start a run that drains on a stop, on a stream whose next run is a mock.
+
+    :return: The stream, the running run, the idle wait and the next run.
+    """
     _running_ffmpegs.clear()
     fake_provider._snapcast_server_host = "127.0.0.1"
     fake_provider.mass.create_task.side_effect = asyncio.ensure_future
     stream = _make_stream(fake_provider, name="music")
+    stream._setup_done = True
     stream.snap_stream = MagicMock(identifier="music-1", path="tcp://0.0.0.0:4953")
-    stream._wait_stream_idle = AsyncMock()  # type: ignore[method-assign]
+    stream._wait_stream_idle = idle_wait = AsyncMock()  # type: ignore[method-assign]
+    run = stream._streamer_task_impl
+    stream._streamer_task_impl = next_run = AsyncMock()  # type: ignore[method-assign]
+    stream._streamer_task = run_task = asyncio.ensure_future(run())
+    run_task.add_done_callback(stream._on_streamer_done)
+    return stream, run_task, idle_wait, next_run
 
-    with patch("music_assistant.providers.snapcast.ma_stream.FFMpeg", _RunningFFMpeg):
-        stream._streamer_task = asyncio.ensure_future(stream._streamer_task_impl())
+
+async def test_start_during_a_stop_ends_the_draining_run_at_once(
+    fake_provider: MagicMock,
+) -> None:
+    """
+    Regression: a start that finds a stop in flight must not wait for the old run to drain.
+
+    Nobody listens to that run anymore, so playing out what FFmpeg still holds only delays
+    the new run (a queue moved to another speaker, a stop and a play at once).
+    """
+    with patch("music_assistant.providers.snapcast.ma_stream.FFMpeg", _DrainingFFMpeg):
+        stream, _, idle_wait, next_run = _start_draining_run(fake_provider)
         await asyncio.sleep(0.01)
         stream.request_stop_stream()
-        # what start_stream sets when a replay finds the run still stopping
-        stream._restart_requested = True
-        await asyncio.wait_for(stream._streamer_task, 1)
+        await asyncio.sleep(0.01)
+        # the stand-in drains for 0.3 s: a start that waits for the drain times out here
+        await asyncio.wait_for(stream.start_stream(allow_restart=True), 0.15)
 
-    _running_ffmpegs[0].kill.assert_not_awaited()
-    stream._wait_stream_idle.assert_awaited_once()
+    cast("_DrainingFFMpeg", _running_ffmpegs[0]).proc.kill.assert_called_once()
+    idle_wait.assert_awaited_once()
+    await asyncio.sleep(0.01)
+    next_run.assert_awaited_once()
+
+
+async def test_a_stop_that_no_start_follows_still_drains(fake_provider: MagicMock) -> None:
+    """A plain stop lets FFmpeg play out its input, then waits for snapserver to go idle."""
+    loop = asyncio.get_running_loop()
+    with patch("music_assistant.providers.snapcast.ma_stream.FFMpeg", _DrainingFFMpeg):
+        stream, run_task, idle_wait, _ = _start_draining_run(fake_provider)
+        await asyncio.sleep(0.01)
+        stopped_at = loop.time()
+        stream.request_stop_stream()
+        await asyncio.wait_for(run_task, 1)
+
+    assert loop.time() - stopped_at >= 0.25
+    ffmpeg = cast("_DrainingFFMpeg", _running_ffmpegs[0])
+    ffmpeg.proc.kill.assert_not_called()
+    ffmpeg.kill.assert_not_awaited()
+    idle_wait.assert_awaited_once()
+
+
+async def test_idle_wait_ends_soon_after_snapserver_reports_idle(fake_provider: MagicMock) -> None:
+    """The idle wait ends at most a short moment after snapserver reports the stream idle."""
+    loop = asyncio.get_running_loop()
+    snap_stream = SimpleNamespace(status="playing")
+    fake_provider._snapserver = SimpleNamespace(stream=lambda _name: snap_stream)
+    fake_provider.mass.closing = False
+    stream = _make_stream(fake_provider, name="music")
+
+    async def report_idle() -> float:
+        await asyncio.sleep(0.05)
+        snap_stream.status = "idle"
+        return loop.time()
+
+    idle_at, _ = await asyncio.gather(report_idle(), stream._wait_stream_idle())
+
+    assert loop.time() - idle_at < 0.12
 
 
 async def test_run_stopped_while_starting_does_not_signal_started(fake_provider: MagicMock) -> None:

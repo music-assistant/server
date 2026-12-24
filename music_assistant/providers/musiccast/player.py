@@ -38,7 +38,12 @@ from music_assistant_models.player import (
 )
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod, PlaybackQuality
+from music_assistant.constants import (
+    CONF_PLAYBACK_METHOD,
+    IcyMetadata,
+    PlaybackMethod,
+    PlaybackQuality,
+)
 from music_assistant.helpers.upnp import AVTransport, search_xml
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -162,6 +167,11 @@ class MusicCastPlayer(PlayerProtocol):
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None: it made no difference on the devices this was tested with."""
+        return None
 
     @property
     def stops_on_pause(self) -> bool:
@@ -968,7 +978,7 @@ class MusicCastPlayer(PlayerProtocol):
             default_value=True,
             # the receiver advances by itself only while it plays from its own queue
             depends_on=CONF_PLAYBACK_METHOD,
-            depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
+            depends_on_value=PlaybackMethod.PLAYER_QUEUE,
         )
 
         return base_entries + zone_entries + [auto_advance_entry] + PLAYER_CONFIG_ENTRIES

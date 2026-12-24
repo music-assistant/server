@@ -437,26 +437,38 @@ exists.
 
 ## Multi-channel players
 
-A multi-channel player combines Sendspin speakers into one player, each speaker on a channel of
+A multi-channel player combines Sendspin speakers into one player, each speaker on channels of
 its own (`players/create_multi_channel_player`, offered through
-`ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER`). The layouts are a stereo pair, a stereo pair with
-a subwoofer (2.1) and one speaker on the center channel with a subwoofer (1.1); the speakers other
-than the subwoofer are its main speakers. `players/multi_channel_layouts` lists the layouts with
-their channels in order.
+`ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER`). A speaker plays one channel, or front left and
+front right when it takes two-channel audio (one of its formats has two channels); on front left
+and right it is streamed in a two-channel format, in the codec of its first one when the codec
+it is streamed in has none. The layout of a set is every channel of its at least two speakers,
+each once. The layouts are a stereo pair,
+a stereo pair or one speaker on front left and right with a subwoofer (2.1) and one speaker on
+the center channel with a subwoofer (1.1); the speakers other than the subwoofer are its main
+speakers. `players/multi_channel_layouts` lists the layouts with their channels in order. A new
+set of one speaker on the center channel with a subwoofer plays front left and right on that
+speaker when it takes two-channel audio; a stored 1.1 set keeps its channels until the user
+changes them.
 
 - The player is a silent server-side client, like a virtual player, with a stored protocol
   `sendspin_mc_<group id>`. Its record holds the group id (32 random bytes in base64url, as the
-  Sendspin spec defines it) and per speaker its client id, name, channel and output delay
-  (`speaker_<n>_*`). Combining removes the own Sendspin protocol of each speaker; a player that
-  has no other protocol left goes with it.
-- Only the player writes its record. Its group id and the client id, name and channel of each
+  Sendspin spec defines it) and per speaker its client id, name, channels and output delay
+  (`speaker_<n>_*`). `speaker_<n>_channel` lists the channels in the order of the stream of the
+  speaker; a single string reads as a list of that one channel. Combining removes the own
+  Sendspin protocol of each speaker; a player that has no other protocol left goes with it.
+- Only the player writes its record. Its group id and the client id, name and channels of each
   speaker have no config entries, so a config save keeps them as they are. Each speaker has
   these entries:
   - `speaker_<n>_state`: a label that says whether the speaker is online.
   - `speaker_<n>_display_name`: a label with the name of the speaker.
-  - `speaker_<n>_channel_setting`: the channel the user sets, which the player takes into its
-    record, swapping with the speaker that had that channel; a value that is no channel of the
-    layout changes nothing, and neither do channels set in one save that make up no layout.
+  - `speaker_<n>_channel_setting`: the channels the user sets, as one choice
+    (`front_left||front_right` for left and right together), which the player takes into its
+    record, swapping with the speaker that had them. The choices are the channels of each
+    speaker it can swap with, and for the main speaker of a speaker with a subwoofer also center
+    or left and right; two channels only for a speaker that takes two-channel audio. A value
+    that is no choice changes nothing, and neither do channels set in one save that make up no
+    layout.
   - `speaker_<n>_output_delay`: the output delay of the speaker, which also follows a delay the
     speaker reports itself.
 - A set with a subwoofer has the settings of its crossover, above its speakers: whether the
@@ -470,7 +482,8 @@ their channels in order.
   out: a group lists the set.
 - The session of the leader gives each speaker a pipeline of its own: the DSP of the set, then
   the channel of the speaker, while it is in the group of the set. The subwoofer and a center
-  speaker play the mono sum. The streams controller adds the crossover: the subwoofer is
+  speaker play the mono sum, and a speaker on front left and right the stereo signal as it is.
+  The streams controller adds the crossover: the subwoofer is
   low-passed at the crossover frequency, unless it has a crossover of its own, and plays at its
   level; a main speaker is high-passed there while the subwoofer plays, unless the user lets the
   main speakers play the full range. Both filters are Linkwitz-Riley filters of 24 dB/octave,
@@ -499,7 +512,7 @@ their channels in order.
   reports its volume and mute together, so the one it repeats unchanged changes nothing either.
 - A speaker can be added to a set (`players/add_multi_channel_speaker`) and removed from it
   (`players/remove_multi_channel_speaker`, by its number), as long as the speakers make up a
-  layout: a subwoofer goes into a stereo pair and out again. Adding takes the speaker as combining
+  layout: a subwoofer goes into a stereo pair and out again, but stays with a single speaker. Adding takes the speaker as combining
   does; removing lets it go as taking apart does, and the speakers after it move up a number with
   all their `speaker_<n>_*` values, so the numbers stay without a gap.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
@@ -507,7 +520,8 @@ their channels in order.
   is refused.
 - The set is also stored on each of its speakers that lets a server store its multichannel group
   (`set_multichannel_group` of the Sendspin spec), so another Sendspin server finds it too: the
-  group id, the name of the set (at most 64 bytes) and the channel of that speaker. A speaker
+  group id, the name of the set (at most 64 bytes) and the channels of that speaker, in the
+  order of its stream. A speaker
   gets it when the set takes it, also when it connects again, after a change of the channels or
   the name, and when it reports another group or none: the record of the set wins. A speaker
   gets a group at most once per connection, so one that answers late gets no second copy, and
@@ -534,12 +548,12 @@ their channels in order.
   speakers themselves set it up, become the multi-channel player of that group by themselves, as
   combining makes it, with the group id, the name (else the names of the speakers) and the
   channels they report. That happens only when every connected speaker that reports the group
-  reports one channel, can go up in a set and was never let go of that group here (in either
-  state), and their channels make up a layout. So a set taken apart here stays apart, also when
+  reports channels it can play (as above), can go up in a set and was never let go of that group
+  here (in either state), and their channels make up a layout. So a set taken apart here stays apart, also when
   another server that still holds it stores its group on the speakers again. A speaker whose
   partner is not connected stays a player of its own until it is, and speakers whose reports
   make up no layout stay as they are, with nothing stored on them. A speaker that reports the
-  group of a set the provider holds joins it on the same terms when its channel makes up a
+  group of a set the provider holds joins it on the same terms when its channels make up a
   layout with the speakers of the set, such as a subwoofer that connects later. A
   group reported by speakers that do not let a server store it is combined all the same, and
   never written to them. When combining such a group fails, its speakers are players of their

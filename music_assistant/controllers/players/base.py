@@ -26,6 +26,7 @@ from music_assistant.constants import (
     CONF_POWER_CONTROL,
     CONF_VOLUME_CONTROL,
 )
+from music_assistant.controllers.player_queues.constants import QUEUE_ID_PATTERN
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -246,22 +247,36 @@ class _PlayerControllerBase(CoreController):
         Return the protocol that renders the audio a stream is asked for under a protocol id.
 
         A protocol fetches its stream under its own id. An id that names no attached
-        protocol is taken as that of a player: the protocol that renders for it now.
-        Code that holds a player id asks the player instead
-        (``get_player(player_id).resolve_output_protocol()``): a player id that is not
+        protocol is taken as that of a queue or a player. A queue's id stands for the own
+        protocol of the queue's player, whichever output the player has selected; a player's id
+        gives the protocol that renders now for the player. The queue of a removed player, or
+        one its player no longer has, gets None. Code that holds a player id asks the player
+        instead (``get_player(player_id).resolve_output_protocol()``): a player id that is not
         minted can be the id of one of its protocols, which this returns also while another
         of its protocols renders.
 
         A protocol whose streams another protocol renders, such as a group whose leader plays
         its stream, answers with that protocol (`PlayerProtocol.resolve_output_protocol`), so
-        a stream asked for under the id of a group follows a change of its leader.
+        a stream asked for under the id of a group, or of its queue, follows a change of its
+        leader.
 
-        :param protocol_or_player_id: ID of an attached protocol, else of a player or one
-            of the legacy ids of a player.
+        :param protocol_or_player_id: ID of an attached protocol, else of a queue, a player or
+            one of the legacy ids of a player.
         """
         protocol = self._protocols.get(protocol_or_player_id)
-        if protocol is None and (player := self.get_player(protocol_or_player_id)):
-            protocol = player.resolve_output_protocol()
+        if protocol is None:
+            queues = self.mass.player_queues
+            player_id = queues.player_id_for(protocol_or_player_id)
+            if player_id != protocol_or_player_id:
+                # a queue, which stands for the own protocol of its player
+                player = self.get_player(player_id)
+                if player and queues.queue_id_for(player.player_id) == protocol_or_player_id:
+                    protocol = player.own_protocol
+            # an id shaped like a queue's that no queue has is no player's either
+            elif not QUEUE_ID_PATTERN.fullmatch(protocol_or_player_id) and (
+                player := self.get_player(protocol_or_player_id)
+            ):
+                protocol = player.resolve_output_protocol()
         return protocol.resolve_output_protocol() if protocol else None
 
     def get_player_by_protocol(self, protocol_or_player_id: str) -> Player | None:
@@ -698,6 +713,7 @@ class _PlayerControllerBase(CoreController):
         def get_group_and_player_lock(
             self, player_id: str
         ) -> AbstractAsyncContextManager[None]: ...
+        def get_playback_locks(self, *player_ids: str) -> AbstractAsyncContextManager[None]: ...
         def _playback_owner_locks(
             self, player_id: str, *, hold_player: bool
         ) -> AbstractAsyncContextManager[None]: ...

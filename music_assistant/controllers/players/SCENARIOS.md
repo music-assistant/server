@@ -1646,17 +1646,80 @@ its own queue. Only a leader taken out in the member list keeps the others toget
 
 ### GROUP-8 · A playing leader that leaves hands its group to a member
 
-Kitchen leads Office and Den and plays its queue. The user ungroups Kitchen, or unchecks it in
-the member list of the group: Kitchen's queue moves to Office, which plays it as its own queue
-and leads Den. Kitchen's queue is empty, and Kitchen is no longer part of the group. Den follows
-Office the same way when it is an AirPlay speaker that plays through a Sendspin bridge.
+Kitchen leads Office and Den and plays its queue. The user ungroups Kitchen, unchecks it in the
+member list of the group or switches it off, or Kitchen reports itself off: Kitchen's queue moves
+to Office, which plays it as its own queue and leads Den. Kitchen's queue is empty, and Kitchen
+is no longer part of the group. Den follows Office the same way when it is an AirPlay speaker that
+plays through a Sendspin bridge.
+
+When their protocol lets another speaker lead the session on (AirPlay, Snapcast, Sendspin) and
+Office can play the stream as it is, the music never stops: Kitchen steps out of the session,
+the queue moves to Office while it plays, at the place it reached, and Office takes Den over. No
+speaker is told to stop or to play. A client sees Office playing its queue with the music, and
+Kitchen idle with an empty queue; no update shows the music stopped. This works for music that
+plays as one stream and for a radio station. A sleep timer set on Kitchen to the end of the track
+is cleared, and one that runs for a while stays on Kitchen. Kitchen steps out the same way when
+its provider takes it out of the group, as for a speaker that fails while it leads. Otherwise
+(GROUP-88) Kitchen stops first, and Office plays the queue again from the place it stopped.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
+  The music that plays on needs three players of a protocol that hands its session over.
 - Proven by:
   - `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
   - `test_grouping.py::test_a_leader_taken_out_in_the_member_list_hands_its_playing_queue_to_a_member`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_follows_the_new_leader`
+  - `test_grouping.py::test_a_playing_leader_that_leaves_steps_out_of_its_session_which_plays_on`
+  - `test_grouping.py::test_a_client_sees_the_music_play_on_while_its_leader_steps_out`
+  - `test_grouping.py::test_a_new_leader_with_dsp_leads_on_where_each_speaker_applies_its_own_dsp`
+  - `test_grouping.py::test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader`
+  - `test_grouping.py::test_a_member_on_a_sendspin_bridge_is_led_on_by_the_new_leader`
+  - `test_grouping.py::test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session`
+
+### GROUP-88 · A leader steps out of its session only when the member can lead it on as it is
+
+Kitchen leads Office and Den and plays its queue, on a protocol that lets another speaker lead
+the session on. Kitchen leaves the group, and in each case below it stops first: Office takes the
+queue and Den over and plays the queue again where it played. With a paused queue nothing plays.
+
+| Kitchen leaves while | Because |
+|---|---|
+| its queue is paused | there is no stream to keep |
+| its queue was just stopped, and Kitchen does not show it yet | the stream is gone |
+| its queue steps to its next track after a Next | the position is about to change |
+| the speakers take their next track ahead of time (music or a station), or play track by track | the next track would open through Office |
+| the protocol does not let another speaker lead the session on | Office can not lead it |
+| Den dropped off, while Kitchen still feeds it | the session is not the group that stays |
+| Den is taken out with Kitchen | the session is not the group that stays |
+| Den follows beside the session on another protocol | the session is not the group that stays |
+| Den can not play on the session's protocol right now, while Den itself stays available | the session could go on with Den, and the queue with Office |
+| Office has its DSP or its room correction on, or other output channels than Kitchen, on a protocol without multi-device DSP | the stream was made for Kitchen |
+| Kitchen's or Office's queue mixes in an overlay | the overlay goes with each speaker |
+
+- End-to-end: **possible with** three players of a protocol that hands its session over; the
+  case of a speaker that takes its next track ahead of time needs Sendspin players with legacy
+  clients disabled.
+- Proven by:
+  - `test_grouping.py::test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_it_first`
+  - `test_grouping.py::test_a_member_taken_out_together_with_its_playing_leader_is_not_led_on`
+  - `test_grouping.py::test_a_leader_with_a_member_beside_its_session_stops_before_it_hands_it_over`
+  - `test_grouping.py::test_a_leader_with_a_member_that_can_not_play_on_the_session_stops_before_it_hands_it_over`
+
+### GROUP-89 · A queue that changes hands while it plays follows only the speaker that took it
+
+Kitchen steps out of its playing session for Office to lead it on (GROUP-8). While Kitchen's
+device takes its time, Kitchen reports that its position started over and that it is idle: the
+queue plays on from the place it reached. When the track ends while Office takes Den over, the
+queue shows the next track as soon as Office has it. When Kitchen's device refuses to step out,
+the command fails, and Kitchen keeps its group and its queue, which plays on. When Office's device
+refuses to take Den over, the command fails, and Office plays the queue on with Den beside it.
+
+- End-to-end: **no**: it needs a device that is slow to step out of its session, or fails at it.
+- Proven by:
+  - `test_grouping.py::test_a_queue_changing_hands_follows_no_report_of_its_old_leader`
+  - `test_grouping.py::test_a_queue_changing_hands_follows_the_track_that_ended_meanwhile`
+  - `test_grouping.py::test_a_leader_whose_step_out_fails_keeps_its_group_and_its_queue`
+  - `test_grouping.py::test_a_new_leader_that_fails_to_take_the_others_over_plays_the_queue_on`
 
 ### GROUP-84 · A leader taken out in the member list hands its stopped queue to a member
 
@@ -1677,12 +1740,14 @@ Kitchen leads Office and Den, and its queue has no items. Office still holds a t
 of its own from before it joined. The user unchecks Kitchen in the member list of the group:
 Office leads Den and shows its own queue with that track. Nothing moves and nothing plays.
 Kitchen stands alone with its empty queue. Of a group of two, Office stands alone with its own
-queue, as when the group dissolves.
+queue, as when the group dissolves. Office keeps its own queue too when Kitchen's speaker still
+plays a queue that was cleared without a stop: there is no music to hand over.
 
 - End-to-end: **possible with** a third player of one kind. Clear the leader's queue, then take
   it out with `players/cmd/set_members`.
 - Proven by:
-  `test_grouping.py::test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped`
+  - `test_grouping.py::test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped`
+  - `test_grouping.py::test_a_leader_whose_playing_queue_was_cleared_hands_no_queue_over`
 
 ### GROUP-86 · A member taken out together with its leader leaves it too
 
@@ -1985,6 +2050,20 @@ as a WiiM does, still plays Downstairs, so Office is taken back.
   - `test_grouping.py::test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input_of_its_own`
   - `test_grouping.py::test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_passive_source`
 
+### GROUP-90 · A sync group that plays nothing plays the input the user selects
+
+Downstairs, a sync group of the soundbars Kitchen and Office, has not played yet or was stopped.
+Its source menu offers the inputs of Kitchen, which would lead it. The user selects the TV input:
+Office joins Kitchen, and Kitchen switches to its TV. Downstairs stays together while the TV plays,
+and lets its members go when the input stays silent.
+
+While Kitchen is switched off at a plug, the menu offers the inputs of Office instead.
+
+- End-to-end: **possible with** two speakers of one kind that have an input to select.
+- Proven by:
+  - `test_grouping.py::test_an_input_selected_on_an_idle_sync_group_plays_on_its_members`
+  - `test_group_power_on.py::test_an_idle_group_offers_the_inputs_of_the_first_member_that_is_on`
+
 ### GROUP-48 · A sync group is not led by a member that can group with none of the others
 
 Downstairs is a sync group of Garden, Kitchen and Office, in that order, and Garden shares no
@@ -2243,6 +2322,26 @@ three once Den has started up.
 - Proven by:
   - `test_group_power_on.py::test_a_selection_of_a_queue_switches_no_member_on`
   - `test_group_power_on.py::test_a_selection_of_a_source_that_plays_waits_for_the_members_of_a_group`
+
+### GROUP-91 · An input that is selected on a group stays that of the member that offered it
+
+Kitchen comes before Office in the idle sync group Downstairs, and is switched off at its plug. So
+the source menu of Downstairs offers the TV input of Office. A user who may use Office and not
+Kitchen selects it: Kitchen's plug is switched on and the command waits. Once Kitchen has started
+up it joins Office, and Office switches to its TV, whether or not Kitchen has a TV input too. That
+also holds when the user selects the queue of Downstairs, or the input again, while Kitchen starts
+up. When the user takes Office out of Downstairs meanwhile, the command is refused.
+
+A client can also name an input of Kitchen, which the menu does not offer while Kitchen is off. Once
+Kitchen has started up it leads Downstairs and plays that input, but not for a user who may not use
+Kitchen: the command is refused.
+
+- End-to-end: **possible with** a power control the lab can switch, and two speakers of one kind
+  that have an input to select.
+- Proven by:
+  - `test_group_power_on.py::test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_it`
+  - `test_group_power_on.py::test_an_input_is_refused_when_its_member_is_taken_out_meanwhile`
+  - `test_group_power_on.py::test_an_input_that_a_power_on_brings_needs_access_to_its_member`
 
 ### GROUP-57 · A start tells the protocols of a member that its power is back
 

@@ -121,6 +121,7 @@ from .parsers import (
     parse_album,
     parse_artist,
     parse_audiobook,
+    parse_images,
     parse_playlist,
     parse_podcast,
     parse_podcast_episode,
@@ -602,6 +603,22 @@ class SpotifyProvider(MusicProvider):
                 icon="mdi-history",
                 enabled_by_default=False,
             ),
+            RecommendationFolder(
+                item_id="new_releases",
+                provider=self.instance_id,
+                name="New Releases",
+                translation_key="new_releases",
+                icon="mdi-album",
+                enabled_by_default=False,
+            ),
+            RecommendationFolder(
+                item_id="genres_and_moods",
+                provider=self.instance_id,
+                name="Genres & Moods",
+                translation_key="genres_and_moods",
+                icon="mdi-star-four-points",
+                enabled_by_default=False,
+            ),
         ]
 
     async def get_recommendation_items(
@@ -616,6 +633,10 @@ class SpotifyProvider(MusicProvider):
             return UniqueList(await self._get_recently_played())
         if item_id == "recently_played_collections":
             return UniqueList(await self._get_recently_played_collections())
+        if item_id == "new_releases":
+            return UniqueList(await self._get_new_releases())
+        if item_id == "genres_and_moods":
+            return UniqueList(await self._get_categories(self.mass.metadata.locale))
         return UniqueList()
 
     @use_cache(cache_checksum="global_session_v1")
@@ -1751,6 +1772,7 @@ class SpotifyProvider(MusicProvider):
                 provider=self.instance_id,
                 path=f"{self.instance_id}://categories/{cat['id']}",
                 name=cat["name"],
+                image=next(iter(parse_images(cat.get("icons") or [], self.instance_id)), None),
                 is_playable=False,
             )
             for cat in result.get("categories", {}).get("items", [])

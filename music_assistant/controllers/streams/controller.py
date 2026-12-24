@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from functools import partial, wraps
 from ipaddress import ip_address
 from math import ceil
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 from aiofiles.os import wrap
 from aiohttp import web
@@ -53,7 +53,6 @@ from music_assistant.constants import (
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_CROSSFADE_MODE,
-    CONF_ENTRY_ENABLE_ICY_METADATA,
     CONF_ENTRY_LOG_LEVEL,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
@@ -72,6 +71,7 @@ from music_assistant.constants import (
     ICY_HEADERS,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
+    IcyMetadata,
 )
 from music_assistant.controllers.players.helpers import AnnounceData
 from music_assistant.controllers.streams.announcements import (
@@ -472,6 +472,7 @@ class StreamsController(CoreController):
         """
         if (buffer := streamdetails.buffer) is not None:
             buffer.source_duration = seconds
+            buffer.source_duration_exact = True
 
     def is_smart_fades_active(self, queue: PlayerQueue) -> bool:
         """Return whether the queue's effective crossfade mode is smart crossfade."""
@@ -533,7 +534,7 @@ class StreamsController(CoreController):
                 default_value=CONF_BUFFER_SIZE_DEFAULT,
                 # Only offer presets the host's RAM can sustain (Balanced >= 4GB,
                 # Maximum >= 8GB); see get_available_buffer_sizes.
-                options=[ConfigValueOption(size.value) for size in get_available_buffer_sizes()],
+                options=[ConfigValueOption(size) for size in get_available_buffer_sizes()],
                 required=False,
                 category="playback",
             ),
@@ -581,14 +582,14 @@ class StreamsController(CoreController):
                 key=CONF_STREAM_SOURCE_MODE,
                 type=ConfigEntryType.STRING,
                 default_value=StreamSourceMode.BEST_QUALITY,
-                options=[ConfigValueOption(mode.value) for mode in StreamSourceMode],
+                options=[ConfigValueOption(mode) for mode in StreamSourceMode],
                 category="source_selection",
             ),
             ConfigEntry(
                 key=CONF_UPGRADE_BELOW_QUALITY,
                 type=ConfigEntryType.STRING,
                 default_value=UpgradeQuality.OFF,
-                options=[ConfigValueOption(quality.value) for quality in UpgradeQuality],
+                options=[ConfigValueOption(quality) for quality in UpgradeQuality],
                 category="source_selection",
             ),
             ConfigEntry(
@@ -771,7 +772,8 @@ class StreamsController(CoreController):
         """
         Resolve the stream URL for the given PlayerMedia.
 
-        :param player_id: The (protocol) player ID requesting the stream.
+        :param player_id: The (protocol) player ID requesting the stream, or the ID of a queue,
+            which stands for the own protocol of its player.
         :param media: The PlayerMedia object for which to resolve the stream URL.
         :param queue_index: Address the queue item by this queue position instead of its id,
             for a player that plays out of a cached copy of the queue: the URL then plays
@@ -1062,6 +1064,7 @@ class StreamsController(CoreController):
         # the sweeps over open requests read the item from here, however the URL named it
         request[REQUEST_QUEUE_ITEM_ID] = queue_item_id
         if queue_item.media_type == MediaType.RADIO:
+            self._refuse_ended_radio(request, player, queue_item)
             # a radio stream does not end by itself, so a player may ask to continue the one it lost
             self._refuse_lost_stream_continuation(request, queue_item_id)
         hls_part = request.match_info.get("hls_part")
@@ -1619,10 +1622,12 @@ class StreamsController(CoreController):
             if queue_item.media_type != MediaType.TRACK
             else DLNA_CONTENT_FEATURES
         )
-        # a radio item carries its titles in the stream for a player that shows them
+        # a radio station is one stream for all it plays, so it carries its titles itself
         icy = (
-            self._icy_framing(request, lambda: queue_item, full=False)
-            if player.shows_stream_titles and queue_item.media_type == MediaType.RADIO
+            self._icy_framing(
+                request, player, lambda: _icy_track_info(self.audio_analysis, queue_item)
+            )
+            if queue_item.media_type == MediaType.RADIO
             else None
         )
         headers = {
@@ -1890,14 +1895,43 @@ class StreamsController(CoreController):
                 "Denying flow stream request from %s: its session already streamed to the end",
                 player.display_name,
             )
-            if request.headers.get("Range") and (range_start := request.http_range.start):
-                # a Cast receiver resumes a stream that closed short of its declared length;
-                # a 404 makes it drop its buffer, a 416 lets it play out and finish
-                raise web.HTTPRequestRangeNotSatisfiable(
-                    headers={"Content-Range": f"bytes */{range_start}"}
-                )
-            raise web.HTTPNotFound(reason=f"Flow stream already finished: {session_id}")
+            _refuse_ended_stream(request, f"Flow stream already finished: {session_id}")
         self._refuse_lost_stream_continuation(request)
+
+    def _refuse_ended_radio(
+        self, request: web.Request, player: PlayerProtocol, queue_item: QueueItem
+    ) -> None:
+        """
+        Refuse a request for a radio item that already streamed to its end, and move its queue on.
+
+        :param request: The request of the player.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param queue_item: The radio item the request is for.
+        :raises web.HTTPNotFound: When all of the item's audio already went out to a player in
+            the playback session of the request.
+        :raises web.HTTPRequestRangeNotSatisfiable: When it did, and the player resumes at an
+            offset.
+        """
+        queue_id = request.match_info["queue_id"]
+        session_id = request.match_info["session_id"]
+        if (
+            request.method != "GET"
+            # a player fetches the parts of an HLS stream until it played out what it holds
+            or request.match_info.get("hls_part") is not None
+            or not self.served_to_end(queue_id, session_id, queue_item.queue_item_id)
+        ):
+            return
+        # the source of the station ended; a player that opens its stream again (Sonos
+        # reconnects to a stream url that ended) would replay it from its start, over and over
+        self.logger.debug(
+            "Denying the stream of %s to %s: it already streamed to its end",
+            queue_item.name,
+            player.display_name,
+        )
+        self.mass.player_queues.move_past_ended_item(queue_id, session_id, queue_item.queue_item_id)
+        _refuse_ended_stream(
+            request, f"Radio item already streamed to its end: {queue_item.queue_item_id}"
+        )
 
     def _refuse_lost_stream_continuation(
         self, request: web.Request, queue_item_id: str | None = None
@@ -1997,20 +2031,11 @@ class StreamsController(CoreController):
             content length, which `QueueStreamRequests.finish_flow_stream` then closes.
         """
         queue_id = request.match_info["queue_id"]
-        player_id = request.match_info["player_id"]
         session_id = request.match_info["session_id"]
-        # work out ICY metadata support
-        icy_preference = self.mass.config.get_protocol_value(
-            player_id,
-            CONF_ENTRY_ENABLE_ICY_METADATA.key,
-            CONF_ENTRY_ENABLE_ICY_METADATA.default_value,
-        )
         # use current item here and not buffered item, otherwise
         # the icy metadata will be too much ahead
-        icy = (
-            self._icy_framing(request, lambda: queue.current_item, full=icy_preference == "full")
-            if icy_preference != "disabled"
-            else None
+        icy = self._icy_framing(
+            request, player, lambda: _icy_track_info(self.audio_analysis, queue.current_item)
         )
 
         # prepare request, add some DLNA/UPNP compatible headers.
@@ -2202,12 +2227,17 @@ class StreamsController(CoreController):
         file = self._file_streams.get(url_player_id, key)
         if file is None and not from_first_byte:
             file = self._file_streams.get(url_player_id, key, any_start=True)
-        if file is not None and file.output_format.content_type != plan.output_format.content_type:
+        if file is not None and (
             # a url names the codec of its file: the item was fetched in another one before,
             # by a url that was made for another item at its position or before it was loaded
-            file.close()
+            file.output_format.content_type != plan.output_format.content_type
+            # a probe settles nothing: the first request for the audio from the first byte
+            # declares the length from what is known by then
+            or (request.method == "GET" and from_first_byte and not file.fetched)
+        ):
+            self._file_streams.discard(url_player_id, file)
             file = None
-        requested_again = file is not None
+        requested_again = file is not None and file.fetched
         if file is None:
             frames, mix = self._declared_length(
                 request,
@@ -2229,6 +2259,8 @@ class StreamsController(CoreController):
             )
             file.mix = mix
             self._file_streams.add(url_player_id, key, file)
+        if request.method == "GET":
+            file.fetched = True
         if file.mix is not None and (max_size := file.mix.max_size) is not None:
             # what the mixes left of the track is known before a request reaches its end
             file.end_at(file.offset_of(max_size))
@@ -3658,36 +3690,21 @@ class StreamsController(CoreController):
     def _icy_framing(
         self,
         request: web.Request,
-        current_item: Callable[[], QueueItem | None],
-        *,
-        full: bool,
+        player: PlayerProtocol,
+        track_info: Callable[[], tuple[str, str | None]],
     ) -> _IcyFraming | None:
         """
-        Return the ICY framing of a stream, None when the player does not ask for metadata.
+        Return the ICY framing of a stream, None when its player gets no track info in it.
 
         :param request: The stream request.
-        :param current_item: Returns the item the stream plays at the moment it is called.
-        :param full: Whether to add the image of the item.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param track_info: Returns the title and the image url (if any) of what the stream plays
+            at the moment it is called.
         """
-        if request.headers.get("Icy-MetaData", "") != "1":
+        setting = player.icy_metadata
+        if setting is IcyMetadata.DISABLED or request.headers.get("Icy-MetaData", "") != "1":
             return None
-        return _IcyFraming(
-            lambda: _icy_metadata_block(self.audio_analysis, current_item(), full=full),
-            full=full,
-        )
-
-    def _icy_title_framing(
-        self, request: web.Request, title: Callable[[], str]
-    ) -> _IcyFraming | None:
-        """
-        Return the ICY framing of a stream with a title alone, None when the player asks for none.
-
-        :param request: The stream request.
-        :param title: Returns the title of what the stream plays at the moment it is called.
-        """
-        if request.headers.get("Icy-MetaData", "") != "1":
-            return None
-        return _IcyFraming(lambda: _icy_block(title()), full=False)
+        return _IcyFraming(track_info, full=setting is IcyMetadata.FULL)
 
     def _get_flow_start_item(self, queue: PlayerQueue, queue_item_id: str) -> QueueItem | None:
         """
@@ -3901,15 +3918,16 @@ class StreamsController(CoreController):
 class _IcyFraming:
     """Frames the titles of what a stream plays into its audio, as ICY metadata."""
 
-    def __init__(self, metadata_block: Callable[[], bytes], *, full: bool) -> None:
+    def __init__(self, track_info: Callable[[], tuple[str, str | None]], *, full: bool) -> None:
         """
         Initialize the framing of one stream.
 
-        :param metadata_block: Returns the metadata block of what the stream plays at the
-            moment it is called.
-        :param full: Whether the blocks carry an image, which sends them less often.
+        :param track_info: Returns the title and the image url (if any) of what the stream plays
+            at the moment it is called.
+        :param full: Whether the blocks carry the image, which sends them less often.
         """
-        self._metadata_block = metadata_block
+        self._track_info = track_info
+        self._full = full
         self._interval = 256000 if full else 16384
         self._bytes_until_meta = self._interval
 
@@ -3929,7 +3947,8 @@ class _IcyFraming:
             yield head
             self._bytes_until_meta -= len(head)
             if self._bytes_until_meta == 0:
-                yield self._metadata_block()
+                title, image_url = self._track_info()
+                yield _icy_block(title, image_url if self._full else None)
                 self._bytes_until_meta = self._interval
 
 
@@ -3947,7 +3966,7 @@ class _ItemStreamPlan:
     pcm_format: AudioFormat
     output_format: AudioFormat
     headers: dict[str, str]
-    # frames the titles into the stream, for a radio item on a player that shows them
+    # frames the titles into the stream of a radio item, for a player that gets them
     icy: _IcyFraming | None
 
     @property
@@ -3966,15 +3985,14 @@ class _FlowStreamPlan:
     output_format: AudioFormat
 
 
-def _icy_metadata_block(
-    audio_analysis: AudioAnalysisController, current_item: QueueItem | None, *, full: bool
-) -> bytes:
+def _icy_track_info(
+    audio_analysis: AudioAnalysisController, current_item: QueueItem | None
+) -> tuple[str, str | None]:
     """
-    Return the length-prefixed ICY metadata block for the item a stream plays.
+    Return the title and the image url (if any) a stream shows for the item it plays.
 
     :param audio_analysis: The controller that tells the metadata shown for a stream.
     :param current_item: The item the stream plays, if any.
-    :param full: Whether to add the image of the item.
     """
     stream_metadata = (
         audio_analysis.shown_stream_metadata(current_item.streamdetails)
@@ -3991,8 +4009,7 @@ def _icy_metadata_block(
         title = current_item.name
     else:
         title = "Music Assistant"
-    image_url = current_item.image.path if full and current_item and current_item.image else None
-    return _icy_block(title, image_url)
+    return title, current_item.image.path if current_item and current_item.image else None
 
 
 def _icy_block(title: str, image_url: str | None = None) -> bytes:
@@ -4029,7 +4046,7 @@ def _icy_field(value: str) -> str:
 def _volume_normalization_preference_options() -> list[ConfigValueOption]:
     """Return the normalization modes that can be picked as a preference."""
     return [
-        ConfigValueOption(mode.value)
+        ConfigValueOption(mode)
         for mode in VolumeNormalizationMode
         if mode not in OUTCOME_ONLY_NORMALIZATION_MODES
     ]
@@ -4160,6 +4177,24 @@ def _resolve_queue_item(
         if not queue_item:
             raise web.HTTPNotFound(reason=f"Unknown Queue item: {queue_item_id}")
     return queue_item
+
+
+def _refuse_ended_stream(request: web.Request, reason: str) -> NoReturn:
+    """
+    Refuse a request for a stream that already went out to its end.
+
+    :param request: The request of the player.
+    :param reason: The reason the refusal gives.
+    :raises web.HTTPRequestRangeNotSatisfiable: When the player resumes at an offset.
+    :raises web.HTTPNotFound: For any other request.
+    """
+    if request.headers.get("Range") and (range_start := request.http_range.start):
+        # a Cast receiver resumes a stream that closed short of its declared length;
+        # a 404 makes it drop its buffer, a 416 lets it play out and finish
+        raise web.HTTPRequestRangeNotSatisfiable(
+            headers={"Content-Range": f"bytes */{range_start}"}
+        )
+    raise web.HTTPNotFound(reason=reason)
 
 
 def _queue_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:

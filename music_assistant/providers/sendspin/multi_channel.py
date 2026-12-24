@@ -2,7 +2,7 @@
 Multi-channel players of the Sendspin provider.
 
 A multi-channel player combines Sendspin speakers into one player, each speaker playing its own
-channel. It is a silent client of the server that leads the Sendspin group its speakers play in,
+channels. It is a silent client of the server that leads the Sendspin group its speakers play in,
 or follows another leader together with them. Its protocol record holds its speakers, which have
 no protocol of their own while they belong to it.
 """
@@ -14,7 +14,7 @@ import base64
 import re
 import secrets
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
@@ -89,6 +89,10 @@ LAYOUT_CHANNELS: dict[ChannelLayout, tuple[SpeakerChannel, ...]] = {
     ),
     ChannelLayout.LAYOUT_1_1: (SpeakerChannel.FRONT_CENTER, SpeakerChannel.LFE),
 }
+# The channels of a speaker that plays the left and right channel of a stereo stream.
+STEREO_PAIR = (SpeakerChannel.FRONT_LEFT, SpeakerChannel.FRONT_RIGHT)
+# The separator of the channels of a speaker in the value of its channel setting.
+CHANNEL_SEPARATOR = "||"
 # The crossover frequencies (Hz) and the subwoofer levels (dB) a player with a subwoofer offers.
 CROSSOVER_FREQUENCIES = range(40, 201, 10)
 SUBWOOFER_LEVEL_RANGE = (-12, 0)
@@ -112,7 +116,13 @@ class SetSpeaker:
     number: int
     client_id: str
     name: str
-    channel: SpeakerChannel
+    # in the order of the channels in the stream of the speaker
+    channels: tuple[SpeakerChannel, ...]
+
+    @property
+    def is_subwoofer(self) -> bool:
+        """Return whether the speaker is the subwoofer of its player."""
+        return self.channels == (SpeakerChannel.LFE,)
 
 
 @runtime_checkable
@@ -174,17 +184,34 @@ def group_store(client: SendspinClient) -> GroupStoringRole | None:
     return role
 
 
-def layout_of(channels: Iterable[SpeakerChannel]) -> ChannelLayout | None:
+def layout_of(speaker_channels: Iterable[Sequence[SpeakerChannel]]) -> ChannelLayout | None:
     """
     Return the layout that speakers on these channels make up, None for no known layout.
 
-    :param channels: The channel of each speaker.
+    The speakers make up a layout when they are at least two and play each channel of it once.
+
+    :param speaker_channels: The channels of each speaker.
     """
-    channels = sorted(channels)
+    speaker_channels = list(speaker_channels)
+    if len(speaker_channels) < 2:
+        return None
+    channels = sorted(channel for channels in speaker_channels for channel in channels)
     for layout, layout_channels in LAYOUT_CHANNELS.items():
         if channels == sorted(layout_channels):
             return layout
     return None
+
+
+def takes_two_channels(client: SendspinClient) -> bool:
+    """
+    Return whether a client takes two-channel audio, which it needs to play two channels.
+
+    :param client: The client.
+    """
+    role = next(
+        (r for r in client.roles_by_family("player") if isinstance(r, PlayerRoleProtocol)), None
+    )
+    return role is not None and any(fmt.channels == 2 for fmt in role.get_supported_formats() or [])
 
 
 def stored_speakers(values: Mapping[str, Any]) -> list[SetSpeaker]:
@@ -197,12 +224,17 @@ def stored_speakers(values: Mapping[str, Any]) -> list[SetSpeaker]:
     number = 1
     while isinstance(client_id := values.get(CONF_SPEAKER_CLIENT_ID.format(n=number)), str):
         name = values.get(CONF_SPEAKER_NAME.format(n=number))
+        channels = values.get(CONF_SPEAKER_CHANNEL.format(n=number))
         speakers.append(
             SetSpeaker(
                 number=number,
                 client_id=client_id,
                 name=name if isinstance(name, str) else client_id,
-                channel=SpeakerChannel(str(values.get(CONF_SPEAKER_CHANNEL.format(n=number)))),
+                # an older record holds the one channel of a speaker as a string
+                channels=tuple(
+                    SpeakerChannel(str(channel))
+                    for channel in (channels if isinstance(channels, list) else [channels])
+                ),
             )
         )
         number += 1
@@ -211,7 +243,7 @@ def stored_speakers(values: Mapping[str, Any]) -> list[SetSpeaker]:
 
 class SendspinMultiChannelPlayer(SendspinPlayer):
     """
-    A player made of Sendspin speakers, each of which plays its own channel.
+    A player made of Sendspin speakers, each of which plays its own channels.
 
     One volume and one DSP apply to the whole player. While a main speaker is away, the other
     main speakers play every channel, and while the subwoofer is away the main speakers play the
@@ -251,8 +283,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._set_aside: set[str] = set()
         self._take_lock = asyncio.Lock()
         self._load_speakers()
-        self._played_channels: dict[str, SpeakerChannel | None] = {
-            speaker.client_id: speaker.channel for speaker in self._speakers
+        self._played_channels: dict[str, tuple[SpeakerChannel, ...] | None] = {
+            speaker.client_id: speaker.channels for speaker in self._speakers
         }
         self._crossover = self._crossover_settings()
         self._refresh_speaker_state()
@@ -262,15 +294,16 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         Return the channel a speaker of this player plays.
 
         :param client_id: The client id of the speaker.
-        :return: Its channel, or None for a main speaker while another main speaker of this
-            player is away, when it plays every channel.
+        :return: Its channel, or None when it plays every channel: a speaker on front left and
+            right, and a main speaker while another main speaker of this player is away.
         """
-        return self._current_channels().get(client_id)
+        channels = self._current_channels().get(client_id)
+        return channels[0] if channels is not None and len(channels) == 1 else None
 
     @property
     def subwoofer_plays(self) -> bool:
         """Return whether the subwoofer of this player plays, taking the bass of the others."""
-        return SpeakerChannel.LFE in self._current_channels().values()
+        return (SpeakerChannel.LFE,) in self._current_channels().values()
 
     def plays_with(self, client_id: str) -> bool:
         """
@@ -303,17 +336,18 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 await self._take_speaker(speaker.client_id, rejoin=rejoin)
         self._on_speakers_changed(restart=not rejoin)
 
-    def add_speaker(self, member: SendspinPlayer, channel: SpeakerChannel) -> None:
+    def add_speaker(self, member: SendspinPlayer, channels: tuple[SpeakerChannel, ...]) -> None:
         """
         Store a speaker as the next speaker of this player, which take_speakers then takes.
 
         :param member: The Sendspin protocol of the speaker.
-        :param channel: The channel the speaker plays.
+        :param channels: The channels the speaker plays, in the order of its stream.
         :raises InvalidDataError: When the channels make up no layout a player can have.
         """
-        if layout_of([*(speaker.channel for speaker in self._speakers), channel]) is None:
+        if layout_of([*(speaker.channels for speaker in self._speakers), channels]) is None:
             raise InvalidDataError(
-                f"{member.display_name} can not play {channel.value} in {self.display_name}",
+                f"{member.display_name} can not play "
+                f"{', '.join(channel.value for channel in channels)} in {self.display_name}",
                 translation_key="multi_channel_channels",
                 translation_owner=self._sendspin_provider.translation_owner,
             )
@@ -321,7 +355,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         for key, value in (
             (CONF_SPEAKER_CLIENT_ID, member.protocol_id),
             (CONF_SPEAKER_NAME, member.display_name),
-            (CONF_SPEAKER_CHANNEL, channel.value),
+            (CONF_SPEAKER_CHANNEL, [channel.value for channel in channels]),
             (
                 CONF_SPEAKER_OUTPUT_DELAY,
                 member.config.get_value(CONF_SENDSPIN_STATIC_DELAY, member.static_delay_default_ms),
@@ -348,7 +382,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 translation_key="multi_channel_unknown_speaker",
                 translation_owner=self._sendspin_provider.translation_owner,
             )
-        if layout_of(s.channel for s in self._speakers if s is not speaker) is None:
+        if layout_of(s.channels for s in self._speakers if s is not speaker) is None:
             raise InvalidDataError(
                 f"Without {speaker.name} the speakers of {self.display_name} make up no layout",
                 translation_key="multi_channel_last_speakers",
@@ -449,8 +483,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             overlay_active=overlay_active,
             later_item=later_item,
         )
-        for _, role in self._speaker_roles():
-            role.set_preferred_format(*self._session_format(role, self._session_sample_rate))
+        for client_id, role in self._speaker_roles():
+            self._set_speaker_format(client_id, role)
 
     async def get_speaker_session_format(
         self, client_id: str, start_streamdetails: StreamDetails
@@ -470,7 +504,9 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         pcm_format = await self.mass.streams.audio.select_flow_pcm_format(
             self, start_streamdetails=start_streamdetails
         )
-        return self._played_session_format(role, pcm_format.sample_rate)
+        return self._played_session_format(
+            role, pcm_format.sample_rate, self._streamed_channels(client_id)
+        )
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the config entries of this player: one set per speaker."""
@@ -486,7 +522,6 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         ]
         if self._has_subwoofer():
             entries.extend(self._crossover_entries())
-        channel_options = [ConfigValueOption(channel.value) for channel in self._layout_channels()]
         for speaker in self._speakers:
             number = speaker.number
             online = self._is_online(speaker.client_id)
@@ -512,8 +547,11 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                     ConfigEntry(
                         key=CONF_SPEAKER_CHANNEL_SETTING.format(n=number),
                         type=ConfigEntryType.STRING,
-                        default_value=speaker.channel.value,
-                        options=channel_options,
+                        default_value=_channel_choice(speaker.channels),
+                        options=[
+                            ConfigValueOption(_channel_choice(channels))
+                            for channels in self._channel_choices(speaker)
+                        ],
                         translation_key="speaker_channel",
                         translation_params=[speaker.name],
                     ),
@@ -538,6 +576,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self.store_group()
         for client_id, role in self._speaker_roles():
             self._send_output_delay(client_id, role)
+            if channels_changed:
+                self._set_speaker_format(client_id, role)
         crossover, self._crossover = self._crossover, self._crossover_settings()
         self._on_speakers_changed(channels_changed=channels_changed or crossover != self._crossover)
 
@@ -590,37 +630,61 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         """Read the speakers from the stored record of this player."""
         record = self.mass.config.get_protocol_record(self.protocol_id) or {}
         self._speakers = tuple(stored_speakers(record.get("values") or {}))
-        self._attr_channel_layout = layout_of(speaker.channel for speaker in self._speakers)
+        self._attr_channel_layout = layout_of(speaker.channels for speaker in self._speakers)
 
-    def _layout_channels(self) -> tuple[SpeakerChannel, ...]:
-        """Return the channels the speakers of this player can play."""
-        return LAYOUT_CHANNELS.get(
-            self._attr_channel_layout or ChannelLayout.UNKNOWN,
-            tuple(speaker.channel for speaker in self._speakers),
-        )
+    def _channel_choices(self, speaker: SetSpeaker) -> list[tuple[SpeakerChannel, ...]]:
+        """
+        Return the channels a speaker of this player can be set to, each as one choice.
+
+        Those are the channels of each speaker it can swap with, and for the main speaker of a
+        speaker with a subwoofer also front center or front left and right.
+
+        :param speaker: The speaker.
+        """
+        choices = [
+            other.channels
+            for other in self._speakers
+            if other is speaker
+            or (self._can_hold(speaker, other.channels) and self._can_hold(other, speaker.channels))
+        ]
+        if len(self._speakers) == 2 and self._has_subwoofer() and not speaker.is_subwoofer:
+            alternative = (
+                (SpeakerChannel.FRONT_CENTER,) if speaker.channels == STEREO_PAIR else STEREO_PAIR
+            )
+            if self._can_hold(speaker, alternative):
+                choices.append(alternative)
+        order = list(SpeakerChannel)
+        return sorted(choices, key=lambda channels: order.index(channels[0]))
+
+    def _can_hold(self, speaker: SetSpeaker, channels: tuple[SpeakerChannel, ...]) -> bool:
+        """Return whether a speaker of this player can play channels, two only on a stereo client."""
+        if len(channels) == 1:
+            return True
+        client = self._sendspin_provider.server_api.get_client(speaker.client_id)
+        return client is not None and takes_two_channels(client)
 
     def _take_channel_settings(self) -> bool:
         """
         Store the channels the user set for the speakers in the record of this player.
 
-        A channel taken from a speaker that kept its own swaps the two. Channels that make up
+        Channels taken from a speaker that kept its own swap the two. Channels that make up
         no layout change nothing.
 
-        :return: Whether the channel of a speaker changed.
+        :return: Whether the channels of a speaker changed.
         """
         values = (self.mass.config.get_protocol_record(self.protocol_id) or {}).get("values") or {}
-        layout_channels = {channel.value for channel in self._layout_channels()}
-        previous = {speaker.number: speaker.channel for speaker in self._speakers}
+        previous = {speaker.number: speaker.channels for speaker in self._speakers}
         channels = dict(previous)
         for speaker in self._speakers:
             key = CONF_SPEAKER_CHANNEL_SETTING.format(n=speaker.number)
             if key not in values:
                 continue
-            channel = values[key]
+            choice = values[key]
             # a setting that stayed would shadow the channel the record gets from a swap
             self.mass.config.remove(f"{CONF_PLAYER_PROTOCOLS}/{self.protocol_id}/values/{key}")
-            if channel in layout_channels:
-                channels[speaker.number] = SpeakerChannel(channel)
+            choices = {_channel_choice(option): option for option in self._channel_choices(speaker)}
+            if isinstance(choice, str) and choice in choices:
+                channels[speaker.number] = choices[choice]
         set_numbers = [number for number in channels if channels[number] != previous[number]]
         for number in set_numbers:
             # a channel taken from a speaker that kept its own swaps the two
@@ -637,10 +701,12 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         if layout_of(channels.values()) is None:
             return False
         changed = False
-        for number, channel in channels.items():
-            if channel != previous[number]:
+        for number, speaker_channels in channels.items():
+            if speaker_channels != previous[number]:
                 self.mass.config.set_protocol_value(
-                    self.protocol_id, CONF_SPEAKER_CHANNEL.format(n=number), channel.value
+                    self.protocol_id,
+                    CONF_SPEAKER_CHANNEL.format(n=number),
+                    [channel.value for channel in speaker_channels],
                 )
                 changed = True
         return changed
@@ -662,8 +728,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         """
         rates = {
             (fmt.sample_rate, fmt.bit_depth)
-            for _, role in self._speaker_roles()
-            for fmt in self._codec_formats(role)
+            for client_id, role in self._speaker_roles()
+            for fmt in self._stream_formats(role, self._streamed_channels(client_id))
         }
         return sorted(rates) if rates else [(44100, 16)]
 
@@ -685,9 +751,9 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 roles.append((client_id, role))
         return roles
 
-    def _current_channels(self) -> dict[str, SpeakerChannel | None]:
+    def _current_channels(self) -> dict[str, tuple[SpeakerChannel, ...] | None]:
         """
-        Return the channel each speaker plays now.
+        Return the channels each speaker plays now.
 
         A main speaker plays every channel (None) while another main speaker is away, and a
         subwoofer that is away plays none (None as well).
@@ -697,40 +763,31 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             for s in self._speakers
             if self._is_online(s.client_id) and self.plays_with(s.client_id)
         }
-        complete = all(
-            s.client_id in present for s in self._speakers if s.channel != SpeakerChannel.LFE
-        )
-        channels: dict[str, SpeakerChannel | None] = {}
+        complete = all(s.client_id in present for s in self._speakers if not s.is_subwoofer)
+        channels: dict[str, tuple[SpeakerChannel, ...] | None] = {}
         for speaker in self._speakers:
-            if speaker.channel == SpeakerChannel.LFE:
-                plays = speaker.client_id in present
-            else:
-                plays = complete
-            channels[speaker.client_id] = speaker.channel if plays else None
+            plays = speaker.client_id in present if speaker.is_subwoofer else complete
+            channels[speaker.client_id] = speaker.channels if plays else None
         return channels
 
     def _has_subwoofer(self) -> bool:
         """Return whether one of the speakers of this player is a subwoofer."""
-        return any(speaker.channel == SpeakerChannel.LFE for speaker in self._speakers)
+        return any(speaker.is_subwoofer for speaker in self._speakers)
 
     def _is_subwoofer(self, client_id: str) -> bool:
         """Return whether a speaker of this player is a subwoofer."""
-        return any(
-            s.client_id == client_id and s.channel == SpeakerChannel.LFE for s in self._speakers
-        )
+        return any(s.client_id == client_id and s.is_subwoofer for s in self._speakers)
 
     def _main_speaker_online(self) -> bool:
         """Return whether a speaker of this player that plays the music is connected."""
-        return any(
-            self._is_online(s.client_id) for s in self._speakers if s.channel != SpeakerChannel.LFE
-        )
+        return any(self._is_online(s.client_id) for s in self._speakers if not s.is_subwoofer)
 
     def _main_speaker_plays(self) -> bool:
         """Return whether a main speaker of this player is connected and in the group it plays in."""
         return any(
             self._is_online(s.client_id) and self.plays_with(s.client_id)
             for s in self._speakers
-            if s.channel != SpeakerChannel.LFE
+            if not s.is_subwoofer
         )
 
     async def _set_subwoofer_aside(self) -> None:
@@ -742,7 +799,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 client = self._sendspin_provider.server_api.get_client(speaker.client_id)
                 if (
                     client is None
-                    or speaker.channel != SpeakerChannel.LFE
+                    or not speaker.is_subwoofer
                     or not self.plays_with(speaker.client_id)
                 ):
                     continue
@@ -752,11 +809,9 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
 
     def _offline_translation_key(self, speaker: SetSpeaker) -> str:
         """Return the translation key that says what plays while a speaker is offline."""
-        if speaker.channel == SpeakerChannel.LFE:
+        if speaker.is_subwoofer:
             return "subwoofer_offline"
-        if any(
-            s.number != speaker.number and s.channel != SpeakerChannel.LFE for s in self._speakers
-        ):
+        if any(s.number != speaker.number and not s.is_subwoofer for s in self._speakers):
             return "speaker_offline"
         return "only_speaker_offline"
 
@@ -852,7 +907,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._reported_levels[client_id] = (role.get_player_volume(), role.get_player_muted())
         self._send_level(client_id, role)
         self._send_output_delay(client_id, role)
-        role.set_preferred_format(*self._session_format(role, self._session_sample_rate))
+        self._set_speaker_format(client_id, role)
 
     def _listen_to(self, client: SendspinClient) -> None:
         """Follow the events of the client of a speaker."""
@@ -1004,6 +1059,22 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             _remember(sent_delays, delay_ms)
             role.set_output_delay(delay_ms)
 
+    def _streamed_channels(self, client_id: str) -> int | None:
+        """Return the number of channels a speaker of this player must be streamed in, None for any."""
+        speaker = next((s for s in self._speakers if s.client_id == client_id), None)
+        # a speaker on one channel takes its channel from whatever format it is streamed in
+        if speaker is None or len(speaker.channels) == 1:
+            return None
+        return len(speaker.channels)
+
+    def _set_speaker_format(self, client_id: str, role: PlayerRoleProtocol) -> None:
+        """Set the format a speaker of this player is streamed in, for the session sample rate."""
+        role.set_preferred_format(
+            *self._session_format(
+                role, self._session_sample_rate, self._streamed_channels(client_id)
+            )
+        )
+
     def _store_group(self, client_id: str) -> None:
         """Store the group of this player on a speaker of it."""
         speaker = next((s for s in self._speakers if s.client_id == client_id), None)
@@ -1016,7 +1087,9 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 id=group_id_of(self.protocol_id),
                 # aiosendspin refuses a longer name
                 name=truncate_utf8(self.display_name, FRIENDLY_NAME_MAX_BYTES),
-                speakers=[MultichannelSpeaker(channel=speaker.channel.value)],
+                speakers=[
+                    MultichannelSpeaker(channel=channel.value) for channel in speaker.channels
+                ],
             ),
         )
 
@@ -1069,6 +1142,11 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             )
         self._played_channels = played_channels
         self.update_state()
+
+
+def _channel_choice(channels: Iterable[SpeakerChannel]) -> str:
+    """Return the value of the channel setting that stands for the channels of a speaker."""
+    return CHANNEL_SEPARATOR.join(channel.value for channel in channels)
 
 
 def _group_storing_role(client: SendspinClient) -> GroupStoringRole | None:

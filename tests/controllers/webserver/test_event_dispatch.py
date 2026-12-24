@@ -14,7 +14,13 @@ from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import EventType, MediaType
 from music_assistant_models.favorite_update import FavoriteUpdate
 from music_assistant_models.media_items import Track
+from music_assistant_models.room_correction import (
+    RoomCorrectionMode,
+    RoomCorrectionSession,
+    RoomCorrectionState,
+)
 
+from music_assistant.constants import ROOM_CORRECTION_BLIND_EVENT_ID
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 
@@ -160,6 +166,72 @@ async def test_player_events_honor_the_user_player_filter(
 
     mass_minimal.signal_event(event, "living_room", data)
     await drain_event_callbacks()
+    assert client._to_write.empty()
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    [EventType.ROOM_CORRECTION_SETTING_UPDATED, EventType.ROOM_CORRECTION_PROFILES_UPDATED],
+)
+async def test_room_correction_events_honor_the_user_player_filter(
+    mass_minimal: MusicAssistant,
+    webserver: WebserverController,
+    event_type: EventType,
+) -> None:
+    """A restricted user receives no room correction of a player outside their filter."""
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+
+    mass_minimal.signal_event(event_type, "living_room", {"player_id": "living_room"})
+    await drain_event_callbacks()
+
+    assert client._to_write.empty()
+
+
+async def test_room_correction_session_events_follow_the_player_of_the_session(
+    mass_minimal: MusicAssistant, webserver: WebserverController
+) -> None:
+    """A restricted user gets the sessions of their players only, whatever the session is called."""
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+    sessions = {
+        player_id: RoomCorrectionSession(
+            session_id=f"session-of-{player_id}",
+            player_id=player_id,
+            mode=RoomCorrectionMode.SEAT,
+            channels=[],
+            state=RoomCorrectionState.READY,
+        )
+        for player_id in ("living_room", "kitchen")
+    }
+
+    mass_minimal.signal_event(
+        EventType.ROOM_CORRECTION_SESSION_UPDATED, "session-of-living_room", sessions["living_room"]
+    )
+    await drain_event_callbacks()
+    hidden = client._to_write.empty()
+    mass_minimal.signal_event(
+        EventType.ROOM_CORRECTION_SESSION_UPDATED, "session-of-kitchen", sessions["kitchen"]
+    )
+    await drain_event_callbacks()
+
+    assert hidden
+    assert "session-of-kitchen" in get_written_message(client)
+
+
+async def test_blind_block_events_follow_the_player_of_the_session(
+    mass_minimal: MusicAssistant, webserver: WebserverController
+) -> None:
+    """A restricted user gets the blind blocks of sessions on their players only."""
+    client = _restricted_client(webserver, player_filter=["kitchen"])
+
+    for player_id in ("living_room", "kitchen"):
+        mass_minimal.signal_event(
+            EventType.PROVIDER_EVENT,
+            ROOM_CORRECTION_BLIND_EVENT_ID,
+            {"session_id": f"session-of-{player_id}", "player_id": player_id, "blind": None},
+        )
+    await drain_event_callbacks()
+
+    assert "session-of-kitchen" in get_written_message(client)
     assert client._to_write.empty()
 
 
