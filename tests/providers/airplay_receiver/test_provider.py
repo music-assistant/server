@@ -1019,11 +1019,14 @@ async def test_receiver_config_starts_at_the_volume_of_the_player(tmp_path: Path
     assert "default_airplay_volume = -18.0;" in config
 
 
-@pytest.mark.parametrize(("correction_ms", "offset"), [(0, "0.000"), (500, "-0.500")])
+@pytest.mark.parametrize(
+    ("correction_ms", "offset", "lead"),
+    [(0, "0.000", "1.500"), (500, "-0.500", "1.200"), (700, "-0.700", "1.000")],
+)
 async def test_receiver_config_plays_earlier_by_the_lip_sync_correction(
-    tmp_path: Path, correction_ms: int, offset: str
+    tmp_path: Path, correction_ms: int, offset: str, lead: str
 ) -> None:
-    """The correction is taken off the delay the AirPlay client asks for."""
+    """The correction is taken off the delay the AirPlay client asks for, and fits in it."""
     prov = AirPlayReceiverProvider.__new__(AirPlayReceiverProvider)
     prov.mass = MagicMock()
     prov.mass.players.get_player.return_value = None
@@ -1042,6 +1045,7 @@ async def test_receiver_config_plays_earlier_by_the_lip_sync_correction(
     config = (tmp_path / "shairport.conf").read_text(encoding="utf-8")
     general_section = config.split("metadata =", 1)[0]
     assert f"audio_backend_latency_offset_in_seconds = {offset};" in general_section
+    assert f"audio_backend_buffer_desired_length_in_seconds = {lead};" in general_section
 
 
 async def test_receiver_config_hands_the_mdns_service_over(tmp_path: Path) -> None:

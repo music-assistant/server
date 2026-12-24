@@ -87,9 +87,13 @@ SUPPORTED_FEATURES = {ProviderFeature.AUDIO_SOURCE}
 
 CONF_AIRPLAY2 = "airplay2"
 CONF_LIP_SYNC_CORRECTION = "lip_sync_correction_{player_id}"
-# An iPhone sends its audio 2 s before it is due and shairport-sync hands it over 1 s before
-# that moment. Any more than this on top leaves no time to ask again for a packet that got
-# lost on the way, so every lost packet would be heard as a gap.
+# An iPhone sends its audio 2 s before it is due. Of that, 0.3 s is kept to ask again for a
+# packet that got lost on the way, or every lost packet would be heard as a gap.
+MAX_AUDIO_LEAD_MS = 1700
+# how long before it is due shairport-sync hands its audio over, for MA and the players to
+# play it on time
+AUDIO_LEAD_MS = 1500
+# leaves a lead of 1 s
 MAX_LIP_SYNC_CORRECTION_MS = 700
 
 # milliseconds to wait for a device on the network that already uses a name
@@ -978,6 +982,9 @@ class AirPlayReceiverProvider(PluginProvider):
         config_content = config_content.replace(
             "{LATENCY_OFFSET}", f"{-daemon.lip_sync_correction_ms / 1000:.3f}"
         )
+        # shairport-sync ignores an offset that doesn't fit next to the lead
+        audio_lead_ms = min(AUDIO_LEAD_MS, MAX_AUDIO_LEAD_MS - daemon.lip_sync_correction_ms)
+        config_content = config_content.replace("{AUDIO_LEAD}", f"{audio_lead_ms / 1000:.3f}")
         config_content = config_content.replace(
             "{SERVICE_LINES}", await self._get_service_lines(daemon)
         )
