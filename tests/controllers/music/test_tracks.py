@@ -391,6 +391,46 @@ async def test_match_provider_first_match_only_stops_at_the_first_match(
     assert compare.call_count == expected_matches
 
 
+async def test_match_provider_first_match_only_passes_an_unplayable_match(
+    music: MusicController,
+) -> None:
+    """With first_match_only a match that turns out unplayable does not end the search."""
+    base_track = create_track("spotify_1", "base")
+    listed = create_track("qobuz_1", "candidate")
+    unplayable = create_track("qobuz_1", "candidate")
+    unplayable.provider_mappings = {
+        ProviderMapping(
+            item_id="candidate",
+            provider_domain="qobuz",
+            provider_instance="qobuz_1",
+            available=False,
+        )
+    }
+    playable = _complete_search_track()
+    playable.item_id = "candidate_2"
+    playable.provider_mappings = {
+        ProviderMapping(item_id="candidate_2", provider_domain="qobuz", provider_instance="qobuz_1")
+    }
+
+    with (
+        patch.object(music.tracks, "search", AsyncMock(return_value=[listed, playable])),
+        patch.object(music.tracks, "get_provider_item", AsyncMock(return_value=unplayable)),
+        patch(
+            "music_assistant.controllers.music.media.tracks.compare_media_item",
+            return_value=True,
+        ),
+        patch(
+            "music_assistant.controllers.music.media.tracks.compare_track",
+            return_value=True,
+        ),
+    ):
+        mappings = await music.tracks.match_provider(
+            base_track, _streaming_provider("qobuz_1"), ref_albums=[], first_match_only=True
+        )
+
+    assert [mapping.item_id for mapping in mappings] == ["candidate", "candidate_2"]
+
+
 def _streaming_provider(instance_id: str, *features: ProviderFeature) -> MagicMock:
     """Return a mock streaming provider that supports search plus the given features."""
     provider = MagicMock()

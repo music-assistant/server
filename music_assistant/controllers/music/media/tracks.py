@@ -1285,7 +1285,7 @@ class TracksController(MediaControllerBase[Track]):
 
         :param match_remasters: Ignore the option that keeps remastered versions apart. Do not
             link such a match to the track.
-        :param first_match_only: Return the first match found instead of every matching copy.
+        :param first_match_only: Stop at the first playable match instead of collecting every copy.
         """
         if ref_albums is None:
             ref_albums = await self.albums(base_track.item_id, base_track.provider, limit=None)
@@ -1323,7 +1323,8 @@ class TracksController(MediaControllerBase[Track]):
                     match_remasters=match_remasters,
                 ):
                     matches.extend(prov_track.provider_mappings)
-                    if first_match_only:
+                    # a fetched copy can turn out unplayable: only a playable one ends the search
+                    if first_match_only and prov_track.available:
                         break
 
         if not matches:
