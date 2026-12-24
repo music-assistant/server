@@ -1120,7 +1120,7 @@ class TestAudioSourceSilenceKeepalive:
             yield b"audio"
 
         async def _keepalive(
-            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, **_: object
         ) -> AsyncGenerator[bytes]:
             wrapped.append(pcm_format)
             async for chunk in inner:
