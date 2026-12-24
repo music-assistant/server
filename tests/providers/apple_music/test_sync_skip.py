@@ -36,7 +36,11 @@ def _provider(
     provider = object.__new__(AppleMusicProvider)
     cache = {STATE_KEY: state}
     provider.mass = MagicMock(
-        cache=Mock(get=AsyncMock(side_effect=lambda key, **_kwargs: cache.get(key)), set=cache_set)
+        cache=Mock(
+            get=AsyncMock(side_effect=lambda key, **_kwargs: cache.get(key)),
+            set=cache_set,
+            delete=AsyncMock(),
+        )
     )
     provider.logger = MagicMock()
     provider.library_manager = Mock(
@@ -136,7 +140,7 @@ _MARKER_RESPONSES: dict[str, dict[str, Any]] = {
         (MediaType.ARTIST, "49", [call("me/library/artists", limit=1)]),
         (
             MediaType.ALBUM,
-            "106|l.new|2026-10-12T16:53:07Z|False",
+            "106|l.new|2026-10-12T16:53:07Z",
             [
                 call("me/library/albums", limit=1),
                 call("me/library/recently-added", limit=1),
@@ -147,7 +151,6 @@ _MARKER_RESPONSES: dict[str, dict[str, Any]] = {
 async def test_sync_marker(media_type: MediaType, expected: str, expected_calls: list[Any]) -> None:
     """The marker combines the library total with the newest addition where Apple has one."""
     provider = MagicMock()
-    provider.library_sync_album_tracks_enabled = Mock(return_value=False)
     provider.api_client.get_data = AsyncMock(
         side_effect=lambda endpoint, **_kwargs: _MARKER_RESPONSES[endpoint]
     )

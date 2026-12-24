@@ -363,7 +363,7 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
             # ratings made in the Apple Music app change no marker
             if media_type == MediaType.ALBUM or (
                 media_type == MediaType.TRACK
-                and favourites != await self._stored_favourites_marker()
+                and (favourites is None or favourites != await self._stored_favourites_marker())
             ):
                 await self._refresh_favourites(media_type, favourites)
             raise

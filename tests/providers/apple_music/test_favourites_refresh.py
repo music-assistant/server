@@ -24,15 +24,27 @@ def _provider(
     """Return a bare provider with an unchanged library, plus its cache.set and refresh mocks."""
     cache_set = AsyncMock()
     refresh = AsyncMock()
+    # an album marker carries the album tracks setting
+    stored_marker = f"{MARKER}|False" if media_type == MediaType.ALBUM else MARKER
     cache = {
-        f"library_sync_state.{media_type.value}": {"marker": MARKER, "full_sync_at": time.time()},
+        f"library_sync_state.{media_type.value}": {
+            "marker": stored_marker,
+            "full_sync_at": time.time(),
+        },
         FAVOURITES_MARKER_KEY: stored_favourites,
     }
     provider = object.__new__(AppleMusicProvider)
     provider.mass = MagicMock(
-        cache=Mock(get=AsyncMock(side_effect=lambda key, **_kwargs: cache.get(key)), set=cache_set)
+        cache=Mock(
+            get=AsyncMock(side_effect=lambda key, **_kwargs: cache.get(key)),
+            set=cache_set,
+            delete=AsyncMock(),
+        )
     )
     provider.logger = MagicMock()
+    provider.library_sync_album_tracks_enabled = Mock(  # type: ignore[method-assign]
+        return_value=False
+    )
     favourites_mock = (
         AsyncMock(side_effect=favourites)
         if isinstance(favourites, Exception)
@@ -91,9 +103,14 @@ async def test_moved_favourites_refresh_tracks_on_skip() -> None:
     assert kwargs["data"] == "new"
 
 
-async def test_failed_favourites_check_refreshes_tracks_on_skip() -> None:
+@pytest.mark.parametrize("stored_favourites", ["old", None])
+async def test_failed_favourites_check_refreshes_tracks_on_skip(
+    stored_favourites: str | None,
+) -> None:
     """A failing favourites check refreshes track ratings on a skip and stores no marker."""
-    provider, cache_set, refresh = _provider(MediaType.TRACK, "old", RetriesExhausted("throttled"))
+    provider, cache_set, refresh = _provider(
+        MediaType.TRACK, stored_favourites, RetriesExhausted("throttled")
+    )
     with _patched() as super_sync, pytest.raises(NothingToSync):
         await provider.sync_library(MediaType.TRACK)
     super_sync.assert_not_awaited()

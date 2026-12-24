@@ -1511,9 +1511,10 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         Return a marker of the library listing of the given media type.
 
         Implement this to let a scheduled library sync skip a media type whose listing did not
-        change since its last complete sync. The marker must cost a single request and change
-        whenever the listing changes, for example its total combined with the id of the newest
-        item. A full sync still runs at least once a week, for changes a marker cannot see.
+        change since its last complete sync. The marker must be cheap to get (a request or two)
+        and change whenever the listing changes, for example its total combined with the id of
+        the newest item. A full sync still runs at least once a week, for changes a marker
+        cannot see.
         Give no marker for a media type whose items change while the listing stays the same,
         such as the tracks of a playlist or the episode count of a podcast, unless the marker
         covers those changes.
@@ -1544,6 +1545,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                 and time.time() - state["full_sync_at"] < LIBRARY_FULL_SYNC_INTERVAL
             ):
                 raise NothingToSync
+        if marker is not None:
+            # the stored marker stands for the last complete run, which this run replaces
+            await self.mass.cache.delete(state_key, provider=self.instance_id)
         sync_state = SyncRunState()
         token = SYNC_RUN_STATE.set(sync_state)
         try:
@@ -1718,7 +1722,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
     async def _fetch_library_sync_marker(self, media_type: MediaType) -> str | None:
         """Return the library sync marker of the given media type, None if it is unknown."""
         try:
-            return await self.get_library_sync_marker(media_type)
+            marker = await self.get_library_sync_marker(media_type)
         except Exception as err:  # noqa: BLE001 - a failed check must never become a skip
             self.logger.warning(
                 "Could not check %s library for changes, running a full sync: %s",
@@ -1726,6 +1730,10 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                 err,
             )
             return None
+        if marker is not None and media_type == MediaType.ALBUM:
+            # the album tracks setting changes what an album sync imports
+            marker = f"{marker}|{self.library_sync_album_tracks_enabled()}"
+        return marker
 
     async def _run_library_sync(self, media_type: MediaType) -> None:  # noqa: PLR0915
         """Sync the given media type into the library and process its deletions."""

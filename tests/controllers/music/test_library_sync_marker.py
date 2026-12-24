@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -41,10 +41,17 @@ def _provider(
     cache_set = AsyncMock()
     provider = object.__new__(MarkerProvider)
     provider.marker = marker
-    provider.mass = MagicMock(cache=Mock(get=AsyncMock(return_value=state), set=cache_set))
+    provider.mass = MagicMock(
+        cache=Mock(get=AsyncMock(return_value=state), set=cache_set, delete=AsyncMock())
+    )
     provider.logger = MagicMock()
     provider.config = Mock(instance_id="test--1")
     return provider, cache_set
+
+
+def _cache_delete(provider: MarkerProvider) -> AsyncMock:
+    """Return the cache.delete mock of the given provider."""
+    return cast("AsyncMock", provider.mass.cache.delete)
 
 
 @contextmanager
@@ -68,6 +75,25 @@ async def test_unchanged_marker_skips_scheduled_sync() -> None:
         await provider.sync_library(MediaType.TRACK)
     run_sync.assert_not_awaited()
     cache_set.assert_not_awaited()
+    _cache_delete(provider).assert_not_awaited()
+
+
+@pytest.mark.parametrize(("album_tracks", "skipped"), [(True, True), (False, False)])
+async def test_album_tracks_setting_is_part_of_the_album_marker(
+    album_tracks: bool, skipped: bool
+) -> None:
+    """A changed album tracks setting runs the album sync although the listing is unchanged."""
+    provider, _ = _provider(MARKER, {"marker": f"{MARKER}|True", "full_sync_at": time.time()})
+    provider.library_sync_album_tracks_enabled = Mock(  # type: ignore[method-assign]
+        return_value=album_tracks
+    )
+    with _patched() as run_sync:
+        if skipped:
+            with pytest.raises(NothingToSync):
+                await provider.sync_library(MediaType.ALBUM)
+        else:
+            await provider.sync_library(MediaType.ALBUM)
+    assert run_sync.await_count == (0 if skipped else 1)
 
 
 async def test_changed_marker_syncs_and_stores_marker() -> None:
@@ -121,11 +147,13 @@ async def test_old_full_sync_runs_with_unchanged_marker() -> None:
     run_sync.assert_awaited_once_with(MediaType.TRACK)
 
 
-async def test_incomplete_sync_stores_no_marker() -> None:
-    """A run that skipped an item stores no marker, so the next run is not skipped."""
+async def test_incomplete_sync_leaves_no_marker() -> None:
+    """A run that skipped an item leaves no marker at all, so the next run is not skipped."""
     provider, cache_set = _provider(MARKER, {"marker": "old", "full_sync_at": time.time()})
 
     async def skip_an_item(media_type: MediaType) -> None:
+        # the marker of the last complete run is gone before the run reads anything
+        _cache_delete(provider).assert_awaited_once_with(STATE_KEY, provider="test--1")
         provider.report_skipped_sync_item(media_type, "track_1", InvalidDataError("bad item"))
 
     with _patched(run=skip_an_item) as run_sync:
