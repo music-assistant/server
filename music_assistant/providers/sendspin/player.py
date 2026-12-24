@@ -1923,10 +1923,13 @@ class SendspinPlayer(SendspinBasePlayer):
 
     def on_reconnected(self) -> None:
         """
-        Set the format of the client again when it is sent audio.
+        Set the format of the client again when it is sent audio and a 5.1 or 7.1 layout is in play.
 
         For a client whose connection came back: it may list other formats than before.
         """
+        if self.streamed_layout is None and self.layout_channel_count() is None:
+            # a stereo client plays what its role picks from its new hello and its own request
+            return
         if self._streaming_session() is not None:
             self._set_preferred_format()
 

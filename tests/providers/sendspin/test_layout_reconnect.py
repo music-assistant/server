@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 from aiosendspin.clock import ManualClock
 from aiosendspin.models import AudioCodec
-from aiosendspin.models.player import SupportedAudioFormat
+from aiosendspin.models.core import ClientStatePayload
+from aiosendspin.models.player import PlayerStatePayload, SupportedAudioFormat
 from aiosendspin.server import ClientConnectedEvent
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.audio_transformers import TransformerPool
@@ -31,11 +32,18 @@ from tests.providers.sendspin.test_member_layout import (
 )
 from tests.providers.sendspin.test_multi_channel_session import _pcm
 from tests.providers.sendspin.test_refresh_player import _make_provider
-from tests.providers.sendspin.test_session_sample_rate import FLAC_48K
+from tests.providers.sendspin.test_session_sample_rate import (
+    FLAC_44K,
+    FLAC_48K,
+    FLAC_96K,
+    OPUS_48K,
+    _flow_item,
+)
 
 if TYPE_CHECKING:
     from aiosendspin.server import SendspinServer
     from aiosendspin.server.roles import AudioRequirements
+    from aiosendspin.server.roles.player.v1 import PlayerV1Role
 
 PCM_STEREO = SupportedAudioFormat(codec=AudioCodec.PCM, channels=2, sample_rate=48000, bit_depth=16)
 _CHUNK_FRAMES = 4800
@@ -54,6 +62,29 @@ def _stream_format(channels: int) -> SendspinAudioFormat:
     return SendspinAudioFormat(
         sample_rate=48000, channels=channels, bit_depth=32, sample_type="float"
     )
+
+
+def _come_back(
+    player: SendspinPlayer, role: PlayerV1Role, formats: list[SupportedAudioFormat]
+) -> None:
+    """
+    Let the connection of a client drop and come back, up to where its roles are attached.
+
+    :param player: The player of the client.
+    :param role: Its player role.
+    :param formats: The formats the hello of the new connection lists.
+    """
+    role.on_disconnect()
+    cast("Any", player.api).info.player_support.supported_formats = formats
+    role.on_connect()
+    # what the provider does once the roles of the new connection are attached
+    SendspinProvider._set_format_again(cast("Any", player.provider), player.protocol_id)
+
+
+def _role_format(role: PlayerV1Role) -> tuple[AudioCodec | None, int, int]:
+    """Return the codec, the channel count and the sample rate a role plays in."""
+    assert role.preferred_format is not None
+    return role.preferred_codec, role.preferred_format.channels, role.preferred_format.sample_rate
 
 
 class _WideStream:
@@ -134,13 +165,7 @@ class _WideStream:
         :param formats: The formats the hello of the new connection lists.
         """
         self.client.is_connected = False
-        self.role.on_disconnect()
-        self.client.info.player_support.supported_formats = formats
-        self.role.on_connect()
-        # what the provider does once the roles of the new connection are attached
-        SendspinProvider._set_format_again(
-            cast("Any", self.player.provider), self.player.protocol_id
-        )
+        _come_back(self.player, self.role, formats)
 
     async def join(self, *, more_audio: bool = True) -> list[tuple[int, bytes]]:
         """
@@ -243,6 +268,51 @@ async def test_a_client_that_comes_back_with_its_layout_at_another_rate_is_set_t
     assert sent
     assert {channels for channels, _ in sent} == {6}
     rig.stream.stop()
+
+
+@pytest.mark.parametrize(
+    "formats", [[FLAC_96K, FLAC_48K, OPUS_48K], [FLAC_44K, FLAC_48K, OPUS_48K]], ids=["96k", "44k"]
+)
+async def test_a_stereo_client_that_comes_back_plays_the_format_it_asks_for(
+    formats: list[SupportedAudioFormat],
+) -> None:
+    """A stereo client that asks for Opus itself plays Opus before and after it comes back."""
+    player, role = _member(formats)
+    _group(player)
+    asks_for_opus = ClientStatePayload(player=PlayerStatePayload(format=OPUS_48K))
+    role.on_initial_client_state(asks_for_opus)
+    await player.follow_session_sample_rate(_flow_item("item", 48000).streamdetails)
+    _plays(player)
+    assert _role_format(role) == (AudioCodec.OPUS, 2, 48000)
+
+    _come_back(player, role, formats)
+    role.on_initial_client_state(asks_for_opus)
+
+    assert _role_format(role) == (AudioCodec.OPUS, 2, 48000)
+    cast("Mock", player.mass.call_later).assert_not_called()
+
+
+async def test_a_client_that_comes_back_with_a_layout_it_did_not_list_starts_its_stream_again() -> (
+    None
+):
+    """A client that is sent stereo and lists its 5.1 format from now on is asked to start again."""
+    player, role = _member([FLAC_48K, OPUS_48K], "5.1")
+    _group(player)
+    await player._apply_preferred_format()
+    session = _plays(player)
+    assert (player.streamed_layout, player.layout_channel_count()) == (None, None)
+
+    _come_back(player, role, LAYOUT_CLIENT)
+
+    assert (player.streamed_layout, player.layout_channel_count()) == (None, 6)
+    # the stream is in stereo until it starts again, and so is the format
+    assert _role_format(role) == (AudioCodec.FLAC, 2, 48000)
+    cast("Mock", player.mass.call_later).assert_called_once_with(
+        playback._RESTART_CHECK_DELAY_S,
+        session._restart_when_due,
+        session.playback_task,
+        task_id=f"sendspin_layout_{player.protocol_id}",
+    )
 
 
 async def test_a_client_that_comes_back_is_set_to_its_format_once_its_roles_are_attached() -> None:
