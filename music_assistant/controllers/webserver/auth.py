@@ -473,6 +473,7 @@ class AuthenticationManager:
         avatar_url: str | None = None,
         preferences: dict[str, Any] | None = None,
         player_filter: list[str] | None = None,
+        email: str | None = None,
     ) -> User:
         """
         Create a new user.
@@ -483,6 +484,7 @@ class AuthenticationManager:
         :param avatar_url: Optional avatar URL.
         :param preferences: Optional user preferences dict.
         :param player_filter: Optional list of player IDs user has access to.
+        :param email: Optional email address (must not be in use by another user).
         """
         normalized_username = normalize_username(username)
 
@@ -507,6 +509,7 @@ class AuthenticationManager:
             "preferences": json_dumps(preferences),
             "player_filter": json_dumps(player_filter),
             "provider_filter": "[]",
+            "email": _normalize_email(email) if email else None,
         }
 
         await self.database.insert("users", user_data)
@@ -675,7 +678,7 @@ class AuthenticationManager:
         :param display_name: New display name, an empty string clears it (optional).
         :param avatar_url: New avatar URL, an empty string clears it (optional).
         :param email: New email address, an empty string clears it (optional).
-        :raises InvalidDataError: If another user holds the email address.
+        :raises InvalidDataError: If the email address is not one, or another user holds it.
         """
         updates: dict[str, str | None] = {}
         if username is not None:
@@ -688,7 +691,7 @@ class AuthenticationManager:
         if email is not None:
             normalized_email = _normalize_email(email)
             if normalized_email:
-                await self._ensure_email_available(normalized_email, user.user_id)
+                await self._ensure_valid_email(normalized_email, user.user_id)
             updates["email"] = normalized_email
 
         if updates:
@@ -1622,7 +1625,7 @@ class AuthenticationManager:
         self._ensure_role_exists(role)
         email = _normalize_email(email) if email else None
         if email:
-            await self._ensure_email_available(email)
+            await self._ensure_valid_email(email)
 
         # Get built-in provider
         builtin_provider = self.login_providers.get("builtin")
@@ -2846,13 +2849,18 @@ class AuthenticationManager:
             )
         return name
 
-    async def _ensure_email_available(self, email: str, user_id: str | None = None) -> None:
+    async def _ensure_valid_email(self, email: str, user_id: str | None = None) -> None:
         """
-        Raise when the given (normalized) email address is held by another user.
+        Raise when a user can not get the given (normalized) email address.
 
         :param email: The email address to check, in its stored form.
         :param user_id: The id of the user the address is for, None for a new user.
+        :raises InvalidDataError: If it is no email address, or another user holds it.
         """
+        if "@" not in email:
+            raise InvalidDataError(
+                f"{email} is not an email address", translation_key="email_invalid"
+            )
         user_row = await self.database.get_row("users", {"email": email})
         if user_row and user_row["user_id"] != user_id:
             raise InvalidDataError(

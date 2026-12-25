@@ -210,6 +210,23 @@ async def test_an_email_held_by_another_user_is_refused(
     assert await _get_email(auth_manager, other.user_id) == "taken@example.com"
 
 
+async def test_an_email_without_an_at_sign_is_refused(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A typo in the email address of a user is refused on create and on update."""
+    admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.create_user_with_api("person", "password123", email="person.example.com")
+    assert excinfo.value.translation_key == "email_invalid"
+    assert await auth_manager.get_user_by_username("person") is None
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(email="admin.example.com")
+    assert excinfo.value.translation_key == "email_invalid"
+    assert await _get_email(auth_manager, admin.user_id) is None
+
+
 async def test_a_user_can_not_set_its_own_email(auth_manager: AuthenticationManager) -> None:
     """A user without the users.manage scope can not set or change its email address."""
     user = await auth_manager.create_user(username="person", role=UserRole.USER)

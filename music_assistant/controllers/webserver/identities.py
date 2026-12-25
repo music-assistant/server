@@ -332,15 +332,16 @@ class IdentityManager:
             )
         email_name = (identity.email or "").partition("@")[0]
         username = await self._get_free_username(identity.username or email_name)
+        email = identity.email if identity.email_verified else None
+        if email and await self._auth.get_user_by_email(email, include_disabled=True):
+            email = None
         user = await self._auth.create_user(
-            username, role=role, display_name=identity.display_name, avatar_url=identity.avatar_url
+            username,
+            role=role,
+            display_name=identity.display_name,
+            avatar_url=identity.avatar_url,
+            email=email,
         )
-        if (
-            identity.email
-            and identity.email_verified
-            and not await self._auth.get_user_by_email(identity.email, include_disabled=True)
-        ):
-            await self._auth.update_user(user, email=identity.email)
         self._auth.logger.info("User '%s' created for a sign-in (role: %s)", username, role)
         return user
 
