@@ -300,6 +300,37 @@ async def test_an_issuer_is_set_up_once(
     assert (await flow.submit()).step_id == "client"
 
 
+async def test_an_issuer_is_set_up_once_by_two_flows(
+    start: StartFlow, flow_mass: MagicMock, idp: IdentityProvider
+) -> None:
+    """The issuer is refused when another setup finished with it while the client was entered."""
+    flow = start()
+    await flow.submit(preset="generic")
+    assert (await flow.submit(issuer=idp.issuer)).step_id == "client"
+    config = SimpleNamespace(instance_id="oidc--other")
+    flow_mass.config.get_provider_configs.return_value = [config]
+    flow_mass.config.get_provider_setup_value.return_value = idp.issuer
+
+    step = await flow.submit(**CLIENT)
+
+    assert step.errors == {"base": "issuer_already_configured"}
+    flow.finish.assert_not_awaited()
+
+
+async def test_a_client_id_of_only_spaces_is_refused(
+    start: StartFlow, idp: IdentityProvider
+) -> None:
+    """A client ID of only spaces is an empty one."""
+    flow = start()
+    await flow.submit(preset="generic")
+    await flow.submit(issuer=idp.issuer)
+
+    step = await flow.submit(client_id="  ", client_secret=CLIENT_SECRET)
+
+    assert step.errors == {"client_id": "required"}
+    flow.finish.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     ("stored", "submitted", "secret"),
     [

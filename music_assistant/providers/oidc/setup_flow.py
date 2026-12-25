@@ -187,12 +187,19 @@ async def _ask_client(
             copy_text=redirect_uris[0] if len(redirect_uris) == 1 else None,
         )
         client_id = str(submitted[CONF_CLIENT_ID]).strip()
+        if not client_id:
+            errors = {CONF_CLIENT_ID: "required"}
+            continue
         client_secret = str(submitted.get(CONF_CLIENT_SECRET) or "").strip()
         if not client_secret:
             client_secret = _get_stored_secret(session, metadata["issuer"], client_id)
         auth_method = select_client_auth_method(metadata, has_secret=bool(client_secret))
         if auth_method is None:
             errors = {"base": "client_auth_unsupported"}
+            continue
+        # another setup may have finished while this form was open
+        if await _is_issuer_in_use(session, metadata["issuer"]):
+            errors = {"base": "issuer_already_configured"}
             continue
         setup_data[CONF_CLIENT_ID] = client_id
         setup_data[CONF_CLIENT_SECRET] = client_secret
