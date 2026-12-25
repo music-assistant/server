@@ -28,6 +28,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.constants import STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.common import pass_live_dsp_through
 from tests.controllers.streams.route_rig import real_streams_controller
 
@@ -81,7 +82,7 @@ def _controller(queue_item: QueueItem) -> Any:
     )
     player = MagicMock()
     player.stop_called = False
-    player.requires_content_length = False
+    player.playback_quirks = set()
 
     ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
     ctrl.logger = MagicMock()
@@ -283,7 +284,7 @@ async def test_an_item_stream_to_a_player_that_needs_a_length_is_held_after_the_
     """The stream is held open for the player to play it out, once the route cleaned up."""
     ctrl = _controller(_queue_item())
     player = ctrl.mass.players.get_output_protocol.return_value
-    player.requires_content_length = True
+    player.playback_quirks.add(PlaybackQuirk.REQUIRES_CONTENT_LENGTH)
     cleaned_up_before_hold: list[bool] = []
 
     async def _hold(*_args: Any) -> None:
@@ -313,7 +314,9 @@ async def test_an_item_stream_to_another_player_is_not_held() -> None:
 async def test_a_file_is_not_held() -> None:
     """A track served as a file declares its real length and needs no hold."""
     ctrl = _controller(_queue_item())
-    ctrl.mass.players.get_output_protocol.return_value.requires_content_length = True
+    ctrl.mass.players.get_output_protocol.return_value.playback_quirks.add(
+        PlaybackQuirk.REQUIRES_CONTENT_LENGTH
+    )
     ctrl.serves_as_file.return_value = True
     ctrl._serve_file = AsyncMock()
     ctrl._queue_stream_requests.finish_item_stream = AsyncMock()

@@ -53,6 +53,7 @@ from music_assistant.controllers.room_correction.measuring import whole_seconds
 from music_assistant.controllers.room_correction.session_base import StepError
 from music_assistant.helpers.room_correction.checks import MAX_LATENCY_S
 from music_assistant.helpers.room_correction.models import LiveLevel
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.room_correction.common import (
     ORIGINAL_VOLUME,
     PLAYER_ID,
@@ -176,7 +177,7 @@ async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whol
 
     monkeypatch.setattr(mass.players, "play_media", AsyncMock(side_effect=_play))
     session = await start_session(controller)
-    for requires_content_length in (True, False):
+    for needs_length in (True, False):
         player.fresh_start_protocol = SimpleNamespace(
             protocol_id="protocol-1",
             get_supported_sample_rates=lambda _codec: [(48000, 24)],
@@ -184,7 +185,7 @@ async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whol
             reads_wav_header=True,
             uses_http_streaming=True,
             playable_formats=[],
-            requires_content_length=requires_content_length,
+            playback_quirks={PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if needs_length else set(),
         )
         await measure_step(session)
 
@@ -1475,7 +1476,7 @@ async def test_test_signal_has_a_format_the_player_takes(
         reads_wav_header=not codec.endswith("raw"),
         uses_http_streaming=not codec.endswith("pushed"),
         playable_formats=[SimpleNamespace(codec=ContentType.try_parse(name)) for name in playable],
-        requires_content_length=False,
+        playback_quirks=set(),
     )
     formats: list[tuple[int, str, str]] = []
 

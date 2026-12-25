@@ -131,6 +131,58 @@ class AnnouncementFeature(Enum):
     """
 
 
+class PlaybackQuirk(Enum):
+    """
+    Server-side traits of how a player wants its audio delivered.
+
+    Read by the streams controller and by providers that serve a stream themselves. Never
+    sent to clients.
+    """
+
+    FETCHES_FILES = "fetches_files"
+    """
+    The player is built around files rather than streams.
+
+    Such a player wants to know the length of a track up front, and pauses, resumes and
+    seeks by asking for a part of it. It gets a track, a podcast episode or an audiobook
+    as a file where that is possible, see `StreamsController.item_delivery`. A codec whose
+    playable formats declare their deliveries goes by those instead.
+    """
+
+    REQUIRES_COMPLETE_FILES = "requires_complete_files"
+    """
+    The player needs every file to have the length it declared.
+
+    A file (see FETCHES_FILES) declares its length before its audio is known to the
+    end, and can end before it. Set this for a player that takes the answer to a request
+    past the end of a file as an error instead of as the end of the track. A file that
+    misses a little is filled up with silence to its declared length for it, and a track
+    that is mixed with its neighbours is no file for it.
+    """
+
+    REQUIRES_CONTENT_LENGTH = "requires_content_length"
+    """
+    The player needs a Content-Length on a stream whose length is not known.
+
+    Set this only for a player that stops or loops the audio without one. Every stream
+    without a length then declares one it never reaches, and is held open after its audio
+    ends until the player played out what it received. A file (see FETCHES_FILES), the
+    parts of an HLS stream and an announcement are sent with their real length.
+    """
+
+    REQUIRES_ZERO_WAV_DATA_SIZE = "requires_zero_wav_data_size"
+    """The player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
+
+
+# the deprecated properties of a protocol that a quirk stands for
+_DEPRECATED_QUIRK_PROPERTIES = {
+    "fetches_files": PlaybackQuirk.FETCHES_FILES,
+    "requires_complete_files": PlaybackQuirk.REQUIRES_COMPLETE_FILES,
+    "requires_content_length": PlaybackQuirk.REQUIRES_CONTENT_LENGTH,
+    "requires_zero_wav_data_size": PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE,
+}
+
+
 class NativeAnnouncementUnavailable(Exception):
     """
     Raised by play_announcement when the player cannot play the announcement natively after all.
@@ -260,7 +312,7 @@ class PlayerProtocol(ABC):
     _attr_end_of_item_advance_delay: float | None = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Warn once about a protocol class that overrides the deprecated `requires_flow_mode`."""
+        """Warn once about a protocol class that overrides a deprecated property."""
         super().__init_subclass__(**kwargs)
         if "requires_flow_mode" in cls.__dict__:
             LOGGER.warning(
@@ -269,6 +321,16 @@ class PlayerProtocol(ABC):
                 cls.__module__,
                 cls.__qualname__,
             )
+        for name, quirk in _DEPRECATED_QUIRK_PROPERTIES.items():
+            if name in cls.__dict__:
+                LOGGER.warning(
+                    "%s.%s overrides %s, which is deprecated and stops being read "
+                    "in a later release: declare %s in default_playback_quirks instead",
+                    cls.__module__,
+                    cls.__qualname__,
+                    name,
+                    quirk,
+                )
 
     def __init__(self, provider: PlayerProvider, protocol_id: str) -> None:
         """Initialize the protocol object."""
@@ -349,16 +411,24 @@ class PlayerProtocol(ABC):
         return PlayerFeature.ENQUEUE not in self.supported_features
 
     @property
-    def fetches_files(self) -> bool:
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
         """
-        Return if the player is built around files rather than streams.
+        Return the quirks in how the player wants its audio delivered.
 
-        Such a player wants to know the length of a track up front, and pauses, resumes and
-        seeks by asking for a part of it. It gets a track, a podcast episode or an audiobook
-        as a file where that is possible, see `StreamsController.item_delivery`. A codec whose
-        playable formats declare their deliveries goes by those instead.
+        Override this for a player that has any of them, see PlaybackQuirk.
         """
-        return False
+        return set()
+
+    @property
+    @final
+    def playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks to deliver the audio of the player by."""
+        return self.default_playback_quirks | {
+            # read for a provider that still overrides a deprecated property
+            quirk
+            for name, quirk in _DEPRECATED_QUIRK_PROPERTIES.items()
+            if hasattr(type(self), name) and getattr(self, name)
+        }
 
     @property
     def can_seek_in_file(self) -> bool:
@@ -373,31 +443,6 @@ class PlayerProtocol(ABC):
         return False
 
     @property
-    def requires_complete_files(self) -> bool:
-        """
-        Return if the player needs every file to have the length it declared.
-
-        A file (see `fetches_files`) declares its length before its audio is known to the
-        end, and can end before it. Set this for a player that takes the answer to a request
-        past the end of a file as an error instead of as the end of the track. A file that
-        misses a little is filled up with silence to its declared length for it, and a track
-        that is mixed with its neighbours is no file for it.
-        """
-        return False
-
-    @property
-    def requires_content_length(self) -> bool:
-        """
-        Return if the player needs a Content-Length on a stream whose length is not known.
-
-        Set this only for a player that stops or loops the audio without one. Every stream
-        without a length then declares one it never reaches, and is held open after its audio
-        ends until the player played out what it received. A file (see `fetches_files`), the
-        parts of an HLS stream and an announcement are sent with their real length.
-        """
-        return False
-
-    @property
     def reads_wav_header(self) -> bool:
         """
         Return if the player reads the header of a WAV stream.
@@ -407,11 +452,6 @@ class PlayerProtocol(ABC):
         raw PCM without a header instead, in the format the Content-Type of the stream states.
         """
         return True
-
-    @property
-    def requires_zero_wav_data_size(self) -> bool:
-        """Return whether the player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
-        return False
 
     @property
     def default_icy_metadata(self) -> IcyMetadata | None:
@@ -517,7 +557,7 @@ class PlayerProtocol(ABC):
         Return the ways the player can be handed a stream in a codec, in order of preference.
 
         Those the playable formats of the codec declare, and only those. Else what the traits
-        of the protocol give: a file for a player that fetches files (see `fetches_files`),
+        of the protocol give: a file for a player with `PlaybackQuirk.FETCHES_FILES`,
         then a stream for what can be handed over in no other way.
 
         :param codec: The codec the stream is in.
@@ -530,7 +570,7 @@ class PlayerProtocol(ABC):
         ]
         if declared:
             return tuple(dict.fromkeys(declared))
-        if self.fetches_files:
+        if PlaybackQuirk.FETCHES_FILES in self.playback_quirks:
             return (Delivery.FILE, Delivery.STREAM)
         return (Delivery.STREAM,)
 
@@ -719,9 +759,9 @@ class PlayerProtocol(ABC):
         Handle the player asking again for the file of the track it plays.
 
         A player that fetches files does so when it resumes or seeks by itself, see
-        `fetches_files`. Override this for a player that does not report its new position by
-        itself, to read its state back from the device. It is called on the event loop
-        and must return quickly.
+        `PlaybackQuirk.FETCHES_FILES`. Override this for a player that does not report its
+        new position by itself, to read its state back from the device. It is called on the
+        event loop and must return quickly.
         """
 
     def on_queue_position_served(self, queue_index: int, queue_item_id: str) -> None:  # noqa: B027
@@ -2351,6 +2391,7 @@ __all__ = [
     "DeviceInfo",
     "NativeAnnouncementUnavailable",
     "PlayableFormat",
+    "PlaybackQuirk",
     "PlayerMedia",
     "PlayerProtocol",
     "PlayerSource",

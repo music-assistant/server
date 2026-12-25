@@ -186,7 +186,7 @@ from music_assistant.helpers.util import (
 from music_assistant.helpers.webserver import Webserver, redact_sensitive_headers
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
-from music_assistant.models.player_protocol import Delivery
+from music_assistant.models.player_protocol import Delivery, PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
@@ -1721,7 +1721,7 @@ class StreamsController(CoreController):
         session_id = request.match_info["session_id"]
         queue_item_id = queue_item.queue_item_id
         resp = web.StreamResponse(status=200, reason="OK", headers=plan.headers)
-        if player.requires_content_length:
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = calculate_content_length(
                 plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
@@ -1754,7 +1754,7 @@ class StreamsController(CoreController):
             # relays the 'Connection: close' we advertise without applying it -
             # so the player waits out a stream that already ended (as the flow route)
             resp.force_close()
-        elif player.requires_content_length:
+        elif PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             # the body ends short of the length declared above: without a close the
             # player waits for the rest. Such a player drops the audio it holds at the
             # close, so it is closed once it played the item out (after the request's cleanup)
@@ -2099,7 +2099,7 @@ class StreamsController(CoreController):
         }
 
         resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-        if player.requires_content_length:
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = calculate_content_length(
                 plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
@@ -2153,7 +2153,7 @@ class StreamsController(CoreController):
 
         if not self.mass.player_queues.flow_stream_finished(queue_id):
             self._queue_stream_requests.watch_lost_stream(request, queue_data, session_id, player)
-        return resp, not cut_off and player.requires_content_length
+        return resp, not cut_off and PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks
 
     async def _write_flow_stream(
         self,
@@ -2601,7 +2601,7 @@ class StreamsController(CoreController):
             # a mix ends its file on purpose: the end of the track is in the next file
             fill = (
                 file.mix is None
-                and player.requires_complete_files
+                and PlaybackQuirk.REQUIRES_COMPLETE_FILES in player.playback_quirks
                 and file.size - position <= MAX_FILL_SECONDS * file.byte_rate
             )
             self.logger.debug(
@@ -3532,7 +3532,7 @@ class StreamsController(CoreController):
             chunk_size=chunk_size,
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,
-            zero_wav_data_size=player.requires_zero_wav_data_size,
+            zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in player.playback_quirks,
         )
 
     async def _pace_live_item_stream(
@@ -3744,7 +3744,7 @@ class StreamsController(CoreController):
             announce_player = player.resolve_output_protocol()
         if announce_player is None:
             return False
-        return announce_player.requires_content_length
+        return PlaybackQuirk.REQUIRES_CONTENT_LENGTH in announce_player.playback_quirks
 
     def _icy_framing(
         self,
