@@ -183,6 +183,13 @@ async def test_a_speaker_gets_one_channel_or_a_list_of_channels_through_the_webs
             speaker=_player_id(sendspin, DEN),
             channel=["front_left", "front_right"],
         )
+        twice = await _send(
+            client,
+            "players/add_multi_channel_speaker",
+            player_id=created["result"]["player_id"],
+            speaker=_player_id(sendspin, DEN),
+            channel=["lfe", "lfe"],
+        )
 
     assert created["result"]["channel_layout"] == "2.1"
     set_id = sendspin.multi_channel_player_of(CENTER)
@@ -194,6 +201,8 @@ async def test_a_speaker_gets_one_channel_or_a_list_of_channels_through_the_webs
     assert added["details"] == (
         "These speakers make up none of the layouts a multi-channel player can have."
     )
+    # one channel twice in the list of a speaker gets the explanation of its provider
+    assert twice["details"] == "Den can play one channel, or left and right together."
 
 
 async def test_a_second_speaker_is_named_in_the_same_request_through_the_websocket_api(

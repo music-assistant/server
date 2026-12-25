@@ -353,7 +353,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             names = ", ".join(member.display_name for member in members)
             raise InvalidDataError(
                 f"With {names} the speakers of {self.display_name} make up no layout",
-                translation_key="multi_channel_channels",
+                translation_key="multi_channel_no_layout",
                 translation_owner=self._sendspin_provider.translation_owner,
             )
         for number, (member, channels) in enumerate(members.items(), len(self._speakers) + 1):

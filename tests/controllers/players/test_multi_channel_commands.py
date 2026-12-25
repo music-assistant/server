@@ -311,6 +311,29 @@ async def test_two_speakers_go_to_the_provider_as_one_request(scenario: Scenario
     )
 
 
+async def test_what_one_speaker_can_play_is_left_to_the_provider(scenario: Scenario) -> None:
+    """A speaker with one channel twice in its own list reaches the provider, which judges it."""
+    sendspin, kitchen_id, office_id = await _speakers(scenario)
+    living_id = await _set(scenario, sendspin, "ss_living")
+    twice = [SpeakerChannel.LFE, SpeakerChannel.LFE]
+
+    await scenario.mass.players.create_multi_channel_player(
+        sendspin.instance_id, "Den", {kitchen_id: twice, office_id: SpeakerChannel.FRONT_CENTER}
+    )
+    await scenario.mass.players.add_multi_channel_speaker(living_id, kitchen_id, twice)
+
+    sendspin.create_multi_channel_player.assert_awaited_once_with(  # type: ignore[attr-defined]
+        "Den",
+        {
+            "ss_kitchen": (SpeakerChannel.LFE, SpeakerChannel.LFE),
+            "ss_office": (SpeakerChannel.FRONT_CENTER,),
+        },
+    )
+    sendspin.add_multi_channel_speakers.assert_awaited_once_with(  # type: ignore[attr-defined]
+        "ss_living", {"ss_kitchen": (SpeakerChannel.LFE, SpeakerChannel.LFE)}
+    )
+
+
 @pytest.mark.parametrize(
     ("request_kind", "error"),
     [

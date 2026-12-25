@@ -1243,7 +1243,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         if (layout := layout_of(speakers.values())) is None:
             raise InvalidDataError(
                 "These speakers make up none of the layouts a multi-channel player can have",
-                translation_key="multi_channel_channels",
+                translation_key="multi_channel_no_layout",
                 translation_owner=self.translation_owner,
             )
         members = [self._get_multi_channel_speaker(client_id) for client_id in speakers]

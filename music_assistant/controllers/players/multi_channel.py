@@ -183,8 +183,8 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
         :param members: The player id of each speaker with its channel or list of channels.
         :raises PlayerUnavailableError: When a player is not there.
         :raises UnsupportedFeaturedException: When a player has no output of the provider.
-        :raises InvalidDataError: When a speaker is named twice, or a speaker has no channel
-            that is its own.
+        :raises InvalidDataError: When a speaker is named twice, a speaker has no channel or an
+            unknown one, or two speakers name the same channel.
         """
         speakers: dict[str, tuple[SpeakerChannel, ...]] = {}
         for player_id, channel in members:
@@ -192,8 +192,8 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
             if protocol_id in speakers:
                 raise InvalidDataError("Every speaker is named once")
             channels = _speaker_channels(channel)
-            taken = [*channels, *(taken for other in speakers.values() for taken in other)]
-            if not channels or SpeakerChannel.UNKNOWN in channels or len(set(taken)) != len(taken):
+            taken = {taken for other in speakers.values() for taken in other}
+            if not channels or SpeakerChannel.UNKNOWN in channels or taken.intersection(channels):
                 raise InvalidDataError("Every speaker needs a channel of its own")
             speakers[protocol_id] = channels
         return speakers
