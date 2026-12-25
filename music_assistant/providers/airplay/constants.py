@@ -481,6 +481,10 @@ AIRPLAY_HIRES_AUDIO_FORMATS: Final[int] = sum(AIRPLAY_HIRES_FORMATS)
 AIRPLAY_HIRES_SAMPLE_RATES: Final[list[tuple[int, int]]] = [
     (sample_rate, 24) for sample_rate in AIRPLAY_HIRES_FORMATS.values()
 ]
+# audioFormat bit of AAC-LC at 44.1 kHz, the rate of AIRPLAY_PCM_FORMAT, and the bit rate
+# (kbit/s) the cliairplay binary encodes it at.
+AIRPLAY_AAC_FORMAT: Final[int] = 1 << 22
+AIRPLAY_AAC_BIT_RATE: Final[int] = 256
 
 BASE_PLAYER_FEATURES: Final[set[PlayerFeature]] = {
     PlayerFeature.PLAY_MEDIA,
