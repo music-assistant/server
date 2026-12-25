@@ -46,6 +46,7 @@ from .test_multi_channel import (
     LFE,
     MONO_FORMAT,
     RIGHT,
+    SPEAKER_FORMAT,
     SUB,
     _add_speaker,
     _come_back,
@@ -749,6 +750,69 @@ async def test_a_speaker_stays_when_the_others_hold_channels_a_stereo_stream_doe
     assert sendspin.multi_channel_player_of(CENTER) == _set_of(sendspin, player).protocol_id
 
 
+# one speaker on front left and right, a centre speaker and a subwoofer, by client id
+PAIR_CENTER_SUB: dict[str, SpeakerChannel | list[SpeakerChannel]] = {
+    LEFT: [C.FRONT_LEFT, C.FRONT_RIGHT],
+    CENTER: C.FRONT_CENTER,
+    SUB: C.LFE,
+}
+
+
+async def test_a_speaker_stays_when_the_pair_it_would_leave_takes_no_two_channel_audio(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A centre speaker stays next to a speaker on left and right that takes one channel only.
+
+    Without the centre that speaker alone would play the music, in a stereo stream it can not
+    take. The player keeps its speakers and what is stored of it. The surround speakers go:
+    the others play on in a 5.1 stream without them.
+    """
+    sendspin = _sendspin(mass)
+    player, roles = await _compose_wide(
+        mass, sendspin, {**PAIR_CENTER_SUB, SIDE_LEFT: C.SIDE_LEFT, SIDE_RIGHT: C.SIDE_RIGHT}
+    )
+    set_protocol = _set_of(sendspin, player)
+    _go_away(sendspin, LEFT)
+    roles[LEFT].formats = [MONO_FORMAT]
+    _come_back(sendspin, LEFT)
+    await _wait_for(lambda: LEFT not in _group_client_ids(set_protocol))
+    await mass.players.remove_multi_channel_speaker(player.player_id, 4, 5)
+    await _wait_for_own_players(sendspin, SIDE_LEFT, SIDE_RIGHT)
+    record = mass.config.get_protocol_record(set_protocol.protocol_id) or {}
+    stored = dict(record["values"])
+
+    with pytest.raises(InvalidDataError) as refusal:
+        await mass.players.remove_multi_channel_speaker(player.player_id, 2)
+
+    assert refusal.value.translation_key == "multi_channel_speaker_one_channel"
+    assert refusal.value.translation_args == ["Lounge left"]
+    assert (_layout(player), player.available) == (ChannelLayout.LAYOUT_3_1, True)
+    assert sendspin.multi_channel_player_of(CENTER) == set_protocol.protocol_id
+    assert _group_client_ids(set_protocol) & set(PAIR_CENTER_SUB) == {CENTER, SUB}
+    record = mass.config.get_protocol_record(set_protocol.protocol_id) or {}
+    assert record["values"] == stored
+
+
+@pytest.mark.parametrize("away", [True, False], ids=["away", "lists no formats"])
+async def test_a_speaker_goes_when_nothing_tells_the_pair_it_leaves_takes_no_two_channel_audio(
+    mass: MusicAssistant, away: bool
+) -> None:
+    """A speaker on left and right that is away, or lists no formats, keeps no centre speaker."""
+    sendspin = _sendspin(mass)
+    player, roles = await _compose_wide(mass, sendspin, PAIR_CENTER_SUB)
+    if away:
+        _go_away(sendspin, LEFT)
+        roles[LEFT].formats = [MONO_FORMAT]
+    else:
+        roles[LEFT].formats = []
+
+    await mass.players.remove_multi_channel_speaker(player.player_id, 2)
+
+    await _wait_for_own_players(sendspin, CENTER)
+    assert _layout(player) == ChannelLayout.LAYOUT_2_1
+
+
 async def test_a_player_with_a_center_has_the_stereo_upmix_and_each_speaker_its_choices(
     mass: MusicAssistant,
 ) -> None:
@@ -1183,6 +1247,54 @@ async def test_a_connection_that_comes_back_in_a_stream_is_checked_for_its_chann
     entries = {entry.key: entry for entry in await set_protocol.get_config_entries()}
     assert entries["speaker_1_state"].translation_key == "speaker_channels_unsupported"
     assert restart.call_count == 0
+
+
+async def test_a_speaker_that_stays_out_is_checked_for_its_channel_count_when_it_connects(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker that left the group by itself tells when its client takes its channels no more.
+
+    It stays out until the next start, as a speaker does whose connection comes back at once,
+    and its state follows the formats its client lists by then.
+    """
+    sendspin = _sendspin(mass)
+    player, roles = await _compose_wide(
+        mass,
+        sendspin,
+        {
+            LEFT: C.FRONT_LEFT,
+            RIGHT: C.FRONT_RIGHT,
+            CENTER: [C.FRONT_CENTER, C.LFE],
+            SIDE_LEFT: C.SIDE_LEFT,
+            SIDE_RIGHT: C.SIDE_RIGHT,
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    center = sendspin.server_api.get_client(CENTER)
+    assert center is not None
+    await center.ungroup()
+    await asyncio.sleep(0.3)
+
+    async def _state() -> tuple[Any, ...]:
+        entries = {entry.key: entry for entry in await set_protocol.get_config_entries()}
+        state = entries["speaker_3_state"]
+        return state.default_value, state.translation_key, state.translation_params
+
+    for formats, state in (
+        ([MONO_FORMAT], ("unsupported", "speaker_channels_unsupported", ["Lounge center", "2"])),
+        ([SPEAKER_FORMAT], ("online", "speaker_online", ["Lounge center"])),
+    ):
+        _go_away(sendspin, CENTER)
+        roles[CENTER].formats = formats
+        _come_back(sendspin, CENTER)
+        await asyncio.sleep(0.3)
+
+        assert await _state() == state
+        assert CENTER not in _group_client_ids(set_protocol)
+
+    await set_protocol.take_speakers(rejoin=True)
+    assert CENTER in _group_client_ids(set_protocol)
 
 
 @pytest.mark.parametrize(

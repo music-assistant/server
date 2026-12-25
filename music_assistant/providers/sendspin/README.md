@@ -671,7 +671,9 @@ that speakers report all follow from it. There are two kinds:
   does; removing lets it go as taking apart does, and the speakers after it move up a number with
   all their `speaker_<n>_*` values, so the numbers stay without a gap. A removal is also refused
   when a speaker that stays holds channels it can not play in the layout that is left: front
-  left with center on one speaker has no place in a stereo stream.
+  left with center on one speaker has no place in a stereo stream, and a speaker on front left
+  and right that is connected and lists no two-channel format can not play the music of a stereo
+  stream alone. A speaker that is away tells nothing: it can come back with other formats.
 - Both commands take an optional second speaker, for two speakers that only together leave a
   layout. The players controller refuses a call that names a speaker twice or one channel for
   both speakers, then hands the provider the channels of each speaker in one mapping for an
@@ -800,8 +802,14 @@ for.
   it without a conversion of their own. Such a stream does not tell its stereo items, so the
   subwoofer is fed as for music in 5.1. Every other read is without a layout, and the
   speakers bring it into theirs: an item of a player that plays item by item, a station, a
-  live input, the stereo stream of a group with a stereo player, and the stream of a group
-  that renders one stream for all its members.
+  live input, the stereo stream of a group with a stereo player or with a player of another
+  layout, and the stream of a group that renders one stream for all its members.
+- **Sets of different layouts in one group** share a continuous stream in stereo, which each
+  places on its own speakers. The layouts are compared, not the width of their streams
+  (`pull_channel_count()`): a 3.0 and a 5.1 set both pick from a 5.1 stream, but one that is
+  built in the layout of the 5.1 set would be folded once more for the 3.0 set, at another
+  level. Item by item, each item is pulled in the channels of its source and every set brings
+  it into its own layout.
 - **A stream keeps the set-up it started with** (`StreamSetup`): the layout, the channels and
   the channel count of each speaker, whether the subwoofer plays, the crossover settings and
   the "Stereo upmix" setting. A change of any of them while the set is sent audio (a speaker
@@ -814,7 +822,9 @@ for.
 - **A client that lists other formats when it comes back.** One that no longer takes audio in
   the channel count its speaker is streamed in leaves the group at once and is never sent the
   whole mix; its state line names the count. It is back when its client lists the count
-  again, or when the stream starts in a count it takes.
+  again, or when the stream starts in a count it takes. The formats are read each time the
+  client connects, also for a speaker that stays out of the group until the next start, as
+  one whose connection came back at once does.
 
 Limits that are accepted:
 

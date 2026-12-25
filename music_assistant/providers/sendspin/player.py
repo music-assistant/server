@@ -1914,18 +1914,15 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Return the channel count the session of this player's group pulls a source in.
 
-        Two while no member of the group has a layout (see `layout_channel_count`), else
-        what `playback.pull_channel_count` gives for the layouts of its members.
+        Two while no member of the group has a layout (see `speaker_layout`), else what
+        `playback.pull_channel_count` gives for the layouts of its members.
 
         :param source_channels: Channel count of the source, None for the most channels any
             source is pulled in.
         """
         layouts = {
-            owner.layout_channel_count() if owner is not None else None
-            for owner in self.layout_owners()
+            owner.speaker_layout() if owner is not None else None for owner in self.layout_owners()
         }
-        if layouts <= {None}:
-            return 2
         return pull_channel_count(layouts, self.flow_mode, source_channels)
 
     async def on_config_updated(self) -> None:

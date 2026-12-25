@@ -669,7 +669,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         :param numbers: The number of each speaker.
         :return: The client id of each speaker.
         :raises InvalidDataError: When this player has no such speaker, or its other speakers
-            make up no layout a player can have with the channels they play.
+            make up no layout a player can have with the channels they play, or one of them
+            takes no audio of its channels in the stereo stream they would play in.
         """
         leaving = [speaker for speaker in self._speakers if speaker.number in numbers]
         if len(leaving) != len(set(numbers)):
@@ -696,6 +697,16 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 raise InvalidDataError(
                     f"{speaker.name} can not play its channels in a {layout.value} player",
                     translation_key="multi_channel_speaker_channels",
+                    translation_owner=self._sendspin_provider.translation_owner,
+                    translation_args=[speaker.name],
+                )
+            # in a 5.1 or 7.1 stream the player plays on without such a speaker, in a stereo
+            # stream it is the only one that plays the music
+            if not plays_in_layout(layout) and self._lacks_channel_count(speaker):
+                raise InvalidDataError(
+                    f"{speaker.name} takes no two-channel audio, so it can not play front left "
+                    "and front right",
+                    translation_key="multi_channel_speaker_one_channel",
                     translation_owner=self._sendspin_provider.translation_owner,
                     translation_args=[speaker.name],
                 )
@@ -1037,6 +1048,20 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         client = self._sendspin_provider.server_api.get_client(speaker.client_id)
         return client is not None and takes_channels(client, len(channels))
 
+    def _lacks_channel_count(self, speaker: SetSpeaker) -> bool:
+        """
+        Return whether a speaker of this player is known to take no audio of its channel count.
+
+        Known of a speaker on more than one channel that is connected and lists its formats:
+        one that is away can come back with other formats.
+        """
+        client = self._sendspin_provider.server_api.get_client(speaker.client_id)
+        if len(speaker.channels) == 1 or client is None or client.connection is None:
+            return False
+        return bool(_supported_formats(client)) and not takes_channels(
+            client, len(speaker.channels)
+        )
+
     def _take_channel_settings(self) -> bool:
         """
         Store the channels the user set for the speakers in the record of this player.
@@ -1290,9 +1315,11 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._listen_to(client)
         client.assigned_multichannel_group_id = group_id_of(self.protocol_id)
         self._store_group(client_id)
-        if not client.available or (client_id in self._left and not rejoin):
+        if not client.available:
             return
-        if self._waits_for_start(client_id):
+        # one that left on its own stays out, and its state still tells whether it can play
+        stays_out = client_id in self._left and not rejoin
+        if not stays_out and self._waits_for_start(client_id):
             if self.plays_with(client_id):
                 # it played in the group as a player of its own
                 await self.api.group.remove_client(client)
@@ -1301,6 +1328,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             await self._take_out_unfit(client, publish=False)
             return
         self._unfit.discard(client_id)
+        if stays_out:
+            return
         self._left.discard(client_id)
         is_subwoofer = self._is_subwoofer(client_id)
         if is_subwoofer and not self._main_speaker_plays():

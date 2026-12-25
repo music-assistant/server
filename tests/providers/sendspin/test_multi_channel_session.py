@@ -11,10 +11,11 @@ from uuid import uuid4
 import numpy as np
 import pytest
 from aiosendspin.server.push_stream import MAIN_CHANNEL
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ChannelLayout, ContentType, MediaType, PlayerType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import (
+    MULTI_CHANNEL_LAYOUTS,
     STEREO_SOURCES_ALL_SPEAKERS,
     STEREO_SOURCES_FRONT_SPEAKERS,
     STEREO_SOURCES_UPMIX,
@@ -182,6 +183,12 @@ def _source_chunk(item_id: str, index: int, channels: int) -> bytes:
     return samples.astype("<f4").tobytes()
 
 
+def _layout_owner(channels: int | None) -> SimpleNamespace:
+    """Return what a session reads of a player that plays 5.1 or 7.1, or stereo for None."""
+    layout = ChannelLayout(MULTI_CHANNEL_LAYOUTS[channels]) if channels is not None else None
+    return SimpleNamespace(type=PlayerType.PLAYER, speaker_layout=lambda **_: layout)
+
+
 class _LayoutSession:
     """A session that plays items of given channel counts to members with given layouts."""
 
@@ -222,9 +229,12 @@ class _LayoutSession:
         monkeypatch.setattr(playback, "_START_QUEUE_US", start_queue_us)
         monkeypatch.setattr(SendspinPlaybackSession, "_wait_for_buffer_drain", AsyncMock())
         monkeypatch.setattr(session, "_member_layout", layouts.get)
+        player.layout_owners = lambda: [_layout_owner(count) for count in layouts.values()]
         # what the player answers the streams controller for these layouts
         player.pull_channel_count = lambda source_channels: playback.pull_channel_count(
-            set(layouts.values()), player.flow_mode, source_channels
+            {owner.speaker_layout() for owner in player.layout_owners()},
+            player.flow_mode,
+            source_channels,
         )
         session._members.update(layouts.keys() - {LEADER_ID})
         audio = player.mass.streams.audio

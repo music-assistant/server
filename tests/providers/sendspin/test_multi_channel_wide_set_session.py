@@ -8,13 +8,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from aiosendspin.models.player import SupportedAudioFormat
+from aiosendspin.models.types import AudioCodec
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL
 from music_assistant_models.enums import ChannelLayout, MediaType, PlayerType, SpeakerChannel
 
 from music_assistant.constants import (
+    CONF_OUTPUT_CHANNELS,
+    CONF_STEREO_SOURCES,
     STEREO_SOURCES_ALL_SPEAKERS,
     STEREO_SOURCES_FRONT_SPEAKERS,
+    STEREO_SOURCES_UPMIX,
     PlaybackMethod,
 )
 from music_assistant.helpers.dsp import speaker_pick_filter
@@ -35,6 +40,7 @@ from .test_multi_channel import (
     RIGHT,
     SUB,
     _add_speaker,
+    _group_client_ids,
     _player_id,
     # the speaker changes of the multi-channel tests take effect as quickly here
     _quick_speaker_changes,  # noqa: F401
@@ -55,6 +61,8 @@ from .test_multi_channel_session import (
     _source_chunk,
 )
 from .test_multi_channel_wide_sets import (
+    REAR_LEFT,
+    REAR_RIGHT,
     SIDE_LEFT,
     SPEAKERS_5_1,
     _compose_wide,
@@ -66,12 +74,34 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.player import Player
     from music_assistant.providers.sendspin.multi_channel import SendspinMultiChannelPlayer
 
 pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 C = SpeakerChannel
 SET_ID = "sendspin_mc_set"
+# one speaker on each channel of a 7.1, a 3.1 and a 3.0 player, by client id
+SPEAKERS_7_1: dict[str, SpeakerChannel | list[SpeakerChannel]] = {
+    **SPEAKERS_5_1,
+    REAR_LEFT: C.BACK_LEFT,
+    REAR_RIGHT: C.BACK_RIGHT,
+}
+SPEAKERS_3_1: dict[str, SpeakerChannel | list[SpeakerChannel]] = {
+    LEFT: C.FRONT_LEFT,
+    RIGHT: C.FRONT_RIGHT,
+    CENTER: C.FRONT_CENTER,
+    SUB: C.LFE,
+}
+STUDY_3_0: dict[str, SpeakerChannel | list[SpeakerChannel]] = {
+    "speaker-study-left": C.FRONT_LEFT,
+    "speaker-study-right": C.FRONT_RIGHT,
+    "speaker-study-center": C.FRONT_CENTER,
+}
+# the formats of a client that plays 5.1 itself
+SIX_CHANNELS = [
+    SupportedAudioFormat(codec=AudioCodec.FLAC, channels=6, sample_rate=48000, bit_depth=24)
+]
 
 
 def _details(channels: int) -> SimpleNamespace:
@@ -231,62 +261,84 @@ def _owner(layout: ChannelLayout | None, *, is_set: bool) -> SimpleNamespace:
 
 _SET_5_1 = _owner(ChannelLayout.LAYOUT_5_1, is_set=True)
 _SET_3_1 = _owner(ChannelLayout.LAYOUT_3_1, is_set=True)
+_SET_7_1 = _owner(ChannelLayout.LAYOUT_7_1, is_set=True)
 _PLAYER_5_1 = _owner(ChannelLayout.LAYOUT_5_1, is_set=False)
 
 
 @pytest.mark.parametrize(
-    ("owners", "pull_channels", "flow", "queue_item", "built_in"),
+    ("owners", "flow", "queue_item", "buffered", "pulled"),
     [
-        pytest.param([_SET_5_1], 6, True, True, ChannelLayout.LAYOUT_5_1, id="a 5.1 player alone"),
-        pytest.param([_SET_3_1], 6, True, True, ChannelLayout.LAYOUT_3_1, id="a 3.1 player alone"),
+        pytest.param(
+            [_SET_5_1], True, True, 8, (6, ChannelLayout.LAYOUT_5_1), id="a 5.1 player alone"
+        ),
+        pytest.param(
+            [_SET_3_1], True, True, 8, (6, ChannelLayout.LAYOUT_3_1), id="a 3.1 player alone"
+        ),
+        pytest.param(
+            [_SET_7_1], True, True, 8, (8, ChannelLayout.LAYOUT_7_1), id="a 7.1 player alone"
+        ),
         pytest.param(
             [_SET_5_1, _PLAYER_5_1],
-            6,
             True,
             True,
-            ChannelLayout.LAYOUT_5_1,
+            8,
+            (6, ChannelLayout.LAYOUT_5_1),
             id="a 5.1 player with a 5.1 speaker of its own",
         ),
         pytest.param(
             [_owner(ChannelLayout.LAYOUT_5_1, is_set=True), _SET_5_1],
-            6,
             True,
             True,
-            ChannelLayout.LAYOUT_5_1,
+            8,
+            (6, ChannelLayout.LAYOUT_5_1),
             id="two 5.1 players",
         ),
-        pytest.param([_PLAYER_5_1], 6, True, True, None, id="no multi-channel player"),
-        pytest.param([_SET_5_1, _SET_3_1], 6, True, True, None, id="two layouts"),
-        pytest.param([_SET_5_1, None], 6, True, True, None, id="a client without a player"),
+        pytest.param([_PLAYER_5_1], True, True, 8, (6, None), id="no multi-channel player"),
         pytest.param(
-            [_SET_5_1, _owner(None, is_set=False)], 2, True, True, None, id="a stereo member"
+            [_SET_5_1, _SET_3_1], True, True, 8, (2, None), id="two layouts in a stream as wide"
         ),
-        pytest.param([_SET_5_1], 6, False, True, None, id="an item of its own"),
-        pytest.param([_SET_5_1], 6, True, False, None, id="the stream of a group, no queue item"),
+        pytest.param([_SET_5_1, _SET_7_1], True, True, 8, (2, None), id="two layouts"),
+        pytest.param([_SET_5_1, None], True, True, 8, (2, None), id="a client without a player"),
         pytest.param(
-            [_owner(ChannelLayout.LAYOUT_7_1, is_set=True)], 6, True, True, None, id="another width"
+            [_SET_5_1, _owner(None, is_set=False)], True, True, 8, (2, None), id="a stereo member"
         ),
+        pytest.param([_SET_5_1], False, True, 8, (6, None), id="an item of its own"),
+        pytest.param(
+            [_SET_5_1, _SET_3_1], False, True, 8, (6, None), id="an item of its own, two layouts"
+        ),
+        pytest.param(
+            [_SET_5_1], True, False, 8, (6, None), id="the stream of a group, no queue item"
+        ),
+        pytest.param([_SET_7_1], True, True, 6, (6, None), id="buffered in another width"),
     ],
 )
 def test_a_continuous_stream_is_built_in_a_layout_only_for_a_queue_all_members_play_in_it(
-    owners: list[Any], pull_channels: int, flow: bool, queue_item: bool, built_in: ChannelLayout
+    owners: list[Any],
+    flow: bool,
+    queue_item: bool,
+    buffered: int,
+    pulled: tuple[int, ChannelLayout | None],
 ) -> None:
     """
     The layout names a continuous stream of a queue that a multi-channel player plays.
 
-    Every member plays in that layout, and the stream is as wide as it. Any other item is
-    pulled without one: an item of its own, and a stream that is no item of a queue.
+    Every member plays in that layout, and the stream is as wide as it. Members in more than
+    one layout share a stereo stream, also when their layouts play in streams as wide. Any
+    other item is pulled without a layout: an item of its own, in the channels of its source,
+    and a stream that is no item of a queue.
     """
     player = _player()
     player.flow_mode = flow
     player.layout_owners = lambda: owners
+    # the most channels the streams controller buffers an item in for the player
+    player.pull_channel_count = lambda _source_channels: buffered
     session = SendspinPlaybackSession(player)
-    cast("Any", session)._item_pull_channels = lambda _media: pull_channels
+    cast("Any", session)._get_item_streamdetails = lambda _media: _details(6)
     media = _media("item")
     if not queue_item:
         media.queue_item_id = None
 
-    assert session._item_pull(media) == (pull_channels, built_in)
+    assert session._item_pull(media) == pulled
 
 
 def test_a_station_is_never_built_in_a_layout() -> None:
@@ -303,26 +355,39 @@ def test_a_station_is_never_built_in_a_layout() -> None:
 
 
 class _FlowSession(_LayoutSession):
-    """A session of a 5.1 player that plays one continuous stream, with one of its speakers."""
+    """A session of a multi-channel player that plays one stream, with its centre speaker."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, flow: bool = True) -> None:
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        flow: bool = True,
+        layout: ChannelLayout = ChannelLayout.LAYOUT_5_1,
+        stereo_sources: str = STEREO_SOURCES_ALL_SPEAKERS,
+    ) -> None:
         """
         Build the session.
 
         :param flow: The player plays its queue as one continuous stream.
+        :param layout: The layout of the player.
+        :param stereo_sources: The "Stereo upmix" setting of the player.
         """
-        super().__init__(monkeypatch, {"flow": 6}, {LEADER_ID: 6, MEMBER_ID: 6})
+        channels = self.channels = 8 if layout is ChannelLayout.LAYOUT_7_1 else 6
+        super().__init__(
+            monkeypatch, {"flow": channels}, {LEADER_ID: channels, MEMBER_ID: channels}
+        )
         self.player.flow_mode = flow
-        self.player.layout_owners = lambda: [_SET_5_1]
+        self.player.layout_owners = lambda: [_owner(layout, is_set=True)]
         self.player.provider.speaker_output.side_effect = lambda client_id: (
-            SpeakerOutput(SET_ID, FC, False, 2, ChannelLayout.LAYOUT_5_1, None)
+            SpeakerOutput(SET_ID, FC, False, 2, layout, None)
             if client_id == MEMBER_ID
             else SpeakerOutput(client_id)
         )
         audio = self.player.mass.streams.audio
-        audio.get_stereo_sources.return_value = STEREO_SOURCES_ALL_SPEAKERS
+        audio.get_stereo_sources.return_value = stereo_sources
         audio.get_player_output_plan.side_effect = lambda protocol_id, *_args, **_kwargs: (
-            _output_plan(speaker_pick_filter(FC, 6, 2)) if protocol_id == SET_ID else _output_plan()
+            _output_plan(speaker_pick_filter(FC, channels, 2))
+            if protocol_id == SET_ID
+            else _output_plan()
         )
         # what the session held of the item while its source was read
         self.opened: list[tuple[Any, ...]] = []
@@ -336,9 +401,19 @@ class _FlowSession(_LayoutSession):
             yield _source_chunk(media.queue_item_id, index, pcm_format.channels)
 
 
-@pytest.mark.parametrize("flow", [True, False], ids=["continuous", "item by item"])
-async def test_the_continuous_stream_of_a_5_1_player_is_asked_in_its_layout(
-    monkeypatch: pytest.MonkeyPatch, flow: bool
+@pytest.mark.parametrize(
+    ("layout", "stereo_sources", "flow"),
+    [
+        pytest.param(ChannelLayout.LAYOUT_5_1, STEREO_SOURCES_ALL_SPEAKERS, True, id="5.1"),
+        pytest.param(ChannelLayout.LAYOUT_7_1, STEREO_SOURCES_FRONT_SPEAKERS, True, id="7.1"),
+        pytest.param(ChannelLayout.LAYOUT_3_1, STEREO_SOURCES_UPMIX, True, id="3.1, upmix"),
+        pytest.param(
+            ChannelLayout.LAYOUT_5_1, STEREO_SOURCES_ALL_SPEAKERS, False, id="item by item"
+        ),
+    ],
+)
+async def test_the_continuous_stream_of_a_player_is_asked_in_its_layout(
+    monkeypatch: pytest.MonkeyPatch, layout: ChannelLayout, stereo_sources: str, flow: bool
 ) -> None:
     """
     A session asks the continuous stream of a multi-channel player in the layout of that player.
@@ -346,31 +421,43 @@ async def test_the_continuous_stream_of_a_5_1_player_is_asked_in_its_layout(
     Placed as the player that leads plays a stereo source. Each speaker then picks its own
     channel of it, with nothing ahead of the pick; an item of its own is asked without a layout.
     """
-    rig = _FlowSession(monkeypatch, flow)
+    rig = _FlowSession(monkeypatch, flow, layout, stereo_sources)
 
     await rig.play()
 
-    layout = ChannelLayout.LAYOUT_5_1 if flow else None
-    flow_layout = FlowLayout(ChannelLayout.LAYOUT_5_1, STEREO_SOURCES_ALL_SPEAKERS)
+    channels = rig.channels
+    built_in = layout if flow else None
+    flow_layout = FlowLayout(layout, stereo_sources)
     assert rig.opened == [
-        (6, LEADER_ID, flow_layout if flow else None, layout, {0: layout} if flow else {})
+        (
+            channels,
+            LEADER_ID,
+            flow_layout if flow else None,
+            built_in,
+            {0: built_in} if flow else {},
+        )
     ]
-    assert {chunk.pull_layout for chunk in rig.history} == {layout}
-    assert {chunk.pull_channels for chunk in rig.history} == {6}
+    assert {chunk.pull_layout for chunk in rig.history} == {built_in}
+    assert {chunk.pull_channels for chunk in rig.history} == {channels}
     # the speaker plays the centre of the stream in both channels it is sent
-    source = _frames(rig.source("flow", 6), 6)
+    source = _frames(rig.source("flow", channels), channels)
     played = _frames(rig.sent(rig.channel_of(MEMBER_ID)), 2)
     assert len(played) == len(source)
     np.testing.assert_allclose(played, np.repeat(source[:, 2:3], 2, axis=1), atol=1e-6)
 
 
 async def _playing_set(
-    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, *, continuous: bool
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    continuous: bool,
+    speakers: dict[str, SpeakerChannel | list[SpeakerChannel]] = SPEAKERS_5_1,
 ) -> tuple[SendspinMultiChannelPlayer, SendspinPlaybackSession, Any]:
     """
-    Return a 5.1 player whose session is sending it a 5.1 item, the session and the item.
+    Return a player whose session is sending it a 5.1 item, the session and the item.
 
     :param continuous: The player plays its queue as one continuous stream.
+    :param speakers: The channels of each speaker of the player, by its client id.
     """
     monkeypatch.setattr(
         SendspinPlayer,
@@ -378,7 +465,7 @@ async def _playing_set(
         PlaybackMethod.CONTINUOUS if continuous else PlaybackMethod.PLAYER_QUEUE,
     )
     sendspin = _sendspin(mass)
-    player, _ = await _compose_wide(mass, sendspin, SPEAKERS_5_1)
+    player, _ = await _compose_wide(mass, sendspin, speakers)
     set_protocol = _set_of(sendspin, player)
     session = set_protocol.playback_session
     monkeypatch.setattr(session, "_get_item_streamdetails", lambda _media: _details(6))
@@ -612,3 +699,131 @@ async def test_a_wide_player_that_joins_a_group_brings_the_layout_of_its_stream(
     assert {session._member_layout(client_id) for client_id in SPEAKERS_5_1} == {6}
     assert session._member_layout(DEN) is None
     assert sendspin.speaker_output(CENTER).layout == ChannelLayout.LAYOUT_5_1
+
+
+async def _join(mass: MusicAssistant, leader: Player, member_player_id: str) -> None:
+    """
+    Let a player join the group of a multi-channel player.
+
+    :param leader: The multi-channel player that leads.
+    :param member_player_id: The player id of the player that joins.
+    """
+    await _wait_for(lambda: member_player_id in leader.state.can_group_with)
+    await mass.players.cmd_set_members(leader.player_id, player_ids_to_add=[member_player_id])
+
+
+@pytest.mark.parametrize(
+    ("speakers", "layout", "stereo_sources", "channels"),
+    [
+        pytest.param(
+            SPEAKERS_7_1, ChannelLayout.LAYOUT_7_1, STEREO_SOURCES_FRONT_SPEAKERS, 8, id="7.1"
+        ),
+        pytest.param(
+            SPEAKERS_3_1, ChannelLayout.LAYOUT_3_1, STEREO_SOURCES_UPMIX, 6, id="3.1, upmix"
+        ),
+    ],
+)
+async def test_a_player_hands_its_layout_and_stereo_upmix_over_with_its_continuous_stream(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    speakers: dict[str, SpeakerChannel | list[SpeakerChannel]],
+    layout: ChannelLayout,
+    stereo_sources: str,
+    channels: int,
+) -> None:
+    """
+    The queue of a player is read in the layout of that player, with its "Stereo upmix" setting.
+
+    In 7.1 for a player with rear speakers, and in 5.1 for a smaller layout.
+    """
+    set_protocol, session, media = await _playing_set(
+        mass, monkeypatch, continuous=True, speakers=speakers
+    )
+    assert set_protocol.player is not None
+    await mass.config.save_player_config(
+        set_protocol.player.player_id, {CONF_STEREO_SOURCES: stereo_sources}
+    )
+
+    assert set_protocol.pull_channel_count(None) == channels
+    session._pull_channels, session._pull_layout = session._item_pull(media)
+    assert (session._pull_channels, session._pull_layout) == (channels, layout)
+    assert session._open_in_layout(0) == FlowLayout(layout, stereo_sources)
+    assert session._item_layouts == {0: layout}
+
+
+async def test_a_5_1_client_joins_the_continuous_stream_of_a_5_1_player(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A client that plays 5.1 itself joins a stream that is built in the layout of a 5.1 player.
+
+    It takes that stream as it is: one process for its pipeline and one to catch up, which stay.
+    """
+    monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.CONTINUOUS)
+    sendspin = _sendspin(mass)
+    player, _ = await _compose_wide(mass, sendspin, SPEAKERS_5_1)
+    set_protocol = _set_of(sendspin, player)
+    await _add_speaker(sendspin, DEN, "Den", formats=SIX_CHANNELS)
+    mass.config.set_protocol_value(DEN, CONF_OUTPUT_CHANNELS, "5.1")
+    await _join(mass, player, _player_id(sendspin, DEN))
+    await _wait_for(lambda: DEN in _group_client_ids(set_protocol))
+    den = cast("SendspinPlayer", sendspin.get_protocol(DEN))
+    assert den.speaker_layout(streamed=True) == ChannelLayout.LAYOUT_5_1
+    session = set_protocol.playback_session
+    session_state = cast("Any", session)
+    monkeypatch.setattr(session, "_get_item_streamdetails", lambda _media: _details(2))
+    session._pull_channels, session._pull_layout = session._item_pull(_media("item"))
+    assert (session._pull_channels, session._pull_layout) == (6, ChannelLayout.LAYOUT_5_1)
+    session_state._playback_running = True
+    session_state._push_stream = _FakePushStream()
+    session._pcm_format = _join_pcm(2)
+    made: list[_ChannelFifo] = []
+
+    def _create_ffmpeg(config: _PipelineConfig) -> _ChannelFifo:
+        assert len(made) < 4, "the catch-up of the client starts over without end"
+        made.append(_ChannelFifo(None, config.input_channels, config.output_channels))
+        return made[-1]
+
+    session_state._create_member_ffmpeg = _create_ffmpeg
+
+    await session._start_join_catchup(DEN)
+
+    assert session._member_pipelines[DEN].config.input_layout == ChannelLayout.LAYOUT_5_1
+    assert [(ffmpeg._channels, ffmpeg._closed) for ffmpeg in made] == [((6, 6), False)] * 2
+    assert DEN in session_state._join_catchup
+    await session._clear_join_catchup()
+    await session._clear_member_pipelines()
+
+
+async def test_players_of_two_layouts_share_a_stereo_stream_also_when_theirs_are_as_wide(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A 3.0 and a 5.1 player in one group get a continuous stream in stereo.
+
+    Both play in a 5.1 stream, but each places a stereo source on its own speakers. An item
+    of its own is pulled in the channels of its source for both.
+    """
+    monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.CONTINUOUS)
+    sendspin = _sendspin(mass)
+    player, _ = await _compose_wide(mass, sendspin, SPEAKERS_5_1)
+    set_protocol = _set_of(sendspin, player)
+    study, _ = await _compose_wide(mass, sendspin, STUDY_3_0)
+    study_protocol = _set_of(sendspin, study)
+    assert (set_protocol.pull_channel_count(None), study_protocol.pull_channel_count(None)) == (
+        6,
+        6,
+    )
+
+    await _join(mass, player, study.player_id)
+    await _wait_for(lambda: set(STUDY_3_0) <= _group_client_ids(set_protocol))
+
+    assert set_protocol.layout_owners() == [set_protocol, study_protocol]
+    session = set_protocol.playback_session
+    monkeypatch.setattr(session, "_get_item_streamdetails", lambda _media: _details(6))
+    # what the streams controller buffers the stream in, and what the session pulls it in
+    assert [set_protocol.pull_channel_count(channels) for channels in (None, 2, 6)] == [2, 2, 2]
+    assert session._item_pull(_media("item")) == (2, None)
+    monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.PLAYER_QUEUE)
+    assert [set_protocol.pull_channel_count(channels) for channels in (None, 2, 6)] == [8, 2, 6]
+    assert session._item_pull(_media("item")) == (6, None)

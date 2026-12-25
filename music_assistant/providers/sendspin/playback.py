@@ -2913,6 +2913,7 @@ class SendspinPlaybackSession:
                 output_channels=layout,
                 channel_conform=placement is None,
                 on_layout=True,
+                input_layout=self._pull_layout,
             )
         requires_transform = dsp_enabled or custom_filter_graph or self._has_dsp_stage(player_id)
         return _PipelineConfig(
@@ -3027,16 +3028,14 @@ class SendspinPlaybackSession:
             or not plays_as_flow(self.player, media.media_type)
         ):
             return pull_channels, None
-        owners = self.player.layout_owners()
-        layouts = {
-            owner.speaker_layout(streamed=True) if owner is not None else None for owner in owners
-        }
+        layouts = self._streamed_layouts()
         layout = next(iter(layouts)) if len(layouts) == 1 else None
         if (
             layout is None
             or get_layout_stream_channels(layout) != pull_channels
             or not any(
-                owner is not None and owner.type == PlayerType.MULTI_CHANNEL for owner in owners
+                owner is not None and owner.type == PlayerType.MULTI_CHANNEL
+                for owner in self.player.layout_owners()
             )
         ):
             return pull_channels, None
@@ -3064,15 +3063,17 @@ class SendspinPlaybackSession:
         :param streamdetails: The stream details of the source.
         :param flow_mode: Whether the source is part of one continuous stream of items.
         """
-        provider = cast("SendspinProvider", self.player.provider)
-        layouts = {
-            self._member_layout(client.client_id)
-            for client in self.player.api.group.clients
-            if not provider.is_silent_client(client.client_id)
-        }
+        layouts = self._streamed_layouts()
         if layouts <= {None}:
             return 2
         return pull_channel_count(layouts, flow_mode, arriving_audio_format(streamdetails).channels)
+
+    def _streamed_layouts(self) -> set[ChannelLayout | None]:
+        """Return the layout each member that renders audio is streamed in, None for a stereo one."""
+        return {
+            owner.speaker_layout(streamed=True) if owner is not None else None
+            for owner in self.player.layout_owners()
+        }
 
     def _restart_due(self) -> bool:
         """
@@ -4187,17 +4188,17 @@ class SendspinPlaybackSession:
 
 
 def pull_channel_count(
-    layouts: set[int | None], flow_mode: bool, source_channels: int | None
+    layouts: set[ChannelLayout | None], flow_mode: bool, source_channels: int | None
 ) -> int:
     """
     Return the channel count a group pulls a source in.
 
     Two while no member has a layout. With one, a source of more than two channels is
     pulled in the nearest of 5.1 and 7.1 it has, and a continuous (flow) stream in the
-    layout of the members when they all have the same one.
+    stream of the layout of the members when they all have the same one.
 
-    :param layouts: The 5.1 or 7.1 channel count of each member that renders audio, None for
-        a member without a layout.
+    :param layouts: The layout of each member that renders audio (see
+        `SendspinPlayer.speaker_layout`), None for a member without a layout.
     :param flow_mode: Whether the group plays its queue as one continuous stream.
     :param source_channels: Channel count of the source, None for the most channels any
         source is pulled in.
@@ -4205,8 +4206,10 @@ def pull_channel_count(
     if layouts <= {None}:
         return 2
     if flow_mode:
-        # one stream carries every item, so it has a layout only when all members share it
-        return (len(layouts) == 1 and next(iter(layouts))) or 2
+        # one stream carries every item, so it has a layout only when all members share
+        # it: layouts of one stream width still place a stereo source each their own way
+        layout = next(iter(layouts)) if len(layouts) == 1 else None
+        return (layout and get_layout_stream_channels(layout)) or 2
     if source_channels is None:
         return max(MULTI_CHANNEL_LAYOUTS)
     if source_channels <= 2:
