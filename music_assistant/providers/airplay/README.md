@@ -182,7 +182,8 @@ restarts its network says goodbye but is back within a few seconds. A device tha
 announces itself again, within 5 seconds keeps its player and its stream, and its answer brings
 the record back to the mDNS browser. While multicast stays lost, this repeats each time the record
 runs out again, about every 19 minutes. Each device is waited for by itself
-(`confirm_mdns_service_removed()`), so several that leave together do not hold each other up.
+(`confirm_mdns_service_removed()`), so several that leave together do not hold each other up. A
+device that announces itself meanwhile, also under a new name, is not removed anymore.
 
 ### Device Address
 

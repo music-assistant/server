@@ -192,6 +192,8 @@ class AirPlayPlayer(PlayerProtocol):
         self._reported_speaker_ids: set[str] = set()
         # set when the _airplay._tcp record said goodbye, until a fresh one arrives
         self._airplay_record_gone = False
+        # set when the _raop._tcp record is gone, until the device announces itself again
+        self.said_goodbye = False
         self._rejoin_task: asyncio.Task[None] | None = None
         # the group player the re-join goes back to, if any
         self._rejoin_group_id: str | None = None
@@ -1208,6 +1210,7 @@ class AirPlayPlayer(PlayerProtocol):
             self.raop_discovery_info = discovery_info
         else:  # guard
             return
+        self.said_goodbye = False
         if owner := self.owner:
             owner._announced.set()
         cur_address = self.address

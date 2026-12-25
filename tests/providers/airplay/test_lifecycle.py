@@ -75,25 +75,33 @@ async def _announce(
     scenario: Scenario,
     provider: AirPlayProvider,
     info: AsyncServiceInfo,
-    state_change: ServiceStateChange = ServiceStateChange.Added,
 ) -> AirPlayPlayer | None:
     """Hand an mDNS record to the provider as discovery does; return its protocol object."""
-    await provider.on_mdns_service_state_change(info.name, state_change, info)
+    await provider.on_mdns_service_state_change(info.name, ServiceStateChange.Added, info)
     await scenario.settle()
     device_id = str(info.decoded_properties["deviceid"])
     protocol_id = f"ap{device_id.replace(':', '').lower()}"
     return provider.get_player(protocol_id)
 
 
-def _lose_record(scenario: Scenario, provider: AirPlayProvider) -> None:
-    """Report the RAOP record of the receiver as gone, as the mDNS browser does."""
+async def _announce_raop(scenario: Scenario, provider: AirPlayProvider, name: str) -> None:
+    """Hand the RAOP record of the receiver to the provider as discovery does."""
+    info = AsyncServiceInfo(
+        RAOP_DISCOVERY_TYPE, name, addresses=[socket.inet_aton(ADDRESS)], port=7000
+    )
+    await provider.on_mdns_service_state_change(name, ServiceStateChange.Added, info)
+    await scenario.settle()
+
+
+def _lose_record(scenario: Scenario, provider: AirPlayProvider, name: str = RAOP_NAME) -> None:
+    """Report the RAOP record of a receiver as gone, as the mDNS browser does."""
     discovery = scenario.mass.discovery
     with (
         patch.object(provider, "available", True),
         patch.object(provider.manifest, "mdns_discovery", [RAOP_DISCOVERY_TYPE]),
     ):
         discovery._on_mdns_service_state_change(
-            discovery.aiozc.zeroconf, RAOP_DISCOVERY_TYPE, RAOP_NAME, ServiceStateChange.Removed
+            discovery.aiozc.zeroconf, RAOP_DISCOVERY_TYPE, name, ServiceStateChange.Removed
         )
 
 
@@ -140,7 +148,8 @@ async def test_the_stored_volume_comes_back_with_the_receiver(
     assert config.get_protocol_value(PROTOCOL_ID, CONF_STORED_VOLUME) == 33
     assert config.get_player_value(player_id, CONF_STORED_VOLUME) is None
 
-    await _announce(scenario, provider, _service(), ServiceStateChange.Removed)
+    _lose_record(scenario, provider)
+    await scenario.settle()
     assert provider.get_player(PROTOCOL_ID) is None
     lost = scenario.player(player_id)
     assert lost is not None
@@ -267,6 +276,38 @@ async def test_a_receiver_that_does_not_answer_is_unregistered_when_its_record_g
     bridge_manager.remove_bridge.assert_awaited_once_with(PROTOCOL_ID)
     assert isinstance(provider.dashboards, MagicMock)
     provider.dashboards.unregister.assert_called_once_with(PROTOCOL_ID)
+
+
+async def test_a_renamed_receiver_keeps_its_player(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """The old name of a receiver that announced itself under a new one takes no player away."""
+    protocol = await _announce(scenario, provider, _service())
+    assert protocol is not None
+    player_id = _player_of(protocol).player_id
+    await _announce_raop(scenario, provider, RAOP_NAME)
+    asked, silent = asyncio.Event(), asyncio.Event()
+
+    async def confirm(*_args: str) -> bool:
+        asked.set()
+        await silent.wait()
+        return False
+
+    with patch.object(scenario.mass.discovery, "async_confirm_mdns_service", confirm):
+        _lose_record(scenario, provider)
+        await asked.wait()
+        await _announce_raop(scenario, provider, RAOP_NAME.replace("Receiver A", "Receiver B"))
+        silent.set()
+        await scenario.settle()
+
+    assert provider.get_player(PROTOCOL_ID) is protocol
+    assert protocol.display_name == "Receiver B"
+    player = scenario.player(player_id)
+    assert player is not None
+    assert player.available is True
+    bridge_manager = provider.bridge_manager
+    assert isinstance(bridge_manager, MagicMock)
+    bridge_manager.remove_bridge.assert_not_awaited()
 
 
 async def test_two_receivers_on_one_host_stay_two_players(

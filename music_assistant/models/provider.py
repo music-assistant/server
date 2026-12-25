@@ -253,7 +253,8 @@ class Provider:
         Return whether a service that is gone from mDNS is really gone.
 
         The provider only gets the removal when it is. It may take its time to ask the device:
-        the changes of its other devices do not wait for the answer.
+        other changes do not wait for the answer, so newer ones of this device can reach the
+        provider before the removal does.
 
         :param name: The service instance name.
         """

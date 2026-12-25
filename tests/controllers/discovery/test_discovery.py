@@ -862,27 +862,6 @@ async def test_a_device_that_is_still_there_is_not_reported_as_removed(
     provider.on_mdns_service_state_change.assert_not_awaited()
 
 
-async def test_a_device_announced_again_before_its_removal_is_not_reported_as_removed(
-    mass: MusicAssistant,
-) -> None:
-    """A removal that waits for its turn is dropped when the service is back by then."""
-    zeroconf = StubZeroconf(live_names=set())
-    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
-    provider = _mdns_provider()
-    lock = mass.discovery._mdns_locks.setdefault(provider.instance_id, asyncio.Lock())
-    mass._providers[provider.instance_id] = provider
-    try:
-        async with lock:
-            await _report_mdns_change(mass, AIRPLAY_NAME, ServiceStateChange.Removed)
-            zeroconf.cache.async_add_records(_airplay_records(age=0))
-        await asyncio.sleep(0.01)
-    finally:
-        mass._providers.pop(provider.instance_id, None)
-
-    provider.confirm_mdns_service_removed.assert_awaited_once_with(AIRPLAY_NAME)
-    provider.on_mdns_service_state_change.assert_not_awaited()
-
-
 @pytest.mark.usefixtures("fast_mdns_confirm")
 async def test_confirm_asks_in_queries_of_one_packet(mass: MusicAssistant) -> None:
     """Many services are asked for in queries of one packet each, none flagged as truncated."""

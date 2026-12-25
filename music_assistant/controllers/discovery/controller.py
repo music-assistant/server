@@ -488,12 +488,6 @@ class DiscoveryController(CoreController):
                 info = AsyncServiceInfo(service_type, name)
                 await info.async_request(zeroconf, 3000)
             async with lock:
-                if (
-                    state_change == ServiceStateChange.Removed
-                    and name.lower() in self._cached_mdns_services(service_type)
-                ):
-                    # announced again before its removal got its turn
-                    return
                 # providers handle discovery as the server: the browser keeps the context it
                 # was created in, which can be that of a user's call
                 with system_auth_context():

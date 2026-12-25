@@ -405,8 +405,10 @@ class AirPlayProvider(PlayerProvider):
         """Return whether a service that is gone from mDNS is really gone."""
         if not name.endswith(RAOP_DISCOVERY_TYPE):
             return True
-        player = self.get_player(get_protocol_id(name.split("@", 1)[0]))
-        if player is None or not await self.mass.discovery.async_confirm_mdns_service(
+        if (player := self.get_player(get_protocol_id(name.split("@", 1)[0]))) is None:
+            return True
+        player.said_goodbye = True
+        if not await self.mass.discovery.async_confirm_mdns_service(
             RAOP_DISCOVERY_TYPE, name, player.address
         ):
             return True
@@ -445,6 +447,13 @@ class AirPlayProvider(PlayerProvider):
         else:
             return
         protocol_id = get_protocol_id(raw_id)
+        if (
+            state_change == ServiceStateChange.Removed
+            and (registered := self.get_player(protocol_id))
+            and not registered.said_goodbye
+        ):
+            # it announced itself since its goodbye, possibly under a new name
+            return
         if pair_id := self._note_pair_record(protocol_id, info):
             await self._replay_pair_records(pair_id, protocol_id)
         if (membership := self._membership_of(protocol_id, info)) and membership.position == 0:
