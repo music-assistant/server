@@ -248,7 +248,7 @@ stream is logged as a warning, at most once a minute.
 A live source can tell when each part of its audio has to be heard (`LiveTiming` in
 `helpers/live_timing.py`): the AirPlay Receiver passes on the times of the sending device. The
 session then plays at those times, so its players are in step with the other speakers that
-device plays to. `LiveTimeline` decides where each chunk goes:
+device plays to. `LiveTimeline` (`helpers/live_timeline.py`) decides where each chunk goes:
 
 - **Following the source.** The first audio is sent for its play time and the rest follows
   without a gap. A play time more than 20 ms off (a seek, a pause, a dropout) is a break: the
@@ -352,7 +352,6 @@ clip as a stream.
 | `provider.py` | Main provider class: the Sendspin server lifecycle, its clients and their pairing |
 | `player.py` | Player implementation with playback, grouping, and metadata handling |
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
-| `live_timeline.py` | Places a live source at its play times: breaks, clock drift, and the delay when it sends too late |
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
 | `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |

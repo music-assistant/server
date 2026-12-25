@@ -38,6 +38,7 @@ from music_assistant.helpers.audio import (
 from music_assistant.helpers.dsp_loudness import plays_loudness
 from music_assistant.helpers.ffmpeg import FFMpeg, get_ffmpeg_stereo_source_filter
 from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
+from music_assistant.helpers.live_timeline import DriftResampler, LiveTimeline, Placement
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
 from music_assistant.models.music_provider import ProviderStreamLimitError
@@ -49,7 +50,6 @@ from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_SAMPLE_RATE,
     BridgePlayerRole,
 )
-from music_assistant.providers.sendspin.live_timeline import DriftResampler, LiveTimeline, Placement
 
 if TYPE_CHECKING:
     import logging

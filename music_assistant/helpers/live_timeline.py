@@ -1,4 +1,4 @@
-"""Place a live source on the Sendspin timeline at the times the source wants it played."""
+"""Place a live source on a player's timeline at the times the source wants it played."""
 
 from __future__ import annotations
 
@@ -22,12 +22,12 @@ _MAX_ADJUST = 500e-6
 _SMOOTHING_S = 2.0
 # settling time of the critically damped drift loop; slow enough to stay inaudible
 _LOOP_TIME_CONSTANT_S = 25.0
-# aiosendspin moved a continuing commit later, as it does when audio comes too late for the
-# players' minimum buffer
+# the player's stream moved a continuing commit later, as aiosendspin does when audio comes
+# too late for the players' minimum buffer
 _REBASE_US = 1_000
 # audio that would end sooner than this from now can't reach the players in time
 MIN_LEAD_US = 50_000
-# lead kept beyond aiosendspin's floor, so the source's jitter doesn't get the audio moved again
+# lead kept beyond the stream's floor, so the source's jitter doesn't get the audio moved again
 _FLOOR_MARGIN_US = 20_000
 # lead beyond the floor at which the latency is won back: a win back is an audible cut, so a
 # lead that jitters by up to 20 ms must not have the audio moved and won back over and over
@@ -45,7 +45,7 @@ class Placement:
     # fraction of extra output per input frame to resample the chunk with
     adjust: float
     generation: int
-    # when the chunk was placed, to learn aiosendspin's floor from where it moves a commit to
+    # when the chunk was placed, to learn the stream's floor from where it moves a commit to
     placed_at_us: int
     # placed at a play time, not just after the audio before it
     timed: bool = True
@@ -59,9 +59,9 @@ class LiveTimeline:
     and the timeline is absorbed by resampling at the ratio each placement carries, never by
     cutting the audio.
 
-    When the source sends its audio with less lead than the players' buffer needs, the audio
-    plays that much later than the source asks (the latency), until the source's lead grows
-    enough to win it back.
+    A stream can move audio that comes with less lead than its players' buffer needs, as the
+    one of Sendspin does. The audio then plays that much later than the source asks (the
+    latency), until the source's lead grows enough to win it back.
     """
 
     def __init__(self, sample_rate: int) -> None:
@@ -77,7 +77,7 @@ class LiveTimeline:
         self.rebases = 0
         # how much later than the source asks the audio plays, so the players get their buffer
         self.latency_us = 0
-        # lead aiosendspin needs from now on (the players' buffer), learned when it moves a commit
+        # lead the stream needs from now on (the players' buffer), learned when it moves a commit
         self._floor_us: int | None = None
         # lead the players ask for, which the floor follows when their group changes
         self._players_lead_us = 0
