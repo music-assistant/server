@@ -114,7 +114,8 @@ class SpotifySession:
 
         :param endpoint: API endpoint to call.
         :param auth_info: Access token to use instead of the one of this session.
-        :param params: Query parameters of the request.
+        :param params: Query parameters of the request. The account's country is added as
+            `market` and `country`; pass None to leave one of them out.
         :return: The body of the answer, an empty dict when Spotify answers without content.
         :raises MediaNotFoundError: When Spotify does not have, or does not share, the item.
         """
@@ -246,7 +247,13 @@ class SpotifySession:
         country = self._get_country()
         # from_token makes Spotify use the country of the account behind the token
         market = country or "from_token"
-        params = {**params, "market": market, "country": market}
+        # the caller's parameters stay in front: the proxy caches by the exact query string
+        params = {
+            **params,
+            "market": params.get("market", market),
+            "country": params.get("country", market),
+        }
+        params = {name: value for name, value in params.items() if value is not None}
         locale = self.mass.metadata.locale.replace("_", "-")
         language = locale.split("-")[0]
         headers = {"Accept-Language": f"{locale}, {language};q=0.9, *;q=0.5"}

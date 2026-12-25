@@ -11,6 +11,7 @@ import pytest
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.constants import STREAM_MAX_LEAD_OUT_SECONDS
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.streams.route_rig import FakeStreamResponse, flow_handler_stopping_at_encode
 
 if TYPE_CHECKING:
@@ -93,8 +94,8 @@ def _flow_route(
     :param requires_content_length: Whether the player needs a content length.
     """
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
-    controller.mass.players.get_output_protocol.return_value.requires_content_length = (
-        requires_content_length
+    controller.mass.players.get_output_protocol.return_value.playback_quirks = (
+        {PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if requires_content_length else set()
     )
     controller._queue_stream_requests.finish_flow_stream = AsyncMock()
 

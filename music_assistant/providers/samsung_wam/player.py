@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING
 from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState
 from music_assistant_models.player import DeviceInfo, PlayerMedia
 
-from music_assistant.constants import CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN, PlaybackMethod
+from music_assistant.constants import IcyMetadata, PlaybackMethod
 from music_assistant.helpers.util import is_valid_mac_address
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlaybackQuirk, PlayerProtocol
 
 from .consts import (
     MANUFACTURER_NAME,
@@ -25,7 +25,6 @@ from .features.state_sync.handler import StateSyncHandler
 from .features.volume.handler import VolumeHandler
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry
     from pywam.speaker import Speaker
 
     from music_assistant.models.player import Player
@@ -99,9 +98,14 @@ class WamPlayer(PlayerProtocol):
         return True
 
     @property
-    def requires_content_length(self) -> bool:
-        """Return if the speaker needs a Content-Length on a stream that has no length."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the speaker in how it wants its audio delivered."""
+        return {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None: the speaker does not support it."""
+        return None
 
     @property
     def playback_methods(self) -> set[PlaybackMethod]:
@@ -134,14 +138,6 @@ class WamPlayer(PlayerProtocol):
         return self.display_name or self.ip_address
 
     # --- Configuration ---
-
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """
-        Return player-specific configuration entries.
-
-        :return: A list of ConfigEntry objects.
-        """
-        return [CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN]
 
     async def on_config_updated(self) -> None:
         """Handle player config updates."""

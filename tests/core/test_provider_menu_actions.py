@@ -53,8 +53,12 @@ class FrameProvider(PluginProvider):
     async def handle_menu_action(self, action_id, uri, player_id):
         CALLS.append((self.instance_id, action_id))
         args = [action_id, self.instance_id, uri, str(player_id)]
+        # the frame declares no page, so the server drops this path
         return ConfigActionResult(
-            message=" ".join(args), translation_key="done", translation_args=args
+            message=" ".join(args),
+            translation_key="done",
+            translation_args=args,
+            open_page="frame",
         )
 
 
@@ -202,7 +206,9 @@ async def test_answer_translated_for_the_caller(
     async with _client(mass, token, language) as client:
         answer = await _invoke(client, instance_id, "send_to_frame", ALBUM_URI)
 
-    assert answer == {"result": {"message": message.format(instance_id), "open_url": None}}
+    assert answer == {
+        "result": {"message": message.format(instance_id), "open_url": None, "open_page": None}
+    }
 
 
 async def test_each_instance_answers_for_itself(mass: MusicAssistant, location: Path) -> None:
@@ -332,8 +338,39 @@ async def test_demo_menu_action(mass: MusicAssistant) -> None:
 
     item = await mass.music.get_item_by_uri(uri)
     assert answer == {
-        "result": {"message": f"The demo plugin was asked about {item.name}", "open_url": None}
+        "result": {
+            "message": f"The demo plugin was asked about {item.name}",
+            "open_url": None,
+            "open_page": None,
+        }
     }
+
+
+async def test_demo_menu_action_opens_its_page(mass: MusicAssistant) -> None:
+    """A menu action of the demo plugin opens its page at the path of the item."""
+    await mass.register_provider_manifest(os.path.join(PROVIDERS_PATH, DEMO), ProviderTier.CORE)
+    instance_id = await _setup(mass, DEMO)
+    token = await _token(mass, UserRole.GUEST)
+
+    async with _client(mass, token) as client:
+        answer = await _invoke(client, instance_id, "show_on_page", ALBUM_URI)
+
+    assert answer["result"]["open_page"] == "item?uri=library%3A//album/1"
+
+
+async def test_page_path_dropped_without_a_page(
+    mass: MusicAssistant, location: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A path of a page answered by a provider that declares no page never reaches the client."""
+    instance_id = (await _register(mass, location))[0]
+    token = await _token(mass, UserRole.GUEST)
+
+    async with _client(mass, token) as client:
+        with caplog.at_level(logging.WARNING):
+            answer = await _invoke(client, instance_id, "send_to_frame", ALBUM_URI)
+
+    assert answer["result"]["open_page"] is None
+    assert f"Provider {instance_id} answered a path of its page that is not opened" in caplog.text
 
 
 async def _register(mass: MusicAssistant, location: Path) -> list[str]:

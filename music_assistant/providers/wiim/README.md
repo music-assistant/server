@@ -102,7 +102,7 @@ for gapless playback. The device gets the stream URL from `resolve_stream_url` w
 metadata. That metadata says whether the URL is served as a file, which a device can ask for in
 parts.
 
-The speaker fetches files (`fetches_files`): it pauses, resumes and seeks by asking for a part of
+The speaker fetches files (`FETCHES_FILES`): it pauses, resumes and seeks by asking for a part of
 the track. It also seeks in a file by itself (`can_seek_in_file`), so a seek in such an item goes
 to the device instead of starting a new stream. When it asks for its file again after a seek of its
 own, the position is read back after one second, as the device sends no event for that seek.
@@ -244,6 +244,9 @@ would take it apart.
   affected, and neither is a session the device runs itself: when the polled status names the
   vendor of another app (see Active Source), the report is taken, because core ignores the source
   of an idle player.
+- **Stopped input.** A device that stops on an input (Line In, Optical In) stays on it, and
+  switching to that same input again does not start it. Selecting the input the device is already
+  on therefore also sends a play. Bluetooth is left out, because a play there can start the phone.
 - **Stale position on a new stream.** Right after a handover the device can report the new stream at
   its end, or at the position the previous content was at. A position is only taken once it fits
   the time since the handover, with 2 seconds of slack, for at most 10 seconds.

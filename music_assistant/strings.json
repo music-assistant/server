@@ -78,14 +78,14 @@
     },
     "enable_icy_metadata": {
       "label": "Send track info in the stream (ICY)",
-      "description": "Send track info along with the audio, so the player can show what is playing during a continuous stream. Not every player handles this well: if playback has problems, switch to Basic or turn it off.",
+      "description": "Send track info along with the audio, so the player itself can show what is playing. This applies to the continuous stream, radio stations and live sources, such as Spotify Connect and AirPlay Receiver. Not every player shows it, and some handle it badly: if playback has problems, switch to Basic or turn it off.",
       "options": {
         "disabled": "Off",
         "basic": "Basic: title and artist",
         "full": "Full: title, artist and cover art"
       },
       "option_descriptions": {
-        "disabled": "Send no track info, so the player won't show what is playing during a continuous stream.",
+        "disabled": "Send no track info. The player may then not show which track is playing.",
         "basic": "Send the title and artist only. Works with most players.",
         "full": "Also send the cover art. Not every player handles this well: if playback has problems, switch to Basic."
       }
@@ -202,6 +202,35 @@
         "right": "Right channel only",
         "mono": "Mono (both channels)"
       }
+    },
+    "output_channels_multi_channel": {
+      "label": "[%key:common::config_entries::output_channels::label%]",
+      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. With 5.1 or 7.1, music in surround plays on all speakers of this player, and stereo music as set in \"Stereo upmix\".",
+      "options": {
+        "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
+        "5.1": "5.1 surround",
+        "7.1": "7.1 surround",
+        "left": "[%key:common::config_entries::output_channels::options::left%]",
+        "right": "[%key:common::config_entries::output_channels::options::right%]",
+        "mono": "[%key:common::config_entries::output_channels::options::mono%]"
+      }
+    },
+    "stereo_sources": {
+      "label": "Stereo upmix",
+      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Off plays it on the front left and right speakers only. All channel stereo also plays the left channel on every left speaker and the right channel on every right speaker. Surround upmix spreads it over all speakers. Both sound about as loud as Off, with similar bass: the deep bass stays on the front speakers, or comes from the subwoofer when \"Bass management\" is on. Without \"Bass management\" the subwoofer (LFE) channel stays silent with stereo music. Music that plays in 5.1 or 7.1 is not changed by this setting.",
+      "options": {
+        "front_speakers": "Off (front speakers only)",
+        "all_speakers": "All channel stereo",
+        "upmix": "Surround upmix"
+      }
+    },
+    "bass_management": {
+      "label": "Bass management",
+      "description": "Plays the bass of every speaker on the subwoofer while the output channel mode is 5.1 or 7.1, for a player with small speakers. The sound below the crossover frequency then comes from the subwoofer (LFE) channel instead of from the other speakers, also with stereo music. Leave this off when the amplifier or receiver already does this itself. The subwoofer channel gets louder with it, so very loud bass is turned down a little to keep it from distorting."
+    },
+    "bass_management_frequency": {
+      "label": "Crossover frequency",
+      "description": "The bass of the speakers below this frequency plays on the subwoofer. 80 Hz suits most speakers, pick a higher value for very small ones."
     },
     "playback_quality": {
       "label": "Playback quality",
@@ -514,6 +543,8 @@
         "dropouts": "Playback stutters, drops out or stops after a few seconds",
         "pause_between_tracks": "A pause or stop between tracks",
         "out_of_sync": "Out of sync with other players or the TV",
+        "output_protocol": "Plays badly here, but fine another way",
+        "not_updating": "Volume, track info or controls do not follow the player",
         "provider_error": "It shows an error or does not work",
         "library_missing": "Something is missing from my library",
         "player_not_found": "My player is not found",
@@ -525,6 +556,8 @@
         "dropouts": "The music skips, has gaps or stops by itself while a track plays.",
         "pause_between_tracks": "There is silence between tracks, or the player stops after a track and does not continue right away.",
         "out_of_sync": "It plays a bit ahead of or behind the other players in its group, or the picture on the TV.",
+        "output_protocol": "It keeps dropping out or acting up, while the speaker plays fine through another app or protocol, such as AirPlay or Chromecast.",
+        "not_updating": "The volume jumps back, or the track, progress or controls do not update while it plays.",
         "provider_error": "It reports a problem, or it does not start.",
         "library_missing": "Artists, albums, tracks or other items you expect do not show up in your library.",
         "describe": "Describe the problem in your own words, and your AI engine looks into it.",
@@ -1220,6 +1253,9 @@
     "audio_delay": {
       "name": "Audio delay"
     },
+    "audio_input_format": {
+      "name": "Audio input format"
+    },
     "balance": {
       "name": "Balance"
     },
@@ -1304,6 +1340,9 @@
     "speaker_b": {
       "name": "Speaker B"
     },
+    "speaker_pattern": {
+      "name": "Speaker pattern"
+    },
     "speech_enhancement": {
       "name": "Speech enhancement"
     },
@@ -1321,6 +1360,9 @@
     },
     "surround_3d": {
       "name": "Surround 3D"
+    },
+    "surround_ai": {
+      "name": "Surround AI"
     },
     "surround_decoder_type": {
       "name": "Surround decoder type"
@@ -1387,10 +1429,27 @@
     "system_user_protected": "The Home Assistant system account can not be deleted, disabled, renamed or given another role or password.",
     "last_admin": "This is the last administrator. Make another user an administrator first.",
     "username_taken": "This username is already in use.",
+    "email_invalid": "This is not an email address.",
+    "email_taken": "This email address is already in use by another user.",
     "username_too_short": "Username must be at least {0} characters.",
     "sign_in_expired": "This sign-in has expired or was already used. Please sign in again.",
+    "idp_unreachable": "The identity provider is not available right now. Please try again later.",
+    "https_external_url_required": "This sign-in only returns to an https address. An administrator has to set an External URL that starts with https in the web server settings.",
+    "idp_misconfigured": "The identity provider can no longer be used the way it is set up. An administrator finds the reason in the Music Assistant log.",
+    "idp_iss_mismatch": "The sign-in came back from another identity provider than it was started with. Please sign in again.",
+    "token_exchange_failed": "The identity provider did not accept the sign-in of Music Assistant. An administrator finds the reason in the Music Assistant log.",
+    "id_token_invalid": "The answer of the identity provider could not be verified. An administrator finds the reason in the Music Assistant log.",
+    "userinfo_failed": "The identity provider did not give the profile of the user. An administrator finds the reason in the Music Assistant log.",
     "self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
     "user_account_disabled": "This user account is disabled.",
+    "login_no_account": "No Music Assistant account belongs to this sign-in. Please ask an administrator.",
+    "login_admin_not_linked": "An administrator account has your email address, so this sign-in has to be linked to that account first. Sign in another way, set up this sign-in method again and choose to link it after the test.",
+    "login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign in with that one, or ask an administrator.",
+    "login_identity_linked_elsewhere": "This sign-in is already linked to another user.",
+    "identity_not_found": "This sign-in is not linked to this user.",
+    "last_sign_in_method": "This is your only way to sign in. Set a password first, then unlink it.",
+    "login_role_unavailable": "No account could be created the way this sign-in method is set up. An administrator finds the reason in the Music Assistant log.",
+    "idp_refused": "The sign-in was cancelled or refused at the identity provider.",
     "home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
     "join_code_invalid": "This code is invalid or has expired.",
     "builtin_role_readonly": "A builtin role can not be changed or removed.",

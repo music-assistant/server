@@ -14,6 +14,8 @@ from music_assistant_models.auth import UserRole
 from music_assistant_models.enums import ChannelLayout, SpeakerChannel
 
 from .test_multi_channel import (
+    CENTER,
+    DEN,
     LEFT,
     RIGHT,
     SUB,
@@ -65,7 +67,7 @@ async def test_a_set_is_combined_through_the_websocket_api(mass: MusicAssistant)
     player = mass.players.get_player(answer["result"]["player_id"])
     assert player is not None
     await _wait_for(lambda: {LEFT, RIGHT} <= _group_client_ids(_set_of(sendspin, player)))
-    assert sendspin.speaker_output(RIGHT)[1] == SpeakerChannel.FRONT_RIGHT
+    assert sendspin.speaker_output(RIGHT).channels == (SpeakerChannel.FRONT_RIGHT,)
 
 
 async def test_the_layouts_are_listed_through_the_websocket_api(mass: MusicAssistant) -> None:
@@ -84,8 +86,35 @@ async def test_the_layouts_are_listed_through_the_websocket_api(mass: MusicAssis
         "stereo": ["front_left", "front_right"],
         "2.1": ["front_left", "front_right", "lfe"],
         "1.1": ["front_center", "lfe"],
+        "3.0": ["front_left", "front_right", "front_center"],
+        "3.1": ["front_left", "front_right", "front_center", "lfe"],
+        "4.0": ["front_left", "front_right", "side_left", "side_right"],
+        "4.1": ["front_left", "front_right", "lfe", "side_left", "side_right"],
+        "5.0": ["front_left", "front_right", "front_center", "side_left", "side_right"],
+        "5.1": ["front_left", "front_right", "front_center", "lfe", "side_left", "side_right"],
+        "7.1": [
+            "front_left",
+            "front_right",
+            "front_center",
+            "lfe",
+            "side_left",
+            "side_right",
+            "back_left",
+            "back_right",
+        ],
     }
-    assert list(answer["result"]) == ["stereo", "2.1", "1.1"]
+    assert list(answer["result"]) == [
+        "stereo",
+        "2.1",
+        "1.1",
+        "3.0",
+        "3.1",
+        "4.0",
+        "4.1",
+        "5.0",
+        "5.1",
+        "7.1",
+    ]
 
 
 async def test_the_candidates_are_listed_through_the_websocket_api(mass: MusicAssistant) -> None:
@@ -146,6 +175,117 @@ async def test_a_subwoofer_goes_in_and_out_of_a_set_through_the_websocket_api(
     assert state is not None
     assert state.channel_layout == ChannelLayout.STEREO
     assert sendspin.multi_channel_player_of(SUB) is None
+
+
+async def test_a_speaker_gets_one_channel_or_a_list_of_channels_through_the_websocket_api(
+    mass: MusicAssistant,
+) -> None:
+    """A client names the channel of a speaker, or lists the channels of one that plays two."""
+    sendspin = _sendspin(mass)
+    await _add_speaker(sendspin, CENTER, "Kitchen center")
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    await _add_speaker(sendspin, DEN, "Den")
+    user = await mass.webserver.auth.create_user(username="admin_user", role=UserRole.ADMIN)
+    token = await mass.webserver.auth.create_token(user, "test")
+
+    async with mass.http_session_no_ssl.ws_connect(
+        f"{mass.webserver.internal_base_url}/ws"
+    ) as client:
+        await client.receive_json(timeout=10)
+        assert "result" in await _send(client, "auth", token=token)
+        created = await _send(
+            client,
+            "players/create_multi_channel_player",
+            provider="sendspin",
+            name="Kitchen",
+            members={
+                _player_id(sendspin, CENTER): ["front_left", "front_right"],
+                _player_id(sendspin, SUB): "lfe",
+            },
+        )
+        added = await _send(
+            client,
+            "players/add_multi_channel_speaker",
+            player_id=created["result"]["player_id"],
+            speaker=_player_id(sendspin, DEN),
+            channel=["front_left", "front_right"],
+        )
+        twice = await _send(
+            client,
+            "players/add_multi_channel_speaker",
+            player_id=created["result"]["player_id"],
+            speaker=_player_id(sendspin, DEN),
+            channel=["lfe", "lfe"],
+        )
+
+    assert created["result"]["channel_layout"] == "2.1"
+    set_id = sendspin.multi_channel_player_of(CENTER)
+    assert set_id is not None
+    assert sendspin.speaker_output(SUB).channels == (SpeakerChannel.LFE,)
+    values = (mass.config.get_protocol_record(set_id) or {})["values"]
+    assert values["speaker_1_channel"] == ["front_left", "front_right"]
+    # a second speaker on left and right makes up no layout with the speakers of the set
+    assert added["details"] == (
+        "These speakers make up none of the layouts a multi-channel player can have."
+    )
+    # one channel twice in the list of a speaker gets the explanation of its provider
+    assert twice["details"] == "Den can play one channel, or left and right together."
+
+
+async def test_a_second_speaker_is_named_in_the_same_request_through_the_websocket_api(
+    mass: MusicAssistant,
+) -> None:
+    """A client names a second speaker with its channel, or a second number, next to the first."""
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    await _add_speaker(sendspin, DEN, "Den")
+    user = await mass.webserver.auth.create_user(username="admin_user", role=UserRole.ADMIN)
+    token = await mass.webserver.auth.create_token(user, "test")
+
+    async with mass.http_session_no_ssl.ws_connect(
+        f"{mass.webserver.internal_base_url}/ws"
+    ) as client:
+        await client.receive_json(timeout=10)
+        assert "result" in await _send(client, "auth", token=token)
+        added = await _send(
+            client,
+            "players/add_multi_channel_speaker",
+            player_id=player.player_id,
+            speaker=_player_id(sendspin, SUB),
+            channel="lfe",
+            second_speaker=_player_id(sendspin, DEN),
+            second_channel="side_left",
+        )
+        assert sendspin.multi_channel_player_of(SUB) is None
+        # the subwoofer alone goes in, which a removal then names with a speaker that has to stay
+        alone = await _send(
+            client,
+            "players/add_multi_channel_speaker",
+            player_id=player.player_id,
+            speaker=_player_id(sendspin, SUB),
+            channel="lfe",
+        )
+        assert "error_code" not in alone
+        removed = await _send(
+            client,
+            "players/remove_multi_channel_speaker",
+            player_id=player.player_id,
+            number=3,
+            second_number=1,
+        )
+
+    # a pair has no layout with a subwoofer and one surround speaker, and a 2.1 set none with
+    # two speakers gone
+    assert added["details"] == (
+        "These speakers make up none of the layouts a multi-channel player can have."
+    )
+    assert removed["details"] == (
+        "Without Kitchen left, Kitchen sub the other speakers make up no multi-channel player. "
+        "Take the player apart instead."
+    )
+    assert sendspin.multi_channel_player_of(SUB) == set_protocol.protocol_id
 
 
 async def _send(client: ClientWebSocketResponse, command: str, **args: Any) -> dict[str, Any]:

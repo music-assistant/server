@@ -358,6 +358,49 @@ async def test_iter_stderr_drains_lines_buffered_after_exit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_wait_returns_once_the_attached_stderr_reader_has_every_line() -> None:
+    """A caller reading the log after wait() sees the lines written just before the exit."""
+    proc = AsyncProcess(["sh", "-c", "for i in $(seq 1 5); do echo line$i >&2; done"], stderr=True)
+    await proc.start()
+    lines: list[str] = []
+
+    async def slow_reader() -> None:
+        async for line in proc.iter_stderr():
+            await asyncio.sleep(0.05)  # a busy event loop
+            lines.append(line)
+
+    proc.attach_stderr_reader(asyncio.create_task(slow_reader()))
+
+    await proc.wait()
+
+    assert lines == [f"line{index}" for index in range(1, 6)]
+    await proc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_wait_leaves_the_attached_stderr_reader_running() -> None:
+    """A wait that times out while the stderr reader catches up does not cut the log short."""
+    proc = AsyncProcess(["sh", "-c", "echo line1 >&2; echo line2 >&2"], stderr=True)
+    await proc.start()
+    lines: list[str] = []
+
+    async def slow_reader() -> None:
+        async for line in proc.iter_stderr():
+            await asyncio.sleep(0.2)
+            lines.append(line)
+
+    reader = asyncio.create_task(slow_reader())
+    proc.attach_stderr_reader(reader)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(proc.wait(), 0.1)
+    await asyncio.wait_for(reader, 5)
+
+    assert lines == ["line1", "line2"]
+    await proc.close()
+
+
+@pytest.mark.asyncio
 async def test_write_eof_marks_stdin_closed_while_the_process_lives() -> None:
     """
     A process that was sent EOF keeps running but can no longer be fed.

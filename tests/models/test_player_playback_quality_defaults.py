@@ -58,13 +58,21 @@ WAV = ContentType.WAV
 FLAC = ContentType.FLAC
 MP3 = ContentType.MP3
 
+# an AirPlay device that is in no set
+AIRPLAY_STATE: dict[str, Any] = {"airplay_discovery_info": None}
 # the class, the state it plays in, and its default level with the codec of a track, a
 # lossless radio station, a lossy radio station and a live source
 DEFAULTS: list[Any] = [
-    pytest.param(AirPlayPlayer, {}, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay"),
-    pytest.param(AirPlayControlPlayer, {}, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_control"),
-    pytest.param(GenericAirPlayPlayer, {}, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_generic"),
-    pytest.param(AirPlaySpeaker, {}, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_speaker"),
+    pytest.param(AirPlayPlayer, AIRPLAY_STATE, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay"),
+    pytest.param(
+        AirPlayControlPlayer, AIRPLAY_STATE, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_control"
+    ),
+    pytest.param(
+        GenericAirPlayPlayer, AIRPLAY_STATE, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_generic"
+    ),
+    pytest.param(
+        AirPlaySpeaker, AIRPLAY_STATE, LOSSLESS, *[ContentType.ALAC] * 4, id="airplay_speaker"
+    ),
     pytest.param(AlexaPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="alexa"),
     pytest.param(AmpliPiZonePlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="amplipi"),
     # the levels of a Bluesound player depend on its playback method, which is cached
@@ -191,8 +199,8 @@ DEFAULTS: list[Any] = [
 
 
 @pytest.fixture(autouse=True)
-def _airplay_without_hires() -> Iterator[None]:
-    """Keep AirPlay players at 16 bit: their codec does not depend on hi-res playback."""
+def _airplay_lossless_at_16_bit() -> Iterator[None]:
+    """Keep AirPlay players at 16 bit, which their codec does not depend on, and without AAC."""
     with (
         patch.object(
             AirPlayPlayer, "hires_playback_enabled", new_callable=PropertyMock, return_value=False
@@ -200,6 +208,7 @@ def _airplay_without_hires() -> Iterator[None]:
         patch.object(
             AirPlaySpeaker, "hires_playback_enabled", new_callable=PropertyMock, return_value=False
         ),
+        patch.object(AirPlayPlayer, "_takes_aac", new_callable=PropertyMock, return_value=False),
     ):
         yield
 

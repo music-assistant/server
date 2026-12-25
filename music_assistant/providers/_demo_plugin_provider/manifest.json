@@ -14,6 +14,13 @@
       "media_types": ["track", "album", "artist", "playlist"],
       "scope": "library.read",
       "icon": "mdi-information-outline"
+    },
+    {
+      "id": "show_on_page",
+      "label": "Show on the demo plugin page",
+      "media_types": ["track", "album", "artist", "playlist"],
+      "scope": "library.read",
+      "icon": "mdi-puzzle-outline"
     }
   ],
   "mcp_tools": [

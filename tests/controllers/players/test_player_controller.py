@@ -22,7 +22,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -61,6 +61,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.player import PlayerMedia, PlayerSource
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.streamdetails import StreamMetadata
 
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
@@ -416,6 +417,17 @@ def _set_play_media_override(mock_mass: MagicMock, value: bool) -> None:
         return default
 
     mock_mass.config.get_player_value = MagicMock(side_effect=_side_effect)
+
+
+def _no_queue_for(mock_mass: MagicMock, source: str) -> None:
+    """
+    Let the stand-in queue controller find no queue for a source that is none, such as an input.
+
+    A mock finds a queue for any id, which select_source would move to the player.
+    """
+    mock_mass.player_queues.get.side_effect = lambda queue_id: (
+        None if queue_id == source else DEFAULT
+    )
 
 
 def _scheduled_queue_stops(mock_mass: MagicMock) -> list[Any]:
@@ -2237,6 +2249,8 @@ class TestPlayMediaOverride:
             target_player: str,
             player_ids_to_add: list[str] | None = None,  # noqa: ARG001
             player_ids_to_remove: list[str] | None = None,
+            *,
+            on_request: bool = False,  # noqa: ARG001
         ) -> None:
             set_members_calls.append(
                 {"player_id": target_player, "remove": player_ids_to_remove or []}
@@ -2360,6 +2374,7 @@ class TestStaticGroupReleaseUnderTheGroupLock:
     def _command(controller: PlayerController, name: str) -> Coroutine[Any, Any, None]:
         """Return the command that releases the member from its static group."""
         if name == "select_source":
+            _no_queue_for(cast("MagicMock", controller.mass), "hdmi")
             return controller.select_source("member", "hdmi")
         if name == "play_media":
             return controller.play_media("member", MagicMock(uri="x", source_id="src"))
@@ -3712,6 +3727,7 @@ class TestOfflinePowerControl:
     ) -> None:
         """A command that starts playback only reaches its handler once the player started up."""
         controller, player, _protocol, control = self._setup(mock_mass, auto_play=True)
+        _no_queue_for(mock_mass, "spotify_connect")
         online_at_handler: list[bool] = []
         setattr(
             controller,
@@ -3731,6 +3747,7 @@ class TestOfflinePowerControl:
     ) -> None:
         """A playback command during a running power on waits for it instead of switching again."""
         controller, player, _protocol, control = self._setup(mock_mass)
+        _no_queue_for(mock_mass, "spotify_connect")
         online_at_handler: list[bool] = []
         for handler in ("_handle_play_media", "_handle_select_source"):
             setattr(
@@ -5040,13 +5057,17 @@ def _radio() -> MagicMock:
     return MagicMock(media_type=MediaType.RADIO)
 
 
-def _search_tracks(mock_mass: MagicMock, *tracks: Track) -> AsyncMock:
+def _search_tracks(
+    mock_mass: MagicMock, *tracks: Track, shown: StreamMetadata | None = None
+) -> AsyncMock:
     """
     Let a track lookup by name find the given tracks; return the search it asks.
 
     :param mock_mass: The mocked MusicAssistant instance.
     :param tracks: The tracks the search finds.
+    :param shown: The metadata shown for the stream that plays, if any.
     """
+    mock_mass.streams.audio_analysis.shown_stream_metadata = MagicMock(return_value=shown)
     music = MusicController.__new__(MusicController)
     music.mass = MagicMock()
     music.mass.music.search = AsyncMock(return_value=SearchResults(tracks=list(tracks)))
@@ -5141,13 +5162,68 @@ class TestGetCurrentlyPlayingTrack:
 
         assert result == track
         search.assert_awaited_once_with(
-            search_query="Artist - Title", media_types=[MediaType.TRACK], providers=providers
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=providers,
+            tolerant=False,
         )
 
-    @pytest.mark.parametrize("stream_title", [None, "", "Station jingle"])
-    async def test_radio_without_song(self, mock_mass: MagicMock, stream_title: str | None) -> None:
-        """A radio station that reports no artist and title plays no known track."""
-        search = _search_tracks(mock_mass, _track())
+    @pytest.mark.parametrize(
+        ("library_only", "providers"),
+        [
+            pytest.param(True, ["library"], id="library-only"),
+            pytest.param(False, None, id="all-providers"),
+        ],
+    )
+    async def test_recognised_radio_song(
+        self, mock_mass: MagicMock, library_only: bool, providers: list[str] | None
+    ) -> None:
+        """A song recognised in a station without titles is looked up by its artist and title."""
+        track = _track()
+        # a provider may name the station as the album, which must not rule the track out
+        recognised = StreamMetadata(title="Title", artist="Artist", album="Station")
+        search = _search_tracks(mock_mass, track, shown=recognised)
+        queue = _queue(_radio())
+
+        result = await self._get(mock_mass, MagicMock(), queue, library_only=library_only)
+
+        assert result == track
+        search.assert_awaited_once_with(
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=providers,
+            tolerant=False,
+        )
+        mock_mass.streams.audio_analysis.shown_stream_metadata.assert_called_once_with(
+            queue.current_item.streamdetails
+        )
+
+    async def test_radio_song_wins_over_recognised_song(self, mock_mass: MagicMock) -> None:
+        """The song a radio station reports is used over one recognised in it."""
+        recognised = StreamMetadata(title="Other Title", artist="Other Artist")
+        search = _search_tracks(mock_mass, _track(), shown=recognised)
+
+        assert await self._get(mock_mass, MagicMock(), _queue(_radio(), "Artist - Title"))
+        search.assert_awaited_once_with(
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=None,
+            tolerant=False,
+        )
+
+    @pytest.mark.parametrize(
+        ("stream_title", "shown"),
+        [
+            pytest.param(None, None, id="no-title"),
+            pytest.param("", StreamMetadata(title=""), id="empty-title"),
+            pytest.param("Station jingle", StreamMetadata(title="Station jingle"), id="no-artist"),
+        ],
+    )
+    async def test_radio_without_song(
+        self, mock_mass: MagicMock, stream_title: str | None, shown: StreamMetadata | None
+    ) -> None:
+        """A station without artist and title, reported or recognised, plays no known track."""
+        search = _search_tracks(mock_mass, _track(), shown=shown)
 
         assert await self._get(mock_mass, MagicMock(), _queue(_radio(), stream_title)) is None
         search.assert_not_awaited()
@@ -5192,7 +5268,10 @@ class TestGetCurrentlyPlayingTrack:
 
         assert await self._get(mock_mass, player, None, library_only=True) == track
         search.assert_awaited_once_with(
-            search_query="Artist - Title", media_types=[MediaType.TRACK], providers=["library"]
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=["library"],
+            tolerant=False,
         )
 
     @pytest.mark.parametrize("library_only", [True, False])
@@ -5209,6 +5288,7 @@ class TestGetCurrentlyPlayingTrack:
             search_query="Artist - Title",
             media_types=[MediaType.TRACK],
             providers=["library"] if library_only else None,
+            tolerant=False,
         )
 
     @pytest.mark.parametrize("library_only", [True, False])
@@ -5246,8 +5326,20 @@ class TestAddCurrentlyPlayingToFavoritesResolution:
 
         mock_mass.music.add_item_to_favorites.assert_awaited_once_with(track)
         search.assert_awaited_once_with(
-            search_query="Artist - Title", media_types=[MediaType.TRACK], providers=None
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=None,
+            tolerant=False,
         )
+
+    async def test_recognised_radio_song(self, mock_mass: MagicMock) -> None:
+        """The song recognised in a station that reports none is added."""
+        track = _track()
+        _search_tracks(mock_mass, track, shown=StreamMetadata(title="Title", artist="Artist"))
+
+        await self._add(mock_mass, MagicMock(), _queue(_radio()))
+
+        mock_mass.music.add_item_to_favorites.assert_awaited_once_with(track)
 
     @pytest.mark.parametrize("stream_title", [None, "Artist - Title"])
     async def test_radio_song_unknown(self, mock_mass: MagicMock, stream_title: str | None) -> None:

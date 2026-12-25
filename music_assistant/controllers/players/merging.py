@@ -200,6 +200,8 @@ class PlayerMergingMixin(_PlayerControllerBase):
         if keeper := self._players.get(keep_id):
             # a protocol that moved here while away may rank above one that is attached
             await self._attach_in_changed_roles(keeper)
+            # and holds the place of its domain against one that rides on another protocol
+            await self._hold_derived_protocols_without_place(keeper)
         if (keeper := self._players.get(keep_id)) and keeper.initialized.is_set():
             # the player caches its legacy ids with its config
             keeper.set_config(await self.mass.config.get_player_object_config(keeper))
@@ -220,9 +222,9 @@ class PlayerMergingMixin(_PlayerControllerBase):
         """
         Move what is stored about a player to the player it is merged into.
 
-        Its protocols, its group memberships and its ids follow; its name, its values and
-        its DSP and queue settings where the kept player has none. Its own config is
-        deleted last.
+        Its protocols, its group memberships, its ids and its room correction profiles follow;
+        its name, its values and its DSP and queue settings where the kept player has none. Its
+        own config is deleted last.
 
         :param keep_id: Id of the player that stays.
         :param absorb_id: Id of the player that goes.
@@ -275,6 +277,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
         absorbed_dsp = config.get(f"{CONF_PLAYER_DSP}/{absorb_id}")
         if absorbed_dsp and not config.get(f"{CONF_PLAYER_DSP}/{keep_id}"):
             config.set(f"{CONF_PLAYER_DSP}/{keep_id}", deepcopy(absorbed_dsp))
+        self.mass.room_correction.move_player_profiles(absorb_id, keep_id)
         absorbed_queue_id = self.mass.player_queues.queue_id_for(absorb_id)
         kept_queue_id = self.mass.player_queues.queue_id_for(keep_id)
         absorbed_queue = config.get(f"{CONF_PLAYER_QUEUES}/{absorbed_queue_id}")
@@ -432,7 +435,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
             msg = f"{names[0]} and {names[1]} each stand for a device of their own"
             return self._refused(msg, "merge_two_own_protocols", *names)
         if shared := self._domains_of(keep_id) & self._domains_of(absorb_id):
-            domain = min(shared)
+            domain, _ = min(shared)
             with suppress(KeyError):
                 domain = self.mass.get_provider_manifest(domain).name
             msg = f"{names[0]} and {names[1]} both have a {domain} output"
@@ -493,18 +496,24 @@ class PlayerMergingMixin(_PlayerControllerBase):
                 ranks.add(_native_rank(provider_id))
         return ranks
 
-    def _domains_of(self, player_id: str) -> set[str]:
+    def _domains_of(self, player_id: str) -> set[tuple[str, bool]]:
         """
         Return the domains of the protocols of a player, attached or not.
 
+        Each comes with whether the protocol rides on another one: such a protocol leaves the
+        place of its domain to one that does not, so the two do not stand in each other's way.
+
         :param player_id: Id of the player.
         """
-        domains: set[str] = set()
+        domains: set[tuple[str, bool]] = set()
         for protocol_id in self._get_protocol_ids(player_id):
             if protocol := self._protocols.get(protocol_id):
-                domains.add(protocol.provider.domain)
+                domain = protocol.provider.domain
             elif record := self.mass.config.get_protocol_record(protocol_id):
-                domains.add(str(record.get("provider") or "").split("--", maxsplit=1)[0])
+                domain = str(record.get("provider") or "").split("--", maxsplit=1)[0]
+            else:
+                continue
+            domains.add((domain, self._rides_on_another(protocol_id)))
         return domains
 
     def _stored_player_name(self, player_id: str) -> str:
@@ -615,7 +624,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
 
         A player is used once it has any of:
         - a custom name, or a value the user set on it or on one of its protocols;
-        - DSP that is switched on, or settings of its queue;
+        - DSP that is switched on, a room correction profile, or settings of its queue;
         - items in its queue (restored from the saved queue, if any), or playback right now,
           which a plugin source starts without queue items;
         - a place in the member list of a group, a sync leader or members synced to it, or
@@ -641,6 +650,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
                 for key in stored.get("values") or {}
             )
             or (isinstance(dsp, dict) and dsp.get("enabled"))
+            or self.mass.room_correction.profiles.player_profiles(player_id)
             or config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is not None
             or self.mass.player_queues.items(queue_id, limit=1)
             or state.playback_state != PlaybackState.IDLE

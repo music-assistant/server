@@ -26,6 +26,7 @@ from aiosendspin.server.roles.player.types import PlayerRoleProtocol
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
+from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackQuality
 from music_assistant.providers.airplay.bridge_role import AirPlayBridgeRole
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_PCM_FORMAT,
@@ -390,6 +391,40 @@ def test_a_kept_process_only_takes_the_next_stream_in_its_own_format(
     assert (_transport(bridge)._airplay_stream is stream) is kept
     if not kept:
         assert stream.superseded is True
+
+
+def test_a_kept_process_is_started_over_for_another_codec() -> None:
+    """A process spawned for another codec than the player is set to now is started over."""
+    bridge = _make_bridge(clock_now_us=SENDSPIN_EPOCH_US)
+    stream = _make_kept_stream()
+    stream.pcm_format = AIRPLAY_PCM_FORMAT
+    _transport(bridge)._airplay_stream = stream
+    _transport(bridge)._started = True
+    stream.plays_chosen_codec = True
+    assert _transport(bridge).can_reuse_warm() is True
+
+    stream.plays_chosen_codec = False
+
+    assert _transport(bridge).can_reuse_warm() is False
+
+
+async def test_the_bridge_of_a_compressed_player_lists_the_base_format(
+    server: SendspinServer,
+) -> None:
+    """A player at the compressed level is fed 44.1 kHz / 16-bit, also with 24-bit on."""
+    player = _airplay_player(ALAC_44100_24 | ALAC_48000_24)
+    player.aac_supported = True
+    _configure_player(
+        player,
+        {
+            CONF_STREAMING_MODE: STREAMING_MODE_AUTO,
+            CONF_PLAYBACK_QUALITY: PlaybackQuality.COMPRESSED.value,
+        },
+    )
+
+    _bridge, role = await _registered(server, player)
+
+    assert _listed(role) == [(44100, 16)]
 
 
 def test_a_hole_and_an_overlap_are_placed_in_frames_of_the_format_the_bridge_plays() -> None:

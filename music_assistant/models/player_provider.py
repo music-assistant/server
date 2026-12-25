@@ -98,7 +98,7 @@ class PlayerProvider(Provider):
         raise NotImplementedError
 
     async def create_multi_channel_player(
-        self, name: str, speakers: dict[str, SpeakerChannel]
+        self, name: str, speakers: dict[str, tuple[SpeakerChannel, ...]]
     ) -> Player:
         """
         Combine speakers into one new multi-channel player.
@@ -106,33 +106,38 @@ class PlayerProvider(Provider):
         Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
 
         :param name: Name of the new player.
-        :param speakers: The channel each speaker plays, by the id of this provider's
-            protocol of that speaker.
+        :param speakers: The channels each speaker plays, in the order of its stream, by the id
+            of this provider's protocol of that speaker.
         """
         raise NotImplementedError
 
-    async def add_multi_channel_speaker(
-        self, protocol_id: str, speaker: str, channel: SpeakerChannel
+    async def add_multi_channel_speakers(
+        self, protocol_id: str, speakers: dict[str, tuple[SpeakerChannel, ...]]
     ) -> None:
         """
-        Add a speaker to a multi-channel player of this provider, on a channel of its own.
+        Add speakers to a multi-channel player of this provider, each on channels of its own.
 
-        Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
+        The speakers are added together or not at all. Only called for providers that support
+        the CREATE_MULTI_CHANNEL_PLAYER feature.
 
         :param protocol_id: Id of this provider's protocol of the multi-channel player.
-        :param speaker: Id of this provider's protocol of the speaker.
-        :param channel: The channel the speaker plays.
+        :param speakers: The channels each speaker plays, in the order of its stream, by the id
+            of this provider's protocol of that speaker.
         """
         raise NotImplementedError
 
-    async def remove_multi_channel_speaker(self, protocol_id: str, number: int) -> None:
+    async def remove_multi_channel_speakers(
+        self, protocol_id: str, numbers: tuple[int, ...]
+    ) -> None:
         """
-        Remove a speaker from a multi-channel player of this provider.
+        Remove speakers from a multi-channel player of this provider.
 
-        Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
+        The speakers are removed together or not at all. Only called for providers that
+        support the CREATE_MULTI_CHANNEL_PLAYER feature.
 
         :param protocol_id: Id of this provider's protocol of the multi-channel player.
-        :param number: The number of the speaker, as the settings of the player name it.
+        :param numbers: The number of each speaker, as the settings of the player name it,
+            each number once.
         """
         raise NotImplementedError
 

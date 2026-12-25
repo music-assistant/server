@@ -50,7 +50,7 @@ def test_migrate_player_queue_settings_moves_only_queue_keys() -> None:
     assert _migrate(data) is True
     # moved keys (and the consumed legacy smart_fades_mode) are gone from the player config
     assert data["players"]["p1"]["values"] == {"tts_pre_announce": False}
-    # ...and now live under the per-queue config (queue_id == player_id)
+    # ...and now live under the per-queue config, under the player id
     assert data["player_queues"]["p1"]["values"] == {
         "crossfade_duration": 12,
         "volume_normalization": False,

@@ -133,14 +133,9 @@
                         btn.className = 'btn btn-secondary';
                         btn.type = 'button';
 
-                        let providerName = provider.provider_type;
-                        if (provider.provider_type === 'homeassistant') {
-                            providerName = 'Home Assistant';
-                        } else if (provider.provider_type === 'google') {
-                            providerName = 'Google';
-                        }
-
-                        btn.innerHTML = `<span>Sign in with ${providerName}</span>`;
+                        const label = document.createElement('span');
+                        label.textContent = `Sign in with ${provider.name}`;
+                        btn.appendChild(label);
                         btn.onclick = () => initiateOAuth(provider.provider_id);
 
                         container.appendChild(btn);
@@ -205,7 +200,7 @@
         // Initiate OAuth flow
         async function initiateOAuth(providerId) {
             try {
-                let authorizeUrl = `${API_BASE}/auth/authorize?provider_id=${providerId}`;
+                let authorizeUrl = `${API_BASE}/auth/authorize?provider_id=${encodeURIComponent(providerId)}`;
 
                 // Pass return_url to authorize endpoint if present
                 if (returnUrl) {
@@ -213,13 +208,18 @@
                 }
 
                 const response = await fetch(authorizeUrl);
+                if (!response.ok && !response.headers.get('Content-Type')?.includes('json')) {
+                    // a refused sign-in answers with its reason as plain text
+                    showError(await response.text());
+                    return;
+                }
                 const data = await response.json();
 
                 if (data.authorization_url) {
                     // Redirect directly to OAuth provider
                     window.location.href = data.authorization_url;
                 } else {
-                    showError('Failed to initiate OAuth flow');
+                    showError(data.error || 'Failed to initiate OAuth flow');
                 }
             } catch (error) {
                 showError('Network error. Please try again.');

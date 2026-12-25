@@ -11,18 +11,18 @@ aiohttp_asyncmdnsresolver==0.2.0
 aiohttp-fast-zlib==0.3.0
 aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
-aiolibdatachannel @ git+https://github.com/music-assistant/aiolibdatachannel@950e7f0fef33000e701bae48e4872913cebbcc9a
-aiomusiccast==0.15.0
-aiosendspin[server]==14.0.0
-aioslimproto==3.6.14
+aiolibdatachannel==2026.12.20
+aiomusiccast==0.16.0
+aiosendspin[server]==14.0.1
+aioslimproto==3.7.1
 aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
 aiovban==1.1.0
 alexapy==1.40.1
-async-upnp-client==0.49.1
+async-upnp-client==0.49.2
 audible==0.13.1
-auntie-sounds==3.4.0
+auntie-sounds==3.4.1
 av==19.0.2
 awesomeversion>=24.6.0
 bandcamp-async-api==0.4.0
@@ -39,7 +39,7 @@ duration-parser==1.0.1
 getmac==0.9.6
 gql[all]==4.4.0
 hass-client==1.4.1
-hue-entertainment==0.6.2
+hue-entertainment==0.7.0
 huggingface-hub==2.4.0
 ibroadcastaio==0.8.0
 ifaddr==0.2.0
@@ -53,8 +53,8 @@ mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.408/music_assistant_frontend-2.17.408-py3-none-any.whl#sha256=8603fd76ba2f0f2f46c14eeba5306a44dba087d0f78de92abbd874ffef067946
-music-assistant-models==1.1.269
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.416/music_assistant_frontend-2.17.416-py3-none-any.whl#sha256=5502d6ae57f687ce1d1ff9a3552d6c354ceddca94e446f0b1a120fc8110ffc4b
+music-assistant-models==1.1.275
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
@@ -77,6 +77,7 @@ pycryptodome==3.24.0
 pyheos==1.0.6
 pyjwt[crypto]>=2.10.1
 pylast==7.1.0
+pyloudnorm==0.2.0
 python-fullykiosk==0.0.15
 python-google-drive-api==0.2.1
 python-mpd2>=3.1.1
@@ -84,15 +85,18 @@ python-slugify==9.1.3
 pywam==0.2.3
 pywidevine==1.9.0
 pywiim==2.3.0
-PyYAML==6.0.3
+PyYAML==6.0.5
 qqmusic-api-python==0.9.1
 radios==0.3.2
+rapidfuzz==4.0.1
 rokuecp==0.19.5
+scipy==1.18.1
 segno==1.6.6
 shortuuid==1.0.13
 snapcast==2.3.8
 soco==0.32.0
 soundcloudpy==0.1.4
+soundfile==0.14.0
 soxr==1.1.0
 srptools==1.0.1
 torch==2.13.0+cpu; sys_platform == 'linux' and platform_machine == 'x86_64'
@@ -106,11 +110,10 @@ uv>=0.8.0
 websocket-client==1.9.2
 wiim==0.4.1
 xmltodict==1.0.4
-ya-passport-auth==2.2.1
+ya-passport-auth==2.3.0
 yadisk==3.4.1
 yandex-music[async]==3.2.3
 yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b5985e8
 yoto-api==4.6.1
 ytmusicapi==1.12.3
 zeroconf==0.151.5
-zvuk-music[async]==0.6.6

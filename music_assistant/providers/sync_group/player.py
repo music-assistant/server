@@ -73,6 +73,20 @@ def _is_online(player: Player) -> bool:
     return player.available and not player.offline_by_power_control
 
 
+def _can_group_with_once_playing(player: Player) -> set[str]:
+    """Return the ids of the players a player can group with once the group plays on it."""
+    # A source of its own, such as a TV input, keeps what its audio protocols can group with
+    # out of its can_group_with, and the queue of the group replaces that source.
+    return player.can_group_with | player.protocol_can_group_with
+
+
+def _is_group_capable(player: Player) -> bool:
+    """Return whether a player can be grouped, so a group can offer it as a member."""
+    # A slaved player reports an empty can_group_with while it is synced, but it is
+    # group-capable all the same and joining it takes it over from its current leader.
+    return bool(_can_group_with_once_playing(player) or player.synced_to)
+
+
 def _plays_own_input(player: Player) -> bool:
     """Return whether a player plays an input of its own, such as a soundbar its TV."""
     return player.playback_state == PlaybackState.PLAYING and any(
@@ -114,6 +128,8 @@ class SyncGroupPlayer(PlayerProtocol):
         # Takeover acquired while fake power forms the group before play_media.
         self._pending_content_takeover: tuple[PlayerProtocol, object] | None = None
         self._preparing_play_media = False
+        # the member an input is being selected of, for as long as the selection runs
+        self._selected_input_leader: Player | None = None
         # protocol hint for the debounced re-form, snapshotted before the old
         # leader was cleared so the new leader keeps protocol continuity
         self._reform_protocol_domain: str | None = None
@@ -282,16 +298,34 @@ class SyncGroupPlayer(PlayerProtocol):
         return None
 
     @property
+    def trusts_reported_source(self) -> bool:
+        """Return whether an input the sync leader plays counts as a takeover of the group."""
+        if not (leader := self.sync_leader) or not (device := leader.device_protocol):
+            return False
+        # next to another output the report of the device can be stale, and an input that is
+        # passive or can play is not selected again by a resume, such as after an announcement
+        return (
+            device.trusts_reported_source
+            and self._active_session_protocol() is device
+            and any(
+                x.is_input and not x.passive and not x.can_play_pause
+                for x in device.source_list
+                if x.id == device.active_source
+            )
+        )
+
+    @property
     def source_list(self) -> list[PlayerSource]:
         """
         Return list of available (native) sources for this player.
 
         These are the sources of the sync leader's device, whose inputs belong to the leader.
+        While the group is not formed, that is the member that would lead it.
         """
         # NOTE: Not using 'state' here as we need the 'raw' value provided by the sync leader player
-        if (sync_leader := self.sync_leader) and (device := sync_leader.device_protocol):
+        if (leader := self._input_leader()) and (device := leader.device_protocol):
             return [
-                replace(source, owner_player_id=sync_leader.player_id)
+                replace(source, owner_player_id=leader.player_id)
                 if source.is_input and source.owner_player_id is None
                 else source
                 for source in device.source_list
@@ -316,11 +350,12 @@ class SyncGroupPlayer(PlayerProtocol):
             member_player = self.mass.players.get_player(member_id)
             if not member_player or not _is_online(member_player):
                 continue
-            if not member_player.can_group_with and member_player.synced_to:
+            member_can_group_with = self._can_group_with_in_group(member_player)
+            if not member_can_group_with and member_player.synced_to:
                 # slaved: its compatibility list is empty for now, it can tell us nothing
                 continue
             can_group_with.add(member_player.player_id)
-            can_group_with.update(member_player.can_group_with)
+            can_group_with.update(member_can_group_with)
         if can_group_with:
             return {
                 pid
@@ -343,10 +378,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 # itself is fine: a former member keeps reporting it for a few seconds
                 # after the group dissolved.
                 continue
-            # A slaved player reports an empty can_group_with while it is synced, but it is
-            # group-capable all the same and joining it takes it over from its current
-            # leader (see the same exemption in get_config_entries).
-            if not (player.can_group_with or player.synced_to):
+            if not _is_group_capable(player):
                 continue
             can_group_with.add(player.player_id)
         return {pid for pid in can_group_with if self._is_member_allowed(pid)}
@@ -378,12 +410,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 if x.type != PlayerType.GROUP
                 and (
                     x.player_id in saved_ids
-                    or (
-                        PlayerFeature.SET_MEMBERS in x.supported_features
-                        # also include synced followers: can_group_with returns empty
-                        # while slaved, but the player is still group-capable
-                        and (x.can_group_with or x.synced_to)
-                    )
+                    or (PlayerFeature.SET_MEMBERS in x.supported_features and _is_group_capable(x))
                 )
             ],
             key=lambda x: x.title or "",
@@ -640,21 +667,43 @@ class SyncGroupPlayer(PlayerProtocol):
         """
         await self._require_leader_protocol().set_repeat(repeat_mode)
 
+    @asynccontextmanager
+    async def prepare_select_source(self, source: str) -> AsyncIterator[None]:
+        """
+        Keep offering the inputs of the same member while other members power on.
+
+        :param source: The source(id) that is about to be selected.
+        """
+        if not any(x.id == source for x in self.source_list):
+            yield
+            return
+        self._selected_input_leader = self._input_leader()
+        try:
+            yield
+        finally:
+            self._selected_input_leader = None
+
     async def select_source(self, source: str) -> None:
         """
         Handle SELECT SOURCE command on the group.
 
         The sources of the group are those of its sync leader, which switches to the source.
+        A group that is not formed yet is formed first.
 
         :param source: The source(id) to select, as defined in the source_list.
         """
+        if self.sync_leader is None:
+            await self._form_syncgroup()
         sync_leader = self._require_sync_leader()
-        # Use internal handler to target the sync leader directly,
-        # bypassing group/sync redirect that would loop back to this player.
-        async with self.mass.players.get_player_lock(
-            sync_leader.player_id, PlayerLockPurpose.PLAYBACK
-        ):
-            await self.mass.players._handle_select_source(sync_leader.player_id, source)
+        try:
+            # Use internal handler to target the sync leader directly,
+            # bypassing group/sync redirect that would loop back to this player.
+            async with self.mass.players.get_player_lock(
+                sync_leader.player_id, PlayerLockPurpose.PLAYBACK
+            ):
+                await self.mass.players._handle_select_source(sync_leader.player_id, source)
+        finally:
+            self._schedule_idle_grace_unless_playing()
 
     async def set_members(  # noqa: C901, PLR0912, PLR0915
         self,
@@ -689,14 +738,12 @@ class SyncGroupPlayer(PlayerProtocol):
         members = self._attr_group_members.copy()
         # handle additions
         final_players_to_add: list[str] = []
-        can_group_with = sync_leader.can_group_with.copy() if sync_leader else set()
+        can_group_with = self._can_group_with_in_group(sync_leader) if sync_leader else set()
         # A leader that still reports being slaved has no compatibility list yet (it is
         # empty while synced), so it can't tell us anything about the other joiners.
         # Accept them here and let the form drop the incompatible ones again once the
         # leader has settled and can be asked.
-        leader_settling = bool(
-            sync_leader and not sync_leader.can_group_with and sync_leader.synced_to
-        )
+        leader_settling = bool(sync_leader and not can_group_with and sync_leader.synced_to)
         group_player_id = self._group_player.player_id
         for member_id in player_ids_to_add or []:
             if member_id == group_player_id:
@@ -1068,7 +1115,7 @@ class SyncGroupPlayer(PlayerProtocol):
         """
         # select new sync leader if needed; pin the leader ref: a concurrent command (e.g. a
         # dissolve) may clear or replace self.sync_leader while we await below
-        leader = self.sync_leader or self._select_sync_leader()
+        leader = self.sync_leader or self._selected_input_leader or self._select_sync_leader()
         if not leader:
             # we have no members in the group, so we can't form a syncgroup
             return None
@@ -1134,9 +1181,9 @@ class SyncGroupPlayer(PlayerProtocol):
             # that still reports an empty list tells us nothing, so leave the members be.
             # The list only holds available players, so an offline member is missing from
             # it for that reason alone and stays in the group until it is back.
-            if leader.can_group_with:
+            if leader_can_group_with := _can_group_with_once_playing(leader):
                 for member_id in list(self._attr_group_members):
-                    if member_id == leader.player_id or member_id in leader.can_group_with:
+                    if member_id == leader.player_id or member_id in leader_can_group_with:
                         continue
                     member = self.mass.players.get_player(member_id)
                     if member is None or not _is_online(member):
@@ -1242,16 +1289,7 @@ class SyncGroupPlayer(PlayerProtocol):
             ):
                 yield
         finally:
-            # a start that never reaches PLAYING has no PLAYING -> IDLE transition to
-            # arm the idle-grace dissolve, leaving the group formed forever; arm it
-            # here instead (a start that settles late cancels it again on PLAYING)
-            if (
-                self._attr_powered is not True
-                and self.sync_leader is not None
-                and self.sync_leader.playback_state
-                not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-            ):
-                self._schedule_idle_grace_timer()
+            self._schedule_idle_grace_unless_playing()
 
     async def _dissolve_syncgroup(self, leader_to_stop: Player | None = None) -> None:
         """
@@ -1405,6 +1443,40 @@ class SyncGroupPlayer(PlayerProtocol):
         if self.group_members and self.sync_leader and _is_online(self.sync_leader):
             # current leader is still available, no need to select a new one
             return self.sync_leader
+        leader, reason = self._find_sync_leader(
+            new_members, preferred_protocol_domain, preferred_member_ids
+        )
+        if leader:
+            self.logger.debug(
+                "Auto-selected %s as sync leader for group %s (%s)",
+                leader.name,
+                self.display_name,
+                reason,
+            )
+        return leader
+
+    def _input_leader(self) -> Player | None:
+        """Return the member whose inputs the group offers: its leader, or the one to be."""
+        if self.sync_leader or (selected := self._selected_input_leader) is None:
+            return self.sync_leader or self._find_sync_leader()[0]
+        # a member that is taken out of the group meanwhile takes its inputs with it
+        return selected if selected.player_id in self._attr_group_members else None
+
+    def _can_group_with_in_group(self, player: Player) -> set[str]:
+        """Return the ids of the players a member, or the one that would lead, can group with."""
+        if player is self.sync_leader:
+            # a formed group hands new members to its leader, which takes only the ones in its
+            # can_group_with, also while it plays a source of its own such as its TV input
+            return player.can_group_with
+        return _can_group_with_once_playing(player)
+
+    def _find_sync_leader(
+        self,
+        new_members: list[str] | None = None,
+        preferred_protocol_domain: str | None = None,
+        preferred_member_ids: Collection[str] | None = None,
+    ) -> tuple[Player | None, str]:
+        """Return the member that would lead a new session, and why (see _select_sync_leader)."""
         # with selecting a new leader, we prioritize the static group members
         group_members = self.static_group_members or self.group_members or new_members or []
         # display, visualizer and lighting members can follow the group but never host it
@@ -1424,7 +1496,7 @@ class SyncGroupPlayer(PlayerProtocol):
 
         def _can_lead(candidate: Player) -> bool:
             # the list forming the group goes by; it never holds the candidate itself
-            return not member_ids.isdisjoint(candidate.can_group_with)
+            return not member_ids.isdisjoint(_can_group_with_once_playing(candidate))
 
         # preference tiers, most specific first: a member that is already fed by the
         # live session can take it over without restarting playback, and one that
@@ -1465,14 +1537,8 @@ class SyncGroupPlayer(PlayerProtocol):
                     ),
                     leader,
                 )
-            self.logger.debug(
-                "Auto-selected %s as sync leader for group %s (%s)",
-                leader.name,
-                self.display_name,
-                reason,
-            )
-            return leader
-        return None
+            return leader, reason
+        return None, "no available member"
 
     # -----------------------------------------------------------------------
     # Protocol awareness
@@ -2407,6 +2473,18 @@ class SyncGroupPlayer(PlayerProtocol):
             IDLE_GRACE_SECONDS,
         )
         self._idle_grace_task = self.mass.create_task(self._idle_grace_runner())
+
+    def _schedule_idle_grace_unless_playing(self) -> None:
+        """Schedule the debounced dissolve after a start the leader does not report as playing."""
+        # a start that never reaches PLAYING has no PLAYING -> IDLE transition to
+        # arm the idle-grace dissolve, leaving the group formed forever; arm it
+        # here instead (a start that settles late cancels it again on PLAYING)
+        if (
+            self._attr_powered is not True
+            and self.sync_leader is not None
+            and self.sync_leader.playback_state not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+        ):
+            self._schedule_idle_grace_timer()
 
     def _cancel_idle_grace_timer(self) -> None:
         """Cancel any pending idle-grace dissolve task."""
