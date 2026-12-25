@@ -262,7 +262,9 @@ def wave_header_size(audio_format: AudioFormat) -> int:
     return WAVE_HEADER_SIZE
 
 
-def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | None = None) -> bytes:
+def create_streaming_wave_header(
+    audio_format: AudioFormat, data_size: int | None = None, *, zero_wav_data_size: bool = False
+) -> bytes:
     """
     Generate the wave header of a stream.
 
@@ -271,6 +273,7 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
 
     :param audio_format: The PCM format the audio behind the header is in.
     :param data_size: Size of that audio in bytes, or None when it is not known up front.
+    :param zero_wav_data_size: Declare an unknown data size as zero instead of 0xFFFFFFFF.
     """
     channels = audio_format.channels
     sample_rate = audio_format.sample_rate
@@ -278,9 +281,11 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
     block_align = channels * (bits_per_sample // 8)
     header_size = wave_header_size(audio_format)
-    # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
-    # length fields don't cut the stream off.
+    # Default both sizes to 0xFFFFFFFF for streams of unknown length.
+    # Some players require a zero data size to avoid stopping at 2 GiB.
     riff_size = data_chunk_size = 0xFFFFFFFF
+    if data_size is None and zero_wav_data_size:
+        data_chunk_size = 0
     if data_size is not None:
         # a size these fields can not hold leaves them as they are
         riff_size = min(header_size - 8 + data_size, riff_size)

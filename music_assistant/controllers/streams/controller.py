@@ -3506,6 +3506,7 @@ class StreamsController(CoreController):
             chunk_size=chunk_size,
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,
+            zero_wav_data_size=player.requires_zero_wav_data_size,
         )
 
     async def _pace_live_item_stream(

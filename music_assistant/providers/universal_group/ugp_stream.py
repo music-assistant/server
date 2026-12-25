@@ -130,6 +130,8 @@ class UGPStream:
         filter_params: Sequence[str | ComplexFilter] | None = None,
         head_start_s: float = 0,
         member: str | None = None,
+        *,
+        zero_wav_data_size: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Subscribe to the client specific audio stream.
@@ -139,6 +141,8 @@ class UGPStream:
         :param head_start_s: Seconds of silence the stream starts with and keeps ahead of real
             time (see `audio_source_head_start`); 0 sends the audio as it comes.
         :param member: Name of the member that takes the stream, for the log.
+        :param zero_wav_data_size: Declare the unknown WAV data size as zero instead of
+            0xFFFFFFFF.
         """
         audio_input = self.subscribe_raw(member)
         if head_start_s:
@@ -149,6 +153,7 @@ class UGPStream:
             input_format=self.base_pcm_format,
             output_format=output_format,
             filter_params=filter_params,
+            zero_wav_data_size=zero_wav_data_size,
         ):
             yield chunk
 
