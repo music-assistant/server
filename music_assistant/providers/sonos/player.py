@@ -353,7 +353,7 @@ class SonosPlayer(PlayerProtocol):
         self._moved_to: asyncio.Future[str] | None = None
         # the item this speaker took over from the leader of its group while it played
         self._taken_over_item_id: str | None = None
-        # the item the speaker last reported while it named Music Assistant as its source
+        # the item the speaker last reported while it played out of a session of ours
         self._own_item_id: str | None = None
         # the members the running AirPlay group restore still has to bring back
         self._airplay_rejoin_members: set[str] = set()
@@ -1776,7 +1776,7 @@ class SonosPlayer(PlayerProtocol):
         foreign_session = active_service == MusicService.MUSIC_ASSISTANT and not (
             group_parent or self
         )._plays_own_session(active_group)
-        if active_service == MusicService.MUSIC_ASSISTANT:
+        if active_service == MusicService.MUSIC_ASSISTANT and not foreign_session:
             self._own_item_id = active_group.playback_item_id
         playing = self._attr_playback_state == PlaybackState.PLAYING
         if container_type != ContainerType.AIRPLAY:

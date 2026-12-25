@@ -122,6 +122,9 @@ async def test_a_queue_that_was_taken_over_is_no_longer_active() -> None:
     was_active = _update(mass, speaker).active
 
     _evicted(speaker)
+    # the speaker reports the new item and the end of our queue in two separate messages
+    _report_item(group, container=_cloud_queue_container(queue_id))
+    _update(mass, speaker)
     _report_item(group)
     queue = _update(mass, speaker)
 
