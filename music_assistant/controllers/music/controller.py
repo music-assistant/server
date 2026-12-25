@@ -126,6 +126,7 @@ from music_assistant.controllers.music.helpers import (
     sibling_instance_mappings,
     sort_search_result,
 )
+from music_assistant.controllers.music.library_search import number_variants
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import (
     Listing,
@@ -3818,6 +3819,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             matches, only names that come close to the query.
         """
         result = SearchResults()
+        # a name is as close to the query in the other notation of its numbers
+        queries = (search_query, *number_variants(search_query))
         for field in (
             "artists",
             "albums",
@@ -3833,7 +3836,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             library_leads = True
             if field in approximate_fields:
                 library_match, *provider_matches = (
-                    any(self._is_near_exact_match(item, search_query) for item in items)
+                    any(
+                        self._is_near_exact_match(item, query)
+                        for item in items
+                        for query in queries
+                    )
                     for items in items_per_provider
                 )
                 library_leads = library_match or not any(provider_matches)

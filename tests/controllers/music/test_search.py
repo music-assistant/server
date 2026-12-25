@@ -936,6 +936,48 @@ async def test_search_closer_provider_match_goes_before_approximate_library_matc
     assert [track.item_id for track in result.tracks] == expected[:limit]
 
 
+@pytest.mark.parametrize(
+    ("library_artist", "provider_artist", "expected"),
+    [
+        # only the provider has the asked name, with the number in digits
+        ("Blink-182 Tribute Band", "blink-182", ["artist1", "lib1"]),
+        # both have it: the library in digits, the provider close to the words as typed
+        ("blink-182", "Blink One Eighty-Two", ["lib1", "artist1"]),
+    ],
+)
+async def test_search_weighs_a_match_in_both_notations_of_a_number(
+    library_artist: str, provider_artist: str, expected: list[str]
+) -> None:
+    """A name that writes the numbers of the query the other way is as close a match."""
+    prov = _make_search_provider("prov_a")
+    provider_mapping = ProviderMapping(
+        item_id="artist1", provider_domain="prov_a", provider_instance="prov_a"
+    )
+    prov.search.return_value = SearchResults(
+        artists=[
+            Artist(
+                item_id="artist1",
+                provider="prov_a",
+                name=provider_artist,
+                provider_mappings={provider_mapping},
+            )
+        ]
+    )
+    controller = _make_controller([prov])
+    approximate = SearchResults(artists=[_make_library_artist(library_artist, "prov_b")])
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda *_args, tolerant=False, **_kwargs: (
+            approximate if tolerant else SearchResults()
+        )
+    )
+
+    result = await controller.search(
+        "Blink one eighty two", media_types=[MediaType.ARTIST], limit=5
+    )
+
+    assert [artist.item_id for artist in result.artists] == expected
+
+
 async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> None:
     """An explicit providers selection always searches those providers."""
     prov = _make_search_provider("prov_a")

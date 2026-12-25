@@ -12,7 +12,7 @@ from rapidfuzz import fuzz
 from music_assistant.controllers.music.helpers import MIN_FTS_TERM_LENGTH
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable
 
 # how many names (those sharing the most distinctive trigrams first) are scored per search
 FUZZY_CANDIDATE_LIMIT: Final[int] = 500
@@ -49,6 +49,8 @@ _SPOKEN_NUMBER: Final[re.Pattern[str]] = re.compile(
     rf"(?:(?:{_AFTER_HUNDRED_OR_THOUSAND}\s+(?ai:and))?(?:\s+|-){_ANY_NUMBER_WORD})*"
 )
 _SMALL_DIGITS: Final[re.Pattern[str]] = re.compile(r"\b(?:[1-9][0-9]|[0-9])\b")
+_DIGITS: Final[re.Pattern[str]] = re.compile(r"[0-9]+")
+_NON_ASCII: Final[re.Pattern[str]] = re.compile(r"[^\x00-\x7f]+")
 
 
 def number_variants(search_query: str) -> list[str]:
@@ -78,21 +80,18 @@ def number_variants(search_query: str) -> list[str]:
     return list(variants.values())[1:]
 
 
-def holds_longer_number_only(search_query: str, names: Iterable[str]) -> bool:
+def numbers_match(search_query: str, names: Iterable[str]) -> bool:
     """
-    Return whether the names hold a query only where one of its numbers runs on.
+    Return whether the names hold the numbers of a query, in digits or in words.
 
-    A query that starts or ends with a number is a part of a name with a longer number too
-    ("the 1" of "The 1975"), which is another name.
+    Names with other numbers only are something else: "the one" is not "The 1975", "part 4"
+    is not "Part Fourteen" and "symphony no. 5" is not "Symphony No. 9". Names without any
+    number match.
 
-    :param search_query: The search query, as one name or as "artist - title".
-    :param names: The names the query was found in.
+    :param search_query: The search query, or its artist or title part.
+    :param names: The names to look in, as they are written.
     """
-    normalized_names = [create_safe_string(name, True, True) for name in names]
-    return any(
-        _term_in_longer_number_only(create_safe_string(part, True, True), normalized_names)
-        for part in search_query.split(" - ", 1)
-    )
+    return _numbers_match(names, _numbers(search_query))
 
 
 def fuzzy_search_terms(search_query: str) -> list[str]:
@@ -124,22 +123,22 @@ def trigram_match_expression(search_terms: Iterable[str]) -> str | None:
     return " OR ".join(f'"{trigram}"' for trigram in islice(trigrams, FUZZY_TRIGRAM_LIMIT)) or None
 
 
-def rank_fuzzy_matches(
-    search_terms: Sequence[str], candidates: Iterable[tuple[int, str]]
-) -> list[int]:
+def rank_fuzzy_matches(search_query: str, candidates: Iterable[tuple[int, str, str]]) -> list[int]:
     """
-    Return the ids of the candidates whose name, or a part of it, is close to a search term.
+    Return the ids of the candidates whose name, or a part of it, is close to a search query.
 
-    :param search_terms: The normalized search terms, a candidate has to match any of them.
-    :param candidates: The item id and normalized name of each candidate.
+    :param search_query: The search query, or its artist or title part.
+    :param candidates: The item id, normalized name and name of each candidate.
     :return: The matching ids, best match first.
     """
+    search_terms = fuzzy_search_terms(search_query)
+    numbers = _numbers(search_query)
     ranking: dict[int, float] = {}
-    for item_id, name in candidates:
+    for item_id, normalized_name, name in candidates:
         score, whole_name_score = max(
-            (_similarity(term, name) for term in search_terms), default=(0.0, 0.0)
+            (_similarity(term, normalized_name) for term in search_terms), default=(0.0, 0.0)
         )
-        if score >= FUZZY_SCORE_CUTOFF:
+        if score >= FUZZY_SCORE_CUTOFF and _numbers_match((name,), numbers):
             # a name that is close as a whole goes before one that holds a close part
             ranking[item_id] = score + whole_name_score
     return sorted(ranking, key=lambda item_id: ranking[item_id], reverse=True)
@@ -148,9 +147,6 @@ def rank_fuzzy_matches(
 def _similarity(term: str, name: str) -> tuple[float, float]:
     """Return how well a term matches (a part of) a name, and how well the whole name."""
     whole_name = fuzz.ratio(term, name)
-    if _term_in_longer_number_only(term, (name,)):
-        # another number is another name, however alike the two are ("sum41" and "sum412")
-        return (0.0, whole_name)
     if len(term) < MIN_FUZZY_TERM_LENGTH:
         return (100.0 if term in name else 0.0, whole_name)
     if len(name) < len(term):
@@ -163,20 +159,28 @@ def _similarity(term: str, name: str) -> tuple[float, float]:
     return (max(whole_name, fuzz.partial_ratio(term, f"{padding}{name}{padding}")), whole_name)
 
 
-def _term_in_longer_number_only(term: str, names: Iterable[str]) -> bool:
-    """Return whether the normalized names hold a term only where a number at its edge runs on."""
-    starts_with_digit, ends_with_digit = term[:1].isdigit(), term[-1:].isdigit()
-    if not (starts_with_digit or ends_with_digit):
-        return False
-    holders = [name for name in names if term in name]
-    if not holders:
-        return False
-    whole_number = re.compile(
-        ("(?<![0-9])" if starts_with_digit else "")
-        + re.escape(term)
-        + ("(?![0-9])" if ends_with_digit else "")
+def _numbers(text: str) -> tuple[set[str], set[str]]:
+    """Return the numbers of a text as digits: the way it keeps them apart, and read as one."""
+    # a number word counts the way the search name spells it ("ØNE" as "one")
+    ascii_text = _NON_ASCII.sub(lambda letters: create_safe_string(letters[0], False) or " ", text)
+    with_digits = create_safe_string(_SPOKEN_NUMBER.sub(_spoken_to_digits, ascii_text), True, False)
+    return (
+        set(_DIGITS.findall(with_digits)),
+        # numbers that only a space or a sign keeps apart ("1, 2 step", "zero 7")
+        set(_DIGITS.findall(with_digits.replace(" ", ""))),
     )
-    return not any(whole_number.search(name) for name in holders)
+
+
+def _numbers_match(names: Iterable[str], numbers: tuple[set[str], set[str]]) -> bool:
+    """Return whether the names hold the numbers of a query, kept apart or read as one."""
+    apart, as_one = numbers
+    if not apart:
+        return True
+    in_names: set[str] = set()
+    for name in names:
+        in_names.update(*_numbers(name))
+    # another number makes another name; names without a number stay a match
+    return not in_names or apart <= in_names or as_one <= in_names
 
 
 def _spoken_to_digits(spoken_number: re.Match[str]) -> str:
