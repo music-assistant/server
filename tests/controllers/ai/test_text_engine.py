@@ -13,6 +13,8 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
 )
 
+from music_assistant.helpers.throttle_retry import MAX_RETRY_AFTER
+
 from .common import Clock, create_text_plugin, set_up_controller
 
 if TYPE_CHECKING:
@@ -112,10 +114,10 @@ async def test_a_timeout_of_the_engine_itself_is_an_error(mass_minimal: MusicAss
 async def test_back_off_as_long_as_the_engine_asks(
     mass_minimal: MusicAssistant, clock: Clock
 ) -> None:
-    """An engine that asks for a wait of more than a minute gets it, a shorter one is a minute."""
+    """An engine gets the wait it asks for, but at least a minute and at most a day."""
     plugin = create_text_plugin("alpha")
     controller = await set_up_controller(mass_minimal, plugin)
-    for asked, wait in ((120, 120), (5, 60)):
+    for asked, wait in ((120, 120), (5, 60), (MAX_RETRY_AFTER + 100, MAX_RETRY_AFTER)):
         plugin.ai_query.reset_mock()
         plugin.ai_query.side_effect = RateLimited("slow down", backoff_time=asked)
         with pytest.raises(ResourceTemporarilyUnavailable) as exc_info:

@@ -18,7 +18,7 @@ An engine comes from a plugin, such as the Home Assistant plugin with an AI task
 
 - **A deadline**, set by the caller. The call is cancelled when it passes.
 - **A ceiling** of 10 calls in any minute for the whole server, so a loop or a busy household can not run up a bill.
-- **A back off**: an engine that raised an error is not called for 60 seconds, or for longer when it asked for a longer wait. A dropped connection to the engine counts as an error. A passed deadline does not start it, as a slow reply says nothing about the next one.
+- **A back off**: an engine that raised an error is not called for 60 seconds, or for longer, up to a day, when it asked for a longer wait. A dropped connection to the engine counts as an error. A passed deadline does not start it, as a slow reply says nothing about the next one.
 - **No content in logs or errors.** A prompt can hold what a user typed, and the error text of an engine can quote its reply. Only the uid of the engine and the class name of the error are logged, and the error a caller gets carries no text of the engine.
 
 A call that the ceiling or the back off refuses fails at once with a "busy" error; it does not wait for its turn. Only callers that go through the door count for the ceiling.

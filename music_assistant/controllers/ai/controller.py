@@ -20,6 +20,7 @@ from music_assistant.helpers.plugin_engines import (
     list_engine_usage,
     list_engines,
 )
+from music_assistant.helpers.throttle_retry import MAX_RETRY_AFTER
 from music_assistant.models.core_controller import CoreController
 
 from .helpers import (
@@ -143,7 +144,7 @@ class AIController(CoreController):
                 ) from None
             backoff = TEXT_ENGINE_BACKOFF
             if isinstance(err, ResourceTemporarilyUnavailable):
-                backoff = max(backoff, err.backoff_time)
+                backoff = max(backoff, min(err.backoff_time, MAX_RETRY_AFTER))
             self._text_engine_backoff[engine.uid] = time.monotonic() + backoff
             self.logger.warning("The AI engine %s failed: %s", engine.uid, type(err).__name__)
             raise text_engine_failed_error() from None
