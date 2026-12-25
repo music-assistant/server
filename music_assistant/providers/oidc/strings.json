@@ -53,6 +53,9 @@
     "client": {
       "title": "Connect Music Assistant",
       "description": "Register Music Assistant as an application (client) at your identity provider, with these redirect URIs:\n\n{0}\n\nThen enter the client ID and client secret you get for it."
+    },
+    "abort": {
+      "sign_in_not_supported": "Music Assistant can not link its users to an OpenID Connect provider yet, so nobody could sign in with it."
     }
   },
   "errors": {

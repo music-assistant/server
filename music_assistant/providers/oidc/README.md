@@ -14,7 +14,8 @@ identity provider with one client registration.
 | `music_assistant/helpers/oidc.py` | The protocol: discovery, signing keys, code exchange, ID token checks |
 
 The provider verifies who signs in. No user can be linked to an OpenID Connect identity yet, so its
-`resolve_user` refuses every sign-in after that.
+`resolve_user` refuses every sign-in after that. Until then only a server in development mode can
+set up the provider; any other one ends the setup flow with `sign_in_not_supported`.
 
 ## A sign-in
 

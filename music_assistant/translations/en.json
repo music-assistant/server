@@ -2267,6 +2267,7 @@
   "provider.oidc.errors.issuer_no_signing_algorithm": "The identity provider signs with an algorithm Music Assistant does not accept. Choose a signing key (RS256 or ES256) for this application at the provider.",
   "provider.oidc.errors.issuer_unreachable": "The identity provider could not be reached. Check the address, and that Music Assistant trusts its certificate.",
   "provider.oidc.manifest.description": "Sign in to Music Assistant with an OpenID Connect identity provider, such as authentik, Authelia, Keycloak, Pocket ID or Google.",
+  "provider.oidc.setup_flow.abort.sign_in_not_supported": "Music Assistant can not link its users to an OpenID Connect provider yet, so nobody could sign in with it.",
   "provider.oidc.setup_flow.check_issuer.title": "Checking your identity provider",
   "provider.oidc.setup_flow.client.description": "Register Music Assistant as an application (client) at your identity provider, with these redirect URIs:\n\n{0}\n\nThen enter the client ID and client secret you get for it.",
   "provider.oidc.setup_flow.client.title": "Connect Music Assistant",

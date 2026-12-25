@@ -17,7 +17,7 @@ from music_assistant.helpers.oidc import (
     select_client_auth_method,
 )
 from music_assistant.helpers.util import is_public_url
-from music_assistant.models.setup_flow import SetupFlowError
+from music_assistant.models.setup_flow import AbortFlow, SetupFlowError
 
 from .constants import (
     CONF_CLIENT_AUTH_METHOD,
@@ -46,6 +46,9 @@ async def run_setup(session: SetupSession) -> None:
     """Run the setup flow: pick the identity provider, find it and enter the client."""
     setup_data: dict[str, ConfigValueType] = dict(session.context.setup_data)
     is_new = session.context.kind == "setup"
+    # every sign-in is still refused, because no user can be linked to an identity yet
+    if is_new and not session.mass.dev_mode:
+        raise AbortFlow("sign_in_not_supported")
     if is_new:
         setup_data[CONF_PRESET] = await _ask_preset(session)
     preset = PRESETS.get(str(setup_data.get(CONF_PRESET)), PRESETS[GENERIC_PRESET])

@@ -14,7 +14,12 @@ from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import FlowStepType
 
-from music_assistant.models.setup_flow import SetupFlowContext, SetupFlowError, SetupSession
+from music_assistant.models.setup_flow import (
+    AbortFlow,
+    SetupFlowContext,
+    SetupFlowError,
+    SetupSession,
+)
 from music_assistant.providers.oidc.setup_flow import run_setup
 from tests.helpers.test_oidc import CLIENT_ID, CLIENT_SECRET
 
@@ -134,6 +139,7 @@ async def test_set_up_and_sign_in(mass: MusicAssistant, idp: IdentityProvider) -
                 step = await mass.config.get_setup_flow(step.flow_id)
         return step
 
+    mass.dev_mode = True
     step = await mass.config.setup_provider("oidc")
     step = await _submit(step, preset="authelia")
     # the certificate of the identity provider is not one the server trusts
@@ -165,6 +171,18 @@ async def test_set_up_and_sign_in(mass: MusicAssistant, idp: IdentityProvider) -
         response = await mass.webserver._handle_auth_callback(request)
     assert response.status == 200
     assert resolve.call_args.args[0].subject == "subject-1"
+
+
+async def test_only_a_development_server_sets_it_up(start: StartFlow, flow_mass: MagicMock) -> None:
+    """Nobody can sign in with the provider yet, so an ordinary server refuses to set it up."""
+    flow_mass.dev_mode = False
+    flow = start()
+
+    with pytest.raises(AbortFlow, match="sign_in_not_supported"):
+        async with asyncio.timeout(5):
+            await flow.task
+
+    flow.finish.assert_not_awaited()
 
 
 async def test_new_instance(start: StartFlow, idp: IdentityProvider) -> None:
