@@ -60,9 +60,10 @@ account by starting it with the purpose `link`, which only the remote app offers
 An entry of `role_mapping` is `group=role`. The role is the name of a role (`Administrator`,
 `User`, or a custom role; case does not matter) or its id; the part after the last `=` is the
 role, so a group name may hold one. The roles `guest` and `service` can not be given. The options
-refuse a mapping with another form or an unknown role. A role that is deleted afterwards stays in
-the mapping: a member of its group then gets no user (`login_role_unavailable`, with the role in the
-log) instead of the default role. A stored mapping that can not be read turns creating users off.
+refuse a new entry with another form or an unknown role. An entry that is stored stays, also when
+its role is renamed or deleted and other options are changed: a member of its group then gets no
+user (`login_role_unavailable`, with the role in the log) instead of the default role. A stored
+mapping that can not be read turns creating users off.
 
 ## Setup
 

@@ -30,12 +30,17 @@ class RoleMappingError(ValueError):
 
 
 def get_provisioning_entries(
-    roles: Sequence[Role], *, validate_role_mapping: bool = True
+    roles: Sequence[Role],
+    *,
+    stored_mapping: Sequence[ConfigValueType] = (),
+    validate_role_mapping: bool = True,
 ) -> list[ConfigEntry]:
     """
     Return the entries that ask whether to create users, and with which role.
 
     :param roles: The roles a new user can get.
+    :param stored_mapping: The entries of the role mapping that are stored, which stay valid
+        when their role is renamed or deleted.
     :param validate_role_mapping: Whether the entry of the role mapping refuses a mapping
         that can not be used; a caller that tells what is wrong with it turns this off.
     """
@@ -57,7 +62,7 @@ def get_provisioning_entries(
             required=False,
             depends_on=CONF_CREATE_USERS,
             validate=(
-                (lambda value: _is_valid_role_mapping(value, roles))
+                (lambda value: _is_valid_role_mapping(value, roles, stored_mapping))
                 if validate_role_mapping
                 else None
             ),
@@ -144,13 +149,18 @@ def _get_role_id(role: str, roles: Sequence[Role]) -> str | None:
     )
 
 
-def _is_valid_role_mapping(value: ConfigValueType, roles: Sequence[Role]) -> bool:
+def _is_valid_role_mapping(
+    value: ConfigValueType, roles: Sequence[Role], stored_mapping: Sequence[ConfigValueType]
+) -> bool:
     """
     Return whether a role mapping can be stored.
 
     :param value: The entries of the role mapping option.
     :param roles: The roles a new user can get.
+    :param stored_mapping: The entries that are stored already, which are not checked again.
     """
+    if isinstance(value, list):
+        value = [str(entry) for entry in value if entry not in stored_mapping]
     try:
         check_role_mapping(value or [], roles)
     except RoleMappingError:

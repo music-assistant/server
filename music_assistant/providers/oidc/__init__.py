@@ -84,8 +84,11 @@ class OIDCAuthProvider(AuthProvider):
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the options: what to ask the identity provider for and whom to sign in."""
         roles = self.mass.webserver.auth.get_provisioning_roles()
+        stored_mapping = self.get_config_value(CONF_ROLE_MAPPING)
         return (
-            *get_provisioning_entries(roles),
+            *get_provisioning_entries(
+                roles, stored_mapping=stored_mapping if isinstance(stored_mapping, list) else ()
+            ),
             ConfigEntry(
                 key=CONF_SCOPES,
                 type=ConfigEntryType.STRING,

@@ -240,6 +240,39 @@ async def test_a_set_up_that_creates_users_signs_in_a_new_identity(
     assert [existing.user_id for existing in await auth.list_users()] == [user.user_id]
 
 
+async def test_a_role_that_is_deleted_keeps_its_entry_when_other_options_are_saved(
+    mass: MusicAssistant, idp: IdentityProvider
+) -> None:
+    """The members of a group whose role is gone get no user, also after a change of the options."""
+    auth = mass.webserver.auth
+    role = await auth.create_role("Kids", [])
+    role_mapping = ["family=Administrator", "kids=Kids"]
+    step = await _go_to_the_test(mass, idp, create_users=True, role_mapping=role_mapping)
+    step = await _submit(mass, step, test_sign_in=False)
+    assert step.result is not None
+    instance_id = step.result["instance_id"]
+    await auth.delete_role(role.role_id)
+
+    config = await mass.config.save_provider_config(
+        "oidc", {"display_name_claim": "nickname"}, instance_id
+    )
+
+    assert config.get_value("role_mapping") == role_mapping
+    assert mass.config.get(f"providers/{instance_id}")["values"] == {
+        "create_users": True,
+        "default_role": "user",
+        "display_name_claim": "nickname",
+        "role_mapping": role_mapping,
+    }
+    idp.userinfo_overrides = {"groups": ["kids"]}
+    started = await auth.get_authorization_url(instance_id)
+    assert started is not None
+    response = await _return_from_idp(mass, idp, started[0])
+    assert response.status == 400
+    assert "No account could be created" in (response.text or "")
+    assert await auth.list_users() == []
+
+
 @pytest.mark.parametrize(
     ("failure", "error", "translation_key"),
     [
