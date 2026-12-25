@@ -179,6 +179,8 @@ Manages individual WebSocket connections:
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
   Each has a purpose: `login`, `link` or `test`
+- One-time codes of verified sign-ins (`AuthorizationCodeStore`): 60 seconds each, single use, at
+  most 100 at once, stored hashed
 - What an auth provider returns: the verified identity (`ExternalIdentity`) or the reason the
   sign-in fails (`LoginFlowError`)
 - What a sign-in test needs of an identity provider (`SignInAuthorizer`) and gives to the setup
@@ -254,7 +256,8 @@ Manages individual WebSocket connections:
    identity at an identity provider, and for an administrator when the HA user is not one or its
    role can not be read. A refused link fails the sign-in and creates no second account. An HA
    user with the reserved system username gets no account
-6. **Token Generation**: A short-lived MA token is created and the callback answers with
+6. **Token Generation**: For a client that sent no `code_challenge` (one that did gets a one-time
+   code after step 3, see below), a short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
 7. **Client Handling**: The page asks for consent first when `return_url` is valid but not
@@ -265,6 +268,30 @@ Manages individual WebSocket connections:
    its opener (an `oauth_success` message) and closes; otherwise the page navigates to
    `return_url` (`/` when none or an invalid one was given), where the client reads the token
    from the `code` parameter
+
+### Login Flow (redirect sign-in with a one-time code)
+
+A client on a direct connection that sends a PKCE challenge gets a one-time code at its return URL
+and trades it for its token. This works for every auth provider.
+
+1. **Start**: The client calls `auth/authorization_url` with a `return_url`, a `code_challenge` and
+   `code_challenge_method: "S256"`, and keeps the `state` of the answer with its code verifier. The
+   return URL is required, as that is where the code goes
+2. **Callback**: `/auth/callback` lets the provider verify who signed in and keeps that identity
+   with the sign-in under a one-time code (`AuthorizationCodeStore`). No user is looked up, created
+   or linked and no token is made. The browser goes to the `return_url` with `code` and `state`
+   added to its query: with a redirect when that URL is trusted, else from a page that names its
+   origin and asks first
+3. **Failure**: When the identity provider returns an error or the sign-in can not be verified, a
+   trusted `return_url` gets `error` (a translation key), `error_description` (the reason in
+   English) and `state` instead. For any other the callback answers with its error page
+4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)`. Any attempt that
+   is not throttled uses the code up. An unknown or expired code, another state and a wrong
+   verifier all fail with `sign_in_expired`. The provider then resolves the user of the identity,
+   so an account is found, linked or created only for the client that started the sign-in. The
+   answer and the throttling are those of the remote app below
+
+A client that sends no challenge gets the token as described above.
 
 ### Login Flow (Home Assistant OAuth, remote app)
 
@@ -342,10 +369,10 @@ carries to the callback:
 - `login` (default) signs the user in
 - `link` adds the identity to a user that is signed in already. That user starts it with
   `auth/authorization_url(..., purpose="link")` on its authenticated connection; a guest or service
-  account can not. It needs a `code_challenge`, so it only works in the remote app:
-  `auth/exchange` completes the link, only on a connection of the user who started it, and answers
-  with `{"success": true}` instead of a token. The callback of the server refuses a sign-in to
-  link. An identity that another user holds is refused (`login_identity_linked_elsewhere`)
+  account can not. It needs a `code_challenge`: `auth/exchange` completes the link, only on a
+  connection of the user who started it, and answers with `{"success": true}` instead of a token.
+  The callback of the server links nothing itself. An identity that another user holds is refused
+  (`login_identity_linked_elsewhere`)
 - `test` is started by a setup flow (`AuthenticationManager.start_sign_in_test`), before its
   provider exists. The callback hands the verified identity to the flow that waits for it, or the
   reason the sign-in failed; nobody is signed in and nothing is stored. The flow ends the test
@@ -731,7 +758,7 @@ An enabled auth provider loads before the server state is `RUNNING`, in safe mod
 depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has
 loaded, ahead of its other dependents, and unloads with it. An auth provider that fails to load
 does not stop the start. Every load and unload sends `AUTH_SIGNIN_METHODS_UPDATED`, and an unload
-drops the pending sign-ins of that provider.
+drops the pending sign-ins and the one-time codes of that provider.
 
 The built-in username/password sign-in is a `LoginProvider` in
 [helpers/auth_providers.py](helpers/auth_providers.py), registered in

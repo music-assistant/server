@@ -64,9 +64,11 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AUTH_CODE_RE,
     PKCE_CHALLENGE_RE,
+    AuthorizationCodeStore,
     AuthTransport,
     ExternalIdentity,
     LoginFlowError,
+    LoginPurpose,
     PendingLogin,
     PendingLoginStore,
     RedirectTarget,
@@ -170,6 +172,7 @@ class AuthenticationManager:
         # Stops concurrent exchanges from passing the rate limit check before failures land
         self._join_code_exchange_lock = asyncio.Lock()
         self.pending_logins = PendingLoginStore()
+        self.authorization_codes = AuthorizationCodeStore()
         self.identities = IdentityManager(self)
         # The sign-ins that setup flows wait for, by state
         self._sign_in_tests: dict[
@@ -1143,6 +1146,7 @@ class AuthenticationManager:
         if not loaded:
             # a sign-in started with a provider that is gone can no longer complete
             self.pending_logins.drop_provider(instance_id)
+            self.authorization_codes.drop_provider(instance_id)
         # carries no data: websocket clients only receive events once authenticated, and
         # the methods are fetched by the login page itself
         self.mass.signal_event(EventType.AUTH_SIGNIN_METHODS_UPDATED)
@@ -1246,9 +1250,14 @@ class AuthenticationManager:
         the user should visit in their browser to authorize the application.
 
         :param provider_id: The provider ID (e.g., "hass").
-        :param return_url: URL to redirect to after OAuth completes.
+        :param return_url: URL to redirect to after OAuth completes, with the result in its
+            query. With a code_challenge that is a one-time code (code) and the state of the
+            sign-in (state), to complete it with auth/exchange within 60 seconds, or the
+            reason it failed (error, a translation key, and error_description) and the state.
+            Without one, code is the access token.
         :param code_challenge: PKCE code challenge (unpadded base64url SHA-256) of the
-            client's code verifier, which auth/exchange checks; only with redirect_target "app".
+            client's code verifier, which auth/exchange checks. Requires a return_url, unless
+            redirect_target is "app".
         :param code_challenge_method: Method of code_challenge, only "S256" is supported.
         :param redirect_target: Where the browser returns to: "server" (default), or "app"
             for the remote app, which is only allowed over Remote Access, requires a
@@ -1286,10 +1295,10 @@ class AuthenticationManager:
                 "authorization_url": None,
                 "error": "purpose link requires the connection of a user who can link a sign-in",
             }
-        if code_challenge and redirect_target != "app":
+        if code_challenge and redirect_target == "server" and not return_url:
             return {
                 "authorization_url": None,
-                "error": "code_challenge is only supported with redirect_target app",
+                "error": "code_challenge requires a return_url with redirect_target server",
             }
 
         client = self._get_calling_client()
@@ -1440,19 +1449,24 @@ class AuthenticationManager:
         if not test.identity.done():
             test.identity.cancel()
 
-    def refuse_sign_in(self, state: str) -> None:
+    def refuse_sign_in(self, state: str) -> AuthResult:
         """
-        Drop the sign-in an identity provider returned an error for.
+        Drop the sign-in an identity provider returned an error for and return the failure.
 
         :param state: The state the browser returned with.
         """
-        self.pending_logins.pop(state)
+        reason = LoginFlowError("idp_refused", "The identity provider refused the sign-in")
+        pending = self.pending_logins.pop(state)
         if test := self._sign_in_tests.pop(state, None):
             _, identity = test
             if not identity.done():
-                identity.set_exception(
-                    LoginFlowError("idp_refused", "The identity provider refused the sign-in")
-                )
+                identity.set_exception(reason)
+        return AuthResult(
+            success=False,
+            error=str(reason),
+            translation_key=reason.translation_key,
+            return_url=pending.return_url if pending and pending.uses_one_time_code else None,
+        )
 
     async def handle_oauth_callback(
         self, code: str, state: str, issuer: str | None = None
@@ -1460,14 +1474,22 @@ class AuthenticationManager:
         """
         Handle OAuth callback, with the provider the sign-in was started with.
 
+        A sign-in its client started with a code challenge signs nobody in here: the result
+        has the one-time code that the client completes it with (auth/exchange).
+
         :param code: OAuth authorization code.
         :param state: OAuth state parameter.
         :param issuer: The issuer the identity provider names itself with (RFC 9207), if any.
         """
         pending = self.pending_logins.pop(state)
-        # a sign-in that returns to the app is completed by the app itself (auth/exchange), as
-        # is one to link: nothing here tells whether the browser is that of the user to link to
-        if not pending or pending.redirect_target != "server" or pending.purpose == "link":
+        # a sign-in that returns to the app is completed by the app itself (auth/exchange), and
+        # one to link needs a one-time code: nothing here tells whether the browser is that of
+        # the user to link to
+        if (
+            not pending
+            or pending.redirect_target != "server"
+            or (pending.purpose == "link" and not pending.uses_one_time_code)
+        ):
             return AuthResult(success=False, error="Invalid or expired state parameter")
         params = {"code": code}
         if issuer is not None:
@@ -1479,6 +1501,8 @@ class AuthenticationManager:
             return AuthResult(success=False, error="Invalid provider")
         if not AUTH_CODE_RE.fullmatch(code):
             return AuthResult(success=False, error="Invalid authorization code")
+        if pending.uses_one_time_code:
+            return await self._issue_authorization_code(provider, pending, params)
         try:
             user = await self._complete_redirect_sign_in(provider, pending, params)
         except AuthenticationFailed as err:
@@ -1495,13 +1519,14 @@ class AuthenticationManager:
         self, state: str, code: str, code_verifier: str, device_name: str | None = None
     ) -> dict[str, Any] | AuthFailure:
         """
-        Complete a sign-in that returned to the remote app, for an access token.
+        Complete a sign-in that was started with a code_challenge, for an access token.
 
+        The code works once: after a failed attempt the sign-in has to be started again.
         A sign-in that was started to link an identity is completed by the connection of the
         user who started it, and only answers with success.
 
         :param state: The state of the sign-in, as returned by auth/authorization_url.
-        :param code: The authorization code the browser returned with.
+        :param code: The code the browser returned with to the return_url or to the remote app.
         :param code_verifier: The PKCE code verifier of the code_challenge the sign-in was
             started with.
         :param device_name: Optional device name for the token (e.g., "iPhone 15").
@@ -1523,22 +1548,21 @@ class AuthenticationManager:
                 RateLimited.translation_key,
             )
 
-        pending = self.pending_logins.pop(state)
         try:
-            user = await self._complete_app_sign_in(pending, code, code_verifier)
+            user, purpose = await self._complete_exchange(state, code, code_verifier)
         except AuthenticationFailed as err:
             await self._auth_exchange_rate_limiter.record_failed_attempt(rate_limit_key)
             self.logger.warning("Sign-in exchange failed: %s", err)
             return AuthFailure(str(err), err.translation_key, err.translation_args)
         if key_is_exclusive:
             await self._auth_exchange_rate_limiter.clear_attempts(rate_limit_key)
-        if pending and pending.purpose == "link":
+        if purpose == "link":
             return {"success": True}
 
         token = await self.create_token(
             user, is_long_lived=False, name=device_name or f"WebSocket Session - {user.username}"
         )
-        self.logger.info("User '%s' signed in through the remote app", user.username)
+        self.logger.info("User '%s' completed a redirect sign-in", user.username)
         return {
             "success": True,
             "access_token": token,
@@ -2662,6 +2686,35 @@ class AuthenticationManager:
             ) from err
         return await provider.resolve_user(identity, pending)
 
+    async def _issue_authorization_code(
+        self, provider: AuthProvider, pending: PendingLogin, params: Mapping[str, str]
+    ) -> AuthResult:
+        """
+        Verify who a redirect sign-in is of and return a one-time code for its client.
+
+        :param provider: The auth provider the sign-in was started with.
+        :param pending: The sign-in the browser returned for.
+        :param params: The parameters the browser returned with.
+        """
+        try:
+            identity = await provider.complete_authorization(pending, params)
+            authorization_code = self.authorization_codes.issue(pending, identity)
+        except (LoginFlowError, RateLimited) as err:
+            return AuthResult(
+                success=False,
+                error=str(err),
+                translation_key=err.translation_key,
+                return_url=pending.return_url,
+                purpose=pending.purpose,
+            )
+        return AuthResult(
+            success=True,
+            authorization_code=authorization_code,
+            return_url=pending.return_url,
+            provider_id=provider.sign_in_method_id,
+            purpose=pending.purpose,
+        )
+
     async def _complete_sign_in_test(
         self, pending: PendingLogin, code: str, params: Mapping[str, str]
     ) -> AuthResult:
@@ -3207,27 +3260,33 @@ class AuthenticationManager:
         client_id = get_current_client_id()
         return next((c for c in self.webserver.clients if c.client_id == client_id), None)
 
-    async def _complete_app_sign_in(
-        self, pending: PendingLogin | None, code: str, code_verifier: str
-    ) -> User:
+    async def _complete_exchange(
+        self, state: str, code: str, code_verifier: str
+    ) -> tuple[User, LoginPurpose]:
         """
-        Complete a sign-in that returned to the remote app and return its user.
+        Complete the sign-in of an exchange and return its user and what it was for.
 
-        :param pending: The sign-in the exchange is for, None when unknown or expired.
-        :param code: The authorization code the browser returned with.
+        :param state: The state of the sign-in.
+        :param code: The code the browser returned with to the client.
         :param code_verifier: The client's PKCE code verifier.
         :raises AuthenticationFailed: If the sign-in can not be completed.
         """
-        if pending is None:
+        # the browser of a remote app returns with the code of the identity provider, so its
+        # sign-in is still pending; one that returned to the server has a one-time code
+        identity: ExternalIdentity | None = None
+        if pending := self.pending_logins.pop(state):
+            if not AUTH_CODE_RE.fullmatch(code):
+                raise AuthenticationFailed("Invalid authorization code")
+            if pending.redirect_target != "app" or not pending.client_code_challenge:
+                raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
+            if not verify_pkce(code_verifier, pending.client_code_challenge):
+                raise AuthenticationFailed("The code_verifier does not match the code_challenge")
+        elif verified := self.authorization_codes.redeem(code, state, code_verifier):
+            pending, identity = verified.pending, verified.identity
+        else:
             raise AuthenticationFailed(
                 "This sign-in is invalid or has expired", translation_key="sign_in_expired"
             )
-        if not AUTH_CODE_RE.fullmatch(code):
-            raise AuthenticationFailed("Invalid authorization code")
-        if pending.redirect_target != "app" or not pending.client_code_challenge:
-            raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
-        if not verify_pkce(code_verifier, pending.client_code_challenge):
-            raise AuthenticationFailed("The code_verifier does not match the code_challenge")
         current_user = get_current_user()
         if pending.purpose == "link" and (
             not current_user or current_user.user_id != pending.link_user_id
@@ -3236,7 +3295,11 @@ class AuthenticationManager:
         provider = self._get_auth_provider_by_instance_id(pending.provider_id)
         if not provider:
             raise AuthenticationFailed("The login provider of this sign-in is not available")
-        return await self._complete_redirect_sign_in(provider, pending, {"code": code})
+        if identity:
+            user = await provider.resolve_user(identity, pending)
+        else:
+            user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
+        return user, pending.purpose
 
 
 def _client_rate_limit_key() -> tuple[str, bool]:

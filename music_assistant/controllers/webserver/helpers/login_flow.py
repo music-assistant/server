@@ -68,6 +68,11 @@ class PendingLogin:
     return_url: str | None = None
     client_code_challenge: str | None = None  # S256 only
 
+    @property
+    def uses_one_time_code(self) -> bool:
+        """Return whether the callback of the server hands the client a one-time code."""
+        return self.redirect_target == "server" and self.client_code_challenge is not None
+
 
 @dataclass
 class ExternalIdentity:

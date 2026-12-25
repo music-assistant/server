@@ -2203,7 +2203,17 @@ async def test_get_auth_url_returns_to_the_app_over_remote_access(
             "live",
             {"code_challenge": CLIENT_CHALLENGE, "code_challenge_method": "S256"},
             True,
-            "only supported with redirect_target app",
+            "code_challenge requires a return_url",
+        ),
+        (
+            None,
+            {
+                "return_url": "javascript:alert(1)",
+                "code_challenge": CLIENT_CHALLENGE,
+                "code_challenge_method": "S256",
+            },
+            True,
+            "Invalid return_url",
         ),
     ],
     ids=[
@@ -2215,7 +2225,8 @@ async def test_get_auth_url_returns_to_the_app_over_remote_access(
         "plain_challenge",
         "challenge_without_method",
         "malformed_challenge",
-        "challenge_for_the_server",
+        "challenge_for_the_server_without_return_url",
+        "challenge_with_invalid_return_url",
     ],
 )
 async def test_get_auth_url_refuses_an_invalid_sign_in_request(
