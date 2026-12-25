@@ -183,7 +183,8 @@ async def _ask_client(
             errors=errors,
             last_step=True,
             translation_params=["\n".join(f"- `{uri}`" for uri in redirect_uris)],
-            copy_text="\n".join(redirect_uris),
+            # one text to copy can not hold several addresses
+            copy_text=redirect_uris[0] if len(redirect_uris) == 1 else None,
         )
         client_id = str(submitted[CONF_CLIENT_ID]).strip()
         client_secret = str(submitted.get(CONF_CLIENT_SECRET) or "").strip()

@@ -200,7 +200,10 @@ async def test_new_instance(start: StartFlow, idp: IdentityProvider) -> None:
     # pasted from the provider, whose issuer has a trailing slash
     step = await flow.submit(issuer=f" {idp.issuer}.well-known/openid-configuration")
     assert step.step_id == "client"
-    assert step.copy_text == f"{BASE_URL}/auth/callback\n{EXTERNAL_URL}/auth/callback"
+    assert step.translation_params == [
+        f"- `{BASE_URL}/auth/callback`\n- `{EXTERNAL_URL}/auth/callback`"
+    ]
+    assert step.copy_text is None
     step = await flow.submit(client_id=f" {CLIENT_ID} ", client_secret=CLIENT_SECRET)
 
     assert step.type is FlowStepType.FINISH
@@ -231,9 +234,22 @@ async def test_google_needs_an_https_external_url(start: StartFlow, flow_mass: M
         "music_assistant.providers.oidc.setup_flow.discover", AsyncMock(return_value=metadata)
     ):
         step = await flow.submit()
-    assert step.copy_text == (
-        f"{EXTERNAL_URL}/auth/callback\nhttps://app.music-assistant.io/auth/callback/"
-    )
+    assert step.translation_params == [
+        f"- `{EXTERNAL_URL}/auth/callback`\n- `https://app.music-assistant.io/auth/callback/`"
+    ]
+    assert step.copy_text is None
+
+
+async def test_a_single_redirect_uri_can_be_copied(
+    start: StartFlow, flow_mass: MagicMock, idp: IdentityProvider
+) -> None:
+    """A server with one address offers its redirect URI to copy."""
+    flow_mass.webserver.external_url = None
+    flow = start()
+    await flow.submit(preset="generic")
+    step = await flow.submit(issuer=idp.issuer)
+    assert step.translation_params == [f"- `{BASE_URL}/auth/callback`"]
+    assert step.copy_text == f"{BASE_URL}/auth/callback"
 
 
 @pytest.mark.parametrize(
