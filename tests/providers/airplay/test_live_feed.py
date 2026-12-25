@@ -496,15 +496,22 @@ async def test_a_member_that_ran_dry_gets_back_to_the_play_times() -> None:
 
 
 @pytest.mark.parametrize(
-    ("buffered", "lead_ms"),
-    [(False, AIRPLAY_LIVE_LEAD_MS), (True, AIRPLAY_LIVE_LEAD_BUFFERED_MS)],
+    ("buffered", "sync_offset_ms", "lead_ms"),
+    [
+        (False, 0, AIRPLAY_LIVE_LEAD_MS),
+        (True, 0, AIRPLAY_LIVE_LEAD_BUFFERED_MS),
+        (False, -500, AIRPLAY_LIVE_LEAD_MS + 500),
+        (True, -500, AIRPLAY_LIVE_LEAD_BUFFERED_MS + 500),
+        (False, 500, AIRPLAY_LIVE_LEAD_MS),
+    ],
 )
 async def test_silence_is_fed_as_far_ahead_as_the_members_need(
-    buffered: bool, lead_ms: int
+    buffered: bool, sync_offset_ms: int, lead_ms: int
 ) -> None:
     """A quiet source is kept going by the lead of the member that needs the most."""
     session, members, _sender = _make_group(0.0, 0.0)
     members[1].player.stream.buffered_route = buffered
+    members[1].player.sync_offset_ms = sync_offset_ms
 
     async with _playing(session, _then_quiet()):
         for _ in range(20):

@@ -111,8 +111,13 @@ class LiveFeed:
     @property
     def _lead(self) -> float:
         """Return how many seconds ahead of what is heard the members have to be fed."""
-        buffered = any(p.stream and p.stream.buffered_route for p in self._session.sync_clients)
-        return (AIRPLAY_LIVE_LEAD_BUFFERED_MS if buffered else AIRPLAY_LIVE_LEAD_MS) / 1000
+        leads_ms = [AIRPLAY_LIVE_LEAD_MS]
+        for player in self._session.sync_clients:
+            buffered = player.stream and player.stream.buffered_route
+            lead_ms = AIRPLAY_LIVE_LEAD_BUFFERED_MS if buffered else AIRPLAY_LIVE_LEAD_MS
+            # a player that is commanded to play earlier than the group needs its audio earlier
+            leads_ms.append(lead_ms - player.sync_offset_ms)
+        return max(leads_ms) / 1000
 
     async def _read(self, source: AsyncGenerator[bytes]) -> bytes | None:
         return await anext(source, None)

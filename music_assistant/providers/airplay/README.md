@@ -527,8 +527,8 @@ one stream without gaps of it:
   `START`, as each lost what it had already taken.
 - **Silence fills every gap.** While the source gives nothing, before its first audio too, the
   members are kept `AIRPLAY_LIVE_LEAD_MS` ahead with silence (`AIRPLAY_LIVE_LEAD_BUFFERED_MS`
-  when one streams buffered). So the timeline never runs dry, and a source that plays on after a
-  pause needs no new `START`.
+  when one streams buffered, and more when a sync adjustment has one play earlier). So the
+  timeline never runs dry, and a source that plays on after a pause needs no new `START`.
 - **Each part goes to its play time.** `LiveTimeline` (`helpers/live_timeline.py`) compares it
   with where the fed audio ends. Within 20 ms it follows on, and `DriftResampler` steers out
   the difference between the two clocks, by at most 0.05%. Further off, silence fills the gap
