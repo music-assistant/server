@@ -24,7 +24,12 @@ from music_assistant.helpers.plugin_engines import (
     get_default_engine,
 )
 
-from .helpers import CallLimit, no_text_engine_error, text_engine_busy_error
+from .helpers import (
+    CallLimit,
+    no_text_engine_error,
+    text_engine_busy_error,
+    text_engine_failed_error,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -42,6 +47,8 @@ SUGGESTION_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 MAX_SUGGESTIONS: Final[int] = 3
 MIN_QUERY_CHARS: Final[int] = 3
 MAX_QUERY_CHARS: Final[int] = 200
+# a link in a search text, which an ordinary search opens as an item
+LINK_MARK: Final[str] = "://"
 MAX_REPLY_CHARS: Final[int] = 4000
 MAX_NAME_CHARS: Final[int] = 200
 QUERY_TIMEOUT: Final[int] = 8
@@ -92,6 +99,8 @@ class AISearchInfo(TypedDict):
 
     # the engine name, prefixed with the name of the plugin it comes from
     engine_name: str
+    # the media types it can suggest
+    media_types: list[MediaType]
 
 
 class AISearchSuggestion(TypedDict):
@@ -130,7 +139,9 @@ class AISearch:
             return None
         if (engine := await get_default_engine(self._mass, EngineKind.TEXT)) is None:
             return None
-        return AISearchInfo(engine_name=engine_display_name(engine))
+        return AISearchInfo(
+            engine_name=engine_display_name(engine), media_types=list(SUGGESTION_MEDIA_TYPES)
+        )
 
     async def get_suggestions(
         self, search_query: str, media_types: Collection[MediaType] | None = None
@@ -211,17 +222,19 @@ def parse_suggestions(
     :param reply: The reply of the engine, which can hold anything.
     :param media_types: The media types a suggestion may have.
     :param search_query: The text the user typed; a suggestion to search for just that is left out.
-    :return: At most three suggestions, none when the reply is not in the form asked for.
+    :return: At most three suggestions, none when the engine knows nothing usable.
+    :raises ResourceTemporarilyUnavailable: When the reply is not in the form asked for.
     """
     if len(reply) > MAX_REPLY_CHARS:
-        return []
+        raise text_engine_failed_error()
     try:
         data = json_loads(strip_code_fence(reply))
     except JSON_DECODE_EXCEPTIONS:
-        return []
+        # the decode error holds the reply
+        raise text_engine_failed_error() from None
     candidates = data.get("candidates") if isinstance(data, dict) else None
     if not isinstance(candidates, list):
-        return []
+        raise text_engine_failed_error()
     suggestions: list[AISearchSuggestion] = []
     seen: set[tuple[MediaType, str, str]] = set()
     for candidate in candidates:
@@ -266,7 +279,7 @@ def _is_description(text: str) -> bool:
     """Return whether a stripped search text can describe music: some words and no link."""
     return (
         MIN_QUERY_CHARS <= len(text) <= MAX_QUERY_CHARS
-        and "://" not in text
+        and LINK_MARK not in text
         and any(char.isalpha() for char in text)
     )
 
@@ -302,14 +315,14 @@ def _parse_candidate(
 
 
 def _clean_name(value: Any) -> str | None:
-    """Return a name without control characters and extra spaces, None when it is not usable."""
+    """Return a name without control characters and extra spaces, None when it is unusable."""
     if not isinstance(value, str):
         return None
     printable = "".join(
         char for char in value if char.isspace() or unicodedata.category(char) != "Cc"
     )
     name = " ".join(printable.split())
-    return name if 0 < len(name) <= MAX_NAME_CHARS else None
+    return name if 0 < len(name) <= MAX_NAME_CHARS and LINK_MARK not in name else None
 
 
 def _normalize(text: str) -> str:

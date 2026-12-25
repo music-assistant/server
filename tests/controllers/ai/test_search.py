@@ -129,11 +129,16 @@ async def test_commands_take_and_return_plain_data(mass_minimal: MusicAssistant)
 
 
 async def test_info(mass_minimal: MusicAssistant) -> None:
-    """A member sees the engine that is asked, without the engine being called."""
+    """A member sees which engine is asked and for what, without the engine being called."""
     plugin = create_text_plugin("alpha")
     controller = await set_up_controller(mass_minimal, plugin)
 
-    assert await controller.get_search_info() == {"engine_name": "Plugin A | Alpha"}
+    info = await controller.get_search_info()
+
+    assert json.loads(json_dumps(info)) == {
+        "engine_name": "Plugin A | Alpha",
+        "media_types": ["track", "album", "artist", "radio", "podcast", "audiobook"],
+    }
     plugin.ai_query.assert_not_awaited()
 
 
@@ -217,9 +222,19 @@ async def test_shortest_and_longest_text(mass_minimal: MusicAssistant, search_qu
         _reply(QUEEN) + " " * 4000,
     ],
 )
-def test_unusable_reply(reply: str) -> None:
-    """A reply in another form than asked for gives no suggestions."""
-    assert parse_suggestions(reply, SUGGESTION_MEDIA_TYPES, "typed text") == []
+async def test_unusable_reply(mass_minimal: MusicAssistant, reply: str) -> None:
+    """A reply in another form than asked for is a failure, after which the user can ask again."""
+    plugin = create_text_plugin("alpha")
+    plugin.ai_query.return_value = reply
+    controller = await set_up_controller(mass_minimal, plugin)
+
+    with pytest.raises(ResourceTemporarilyUnavailable) as exc_info:
+        await controller.get_search_suggestions("queen mama song")
+    assert exc_info.value.translation_key == "text_engine_failed"
+    assert str(exc_info.value) == "The AI engine could not answer"
+
+    plugin.ai_query.return_value = _reply(QUEEN)
+    assert await controller.get_search_suggestions("queen mama song") == [QUEEN_SUGGESTION]
 
 
 def test_reply_in_a_code_fence() -> None:
@@ -251,6 +266,8 @@ def test_reply_of_the_maximum_length() -> None:
         {"media_type": "track", "artist": "Queen"},
         {**QUEEN, "artist": "a" * 201},
         {**QUEEN, "artist": ["Queen"]},
+        {**QUEEN, "name": "https://open.spotify.com/track/1"},
+        {**QUEEN, "artist": "Queen spotify://artist/1"},
     ],
 )
 def test_unusable_candidate(candidate: Any) -> None:
@@ -403,6 +420,11 @@ async def test_an_empty_answer_is_kept_and_an_error_is_not(
     for _ in range(2):
         assert await controller.get_search_suggestions("nothing known") == []
     plugin.ai_query.assert_awaited_once()
+    # an answer without a usable candidate is an empty one as well
+    plugin.ai_query.return_value = _reply({**QUEEN, "media_type": "playlist"})
+    for _ in range(2):
+        assert await controller.get_search_suggestions("nothing usable") == []
+    assert plugin.ai_query.await_count == 2
 
     plugin.ai_query.side_effect = ValueError
     with pytest.raises(ResourceTemporarilyUnavailable):
@@ -433,20 +455,25 @@ async def test_answers_are_kept_per_engine_and_media_types(mass_minimal: MusicAs
 async def test_the_oldest_answer_makes_room(
     mass_minimal: MusicAssistant, monkeypatch: pytest.MonkeyPatch, clock: Clock
 ) -> None:
-    """With too many answers the one that was stored first is forgotten."""
+    """With too many answers the one that was stored first is forgotten, also before its hour."""
     monkeypatch.setattr("music_assistant.controllers.ai.search.MAX_CACHE_ENTRIES", 2)
     plugin = create_text_plugin("alpha")
     controller = await set_up_controller(mass_minimal, plugin)
-    for search_query in ("first", "second"):
-        await controller.get_search_suggestions(search_query)
-    # an expired answer that is asked again is the newest one
-    clock.now += 3600
     await controller.get_search_suggestions("first")
-    await controller.get_search_suggestions("third")
-    assert plugin.ai_query.await_count == 4
+    clock.now += 1800
+    await controller.get_search_suggestions("second")
+    # asked again after its hour, the first answer is the newest one
+    clock.now += 1800
+    await controller.get_search_suggestions("first")
+    assert plugin.ai_query.await_count == 3
 
-    await controller.get_search_suggestions("first")
+    # both kept answers are fresh, and the second is the oldest
+    await controller.get_search_suggestions("third")
+    for search_query in ("first", "third"):
+        await controller.get_search_suggestions(search_query)
     assert plugin.ai_query.await_count == 4
+    await controller.get_search_suggestions("second")
+    assert plugin.ai_query.await_count == 5
 
 
 async def test_one_request_at_a_time_per_user(mass_minimal: MusicAssistant) -> None:
@@ -527,12 +554,18 @@ async def test_nothing_personal_is_logged(
     """The typed text and the reply stay out of the log, whether the engine answers or fails."""
     plugin = create_text_plugin("alpha")
     controller = await set_up_controller(mass_minimal, plugin)
-    for reply in (_reply({**QUEEN, "name": "SECRET-REPLY"}), "SECRET-REPLY is no JSON"):
-        plugin.ai_query.return_value = reply
-        await controller.get_search_suggestions(f"SECRET-TEXT {len(reply)}")
+    # not in the calls themselves, as the traceback of an error shows those lines
+    text = "SECRET-TEXT"
+    plugin.ai_query.return_value = _reply({**QUEEN, "name": "SECRET-REPLY"})
+    await controller.get_search_suggestions(f"{text} 1")
+    plugin.ai_query.return_value = "SECRET-REPLY is no JSON"
+    with pytest.raises(ResourceTemporarilyUnavailable) as exc_info:
+        await controller.get_search_suggestions(text)
+    # a caller may log the error with its traceback
+    controller.logger.error("Failed", exc_info=exc_info.value)
     plugin.ai_query.side_effect = ValueError("SECRET-REPLY")
     with pytest.raises(ResourceTemporarilyUnavailable):
-        await controller.get_search_suggestions("SECRET-TEXT")
+        await controller.get_search_suggestions(text)
 
     assert plugin.ai_query.await_count == 3
     assert "The AI engine plugin_a/alpha failed" in caplog.text

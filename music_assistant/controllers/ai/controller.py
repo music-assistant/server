@@ -22,7 +22,12 @@ from music_assistant.helpers.plugin_engines import (
 )
 from music_assistant.models.core_controller import CoreController
 
-from .helpers import CallLimit, no_text_engine_error, text_engine_busy_error
+from .helpers import (
+    CallLimit,
+    no_text_engine_error,
+    text_engine_busy_error,
+    text_engine_failed_error,
+)
 from .search import AISearch, AISearchInfo, AISearchSuggestion
 
 if TYPE_CHECKING:
@@ -32,7 +37,7 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 MAX_TEXT_ENGINE_CALLS_PER_MINUTE: Final[int] = 10
-# seconds without calls to an engine that failed
+# seconds without calls to an engine that failed, unless it asked for a longer wait
 TEXT_ENGINE_BACKOFF: Final[int] = 60
 
 
@@ -121,7 +126,13 @@ class AIController(CoreController):
         try:
             async with deadline:
                 return await engine.provider.ai_query(prompt, engine_id=engine.id)
-        except Exception as err:  # noqa: BLE001 - the engine is a plugin, it can fail in any way
+        # the engine is a plugin, it can fail in any way
+        except (Exception, asyncio.CancelledError) as err:
+            # an engine that loses its connection can cancel the reply it waits for, which is no
+            # cancellation of the caller
+            task = asyncio.current_task()
+            if isinstance(err, asyncio.CancelledError) and (task is None or task.cancelling()):
+                raise
             # the error of an engine can hold the prompt or the reply, so neither its text nor
             # the error itself (as the cause) may leave this method
             if deadline.expired():
@@ -130,10 +141,9 @@ class AIController(CoreController):
                     translation_key="text_engine_timeout",
                     translation_owner=self.translation_owner,
                 ) from None
-            self._text_engine_backoff[engine.uid] = time.monotonic() + TEXT_ENGINE_BACKOFF
+            backoff = TEXT_ENGINE_BACKOFF
+            if isinstance(err, ResourceTemporarilyUnavailable):
+                backoff = max(backoff, err.backoff_time)
+            self._text_engine_backoff[engine.uid] = time.monotonic() + backoff
             self.logger.warning("The AI engine %s failed: %s", engine.uid, type(err).__name__)
-            raise ResourceTemporarilyUnavailable(
-                "The AI engine failed",
-                translation_key="text_engine_failed",
-                translation_owner=self.translation_owner,
-            ) from None
+            raise text_engine_failed_error() from None

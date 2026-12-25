@@ -6,7 +6,11 @@ import time
 from collections import deque
 from typing import Final
 
-from music_assistant_models.errors import ActionUnavailable, ResourceBusyError
+from music_assistant_models.errors import (
+    ActionUnavailable,
+    ResourceBusyError,
+    ResourceTemporarilyUnavailable,
+)
 
 from music_assistant.constants import CONF_AI
 
@@ -54,5 +58,14 @@ def text_engine_busy_error() -> ResourceBusyError:
     return ResourceBusyError(
         "The AI engine is busy",
         translation_key="text_engine_busy",
+        translation_owner=f"core.{CONF_AI}",
+    )
+
+
+def text_engine_failed_error() -> ResourceTemporarilyUnavailable:
+    """Return the error for a text engine that failed or gave an unusable reply."""
+    return ResourceTemporarilyUnavailable(
+        "The AI engine could not answer",
+        translation_key="text_engine_failed",
         translation_owner=f"core.{CONF_AI}",
     )

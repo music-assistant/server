@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 from music_assistant_models.errors import (
     ActionUnavailable,
+    RateLimited,
     ResourceBusyError,
     ResourceTemporarilyUnavailable,
 )
@@ -106,6 +107,79 @@ async def test_a_timeout_of_the_engine_itself_is_an_error(mass_minimal: MusicAss
     assert exc_info.value.translation_key == "text_engine_failed"
     with pytest.raises(ResourceBusyError):
         await controller.query_text_engine("prompt", timeout=5)
+
+
+async def test_back_off_as_long_as_the_engine_asks(
+    mass_minimal: MusicAssistant, clock: Clock
+) -> None:
+    """An engine that asks for a wait of more than a minute gets it, a shorter one is a minute."""
+    plugin = create_text_plugin("alpha")
+    controller = await set_up_controller(mass_minimal, plugin)
+    for asked, wait in ((120, 120), (5, 60)):
+        plugin.ai_query.reset_mock()
+        plugin.ai_query.side_effect = RateLimited("slow down", backoff_time=asked)
+        with pytest.raises(ResourceTemporarilyUnavailable) as exc_info:
+            await controller.query_text_engine("prompt", timeout=5)
+        assert exc_info.value.translation_key == "text_engine_failed"
+        plugin.ai_query.side_effect = None
+
+        clock.now += wait - 1
+        with pytest.raises(ResourceBusyError):
+            await controller.query_text_engine("prompt", timeout=5)
+        plugin.ai_query.assert_awaited_once()
+
+        clock.now += 1
+        await controller.query_text_engine("prompt", timeout=5)
+        assert plugin.ai_query.await_count == 2
+
+
+async def test_a_reply_the_engine_cancels_is_an_error(mass_minimal: MusicAssistant) -> None:
+    """An engine that loses its connection and cancels the reply failed, so it is left alone."""
+    reply: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def wait_for_reply(_prompt: str, **_kwargs: str) -> str:
+        return await reply
+
+    plugin = create_text_plugin("alpha")
+    plugin.ai_query.side_effect = wait_for_reply
+    controller = await set_up_controller(mass_minimal, plugin)
+    asyncio.get_running_loop().call_soon(reply.cancel)
+
+    # a CancelledError that gets out would end the test as cancelled, not as failed
+    result = (
+        await asyncio.gather(
+            controller.query_text_engine("prompt", timeout=5), return_exceptions=True
+        )
+    )[0]
+
+    assert isinstance(result, ResourceTemporarilyUnavailable)
+    assert result.translation_key == "text_engine_failed"
+    with pytest.raises(ResourceBusyError):
+        await controller.query_text_engine("prompt", timeout=5)
+
+
+async def test_a_cancelled_caller(mass_minimal: MusicAssistant) -> None:
+    """A caller that is cancelled stays cancelled, and the engine did not fail."""
+    asked = asyncio.Event()
+
+    async def never_reply(_prompt: str, **_kwargs: str) -> str:
+        asked.set()
+        await asyncio.Event().wait()
+        return ""
+
+    plugin = create_text_plugin("alpha")
+    plugin.ai_query.side_effect = never_reply
+    controller = await set_up_controller(mass_minimal, plugin)
+    caller = asyncio.create_task(controller.query_text_engine("prompt", timeout=5))
+    await asked.wait()
+
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    plugin.ai_query.side_effect = None
+    plugin.ai_query.return_value = "reply"
+    assert await controller.query_text_engine("prompt", timeout=5) == "reply"
 
 
 async def test_deadline(mass_minimal: MusicAssistant) -> None:
