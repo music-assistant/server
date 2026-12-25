@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 # Seconds a sign-in may take, and how many may be pending at once
 PENDING_LOGIN_TTL: Final = 600
 MAX_PENDING_LOGINS: Final = 100
-# Seconds a one-time code of a finished sign-in stays valid, and how many may be open at once
+# Seconds a one-time code of a verified sign-in stays valid, and how many may be open at once
 AUTHORIZATION_CODE_TTL: Final = 60
 MAX_AUTHORIZATION_CODES: Final = 100
 # URL scheme of the Music Assistant mobile app
@@ -70,19 +70,6 @@ class PendingLogin:
 
 
 @dataclass
-class AuthorizationCode:
-    """A finished sign-in, waiting for its client to exchange the one-time code."""
-
-    state: str
-    user_id: str
-    purpose: LoginPurpose
-    client_code_challenge: str  # S256 only
-    expires_at: float  # monotonic
-    device_name: str | None = None
-    identity_id: str | None = None  # purpose link: the identity that was linked
-
-
-@dataclass
 class ExternalIdentity:
     """A verified identity that an auth provider returns at the end of a sign-in."""
 
@@ -96,6 +83,15 @@ class ExternalIdentity:
     avatar_url: str | None = None  # https only
     groups: list[str] = field(default_factory=list)
     claims: dict[str, Any] = field(default_factory=dict)  # snapshot, size-capped
+
+
+@dataclass
+class AuthorizationCode:
+    """A verified sign-in, waiting for its client to exchange the one-time code."""
+
+    pending: PendingLogin
+    identity: ExternalIdentity
+    expires_at: float  # monotonic
 
 
 class SignInAuthorizer(Protocol):
@@ -228,31 +224,18 @@ class PendingLoginStore:
 
 
 class AuthorizationCodeStore:
-    """In-memory store of the one-time codes of finished sign-ins, each usable once."""
+    """In-memory store of the one-time codes of verified sign-ins, each usable once."""
 
     def __init__(self) -> None:
         """Initialize an empty store."""
         self._codes: dict[str, AuthorizationCode] = {}
 
-    def issue(
-        self,
-        state: str,
-        user_id: str,
-        client_code_challenge: str,
-        *,
-        purpose: LoginPurpose = "login",
-        device_name: str | None = None,
-        identity_id: str | None = None,
-    ) -> str:
+    def issue(self, pending: PendingLogin, identity: ExternalIdentity) -> str:
         """
-        Issue a one-time code for a finished sign-in and return it.
+        Issue a one-time code for a verified sign-in and return it.
 
-        :param state: The state the code is bound to.
-        :param user_id: The id of the user the sign-in resolved to.
-        :param client_code_challenge: The client's PKCE S256 code challenge.
-        :param purpose: What the sign-in was for.
-        :param device_name: The device name for the access token of the sign-in.
-        :param identity_id: For purpose link, the id of the identity that was linked.
+        :param pending: The sign-in the code is for, started with a client code challenge.
+        :param identity: The identity that was verified for the sign-in.
         :raises RateLimited: If too many codes are open.
         """
         now = time.monotonic()
@@ -262,13 +245,7 @@ class AuthorizationCodeStore:
             raise RateLimited("Too many sign-ins are waiting to be completed")
         code = secrets.token_urlsafe(32)
         self._codes[_hash_code(code)] = AuthorizationCode(
-            state=state,
-            user_id=user_id,
-            purpose=purpose,
-            client_code_challenge=client_code_challenge,
-            expires_at=now + AUTHORIZATION_CODE_TTL,
-            device_name=device_name,
-            identity_id=identity_id,
+            pending=pending, identity=identity, expires_at=now + AUTHORIZATION_CODE_TTL
         )
         return code
 
@@ -287,11 +264,24 @@ class AuthorizationCodeStore:
         entry = self._codes.pop(_hash_code(code), None)
         if entry is None or entry.expires_at <= time.monotonic():
             return None
-        if not hmac.compare_digest(entry.state.encode(), state.encode()):
+        if not hmac.compare_digest(entry.pending.state.encode(), state.encode()):
             return None
-        if not verify_pkce(code_verifier, entry.client_code_challenge):
+        code_challenge = entry.pending.client_code_challenge
+        if not code_challenge or not verify_pkce(code_verifier, code_challenge):
             return None
         return entry
+
+    def drop_provider(self, provider_id: str) -> None:
+        """
+        Remove the open codes of the sign-ins of a login provider.
+
+        :param provider_id: The id of the login provider.
+        """
+        codes = [
+            key for key, entry in self._codes.items() if entry.pending.provider_id == provider_id
+        ]
+        for code in codes:
+            del self._codes[code]
 
 
 def verify_pkce(code_verifier: str, code_challenge: str) -> bool:
