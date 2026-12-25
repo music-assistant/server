@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.provider_proxy import client
-from music_assistant.controllers.provider_proxy.client import ProxyUnavailableError
+from music_assistant.controllers.provider_proxy.client import (
+    ProxyUnavailableError,
+    new_key_price_multiplier,
+)
 from music_assistant.controllers.provider_proxy.constants import (
     IDENTITY_CONFIG_KEY,
     REGISTRATION_TASK_ID,
@@ -17,7 +21,14 @@ from music_assistant.controllers.provider_proxy.constants import (
 from music_assistant.controllers.provider_proxy.identity import client_id, key_from_text
 from music_assistant.helpers.json import json_dumps
 
-from .conftest import DIRECT_BODY, PROXIED_BODY, Answer, wait_for_registration
+from .conftest import (
+    DIRECT_BODY,
+    NEW_KEY_REGISTERED_AT,
+    PROXIED_BODY,
+    Answer,
+    registration_answer,
+    wait_for_registration,
+)
 
 if TYPE_CHECKING:
     from .conftest import ManualClock, Rig
@@ -25,6 +36,8 @@ if TYPE_CHECKING:
 REFUSAL = {"error": "invalid_client", "error_description": "Worded for people, free to change"}
 NOT_REGISTERED = Answer(401, {}, {**REFUSAL, "reason": "not_registered"})
 REVOKED = Answer(401, {}, {**REFUSAL, "reason": "revoked"})
+HOUR = 3600
+ROLLOUT_END = datetime(2027, 2, 1, tzinfo=UTC).timestamp()
 
 
 def _stored_identity(rig: Rig) -> dict[str, Any]:
@@ -260,3 +273,97 @@ async def test_secrets_stay_out_of_api_and_diagnostics(rig: Rig) -> None:
             "counters": {"miss": 1},
         }
     }
+
+
+@pytest.mark.parametrize(
+    ("registered_at", "age", "multiplier"),
+    [
+        (None, 0, 1),
+        (ROLLOUT_END - 1, 0, 1),
+        (ROLLOUT_END, 0, 4),
+        (ROLLOUT_END, 24 * HOUR - 1, 4),
+        (ROLLOUT_END, 24 * HOUR, 2),
+        (ROLLOUT_END, 72 * HOUR - 1, 2),
+        (ROLLOUT_END, 72 * HOUR, 1),
+        # the install's clock runs behind the proxy's
+        (ROLLOUT_END, -60, 4),
+    ],
+)
+def test_price_of_a_new_key(registered_at: float | None, age: float, multiplier: int) -> None:
+    """A key registered after the rollout pays 4x for a day, 2x until 72 hours, then 1x."""
+    now = (registered_at or ROLLOUT_END) + age
+    assert new_key_price_multiplier(registered_at, now) == multiplier
+
+
+@pytest.mark.parametrize("status", [201, 200])
+async def test_registration_time_is_stored(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """The proxy's registration time is stored with the key, also on a repeated registration."""
+    rig.proxy.register_answers.append(registration_answer(status))
+    monkeypatch.setattr(client, "time", lambda: NEW_KEY_REGISTERED_AT + HOUR)
+    await rig.register()
+    assert _stored_identity(rig)["registered_at"] == NEW_KEY_REGISTERED_AT
+    assert rig.controller._client.price_multiplier == 4
+    await rig.restart()
+    assert rig.controller._client.price_multiplier == 4
+
+
+@pytest.mark.parametrize("issued_at", [None, "1900000000", 0, -5, True, [1900000000]])
+async def test_registration_without_a_usable_time_stores_none(rig: Rig, issued_at: Any) -> None:
+    """A registration whose answer names no usable time succeeds, and the key pays 1x."""
+    rig.proxy.register_answers.append(registration_answer(issued_at=issued_at))
+    await rig.register()
+    assert _stored_identity(rig)["registered_at"] is None
+    assert rig.controller._client.price_multiplier == 1
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+
+
+async def test_registration_answer_without_a_time_stores_none(rig: Rig) -> None:
+    """A registration answered without client_id_issued_at succeeds, and the key pays 1x."""
+    rig.proxy.register_answers.append(Answer(201, {}, {"client_id": "thumbprint"}))
+    await rig.register()
+    assert _stored_identity(rig)["registered_at"] is None
+    assert rig.controller._client.price_multiplier == 1
+
+
+async def test_new_registration_replaces_the_time(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proxy that lost the registration registers the key again, from the time it answers."""
+    await rig.register_new_key(monkeypatch, 100 * HOUR)
+    assert rig.controller._client.price_multiplier == 1
+    rig.proxy.token_answers.append(NOT_REGISTERED)
+    rig.proxy.register_answers.append(
+        registration_answer(issued_at=NEW_KEY_REGISTERED_AT + 99 * HOUR)
+    )
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert _stored_identity(rig)["registered_at"] == NEW_KEY_REGISTERED_AT + 99 * HOUR
+    assert rig.controller._client.price_multiplier == 4
+
+
+async def test_identity_stored_without_a_time_pays_1x(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An identity stored without a registration time stays registered and pays 1x."""
+    await rig.register_new_key(monkeypatch, 0)
+    stored = _stored_identity(rig)
+    del stored["registered_at"]
+    rig.mass.config.set(IDENTITY_CONFIG_KEY, stored)
+    await rig.restart()
+    assert rig.controller._client.registered
+    assert rig.controller._client.price_multiplier == 1
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert len(rig.proxy.registrations) == 1
+
+
+async def test_diagnostics_show_the_price_but_not_the_registration_time(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The diagnostics show the price multiplier of the key, not when it was registered."""
+    await rig.register_new_key(monkeypatch, 30 * HOUR)
+    diagnostics = await rig.controller.get_diagnostics()
+    assert diagnostics["price_multiplier"] == 2
+    config = await rig.mass.config.get_core_config_for_api("provider_proxy")
+    for output in (json_dumps(config.to_dict()), json_dumps(diagnostics)):
+        assert str(NEW_KEY_REGISTERED_AT) not in output

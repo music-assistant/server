@@ -199,6 +199,7 @@ class ProviderProxyController(CoreController):
             "default_address": self._base_url == PROXY_BASE_URL.rstrip("/"),
             "registered": self._client.registered,
             "revoked": self._client.revoked,
+            "price_multiplier": self._client.price_multiplier,
             "token_valid": self._client.token_valid,
             "breaker_open_s": self._breaker.seconds_left if self._breaker.is_open else None,
             "budget_wait_s": max(0, math.ceil(self._budget_wait_until - monotonic())),
@@ -269,8 +270,10 @@ class ProviderProxyController(CoreController):
             )
             self._invalid_aggregate_logged = True
             return None
-        # what it spent at most: the answer does not tell its hits from its fetches
-        self._give_back_background_points(reserved - min(len(answer.responses), reserved))
+        # what it spent at most, one point per response at the key's price: the answer does not
+        # tell its hits from its fetches
+        spent = min(len(answer.responses) * reserved // AGGREGATE_MAX_COST, reserved)
+        self._give_back_background_points(reserved - spent)
         if answer.retry_after:
             self._extend_budget_wait(answer.retry_after)
         self._counters[AGGREGATE_ROUTE.key]["complete" if answer.complete else "incomplete"] += 1
@@ -434,21 +437,27 @@ class ProviderProxyController(CoreController):
 
     def _reserve_background_points(self, route: routes.Route) -> int:
         """
-        Take the miss cost of a background request from the share of the budget it may spend.
+        Take the proxy's price of a background request from the share of the budget it may spend.
 
         Give back what the request did not spend with _give_back_background_points; a request
         that is cancelled keeps its points, as the proxy may have led its fetch.
 
         :param route: The route of the request.
-        :returns: The points taken: the miss cost for background work, 0 for a user request.
+        :returns: The points taken: the route's miss cost times the price multiplier of the
+            install's key for background work, 0 for a user request.
         :raises ProxyBudgetUsedUpError: Background work has spent its share for now.
         """
         if current_priority() is not RequestPriority.LOW:
             return 0
+        price = route.miss_cost * self._client.price_multiplier
         # an aggregate leaves points for the other lookups: refused, it costs nothing, as MA then
-        # looks the item up itself
-        kept = BACKGROUND_POINTS_KEPT_FROM_AGGREGATES if route is AGGREGATE_ROUTE else 0
-        if (missing := route.miss_cost + kept - self._refill_background_points()) > 0:
+        # looks the item up itself; at a new key's higher price it still runs from a full share
+        needed = (
+            min(price + BACKGROUND_POINTS_KEPT_FROM_AGGREGATES, BACKGROUND_MAX_SAVED_POINTS)
+            if route is AGGREGATE_ROUTE
+            else price
+        )
+        if (missing := needed - self._refill_background_points()) > 0:
             wait = missing * 60 / BACKGROUND_POINTS_PER_MINUTE
             self.logger.debug(
                 "%s request held back %.1f seconds, background work spent its share of the "
@@ -462,8 +471,8 @@ class ProviderProxyController(CoreController):
                 counter="background_share_limited",
                 message="Background work spent its share of the provider proxy budget",
             )
-        self._background_points -= route.miss_cost
-        return route.miss_cost
+        self._background_points -= price
+        return price
 
     def _give_back_background_points(self, points: int) -> None:
         """Give back reserved points that a background request did not spend."""

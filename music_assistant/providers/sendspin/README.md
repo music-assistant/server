@@ -243,6 +243,32 @@ least 2 seconds more than that lead: the source may stall that long, as it does 
 start of its next track, without a gap. A move of the play timeline after the start of a
 stream is logged as a warning, at most once a minute.
 
+## Live sources with play times
+
+A live source can tell when each part of its audio has to be heard (`LiveTiming` in
+`helpers/live_timing.py`): the AirPlay Receiver passes on the times of the sending device. The
+session then plays at those times, so its players are in step with the other speakers that
+device plays to. `LiveTimeline` decides where each chunk goes:
+
+- **Following the source.** The first audio is sent for its play time and the rest follows
+  without a gap. A play time more than 20 ms off (a seek, a pause, a dropout) is a break: the
+  players play a gap up to it, or the audio that repeats is skipped. Silence the server
+  inserted while the source was quiet has no play time and is left out. When the source drops
+  audio it delivered (a track skip), the players are cleared at once.
+- **Clock drift.** The clocks of the source and the server do not run at exactly the same
+  rate. `DriftResampler` makes up for that by resampling, by at most 0.05% (less than one cent
+  of pitch) and steered slowly, so nothing is cut or repeated.
+- **Delay and catching up.** A source that sends its audio with less lead than the players
+  need gets it moved later by the push stream (see [Sending ahead](#sending-ahead)). The
+  session keeps that delay, as skipping audio would only get it moved again. Once the lead is
+  40 ms more than the players need, the audio that is too late is skipped in one cut. The
+  margin keeps a lead that varies a little from causing a delay and a cut over and over. What
+  the players need follows the group: when a player with a long minimum buffer leaves, the
+  others catch up.
+- **Announcements.** While one is mixed in, all audio plays in the order it came in, also
+  across a track skip, so the clip is heard whole. After it the play times count again, with
+  one gap or cut to get back to them.
+
 ## Announcements
 
 While a session plays, an announcement is mixed into its audio: the music goes down, the
@@ -326,6 +352,7 @@ clip as a stream.
 | `provider.py` | Main provider class: the Sendspin server lifecycle, its clients and their pairing |
 | `player.py` | Player implementation with playback, grouping, and metadata handling |
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
+| `live_timeline.py` | Places a live source at its play times: breaks, clock drift, and the delay when it sends too late |
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
 | `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
@@ -616,6 +643,13 @@ changes them.
   layout: a subwoofer goes into a stereo pair and out again, but stays with a single speaker. Adding takes the speaker as combining
   does; removing lets it go as taking apart does, and the speakers after it move up a number with
   all their `speaker_<n>_*` values, so the numbers stay without a gap.
+- Both commands take an optional second speaker, for two speakers that only together leave a
+  layout. The players controller refuses a call that names a speaker twice or one channel for
+  both speakers, then hands the provider the channels of each speaker in one mapping for an
+  addition (`add_multi_channel_speakers()`) and the numbers for a removal
+  (`remove_multi_channel_speakers()`). What one speaker can play is the provider's to judge. The
+  whole result is checked before anything is stored, so both speakers go in or out, or none
+  does. A removal stores the group again on the speakers that stay.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
   one that is away once it connects again. A speaker belongs to one set; a second request for it
   is refused.
@@ -623,13 +657,28 @@ changes them.
   (`set_multichannel_group` of the Sendspin spec), so another Sendspin server finds it too: the
   group id, the name of the set (at most 64 bytes) and the channels of that speaker, in the
   order of its stream. A speaker
-  gets it when the set takes it, also when it connects again, after a change of the channels or
-  the name, and when it reports another group or none: the record of the set wins. A speaker
-  gets a group at most once per connection, so one that answers late gets no second copy, and
-  one that reports another group after it got the group of its set (another server stored its
-  own) gets it again only on its next connection; two servers never store theirs in turn. A
-  speaker that reports the group of its set gets nothing, and one that does not let a server
-  store its group plays in its set all the same.
+  gets it when the set takes it, also when it connects again, and when it reports a group
+  itself, each time only if it reports another group, other channels or none: the record of the
+  set wins. A report agrees with the record when the group id and the channels in their order
+  are the same (`report_agrees()`). The name is no part of that, so a speaker that reports the
+  group of its set under another name, or without one, gets nothing. A change made here (the
+  channels, a speaker added or removed through the API, the name of the set) asks more of a
+  report: only a speaker that reports exactly that group, name included, gets nothing; a
+  speaker that joins from the group it reports is no such change. The set remembers which of
+  its speakers could not be given such a change, as they were away or did not let a server
+  store a group at that moment, and gives them the group with its name the next time it stores
+  their group: when it takes them again or they report a group. That note is kept in memory
+  only, so a restart in between leaves such a speaker the name it holds. Whether a speaker
+  gets a group goes by what it reports only while nothing was sent to it over its connection,
+  as it may not have answered a write yet. After a write (a group, or the removal of one as it
+  left a set) it is sent a group whenever that is not the one it was sent last, and never that
+  one again. So one that answers late gets no second copy, and one that reports another group
+  after it got the group of its set (another server stored its own) gets it again only on its
+  next connection, or after a change made here that changes its own group (the name of the
+  set, its channels); two servers never store theirs in turn. A group counts as sent once the
+  write went out. A speaker that has two channels in the set and whose client takes no
+  two-channel audio is given no group, as its role refuses one, and one that does not let a
+  server store its group plays in its set all the same.
 - A speaker that leaves its set, as the set is taken apart or it is removed from it, is let go
   of its group for good. The provider keeps each group a speaker was let go of
   (`multi_channel_released_speakers` in its stored values: by client id, each group id with its
@@ -653,9 +702,14 @@ changes them.
   here (in either state), and their channels make up a layout. So a set taken apart here stays apart, also when
   another server that still holds it stores its group on the speakers again. A speaker whose
   partner is not connected stays a player of its own until it is, and speakers whose reports
-  make up no layout stay as they are, with nothing stored on them. A speaker that reports the
-  group of a set the provider holds joins it on the same terms when its channels make up a
-  layout with the speakers of the set, such as a subwoofer that connects later. A
+  make up no layout stay as they are, with nothing stored on them. A group is read as a whole
+  (`read_reported_set()`): the speakers its record holds, with the channels of the record
+  whatever they report, and every other connected speaker that reports it. When all of them
+  together make up a layout, those other speakers go up in the set on the same terms and in
+  one edit, such as a subwoofer that connects later. Reading a group stores nothing on a
+  speaker: a set found
+  without a name, or under a name that differs per speaker, keeps on each speaker what that
+  speaker reports until the set is changed here. A
   group reported by speakers that do not let a server store it is combined all the same, and
   never written to them. When combining such a group fails, its speakers are players of their
   own again with their group untouched and nothing kept of them, and the group is not tried

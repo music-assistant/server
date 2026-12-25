@@ -225,6 +225,7 @@ class _LayoutSession:
             session,
             "_get_item_streamdetails",
             lambda media: SimpleNamespace(
+                provider="test",
                 sample_rate=_SAMPLE_RATE,
                 seek_position=0,
                 is_realtime=False,

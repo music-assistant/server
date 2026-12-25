@@ -10,7 +10,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
+import soundfile as sf
 from music_assistant_models.enums import ContentType, EventType, PlaybackState
 from music_assistant_models.errors import ActionUnavailable, InvalidCommand, PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
@@ -422,7 +424,10 @@ async def test_every_blind_label_switch_hands_the_stream_another_filter(
     # label 1 and label 2 of the identical trial hold the same taps at the same level
     first, second = streamed[4], streamed[5]
     assert first.gain_db == second.gain_db
-    assert Path(first.stage.ir_path).read_bytes() == Path(second.stage.ir_path).read_bytes()
+    # the samples, not the files: a WAV file with float samples holds the time it was written
+    first_taps, _ = sf.read(first.stage.ir_path, dtype="float32")
+    second_taps, _ = sf.read(second.stage.ir_path, dtype="float32")
+    assert np.array_equal(first_taps, second_taps)
 
 
 async def test_blind_label_is_listened_to_only_while_the_player_plays(

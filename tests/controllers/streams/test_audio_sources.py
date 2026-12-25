@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from music_assistant_models.enums import (
@@ -837,6 +837,66 @@ class TestAudioSourceSilenceKeepalive:
         assert [chunk[0] for chunk in out] == [1, 0, 2]
 
     @pytest.mark.asyncio
+    async def test_reports_inserted_silence(self) -> None:
+        """Each silence chunk is reported with the inner frames relayed before it."""
+        from music_assistant.helpers.audio import (  # noqa: PLC0415
+            audio_source_silence_keepalive,
+        )
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            yield b"\x01" * 40
+            await asyncio.sleep(0.12)
+            yield b"\x01" * 8
+
+        reports: list[tuple[int, int]] = []
+        out = [
+            chunk
+            async for chunk in audio_source_silence_keepalive(
+                _inner(),
+                _audio_format(),
+                idle_threshold_s=0.05,
+                silence_chunk_ms=10,
+                on_silence=lambda position, frames: reports.append((position, frames)),
+            )
+        ]
+        assert reports
+        # 10 ms at 44.1 kHz, inserted after the first 10 frames
+        assert all(report == (10, 441) for report in reports)
+        assert len(out) == len(reports) + 2
+
+    @pytest.mark.asyncio
+    async def test_failing_silence_handler_keeps_the_stream(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An error in the silence handler is logged once and the stream carries on."""
+        from music_assistant.helpers.audio import (  # noqa: PLC0415
+            audio_source_silence_keepalive,
+        )
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            yield b"\x01" * 40
+            await asyncio.sleep(0.12)
+            yield b"\x02" * 8
+
+        def _broken(_position: int, _frames: int) -> None:
+            raise IndexError("broken bookkeeping")
+
+        out = [
+            chunk
+            async for chunk in audio_source_silence_keepalive(
+                _inner(),
+                _audio_format(),
+                idle_threshold_s=0.05,
+                silence_chunk_ms=10,
+                on_silence=_broken,
+            )
+        ]
+        assert out[0] == b"\x01" * 40
+        assert out[-1] == b"\x02" * 8
+        assert len(out) > 3
+        assert caplog.text.count("Error handling inserted silence") == 1
+
+    @pytest.mark.asyncio
     async def test_completes_when_inner_finishes(self) -> None:
         """The wrapper completes once the inner generator is exhausted."""
         from music_assistant.helpers.audio import (  # noqa: PLC0415
@@ -955,7 +1015,7 @@ class TestAudioSourceSilenceKeepalive:
             yield b"audio"
 
         async def _keepalive(
-            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, **_: object
         ) -> AsyncGenerator[bytes]:
             wrapped_formats.append(pcm_format)
             async for chunk in inner:
@@ -1060,7 +1120,7 @@ class TestAudioSourceSilenceKeepalive:
             yield b"audio"
 
         async def _keepalive(
-            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, **_: object
         ) -> AsyncGenerator[bytes]:
             wrapped.append(pcm_format)
             async for chunk in inner:
@@ -1103,6 +1163,51 @@ class TestAudioSourceSilenceKeepalive:
         assert [chunk async for chunk in source] == [b"audio"]
         assert wrapped == [_audio_format()]
         assert paced == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("virtual_clock")
+    async def test_inserted_silence_is_reported_to_the_plugin(self) -> None:
+        """A plugin hears where in its stream each piece of silence went, and how long it is."""
+        decoded_format = AudioFormat(
+            content_type=ContentType.PCM_S24LE, sample_rate=48000, bit_depth=24, channels=2
+        )
+        frame_size = 6
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            yield b"\x01" * 1000 * frame_size
+            await asyncio.sleep(0.45)
+            yield b"\x02" * 500 * frame_size
+            await asyncio.sleep(0.35)
+            yield b"\x03" * frame_size
+
+        provider_stream = _inner()
+        provider = MagicMock(spec=PluginProvider)
+        provider.available = True
+        provider.get_audio_stream.return_value = provider_stream
+        mass = MagicMock()
+        mass.get_provider.return_value = provider
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=AudioFormat(content_type=ContentType.ALAC),
+            decoded_audio_format=decoded_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.CUSTOM,
+        )
+
+        plugin_frames = 0
+        silence: list[tuple[int, int]] = []
+        async for chunk in StreamsAudio(mass)._open_audio_source_generator(streamdetails):
+            frames = len(chunk) // frame_size
+            if any(chunk):
+                plugin_frames += frames
+            else:
+                silence.append((plugin_frames, frames))
+
+        assert {position for position, _ in silence} == {1000, 1500}
+        assert provider.on_audio_source_silence.call_args_list == [
+            call(streamdetails, provider_stream, position, frames) for position, frames in silence
+        ]
 
     @pytest.mark.asyncio
     async def test_source_read_without_ffmpeg_is_not_paced_without_needs_pacing(

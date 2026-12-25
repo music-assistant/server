@@ -230,7 +230,7 @@ from music_assistant.helpers.throttle_retry import RequestPriority, request_prio
 from music_assistant.helpers.util import (
     remove_file,
 )
-from music_assistant.models.media_capabilities import AudioStreamMixin
+from music_assistant.models.media_capabilities import AudioSourceMixin, AudioStreamMixin
 from music_assistant.models.music_provider import (
     MusicProvider,
     ProviderPlayingElsewhereError,
@@ -6069,11 +6069,17 @@ class StreamsAudio:
         arriving_format = arriving_audio_format(streamdetails)
         if streamdetails.stream_type == StreamType.CUSTOM:
             stream_prov = self._issuing_stream_provider(streamdetails)
+            provider_stream = stream_prov.get_audio_stream(
+                streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
+            )
             audio_source = audio_source_silence_keepalive(
-                stream_prov.get_audio_stream(
-                    streamdetails, seek_position=seek_position if streamdetails.can_seek else 0
-                ),
+                provider_stream,
                 arriving_format,
+                on_silence=(
+                    partial(stream_prov.on_audio_source_silence, streamdetails, provider_stream)
+                    if isinstance(stream_prov, AudioSourceMixin)
+                    else None
+                ),
             )
         elif streamdetails.stream_type == StreamType.NAMED_PIPE:
             assert isinstance(streamdetails.path, str)  # for type checking
