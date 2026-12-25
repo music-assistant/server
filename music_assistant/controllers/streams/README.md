@@ -906,10 +906,10 @@ to 192 kHz.
   second time: a full buffer evicts audio the read ahead has passed (one of 60 seconds keeps
   12 behind the reader), and a buffer that is not seekable hands out each second once.
 - Starting on nothing is right for the first item of a stream, an item that fades in (over
-  the item before it, or after a resume), an item behind one that was not placed or that has
-  another PCM format, and a read at another playback speed, which leaves no frame count to
-  cut by. An item that faded in or played at another speed leaves its end to the item after
-  it as any other does.
+  the item before it, or after a resume), an item that plays again from its start after a mix
+  that failed, an item behind one that was not placed or that has another PCM format, and a
+  read at another playback speed, which leaves no frame count to cut by. Each of these leaves
+  its end to the item after it as any other does.
 - The item streams of a player that plays its items gapless itself each start on nothing, as
   every filter of the player's output plan does there: only the player knows whether it plays
   the stream behind the item before it or after a skip, and audio the listener did not hear is
@@ -1143,11 +1143,23 @@ the front speakers alike.
 
 A continuous stream in the layout of the player does not tell which of its items are stereo,
 so no plan of such a stream names a stereo source and its subwoofer adds every main speaker
-for each item. Of a stereo item that is the bass of the front pair all the same, within
-0.2 dB below 200 Hz: the low-pass of the crossover leaves little of what a placement puts on
-the other speakers. A subwoofer with a crossover of its own gets every item of such a stream
-through the section at 200 Hz, a stereo item up to 0.2 dB lower below 120 Hz than of a stereo
-stream and nowhere louder.
+for each item. The bass of a stereo item lies on the front pair, so well below the split of
+the placement that sum is the bass of the front pair, as of a stereo stream. Towards 250 Hz it
+grows with the part of the item on the other speakers, and no bound holds for a single note.
+Measured against a stereo stream, at a crossover of 80, 120 and 200 Hz alike:
+
+- A centred note on all speakers of 7.1: 0.07 dB more at 80 Hz, 0.31 dB at 120 Hz and 1.25 dB
+  at 180 Hz.
+- A note of the upmix in 7.1 that one side plays a quarter cycle ahead: 0.14 dB more at 80 Hz,
+  0.64 dB at 120 Hz and 2.4 dB at 180 Hz.
+- The level between 20 and 200 Hz of the example signals: at most 0.04 dB more at a crossover
+  of 80 Hz and 0.4 dB more at 200 Hz.
+
+A subwoofer with a crossover of its own gets every item of such a stream through the section
+at 200 Hz, and a stereo stream at full range. The section takes 0.5 dB at 120 Hz and 2.2 dB
+at 180 Hz, and the sum adds what the notes above show: at 180 Hz a stereo item is between
+2.2 dB lower and 0.2 dB higher than of a stereo stream, and the example signals are up to
+0.7 dB lower between 20 and 200 Hz.
 
 The bass management setting above does nothing for a speaker of such a player, which splits
 its bass by the settings of its own crossover. Every speaker next to a subwoofer reports

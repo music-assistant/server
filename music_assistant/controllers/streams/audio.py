@@ -3718,6 +3718,9 @@ class StreamsAudio:
                                 # (its buffer still holds what the mixer consumed)
                                 # rather than silently losing its body.
                                 await item_stream.aclose()
+                                # the track starts on silence again, and leaves its end
+                                # for the item behind it
+                                lead_in = FilterLeadIn(get_stereo_source_lead_in)
                                 fallback_stream = self.get_queue_item_stream(
                                     queue_track,
                                     pcm_format=pcm_format,
@@ -3725,6 +3728,7 @@ class StreamsAudio:
                                     playback_speed=track_playback_speed,
                                     raise_on_error=False,
                                     session_id=flow_session_id,
+                                    lead_in=lead_in,
                                     flow_layout=flow_layout,
                                 )
                                 async with aclosing(fallback_stream):

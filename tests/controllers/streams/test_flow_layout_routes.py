@@ -48,6 +48,7 @@ from tests.controllers.streams.test_stereo_sources_routes import (
     _frames,
     _load_cut,
     _opened_files,
+    _write_flac,
     built_args,
     stream_log,
 )
@@ -535,6 +536,13 @@ async def _load_fading_pair(
     return items
 
 
+async def _failing_mix(smart_fade: object, **_kwargs: object) -> AsyncGenerator[bytes]:
+    """Stand in for the mixer of a crossfade, and fail ahead of its first audio."""
+    if smart_fade is not None:
+        raise RuntimeError("mixer failed")
+    yield b""  # pragma: no cover
+
+
 async def test_a_file_that_is_read_ahead_for_a_crossfade_plays_in_the_layout(
     mass: MusicAssistant,
     pulling_player: PlayerProtocol,
@@ -570,13 +578,7 @@ async def test_a_file_played_again_after_a_mix_that_fails_plays_in_the_layout(
 ) -> None:
     """The file whose crossfade failed plays whole from a read of its own, folded as well."""
     items = await _load_fading_pair(mass, pulling_player, tmp_path)
-
-    async def _fails(smart_fade: object, **_kwargs: object) -> AsyncGenerator[bytes]:
-        if smart_fade is not None:
-            raise RuntimeError("mixer failed")
-        yield b""  # pragma: no cover
-
-    monkeypatch.setattr(mass.streams.audio.smart_fades_mixer, "mix", _fails)
+    monkeypatch.setattr(mass.streams.audio.smart_fades_mixer, "mix", _failing_mix)
 
     pcm, pcm_format = await _pull(mass, items[0], 6, FlowLayout(L.LAYOUT_3_1))
 
@@ -588,6 +590,75 @@ async def test_a_file_played_again_after_a_mix_that_fails_plays_in_the_layout(
     # the read ahead of the 5.1 file was given up for a second read
     assert stream_log.count(("read", "wide.flac")) == 2
     assert _item_reads(built_args) == [STEREO_IN_5_1, FOLD_INTO_3_1, FOLD_INTO_3_1]
+
+
+async def test_the_track_after_one_that_is_played_again_for_a_mix_that_fails_starts_on_its_end(
+    mass: MusicAssistant,
+    pulling_player: PlayerProtocol,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second track of an album joins the first, also when the fade into the first failed."""
+    _crossfade(mass, 3)
+    whole = _bass(18)
+    wide = tmp_path / "wide.flac"
+    files: list[tuple[Path, AudioFormat, float]] = [
+        (wide, write_tones(wide, 6, 10, OTHER_TONES), 10)
+    ]
+    for index, track in enumerate((whole[: 9 * RATE], whole[9 * RATE :])):
+        path = tmp_path / f"{index}.flac"
+        files.append((path, _write_flac(path, track), 9))
+    items = await load_files(mass, pulling_player, files)
+    album = Album(item_id="1", provider="library", name="Album", provider_mappings=set())
+    for item in items[1:]:
+        item.origin = QueueItemOrigin(container=ItemMapping.from_item(album))
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+    monkeypatch.setattr(mass.streams.audio.smart_fades_mixer, "mix", _failing_mix)
+
+    pcm, pcm_format = await _pull(mass, items[0], 6, FlowLayout(L.LAYOUT_4_0, "upmix"))
+
+    frames = _frames(pcm, pcm_format)
+    assert len(frames) == 28 * RATE
+    # the album plays as placed in one go from a start on silence, behind the whole 5.1 file
+    _assert_joined(
+        "upmix",
+        frames[10 * RATE :],
+        _into_layout(L.LAYOUT_4_0, whole, "upmix"),
+        9 * RATE,
+    )
+
+
+async def test_a_mono_and_a_stereo_item_next_to_a_5_1_item_play_as_placed_from_silence(
+    mass: MusicAssistant, pulling_player: PlayerProtocol, tmp_path: Path
+) -> None:
+    """A mono item is placed as a stereo one, and a stereo item behind a 5.1 item as from silence."""
+    stereo = _bass(3)
+    mono = stereo[:, :1]
+    paths = [tmp_path / f"{index}.flac" for index in range(4)]
+    files: list[tuple[Path, AudioFormat, float]] = [
+        (paths[0], _write_flac(paths[0], mono), 3),
+        (paths[1], _write_flac(paths[1], stereo), 3),
+        (paths[2], write_tones(paths[2], 6, 3, OTHER_TONES), 3),
+        (paths[3], _write_flac(paths[3], stereo), 3),
+    ]
+    items = await load_files(mass, pulling_player, files)
+
+    pcm, pcm_format = await _pull(mass, items[0], 6, FlowLayout(L.LAYOUT_4_0, "upmix"))
+
+    frames = _frames(pcm, pcm_format)
+    assert len(frames) == 12 * RATE
+    np.testing.assert_allclose(
+        frames[: 3 * RATE], _into_layout(L.LAYOUT_4_0, mono, "upmix"), atol=JOINED
+    )
+    # the 5.1 item left no end to start on: the item behind it starts on silence
+    np.testing.assert_allclose(
+        frames[9 * RATE :], _into_layout(L.LAYOUT_4_0, stereo, "upmix"), atol=JOINED
+    )
 
 
 async def test_the_tracks_of_an_album_play_as_one_in_the_layout_of_a_queue_that_crossfades(
