@@ -2896,7 +2896,7 @@ class SendspinPlaybackSession:
                 queue_id=self._queue_id if channel != SpeakerChannel.LFE else None,
                 session_id=self._queue_session_id,
                 queue_item_id=queue_item_id,
-                channel=channel,
+                channels=None if channel is None else (channel,),
                 with_subwoofer=with_subwoofer,
                 publish=publish,
             )

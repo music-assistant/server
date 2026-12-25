@@ -1023,6 +1023,100 @@ Bass management is no filter of the user and is not listed with those, but its p
 `alters_audio`, so the output is never reported bit perfect. A change of the setting or of its
 frequency restarts a stream that plays.
 
+**A multi-channel player with a centre, surround or rear speakers** plays in a 5.1 or 7.1 stream
+that holds the audio in the layout of its speakers, and each speaker picks its channels from
+that stream. These helpers make that, for the provider of such a player:
+
+- `get_layout_stream_channels()` names the stream of a layout (`ChannelLayout`): six channels
+  for 3.0, 3.1, 4.0, 4.1, 5.0 and 5.1, eight for 7.1, and none for a layout that plays in a
+  stereo stream (a stereo pair, 2.1 and 1.1). In a stream of six channels the surround pair of
+  the layout is the surround pair of 5.1.
+- `get_ffmpeg_layout_filter()` brings audio into the layout, as the first filter of a read
+  that leaves FFmpeg's own widening out. A channel of the stream that the layout has no speaker
+  for is silent to the sample. A 5.1 or 7.1 source is folded by the names of its channels in
+  two `aresample` steps, into the speakers of the layout and back into the names of the stream,
+  with `rematrix_maxval=1` as in the buffer: a channel without a speaker goes to the speakers
+  next to it, and every channel is turned down so far that channels at full scale together
+  reach full scale and do not pass it. The LFE of the source plays at the level of the other
+  channels on a layout with a subwoofer and is dropped on one without (the levels are in the
+  table below).
+- A mono or stereo source is placed by the stereo upmix setting, as above, on the speakers the
+  layout has. Off is the front pair. All channel stereo shares a side over the speakers of that
+  side, which on a layout with one speaker a side (3.0, 3.1) is the front pair again. The
+  surround upmix makes the speakers of the layout: into a layout without a centre or without
+  surround speakers FFmpeg's filter loses a decibel more, so there its part gets 3 dB back
+  (`_SMALL_LAYOUT_UPMIX_MAKE_UP_DB`). On the sources measured the upmix of 4.0 and 4.1 plays
+  within 0.3 dB of the source. That of 3.0 and 3.1 lies between 1.8 dB under and 1.8 dB over
+  it, as such a layout has no speaker for what the two sides do not share.
+- `speaker_pick_filter()` is one `pan` that puts out the channels of a speaker, in the order
+  the speaker is sent them, and nothing else. A speaker on one channel gets that channel in
+  every channel it is sent.
+
+The level of each channel of a source on a speaker of the left side and on the centre (the
+right side mirrors the left one):
+
+| Layout | 5.1 source | 7.1 source |
+| --- | --- | --- |
+| 3.0, 3.1 | front 0.586 + surround 0.414, centre 0.586 | front 0.414 + surround 0.293 + rear 0.293, centre 0.414 |
+| 4.0, 4.1 | front 0.586 + centre 0.414, surround 0.586 | front 0.586 + centre 0.414, surround 0.586 + rear 0.414 |
+| 5.0, 5.1 | as it is | every channel 0.586, surround 0.586 + rear 0.414 |
+| 7.1 | as it is, its surround pair on the side pair | as it is |
+
+The output plan of a speaker (`get_player_output_plan()` with `channels=`) reads a 5.1 or 7.1
+stream in this order:
+
+- The bass. Next to a subwoofer every main speaker of the stream loses its bass through the two
+  high-pass sections of the crossover, unless the user lets the main speakers play the full
+  range. For the subwoofer `bass_to_lfe_filter()` puts on the LFE channel what it plays: the
+  LFE of the audio at 1.58 (`SUBWOOFER_LFE_GAIN`) and the low-passed sum of the main speakers
+  at 0.5 each (`SUBWOOFER_BASS_GAIN`), which is the mono sum a subwoofer gets of a stereo
+  stream and the LFE 10 dB above it. A channel the layout has no speaker for is silent, so the
+  sum holds the speakers of the layout. Of a mono or stereo source (`stereo_source=`) it holds
+  the front pair alone: every placement keeps the part of such a source below its split at
+  250 Hz there. The split has a slope, so a little of what a placement puts on the other
+  speakers lies below 250 Hz too. The sum passes two low-pass sections next to
+  high-passed main speakers and one next to main speakers at full range. A subwoofer with a
+  crossover of its own gets the front pair of a mono or stereo source at its full range, and
+  the sum of a 5.1 or 7.1 source through one section at 200 Hz
+  (`OWN_CROSSOVER_BASS_TOP_HZ`), whatever the main speakers play: the full range of five or
+  seven speakers together would keep its limiter busy. The level of the subwoofer follows as
+  a gain.
+- The DSP filters of the player, on the whole stream, so a filter, a trim or a distance of a
+  speaker works on what that speaker plays: for the subwoofer the LFE with the bass it got.
+- The pick of the channels of the speaker.
+- For the subwoofer a limiter at full scale, last. The LFE of the audio and the bass of the
+  main speakers together pass full scale, measured up to +12.2 dBFS in 5.1 and +14.1 dBFS in
+  7.1 with a 20 Hz tone at full scale on every channel. Behind the pick the limiter works on
+  what the subwoofer is sent, whatever the DSP of the player added, and turns no other speaker
+  down.
+
+Of a stereo item on the front pair the subwoofer plays, to the sample, what the subwoofer of a
+2.1 player plays of a stereo stream, at every setting of the crossover. That holds without a
+DSP or a room correction of the player and while the limiter is idle: a filter of the DSP runs
+ahead of the mono sum in a stereo stream and behind the bass rule here.
+
+Of a stereo item on all speakers or upmixed it plays the bass of the front pair: that of a
+stereo stream well below the split of the placement and less towards it, as the part that goes
+to the other speakers rolls in below 250 Hz. No bound holds for a single note. Measured:
+
+- A centred note on all speakers of 7.1, which has the most speakers a side: 0.04 dB less than
+  of a stereo stream at 80 Hz, 0.19 dB at 120 Hz, 0.82 dB at 180 Hz and 1.06 dB at 195 Hz, at
+  every setting of the crossover.
+- The level between 20 and 200 Hz of the example signals (stereo noise with a 50 Hz tone on
+  one side, and noise that is centred, on one side and partly shared): at most 0.3 dB less.
+- The level between 500 Hz and 8 kHz of those signals, which only a subwoofer with a crossover
+  of its own is sent: never more than of a stereo stream. 3.0 dB less on all speakers with two
+  speakers a side and 4.8 dB less with three, and 0 to 2.2 dB less of the upmix. The sum of
+  every speaker would be that much louder there, and up to 6.9 dB louder of the upmix, which
+  loud passages would have the limiter turn down with the bass.
+
+It does not play the same samples: the split of the placement turns the phase of the bass, for
+the front speakers alike.
+
+The bass management setting above does nothing for a speaker of such a player, which splits
+its bass by the settings of its own crossover. Every speaker next to a subwoofer reports
+`alters_audio`.
+
 ## Changing the DSP while a stream plays
 
 A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead

@@ -194,6 +194,8 @@ from music_assistant.helpers.audio import (
 )
 from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import (
+    SUBWOOFER_BASS_GAIN,
+    SUBWOOFER_LFE_GAIN,
     ComplexFilter,
     RoomCorrectionPreview,
     bass_to_lfe_filter,
@@ -203,6 +205,7 @@ from music_assistant.helpers.dsp import (
     lfe_limiter_filter,
     room_correction_params,
     speaker_delays,
+    speaker_pick_filter,
 )
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
 from music_assistant.helpers.ffmpeg import (
@@ -294,6 +297,10 @@ SPEAKER_CHANNEL_OUTPUT = {
     SpeakerChannel.FRONT_CENTER: "mono",
     SpeakerChannel.LFE: "mono",
 }
+# A subwoofer with a crossover of its own gets the bass of the main speakers of 5.1 or 7.1
+# audio below this frequency: the full range of five or seven speakers together would keep
+# its limiter busy.
+OWN_CROSSOVER_BASS_TOP_HZ = 200
 
 
 class LiveDspAnswer(NamedTuple):
@@ -1631,8 +1638,10 @@ class StreamsAudio:
         queue_id: str | None = None,
         session_id: str | None = None,
         queue_item_id: str | None = None,
-        channel: SpeakerChannel | None = None,
+        channels: Sequence[SpeakerChannel] | None = None,
+        wire_channels: int | None = None,
         with_subwoofer: bool = False,
+        stereo_source: bool = False,
         publish: bool = True,
     ) -> AudioOutputPlan:
         """
@@ -1648,10 +1657,18 @@ class StreamsAudio:
         :param queue_id: Explicit queue identifier for the processing snapshot.
         :param session_id: Explicit queue session identifier for the processing snapshot.
         :param queue_item_id: Queue item for a single-item output path.
-        :param channel: The channel a speaker of the multi-channel player plays, in place
-            of the configured output channels.
+        :param channels: The channels a speaker of the multi-channel player plays, in the
+            order it is sent them, in place of the configured output channels. From a 5.1 or
+            7.1 `input_format`, which holds the audio in the layout of that player, the plan
+            puts out those channels alone.
+        :param wire_channels: The channel count a speaker on one channel is sent from a 5.1
+            or 7.1 `input_format`, with its channel in each of them. None for one.
         :param with_subwoofer: Whether the subwoofer of that multi-channel player plays along,
             which takes over the bass of this speaker.
+        :param stereo_source: Whether a 5.1 or 7.1 `input_format` of that multi-channel player
+            holds a mono or stereo source. The subwoofer then plays the bass of the front
+            pair, which holds the bass of such a source however it is placed, and one with a
+            crossover of its own gets the full range of that pair.
         :param publish: False to keep the plan out of the playback details, for a plan that a
             stream has not taken yet.
         """
@@ -1671,6 +1688,14 @@ class StreamsAudio:
             dsp_config_id = protocol_id
             dsp = self._get_dsp_config(protocol_id)
         room_correction: StoredProfile | None = None
+        # what a speaker picks out of the 5.1 or 7.1 stream of its multi-channel player
+        picked = (
+            tuple(channels)
+            if channels is not None and input_format.channels in MULTI_CHANNEL_LAYOUTS
+            else None
+        )
+        # of a stereo stream a speaker on one channel plays that channel, any other all of it
+        channel = channels[0] if channels is not None and len(channels) == 1 else None
         splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
         # the subwoofer plays the deep notes itself, also in a set that splits the bass itself
         virtual_bass = not splits_bass and not (
@@ -1683,8 +1708,19 @@ class StreamsAudio:
             filter_params.extend(correction[0])
             room_correction = correction[1]
         # ahead of the DSP of the player, which then works on what each speaker plays
-        bass_management = self._get_bass_management_params(player, protocol_id, input_format)
-        filter_params.extend(bass_management)
+        bass_management: list[str | ComplexFilter] = []
+        if picked is None:
+            bass_management = self._get_bass_management_params(player, protocol_id, input_format)
+            filter_params.extend(bass_management)
+        elif splits_bass:
+            filter_params.extend(
+                self._get_crossover_params(
+                    protocol_id,
+                    input_format,
+                    subwoofer=channel == SpeakerChannel.LFE,
+                    stereo_source=stereo_source,
+                )
+            )
         if (
             player
             and not dsp.enabled
@@ -1777,36 +1813,28 @@ class StreamsAudio:
             if channel is not None
             else self.get_output_channels(player, protocol_id)
         )
-        source_channel = None
-        channel_mix = ""
-        # a single channel source is already the downmix and holds no FL/FR to select
-        # from, where a pan would silently resolve every gain to zero
-        if input_format.channels > 1:
-            if channel_value == "left":
-                source_channel = AudioChannel.FL
-                channel_mix = "FL"
-            elif channel_value == "right":
-                source_channel = AudioChannel.FR
-                channel_mix = "FR"
-            elif channel_value == "mono":
-                # both source channels feed the downmix, so report ALL to keep the
-                # output from ever being presented as bit perfect
-                source_channel = AudioChannel.ALL
-                channel_mix = "0.5*FL+0.5*FR"
-        if channel_mix:
-            # the pan runs in the command that emits the handoff format, and it feeds
-            # every channel of it explicitly: leaving ffmpeg to upmix from a single
-            # channel costs 3 dB through its rematrix
-            if (handoff_format or output_format).channels == 1:
-                filter_params.append(f"pan=mono|c0={channel_mix}")
-            else:
-                filter_params.append(f"pan=stereo|c0={channel_mix}|c1={channel_mix}")
-        if splits_bass:
-            filter_params.extend(
-                self._get_crossover_params(
-                    protocol_id, input_format, subwoofer=channel == SpeakerChannel.LFE
+        if picked is not None:
+            # every main speaker feeds the subwoofer, as both sides of a stereo stream do
+            source_channel = AudioChannel.ALL if channel == SpeakerChannel.LFE else None
+            filter_params.append(speaker_pick_filter(picked, input_format.channels, wire_channels))
+            if channel == SpeakerChannel.LFE:
+                # the bass of the main speakers and the LFE together pass full scale. Last, so
+                # that the speaker is sent nothing above it, whatever the DSP of the player adds
+                limiter = SafetyLimiterFilter(enabled=True, ceiling=0)
+                filter_params.extend(
+                    filter_to_ffmpeg_params(limiter, input_format, ir_dir="", irs={})
                 )
+        else:
+            source_channel, channel_params = self._get_channel_selection_params(
+                channel_value, input_format, (handoff_format or output_format).channels
             )
+            filter_params.extend(channel_params)
+            if splits_bass:
+                filter_params.extend(
+                    self._get_crossover_params(
+                        protocol_id, input_format, subwoofer=channel == SpeakerChannel.LFE
+                    )
+                )
 
         output_details = AudioOutputDetails(
             player_ids=sorted(destination_player_ids),
@@ -6575,15 +6603,63 @@ class StreamsAudio:
             *filter_to_ffmpeg_params(high_pass, audio_format, ir_dir="", irs={}) * 2,
         ]
 
+    def _get_channel_selection_params(
+        self, channel_value: str, audio_format: AudioFormat, output_channels: int
+    ) -> tuple[AudioChannel | None, list[str | ComplexFilter]]:
+        """
+        Return what the output channels of a player select of a stereo stream, and the filters.
+
+        :param channel_value: The output channels: stereo, left, right or mono.
+        :param audio_format: The PCM format the filters run at.
+        :param output_channels: The channel count the audio goes out in.
+        :return: The channel of the source that plays (all for the mix of both, None when
+            nothing is selected) and the filters that select it.
+        """
+        source_channel = None
+        channel_mix = ""
+        # a single channel source is already the downmix and holds no FL/FR to select
+        # from, where a pan would silently resolve every gain to zero
+        if audio_format.channels > 1:
+            if channel_value == "left":
+                source_channel = AudioChannel.FL
+                channel_mix = "FL"
+            elif channel_value == "right":
+                source_channel = AudioChannel.FR
+                channel_mix = "FR"
+            elif channel_value == "mono":
+                # both source channels feed the downmix, so report ALL to keep the
+                # output from ever being presented as bit perfect
+                source_channel = AudioChannel.ALL
+                channel_mix = "0.5*FL+0.5*FR"
+        if not channel_mix:
+            return source_channel, []
+        # the pan runs in the command that emits the handoff format, and it feeds
+        # every channel of it explicitly: leaving ffmpeg to upmix from a single
+        # channel costs 3 dB through its rematrix
+        if output_channels == 1:
+            return source_channel, [f"pan=mono|c0={channel_mix}"]
+        return source_channel, [f"pan=stereo|c0={channel_mix}|c1={channel_mix}"]
+
     def _get_crossover_params(
-        self, protocol_id: str, audio_format: AudioFormat, *, subwoofer: bool
+        self,
+        protocol_id: str,
+        audio_format: AudioFormat,
+        *,
+        subwoofer: bool,
+        stereo_source: bool = False,
     ) -> list[str | ComplexFilter]:
         """
         Return the filters that split the bass between a subwoofer and the main speakers.
 
+        In a 5.1 or 7.1 format the main speakers and the subwoofer each have a channel. The
+        filters of the subwoofer put what it plays on the LFE channel: the bass of every main
+        speaker and the LFE of the audio. That channel can pass full scale behind them.
+
         :param protocol_id: The id of the protocol of the multi-channel player.
         :param audio_format: The PCM format the filters run at.
         :param subwoofer: True for the subwoofer, False for a main speaker that plays with it.
+        :param stereo_source: Whether a 5.1 or 7.1 format holds a mono or stereo source, of
+            which the subwoofer plays the front pair alone.
         """
         config = self.mass.config
         frequency = config.get_protocol_value(
@@ -6595,12 +6671,37 @@ class StreamsAudio:
         # two 12 dB/oct sections make the Linkwitz-Riley low-pass and high-pass that sum
         # flat; next to main speakers that play the full range, one section adds the least
         # bass around the crossover
+        level = 0
         if subwoofer:
             mode = HighLowPassMode.LOW_PASS
             own_crossover = config.get_protocol_value(
                 protocol_id, CONF_SUBWOOFER_OWN_CROSSOVER, DEFAULT_SUBWOOFER_OWN_CROSSOVER
             )
             sections = 0 if own_crossover else 2 if high_pass_mains else 1
+            # a gain above 0 dB clips loud bass
+            level = min(
+                config.get_protocol_value(
+                    protocol_id, CONF_SUBWOOFER_LEVEL, DEFAULT_SUBWOOFER_LEVEL
+                ),
+                0,
+            )
+            if audio_format.channels in MULTI_CHANNEL_LAYOUTS:
+                if own_crossover and not stereo_source:
+                    frequency, sections = OWN_CROSSOVER_BASS_TOP_HZ, 1
+                # the low-pass is on the bass of the main speakers alone: the LFE of the
+                # audio plays at its full range, as on a player with one output for it
+                bass = bass_to_lfe_filter(
+                    audio_format,
+                    frequency,
+                    bass_gain=SUBWOOFER_BASS_GAIN,
+                    lfe_gain=SUBWOOFER_LFE_GAIN,
+                    sections=sections,
+                    # what a placement adds on the other speakers is no bass, and would
+                    # reach a subwoofer with a crossover of its own at its full range
+                    front_pair_only=stereo_source,
+                )
+                # the subwoofer plays the LFE channel alone, so a gain on the stream is its level
+                return [bass, f"volume={level}dB"] if level else [bass]
         else:
             mode = HighLowPassMode.HIGH_PASS
             sections = 2 if high_pass_mains else 0
@@ -6609,15 +6710,7 @@ class StreamsAudio:
         )
         # a high-pass or low-pass reads no impulse response
         params = filter_to_ffmpeg_params(section, audio_format, ir_dir="", irs={}) * sections
-        if subwoofer and (
-            # a gain above 0 dB clips loud bass
-            level := min(
-                config.get_protocol_value(
-                    protocol_id, CONF_SUBWOOFER_LEVEL, DEFAULT_SUBWOOFER_LEVEL
-                ),
-                0,
-            )
-        ):
+        if level:
             params.append(f"volume={level}dB")
         return params
 
