@@ -1029,9 +1029,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         :param start_position: Position in seconds to start an audiobook or episode at, instead
             of its resume position.
         """
-        # cancel any pending play_index calls for this queue to prevent conflicts
-        self.mass.cancel_timer(f"queue_play_index_{queue_id}")
-        self._set_transitioning(queue_id, False)
+        # media that is only enqueued starts nothing, so a step (next, previous) that has not
+        # played yet still plays its item
+        if option not in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT):
+            # cancel any pending play_index calls for this queue to prevent conflicts
+            self.mass.cancel_timer(f"queue_play_index_{queue_id}")
+            self._set_transitioning(queue_id, False)
         if not (queue := self.get(queue_id)):
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
         queue_data = self._queue_data[queue_id]
@@ -1523,7 +1526,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         """Return whether an enqueue starts the queue afresh, as anything but ADD does once it ended."""
         return not queue_data.items or (queue_data.queue.ended and option != QueueOption.ADD)
 
-    async def _enter_dynamic_mode(self, queue_id: str, option: QueueOption | None) -> None:
+    async def _enter_dynamic_mode(  # noqa: PLR0915
+        self, queue_id: str, option: QueueOption | None
+    ) -> None:
         """
         (Re)build a queue's upcoming tail into a single bounded managed pool over all its sources.
 
@@ -1568,7 +1573,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # discarding must not exclude its own tracks from it). The queue keeps its old items until
         # the pool is in: players keep reading it during the fetch, which can take a while. Player
         # reconciliation is held off meanwhile, so a track change does not start a refill of the
-        # tail being replaced.
+        # tail being replaced. A step (next, previous) that has not played yet holds it off
+        # already, and keeps doing so until its item plays.
+        step_pending = queue_data.transitioning
         self._set_transitioning(queue_id, True)
         play_action = ExitStack()
         try:
@@ -1635,7 +1642,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 self._ensure_current_index(queue_id)
         finally:
             play_action.close()
-            self._set_transitioning(queue_id, False)
+            if not step_pending:
+                self._set_transitioning(queue_id, False)
             if queue_data.retired_source_items:
                 # the used-up sources wait for the items and the position the queue ended up with
                 self.signal_update(queue_id)
@@ -1681,7 +1689,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         """
         queue_data = self._queue_data[queue_id]
         # player reconciliation is held off during the fetch, so a track change does not start a
-        # refill that hands out the same tracks
+        # refill that hands out the same tracks; a step (next, previous) that has not played yet
+        # holds it off already, and keeps doing so until its item plays
+        step_pending = queue_data.transitioning
         self._set_transitioning(queue_id, True)
         try:
             tracks = await self._managed_pool.blend(queue_id, sources)
@@ -1698,7 +1708,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 keep_remaining=False,
             )
         finally:
-            self._set_transitioning(queue_id, False)
+            if not step_pending:
+                self._set_transitioning(queue_id, False)
             if queue_data.retired_source_items:
                 # the used-up sources wait for the items and the position the queue ended up with
                 self.signal_update(queue_id)

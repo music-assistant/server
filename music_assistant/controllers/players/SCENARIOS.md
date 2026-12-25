@@ -1522,6 +1522,17 @@ to the next track, which starts on all three once Den has started up (GROUP-40).
   - `test_group_power_on.py::test_a_group_that_waits_for_a_member_holds_no_player_meanwhile`
   - `test_group_power_on.py::test_a_next_on_a_group_that_waits_for_a_member_runs_at_once`
 
+### BUSY-15 · A Next moves on when media is enqueued right behind it
+
+Den plays the first of its tracks. An automation tops up the queue while the user skips: each of
+two quick Nexts has media enqueued right behind it, added, set to play next, or set to replace
+what is next. The queue shows the second track and then the third, never the first one again, and
+the speaker gets only the third. The same holds when what is added is a mix, which makes the queue
+a dynamic one.
+
+- End-to-end: **yes**. Send the enqueue within a second of the Next.
+- Proven by: `test_commands.py::test_a_next_moves_on_when_media_is_enqueued_right_behind_it`
+
 ## What a stopped player keeps for a moment
 
 A player that stops still names what it played for a moment, so a playback that is replaced, and

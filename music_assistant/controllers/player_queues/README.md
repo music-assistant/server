@@ -343,8 +343,8 @@ when the player moved on in the meantime, the index follows that item to where i
 
 A next or previous moves the queue's current item at once, so clients show the new item, and
 plays it after a one-second debounce, so a burst of presses plays only the last one. The queue
-ignores its player's updates until then, and a play action that starts meanwhile drops the
-pending step.
+ignores its player's updates until then. Media that starts to play meanwhile drops the pending
+step; media that is only enqueued (*add*, *next*, *replace next*) leaves it in place.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
