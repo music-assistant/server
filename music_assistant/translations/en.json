@@ -2436,7 +2436,7 @@
   "provider.opensubsonic.errors.secure_connection_failed": "Could not open a secure connection to {0}. If the server only serves plain http, use an http:// address.",
   "provider.opensubsonic.manifest.description": "Stream music from your OpenSubsonic compatible server, such as Navidrome or Gonic.",
   "provider.opensubsonic.media.recommendations.starred_items.name": "Starred Items",
-  "provider.opensubsonic.setup_flow.api_key.description": "Enter the address of your server and the API key you got there.",
+  "provider.opensubsonic.setup_flow.api_key.description": "Enter the address of your server and an API key. You create that key on your server, in the settings of your account.",
   "provider.opensubsonic.setup_flow.api_key.title": "Connect to your music server",
   "provider.opensubsonic.setup_flow.auth_method.description": "This works with servers that support the OpenSubsonic API, such as Navidrome and Gonic.",
   "provider.opensubsonic.setup_flow.auth_method.title": "Connect to your music server",

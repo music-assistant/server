@@ -79,7 +79,7 @@
     },
     "api_key": {
       "title": "Connect to your music server",
-      "description": "Enter the address of your server and the API key you got there."
+      "description": "Enter the address of your server and an API key. You create that key on your server, in the settings of your account."
     }
   },
   "media": {
