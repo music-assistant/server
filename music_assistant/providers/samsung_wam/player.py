@@ -11,7 +11,7 @@ from music_assistant_models.player import DeviceInfo, PlayerMedia
 
 from music_assistant.constants import IcyMetadata, PlaybackMethod
 from music_assistant.helpers.util import is_valid_mac_address
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlaybackQuirk, PlayerProtocol
 
 from .consts import (
     MANUFACTURER_NAME,
@@ -98,9 +98,9 @@ class WamPlayer(PlayerProtocol):
         return True
 
     @property
-    def requires_content_length(self) -> bool:
-        """Return if the speaker needs a Content-Length on a stream that has no length."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the speaker in how it wants its audio delivered."""
+        return {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
 
     @property
     def default_icy_metadata(self) -> IcyMetadata | None:

@@ -370,30 +370,30 @@ Any other stream carries none, and neither does a live HLS stream (see [A Stream
 
 An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a user setting:
 
-- A player that is built around files (`PlayerProtocol.fetches_files`, see [Players by Trait](#players-by-trait)) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
+- A player that is built around files (`PlaybackQuirk.FETCHES_FILES`, see [Players by Trait](#players-by-trait)) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
   - A player whose playable formats name HLS for a codec (for FLAC) gets them in that codec as an HLS stream, which declares its length in its playlist.
   - When it takes the codec only as HLS, everything without a length in that codec goes out as a live HLS stream: the flow stream, a radio station, a live source, and an item that can not declare its length, see below.
   - A Bluesound player takes FLAC as a stream too and gets those as a plain stream: BluOS hands a live HLS playlist to an ffmpeg that can not play it.
-- A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`, see [Players by Trait](#players-by-trait)) gets one on every stream that has none of its own.
+- A player that stops or loops the audio without a length (`PlaybackQuirk.REQUIRES_CONTENT_LENGTH`, see [Players by Trait](#players-by-trait)) gets one on every stream that has none of its own.
   - The flow stream, a live source and a single item declare 12 hours of audio (`DECLARED_STREAM_LENGTH_SECONDS`), and the stream of a universal group 4 GiB: a length they never reach.
   - Such a player drops the audio it still holds when its stream closes, so a stream stays open until the player has played out what it received (at most `STREAM_MAX_LEAD_OUT_SECONDS`) and is then closed: a single item once its audio is sent, after the route released the item, and the flow stream at the end of the queue. A single item is played out once the player's position reaches what the stream sent, or the queue no longer plays it: it moved on to another item or another session, or it paused or stopped.
   - An announcement is rendered in full and sent with its real length, as is every part of an HLS stream.
 
 #### Players by Trait
 
-The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` and `PlayableFormat` in `models/player_protocol.py`), which each provider sets in its `player.py`.
+The traits are properties of a player's protocol (`PlayerProtocol`, `PlaybackQuirk`, `Delivery` and `PlayableFormat` in `models/player_protocol.py`), which each provider sets in its `player.py`. It declares the quirks of a player in `default_playback_quirks`, and the server reads them from `playback_quirks`.
 
 | Trait | What the player gets | Players |
 |-------|----------------------|---------|
-| `fetches_files` | A track, a podcast episode or an audiobook as a file with its real length | Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms, Bluesound players and Cast devices |
+| `PlaybackQuirk.FETCHES_FILES` | A track, a podcast episode or an audiobook as a file with its real length | Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms, Bluesound players and Cast devices |
 | `Delivery.HLS` in the `PlayableFormat.deliveries` of a codec | A track, a podcast episode or an audiobook in that codec as an HLS stream with its length | For FLAC only: Sonos S2 speakers, Bluesound players and Cast devices |
 | `Delivery.HLS` without `Delivery.STREAM` | Every stream without a length in that codec as a live HLS stream | For FLAC only: Sonos S2 speakers and Cast devices |
 | `Delivery.STREAM` | A stream without a length, for what goes out in no other way | Every player, apart from a codec it takes only as HLS |
 | None: the provider calls `get_stream()` | Raw PCM of the same media | AirPlay, Sendspin, Snapcast, the MSX bridge and the universal group |
 | `follows_source_play_times` | The play times of a live source that gives them, and its audio as early as the source can send it (see [Live Sources](#live-sources)) | Sendspin |
-| `requires_content_length` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
-| `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
-| `requires_zero_wav_data_size` | A data size of zero in the header of a WAV stream whose length is unknown, where every other player gets 0xFFFFFFFF | HEOS devices, which stop near 2 GiB of audio at 0xFFFFFFFF |
+| `PlaybackQuirk.REQUIRES_CONTENT_LENGTH` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
+| `PlaybackQuirk.REQUIRES_COMPLETE_FILES` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
+| `PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE` | A data size of zero in the header of a WAV stream whose length is unknown, where every other player gets 0xFFFFFFFF | HEOS devices, which stop near 2 GiB of audio at 0xFFFFFFFF |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
 | `default_icy_metadata` | The titles inside its streams without an end unless the user turns that off, or no setting for it when it is None (see [Titles in the Stream](#titles-in-the-stream)) | On: Sonos S1 and S2 speakers and Raumfeld rooms. None: Cast devices, squeezelite players, MusicCast devices, Samsung WAM speakers, Fully Kiosk and ESPHome media players |
@@ -410,7 +410,7 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 
 ### A Track as a File
 
-A player that is built around files (`PlayerProtocol.fetches_files`) wants the length of a track up front, and pauses, resumes and seeks by asking for a part of the file. For such a player `serve_queue_item_stream` serves a track as a WAV or an MP3 file: a `Content-Length`, `Accept-Ranges: bytes`, and a `206` for a `Range` request. A podcast episode and an audiobook are served the same way, and what is said of a track below holds for them. The flow stream, a radio station and a live source are never a file.
+A player that is built around files (`PlaybackQuirk.FETCHES_FILES`) wants the length of a track up front, and pauses, resumes and seeks by asking for a part of the file. For such a player `serve_queue_item_stream` serves a track as a WAV or an MP3 file: a `Content-Length`, `Accept-Ranges: bytes`, and a `206` for a `Range` request. A podcast episode and an audiobook are served the same way, and what is said of a track below holds for them. The flow stream, a radio station and a live source are never a file.
 
 `ItemDelivery.item_delivery` (`delivery.py`) decides: an item goes out in the first way the player takes its codec in (`PlayerProtocol.deliveries_for`: the ways its playable formats name and only those, else a file for a player that fetches files, and a stream last) that the item can have, else as a stream without a length.
 
@@ -460,7 +460,7 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 
 - Audio that ends before the declared length ends the file in one of two ways.
   - For most players the body just ends; from then on the file has its real size, and a request at or past it gets a `416` with that size.
-  - A player that takes that answer as an error instead of as the end of the track (`PlayerProtocol.requires_complete_files`, see [Players by Trait](#players-by-trait)) gets a file that keeps its declared size: the rest of the body is silence, and so is every later part at or past the end of the audio (`FileStream.audio_end`), which is answered without an encode.
+  - A player that takes that answer as an error instead of as the end of the track (`PlaybackQuirk.REQUIRES_COMPLETE_FILES`, see [Players by Trait](#players-by-trait)) gets a file that keeps its declared size: the rest of the body is silence, and so is every later part at or past the end of the audio (`FileStream.audio_end`), which is answered without an encode.
     - `FileStream.silence` makes it from the offsets alone, so the same offset keeps giving the same bytes: zeros in a WAV file, and in an MP3 file the frames it has there, each a header as the encoder writes it for a frame of silence and no audio data. It starts where the encode really ended, so the size is exact whatever a resampler rounds.
   - Only a source that was read out for a player that stayed ends a file either way: an encode also ends when its audio is taken away, its player hangs up or the session is replaced, and then nothing is filled and no size is set.
   - A file that misses more than `MAX_FILL_SECONDS` of audio is not filled either and ends as it does for every other player: its item lists far more than the audio that plays has (a preview of a track), and ending early costs the player no more than the audio it still holds.
@@ -906,10 +906,10 @@ to 192 kHz.
   second time: a full buffer evicts audio the read ahead has passed (one of 60 seconds keeps
   12 behind the reader), and a buffer that is not seekable hands out each second once.
 - Starting on nothing is right for the first item of a stream, an item that fades in (over
-  the item before it, or after a resume), an item behind one that was not placed or that has
-  another PCM format, and a read at another playback speed, which leaves no frame count to
-  cut by. An item that faded in or played at another speed leaves its end to the item after
-  it as any other does.
+  the item before it, or after a resume), an item that plays again from its start after a mix
+  that failed, an item behind one that was not placed or that has another PCM format, and a
+  read at another playback speed, which leaves no frame count to cut by. Each of these leaves
+  its end to the item after it as any other does.
 - The item streams of a player that plays its items gapless itself each start on nothing, as
   every filter of the player's output plan does there: only the player knows whether it plays
   the stream behind the item before it or after a skip, and audio the listener did not hear is
@@ -1031,9 +1031,9 @@ that stream. These helpers make that, for the provider of such a player:
   for 3.0, 3.1, 4.0, 4.1, 5.0 and 5.1, eight for 7.1, and none for a layout that plays in a
   stereo stream (a stereo pair, 2.1 and 1.1). In a stream of six channels the surround pair of
   the layout is the surround pair of 5.1.
-- `get_ffmpeg_layout_filter()` brings audio into the layout, as the first filter of a read
-  that leaves FFmpeg's own widening out. A channel of the stream that the layout has no speaker
-  for is silent to the sample. A 5.1 or 7.1 source is folded by the names of its channels in
+- `get_ffmpeg_layout_filter()` brings audio into the layout, in place of FFmpeg's own widening
+  or fold of the channel count. A channel of the stream that the layout has no speaker for is
+  silent to the sample. A 5.1 or 7.1 source is folded by the names of its channels in
   two `aresample` steps, into the speakers of the layout and back into the names of the stream,
   with `rematrix_maxval=1` as in the buffer: a channel without a speaker goes to the speakers
   next to it, and every channel is turned down so far that channels at full scale together
@@ -1061,6 +1061,34 @@ right side mirrors the left one):
 | 4.0, 4.1 | front 0.586 + centre 0.414, surround 0.586 | front 0.586 + centre 0.414, surround 0.586 + rear 0.414 |
 | 5.0, 5.1 | as it is | every channel 0.586, surround 0.586 + rear 0.414 |
 | 7.1 | as it is, its surround pair on the side pair | as it is |
+
+**A continuous stream of such a player is built in its layout.** One that held every item as
+plain 5.1 for the speakers to fold would play a stereo item too quiet, as the fold turns down
+every channel it is given: 4.65 dB into a layout of three or four main speakers. So the
+protocol that pulls the stream names the layout and its stereo upmix choice
+(`get_stream(flow_layout=)`, a `FlowLayout`), in the channel count of the stream of that
+layout, and its speakers pick their channels from a stream nothing folds again.
+`get_queue_flow_stream()` hands the layout to every read of an item it opens: the read of the
+item, the read ahead of a crossfade and the read after a mix that failed.
+
+`get_queue_item_stream()` brings the item into the layout from what its buffer holds, after
+the volume normalization of the item:
+
+- A mono or stereo item is placed by the choice the layout names, whatever the player stores
+  for itself, with the lead-in of a placement described above. So it keeps its level.
+- A wider item is folded from the channel count of its buffer, behind its volume normalization
+  as a fold by whoever plays it by itself is. A 7.1 item in a stream of six channels is folded
+  twice, as its buffer holds it as 5.1: on a layout of three main speakers its fronts and
+  centre play at 0.343 (0.414 when it plays by itself), its side pair at 0.243 and its rear
+  pair at 0.172 (0.293 each), and on one of four main speakers every channel plays 4.65 dB
+  lower (its fronts at 0.343 for 0.586). A layout of five main speakers plays it the same
+  both ways.
+- A layout with a speaker on every channel of its stream (5.1, 7.1) folds nothing: its
+  stream is that of a player with that output and that stereo upmix choice.
+
+Only the items of a continuous stream are read this way. An item of a player that plays item
+by item, a radio station and a live source are read without the layout, also when a layout is
+named for them, and whoever plays them folds them.
 
 The output plan of a speaker (`get_player_output_plan()` with `channels=`) reads a 5.1 or 7.1
 stream in this order:
@@ -1112,6 +1140,26 @@ to the other speakers rolls in below 250 Hz. No bound holds for a single note. M
 
 It does not play the same samples: the split of the placement turns the phase of the bass, for
 the front speakers alike.
+
+A continuous stream in the layout of the player does not tell which of its items are stereo,
+so no plan of such a stream names a stereo source and its subwoofer adds every main speaker
+for each item. The bass of a stereo item lies on the front pair, so well below the split of
+the placement that sum is the bass of the front pair, as of a stereo stream. Towards 250 Hz it
+grows with the part of the item on the other speakers, and no bound holds for a single note.
+Measured against a stereo stream, at a crossover of 80, 120 and 200 Hz alike:
+
+- A centred note on all speakers of 7.1: 0.07 dB more at 80 Hz, 0.31 dB at 120 Hz and 1.25 dB
+  at 180 Hz.
+- A note of the upmix in 7.1 that one side plays a quarter cycle ahead: 0.14 dB more at 80 Hz,
+  0.64 dB at 120 Hz and 2.4 dB at 180 Hz.
+- The level between 20 and 200 Hz of the example signals: at most 0.04 dB more at a crossover
+  of 80 Hz and 0.4 dB more at 200 Hz.
+
+A subwoofer with a crossover of its own gets every item of such a stream through the section
+at 200 Hz, and a stereo stream at full range. The section takes 0.5 dB at 120 Hz and 2.2 dB
+at 180 Hz, and the sum adds what the notes above show: at 180 Hz a stereo item is between
+2.2 dB lower and 0.2 dB higher than of a stereo stream, and the example signals are up to
+0.7 dB lower between 20 and 200 Hz.
 
 The bass management setting above does nothing for a speaker of such a player, which splits
 its bass by the settings of its own crossover. Every speaker next to a subwoofer reports

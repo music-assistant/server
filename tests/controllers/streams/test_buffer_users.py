@@ -808,7 +808,7 @@ def _start_request(
     """
     player = MagicMock()
     player.stop_called = False
-    player.requires_content_length = False
+    player.playback_quirks = set()
     rig.mass.players.get_output_protocol.return_value = player
     rig.audio.select_pcm_format = AsyncMock(return_value=PCM_FORMAT)  # type: ignore[method-assign]
     rig.audio.get_output_format = AsyncMock(  # type: ignore[method-assign]

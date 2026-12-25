@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
@@ -42,8 +43,11 @@ if TYPE_CHECKING:
 
 # the id clients start a Home Assistant sign-in with
 SIGN_IN_METHOD_ID: Final = "homeassistant"
-# the errors keep the generic sign-in failure the clients show for them
+IDP_UNREACHABLE: Final = "idp_unreachable"
+# the other errors keep the generic sign-in failure the clients show for them
 SIGN_IN_FAILED: Final = "authentication_failed"
+# an authorization code as Home Assistant issues them (URL safe characters only)
+HA_AUTH_CODE_RE: Final = re.compile(r"[A-Za-z0-9._~-]{1,512}")
 # Seconds the URLs Home Assistant reports for itself are reused, and after a failed lookup
 HA_NETWORK_URLS_TTL: Final = 300
 HA_NETWORK_URLS_RETRY: Final = 30
@@ -119,7 +123,7 @@ class HomeAssistantAuthProvider(AuthProvider):
         else:
             ha_url = await self._get_server_target_ha_url()
         if not ha_url:
-            raise LoginFlowError(SIGN_IN_FAILED, "Home Assistant is not reachable")
+            raise LoginFlowError(IDP_UNREACHABLE, "Home Assistant is not reachable")
         # Use base_url of callback as client_id (same as HA provider does)
         return cast(
             "str",
@@ -144,6 +148,8 @@ class HomeAssistantAuthProvider(AuthProvider):
         """
         if not (code := params.get("code")):
             raise LoginFlowError(SIGN_IN_FAILED, "No authorization code received")
+        if not HA_AUTH_CODE_RE.fullmatch(code):
+            raise LoginFlowError(SIGN_IN_FAILED, "Invalid authorization code")
 
         try:
             # Use base_url of callback as client_id (same as HA provider does)
@@ -193,6 +199,21 @@ class HomeAssistantAuthProvider(AuthProvider):
         :param pending: The sign-in the account was verified for.
         :raises AuthenticationFailed: If no user may sign in with the account.
         """
+        auth = self.mass.webserver.auth
+        if pending.purpose == "link":
+            link_user = await auth.identities.get_linkable_user(pending.link_user_id)
+            linked_user = await auth.get_user_by_provider_link(
+                AuthProviderType.HOME_ASSISTANT, identity.subject, include_disabled=True
+            )
+            if linked_user and linked_user.user_id != link_user.user_id:
+                raise AuthenticationFailed(
+                    "This sign-in is linked to another user",
+                    translation_key="login_identity_linked_elsewhere",
+                )
+            await auth.link_user_to_provider(
+                link_user, AuthProviderType.HOME_ASSISTANT, identity.subject
+            )
+            return link_user
         allow_create = bool(self.mass.webserver.config.get_value(CONF_AUTH_ALLOW_SELF_REGISTRATION))
         try:
             user = await get_or_create_ha_user(

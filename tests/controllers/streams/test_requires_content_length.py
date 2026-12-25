@@ -23,6 +23,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.audio import calculate_content_length
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.common import MockProtocol, MockProvider, pass_live_dsp_through
 from tests.controllers.streams.route_rig import real_streams_controller
 
@@ -65,9 +66,9 @@ class _ContentLengthProtocol(MockProtocol):
     """A protocol that needs a content length."""
 
     @property
-    def requires_content_length(self) -> bool:
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
         """Return that the player needs a content length."""
-        return True
+        return {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
 
 
 def _queue_item(duration: int | None) -> QueueItem:
@@ -107,7 +108,7 @@ def _controller(queue_item: QueueItem, requires_content_length: bool) -> Any:
     player = (
         _ContentLengthProtocol(MockProvider("test", mass=ctrl.mass), PLAYER_ID, "Player")
         if requires_content_length
-        else MagicMock(requires_content_length=False)
+        else MagicMock(playback_quirks=set())
     )
     ctrl._active_output_streams = 0
     ctrl._queue_stream_requests._requested_item_ids.return_value = set()

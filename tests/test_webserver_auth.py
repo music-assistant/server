@@ -75,6 +75,8 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AuthTransport,
+    ExternalIdentity,
+    LoginFlowError,
     PendingLogin,
 )
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
@@ -82,7 +84,7 @@ from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.mass import MusicAssistant
-from music_assistant.models.auth_provider import AuthProvider
+from music_assistant.models.auth_provider import AuthProvider, ProvisioningSettings
 from tests.common import set_music_source_access
 
 # the port of every stub websocket connection, so that one from the address the stub gateway
@@ -1696,11 +1698,37 @@ def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
         available=True,
         unloading=False,
         requires_redirect=True,
+        requires_https_callback=False,
     )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")
     provider.supports_remote_app = AsyncMock(return_value=True)
+
+    async def resolve_user(identity: ExternalIdentity, pending: PendingLogin) -> User:
+        return await auth_manager.identities.resolve_federated_user(
+            identity, pending, ProvisioningSettings()
+        )
+
+    provider.resolve_user = resolve_user
     auth_manager.mass._providers["oauth"] = provider
     return provider
+
+
+async def _linked_identity(auth_manager: AuthenticationManager, user: User) -> ExternalIdentity:
+    """
+    Link the user to an account at the stub provider and return the identity of that account.
+
+    :param auth_manager: The authentication manager of the user.
+    :param user: The user to link.
+    """
+    identity = ExternalIdentity(
+        provider_type=AuthProviderType.OIDC,
+        issuer="https://idp.example.com",
+        subject=f"sub_{user.username}",
+        username=user.username,
+        display_name=user.display_name,
+    )
+    await auth_manager.identities.add_identity(user.user_id, "oauth", identity)
+    return identity
 
 
 @pytest.mark.parametrize("return_url", ["javascript:alert(1)", "https:///no-host"])
@@ -1966,6 +1994,44 @@ async def test_sign_in_only_calls_back_on_a_configured_url(
     assert callback_base == expected_callback_base
 
 
+@pytest.mark.parametrize(
+    "return_url",
+    [None, f"{LAN_URL}/#/home", f"{PUBLIC_URL}/#/home"],
+    ids=["no_return_url", "base_url", "external_url"],
+)
+async def test_a_provider_that_needs_https_calls_back_on_the_external_url(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock, return_url: str | None
+) -> None:
+    """
+    A provider that needs https gets the https External URL, wherever the sign-in started.
+
+    :param return_url: The URL the sign-in returns to.
+    """
+    oauth_provider.requires_https_callback = True
+    with _webserver_urls(PUBLIC_URL):
+        await auth_manager.get_authorization_url("oauth", return_url)
+
+    assert _started_login(oauth_provider).redirect_uri == f"{PUBLIC_URL}/auth/callback"
+
+
+@pytest.mark.parametrize("external_url", [None, "http://ma.example.com"])
+async def test_a_provider_that_needs_https_is_refused_without_an_https_external_url(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock, external_url: str | None
+) -> None:
+    """
+    Without an https External URL the sign-in tells what is missing.
+
+    :param external_url: The configured External URL.
+    """
+    oauth_provider.requires_https_callback = True
+    with _webserver_urls(external_url), pytest.raises(LoginFlowError) as err:
+        await auth_manager.get_authorization_url("oauth")
+
+    assert err.value.translation_key == "https_external_url_required"
+    oauth_provider.build_authorization_url.assert_not_awaited()
+    assert not auth_manager.pending_logins._pending
+
+
 async def test_login_page_behind_a_proxy_calls_back_on_the_external_url(
     auth_manager: AuthenticationManager, oauth_provider: MagicMock
 ) -> None:
@@ -1984,6 +2050,71 @@ async def test_login_page_behind_a_proxy_calls_back_on_the_external_url(
     assert callback_base == PUBLIC_URL
 
 
+@pytest.mark.parametrize(
+    ("path", "host", "expected_callback_base"),
+    [
+        ("/ws", "192.168.1.10:8095", LAN_URL),
+        ("/ws", "ma.example.com", PUBLIC_URL),
+        ("/ws?webrtc_session_id=live", "127.0.0.1:8095", PUBLIC_URL),
+    ],
+    ids=["local", "external_url", "remote_access"],
+)
+async def test_a_sign_in_test_returns_to_the_address_a_sign_in_returns_to(
+    auth_manager: AuthenticationManager,
+    oauth_provider: MagicMock,
+    path: str,
+    host: str,
+    expected_callback_base: str,
+) -> None:
+    """
+    A test and a sign-in over the same connection give the identity provider one address.
+
+    :param path: The websocket request path of the connection.
+    :param host: The host the connection was opened on.
+    :param expected_callback_base: The server URL the callback is expected on.
+    """
+    with (
+        _remote_access_gateway(auth_manager, "127.0.0.1", {"live"}),
+        _calling_client(auth_manager, path, {"Host": host}, "127.0.0.1"),
+        _webserver_urls(PUBLIC_URL),
+    ):
+        await auth_manager.get_auth_url("oauth")
+        sign_in = _started_login(oauth_provider)
+        oauth_provider.build_authorization_url.reset_mock()
+        test = await auth_manager.start_sign_in_test(oauth_provider)
+
+    assert _started_login(oauth_provider).redirect_uri == sign_in.redirect_uri
+    assert sign_in.redirect_uri == f"{expected_callback_base}/auth/callback"
+    auth_manager.end_sign_in_test(test)
+
+
+@pytest.mark.parametrize(
+    ("https_only", "expected_callback_base"), [(False, LAN_URL), (True, PUBLIC_URL)]
+)
+async def test_a_sign_in_test_over_ingress_returns_to_the_server_itself(
+    auth_manager: AuthenticationManager,
+    oauth_provider: MagicMock,
+    https_only: bool,
+    expected_callback_base: str,
+) -> None:
+    """
+    A test works over Ingress, which offers no sign-in, and returns outside of Ingress.
+
+    :param https_only: Whether the identity provider only returns to an https address.
+    :param expected_callback_base: The server URL the callback is expected on.
+    """
+    with (
+        patch.object(websocket_client, "is_request_from_ingress_proxy", return_value=True),
+        _calling_client(auth_manager, "/ws", {"Host": "ma.example.com"}, "172.30.32.2"),
+        _webserver_urls(PUBLIC_URL),
+    ):
+        test = await auth_manager.start_sign_in_test(oauth_provider, https_only=https_only)
+
+    redirect_uri = _started_login(oauth_provider).redirect_uri
+    assert redirect_uri == f"{expected_callback_base}/auth/callback"
+    auth_manager.end_sign_in_test(test)
+
+
 async def test_no_redirect_sign_in_over_ingress(
     auth_manager: AuthenticationManager, oauth_provider: MagicMock
 ) -> None:
@@ -1997,6 +2128,7 @@ async def test_no_redirect_sign_in_over_ingress(
     assert result == {
         "authorization_url": None,
         "error": "Sign-in with a redirect is not available over Ingress",
+        "translation_key": "authentication_failed",
     }
     oauth_provider.build_authorization_url.assert_not_awaited()
     assert not auth_manager.pending_logins._pending
@@ -2121,7 +2253,9 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
 ) -> None:
     """An app sign-in is exchanged once, with the matching verifier, for a token of its user."""
     user = await auth_manager.create_user(username="remote", display_name="Remote User")
-    oauth_provider.resolve_user.return_value = user
+    oauth_provider.complete_authorization = AsyncMock(
+        return_value=await _linked_identity(auth_manager, user)
+    )
     pending = _start_app_sign_in(auth_manager)
 
     result = _as_sent(
@@ -2152,7 +2286,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
         ("app", "idp_code", "wrong-verifier", False, "authentication_failed"),
         ("server", "idp_code", CLIENT_VERIFIER, False, "authentication_failed"),
         ("app", "idp_code", CLIENT_VERIFIER, True, "sign_in_expired"),
-        ("app", "idp_code&code_verifier=x", CLIENT_VERIFIER, False, "authentication_failed"),
+        ("app", "idp_code\n", CLIENT_VERIFIER, False, "authentication_failed"),
     ],
     ids=["wrong_verifier", "server_target", "expired", "malformed_code"],
 )
@@ -2235,7 +2369,9 @@ async def test_failed_exchanges_are_rate_limited_per_connection(
 ) -> None:
     """After repeated failures a connection is throttled, while other connections are not."""
     user = await auth_manager.create_user(username="remote")
-    oauth_provider.resolve_user.return_value = user
+    oauth_provider.complete_authorization = AsyncMock(
+        return_value=await _linked_identity(auth_manager, user)
+    )
     set_current_client_id("connection-a")
     try:
         for _ in range(3):

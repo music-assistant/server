@@ -64,7 +64,6 @@ async def _serve(
     """
     ctrl, _provider, player, _store = _controller(session)
     player.icy_metadata = icy_metadata
-    player.requires_content_length = False
     player.live_stream_head_start.return_value = None
     player.group_members = []
     ctrl.audio = MagicMock()

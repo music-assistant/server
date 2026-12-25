@@ -156,6 +156,15 @@ SETUP_TIMED_OUT_MESSAGE = (
     f"Setup was not completed within {SETUP_WINDOW_MINUTES} minutes of Music Assistant "
     "starting. Restart Music Assistant to try again."
 )
+# The page that ends a sign-in test, which signs nobody in
+SIGN_IN_TEST_DONE_HTML: Final = """
+<html>
+<body onload="window.close();">
+    <h1>The sign-in worked</h1>
+    <p>You may now close this window.</p>
+</body>
+</html>
+"""
 
 
 def _get_publish_addresses(
@@ -303,6 +312,7 @@ class WebserverController(CoreController):
         redirect_target: RedirectTarget = "server",
         return_url: str | None = None,
         request_host: str | None = None,
+        https_only: bool = False,
     ) -> str | None:
         """
         Return the URL (without the callback path) a redirect sign-in returns the browser to.
@@ -312,13 +322,17 @@ class WebserverController(CoreController):
             only honoured over Remote Access.
         :param return_url: The URL the client returns to after signing in, if any.
         :param request_host: The host (and any port) the client used to reach the server.
-        :return: The callback base, or None over Ingress, which offers no redirect sign-in.
+        :param https_only: Whether the identity provider only returns to an https address.
+        :return: The callback base, or None over Ingress, which offers no redirect sign-in,
+            and when there is no https External URL for a provider that needs one.
         """
         if transport is AuthTransport.INGRESS:
             return None
         if transport is AuthTransport.REMOTE and redirect_target == "app":
             return APP_MA_HOST
         external_url = self.external_url
+        if https_only:
+            return external_url if urlparse(external_url or "").scheme == "https" else None
         if not external_url:
             return self.base_url
         if return_url and _url_origin(return_url) in (_url_origin(external_url), APP_MA_HOST):
@@ -1516,7 +1530,7 @@ class WebserverController(CoreController):
 
             if error := request.query.get("error"):
                 if state:
-                    self.auth.pending_logins.pop(state)
+                    self.auth.refuse_sign_in(state)
                 self.logger.warning("Sign-in not completed, provider returned: %r", error[:100])
                 error_html = """
                 <html>
@@ -1532,7 +1546,12 @@ class WebserverController(CoreController):
             if not code or not state:
                 return web.Response(status=400, text="code and state required")
 
-            auth_result = await self.auth.handle_oauth_callback(code, state)
+            auth_result = await self.auth.handle_oauth_callback(
+                code, state, request.query.get("iss")
+            )
+
+            if auth_result.success and auth_result.purpose == "test":
+                return web.Response(text=SIGN_IN_TEST_DONE_HTML, content_type="text/html")
 
             if not auth_result.success or not auth_result.user:
                 # Return error page

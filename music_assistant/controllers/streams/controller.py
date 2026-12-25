@@ -168,6 +168,7 @@ from music_assistant.helpers.ffmpeg import (
     CACHE_ATTR_FFMPEG_VERSION,
     check_ffmpeg_version,
     get_ffmpeg_stream,
+    get_layout_stream_channels,
 )
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
 from music_assistant.helpers.throttle_retry import (
@@ -185,7 +186,7 @@ from music_assistant.helpers.util import (
 from music_assistant.helpers.webserver import Webserver, redact_sensitive_headers
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
-from music_assistant.models.player_protocol import Delivery
+from music_assistant.models.player_protocol import Delivery, PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
@@ -197,6 +198,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.player_queues.state import PlayerQueueData
+    from music_assistant.helpers.ffmpeg import FlowLayout
     from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -1295,6 +1297,7 @@ class StreamsController(CoreController):
         media: PlayerMedia,
         pcm_format: AudioFormat,
         player_id: str | None = None,
+        flow_layout: FlowLayout | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get a stream of the given media as raw PCM audio.
@@ -1307,8 +1310,15 @@ class StreamsController(CoreController):
         :param player_id: The player (protocol) that plays the stream. Its playback method
             setting decides whether a queue plays as one continuous (flow) stream, and it sets
             the crossfade and processing of the stream.
+        :param flow_layout: The layout of a multi-channel player to build a continuous (flow)
+            stream in: every item of the queue is brought into it, in the channel count of
+            the stream of that layout (see `get_layout_stream_channels`). Media that plays
+            by itself (an item of a player that plays item by item, a radio station, a live
+            source) is read without it.
         :raises AudioError: If the media is a live source session that is no longer the one
             playing.
+        :raises ValueError: If a continuous stream is asked for in another channel count
+            than its layout plays in.
         """
         # select audio source
         if media.media_type == MediaType.ANNOUNCEMENT:
@@ -1340,8 +1350,19 @@ class StreamsController(CoreController):
                 self.mass.players.get_output_protocol(player_id) if player_id else None
             )
             if plays_as_flow(protocol_player, media.media_type):
+                if flow_layout is not None and pcm_format.channels != (
+                    get_layout_stream_channels(flow_layout.layout)
+                ):
+                    raise ValueError(
+                        f"No continuous stream of {pcm_format.channels} channels is built in "
+                        f"the {flow_layout.layout.value} layout"
+                    )
                 return self._queue_flow_pcm(
-                    media.source_id, media.queue_item_id, media.queue_session_id, pcm_format
+                    media.source_id,
+                    media.queue_item_id,
+                    media.queue_session_id,
+                    pcm_format,
+                    flow_layout,
                 )
             # single item stream (e.g. radio or non-flow mode)
             return self._queue_item_pcm(
@@ -1700,7 +1721,7 @@ class StreamsController(CoreController):
         session_id = request.match_info["session_id"]
         queue_item_id = queue_item.queue_item_id
         resp = web.StreamResponse(status=200, reason="OK", headers=plan.headers)
-        if player.requires_content_length:
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = calculate_content_length(
                 plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
@@ -1733,7 +1754,7 @@ class StreamsController(CoreController):
             # relays the 'Connection: close' we advertise without applying it -
             # so the player waits out a stream that already ended (as the flow route)
             resp.force_close()
-        elif player.requires_content_length:
+        elif PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             # the body ends short of the length declared above: without a close the
             # player waits for the rest. Such a player drops the audio it holds at the
             # close, so it is closed once it played the item out (after the request's cleanup)
@@ -2078,7 +2099,7 @@ class StreamsController(CoreController):
         }
 
         resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-        if player.requires_content_length:
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = calculate_content_length(
                 plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
@@ -2132,7 +2153,7 @@ class StreamsController(CoreController):
 
         if not self.mass.player_queues.flow_stream_finished(queue_id):
             self._queue_stream_requests.watch_lost_stream(request, queue_data, session_id, player)
-        return resp, not cut_off and player.requires_content_length
+        return resp, not cut_off and PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks
 
     async def _write_flow_stream(
         self,
@@ -2580,7 +2601,7 @@ class StreamsController(CoreController):
             # a mix ends its file on purpose: the end of the track is in the next file
             fill = (
                 file.mix is None
-                and player.requires_complete_files
+                and PlaybackQuirk.REQUIRES_COMPLETE_FILES in player.playback_quirks
                 and file.size - position <= MAX_FILL_SECONDS * file.byte_rate
             )
             self.logger.debug(
@@ -3199,6 +3220,7 @@ class StreamsController(CoreController):
         queue_item_id: str,
         session_id: str | None,
         pcm_format: AudioFormat,
+        flow_layout: FlowLayout | None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the flow stream of a queue as raw PCM, for a player that takes it directly.
@@ -3207,6 +3229,7 @@ class StreamsController(CoreController):
         :param queue_item_id: The item the playback session started at.
         :param session_id: The playback session the stream belongs to.
         :param pcm_format: The PCM format to stream in.
+        :param flow_layout: The layout of a multi-channel player to build the stream in.
         """
         queue = self.mass.player_queues.get(queue_id)
         assert queue
@@ -3221,7 +3244,7 @@ class StreamsController(CoreController):
             session_id=session_id,
         )
         flow_stream = self._flow_audio_input(
-            queue, start_queue_item, pcm_format, mix_overlay, session_id
+            queue, start_queue_item, pcm_format, mix_overlay, session_id, flow_layout=flow_layout
         )
         return self._count_as_output_stream(flow_stream)
 
@@ -3357,6 +3380,7 @@ class StreamsController(CoreController):
         mix_overlay: bool,
         session_id: str | None,
         consumer_connected: Callable[[], bool] | None = None,
+        flow_layout: FlowLayout | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of the flow stream of a queue, as PCM.
@@ -3367,6 +3391,7 @@ class StreamsController(CoreController):
         :param mix_overlay: Whether an overlay is mixed into the stream.
         :param session_id: The playback session the stream belongs to.
         :param consumer_connected: Reports whether the consumer of the stream is still there.
+        :param flow_layout: The layout of a multi-channel player to build the stream in.
         """
         flow_stream = self.audio.get_queue_flow_stream(
             queue=queue,
@@ -3374,6 +3399,7 @@ class StreamsController(CoreController):
             pcm_format=pcm_format,
             session_id=session_id,
             consumer_connected=consumer_connected,
+            flow_layout=flow_layout,
         )
         if mix_overlay:
             flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, pcm_format)
@@ -3506,7 +3532,7 @@ class StreamsController(CoreController):
             chunk_size=chunk_size,
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,
-            zero_wav_data_size=player.requires_zero_wav_data_size,
+            zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in player.playback_quirks,
         )
 
     async def _pace_live_item_stream(
@@ -3718,7 +3744,7 @@ class StreamsController(CoreController):
             announce_player = player.resolve_output_protocol()
         if announce_player is None:
             return False
-        return announce_player.requires_content_length
+        return PlaybackQuirk.REQUIRES_CONTENT_LENGTH in announce_player.playback_quirks
 
     def _icy_framing(
         self,
