@@ -35,6 +35,7 @@ def _make_bridge() -> tuple[WledBridge, Mock, Mock]:
         gain_db=0.0,
         scaling_mode=ScalingMode.LINEAR,
         latency_ms=0,
+        peak_threshold=100,
     )
     return bridge, call_later, server.remove_client
 
@@ -172,7 +173,21 @@ def test_seek_and_stream_end_reset_state() -> None:
 def test_update_settings() -> None:
     """Settings change in place."""
     bridge, _, _ = _make_bridge()
-    bridge.update_settings(250, 3.0, ScalingMode.LOGARITHMIC)
+    bridge.update_settings(250, 3.0, ScalingMode.LOGARITHMIC, 40)
     assert bridge._latency_us == 250_000
     assert bridge._gain_db == 3.0
     assert bridge._scaling_mode is ScalingMode.LOGARITHMIC
+    assert bridge._peak_threshold == 40
+
+
+def test_peak_threshold_decides_which_onsets_are_reported() -> None:
+    """An onset counts as a WLED peak only when it reaches the configured threshold."""
+    bridge, _, _ = _make_bridge()
+    bridge._on_stream_start()
+    bridge._on_frame(_frame(0, peak=60))
+    bridge._drain_pending(0)
+    assert not bridge._peak_pending
+    bridge.update_settings(0, 0.0, ScalingMode.LINEAR, 50)
+    bridge._on_frame(_frame(0, peak=60))
+    bridge._drain_pending(0)
+    assert bridge._peak_pending
