@@ -630,13 +630,10 @@ class MediaResolver:
         :param userid: User whose resume position should be applied.
         """
         # collections are built from the library metadata, so a book that is not in the
-        # library has no series to continue with
-        library_item = (
-            audiobook
-            if audiobook.provider == "library"
-            else await self.mass.music.audiobooks.get_library_item_by_prov_id(
-                audiobook.item_id, audiobook.provider
-            )
+        # library has no series to continue with; a library book is looked up too, as one
+        # queued from a listing comes without its collections
+        library_item = await self.mass.music.audiobooks.get_library_item_by_prov_id(
+            audiobook.item_id, audiobook.provider
         )
         if library_item is None:
             return None

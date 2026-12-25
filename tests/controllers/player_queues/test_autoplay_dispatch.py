@@ -127,9 +127,10 @@ async def _aiter(episodes: list[PodcastEpisode]) -> AsyncGenerator[PodcastEpisod
         yield episode
 
 
-def _resolver() -> tuple[MediaResolver, MagicMock]:
-    """Build a MediaResolver and return it with its mocked owning controller."""
+def _resolver(library_book: Audiobook | None = None) -> tuple[MediaResolver, MagicMock]:
+    """Build a MediaResolver, with the given book in the library, and its mocked controller."""
     queues = MagicMock()
+    queues.mass.music.audiobooks.get_library_item_by_prov_id = AsyncMock(return_value=library_book)
     return MediaResolver(queues), queues
 
 
@@ -190,17 +191,25 @@ async def test_next_podcast_episode_at_end_of_feed() -> None:
 # --- next audiobook ---
 
 
-async def test_next_audiobook_follows_the_collection_order() -> None:
+@pytest.mark.parametrize(
+    "queued_book",
+    [
+        pytest.param(_audiobook("1", collections=["Series"]), id="full library book"),
+        pytest.param(_audiobook("1"), id="book from a library listing"),
+        pytest.param(_audiobook("prov1", provider="test_prov"), id="provider book"),
+    ],
+)
+async def test_next_audiobook_follows_the_collection_order(queued_book: Audiobook) -> None:
     """The next book of the series is returned, with its resume position applied."""
-    resolver, queues = _resolver()
     book1 = _audiobook("1", collections=["Series"])
+    resolver, queues = _resolver(book1)
     book2 = _audiobook("2", collections=["Series"])
     queues.mass.music.audiobooks.get_collection = AsyncMock(
         return_value=_collection("Series", book1, book2)
     )
     queues.mass.music.get_resume_position = AsyncMock(return_value=(False, 120_000))
 
-    result = await resolver.get_next_audiobook(book1)
+    result = await resolver.get_next_audiobook(queued_book)
 
     assert result is not None
     assert result.item_id == "2"
@@ -212,8 +221,8 @@ async def test_next_audiobook_follows_the_collection_order() -> None:
 
 async def test_next_audiobook_skips_fully_played_books() -> None:
     """A book of the series that was already finished is passed over."""
-    resolver, queues = _resolver()
     books = [_audiobook(str(i), collections=["Series"]) for i in (1, 2, 3)]
+    resolver, queues = _resolver(books[0])
     queues.mass.music.audiobooks.get_collection = AsyncMock(
         return_value=_collection("Series", *books)
     )
@@ -227,9 +236,9 @@ async def test_next_audiobook_skips_fully_played_books() -> None:
 
 async def test_next_audiobook_at_end_of_collection() -> None:
     """The last book of a series has no successor, so playback stops there."""
-    resolver, queues = _resolver()
     book1 = _audiobook("1", collections=["Series"])
     book2 = _audiobook("2", collections=["Series"])
+    resolver, queues = _resolver(book2)
     queues.mass.music.audiobooks.get_collection = AsyncMock(
         return_value=_collection("Series", book1, book2)
     )
@@ -239,7 +248,7 @@ async def test_next_audiobook_at_end_of_collection() -> None:
 
 async def test_standalone_audiobook_has_no_successor() -> None:
     """A book that is not part of a collection ends the queue."""
-    resolver, queues = _resolver()
+    resolver, queues = _resolver(_audiobook("1"))
 
     assert await resolver.get_next_audiobook(_audiobook("1")) is None
     queues.mass.music.audiobooks.get_collection.assert_not_called()
@@ -247,8 +256,7 @@ async def test_standalone_audiobook_has_no_successor() -> None:
 
 async def test_audiobook_outside_the_library_has_no_successor() -> None:
     """Collections are built from library metadata, so a provider-only book stops the queue."""
-    resolver, queues = _resolver()
-    queues.mass.music.audiobooks.get_library_item_by_prov_id = AsyncMock(return_value=None)
+    resolver, _ = _resolver()
 
     assert await resolver.get_next_audiobook(_audiobook("1", provider="test_prov")) is None
 
