@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,6 +28,7 @@ from music_assistant.providers.airplay.constants import (
     StreamingProtocol,
 )
 from music_assistant.providers.airplay.helpers import cli_clock_time
+from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
 from tests.common import virtual_loop_clock
 
@@ -63,7 +65,9 @@ class _Member:
             renders_audio=True,
             owner=None,
             speakers=[],
+            _lock=asyncio.Lock(),
         )
+        player.resync_live_source = partial(AirPlayPlayer.resync_live_source, player)
         stream = player.stream = MagicMock(
             running=True,
             connected=True,
@@ -89,7 +93,8 @@ class _Member:
 
     def join(self, session: AirPlayStreamSession) -> None:
         """Make the member play for a session."""
-        self.session = self.player.stream.session = session
+        self.session = self.player.stream.session = self.player.session = session
+        self.player._stop_locked = AsyncMock(side_effect=session.stop)
 
     def open(self) -> None:
         """Give the member an ffmpeg that is fed from here on."""
@@ -304,6 +309,18 @@ async def test_a_member_that_can_only_start_later_leaves_the_group_on_time() -> 
         assert np.abs(sender.lateness_ms(frames, times)).max() < 0.2
 
 
+async def test_a_group_that_never_agrees_on_a_start_is_not_left_silent() -> None:
+    """Every flush of the members is followed by a start."""
+    session, members, sender = _make_group(0.0, 0.0)
+    members[1].start_delays_ms = [500] * 10
+
+    async with _playing(session, _then_quiet(sender.play(5))):
+        await asyncio.sleep(7)
+
+    for member in members:
+        assert len(member.starts) == len(member.takes)
+
+
 async def test_the_timeline_runs_on_silence_while_the_source_is_quiet(
     write_leads: list[float],
 ) -> None:
@@ -361,6 +378,43 @@ async def test_a_flush_of_the_source_is_heard_at_once(write_leads: list[float]) 
     )
     assert np.abs(sender.lateness_ms(frames, times, 1)).max() < 0.2
     assert min(write_leads) > 0.05
+
+
+async def _flushing_source(sender: _Sender) -> AsyncGenerator[bytes]:
+    """Yield audio, and take it back for other audio after 3 seconds."""
+    async for chunk in sender.play(3):
+        yield chunk
+    sender.timing.new_epoch()
+    async for chunk in sender.play(3):
+        yield chunk
+    await asyncio.Event().wait()
+
+
+async def test_a_flush_a_member_does_not_confirm_stops_the_player() -> None:
+    """The members are silent then, so the player does not go on as if it plays."""
+    session, (first, second), sender = _make_group(0.0, 0.0)
+    second.player.stream.flush.return_value = False
+
+    async with _playing(session, _flushing_source(sender)) as feed:
+        await asyncio.sleep(5)
+        assert feed.done()
+
+    first.player._stop_locked.assert_awaited_once()
+    assert not session.sync_clients
+
+
+async def test_a_flush_waits_for_a_change_of_the_group() -> None:
+    """A member that joins maps its audio on a timeline that is not being restarted."""
+    session, (member,), sender = _make_group(0.0)
+
+    async with _playing(session, _flushing_source(sender)):
+        async with member.player._lock:
+            await asyncio.sleep(4)
+            member.player.stream.flush.assert_not_awaited()
+        await asyncio.sleep(5)
+
+    member.player.stream.flush.assert_awaited_once()
+    assert np.abs(sender.lateness_ms(*member.heard(), 1)).max() < 0.2
 
 
 async def test_a_source_that_takes_over_a_playing_session_is_on_time_as_well() -> None:

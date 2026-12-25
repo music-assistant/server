@@ -1804,7 +1804,7 @@ class AirPlayStreamSession:
         """
         target_ms = start_unix_ms
         corrected_ms = start_unix_ms
-        for _ in range(4):
+        for rounds_left in reversed(range(4)):
             member_tasks: list[tuple[int, asyncio.Task[int]]] = []
             async with asyncio.TaskGroup() as task_group:
                 for player in self._audible_clients:
@@ -1843,7 +1843,7 @@ class AirPlayStreamSession:
                 corrected_ms,
                 corrected_ms - target_ms,
             )
-            if self._live_feed:
+            if self._live_feed and rounds_left:
                 # A re-START does not give back the silence a member took, which
                 # would have it play the source early, so they all get it anew.
                 await self._flush_and_refill()

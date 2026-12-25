@@ -534,7 +534,8 @@ one stream without gaps of it:
   the difference between the two clocks, by at most 0.05%. Further off, silence fills the gap
   or the audio that is too late is skipped.
 - **A flush of the source** (a skip, a seek or a pause at the sender) drops what is queued for the
-  members and has them start again on silence, as a [re-sync](#live-source-re-sync) does.
+  members and has them start again on silence. It is a [re-sync](#live-source-re-sync) of the
+  player, so it takes turns with a change of the group, and one that fails stops the player.
 
 To the rest of the session it is an ordinary source: joining, leaving, announcements and the
 devices of a set work the same. The protocol of the player that leads the group decides: under a

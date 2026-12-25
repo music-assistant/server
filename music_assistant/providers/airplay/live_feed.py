@@ -123,9 +123,16 @@ class LiveFeed:
 
     async def _drop_unheard(self) -> None:
         """Take back what the source flushed, if any of its audio is still to be heard."""
-        if self._end_us > cli_clock_time(self._clock) * 1e6:
-            self._end_us = 0.0
-            await self._session.resync_live(round((self._session.media.elapsed_time or 0) * 1000))
+        session = self._session
+        if self._end_us <= cli_clock_time(self._clock) * 1e6 or not session.sync_clients:
+            return
+        self._end_us = 0.0
+        leader = session.sync_clients[0].owner or session.sync_clients[0]
+        resync = session.mass.create_task(
+            leader.resync_live_source(lambda: session.media.elapsed_time or 0)
+        )
+        # not awaited itself: a re-sync that fails stops the player, which cancels this feed
+        await asyncio.wait({resync})
 
     def _place(self, chunk: bytes) -> bytes:
         """Return what of a chunk still plays, behind the silence up to its play time."""
