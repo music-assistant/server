@@ -11,7 +11,9 @@ import pytest
 
 from music_assistant.controllers.provider_proxy import controller as controller_module
 from music_assistant.controllers.provider_proxy import routes, wait_for_background_share
+from music_assistant.controllers.provider_proxy.constants import BACKGROUND_POINTS_PER_MINUTE
 from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
+from music_assistant.controllers.provider_proxy.routes import ROUTES
 from music_assistant.helpers.throttle_retry import (
     MAX_WAIT_TIME,
     RequestPriority,
@@ -26,6 +28,8 @@ if TYPE_CHECKING:
     from .conftest import ManualClock, Rig
 
 HIT = Answer(headers={"X-Cache": "HIT"})
+# the highest price of a new key, in its first day
+NEW_KEY_MAX_MULTIPLIER = 4
 
 
 class ThrottledProvider:
@@ -78,6 +82,18 @@ async def registered(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Rig:
     rig.route = make_route(rig.provider_server, miss_cost=5)
     monkeypatch.setattr(routes, "ROUTES", (rig.route,))
     return rig
+
+
+@pytest.fixture(params=[(4, 0), (2, 24 * 3600)], ids=["4x", "2x"])
+async def new_key(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> tuple[Rig, int]:
+    """Return the rig with a new key registered, on a route with a miss cost of 5, and its price."""
+    multiplier, age = request.param
+    await rig.register_new_key(monkeypatch, age)
+    rig.route = make_route(rig.provider_server, miss_cost=5)
+    monkeypatch.setattr(routes, "ROUTES", (rig.route,))
+    return rig, multiplier
 
 
 async def _spend_the_share(rig: Rig) -> None:
@@ -342,3 +358,92 @@ async def test_background_burst_beyond_the_share_answers_every_lookup(
     assert len(rig.proxy.requests) == 40
     assert rig.counters()["miss"] == 40
     assert rig.counters()["background_share_limited"] >= 10
+
+
+@pytest.mark.usefixtures("clock")
+async def test_new_key_background_miss_takes_the_new_key_price(new_key: tuple[Rig, int]) -> None:
+    """A background miss of a new key takes its miss cost times the key's price multiplier."""
+    rig, multiplier = new_key
+    with request_priority(RequestPriority.LOW):
+        assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert await _points_left(rig) == 150 - 5 * multiplier
+    assert (await rig.controller.get_diagnostics())["price_multiplier"] == multiplier
+
+
+@pytest.mark.usefixtures("clock")
+async def test_new_key_hit_gives_the_new_key_price_back(new_key: tuple[Rig, int]) -> None:
+    """A background hit of a new key spends none of the share."""
+    rig, _multiplier = new_key
+    rig.proxy.default_answer = HIT
+    with request_priority(RequestPriority.LOW):
+        for _ in range(31):
+            assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert await _points_left(rig) == 150
+
+
+@pytest.mark.usefixtures("clock")
+async def test_new_key_failed_request_keeps_the_new_key_price(new_key: tuple[Rig, int]) -> None:
+    """A background request of a new key that fails keeps its price, as the proxy charges it."""
+    rig, multiplier = new_key
+    rig.proxy.answers.append(Answer(502, {"X-Cache": "MISS"}, {"error": "Upstream request failed"}))
+    with request_priority(RequestPriority.LOW):
+        assert await rig.get_json("/api/get") == DIRECT_BODY
+    assert await _points_left(rig) == 150 - 5 * multiplier
+
+
+async def test_new_key_waits_for_the_refill_of_its_price(
+    new_key: tuple[Rig, int], clock: ManualClock
+) -> None:
+    """Background work of a new key is held back until the share refilled its price."""
+    rig, multiplier = new_key
+    price = 5 * multiplier
+    with request_priority(RequestPriority.LOW):
+        for _ in range(150 // price):
+            assert await rig.get_json("/api/get") == PROXIED_BODY
+        with pytest.raises(ProxyBudgetUsedUpError) as err:
+            await rig.get_json("/api/get")
+        missing = price - 150 % price
+        assert err.value.backoff_time == missing * 60 / BACKGROUND_POINTS_PER_MINUTE
+        clock.now += err.value.backoff_time
+        assert await rig.get_json("/api/get") == PROXIED_BODY
+    # a user request is neither held back nor counted
+    assert await rig.get_json("/api/get") == PROXIED_BODY
+    assert await _points_left(rig) == 0
+    assert rig.counters() == {"miss": 150 // price + 2, "background_share_limited": 1}
+
+
+def test_every_share_wait_of_a_new_key_fits_in_max_wait_time() -> None:
+    """The longest wait for the share, at a new key's highest price, is one callers sit out."""
+    longest = max(route.miss_cost for route in ROUTES) * NEW_KEY_MAX_MULTIPLIER
+    assert longest * 60 / BACKGROUND_POINTS_PER_MINUTE <= MAX_WAIT_TIME
+
+
+async def test_new_key_lookup_from_an_empty_share_answers_after_the_wait(
+    rig: Rig, clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Last.fm lookup of a key in its first day waits 40 seconds on an empty share, then answers."""
+    await rig.register_new_key(monkeypatch, 0)
+    rig.route = make_route(rig.provider_server, miss_cost=5)
+    monkeypatch.setattr(routes, "ROUTES", (rig.route,))
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+        clock.now += delay
+
+    monkeypatch.setattr(controller_module, "sleep", fake_sleep)
+
+    @wait_for_background_share
+    async def lookup() -> Any:
+        return await rig.get_json("/api/get")
+
+    with request_priority(RequestPriority.LOW):
+        # 8 lookups of 20 points empty the share: its 150 points and 10 refilled in 20 seconds
+        for _ in range(7):
+            assert await lookup() == PROXIED_BODY
+        clock.now += 20
+        assert await lookup() == PROXIED_BODY
+        assert await _points_left(rig) == 0
+        assert await lookup() == PROXIED_BODY
+    assert slept == [40]
+    assert rig.counters() == {"miss": 9, "background_share_limited": 1}

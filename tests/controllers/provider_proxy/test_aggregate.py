@@ -537,3 +537,74 @@ async def test_retry_after_extends_the_budget_wait(registered: Rig, clock: Manua
         "budget_limited": 1,
         "complete": 1,
     }
+
+
+@pytest.fixture(params=[(4, 0), (2, 24 * 3600)], ids=["4x", "2x"])
+async def new_key(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> tuple[Rig, int]:
+    """Return the rig with a new key registered, and the key's price multiplier."""
+    multiplier, age = request.param
+    await rig.register_new_key(monkeypatch, age)
+    return rig, multiplier
+
+
+@pytest.mark.usefixtures("clock")
+async def test_new_key_aggregate_settles_at_the_new_key_price(new_key: tuple[Rig, int]) -> None:
+    """A background aggregate of a new key keeps the key's price of one point per response."""
+    rig, multiplier = new_key
+    rig.proxy.answers.append(_answer("album-release-group.json"))
+    with request_priority(RequestPriority.LOW):
+        answer = await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE)
+    assert answer is not None
+    assert len(answer.responses) == 2
+    assert (await rig.controller.get_diagnostics())["background_points_left"] == (
+        150 - 2 * multiplier
+    )
+
+
+@pytest.mark.usefixtures("clock")
+async def test_new_key_aggregate_without_answer_spends_nothing(new_key: tuple[Rig, int]) -> None:
+    """A background aggregate of a new key that the proxy refuses spends none of the share."""
+    rig, _multiplier = new_key
+    rig.proxy.answers.append(Answer(400, {}, {}))
+    with request_priority(RequestPriority.LOW):
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    assert len(rig.proxy.requests) == 1
+    assert (await rig.controller.get_diagnostics())["background_points_left"] == 150
+
+
+@pytest.mark.usefixtures("clock")
+async def test_new_key_aggregate_that_fails_keeps_the_new_key_price(
+    new_key: tuple[Rig, int],
+) -> None:
+    """A background aggregate of a new key that fails keeps 12 points at the key's price."""
+    rig, multiplier = new_key
+    rig.proxy.answers.append(Answer(500, {}, {}))
+    with request_priority(RequestPriority.LOW):
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+    assert len(rig.proxy.requests) == 1
+    assert (await rig.controller.get_diagnostics())["background_points_left"] == (
+        150 - 12 * multiplier
+    )
+
+
+async def test_aggregate_of_a_key_in_its_first_day_runs_from_a_full_share(
+    rig: Rig, clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At 4x, which would leave less than 120 points, an aggregate runs from a full share."""
+    await rig.register_new_key(monkeypatch, 0)
+    with request_priority(RequestPriority.LOW):
+        rig.proxy.answers.append(_answer("album-release-group.json"))
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
+        # 2 responses at 4x leave 142 points: 8 short of a full share, refilled in 16 seconds
+        clock.now += 15
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is None
+        clock.now += 1
+        rig.proxy.answers.append(_answer("album-release-group.json"))
+        assert await rig.controller.aggregate(MediaType.ALBUM, ALBUM_EVIDENCE) is not None
+    assert len(rig.proxy.requests) == 2
+    assert dict(rig.controller._counters["aggregate"]) == {
+        "complete": 2,
+        "background_share_limited": 1,
+    }
