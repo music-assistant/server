@@ -81,12 +81,12 @@ def test_library_item_prioritized_over_streaming() -> None:
 
 
 def test_artist_query_ranks_the_track_of_that_artist_first() -> None:
-    """For an 'artist - title' query only the title by that artist is a match."""
+    """For an 'artist - title' query the title by that artist goes before the title alone."""
     other = _track("1", "Something else", artist="Adele")
     library_by_other = _track("2", "Hello", provider="library", artist="Lionel Richie")
     by_adele = _track("3", "Hello", artist="Adele")
     result = sort_search_result("Adele - Hello", [other, library_by_other, by_adele])
-    assert list(result) == [by_adele, other, library_by_other]
+    assert list(result) == [by_adele, library_by_other, other]
 
 
 def test_matching_artist_ranked_before_library_item_of_another_artist() -> None:
@@ -186,33 +186,31 @@ def test_title_by_the_artist_ranked_before_item_named_as_the_query() -> None:
 
 
 @pytest.mark.parametrize(
-    ("search_query", "artist", "title", "other_title"),
+    ("search_query", "credited_artist", "title", "other_title"),
     [
         ("Beatles - Help", "The Beatles", "Help!", "With a Little Help from My Friends"),
+        ("The Beatles - Help", "Beatles", "Help!", "With a Little Help from My Friends"),
         ("Pearl James - Go", "Pearl Jam", "Go", "Gone"),
-        ("Pink Floid - Time", "Pink Floyd", "Time", "Time (Live)"),
+        ("Adele - Hello", "Lionel Richie", "Hello", "Hello (Live)"),
     ],
 )
-def test_title_by_an_artist_named_alike_ranked_before_the_rest(
-    search_query: str, artist: str, title: str, other_title: str
+def test_title_alone_ranked_before_the_rest(
+    search_query: str, credited_artist: str, title: str, other_title: str
 ) -> None:
-    """The title asked goes before a title that only holds it, by an artist the search finds."""
-    library_other_title = _track("1", other_title, provider="library", artist=artist)
-    by_another_artist = _track("2", title, artist="Tina Turner")
-    asked = _track("3", title, artist=artist)
-    library_asked = _track("4", title, provider="library", artist=artist)
-    result = sort_search_result(
-        search_query, [library_other_title, by_another_artist, asked, library_asked]
-    )
-    assert list(result) == [library_asked, asked, library_other_title, by_another_artist]
+    """The title asked goes before a title that only holds it, however its artist is spelled."""
+    library_other_title = _track("1", other_title, provider="library", artist=credited_artist)
+    streaming = _track("2", title, artist=credited_artist)
+    library = _track("3", title, provider="library", artist=credited_artist)
+    result = sort_search_result(search_query, [library_other_title, streaming, library])
+    assert list(result) == [library, streaming, library_other_title]
 
 
-def test_title_by_an_artist_named_alike_ranked_after_the_matches() -> None:
-    """The title by an artist whose name only holds the artist asked follows every match."""
-    holds_artist = _track("1", "Stressed Out", provider="library", artist="21 Pilots Tribute")
+def test_title_alone_ranked_after_the_matches() -> None:
+    """The title by another artist than the one asked follows every match with that artist."""
+    library_by_another = _track("1", "Stressed Out", provider="library", artist="A Tribute Band")
     other_notation = _track("2", "Stressed Out", artist="Twenty One Pilots")
-    result = sort_search_result("21 Pilots - Stressed Out", [holds_artist, other_notation])
-    assert list(result) == [other_notation, holds_artist]
+    result = sort_search_result("21 Pilots - Stressed Out", [library_by_another, other_notation])
+    assert list(result) == [other_notation, library_by_another]
 
 
 def test_same_digits_in_other_numbers_are_not_ranked() -> None:

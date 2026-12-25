@@ -166,15 +166,15 @@ def sort_search_result[SortItemT: MediaItemType | ItemMapping](
     matches for the query with its numbers written the other way. Among equal matches the
     library items lead, and for an "artist - title" query the title by that artist goes
     before an item that has the whole query as its name. After these matches comes the
-    exact title by an artist whose name holds the artist of the query or comes close to it
-    ("Beatles" for The Beatles). All other items keep their order.
+    exact title by any other artist. All other items keep their order.
 
     :param search_query: Search query.
     :param items: The items to sort, as their sources ordered them.
     """
     queries = (search_query, *number_variants(search_query))
     closeness = (_is_exact_name, _is_near_exact_name)
-    loose_artist_rank = len(queries) * len(closeness)
+    title_rank = len(queries) * len(closeness)
+    _artist_part, separator, title_part = search_query.partition(" - ")
 
     def match_rank(item: SortItemT) -> tuple[int, bool, bool]:
         from_provider = item.provider != "library"
@@ -183,11 +183,12 @@ def sort_search_result[SortItemT: MediaItemType | ItemMapping](
                 return (rank, from_provider, False)
             if names_match(item.name, query):
                 return (rank, from_provider, True)
-        # the library search finds the items of such an artist too, also a title that only
-        # holds the title asked: that one must not go before the title itself
-        if _matches_artist_and_title(item, search_query, _is_exact_name, _holds_close_name):
-            return (loose_artist_rank, from_provider, False)
-        return (loose_artist_rank + 1, False, False)
+        # sources spell an artist in more ways than the matches above take ("Beatles" for
+        # The Beatles), so the title counts on its own: a title that only holds the title
+        # asked, which the library search finds as well, must not go before the title itself
+        if separator and _is_exact_name(item.name, title_part):
+            return (title_rank, from_provider, False)
+        return (title_rank + 1, False, False)
 
     # search results are already sorted by (streaming) providers on relevance, so we only
     # put the (near) exact name matches on top: the sort is stable, the rest keeps its order.
@@ -199,7 +200,6 @@ def _matches_artist_and_title(
     item: MediaItemType | ItemMapping,
     search_query: str,
     names_match: Callable[[str, str], bool],
-    artists_match: Callable[[str, str], bool] | None = None,
 ) -> bool:
     """Return whether an item matches an "artist - title" query by its name and an artist."""
     # extract the artist and title part in case the
@@ -209,8 +209,7 @@ def _matches_artist_and_title(
         return False
     # the item name matches the title part only,
     # so the artist part must match one of the item artists
-    artists_match = artists_match or names_match
-    return any(artists_match(artist.name, artist_part) for artist in getattr(item, "artists", []))
+    return any(names_match(artist.name, artist_part) for artist in getattr(item, "artists", []))
 
 
 def _is_exact_name(name: str, search_query: str) -> bool:
@@ -224,11 +223,6 @@ def _is_near_exact_name(name: str, search_query: str) -> bool:
         return False
     # a name with another number is as close in letters, and yet another name
     return _number_rows(name) == _number_rows(search_query)
-
-
-def _holds_close_name(name: str, search_query: str) -> bool:
-    """Return whether a name, or a part of it, is close to the search query."""
-    return bool(rank_fuzzy_matches(search_query, [(0, create_safe_string(name, True, True), name)]))
 
 
 def _similarity(term: str, name: str) -> tuple[float, float]:
