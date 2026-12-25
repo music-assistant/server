@@ -3228,26 +3228,20 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         query_params: dict[str, Any] = {}
         conditions = self._searchable_item_conditions(query_params)
-        if not self.artist_link:
-            return await self._fuzzy_match_item_ids(search_query, limit, conditions, query_params)
         artist_query, separator, title_query = search_query.partition(" - ")
+        if not self.artist_link or not separator:
+            return await self._fuzzy_match_item_ids(search_query, limit, conditions, query_params)
         # the artists of a library item need not be in the library themselves
         artist_ids = await self.mass.music.artists._fuzzy_match_item_ids(
             artist_query, FUZZY_ARTIST_LIMIT
         )
-        if separator:
-            # every item of those artists is a candidate: there are few, and a short title
-            # is not in the trigram index
-            candidates = await self._artist_items(
-                artist_ids, FUZZY_ARTIST_ITEM_LIMIT, conditions, query_params
-            )
-            search_terms = fuzzy_search_terms(title_query)
-            return (await asyncio.to_thread(rank_fuzzy_matches, search_terms, candidates))[:limit]
-        item_ids = await self._fuzzy_match_item_ids(search_query, limit, conditions, query_params)
-        if len(item_ids) < limit:
-            artist_items = await self._artist_items(artist_ids, limit, conditions, query_params)
-            item_ids += [item_id for item_id, _ in artist_items]
-        return list(dict.fromkeys(item_ids))[:limit]
+        # every item of those artists is a candidate: there are few, and a short title
+        # is not in the trigram index
+        candidates = await self._artist_items(
+            artist_ids, FUZZY_ARTIST_ITEM_LIMIT, conditions, query_params
+        )
+        search_terms = fuzzy_search_terms(title_query)
+        return (await asyncio.to_thread(rank_fuzzy_matches, search_terms, candidates))[:limit]
 
     @final
     async def _fuzzy_match_item_ids(

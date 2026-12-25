@@ -219,7 +219,8 @@ async def test_search_long_name(music_mass: MusicAssistant) -> None:
         ("21 pilots - blurry faces", ["Blurryface"]),
         ("twenty one pilotz - blurryface", ["Blurryface"]),
         ("blurry faces", ["Blurryface", "Blurryfaced"]),
-        ("twenty one pilotz", ["Blurryface", "Trench"]),
+        # an approximate artist on its own does not bring its albums
+        ("twenty one pilotz", []),
         # the album is there, but of someone else
         ("twenty one pilotz - best of", []),
         ("someone else entirely - blurryface", []),
@@ -228,7 +229,7 @@ async def test_search_long_name(music_mass: MusicAssistant) -> None:
 async def test_search_albums(
     music_mass: MusicAssistant, artists_in_library: bool, search_query: str, expected: list[str]
 ) -> None:
-    """An album is found through an approximate title, artist or both."""
+    """An album is found through an approximate title, or "artist - title" with either."""
     pilots = await _add_artist(music_mass, "Twenty One Pilots", in_library=artists_in_library)
     other = await _add_artist(music_mass, "Hoodie Allen", in_library=artists_in_library)
     await _add_album(music_mass, "Blurryface", pilots)
@@ -244,14 +245,15 @@ async def test_search_albums(
     [
         ("21 pilots - stressed out", ["Stressed Out"]),
         ("twenty one pilotz - stresed out", ["Stressed Out"]),
-        ("twenty one pilotz", ["Ride", "Stressed Out"]),
         ("stresed out", ["Stressed Out", "Stressed Out Loud"]),
+        # an approximate artist on its own does not bring its tracks
+        ("twenty one pilotz", []),
     ],
 )
 async def test_search_tracks(
     music_mass: MusicAssistant, search_query: str, expected: list[str]
 ) -> None:
-    """A track is found through an approximate title, artist or both."""
+    """A track is found through an approximate title, or "artist - title" with either."""
     pilots = await _add_artist(music_mass, "Twenty One Pilots")
     other = await _add_artist(music_mass, "Hoodie Allen")
     await _add_track(music_mass, "Stressed Out Loud", other)
@@ -260,20 +262,6 @@ async def test_search_tracks(
     await _add_track(music_mass, "Out", other)
     found = await music_mass.music.tracks.search_library_tolerant(search_query)
     assert [track.name for track in found] == expected
-
-
-async def test_search_artist_items_after_titles(music_mass: MusicAssistant) -> None:
-    """Approximate titles come before the other tracks of an approximate artist, each once."""
-    metallica = await _add_artist(music_mass, "Metallica")
-    cover_band = await _add_artist(music_mass, "Aaa Cover Band")
-    await _add_track(music_mass, "Battery", metallica)
-    await _add_track(music_mass, "Metallica", metallica)
-    await _add_track(music_mass, "Metallica Tribute", cover_band)
-    await _add_track(music_mass, "Another Song", cover_band)
-    found = await music_mass.music.tracks.search_library_tolerant("metalica")
-    assert [track.name for track in found] == ["Metallica", "Metallica Tribute", "Battery"]
-    found = await music_mass.music.tracks.search_library_tolerant("metalica", limit=2)
-    assert [track.name for track in found] == ["Metallica", "Metallica Tribute"]
 
 
 async def test_search_title_of_approximate_artist(music_mass: MusicAssistant) -> None:
@@ -415,7 +403,7 @@ async def test_only_the_global_search_is_tolerant(music_mass_with_cache: MusicAs
 @pytest.mark.parametrize(
     ("search_query", "expected"),
     [
-        ("metalica", ["Metallica Visible", "Battery"]),
+        ("metalica", ["Metallica Visible"]),
         ("metalica - baterry", ["Battery"]),
         ("metalica - metalica", ["Metallica Visible"]),
     ],
