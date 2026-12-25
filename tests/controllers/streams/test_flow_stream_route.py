@@ -160,6 +160,7 @@ async def test_the_flow_stream_carries_the_overlay_of_its_queue(
         pcm_format=PCM_16,
         session_id="session-1",
         consumer_connected=ANY,
+        flow_layout=None,
     )
     assert controller.audio.select_flow_pcm_format.call_args.kwargs["overlay_active"] is True
     assert controller._update_audio_processing_context.call_args.kwargs["overlay_enabled"] is True
