@@ -51,6 +51,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import (
     InvalidConfigValueError,
     InvalidDataError,
+    MusicAssistantError,
     PlayerUnavailableError,
     SetupFailedError,
     UnsupportedFeaturedException,
@@ -490,6 +491,26 @@ async def _compose_with_subwoofer(
     )
     await _combined(mass, _set_of(sendspin, player), set(channels))
     return player
+
+
+def _allow_a_four_speaker_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a left, a right and a center speaker with a subwoofer make up a layout."""
+    monkeypatch.setitem(
+        multi_channel.LAYOUT_CHANNELS,
+        ChannelLayout.LAYOUT_3_1,
+        (
+            SpeakerChannel.FRONT_LEFT,
+            SpeakerChannel.FRONT_RIGHT,
+            SpeakerChannel.FRONT_CENTER,
+            SpeakerChannel.LFE,
+        ),
+    )
+
+
+def _speakers_of(mass: MusicAssistant, set_protocol: SendspinMultiChannelPlayer) -> dict[str, Any]:
+    """Return the client id and the channels a set has stored of each of its speakers."""
+    values = (mass.config.get_protocol_record(set_protocol.protocol_id) or {})["values"]
+    return {key: value for key, value in values.items() if key.endswith(("_client_id", "_channel"))}
 
 
 async def _combined(
@@ -3579,6 +3600,182 @@ async def test_a_speaker_without_which_the_set_makes_up_no_layout_stays(
     assert SUB in _group_client_ids(set_protocol)
 
 
+async def test_two_speakers_go_in_and_out_of_a_set_together(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Two speakers that only together make up a layout with a set are added in one request.
+
+    Two speakers leave in one request too: the speakers that stay move up to their numbers, and
+    the ones that went are players of their own again.
+    """
+    _allow_a_four_speaker_layout(monkeypatch)
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    await _add_speaker(sendspin, CENTER, "Kitchen center")
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    center_player_id, sub_player_id = _player_id(sendspin, CENTER), _player_id(sendspin, SUB)
+
+    await mass.players.add_multi_channel_speaker(
+        player.player_id,
+        center_player_id,
+        SpeakerChannel.FRONT_CENTER,
+        sub_player_id,
+        SpeakerChannel.LFE,
+    )
+
+    await _wait_for(lambda: {CENTER, SUB} <= _group_client_ids(set_protocol))
+    assert player.channel_layout == ChannelLayout.LAYOUT_3_1
+    assert mass.players.get_player(center_player_id) is None
+    assert mass.players.get_player(sub_player_id) is None
+    assert {sendspin.multi_channel_player_of(client_id) for client_id in (CENTER, SUB)} == {
+        set_protocol.protocol_id
+    }
+    assert _speakers_of(mass, set_protocol) == {
+        "speaker_1_client_id": LEFT,
+        "speaker_1_channel": ["front_left"],
+        "speaker_2_client_id": RIGHT,
+        "speaker_2_channel": ["front_right"],
+        "speaker_3_client_id": CENTER,
+        "speaker_3_channel": ["front_center"],
+        "speaker_4_client_id": SUB,
+        "speaker_4_channel": ["lfe"],
+    }
+
+    await mass.players.remove_multi_channel_speaker(player.player_id, 2, 1)
+
+    state = mass.players.get_player(player.player_id)
+    assert state is not None
+    assert state.channel_layout == ChannelLayout.LAYOUT_1_1
+    assert _speakers_of(mass, set_protocol) == {
+        "speaker_1_client_id": CENTER,
+        "speaker_1_channel": ["front_center"],
+        "speaker_2_client_id": SUB,
+        "speaker_2_channel": ["lfe"],
+    }
+    assert {sendspin.multi_channel_player_of(client_id) for client_id in (LEFT, RIGHT)} == {None}
+    await _wait_for_own_players(sendspin, LEFT, RIGHT)
+    assert not {LEFT, RIGHT} & _group_client_ids(set_protocol)
+    assert {CENTER, SUB} <= _group_client_ids(set_protocol)
+
+
+@pytest.mark.parametrize(
+    ("refusal", "error", "translation_key"),
+    [
+        pytest.param(
+            "away",
+            PlayerUnavailableError,
+            "multi_channel_speaker_unavailable",
+            id="the second speaker is away",
+        ),
+        pytest.param(
+            "a channel the set has",
+            InvalidDataError,
+            "multi_channel_channels",
+            id="no layout with the second speaker",
+        ),
+    ],
+)
+async def test_a_speaker_the_set_could_take_stays_out_when_the_speaker_named_with_it_is_refused(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: str,
+    error: type[MusicAssistantError],
+    translation_key: str,
+) -> None:
+    """A subwoofer a pair could take alone is not added when the speaker named with it is refused."""
+    _allow_a_four_speaker_layout(monkeypatch)
+    sendspin = _sendspin(mass)
+    player, _, _ = await _compose(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    stored = dict((mass.config.get_protocol_record(set_protocol.protocol_id) or {})["values"])
+    await _add_speaker(sendspin, SUB, "Kitchen sub")
+    await _add_speaker(sendspin, CENTER, "Kitchen center")
+    center_player_id, sub_player_id = _player_id(sendspin, CENTER), _player_id(sendspin, SUB)
+    channel = (
+        SpeakerChannel.FRONT_LEFT
+        if refusal == "a channel the set has"
+        else SpeakerChannel.FRONT_CENTER
+    )
+    if refusal == "away":
+        _go_away(sendspin, CENTER)
+
+    with pytest.raises(error) as refused:
+        await mass.players.add_multi_channel_speaker(
+            player.player_id, sub_player_id, SpeakerChannel.LFE, center_player_id, channel
+        )
+
+    assert refused.value.translation_key == translation_key
+    assert (mass.config.get_protocol_record(set_protocol.protocol_id) or {})["values"] == stored
+    assert player.channel_layout == ChannelLayout.STEREO
+    assert sendspin.multi_channel_player_of(SUB) is None
+    assert mass.players.get_player(sub_player_id) is not None
+    assert SUB not in _group_client_ids(set_protocol)
+
+
+@pytest.mark.parametrize(
+    ("second_number", "translation_key", "translation_args"),
+    [
+        pytest.param(
+            1,
+            "multi_channel_last_speakers",
+            ["Kitchen left, Kitchen sub"],
+            id="no layout without the two",
+        ),
+        pytest.param(4, "multi_channel_unknown_speaker", [], id="no such second speaker"),
+    ],
+)
+async def test_a_speaker_that_could_go_stays_when_the_speaker_named_with_it_can_not(
+    mass: MusicAssistant,
+    second_number: int,
+    translation_key: str,
+    translation_args: list[str],
+) -> None:
+    """The subwoofer of a 2.1 set, which could go alone, stays when the removal as a whole is refused."""
+    sendspin = _sendspin(mass)
+    player = await _compose_with_subwoofer(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    stored = dict((mass.config.get_protocol_record(set_protocol.protocol_id) or {})["values"])
+
+    with pytest.raises(InvalidDataError) as refused:
+        await mass.players.remove_multi_channel_speaker(player.player_id, 3, second_number)
+
+    assert (refused.value.translation_key, refused.value.translation_args) == (
+        translation_key,
+        translation_args,
+    )
+    assert (mass.config.get_protocol_record(set_protocol.protocol_id) or {})["values"] == stored
+    assert player.channel_layout == ChannelLayout.LAYOUT_2_1
+    assert sendspin.multi_channel_player_of(SUB) == set_protocol.protocol_id
+    assert SUB in _group_client_ids(set_protocol)
+
+
+def test_stored_speakers_move_up_past_each_speaker_that_went() -> None:
+    """Without speakers 1 and 3 of four, speaker 2 is stored as 1 and speaker 4 as 2."""
+    values = {
+        CONF_CROSSOVER_FREQUENCY: 90,
+        "speaker_1_client_id": LEFT,
+        "speaker_1_output_delay": 10,
+        "speaker_2_client_id": RIGHT,
+        "speaker_2_output_delay": 20,
+        "speaker_3_client_id": CENTER,
+        "speaker_3_output_delay": 30,
+        "speaker_4_client_id": SUB,
+        "speaker_4_output_delay": 40,
+    }
+
+    kept = multi_channel._without_speakers(values, (3, 1))
+
+    assert kept == {
+        CONF_CROSSOVER_FREQUENCY: 90,
+        "speaker_1_client_id": RIGHT,
+        "speaker_1_output_delay": 20,
+        "speaker_2_client_id": SUB,
+        "speaker_2_output_delay": 40,
+    }
+
+
 async def test_a_set_is_stored_once_on_each_of_its_speakers(mass: MusicAssistant) -> None:
     """
     Each speaker of a set that lets a server store its group gets the group with its channel.
@@ -3780,6 +3977,27 @@ async def test_a_speaker_added_to_a_set_and_removed_again_gets_and_loses_its_gro
     await _wait_for_own_players(sendspin, SUB)
     sub.answer_group()
     assert _released(mass, sendspin) == {SUB: {_group_id(player): RELEASED_LET_GO}}
+
+
+async def test_the_speakers_that_stay_after_a_removal_are_given_the_group_of_the_set(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A removal stores the group of the set on the speakers that stay, not on the one that went."""
+    sendspin = _sendspin(mass)
+    player = await _compose_with_subwoofer(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    given: list[str] = []
+    store_group = set_protocol._store_group
+
+    def _store_group(client_id: str) -> None:
+        given.append(client_id)
+        store_group(client_id)
+
+    monkeypatch.setattr(set_protocol, "_store_group", _store_group)
+
+    await mass.players.remove_multi_channel_speaker(player.player_id, 3)
+
+    assert given == [LEFT, RIGHT]
 
 
 async def test_a_speaker_added_back_to_the_set_it_was_removed_from_is_forgotten(
