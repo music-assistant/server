@@ -117,7 +117,7 @@ class _WideStream:
         self.session._member_pipelines[self.player.protocol_id] = _MemberPipeline(
             self.player.protocol_id,
             self.channel,
-            _PipelineConfig(True, (), input_channels=6, output_channels=6),
+            _PipelineConfig(True, (), input_channels=6, output_channels=6, on_layout=True),
         )
         self.stream.enable_pcm_cache_for_channel(self.channel)
         group.get_channel_for_player.side_effect = self.session._resolve_channel_for_player

@@ -651,7 +651,7 @@ def test_a_member_without_a_layout_keeps_its_pipeline(pull_channels: int) -> Non
 
     assert (config.input_channels, config.output_channels) == (2, 2)
     assert config.filter_params == ("volume=0.5",)
-    assert config.signature == (True, ("volume=0.5",), 2, 2)
+    assert config.signature == (True, ("volume=0.5",), 2, 2, False)
     plan_call = cast("MagicMock", session.player.mass.streams.audio.get_player_output_plan)
     assert plan_call.call_args.args[1] is session._pcm_format
     assert plan_call.call_args.kwargs["handoff_format"] is session._pcm_format
@@ -666,6 +666,13 @@ def test_a_pipeline_is_another_one_when_it_takes_or_gives_other_channels() -> No
     }
 
     assert len(signatures) == 5
+
+
+def test_a_pipeline_on_a_layout_is_another_one_than_the_same_chain_without_a_layout() -> None:
+    """The same filters and channel counts on a layout make another pipeline."""
+    on_layout = _PipelineConfig(True, ("volume=0.5",), on_layout=True)
+
+    assert on_layout.signature != _PipelineConfig(True, ("volume=0.5",)).signature
 
 
 @pytest.mark.parametrize(
@@ -822,7 +829,7 @@ async def test_filters_that_hold_audio_back_lose_nothing_at_a_change_of_layout(
 
 def _playing_layout_pipeline(session: SendspinPlaybackSession) -> _MemberPipeline:
     """Give a session a member that plays through a 5.1 pipeline, and return that pipeline."""
-    config = _PipelineConfig(True, ("volume=0.5",), "dsp-config", output_channels=6)
+    config = _PipelineConfig(True, ("volume=0.5",), "dsp-config", output_channels=6, on_layout=True)
     processor = _BufferedFfmpegProcessor(
         cast("Any", _FifoFFMpeg(None, yielding_writes=False)), _pcm(6)
     )
@@ -853,3 +860,104 @@ async def test_a_layout_pipeline_that_plays_the_chain_already_has_nothing_to_res
     answer = await session._hand_over_dsp("dsp-config", heard_late=True)
 
     assert answer == LiveDspAnswer(taken=True)
+
+
+@pytest.mark.parametrize("pull_channels", [2, 6, 8])
+@pytest.mark.parametrize("layout", [None, 6, 8])
+def test_a_pipeline_is_on_a_layout_for_a_member_that_has_one(
+    pull_channels: int, layout: int | None
+) -> None:
+    """The layout of its member says that a pipeline is on a layout, not what is pulled."""
+    session = _layout_member_session(pull_channels, layout)
+
+    assert session._read_pipeline_config(MEMBER_ID).on_layout is (layout is not None)
+
+
+def _stereo_output_pipeline(session: SendspinPlaybackSession, on_layout: bool) -> _MemberPipeline:
+    """
+    Add a playing pipeline that gives two channels to a session, and return it.
+
+    :param session: The session of the member.
+    :param on_layout: Whether the pipeline is on a 5.1 or 7.1 layout.
+    """
+    config = _PipelineConfig(True, ("volume=0.5",), "dsp-config", on_layout=on_layout)
+    processor = _BufferedFfmpegProcessor(
+        cast("Any", _FifoFFMpeg(None, yielding_writes=False)), _pcm(2)
+    )
+    pipeline = _MemberPipeline(MEMBER_ID, uuid4(), config, processor)
+    session._member_pipelines[MEMBER_ID] = pipeline
+    return pipeline
+
+
+def test_the_process_of_a_pipeline_on_a_layout_is_a_plain_one_whatever_it_gives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pipeline on a layout that gives two channels has no stage that switches DSP live."""
+    session = _layout_member_session(6, None)
+    session._switching = True
+    config = _PipelineConfig(True, ("volume=0.5",), input_channels=6, on_layout=True)
+    ffmpeg = MagicMock()
+    monkeypatch.setattr(playback, "FFMpeg", ffmpeg)
+
+    session._create_member_ffmpeg(config)
+
+    ffmpeg.assert_called_once_with(
+        audio_input="-",
+        input_format=_pcm(6),
+        output_format=_pcm(2),
+        filter_params=["volume=0.5"],
+        channel_conform=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("playing", "changed"),
+    [(True, True), (True, False), (False, True)],
+    ids=["stays on its layout", "leaves its layout", "comes on a layout"],
+)
+async def test_a_pipeline_on_a_layout_leaves_a_dsp_change_to_a_restart_whatever_it_gives(
+    playing: bool, changed: bool
+) -> None:
+    """A changed chain is not taken live when the pipeline is on a layout before or after it."""
+    session = _layout_member_session(2, None)
+    pipeline = _stereo_output_pipeline(session, playing)
+    session._short_buffer = True
+    cast("Any", session)._read_pipeline_config = lambda _player_id, **_kwargs: _PipelineConfig(
+        True, ("volume=0.8",), "dsp-config", on_layout=changed
+    )
+
+    answer = await session._hand_over_dsp("dsp-config", heard_late=True)
+
+    assert answer == LiveDspAnswer(taken=False)
+    assert session._takes_dsp_changes("dsp-config") is not playing
+    assert pipeline.config.filter_params == ("volume=0.5",)
+    cast("MagicMock", session.player.logger.warning).assert_not_called()
+
+
+@pytest.mark.parametrize(("client_channels", "own_channel"), [(2, True), (1, False)])
+async def test_a_client_of_a_pipeline_on_a_layout_gets_its_channel_in_the_count_it_asked_for_only(
+    monkeypatch: pytest.MonkeyPatch, client_channels: int, own_channel: bool
+) -> None:
+    """A client whose format is not what its pipeline on a layout gives gets the stereo audio."""
+    session = _layout_member_session(6, None)
+    pipeline = _stereo_output_pipeline(session, on_layout=True)
+    monkeypatch.setattr(
+        session, "_get_member_preferred_format", lambda _player_id: _pcm(client_channels)
+    )
+
+    channel = session._resolve_channel_for_player(MEMBER_ID)
+
+    assert channel == (pipeline.channel_id if own_channel else MAIN_CHANNEL)
+
+
+async def test_a_pipeline_that_leaves_its_layout_with_the_same_chain_starts_over() -> None:
+    """A pipeline on a layout does not count as playing the same chain without a layout."""
+    session = _layout_member_session(2, None)
+    _stereo_output_pipeline(session, on_layout=True)
+    cast("Any", session)._read_pipeline_config = lambda _player_id, **_kwargs: _PipelineConfig(
+        True, ("volume=0.5",), "dsp-config"
+    )
+
+    answer = await session._hand_over_dsp("dsp-config", heard_late=True)
+
+    assert answer == LiveDspAnswer(taken=False)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
@@ -102,6 +103,7 @@ class _LayoutJoinHarness(_SessionHarness):
                     filter_params=("volume=1.0",),
                     input_channels=pull_channels,
                     output_channels=layout,
+                    on_layout=True,
                 )
                 if player_id == LAYOUT_ID
                 else stereo_config(player_id)
@@ -258,7 +260,9 @@ async def test_a_layout_member_joining_after_a_change_of_layout_replays_older_au
     session._pcm_format = _pcm(2)
     session._pull_channels = pull_channels
     session._history.extend(history)
-    config = _PipelineConfig(True, (), input_channels=pull_channels, output_channels=6)
+    config = _PipelineConfig(
+        True, (), input_channels=pull_channels, output_channels=6, on_layout=True
+    )
     session_state._sync_member_pipeline = AsyncMock(return_value=SimpleNamespace(config=config))
     session_state._create_member_ffmpeg = lambda _config: _ChannelFifo(None, pull_channels, 6)
     conversions: list[tuple[bytes, int, int]] = []
@@ -297,7 +301,7 @@ async def test_a_catch_up_that_started_across_a_change_of_layout_starts_over() -
     session_state._sync_member_pipeline = AsyncMock(
         side_effect=lambda _player_id: SimpleNamespace(
             config=_PipelineConfig(
-                True, (), input_channels=session._pull_channels, output_channels=6
+                True, (), input_channels=session._pull_channels, output_channels=6, on_layout=True
             )
         )
     )
@@ -428,5 +432,83 @@ async def test_a_change_of_layout_while_the_pipeline_of_a_joining_member_starts(
     await catch_up.writer_task
     assert made[-1].written == (pulled if takes > 2 else stereo)
     assert len(made[-1].written) == 4800 * made[-1].input_channels * 4
+    await session._clear_join_catchup()
+    await session._clear_member_pipelines()
+
+
+@pytest.mark.parametrize(("before", "after"), [(2, 6), (6, 2)], ids=["to 5.1", "to stereo"])
+async def test_a_change_of_layout_while_a_pipeline_on_a_layout_with_a_stereo_output_starts(
+    before: int, after: int
+) -> None:
+    """The catch-up of a pipeline on a layout takes the pulled channels, whatever it gives."""
+    player = _player()
+    player.mass.streams.audio.get_stereo_sources.return_value = STEREO_SOURCES_FRONT_SPEAKERS
+    session = SendspinPlaybackSession(player)
+    session_state = cast("Any", session)
+    session_state._playback_running = True
+    session_state._push_stream = _FakePushStream()
+    session._pcm_format = _pcm(2)
+    session._pull_channels = before
+    session_state._member_layout = {LAYOUT_ID: 6}.get
+    session_state._get_output_plan = lambda *_args, **_kwargs: _output_plan()
+    # a pipeline on the layout that gives two channels: its output does not tell its layout
+    layout_config = session._read_pipeline_config
+    session_state._read_pipeline_config = lambda player_id, **kwargs: replace(
+        layout_config(player_id, **kwargs), output_channels=2
+    )
+    session.pending_join_members.add(LAYOUT_ID)
+    made: list[_WatchedProcess] = []
+    clearing, joined = asyncio.Event(), asyncio.Event()
+    changes: list[asyncio.Task[None]] = []
+
+    async def _change_layout() -> None:
+        # what a change of format does once the queued audio is committed
+        async with session._state_lock:
+            session._pull_channels = after
+        await session._restart_member_pipelines()
+
+    async def _change_while_starting() -> None:
+        changes.append(asyncio.create_task(_change_layout()))
+        await clearing.wait()
+
+    async def _hold_the_restart() -> None:
+        # the join goes on while the restart still clears the pipelines
+        clearing.set()
+        await joined.wait()
+
+    def _create_ffmpeg(config: _PipelineConfig) -> _WatchedProcess:
+        first = not made
+        made.append(
+            _WatchedProcess(
+                config.input_channels,
+                _change_while_starting if first else None,
+                _hold_the_restart if first else None,
+            )
+        )
+        return made[-1]
+
+    session_state._create_member_ffmpeg = _create_ffmpeg
+
+    await session._start_join_catchup(LAYOUT_ID)
+    joined.set()
+    await changes[0]
+
+    catch_up = session_state._join_catchup[LAYOUT_ID]
+    assert catch_up.input_channels == after
+    # the pipeline and the catch-up of before the change, and those that take their place
+    assert [(process.input_channels, process._closed) for process in made] == [
+        (before, True),
+        (before, True),
+        (after, False),
+        (after, False),
+    ]
+    # the next audio that is sent reaches the catch-up in the channels its process takes
+    stereo, pulled = bytes(4800 * 2 * 4), bytes([1]) * (4800 * after * 4)
+    await session._fanout_history_chunk_to_join_processors(
+        _sent(0, stereo, pulled if after > 2 else None, after)
+    )
+    await catch_up.input_queue.put(None)
+    await catch_up.writer_task
+    assert made[-1].written == (pulled if after > 2 else stereo)
     await session._clear_join_catchup()
     await session._clear_member_pipelines()

@@ -445,14 +445,18 @@ class _PipelineConfig:
     output_channels: int = 2
     # False for a chain that starts with its own placement of a stereo source in the layout
     channel_conform: bool = True
+    # True for the chain of a member that plays in a 5.1 or 7.1 layout. It is read from the
+    # layout of the member: the channel counts of a chain do not tell it
+    on_layout: bool = False
 
     @property
-    def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...], int, int]:
+    def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...], int, int, bool]:
         return (
             self.requires_transform,
             self.filter_params,
             self.input_channels,
             self.output_channels,
+            self.on_layout,
         )
 
 
@@ -1100,9 +1104,7 @@ class SendspinPlaybackSession:
             async with self._state_lock:
                 # a member with a layout takes the audio in the channels it is pulled in, which
                 # a config read before a change of layout no longer names
-                outdated_config = (
-                    config.output_channels > 2 and config.input_channels != self._pull_channels
-                )
+                outdated_config = config.on_layout and config.input_channels != self._pull_channels
                 if outdated_config:
                     self._pipeline_config_cache.pop(player_id, None)
                 # a format switch or a leave while the processor started makes it stale
@@ -2423,7 +2425,7 @@ class SendspinPlaybackSession:
     def _takes_dsp_changes(self, dsp_config_id: str) -> bool:
         """Return whether a member plays a DSP config and takes a change of it while it plays."""
         return self._short_buffer and any(
-            pipeline.config.dsp_config_id == dsp_config_id and pipeline.config.output_channels == 2
+            pipeline.config.dsp_config_id == dsp_config_id and not pipeline.config.on_layout
             for pipeline in self._member_pipelines.values()
         )
 
@@ -2505,7 +2507,8 @@ class SendspinPlaybackSession:
                         processor is None
                         or not (pipeline.config.requires_transform and config.requires_transform)
                         # a chain in a 5.1 or 7.1 layout starts over to change
-                        or max(pipeline.config.output_channels, config.output_channels) > 2
+                        or pipeline.config.on_layout
+                        or config.on_layout
                     ):
                         # more than the filter chain changed
                         return LiveDspAnswer(taken=False)
@@ -2601,6 +2604,7 @@ class SendspinPlaybackSession:
                 input_channels=self._pull_channels,
                 output_channels=layout,
                 channel_conform=placement is None,
+                on_layout=True,
             )
         requires_transform = dsp_enabled or custom_filter_graph or self._has_dsp_stage(player_id)
         return _PipelineConfig(
@@ -2975,7 +2979,7 @@ class SendspinPlaybackSession:
 
     def _create_member_ffmpeg(self, config: _PipelineConfig) -> FFMpeg | FilterHandover:
         """Create per-member FFMpeg for DSP pipeline."""
-        if config.output_channels > 2:
+        if config.on_layout:
             return FFMpeg(
                 audio_input="-",
                 input_format=_with_channels(self._pcm_format, config.input_channels),
@@ -3503,7 +3507,7 @@ class SendspinPlaybackSession:
             if not config.requires_transform:
                 return MAIN_CHANNEL
         if (
-            config.output_channels != 2
+            config.on_layout
             and (client_format := self._get_member_preferred_format(player_id)) is not None
             and client_format.channels != config.output_channels
         ):
