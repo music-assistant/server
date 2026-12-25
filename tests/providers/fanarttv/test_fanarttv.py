@@ -7,6 +7,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.errors import ResourceTemporarilyUnavailable
 
+from music_assistant.controllers.provider_proxy import controller as provider_proxy_controller
+from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
+from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 from music_assistant.providers.fanarttv import SUPPORTED_FEATURES, FanartTvMetadataProvider
 from tests.common import use_real_create_task, wait_for_cache_writes
 
@@ -158,3 +161,31 @@ async def test_personal_key_is_sent_in_the_header_fanart_tv_reads(
     await provider._get_data(f"music/{ARTIST_MBID}")
 
     assert get.call_args.kwargs["headers"]["client-key"] == "personal-key"
+
+
+async def test_held_back_background_lookup_is_repeated(
+    provider: FanartTvMetadataProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A background lookup the proxy budget holds back for a short wait is sent again."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(provider_proxy_controller, "sleep", fake_sleep)
+    requests = 0
+
+    @asynccontextmanager
+    async def _get(*_: Any, **__: Any) -> Any:
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            raise ProxyBudgetUsedUpError("held back", backoff_time=4)
+        yield _Response(200, ARTWORK)
+
+    cast("MagicMock", provider.mass.http_session).get = MagicMock(side_effect=_get)
+
+    with request_priority(RequestPriority.LOW):
+        assert await provider._get_data(f"music/{ARTIST_MBID}") == ARTWORK
+    assert requests == 2
+    assert slept == [4]

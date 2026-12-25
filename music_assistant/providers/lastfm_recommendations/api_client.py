@@ -15,6 +15,7 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
 )
 
+from music_assistant.controllers.provider_proxy import wait_for_background_share
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.throttle_retry import (
     MAX_RETRY_AFTER,
@@ -429,6 +430,7 @@ class LastFMAPIClient:
 
         return tracks
 
+    @wait_for_background_share
     async def _get_data(self, method: str, **params: Any) -> dict[str, Any]:
         """
         Make a request to the Last.fm API.

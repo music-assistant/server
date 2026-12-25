@@ -186,6 +186,7 @@ def make_route(provider_server: BaseTestServer, **overrides: Any) -> routes.Rout
         "key": "test",
         "hosts": frozenset({provider_server.make_url("/").host_port_subcomponent}),
         "path_prefixes": ("/api/",),
+        "miss_cost": 1,
         "app_key_headers": frozenset({"X-Api-Key"}),
         "app_key_params": frozenset({"api_key"}),
         "user_credential_headers": frozenset({"client-key"}),

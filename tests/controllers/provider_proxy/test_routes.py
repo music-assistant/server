@@ -52,6 +52,7 @@ ROUTE = Route(
     key="demo",
     hosts=frozenset({"api.example.org"}),
     path_prefixes=("/v2/",),
+    miss_cost=1,
     app_key_params=frozenset({"api_key"}),
 )
 
@@ -461,7 +462,10 @@ async def test_spotify_request_beyond_the_catalog_stays_direct(endpoint: str) ->
 async def test_subdomains_match_at_a_label_boundary(host: str, routed: bool) -> None:
     """A route's subdomains_of matches the subdomains on the default port, nothing else."""
     route = Route(
-        key="demo", subdomains_of=frozenset({"api.radio-browser.info"}), path_prefixes=("/json/",)
+        key="demo",
+        subdomains_of=frozenset({"api.radio-browser.info"}),
+        path_prefixes=("/json/",),
+        miss_cost=1,
     )
     async with aiohttp.ClientSession(middlewares=(_raise_matched_by((route,)),)) as session:
         with pytest.raises(_Matched) as matched:
