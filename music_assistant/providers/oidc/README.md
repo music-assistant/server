@@ -96,6 +96,11 @@ whose discovery document no longer fits. It is left out of `auth/providers`, so 
 shows no button for it, and listing the login providers tries again at most once every 60
 seconds. The log has the cause, at warning level when the state changes.
 
+Whether the identity provider is available is found out when the provider loads, and again when
+a sign-in starts and the discovery document, which is kept for an hour, has to be fetched. A
+provider that goes down in between keeps its button until then, and the browser ends on an
+address that does not answer.
+
 The signing keys are kept for an hour. An unknown key ID fetches them again, at most once every 30
 seconds, and a fetch that fails keeps the keys that are there for another 30 seconds.
 
