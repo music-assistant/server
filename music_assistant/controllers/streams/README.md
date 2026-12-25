@@ -888,27 +888,38 @@ to 192 kHz.
   longer holds.
 - In a continuous stream the read of an item that plays right after another one, without a
   crossfade, starts on the end of the read before it, which the stream keeps in the one
-  `FilterLeadIn` it gives its reads (`get_queue_flow_stream()`). A track that was read ahead
-  for a fade that does not play (the next track of an album) started on nothing, so it is
-  read again from its buffer. The end goes through the filters of the read it starts, its volume
-  normalization included: the tracks of an album, which share one gain, join as one file, and
-  two items at different gains join with the step their gains make, as they do without the
-  placement.
+  `FilterLeadIn` it gives its reads (`get_queue_flow_stream()`). The end reaches the
+  placement at the gain it played at. A gain stage has given it that gain already. The gain
+  of a `volume` filter is kept with the end, and the read it starts gives the end that gain
+  and its own gain to its own audio only (`get_lead_in_gain_filters()`). So items join as
+  their gained audio placed in one go, with the step their gains make where they differ, as
+  without the placement.
+- A track that was read ahead for a fade that does not play (the next track of an album)
+  started on nothing. It is read again from its buffer when it would have started on the
+  end that is held for it and its buffer still holds its start. Else the read that is open
+  plays on and the track starts on nothing, as reading it again would open its source a
+  second time: a full buffer evicts audio the read ahead has passed (one of 60 seconds keeps
+  12 behind the reader), and a buffer that is not seekable hands out each second once.
 - Starting on nothing is right for the first item of a stream, an item that fades in (over
   the item before it, or after a resume), an item behind one that was not placed or that has
   another PCM format, and a read at another playback speed, which leaves no frame count to
-  cut by.
+  cut by. An item that faded in or played at another speed leaves its end to the item after
+  it as any other does.
 - The item streams of a player that plays its items gapless itself each start on nothing, as
   every filter of the player's output plan does there: only the player knows whether it plays
   the stream behind the item before it or after a skip, and audio the listener did not hear is
-  no start for it.
+  no start for it. Where two tracks are cut from one continuous recording such a stream steps
+  as any filter that starts there: -10.8 dBFS for the placement, -11.1 dBFS for a high-pass
+  at 80 Hz of the user's and -12.1 dBFS for bass management on the same cut, against -42.7
+  dBFS without any of them. Tracks with silence between them are not affected.
 
-A read that starts on its lead-in lies within -100 dBFS of the same audio placed in one go
-(measured at 44.1 and 48 kHz, -88 dBFS at 192 kHz). Accepted: the upmix looks half a window
-ahead, so it places the last window of an item that ends without the item after it. In a
-continuous stream that window (85 ms at 48 kHz) lies -45 dBFS from the two items placed in one
-go on bass with overtones at -10 dBFS, and -30 dBFS on noise at -20 dBFS, without the click of
-a placement that starts on nothing.
+A read that starts on its lead-in lies within -100 dBFS of the same audio placed in one go,
+each item at its own gain (measured at 44.1 and 48 kHz, -88 dBFS at 192 kHz). That holds
+where the lead-in is audio: the end of the read before it, or audio its buffer still holds.
+Accepted: the upmix looks half a window ahead, so it places the last window of an item that
+ends without the item after it. In a continuous stream that window (85 ms at 48 kHz) lies
+-45 dBFS from the two items placed in one go on bass with overtones at -10 dBFS, and -30 dBFS
+on noise at -20 dBFS, without the click of a placement that starts on nothing.
 
 **Output.** FLAC, WAV and raw PCM carry the layout, in the order FL FR FC LFE BL BR, in 7.1
 followed by SL SR. A WAV stream of more than two channels gets the extensible header with the

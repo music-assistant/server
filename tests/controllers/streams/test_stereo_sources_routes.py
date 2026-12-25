@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -32,6 +33,12 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.players import config_changes
 from music_assistant.controllers.streams import audio as audio_module
+from music_assistant.controllers.streams.constants import (
+    CONF_BUFFER_SIZE,
+    STREAM_HEAD_START,
+    BufferSize,
+    PacingProfile,
+)
 from music_assistant.helpers import ffmpeg as ffmpeg_helper
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from tests.controllers.streams.multi_channel_rig import (
@@ -55,11 +62,12 @@ from tests.controllers.streams.multi_channel_rig import (
 from tests.helpers.test_stereo_source_filter import _place
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncGenerator, Callable
     from pathlib import Path
 
     from music_assistant_models.player import PlayerMedia
     from music_assistant_models.queue_item import QueueItem
+    from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
     from music_assistant.helpers.dsp import ComplexFilter
@@ -123,6 +131,37 @@ def built_args(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     return built
 
 
+@pytest.fixture
+def stream_log(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """
+    Return what happens to the streams of queue items, as it happens.
+
+    Each entry names an event and a file: "read" for a stream of the item that is opened,
+    "started" and "streamed" for the start and the end of a play that is reported.
+    """
+    log: list[tuple[str, str]] = []
+    audio = mass.streams.audio
+    get_queue_item_stream = audio.get_queue_item_stream
+    started, streamed = audio._notify_provider_stream_started, audio._notify_provider_streamed
+
+    def _read(queue_item: QueueItem, *args: Any, **kwargs: Any) -> Any:
+        log.append(("read", queue_item.queue_item_id))
+        return get_queue_item_stream(queue_item, *args, **kwargs)
+
+    def _started(streamdetails: StreamDetails, *args: Any, **kwargs: Any) -> bool:
+        log.append(("started", streamdetails.item_id))
+        return started(streamdetails, *args, **kwargs)
+
+    def _streamed(streamdetails: StreamDetails, *args: Any, **kwargs: Any) -> None:
+        log.append(("streamed", streamdetails.item_id))
+        streamed(streamdetails, *args, **kwargs)
+
+    monkeypatch.setattr(audio, "get_queue_item_stream", _read)
+    monkeypatch.setattr(audio, "_notify_provider_stream_started", _started)
+    monkeypatch.setattr(audio, "_notify_provider_streamed", _streamed)
+    return log
+
+
 def _buffer_reads(built: list[list[str]]) -> list[str]:
     """Return the filter graphs of the FFmpeg processes that read PCM from a pipe."""
     return [
@@ -131,6 +170,12 @@ def _buffer_reads(built: list[list[str]]) -> list[str]:
         for option in ("-af", "-filter_complex")
         if args[args.index("-i") + 1] == "-" and option in args
     ]
+
+
+def _opened_files(built: list[list[str]]) -> list[str]:
+    """Return the name of the file each FFmpeg process opened, one entry for each time."""
+    opened = [args[args.index("-i") + 1] for args in built]
+    return sorted(path.rpartition("/")[2] for path in opened if path != "-")
 
 
 def _placed(placement: ComplexFilter | None, source: str, output: str) -> str:
@@ -196,13 +241,16 @@ def _bass(seconds: float) -> np.ndarray:
     )
 
 
-def _write_flac(path: Path, frames: np.ndarray, bit_depth: int = 24) -> AudioFormat:
+def _write_flac(
+    path: Path, frames: np.ndarray, bit_depth: int = 24, rate: int = RATE
+) -> AudioFormat:
     """
     Write float frames to a FLAC file and return its format.
 
     :param path: The file to write.
     :param frames: The audio, one row per frame.
     :param bit_depth: The bit depth of the file: 16 or 24.
+    :param rate: The sample rate of the frames.
     """
     channels = frames.shape[1]
     sample_format = (
@@ -212,7 +260,7 @@ def _write_flac(path: Path, frames: np.ndarray, bit_depth: int = 24) -> AudioFor
     )
     subprocess.run(  # noqa: S603
         [
-            *("ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ar", str(RATE)),
+            *("ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ar", str(rate)),
             *("-channel_layout", LAYOUTS[channels], "-i", "-", "-c:a", "flac"),
             *sample_format,
             str(path),
@@ -222,7 +270,7 @@ def _write_flac(path: Path, frames: np.ndarray, bit_depth: int = 24) -> AudioFor
         capture_output=True,
     )
     return AudioFormat(
-        content_type=ContentType.FLAC, sample_rate=RATE, bit_depth=bit_depth, channels=channels
+        content_type=ContentType.FLAC, sample_rate=rate, bit_depth=bit_depth, channels=channels
     )
 
 
@@ -633,7 +681,13 @@ async def _load_cut(
     return await load_files(mass, player, files)
 
 
-def _assert_joined(stereo_sources: str, frames: np.ndarray, want: np.ndarray, join: int) -> None:
+def _assert_joined(
+    stereo_sources: str,
+    frames: np.ndarray,
+    want: np.ndarray,
+    join: int,
+    upmix_file_end: float = UPMIX_FILE_END,
+) -> None:
     """
     Assert that files played back to back are the files placed in one go.
 
@@ -641,6 +695,8 @@ def _assert_joined(stereo_sources: str, frames: np.ndarray, want: np.ndarray, jo
     :param frames: The stream.
     :param want: The files placed in one go.
     :param join: The frame where the second file starts.
+    :param upmix_file_end: How far the last window of the first file may lie from it in
+        the upmix.
     """
     assert len(frames) == len(want)
     file_end = slice(join - UPMIX_WINDOW, join)
@@ -648,7 +704,7 @@ def _assert_joined(stereo_sources: str, frames: np.ndarray, want: np.ndarray, jo
     np.testing.assert_allclose(
         frames[file_end],
         want[file_end],
-        atol=UPMIX_FILE_END if stereo_sources == "upmix" else JOINED,
+        atol=upmix_file_end if stereo_sources == "upmix" else JOINED,
     )
     np.testing.assert_allclose(frames[join:], want[join:], atol=JOINED)
 
@@ -682,6 +738,7 @@ async def test_the_tracks_of_an_album_play_as_one_in_a_queue_that_crossfades(
     wide_player: PlayerProtocol,
     tmp_path: Path,
     built_args: list[list[str]],
+    stream_log: list[tuple[str, str]],
     stereo_sources: str,
 ) -> None:
     """A track that follows its album without a fade starts on the end of the track before."""
@@ -705,21 +762,212 @@ async def test_the_tracks_of_an_album_play_as_one_in_a_queue_that_crossfades(
         stereo_sources, _frames(pcm, pcm_format), _place(stereo_sources, whole, 6), 8 * RATE
     )
     # each file is still decoded once
-    opened = [args[args.index("-i") + 1] for args in built_args]
-    assert sorted(path for path in opened if path != "-") == [
-        str(tmp_path / "0.flac"),
-        str(tmp_path / "1.flac"),
+    assert _opened_files(built_args) == ["0.flac", "1.flac"]
+    # the track was read ahead for its fade and read again, and its play is reported once
+    assert [stream_log.count((event, "1.flac")) for event in ("read", "started", "streamed")] == [
+        2,
+        1,
+        1,
     ]
 
 
-@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
-async def test_a_short_and_an_empty_file_sit_between_two_files_unheard(
-    mass: MusicAssistant, wide_player: PlayerProtocol, tmp_path: Path, stereo_sources: str
+@pytest.mark.parametrize("next_track", ["in a full buffer", "not seekable", "in 5.1"])
+async def test_a_track_read_ahead_that_cannot_start_on_the_end_before_it_stays_as_it_is(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    stream_log: list[tuple[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    next_track: str,
 ) -> None:
-    """A file shorter than a lead-in, and one without audio, pass the end before them on."""
+    """
+    A track read ahead for a fade that does not play is only read again to start on an end.
+
+    A full buffer of a minute that was read 15 seconds ahead, and one that is not seekable,
+    no longer hold the start of the track: reading it again would open its file a second
+    time. A track in 5.1 is not placed, so it starts on nothing either way.
+    """
+    _play_in(mass, 6, "all_speakers")
+    _crossfade(mass, 3)
+    seconds = (8, 8)
+    if next_track == "in a full buffer":
+        mass.config.set_raw_core_config_value("streams", CONF_BUFFER_SIZE, BufferSize.MINIMAL)
+        _crossfade(mass, 15)
+        seconds = (20, 64)
+        # the test does not wait for a minute of audio at the pace of a player
+        monkeypatch.setitem(STREAM_HEAD_START, PacingProfile.BUFFERED, sum(seconds))
+    files: list[tuple[Path, AudioFormat, float]] = [
+        (tmp_path / "0.flac", _write_flac(tmp_path / "0.flac", _bass(seconds[0])), seconds[0]),
+        (
+            tmp_path / "1.flac",
+            write_tones(tmp_path / "1.flac", 6, seconds[1])
+            if next_track == "in 5.1"
+            else _write_flac(tmp_path / "1.flac", _bass(seconds[1])),
+            seconds[1],
+        ),
+    ]
+    items = await load_files(mass, wide_player, files)
+    album = Album(item_id="1", provider="library", name="Album", provider_mappings=set())
+    for item in items:
+        item.origin = QueueItemOrigin(container=ItemMapping.from_item(album))
+    assert items[1].streamdetails is not None
+    if next_track == "not seekable":
+        items[1].streamdetails.allow_seek = False
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+    if next_track != "in 5.1":
+        audio = mass.streams.audio
+        get_queue_item_stream = audio.get_queue_item_stream
+        next_buffer = items[1].streamdetails.buffer
+
+        async def _at_the_pace_of_a_player(
+            queue_item: QueueItem, *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[bytes]:
+            async with aclosing(get_queue_item_stream(queue_item, *args, **kwargs)) as stream:
+                async for chunk in stream:
+                    yield chunk
+            if queue_item is items[0]:
+                # the read ahead has long had its seconds when the track before it ends
+                await _until(lambda: not next_buffer.is_valid())
+
+        monkeypatch.setattr(audio, "get_queue_item_stream", _at_the_pace_of_a_player)
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    assert len(pcm) == sum(seconds) * pcm_format.pcm_sample_size
+    assert _opened_files(built_args) == ["0.flac", "1.flac"]
+    # the read that was started ahead is the one that plays, and its play is reported once
+    assert [stream_log.count((event, "1.flac")) for event in ("read", "started", "streamed")] == [
+        1,
+        1,
+        1,
+    ]
+    placed = [graph for graph in _buffer_reads(built_args) if "asplit" in graph]
+    assert len(placed) == (1 if next_track == "in 5.1" else 2)
+    assert not any("atrim" in graph for graph in placed)
+
+
+@pytest.mark.parametrize("gain_by", ["filter", "gain stage"])
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_a_file_starts_on_the_end_before_it_at_the_gain_that_end_played_at(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    stereo_sources: str,
+    gain_by: str,
+) -> None:
+    """Two files at gains of their own play as their gained audio placed in one go."""
+    _play_in(mass, 6, stereo_sources)
+    whole, gains = _bass(6), {"0.flac": -6.6, "1.flac": -0.3}
+    items = await _load_cut(mass, wide_player, tmp_path, whole, [3 * RATE])
+    audio = mass.streams.audio
+    if gain_by == "filter":
+        mode = VolumeNormalizationMode.FIXED_GAIN
+        monkeypatch.setattr(
+            audio, "_fixed_normalization_gain", lambda details: gains[details.item_id]
+        )
+    else:
+        mode = VolumeNormalizationMode.DYNAMIC
+        for item in items:
+            assert item.streamdetails is not None
+            audio.item_gains.get_or_create(item.streamdetails, gains[item.queue_item_id])
+    monkeypatch.setattr(audio, "_resolve_normalization_mode", lambda *_: mode)
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    gained = whole.copy()
+    gained[: 3 * RATE] *= 10 ** (gains["0.flac"] / 20)
+    gained[3 * RATE :] *= 10 ** (gains["1.flac"] / 20)
+    _assert_joined(
+        stereo_sources,
+        _frames(pcm, pcm_format),
+        _place(stereo_sources, gained, 6),
+        3 * RATE,
+        # the file that follows, which the upmix of the first file does not see, is louder
+        upmix_file_end=2 * UPMIX_FILE_END,
+    )
+    placed = [graph for graph in _buffer_reads(built_args) if "asplit" in graph]
+    assert [
+        f"volume={gain}dB" in graph for gain, graph in zip(gains.values(), placed, strict=True)
+    ] == [gain_by == "filter"] * 2
+    # a gain stage has gained the end it leaves, a filter has not
+    assert ["afade=" in graph for graph in placed] == [False, gain_by == "filter"]
+
+
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_the_track_after_a_resume_with_a_fade_in_starts_on_its_end(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    stereo_sources: str,
+) -> None:
+    """A track that resumes with a fade-in starts on nothing, and leaves its end to the next."""
+    _play_in(mass, 6, stereo_sources)
+    whole = _bass(12)
+    items = await _load_cut(mass, wide_player, tmp_path, whole, [8 * RATE])
+    assert items[0].streamdetails is not None
+    items[0].streamdetails.seek_position = 2
+    items[0].streamdetails.fade_in = True
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    frames, want = _frames(pcm, pcm_format), _place(stereo_sources, whole[2 * RATE :], 6)
+    # from where the fade-in of 3 seconds is over, and the filters have forgotten it
+    faded = 3 * RATE + RATE // 10
+    assert np.abs(frames[: RATE // 10]).max() < 0.1 * np.abs(want[: RATE // 10]).max()
+    _assert_joined(stereo_sources, frames[faded:], want[faded:], 6 * RATE - faded)
+    placed = [graph for graph in _buffer_reads(built_args) if "asplit" in graph]
+    assert ["afade" in graph for graph in placed] == [True, False]
+    # the upmix cuts its own delay in every read
+    cuts = [graph.count("atrim=") - (stereo_sources == "upmix") for graph in placed]
+    assert cuts == [0, 1]
+
+
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_the_track_after_one_at_another_speed_starts_on_its_end(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    stereo_sources: str,
+) -> None:
+    """A track at another speed starts on nothing, and leaves its end to the next."""
+    _play_in(mass, 6, stereo_sources)
+    items = await _load_cut(mass, wide_player, tmp_path, _bass(8), [4 * RATE])
+    items[0].extra_attributes["playback_speed"] = 1.25
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    # the bass plays on through the join, which a track that starts on nothing steps into
+    steps = np.abs(np.diff(_frames(pcm, pcm_format), axis=0))
+    assert steps.max() < 0.05
+    placed = [graph for graph in _buffer_reads(built_args) if "asplit" in graph]
+    assert ["atempo" in graph for graph in placed] == [True, False]
+    cuts = [graph.count("atrim=") - (stereo_sources == "upmix") for graph in placed]
+    assert cuts == [0, 1]
+
+
+@pytest.mark.parametrize("short_files", [(1000, 0), (1000, 1500, 500)])
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_short_and_empty_files_sit_between_two_files_unheard(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    stereo_sources: str,
+    short_files: tuple[int, ...],
+) -> None:
+    """Files shorter than a lead-in, and one without audio, pass the end before them on."""
     _play_in(mass, 6, stereo_sources)
     whole = _bass(6)
-    cuts = [3 * RATE, 3 * RATE + 1000, 3 * RATE + 1000]
+    cuts = [3 * RATE + sum(short_files[:count]) for count in range(len(short_files) + 1)]
     items = await _load_cut(mass, wide_player, tmp_path, whole, cuts)
 
     pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
@@ -727,9 +975,41 @@ async def test_a_short_and_an_empty_file_sit_between_two_files_unheard(
     frames, want = _frames(pcm, pcm_format), _place(stereo_sources, whole, 6)
     assert len(frames) == len(want)
     # the upmix places the end of each file without the file that follows
-    settled = cuts[1] if stereo_sources == "upmix" else 0
+    settled = cuts[-1] if stereo_sources == "upmix" else 0
     np.testing.assert_allclose(frames[settled:], want[settled:], atol=JOINED)
     np.testing.assert_allclose(frames[:settled], want[:settled], atol=UPMIX_FILE_END)
+
+
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_files_at_another_sample_rate_than_the_stream_play_as_one(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    stereo_sources: str,
+) -> None:
+    """A file starts on the end before it in its own frames, ahead of the resampling."""
+    _play_in(mass, 6, stereo_sources)
+    rate = 44100
+    time = np.arange(6 * rate) / rate
+    whole = np.stack([0.3 * np.sin(2 * np.pi * 110 * time + side * 0.7) for side in (0, 1)], axis=1)
+    files: list[tuple[Path, AudioFormat, float]] = [
+        (tmp_path / "first.flac", _write_flac(tmp_path / "first.flac", _bass(2)), 2),
+        (tmp_path / "0.flac", _write_flac(tmp_path / "0.flac", whole[: 3 * rate], rate=rate), 3),
+        (tmp_path / "1.flac", _write_flac(tmp_path / "1.flac", whole[3 * rate :], rate=rate), 3),
+    ]
+    items = await load_files(mass, wide_player, files)
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    frames = _frames(pcm, pcm_format)
+    assert (pcm_format.sample_rate, len(frames)) == (RATE, 8 * RATE)
+    # the tone plays on through the join: a file that starts on nothing bends it there
+    join = 5 * RATE
+    bend = np.abs(np.diff(frames, n=2, axis=0)).max(axis=1)
+    assert bend[join - 100 : join + 100].max() < 0.01
+    lead_in = ffmpeg_helper.get_stereo_source_lead_in(3 * rate)
+    assert f"atrim=start_sample={lead_in},aresample" in _buffer_reads(built_args)[-1]
 
 
 @pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])

@@ -62,15 +62,39 @@ async def _raw(audio_buffer: AudioBuffer, **read: Any) -> np.ndarray[Any, Any]:
 
 
 async def _filtered(
-    audio_buffer: AudioBuffer, lead_in: FilterLeadIn | None, seek_position_ms: int = 0
+    audio_buffer: AudioBuffer,
+    lead_in: FilterLeadIn | None,
+    seek_position_ms: int = 0,
+    start_on_lead_in: bool = True,
+    gain: float | None = None,
+    gain_stage: bool = False,
 ) -> np.ndarray[Any, Any]:
-    """Return what a read gives through the filter with a memory."""
+    """
+    Return what a read gives through the filter with a memory.
+
+    :param audio_buffer: The buffer to read.
+    :param lead_in: The lead-in of the read.
+    :param seek_position_ms: Where the read starts.
+    :param start_on_lead_in: Whether the read starts its filters on its lead-in.
+    :param gain: A gain in dB for the audio of the read.
+    :param gain_stage: Whether a gain stage gives that gain, in place of a filter.
+    """
+    filters = [MEMORY]
+    if gain is not None and not gain_stage:
+        filters.insert(0, f"volume={gain}dB")
     stream = audio_buffer.get_stream(
         FLOAT_MONO,
         seek_position_ms=seek_position_ms,
-        filter_params=[MEMORY],
+        filter_params=filters,
         exact_seek=True,
+        gain_stage=(
+            GainStage(ItemGain(gain), audio_buffer.pcm_format)
+            if gain is not None and gain_stage
+            else None
+        ),
         lead_in=lead_in,
+        start_on_lead_in=start_on_lead_in,
+        filter_gain=gain if gain is not None and not gain_stage else 0.0,
     )
     return np.frombuffer(b"".join([chunk async for chunk in stream]), "<f4")
 
@@ -170,18 +194,117 @@ async def test_a_read_at_the_start_of_an_item_starts_on_the_end_of_the_read_befo
     assert lead_in.holds_end
 
 
-async def test_a_short_and_an_empty_read_pass_the_end_on() -> None:
-    """An item shorter than the lead-in, and one without audio, sit between two items unheard."""
+@pytest.mark.parametrize("seek_position_ms", [0, 500])
+async def test_a_read_that_does_not_start_on_its_lead_in_leaves_its_end(
+    seek_position_ms: int,
+) -> None:
+    """
+    A read that starts its filters on nothing leaves its end to the read after it.
+
+    Neither the end of the read before it nor the audio ahead of its position is its start.
+    """
+    samples = _noise(4)
+    cut, start = 2 * RATE + 321, seek_position_ms * RATE // 1000
+    first, second = await _buffer(samples[:cut]), await _buffer(samples[cut:])
+    in_one_go = await _filtered(await _buffer(samples[start:]), None)
+    lead_in = FilterLeadIn(_lead_in_frames)
+    await _filtered(await _buffer(_noise(2, seed=2)), lead_in)
+
+    read = np.concatenate(
+        [
+            await _filtered(first, lead_in, seek_position_ms, start_on_lead_in=False),
+            await _filtered(second, lead_in),
+        ]
+    )
+
+    np.testing.assert_allclose(read, in_one_go, atol=1e-5)
+
+
+@pytest.mark.parametrize("gains", [(-6.6, -0.3), (-0.3, -6.6), (None, 3.0), (-4.0, None)])
+@pytest.mark.parametrize("second_stage", [False, True])
+@pytest.mark.parametrize("first_stage", [False, True])
+async def test_the_end_of_a_read_starts_the_next_one_at_the_gain_it_played_at(
+    first_stage: bool, second_stage: bool, gains: tuple[float | None, float | None]
+) -> None:
+    """Two items at gains of their own are read as their gained audio in one read."""
+    await GainStage.load()
+    samples = _noise(4)
+    cut = 2 * RATE + 321
+    factors = [10 ** ((gain or 0.0) / 20) for gain in gains]
+    gained = np.concatenate([samples[:cut] * factors[0], samples[cut:] * factors[1]])
+    in_one_go = await _filtered(await _buffer(gained.astype("<f4")), None)
+    lead_in = FilterLeadIn(_lead_in_frames)
+
+    read = np.concatenate(
+        [
+            await _filtered(
+                await _buffer(samples[:cut]), lead_in, gain=gains[0], gain_stage=first_stage
+            ),
+            await _filtered(
+                await _buffer(samples[cut:]), lead_in, gain=gains[1], gain_stage=second_stage
+            ),
+        ]
+    )
+
+    np.testing.assert_allclose(read, in_one_go, atol=1e-5)
+
+
+async def test_a_short_read_at_another_gain_leaves_an_end_of_its_own_audio() -> None:
+    """An end has one gain: the start of a short item at another gain is no part of its end."""
+    samples = _noise(3)
+    lead_in = FilterLeadIn(_lead_in_frames)
+    await _filtered(await _buffer(samples[: 2 * RATE]), lead_in, gain=-6.0)
+
+    await _filtered(await _buffer(samples[2 * RATE : 2 * RATE + 100]), lead_in, gain=-1.0)
+
+    assert lead_in.take_end(FLOAT_MONO) == (samples[2 * RATE : 2 * RATE + 100].tobytes(), -1.0)
+
+
+@pytest.mark.parametrize(
+    ("read", "asked"),
+    [
+        ({}, True),
+        ({"pcm_format": INTEGER_MONO}, False),
+        ({"start_on_lead_in": False}, False),
+        ({"seek_position_ms": 500}, False),
+        ({"filter_params": None}, False),
+        (None, False),
+    ],
+)
+async def test_a_held_end_is_the_start_of_a_read_that_asked_for_one(
+    read: dict[str, Any] | None, asked: bool
+) -> None:
+    """Only a read that would have started on the end held elsewhere asked for it."""
+    held = FilterLeadIn(_lead_in_frames)
+    await _filtered(await _buffer(_noise(2, seed=2)), held)
+    ahead = FilterLeadIn(_lead_in_frames)
+    if read is not None:
+        pcm_format = read.pop("pcm_format", FLOAT_MONO)
+        samples = _noise(2) if pcm_format == FLOAT_MONO else np.zeros(RATE, "<i2")
+        stream = (await _buffer(samples, pcm_format)).get_stream(
+            FLOAT_MONO, **{"filter_params": [MEMORY], "exact_seek": True, **read}, lead_in=ahead
+        )
+        async with aclosing(stream):
+            await anext(stream)
+
+    assert held.holds_start_of(ahead) is asked
+    assert held.holds_end
+
+
+@pytest.mark.parametrize("short_reads", [(100, 0), (100, 300, 50)])
+async def test_short_and_empty_reads_pass_the_end_on(short_reads: tuple[int, ...]) -> None:
+    """Items shorter than the lead-in, and one without audio, sit between two items unheard."""
     samples = _noise(4)
     whole = await _filtered(await _buffer(samples), None)
-    cuts = [0, 2 * RATE, 2 * RATE + 100, 2 * RATE + 100, len(samples)]
+    cuts = [0, *(2 * RATE + sum(short_reads[:count]) for count in range(len(short_reads) + 1))]
+    cuts.append(len(samples))
     lead_in = FilterLeadIn(_lead_in_frames)
 
     parts = [
         await _filtered(await _buffer(samples[start:end]), lead_in) for start, end in pairwise(cuts)
     ]
 
-    assert [len(part) for part in parts] == [2 * RATE, 100, 0, 2 * RATE - 100]
+    assert [len(part) for part in parts[1:-1]] == list(short_reads)
     np.testing.assert_allclose(np.concatenate(parts), whole, atol=1e-5)
 
 

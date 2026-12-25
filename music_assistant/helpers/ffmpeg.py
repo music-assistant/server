@@ -814,6 +814,28 @@ def get_stereo_source_lead_in(frames_ahead: int) -> int:
     return min(frames_ahead, frames_ahead % _UPMIX_DELAY_SAMPLES + _PLACEMENT_LEAD_IN_FRAMES)
 
 
+def get_lead_in_gain_filters(frames: int, gain: float) -> list[str]:
+    """
+    Return the filters that give the first frames of a stream a gain of their own.
+
+    :param frames: How many frames get the gain.
+    :param gain: The gain in dB.
+    """
+    # a fade of one frame steps between two gains on an exact frame. It takes gains up to
+    # 1, so a raise is given after it
+    boost = max(gain, 0.0)
+    before, after = 10 ** ((gain - boost) / 20), 10 ** (-boost / 20)
+    filters = [
+        # the fade would round integer samples
+        "aformat=sample_fmts=flt",
+        f"afade=type=in:start_sample={frames - 1}:nb_samples=1"
+        f":silence={before:.9f}:unity={after:.9f}",
+    ]
+    if boost:
+        filters.append(f"volume={boost}dB")
+    return filters
+
+
 def get_ffmpeg_args(  # noqa: PLR0915
     input_format: AudioFormat,
     output_format: AudioFormat,

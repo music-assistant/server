@@ -873,6 +873,14 @@ class _IncomingFadePrefetcher:
         """Return how many bytes the last handover already had in hand."""
         return self._collected_at_handover
 
+    def would_start_on(self, lead_in: FilterLeadIn) -> bool:
+        """
+        Return whether the stream that is read ahead would have started on a held end.
+
+        :param lead_in: Holds the end of the item that plays before the one read ahead.
+        """
+        return self._lead_in is not None and lead_in.holds_start_of(self._lead_in)
+
     @property
     def lead_in_at_handover(self) -> FilterLeadIn:
         """Return the lead-in that takes the end of the stream handed over last."""
@@ -2459,13 +2467,11 @@ class StreamsAudio:
                 # the front pair, which FFmpeg would run ahead of every filter
                 read_filters.append(stereo_source_filter)
                 channel_conform = False
-                if not streamdetails.fade_in and playback_speed == 1.0:
-                    # the placement has a memory, so it starts on the audio that came
-                    # before. A fade-in starts on silence, and another speed changes the
-                    # number of frames
-                    placement_lead_in = (
-                        lead_in if lead_in is not None else FilterLeadIn(get_stereo_source_lead_in)
-                    )
+                # the placement has a memory, so it starts on the audio that came before
+                # and leaves its end for the read after it
+                placement_lead_in = (
+                    lead_in if lead_in is not None else FilterLeadIn(get_stereo_source_lead_in)
+                )
             if lead_in is not None and placement_lead_in is None:
                 # this read leaves no end for the next one to start on
                 lead_in.clear()
@@ -2477,6 +2483,10 @@ class StreamsAudio:
                 gain_stage=gain_stage,
                 channel_conform=channel_conform,
                 lead_in=placement_lead_in,
+                # a fade-in starts on silence, and another speed changes the number of frames
+                start_on_lead_in=not streamdetails.fade_in and playback_speed == 1.0,
+                # a gain stage has given its gain ahead of the filters
+                filter_gain=(gain_correct or 0.0) if gain_stage is None else 0.0,
             )
 
             first_chunk_received = False
@@ -3482,9 +3492,14 @@ class StreamsAudio:
                 if last_fadeout_part:
                     # the item fades in over the one before: it does not start on its end
                     lead_in.clear()
-                elif lead_in.holds_end:
-                    # the item starts on the end of the one before, which a read that was
-                    # started ahead of it did not have
+                elif (
+                    incoming_prefetcher.would_start_on(lead_in)
+                    and (track_buffer := queue_track.streamdetails.buffer) is not None
+                    and track_buffer.is_valid(int(raw_seek_position * 1000))
+                ):
+                    # the item starts on the end of the one before, which the read that
+                    # was started ahead of it did not have: it is read again, from a buffer
+                    # that still holds its start. Any other read ahead goes on as it is
                     await incoming_prefetcher.close()
                 item_stream = await incoming_prefetcher.take(queue_track, int(raw_seek_position))
                 prefetched_size = incoming_prefetcher.collected_at_handover if item_stream else 0

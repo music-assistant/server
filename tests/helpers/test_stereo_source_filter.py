@@ -13,6 +13,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_args,
     get_ffmpeg_stereo_source_filter,
+    get_lead_in_gain_filters,
     get_stereo_source_lead_in,
 )
 from tests.controllers.streams.multi_channel_rig import (
@@ -532,3 +533,26 @@ def test_a_short_or_an_empty_source_keeps_its_length(
         # its first and its last frame are there
         assert placed[0, :2].any()
         assert placed[-1, :2].any()
+
+
+@pytest.mark.parametrize("gain", [-6.3, 6.3])
+@pytest.mark.parametrize("bit_depth", [16, 24, 32])
+def test_the_first_frames_of_a_stream_get_a_gain_of_their_own(bit_depth: int, gain: float) -> None:
+    """The gain holds up to the frame it ends on, and integer samples are not rounded or cut."""
+    frames = 5000
+    source = _to_frames(_to_pcm(_music(RATE, 1), bit_depth), 2, bit_depth)
+    filters = get_lead_in_gain_filters(frames, gain)
+    args = get_ffmpeg_args(_pcm_format(2, RATE, bit_depth), _pcm_format(2), filters)
+
+    gained = _to_frames(
+        subprocess.run(  # noqa: S603
+            args, input=_to_pcm(source, bit_depth), check=True, capture_output=True
+        ).stdout,
+        2,
+    )
+
+    if gain > 0:
+        # the raise takes samples past full scale
+        assert np.abs(source[:frames]).max() * 10 ** (gain / 20) > 1
+    np.testing.assert_allclose(gained[:frames], source[:frames] * 10 ** (gain / 20), atol=1e-6)
+    np.testing.assert_allclose(gained[frames:], source[frames:], atol=1e-6)

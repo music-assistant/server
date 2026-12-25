@@ -54,6 +54,7 @@ from music_assistant.helpers.ffmpeg import (
     AUDIO_PROBE_TIMEOUT,
     apply_stream_info,
     get_ffmpeg_stream,
+    get_lead_in_gain_filters,
     probe_audio_stream,
 )
 from music_assistant.helpers.throttle_retry import (
@@ -120,6 +121,9 @@ class FilterLeadIn:
         self.frames = frames
         self._end = b""
         self._end_layout: tuple[ContentType, int, int, int] | None = None
+        self._end_gain = 0.0
+        # of the read that asked for an end last
+        self._asked_layout: tuple[ContentType, int, int, int] | None = None
 
     @property
     def holds_end(self) -> bool:
@@ -128,31 +132,49 @@ class FilterLeadIn:
 
     def clear(self) -> None:
         """Forget the end of the last read: what plays next does not follow it."""
-        self._end, self._end_layout = b"", None
+        self._end, self._end_layout, self._end_gain = b"", None, 0.0
 
-    def take_end(self, pcm_format: AudioFormat) -> bytes:
+    def take_end(self, pcm_format: AudioFormat) -> tuple[bytes, float]:
         """
-        Return the end of the last read and forget it.
+        Return the end of the last read, with the gain in dB it played at, and forget it.
 
         :param pcm_format: The PCM format of the read that starts on it. An end in another
             format is no start for it, so it gets none.
         """
-        end, end_layout = self._end, self._end_layout
+        end, end_layout, gain = self._end, self._end_layout, self._end_gain
         self.clear()
-        return end if end_layout == self._layout(pcm_format) else b""
+        self._asked_layout = self._layout(pcm_format)
+        return (end, gain) if end_layout == self._asked_layout else (b"", 0.0)
+
+    def holds_start_of(self, read: FilterLeadIn) -> bool:
+        """
+        Return whether the end held here is the start a read asked its own lead-in for.
+
+        :param read: The lead-in of a read that was started before this end was there.
+        """
+        return self.holds_end and self._end_layout == read._asked_layout
 
     async def keep_end(
-        self, stream: AsyncGenerator[bytes], pcm_format: AudioFormat, start: bytes = b""
+        self,
+        stream: AsyncGenerator[bytes],
+        pcm_format: AudioFormat,
+        gain: float = 0.0,
+        start: bytes = b"",
+        start_gain: float = 0.0,
     ) -> AsyncGenerator[bytes]:
         """
         Pass on the audio a read gives its filters and keep its end once it has given all.
 
         :param stream: The audio of the read, which is closed together with this stream.
         :param pcm_format: The PCM format of that audio.
+        :param gain: The gain in dB the filters give that audio, which its end played at.
         :param start: Audio the filters get ahead of the stream.
+        :param start_gain: The gain in dB the start played at.
         """
-        size = len(start)
-        last_two = (b"", start)
+        # an end has one gain, so a start at another gain is no part of it
+        kept_start = start if start_gain == gain else b""
+        size = len(kept_start)
+        last_two = (b"", kept_start)
         if start:
             yield start
         async with aclosing(stream):
@@ -164,6 +186,7 @@ class FilterLeadIn:
         end = b"".join(last_two)
         if 0 < (end_size := self.frames(size // frame_size) * frame_size) <= len(end):
             self._end, self._end_layout = end[-end_size:], self._layout(pcm_format)
+            self._end_gain = gain
 
     @staticmethod
     def _layout(pcm_format: AudioFormat) -> tuple[ContentType, int, int, int]:
@@ -558,6 +581,8 @@ class AudioBuffer:
         gain_stage: GainStage | None = None,
         channel_conform: bool = True,
         lead_in: FilterLeadIn | None = None,
+        start_on_lead_in: bool = True,
+        filter_gain: float = 0.0,
     ) -> AsyncGenerator[bytes]:
         """
         Get processed audio from the buffer.
@@ -573,23 +598,31 @@ class AudioBuffer:
         :param channel_conform: Widen or fold the channel count before the filters.
             False when those filters already place the channels.
         :param lead_in: Starts the filters on the audio ahead of the read, which is no part
-            of the audio returned, and takes the end of the read for the one after it. The
-            filters must keep the number of frames.
+            of the audio returned, and takes the end of the read for the one after it.
+        :param start_on_lead_in: False for a read that only leaves its end and starts its
+            filters on nothing: its audio starts from silence, or its filters do not keep
+            the number of frames.
+        :param filter_gain: The gain in dB the filters give the audio of the read. The end
+            of the read before it, which they start on, keeps the gain it played at.
         """
         input_format = gain_stage.output_format if gain_stage else self.pcm_format
         needs_ffmpeg = bool(filter_params) or input_format != output_format
         if not filter_params:
             # nothing that would cut it again
             lead_in = None
-        own_frames, previous_end = 0, b""
+        own_frames, previous_end, previous_gain = 0, b"", 0.0
         if lead_in is not None:
-            previous_end = lead_in.take_end(input_format)
             position = (
                 read_position_ms(seek_position_ms, exact_seek) * input_format.sample_rate // 1000
             )
-            if position and self.mode == BufferMode.SEEKABLE:
+            if not start_on_lead_in:
+                lead_in.clear()
+            elif position and self.mode == BufferMode.SEEKABLE:
                 # inside the item its own audio lies ahead
-                own_frames, previous_end = lead_in.frames(position), b""
+                lead_in.clear()
+                own_frames = lead_in.frames(position)
+            else:
+                previous_end, previous_gain = lead_in.take_end(input_format)
         stream = self.get_raw_stream(
             seek_position_ms=seek_position_ms,
             exact_seek=exact_seek,
@@ -597,10 +630,19 @@ class AudioBuffer:
             lead_in_frames=own_frames,
         )
         if lead_in is not None:
-            stream = lead_in.keep_end(stream, input_format, previous_end)
+            stream = lead_in.keep_end(
+                stream, input_format, filter_gain, previous_end, previous_gain
+            )
             frame_size = input_format.bit_depth // 8 * input_format.channels
             if lead_in_frames := own_frames + len(previous_end) // frame_size:
                 filter_params = [*(filter_params or ()), f"atrim=start_sample={lead_in_frames}"]
+            if previous_end and previous_gain != filter_gain:
+                filter_params = [
+                    *get_lead_in_gain_filters(
+                        lead_in_frames, round(previous_gain - filter_gain, 2)
+                    ),
+                    *(filter_params or ()),
+                ]
         if needs_ffmpeg:
             stream = get_ffmpeg_stream(
                 audio_input=stream,
