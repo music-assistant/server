@@ -444,6 +444,20 @@ def _set_of(sendspin: SendspinProvider, player: Player) -> SendspinMultiChannelP
     return set_protocol
 
 
+def _plays(sendspin: SendspinProvider, client_id: str) -> tuple[str, SpeakerChannel | None, bool]:
+    """
+    Return what a client plays of a stereo stream.
+
+    :return: The protocol whose settings it plays with, its channel (None for every channel)
+        and whether a subwoofer takes over its bass.
+    """
+    output = sendspin.speaker_output(client_id)
+    assert (output.wire_channels, output.layout, output.stereo_sources) == (None, None, None)
+    assert output.channels is None or len(output.channels) == 1
+    channel = output.channels[0] if output.channels is not None else None
+    return output.protocol_id, channel, output.with_subwoofer
+
+
 def _group_client_ids(protocol: SendspinMultiChannelPlayer) -> set[str]:
     """Return the client ids in the Sendspin group a multi-channel player plays in."""
     return {client.client_id for client in protocol.api.group.clients}
@@ -502,20 +516,6 @@ async def _compose_with_subwoofer(
     )
     await _combined(mass, _set_of(sendspin, player), set(channels))
     return player
-
-
-def _allow_a_four_speaker_layout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Let a left, a right and a center speaker with a subwoofer make up a layout."""
-    monkeypatch.setitem(
-        multi_channel.LAYOUT_CHANNELS,
-        ChannelLayout.LAYOUT_3_1,
-        (
-            SpeakerChannel.FRONT_LEFT,
-            SpeakerChannel.FRONT_RIGHT,
-            SpeakerChannel.FRONT_CENTER,
-            SpeakerChannel.LFE,
-        ),
-    )
 
 
 def _speakers_of(mass: MusicAssistant, set_protocol: SendspinMultiChannelPlayer) -> dict[str, Any]:
@@ -1088,7 +1088,7 @@ async def test_a_speaker_that_is_away_leaves_every_channel_to_the_other(
     monkeypatch.setattr(mass.players, "on_player_dsp_change", restart)
     set_protocol = _set_of(sendspin, player)
     session = set_protocol.playback_session
-    assert sendspin.speaker_output(LEFT) == (
+    assert _plays(sendspin, LEFT) == (
         set_protocol.protocol_id,
         SpeakerChannel.FRONT_LEFT,
         False,
@@ -1097,7 +1097,7 @@ async def test_a_speaker_that_is_away_leaves_every_channel_to_the_other(
 
     _go_away(sendspin, RIGHT)
 
-    assert sendspin.speaker_output(LEFT) == (set_protocol.protocol_id, None, False)
+    assert _plays(sendspin, LEFT) == (set_protocol.protocol_id, None, False)
     assert not session._read_pipeline_config(LEFT).requires_transform
     entries = {entry.key: entry for entry in await set_protocol.get_config_entries()}
     assert (entries["speaker_1_state"].default_value, entries["speaker_2_state"].default_value) == (
@@ -1112,7 +1112,7 @@ async def test_a_speaker_that_is_away_leaves_every_channel_to_the_other(
     right._volume = 80
     _come_back(sendspin, RIGHT)
 
-    assert sendspin.speaker_output(LEFT) == (
+    assert _plays(sendspin, LEFT) == (
         set_protocol.protocol_id,
         SpeakerChannel.FRONT_LEFT,
         False,
@@ -1229,8 +1229,8 @@ async def test_a_channel_set_on_a_speaker_swaps_with_the_speaker_that_had_it(
         player.player_id, {"speaker_1_channel_setting": "front_right"}
     )
 
-    assert sendspin.speaker_output(LEFT)[1] == SpeakerChannel.FRONT_RIGHT
-    assert sendspin.speaker_output(RIGHT)[1] == SpeakerChannel.FRONT_LEFT
+    assert _plays(sendspin, LEFT)[1] == SpeakerChannel.FRONT_RIGHT
+    assert _plays(sendspin, RIGHT)[1] == SpeakerChannel.FRONT_LEFT
     await _wait_for(lambda: restart.await_count == 1)
 
 
@@ -1373,8 +1373,8 @@ async def test_a_channel_the_other_speaker_takes_back_stays_with_it(mass: MusicA
 
     await mass.config.save_player_config(player.player_id, {"speaker_1_output_delay": 120})
 
-    assert sendspin.speaker_output(LEFT)[1] == SpeakerChannel.FRONT_LEFT
-    assert sendspin.speaker_output(RIGHT)[1] == SpeakerChannel.FRONT_RIGHT
+    assert _plays(sendspin, LEFT)[1] == SpeakerChannel.FRONT_LEFT
+    assert _plays(sendspin, RIGHT)[1] == SpeakerChannel.FRONT_RIGHT
 
 
 @pytest.mark.parametrize(
@@ -1856,9 +1856,9 @@ async def test_a_speaker_that_becomes_unavailable_is_away_until_the_next_playbac
     # it plays its line-in
     await left_client.handle_availability_change(False)
 
-    await _wait_for(lambda: sendspin.speaker_output(RIGHT) == (set_id, None, False))
+    await _wait_for(lambda: _plays(sendspin, RIGHT) == (set_id, None, False))
     assert LEFT not in _group_client_ids(set_protocol)
-    assert sendspin.speaker_output(LEFT) == (LEFT, None, False)
+    assert _plays(sendspin, LEFT) == (LEFT, None, False)
     await _wait_for(lambda: restart.await_count == 1)
 
     await left_client.handle_availability_change(True)
@@ -1872,7 +1872,7 @@ async def test_a_speaker_that_becomes_unavailable_is_away_until_the_next_playbac
     )
 
     assert LEFT in _group_client_ids(set_protocol)
-    assert sendspin.speaker_output(LEFT) == (set_id, SpeakerChannel.FRONT_LEFT, False)
+    assert _plays(sendspin, LEFT) == (set_id, SpeakerChannel.FRONT_LEFT, False)
 
 
 async def test_a_speaker_that_is_unavailable_when_combined_is_taken_once_it_is_available(
@@ -1901,7 +1901,7 @@ async def test_a_speaker_that_is_unavailable_when_combined_is_taken_once_it_is_a
     await left_client.handle_availability_change(True)
 
     await _wait_for(lambda: LEFT in _group_client_ids(set_protocol))
-    assert sendspin.speaker_output(LEFT) == (
+    assert _plays(sendspin, LEFT) == (
         set_protocol.protocol_id,
         SpeakerChannel.FRONT_LEFT,
         False,
@@ -2191,7 +2191,7 @@ async def test_a_left_a_right_and_a_subwoofer_combine_into_a_2_1_player(
         ["lfe"],
     ]
     assert not set(CROSSOVER_KEYS) & set(values)
-    assert [sendspin.speaker_output(client_id) for client_id in (LEFT, RIGHT, SUB)] == [
+    assert [_plays(sendspin, client_id) for client_id in (LEFT, RIGHT, SUB)] == [
         (set_id, SpeakerChannel.FRONT_LEFT, True),
         (set_id, SpeakerChannel.FRONT_RIGHT, True),
         (set_id, SpeakerChannel.LFE, True),
@@ -2209,7 +2209,7 @@ async def test_a_speaker_and_a_subwoofer_combine_into_a_1_1_player(mass: MusicAs
 
     set_protocol = _set_of(sendspin, player)
     assert player.channel_layout == ChannelLayout.LAYOUT_1_1
-    assert sendspin.speaker_output(CENTER) == (
+    assert _plays(sendspin, CENTER) == (
         set_protocol.protocol_id,
         SpeakerChannel.FRONT_CENTER,
         True,
@@ -2353,9 +2353,9 @@ def test_the_layout_of_a_set_is_every_channel_of_its_speakers_once(
         ),
         pytest.param(
             _held(left=FL, right=FR),
-            {"center": _reported("front_center")},
+            {"den": _reported("side_left")},
             None,
-            id="a center speaker next to the pair of the record",
+            id="one surround speaker next to the pair of the record",
         ),
         pytest.param(
             _held(left=FL, right=FR),
@@ -2417,7 +2417,7 @@ def test_a_report_agrees_with_the_group_of_a_set_whatever_its_name(
     """A speaker reports the group of its set when the id and its channels in order are the same."""
     group = _reported("front_left", "front_right")
 
-    assert multi_channel.report_agrees(reported, group) is agrees
+    assert multi_channel.report_agrees(reported, group, ChannelLayout.STEREO) is agrees
 
 
 @pytest.mark.parametrize(
@@ -2487,7 +2487,7 @@ async def test_a_speaker_with_a_subwoofer_plays_left_and_right_when_it_takes_two
     assert player.channel_layout == layout
     values = (mass.config.get_protocol_record(set_protocol.protocol_id) or {})["values"]
     assert (values["speaker_1_channel"], values["speaker_2_channel"]) == (stored, ["lfe"])
-    assert sendspin.speaker_output(CENTER) == (set_protocol.protocol_id, channel, True)
+    assert _plays(sendspin, CENTER) == (set_protocol.protocol_id, channel, True)
     assert _filters(set_protocol, CENTER) == filters
     assert center.group_commands[-1] == MultichannelGroup(
         id=multi_channel.group_id_of(set_protocol.protocol_id),
@@ -2591,7 +2591,7 @@ async def test_a_stored_1_1_set_plays_mono_until_its_speaker_is_set_to_left_and_
     set_id = set_protocol.protocol_id
     player = set_protocol.player
     assert player is not None
-    assert (player.channel_layout, sendspin.speaker_output(CENTER)) == (
+    assert (player.channel_layout, _plays(sendspin, CENTER)) == (
         ChannelLayout.LAYOUT_1_1,
         (set_id, SpeakerChannel.FRONT_CENTER, True),
     )
@@ -2610,7 +2610,7 @@ async def test_a_stored_1_1_set_plays_mono_until_its_speaker_is_set_to_left_and_
         ["front_left", "front_right"],
         "lfe",
     )
-    assert (player.channel_layout, sendspin.speaker_output(CENTER)) == (
+    assert (player.channel_layout, _plays(sendspin, CENTER)) == (
         ChannelLayout.LAYOUT_2_1,
         (set_id, None, True),
     )
@@ -2632,7 +2632,7 @@ async def test_a_stored_1_1_set_plays_mono_until_its_speaker_is_set_to_left_and_
         player.player_id, {"speaker_2_channel_setting": "front_left||front_right"}
     )
 
-    assert [sendspin.speaker_output(client_id)[1] for client_id in (CENTER, SUB)] == [
+    assert [_plays(sendspin, client_id)[1] for client_id in (CENTER, SUB)] == [
         SpeakerChannel.LFE,
         None,
     ]
@@ -2644,7 +2644,7 @@ async def test_a_stored_1_1_set_plays_mono_until_its_speaker_is_set_to_left_and_
         player.player_id, {"speaker_1_channel_setting": "front_center"}
     )
 
-    assert (player.channel_layout, sendspin.speaker_output(CENTER)) == (
+    assert (player.channel_layout, _plays(sendspin, CENTER)) == (
         ChannelLayout.LAYOUT_1_1,
         (set_id, SpeakerChannel.FRONT_CENTER, True),
     )
@@ -2813,10 +2813,10 @@ async def test_a_one_channel_speaker_is_not_offered_left_and_right(mass: MusicAs
             {
                 LEFT: SpeakerChannel.FRONT_LEFT,
                 RIGHT: SpeakerChannel.FRONT_RIGHT,
-                CENTER: SpeakerChannel.FRONT_CENTER,
+                CENTER: SpeakerChannel.SIDE_LEFT,
                 SUB: SpeakerChannel.LFE,
             },
-            id="a center speaker with a pair",
+            id="one surround speaker with a pair",
         ),
         pytest.param(
             {
@@ -2899,7 +2899,7 @@ async def test_a_set_with_a_subwoofer_plays_on_while_a_speaker_is_away(
     _go_away(sendspin, away)
 
     for client_id, (channel, with_subwoofer, filters) in outputs.items():
-        assert sendspin.speaker_output(client_id) == (set_id, channel, with_subwoofer)
+        assert _plays(sendspin, client_id) == (set_id, channel, with_subwoofer)
         assert _filters(set_protocol, client_id) == filters
     entries = {entry.key: entry for entry in await set_protocol.get_config_entries()}
     number = 3 if away == SUB else 2
@@ -2909,9 +2909,7 @@ async def test_a_set_with_a_subwoofer_plays_on_while_a_speaker_is_away(
 
     _come_back(sendspin, away)
 
-    await _wait_for(
-        lambda: sendspin.speaker_output(LEFT) == (set_id, SpeakerChannel.FRONT_LEFT, True)
-    )
+    await _wait_for(lambda: _plays(sendspin, LEFT) == (set_id, SpeakerChannel.FRONT_LEFT, True))
     assert _filters(set_protocol, LEFT) == [PAN_LEFT, "high-pass 80 Hz", "high-pass 80 Hz"]
     await _wait_for(lambda: restart.await_count == 2)
 
@@ -3131,7 +3129,7 @@ async def test_a_speaker_comes_back_by_itself_to_a_set_whose_group_holds_no_othe
 
     await _wait_for(lambda: LEFT not in set_protocol._left)
     # it plays every channel while the other speaker is away
-    assert sendspin.speaker_output(LEFT) == (set_protocol.protocol_id, None, False)
+    assert _plays(sendspin, LEFT) == (set_protocol.protocol_id, None, False)
     # as when the set joins or leaves a group
     await set_protocol.take_speakers()
     assert _group_client_ids(set_protocol) == {set_protocol.protocol_id, LEFT}
@@ -3232,7 +3230,7 @@ async def test_a_speaker_that_joins_its_set_plays_its_channel_from_the_start(
 
     def _plan_the_joiner(_group: Any, event: Any) -> None:
         if isinstance(event, GroupMemberAddedEvent) and event.client_id == client_id:
-            planned.append(sendspin.speaker_output(client_id))
+            planned.append(_plays(sendspin, client_id))
 
     client = sendspin.server_api.get_client(client_id)
     assert client is not None
@@ -3382,8 +3380,8 @@ async def test_a_channel_set_on_the_subwoofer_swaps_it_with_the_speaker_that_had
         player.player_id, {"speaker_3_channel_setting": "front_left"}
     )
 
-    assert sendspin.speaker_output(SUB)[1] == SpeakerChannel.FRONT_LEFT
-    assert sendspin.speaker_output(LEFT)[1] == SpeakerChannel.LFE
+    assert _plays(sendspin, SUB)[1] == SpeakerChannel.FRONT_LEFT
+    assert _plays(sendspin, LEFT)[1] == SpeakerChannel.LFE
     assert _filters(set_protocol, LEFT) == [MONO_SUM, "low-pass 80 Hz", "low-pass 80 Hz"]
     assert player.channel_layout == ChannelLayout.LAYOUT_2_1
 
@@ -3453,7 +3451,7 @@ async def test_channels_set_in_one_save_are_taken_only_as_a_layout(
     stored = [speaker.channels[0] for speaker in multi_channel.stored_speakers(values)]
     assert stored == (channels or before)
     assert not [key for key in values if key.endswith("_channel_setting")]
-    assert sendspin.speaker_output(LEFT)[1] == stored[0]
+    assert _plays(sendspin, LEFT)[1] == stored[0]
     state = mass.players.get_player(player.player_id)
     assert state is not None
     assert (state.channel_layout, state.available) == (layout, True)
@@ -3519,7 +3517,7 @@ async def test_a_stored_stereo_pair_plays_as_it_did(mass: MusicAssistant) -> Non
     config = await mass.config.get_player_config(player.player_id)
     assert not set(CROSSOVER_KEYS) & set(config.values)
     assert CONF_OUTPUT_CHANNELS in config.values
-    assert sendspin.speaker_output(LEFT) == (set_id, SpeakerChannel.FRONT_LEFT, False)
+    assert _plays(sendspin, LEFT) == (set_id, SpeakerChannel.FRONT_LEFT, False)
     assert _filters(set_protocol, LEFT) == [PAN_LEFT]
     assert _filters(set_protocol, RIGHT) == [PAN_RIGHT]
 
@@ -3540,7 +3538,7 @@ async def test_a_set_with_a_subwoofer_splits_the_bass_only_between_its_own_speak
     await mass.players.cmd_set_members(player.player_id, player_ids_to_add=[den_player_id])
 
     await _wait_for(lambda: DEN in set_protocol.playback_session._members)
-    assert sendspin.speaker_output(DEN) == (DEN, None, False)
+    assert _plays(sendspin, DEN) == (DEN, None, False)
     assert _filters(set_protocol, DEN) == []
     assert _filters(set_protocol, LEFT) == [PAN_LEFT, "high-pass 80 Hz", "high-pass 80 Hz"]
     assert _filters(set_protocol, SUB) == [MONO_SUM, "low-pass 80 Hz", "low-pass 80 Hz"]
@@ -3571,7 +3569,7 @@ async def test_a_subwoofer_added_to_a_playing_pair_makes_it_a_2_1_player(
 
     def _plan_the_joiner(_group: Any, event: Any) -> None:
         if isinstance(event, GroupMemberAddedEvent) and event.client_id == SUB:
-            planned.append(sendspin.speaker_output(SUB))
+            planned.append(_plays(sendspin, SUB))
 
     set_protocol.api.group.add_event_listener(_plan_the_joiner)
 
@@ -3702,7 +3700,7 @@ async def test_the_speakers_after_a_removed_one_move_up_a_number(mass: MusicAssi
         ("speaker_2_channel_setting", "front_right"),
         ("speaker_2_output_delay", 30),
     ]
-    assert sendspin.speaker_output(RIGHT) == (
+    assert _plays(sendspin, RIGHT) == (
         set_protocol.protocol_id,
         SpeakerChannel.FRONT_RIGHT,
         False,
@@ -3712,7 +3710,7 @@ async def test_the_speakers_after_a_removed_one_move_up_a_number(mass: MusicAssi
 @pytest.mark.parametrize(
     ("addition", "error"),
     [
-        pytest.param("a center speaker", InvalidDataError, id="a center speaker"),
+        pytest.param("one surround speaker", InvalidDataError, id="one surround speaker"),
         pytest.param("a second left speaker", InvalidDataError, id="a channel taken"),
         pytest.param("another set", UnsupportedFeaturedException, id="another set"),
         pytest.param("an offline speaker", PlayerUnavailableError, id="offline"),
@@ -3729,7 +3727,7 @@ async def test_a_speaker_the_set_can_not_take_is_left_as_it_is(
     await _add_speaker(sendspin, DEN, "Den")
     speaker_player_id = _player_id(sendspin, DEN)
     channel = {
-        "a center speaker": SpeakerChannel.FRONT_CENTER,
+        "one surround speaker": SpeakerChannel.SIDE_LEFT,
         "a second left speaker": SpeakerChannel.FRONT_LEFT,
     }.get(addition, SpeakerChannel.LFE)
     if addition == "another set":
@@ -3788,7 +3786,6 @@ async def test_two_speakers_go_in_and_out_of_a_set_together(
     Two speakers leave in one request too: the speakers that stay move up to their numbers, and
     the ones that went are players of their own again.
     """
-    _allow_a_four_speaker_layout(monkeypatch)
     sendspin = _sendspin(mass)
     player, left, right = await _compose(mass, sendspin, stores_group=True)
     set_protocol = _set_of(sendspin, player)
@@ -3892,13 +3889,11 @@ async def test_two_speakers_go_in_and_out_of_a_set_together(
 )
 async def test_a_speaker_the_set_could_take_stays_out_when_the_speaker_named_with_it_is_refused(
     mass: MusicAssistant,
-    monkeypatch: pytest.MonkeyPatch,
     refusal: str,
     error: type[MusicAssistantError],
     translation_key: str,
 ) -> None:
     """A subwoofer a pair could take alone is not added when the speaker named with it is refused."""
-    _allow_a_four_speaker_layout(monkeypatch)
     sendspin = _sendspin(mass)
     player, _, _ = await _compose(mass, sendspin)
     set_protocol = _set_of(sendspin, player)
@@ -4334,9 +4329,9 @@ async def test_a_group_the_role_of_a_speaker_refuses_does_not_count_as_sent(
     group = _reported("front_left", "front_right")
 
     with pytest.raises(ValueError, match="no supported format with 2 channels"):
-        sendspin.write_group(client, group)
+        sendspin.write_group(client, group, ChannelLayout.STEREO)
     left.formats = [SPEAKER_FORMAT]
-    sendspin.write_group(client, group)
+    sendspin.write_group(client, group, ChannelLayout.STEREO)
 
     assert left.group_commands == [group]
 
@@ -4803,8 +4798,8 @@ async def test_speakers_that_report_a_set_made_elsewhere_become_that_set(
     )
     assert sendspin.get_protocol(LEFT) is None
     assert sendspin.get_protocol(RIGHT) is None
-    assert sendspin.speaker_output(LEFT)[1] == SpeakerChannel.FRONT_LEFT
-    assert sendspin.speaker_output(RIGHT)[1] == SpeakerChannel.FRONT_RIGHT
+    assert _plays(sendspin, LEFT)[1] == SpeakerChannel.FRONT_LEFT
+    assert _plays(sendspin, RIGHT)[1] == SpeakerChannel.FRONT_RIGHT
     assert (left.group_commands, right.group_commands) == ([], [])
 
 
@@ -4921,7 +4916,7 @@ async def test_a_speaker_that_reports_left_and_right_with_a_subwoofer_becomes_a_
     assert found.player.channel_layout == ChannelLayout.LAYOUT_2_1
     values = (mass.config.get_protocol_record(found.protocol_id) or {})["values"]
     assert values["speaker_1_channel"] == ["front_left", "front_right"]
-    assert sendspin.speaker_output(CENTER) == (found.protocol_id, None, True)
+    assert _plays(sendspin, CENTER) == (found.protocol_id, None, True)
 
 
 async def test_a_one_channel_speaker_that_reports_left_and_right_is_left_as_it_is(
@@ -5109,33 +5104,38 @@ async def test_a_subwoofer_that_joins_a_found_set_from_its_report_leaves_each_sp
 
 
 async def test_two_speakers_that_report_the_group_of_a_set_join_it_together(
-    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+    mass: MusicAssistant,
 ) -> None:
     """
     Speakers that only together make up a layout with a found set join it in one go.
 
     The first of them to report changes nothing, and nothing is stored on a speaker.
     """
-    _allow_a_four_speaker_layout(monkeypatch)
     sendspin = _sendspin(mass)
     found, left, right = await _find_set_named_differently(sendspin)
     assert found.player is not None
     saved: list[MassEvent] = []
     mass.subscribe(saved.append, EventType.PLAYER_CONFIG_UPDATED, found.player.player_id)
 
-    center = await _add_speaker(
-        sendspin, CENTER, "Kitchen center", stores_group=True, group=_reported("front_center")
+    # the names a speaker stores the surround pair of a set without rear speakers under
+    side_left = await _add_speaker(
+        sendspin, CENTER, "Kitchen surround left", stores_group=True, group=_reported("back_left")
     )
     await asyncio.sleep(0.3)
     assert sendspin.multi_channel_player_of(CENTER) is None
     assert saved == []
-    sub = await _add_speaker(
-        sendspin, SUB, "Kitchen sub", stores_group=True, group=_reported("lfe"), as_player=False
+    side_right = await _add_speaker(
+        sendspin,
+        SUB,
+        "Kitchen surround right",
+        stores_group=True,
+        group=_reported("back_right"),
+        as_player=False,
     )
 
     await _wait_for(lambda: {CENTER, SUB} <= _group_client_ids(found))
     await asyncio.sleep(0.2)
-    assert found.player.channel_layout == ChannelLayout.LAYOUT_3_1
+    assert found.player.channel_layout == ChannelLayout.LAYOUT_4_0
     assert [list(event.data.values).count("speaker_4_channel_setting") for event in saved] == [1]
     assert _speakers_of(mass, found) == {
         "speaker_1_client_id": LEFT,
@@ -5143,11 +5143,16 @@ async def test_two_speakers_that_report_the_group_of_a_set_join_it_together(
         "speaker_2_client_id": RIGHT,
         "speaker_2_channel": ["front_right"],
         "speaker_3_client_id": CENTER,
-        "speaker_3_channel": ["front_center"],
+        "speaker_3_channel": ["side_left"],
         "speaker_4_client_id": SUB,
-        "speaker_4_channel": ["lfe"],
+        "speaker_4_channel": ["side_right"],
     }
-    assert [role.group_commands for role in (left, right, center, sub)] == [[], [], [], []]
+    assert [role.group_commands for role in (left, right, side_left, side_right)] == [
+        [],
+        [],
+        [],
+        [],
+    ]
 
 
 async def test_a_speaker_that_reports_its_set_under_another_name_gets_the_record_only_for_channels(

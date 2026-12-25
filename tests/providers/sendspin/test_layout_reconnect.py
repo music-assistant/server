@@ -349,7 +349,7 @@ class _PlayingGroup:
         self.member._provider = self.leader._provider
         provider = cast("Any", self.leader.provider)
         provider.server_api = self.server
-        provider.get_protocol = self.players.get
+        provider.get_protocol = provider.layout_owner = self.players.get
         self.connect(LEADER_ID, LAYOUT_CLIENT)
         self.connect(MEMBER_ID, formats)
         # the provider of the server, which hears of a connection that came back

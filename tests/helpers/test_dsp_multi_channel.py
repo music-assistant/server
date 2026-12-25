@@ -36,8 +36,10 @@ from music_assistant.helpers.dsp import (
     SPEED_OF_SOUND_M_S,
     STREAM_SPEAKERS,
     ComplexFilter,
+    ComplexFilterInput,
     convolution_ir_ids,
     filter_to_ffmpeg_params,
+    joined_chains_filter,
     speaker_delays,
 )
 from music_assistant.helpers.ffmpeg import (
@@ -492,6 +494,72 @@ def test_speaker_branches_add_up_to_the_filtered_speakers(tmp_path: Path) -> Non
         else:
             assert np.array_equal(output[:, index], loud[:, index]), name
     assert np.abs(output).max() <= 0.99 + 1e-6
+
+
+def test_joined_chains_each_read_the_stream_and_fill_their_channels(tmp_path: Path) -> None:
+    """
+    Chains that run side by side each put their channels where they are placed, as they are.
+
+    Each chain keeps the impulse response it reads, whichever chain comes before it.
+    """
+    _write_ir(tmp_path / f"{IR_ID}.wav", [_impulse(64, 48)])
+    _write_ir(tmp_path / "front.wav", [_impulse(64, 24), _impulse(64, 24)])
+    irs = {IR_ID: {"sample_rate": RATE, "channels": 1}}
+    convolution = ConvolutionFilter(enabled=True, per_channel_irs={AudioChannel.SR: IR_ID})
+    pcm, source = _source(6)
+    # the front pair 24 samples later, right before left
+    front: list[str | ComplexFilter] = [
+        "pan=stereo|c0=FL|c1=FR",
+        ComplexFilter(
+            body="afir=irnorm=1",
+            inputs=[ComplexFilterInput(path=str(tmp_path / "front.wav"))],
+        ),
+    ]
+    # the other speakers, the surround right 48 samples later
+    others = [*_params(convolution, 6, str(tmp_path), irs), "pan=4c|c0=FC|c1=LFE|c2=BL|c3=BR"]
+
+    output = _render([joined_chains_filter([(front, [5, 4]), (others, [0, 1, 2, 3])], 6)], 6, pcm)
+
+    assert output.shape == source.shape
+    for index, speaker in enumerate((2, 3, 4)):
+        assert np.array_equal(output[:, index], source[:, speaker])
+    np.testing.assert_allclose(output[48:, 3], source[:-48, 5], atol=1e-6)
+    np.testing.assert_allclose(output[24:, 5], source[:-24, 0], atol=1e-6)
+    np.testing.assert_allclose(output[24:, 4], source[:-24, 1], atol=1e-6)
+
+
+def test_joined_chains_each_keep_every_extra_input_of_a_fragment(tmp_path: Path) -> None:
+    """A fragment that reads two impulse responses reads its own two in each of the chains."""
+    taps = {"FL": 12, "FR": 24, "FC": 36, "SR": 48}
+    ir_ids = dict(zip(taps, (IR_ID, OTHER_IR_ID, "c" * 32, "d" * 32), strict=True))
+    for speaker, tap in taps.items():
+        _write_ir(tmp_path / f"{ir_ids[speaker]}.wav", [_impulse(64, tap)])
+    irs = {ir_id: {"sample_rate": RATE, "channels": 1} for ir_id in ir_ids.values()}
+
+    def convolved(*speakers: str) -> list[str | ComplexFilter]:
+        convolution = ConvolutionFilter(
+            enabled=True,
+            per_channel_irs={AudioChannel(speaker): ir_ids[speaker] for speaker in speakers},
+        )
+        return _params(convolution, 6, str(tmp_path), irs)
+
+    pcm, source = _source(6)
+    front = [*convolved("FL", "FR"), "pan=stereo|c0=FL|c1=FR"]
+    others = [*convolved("FC", "SR"), "pan=4c|c0=FC|c1=LFE|c2=BL|c3=BR"]
+
+    joined = joined_chains_filter([(front, [0, 1]), (others, [2, 3, 4, 5])], 6)
+
+    assert [extra.path for extra in joined.inputs] == [
+        str(tmp_path / f"{ir_ids[speaker]}.wav") for speaker in taps
+    ]
+    assert [joined.body.count(f"{{in{index}}}") for index in range(5)] == [1, 1, 1, 1, 0]
+    output = _render([joined], 6, pcm)
+    assert output.shape == source.shape
+    # each speaker plays later by the tap of its own impulse response
+    for index, speaker in enumerate(STREAM_SPEAKERS[6]):
+        tap = taps.get(speaker, 0)
+        expected = np.concatenate([np.zeros(tap), source[: len(source) - tap, index]])
+        np.testing.assert_allclose(output[:, index], expected, atol=1e-6, err_msg=speaker)
 
 
 def test_boost_on_a_speaker_stays_under_the_limiter() -> None:

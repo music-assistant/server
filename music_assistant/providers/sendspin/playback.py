@@ -20,11 +20,22 @@ from aiosendspin.server.push_stream import (
     StreamStoppedError,
 )
 from aiosendspin.server.roles.player.v1 import PlayerV1Role
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, SpeakerChannel
+from music_assistant_models.enums import (
+    ChannelLayout,
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlayerType,
+    SpeakerChannel,
+)
 from music_assistant_models.errors import AudioError, MusicAssistantError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
-from music_assistant.constants import MULTI_CHANNEL_LAYOUTS, PlaybackMethod
+from music_assistant.constants import (
+    MULTI_CHANNEL_LAYOUTS,
+    STEREO_SOURCES_FRONT_SPEAKERS,
+    PlaybackMethod,
+)
 from music_assistant.controllers.streams.audio import LiveDspAnswer, overlay_mixed_in
 from music_assistant.controllers.streams.audio_processing import get_media_session_id
 from music_assistant.controllers.streams.controller import plays_as_flow
@@ -35,8 +46,15 @@ from music_assistant.helpers.audio import (
     iter_pcm_slices,
     resample_pcm_audio,
 )
+from music_assistant.helpers.dsp import speaker_pick_filter
 from music_assistant.helpers.dsp_loudness import plays_loudness
-from music_assistant.helpers.ffmpeg import FFMpeg, get_ffmpeg_stereo_source_filter
+from music_assistant.helpers.ffmpeg import (
+    FFMpeg,
+    FlowLayout,
+    get_ffmpeg_layout_filter,
+    get_ffmpeg_stereo_source_filter,
+    get_layout_stream_channels,
+)
 from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
 from music_assistant.helpers.util import import_module_in_thread
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
@@ -65,6 +83,7 @@ if TYPE_CHECKING:
     from music_assistant.helpers.live_timing import LiveTiming
 
     from .announce_overlay import AnnouncementOverlay
+    from .multi_channel import SpeakerOutput
     from .player import SendspinPlayer
     from .provider import SendspinProvider
 
@@ -361,6 +380,8 @@ class _HistoryChunk:
     # the audio as it was pulled, of an item pulled in more than two channels
     pulled: bytes | None = None
     pull_channels: int = 2
+    # the layout of a multi-channel player that audio was built in, None for none
+    pull_layout: ChannelLayout | None = None
 
 
 @dataclass(slots=True)
@@ -459,9 +480,13 @@ class _PipelineConfig:
     output_channels: int = 2
     # False for a chain that starts with its own placement of a stereo source in the layout
     channel_conform: bool = True
-    # True for the chain of a member that plays in a 5.1 or 7.1 layout. It is read from the
-    # layout of the member: the channel counts of a chain do not tell it
+    # True for the chain of a member that plays in a 5.1 or 7.1 layout, and of a speaker of a
+    # multi-channel player that picks its channels from one. It is read from the layout of
+    # the member: the channel counts of a chain do not tell it
     on_layout: bool = False
+    # The layout of a multi-channel player the audio the chain takes was built in, None for
+    # none. A chain that differs by it has other filters.
+    input_layout: ChannelLayout | None = None
 
     @property
     def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...], int, int, bool]:
@@ -580,6 +605,8 @@ class SendspinPlaybackSession:
         self._history: deque[_HistoryChunk] = deque()
         self._join_catchup: dict[str, _JoinCatchupState] = {}
         self._pipeline_config_cache: dict[str, _PipelineConfig] = {}
+        # the channel of a member that is sent nothing, which no pipeline feeds
+        self._unfed_channel = uuid4()
         self._preassigned_channels: dict[str, UUID] = {}
         self._mapping_dirty = True
         self._cancel_requested = False
@@ -592,6 +619,10 @@ class SendspinPlaybackSession:
         # The channel count the item that is opened is pulled in: 2, or the 5.1 or 7.1 of
         # its source while a member takes a layout. The session audio is its stereo mix.
         self._pull_channels = 2
+        # The layout of a multi-channel player that item is built in, of a continuous stream
+        # whose members all play in it. With the channel count it makes up the pull: one that
+        # is built in a layout is not folded again by the speakers that pick from it.
+        self._pull_layout: ChannelLayout | None = None
         self._queue_id: str | None = None
         self._queue_session_id: str | None = None
         # stream details of the item the session sends, which the players' sample rate follows
@@ -602,6 +633,8 @@ class SendspinPlaybackSession:
         self._item_starts: list[tuple[int, PlayerMedia]] = []
         # the channel count each of those items was pulled in, by where it starts
         self._item_pulls: dict[int, int] = {}
+        # the layout each of those items was built in, of the ones built in one
+        self._item_layouts: dict[int, ChannelLayout] = {}
         # the opened item whose source sent no audio yet
         self._opening_item: PlayerMedia | None = None
         # the item the queue handed over to play after the last opened one
@@ -950,7 +983,7 @@ class SendspinPlaybackSession:
             # role requirements and prepared audio stay on the same channel.
             self._preassigned_channels.setdefault(player_id, uuid4())
         try:
-            await self._follow_session_sample_rate([player_id])
+            await self._prepare_joining_member(player_id)
             await self._start_join_catchup(player_id)
         except Exception:
             async with self._state_lock:
@@ -1084,7 +1117,7 @@ class SendspinPlaybackSession:
         config = pipeline.config
         filter_params = config.filter_params
         ffmpeg_obj = self._create_member_ffmpeg(config)
-        pcm_format, pull_channels = self._pcm_format, self._pull_channels
+        pcm_format, pull = self._pcm_format, (self._pull_channels, self._pull_layout)
         processor = _BufferedFfmpegProcessor(
             ffmpeg_obj, _with_channels(pcm_format, config.output_channels)
         )
@@ -1120,15 +1153,18 @@ class SendspinPlaybackSession:
         stale = outdated_config = False
         try:
             async with self._state_lock:
-                # a member with a layout takes the audio in the channels it is pulled in, which
-                # a config read before a change of layout no longer names
-                outdated_config = config.on_layout and config.input_channels != self._pull_channels
+                # a member with a layout takes the audio as it is pulled, which a config read
+                # before a change of layout no longer names
+                outdated_config = config.on_layout and (
+                    (config.input_channels, config.input_layout)
+                    != (self._pull_channels, self._pull_layout)
+                )
                 if outdated_config:
                     self._pipeline_config_cache.pop(player_id, None)
                 # a format switch or a leave while the processor started makes it stale
                 stale = (
                     self._pcm_format != pcm_format
-                    or self._pull_channels != pull_channels
+                    or (self._pull_channels, self._pull_layout) != pull
                     or outdated_config
                     or not self._is_member(player_id)
                 )
@@ -1177,7 +1213,7 @@ class SendspinPlaybackSession:
                 await processor.close()
             if (
                 self._pcm_format != pcm_format
-                or self._pull_channels != pull_channels
+                or (self._pull_channels, self._pull_layout) != pull
                 or outdated_config
             ) and self._is_member(player_id):
                 await self._start_join_catchup(player_id)
@@ -1391,13 +1427,14 @@ class SendspinPlaybackSession:
                 [client.client_id for client in self.player.api.group.clients]
             )
             self._pcm_format, self._sendspin_pcm_format = self._select_session_pcm_formats()
-            self._pull_channels = (
+            self._pull_channels, self._pull_layout = (
                 # a live input is one source, so it keeps its layout in a continuous stream too
-                self._pull_channels_for(source_stream.streamdetails, flow_mode=False)
+                (self._pull_channels_for(source_stream.streamdetails, flow_mode=False), None)
                 if source_stream is not None
-                else self._item_pull_channels(media)
+                else self._item_pull(media)
             )
             self._item_pulls = {}
+            self._item_layouts = {}
             self._queue_id = media.source_id
             self._queue_session_id = get_media_session_id(media)
             self._pipeline_config_cache.clear()
@@ -1632,6 +1669,7 @@ class SendspinPlaybackSession:
                         item_media,
                         pull_format,
                         self.player.protocol_id,
+                        self._open_in_layout(item_offset_us),
                     )
                 )
                 async for chunk in audio_source:
@@ -1686,8 +1724,10 @@ class SendspinPlaybackSession:
             if (streamdetails := self._get_item_streamdetails(item_media)) is None:
                 return
             sample_rate = await self._later_item_sample_rate(streamdetails)
-            pull_channels = self._item_pull_channels(item_media)
-            if sample_rate == self._pcm_format.sample_rate and pull_channels == self._pull_channels:
+            if sample_rate == self._pcm_format.sample_rate and self._item_pull(item_media) == (
+                self._pull_channels,
+                self._pull_layout,
+            ):
                 return
             pcm_format, sendspin_pcm_format = self._pcm_format, self._sendspin_pcm_format
             if rate_changed := sample_rate != pcm_format.sample_rate:
@@ -1699,11 +1739,12 @@ class SendspinPlaybackSession:
             await self._write_eof_to_member_pipelines()
             await _commit_queued_chunks()
             # with the members there are now: one that joined during the wait counts
-            pull_channels = self._item_pull_channels(item_media)
+            pull_channels, pull_layout = self._item_pull(item_media)
             async with self._state_lock:
                 self._pcm_format = pcm_format
                 self._sendspin_pcm_format = sendspin_pcm_format
                 self._pull_channels = pull_channels
+                self._pull_layout = pull_layout
                 self._producer_eof_sent = False
             await self._restart_member_pipelines()
             if rate_changed:
@@ -2015,6 +2056,7 @@ class SendspinPlaybackSession:
                 pcm_format=self._pcm_format,
                 pulled=pulled,
                 pull_channels=self._pull_channels,
+                pull_layout=self._pull_layout,
             )
             async with self._state_lock:
                 # A commit in flight when the next playback replaced this stream still
@@ -2811,7 +2853,8 @@ class SendspinPlaybackSession:
             # a client that renders nothing takes the audio as it is
             return _PipelineConfig(requires_transform=False, filter_params=())
         # a speaker of a multi-channel player plays with the settings of that player
-        protocol_id = provider.speaker_output(player_id)[0]
+        output = provider.speaker_output(player_id)
+        protocol_id = output.protocol_id
         # the DSP settings are those of the player the member's protocol belongs to
         member = self.player.mass.players.get_player_by_protocol(protocol_id)
         dsp_config = self.player.mass.config.get_player_dsp_config(
@@ -2830,22 +2873,53 @@ class SendspinPlaybackSession:
         custom_filter_graph = any(
             not isinstance(param, str) or param.strip() for param in filter_params
         )
-        if (layout := self._member_layout(player_id)) is not None:
+        dsp_config_id = output_plan.dsp_config_id if output_plan is not None else None
+        layout = self._filter_layout(player_id, output)
+        if layout is not None and output.layout is not None and output.channels is not None:
+            # A speaker picks its channels from the stream of the layout of its multi-channel
+            # player. The pull is brought into that layout first, unless it was built in it.
+            in_layout = (
+                None
+                if self._pull_layout == output.layout
+                else get_ffmpeg_layout_filter(
+                    output.layout,
+                    self._pull_channels,
+                    output.stereo_sources or STEREO_SOURCES_FRONT_SPEAKERS,
+                )
+            )
+            if output_plan is None:
+                # never the whole stream on one speaker
+                filter_params = (
+                    speaker_pick_filter(output.channels, layout, output.wire_channels),
+                )
+            return _PipelineConfig(
+                requires_transform=True,
+                filter_params=(in_layout, *filter_params) if in_layout else filter_params,
+                dsp_config_id=dsp_config_id,
+                input_channels=self._pull_channels,
+                output_channels=output.wire_channels or len(output.channels),
+                # FFmpeg's own fold would run ahead of the pick, down to what the speaker is sent
+                channel_conform=False,
+                on_layout=True,
+                input_layout=self._pull_layout,
+            )
+        if layout is not None:
             placement = self._stereo_source_placement(player_id, layout)
             return _PipelineConfig(
                 requires_transform=True,
                 filter_params=(placement, *filter_params) if placement else filter_params,
-                dsp_config_id=output_plan.dsp_config_id if output_plan is not None else None,
+                dsp_config_id=dsp_config_id,
                 input_channels=self._pull_channels,
                 output_channels=layout,
                 channel_conform=placement is None,
                 on_layout=True,
+                input_layout=self._pull_layout,
             )
         requires_transform = dsp_enabled or custom_filter_graph or self._has_dsp_stage(player_id)
         return _PipelineConfig(
             requires_transform=requires_transform,
             filter_params=filter_params,
-            dsp_config_id=output_plan.dsp_config_id if output_plan is not None else None,
+            dsp_config_id=dsp_config_id,
             follows_volume=output_plan is not None
             and plays_loudness(output_plan.output_details.dsp),
         )
@@ -2880,25 +2954,35 @@ class SendspinPlaybackSession:
         if provider.is_silent_client(player_id):
             return None
         # a speaker of a multi-channel player plays with the settings of that player
-        protocol_id, channel, with_subwoofer = provider.speaker_output(player_id)
+        output = provider.speaker_output(player_id)
         # the filters of a member with a 5.1 or 7.1 layout run on that layout
-        layout = self._member_layout(player_id)
+        layout = self._filter_layout(player_id, output)
         pcm_format = (
             self._pcm_format if layout is None else _with_channels(self._pcm_format, layout)
         )
+        # what a speaker that picks its channels from the layout of its player adds to its plan
+        picked_from_layout: dict[str, Any] = {}
+        if output.protocol_id != player_id and layout is not None:
+            picked_from_layout = {
+                "wire_channels": output.wire_channels,
+                "player_channels": output.player_channels,
+                # a continuous stream in the layout of the player does not tell its stereo items
+                "stereo_source": self._pull_channels <= 2,
+            }
         try:
             return self.player.mass.streams.audio.get_player_output_plan(
-                protocol_id,
+                output.protocol_id,
                 pcm_format,
                 self._get_member_output_format(player_id),
                 handoff_format=pcm_format,
                 # a subwoofer plays along with the main speakers, which report for their player
-                queue_id=self._queue_id if channel != SpeakerChannel.LFE else None,
+                queue_id=self._queue_id if output.channels != (SpeakerChannel.LFE,) else None,
                 session_id=self._queue_session_id,
                 queue_item_id=queue_item_id,
-                channels=None if channel is None else (channel,),
-                with_subwoofer=with_subwoofer,
+                channels=output.channels,
+                with_subwoofer=output.with_subwoofer,
                 publish=publish,
+                **picked_from_layout,
             )
         except Exception as err:  # noqa: BLE001 - any failure means no dedicated dsp channel
             self.player.logger.debug("Could not build the output plan for %s: %s", player_id, err)
@@ -2926,6 +3010,52 @@ class SendspinPlaybackSession:
             pull = min(pull, self.player.pull_channel_count(None))
         return pull
 
+    def _item_pull(self, media: PlayerMedia) -> tuple[int, ChannelLayout | None]:
+        """
+        Return what an item of this session is pulled as.
+
+        :param media: The item.
+        :return: The channel count it is pulled in, and the layout of a multi-channel player
+            it is built in: that of a continuous stream of a queue whose members all play in
+            that layout, at least one of them a multi-channel player. None for any other item.
+        """
+        pull_channels = self._item_pull_channels(media)
+        if (
+            pull_channels <= 2
+            # the stream of a group that renders one stream for its members is no queue item
+            or not media.source_id
+            or not media.queue_item_id
+            or not plays_as_flow(self.player, media.media_type)
+        ):
+            return pull_channels, None
+        layouts = self._streamed_layouts()
+        layout = next(iter(layouts)) if len(layouts) == 1 else None
+        if (
+            layout is None
+            or get_layout_stream_channels(layout) != pull_channels
+            or not any(
+                owner is not None and owner.type == PlayerType.MULTI_CHANNEL
+                for owner in self.player.layout_owners()
+            )
+        ):
+            return pull_channels, None
+        return pull_channels, layout
+
+    def _open_in_layout(self, item_offset_us: int) -> FlowLayout | None:
+        """
+        Return the layout the item that is opened is built in, None for one that is built in none.
+
+        The layout is kept for the item, which the check for a restart reads.
+
+        :param item_offset_us: Where the item starts in the session audio.
+        """
+        self._item_layouts.pop(item_offset_us, None)
+        if (layout := self._pull_layout) is None:
+            return None
+        self._item_layouts[item_offset_us] = layout
+        # placed as the player that leads the pull plays a stereo source
+        return FlowLayout(layout, self.player.mass.streams.audio.get_stereo_sources(self.player))
+
     def _pull_channels_for(self, streamdetails: StreamDetails, flow_mode: bool) -> int:
         """
         Return the channel count the members of this session have a source pulled in.
@@ -2933,34 +3063,38 @@ class SendspinPlaybackSession:
         :param streamdetails: The stream details of the source.
         :param flow_mode: Whether the source is part of one continuous stream of items.
         """
-        provider = cast("SendspinProvider", self.player.provider)
-        layouts = {
-            self._member_layout(client.client_id)
-            for client in self.player.api.group.clients
-            if not provider.is_silent_client(client.client_id)
-        }
+        layouts = self._streamed_layouts()
         if layouts <= {None}:
             return 2
         return pull_channel_count(layouts, flow_mode, arriving_audio_format(streamdetails).channels)
+
+    def _streamed_layouts(self) -> set[ChannelLayout | None]:
+        """Return the layout each member that renders audio is streamed in, None for a stereo one."""
+        return {
+            owner.speaker_layout(streamed=True) if owner is not None else None
+            for owner in self.player.layout_owners()
+        }
 
     def _restart_due(self) -> bool:
         """
         Return whether the stream has to start again for the layouts of its members.
 
-        That is when a member is sent audio in another layout than it has now, or when
-        audio that is still to be heard was pulled in too few channels: the item that plays
-        or one opened behind it, pulled in fewer channels than the members take of it. A
-        continuous stream counts when it would be pulled in other channels at all.
+        That is when a member is sent audio in another layout than it has now, when a
+        multi-channel player with a centre, surround or rear speakers is streamed as another
+        set-up than it has now, or when audio that is still to be heard was pulled in too few
+        channels: the item that plays or one opened behind it, pulled in fewer channels than
+        the members take of it. A continuous stream counts when it would be pulled in other
+        channels or built in another layout at all.
         """
         from .player import SendspinPlayer  # noqa: PLC0415 - player.py imports this module
 
         if (push_stream := self._push_stream) is None:
             return False
-        provider = self.player.provider
+        provider = cast("SendspinProvider", self.player.provider)
         if any(
-            member.layout_channel_count() != member.streamed_layout
+            owner.stream_outdated()
             for player_id in {self.player.protocol_id, *self._members}
-            if isinstance(member := provider.get_protocol(player_id), SendspinPlayer)
+            if isinstance(owner := provider.layout_owner(player_id), SendspinPlayer)
         ):
             return True
         playing_offset_us = 0
@@ -2969,9 +3103,9 @@ class SendspinPlaybackSession:
         for offset_us, media in self._item_starts:
             if offset_us < playing_offset_us or (pulled := self._item_pulls.get(offset_us)) is None:
                 continue
-            wanted = self._item_pull_channels(media)
+            wanted, layout = self._item_pull(media)
             if (
-                wanted != pulled
+                (wanted, layout) != (pulled, self._item_layouts.get(offset_us))
                 if plays_as_flow(self.player, media.media_type)
                 else wanted > pulled
             ):
@@ -2997,12 +3131,29 @@ class SendspinPlaybackSession:
         """
         Return the channel count of the 5.1 or 7.1 layout a member is streamed in, or None.
 
+        For a speaker of a multi-channel player that is the stream its player is streamed in,
+        which the speaker picks its channels from.
+
         :param player_id: The Sendspin client id of the member.
         """
         from .player import SendspinPlayer  # noqa: PLC0415 - player.py imports this module
 
-        member = self.player.provider.get_protocol(player_id)
-        return member.streamed_layout if isinstance(member, SendspinPlayer) else None
+        owner = cast("SendspinProvider", self.player.provider).layout_owner(player_id)
+        return owner.streamed_layout if isinstance(owner, SendspinPlayer) else None
+
+    def _filter_layout(self, player_id: str, output: SpeakerOutput) -> int | None:
+        """
+        Return the channel count of the 5.1 or 7.1 stream the filters of a member run on, or None.
+
+        :param player_id: The Sendspin client id of the member.
+        :param output: What the member plays.
+        """
+        if output.protocol_id == player_id:
+            return self._member_layout(player_id)
+        # a speaker its multi-channel player is not streamed with yet plays a stereo stream
+        if output.layout is None or output.channels is None:
+            return None
+        return get_layout_stream_channels(output.layout)
 
     def _leaves_source_room_for_fade(self, media: PlayerMedia) -> bool:
         """Return whether a queue item is a track from a just-in-time source on a queue that fades."""
@@ -3076,21 +3227,47 @@ class SendspinPlaybackSession:
         """
         Let the given players' Sendspin formats follow the sample rate of this session.
 
+        A multi-channel player follows it once for all its speakers.
+
         :param player_ids: The players to update.
         :param later_item: The session's item follows another one the players played.
         """
         from .player import SendspinPlayer  # noqa: PLC0415 - player.py imports this module
 
+        provider = cast("SendspinProvider", self.player.provider)
         crossfade_enabled, overlay_active = self._start_mixes
-        for player_id in player_ids:
-            player = self.player.provider.get_protocol(player_id)
-            if isinstance(player, SendspinPlayer):
-                await player.follow_session_sample_rate(
-                    self._item_streamdetails,
-                    crossfade_enabled=crossfade_enabled,
-                    overlay_active=overlay_active,
-                    later_item=later_item,
-                )
+        owners = {
+            owner.protocol_id: owner
+            for player_id in player_ids
+            if isinstance(owner := provider.layout_owner(player_id), SendspinPlayer)
+        }
+        for owner in owners.values():
+            await owner.follow_session_sample_rate(
+                self._item_streamdetails,
+                crossfade_enabled=crossfade_enabled,
+                overlay_active=overlay_active,
+                later_item=later_item,
+            )
+
+    async def _prepare_joining_member(self, player_id: str) -> None:
+        """
+        Set the format of a member that joins the stream: its own, or as a speaker of its player.
+
+        :param player_id: The Sendspin client id of the member.
+        """
+        from .multi_channel import (  # noqa: PLC0415 - imports this module through player.py
+            SendspinMultiChannelPlayer,
+        )
+
+        provider = cast("SendspinProvider", self.player.provider)
+        owner = provider.layout_owner(player_id)
+        if not isinstance(owner, SendspinMultiChannelPlayer) or owner.protocol_id == player_id:
+            await self._follow_session_sample_rate([player_id])
+            return
+        await owner.prepare_speaker(player_id)
+        async with self._state_lock:
+            # one the channel resolver read before the player of the speaker was prepared
+            self._pipeline_config_cache.pop(player_id, None)
 
     def _select_session_pcm_formats(self) -> tuple[AudioFormat, SendspinAudioFormat]:
         """
@@ -3447,6 +3624,7 @@ class SendspinPlaybackSession:
                 # mostly the very same format object, which spares comparing all of its fields
                 or (chunk.pcm_format is not pcm_format and chunk.pcm_format != pcm_format)
                 or chunk.pull_channels != self._pull_channels
+                or chunk.pull_layout != self._pull_layout
             ):
                 break
             resend.append(chunk)
@@ -3533,6 +3711,7 @@ class SendspinPlaybackSession:
             if (
                 chunk.pcm_format != self._pcm_format
                 or chunk.pull_channels != self._pull_channels
+                or chunk.pull_layout != self._pull_layout
                 or duration_us >= _HISTORY_KEEP_PAST_US
             ):
                 break
@@ -3734,6 +3913,7 @@ class SendspinPlaybackSession:
             self._start_mixes = (False, False)
             self._item_starts = []
             self._item_pulls = {}
+            self._item_layouts = {}
             self._switching = self._short_buffer = False
             self._live_dsp_ids = set()
             # Drop cached DSP decisions so next playback reflects latest config.
@@ -3756,6 +3936,12 @@ class SendspinPlaybackSession:
             and (client_format := self._get_member_preferred_format(player_id)) is not None
             and client_format.channels != config.output_channels
         ):
+            provider = cast("SendspinProvider", self.player.provider)
+            if provider.speaker_output(player_id).protocol_id != player_id:
+                # A speaker of a multi-channel player is never sent the whole mix: it waits
+                # without audio until its format is set for its channels, or until its
+                # player takes it out of the group.
+                return self._unfed_channel
             # a client that came back without its layout: it gets the stereo audio
             # until the stream starts again, never its 5.1 or 7.1 audio folded down
             # by its role
@@ -3981,7 +4167,7 @@ class SendspinPlaybackSession:
             return None
         # a speaker of a multi-channel player plays with the settings of that player, which
         # stands for its speakers while they are still to join
-        protocol_id = provider.speaker_output(player_id)[0]
+        protocol_id = provider.speaker_output(player_id).protocol_id
         protocol = self.player.mass.players.get_output_protocol(protocol_id)
         if protocol is None:
             return protocol_id
@@ -4002,17 +4188,17 @@ class SendspinPlaybackSession:
 
 
 def pull_channel_count(
-    layouts: set[int | None], flow_mode: bool, source_channels: int | None
+    layouts: set[ChannelLayout | None], flow_mode: bool, source_channels: int | None
 ) -> int:
     """
     Return the channel count a group pulls a source in.
 
     Two while no member has a layout. With one, a source of more than two channels is
     pulled in the nearest of 5.1 and 7.1 it has, and a continuous (flow) stream in the
-    layout of the members when they all have the same one.
+    stream of the layout of the members when they all have the same one.
 
-    :param layouts: The 5.1 or 7.1 channel count of each member that renders audio, None for
-        a member without a layout.
+    :param layouts: The layout of each member that renders audio (see
+        `SendspinPlayer.speaker_layout`), None for a member without a layout.
     :param flow_mode: Whether the group plays its queue as one continuous stream.
     :param source_channels: Channel count of the source, None for the most channels any
         source is pulled in.
@@ -4020,8 +4206,10 @@ def pull_channel_count(
     if layouts <= {None}:
         return 2
     if flow_mode:
-        # one stream carries every item, so it has a layout only when all members share it
-        return (len(layouts) == 1 and next(iter(layouts))) or 2
+        # one stream carries every item, so it has a layout only when all members share
+        # it: layouts of one stream width still place a stereo source each their own way
+        layout = next(iter(layouts)) if len(layouts) == 1 else None
+        return (layout and get_layout_stream_channels(layout)) or 2
     if source_channels is None:
         return max(MULTI_CHANNEL_LAYOUTS)
     if source_channels <= 2:

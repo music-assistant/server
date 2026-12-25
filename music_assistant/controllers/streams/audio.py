@@ -14,7 +14,15 @@ import os
 import time
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -202,9 +210,11 @@ from music_assistant.helpers.dsp import (
     convolution_ir_ids,
     filter_to_ffmpeg_params,
     has_subwoofer,
+    joined_chains_filter,
     lfe_limiter_filter,
     room_correction_params,
     speaker_delays,
+    speaker_distances,
     speaker_pick_filter,
 )
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
@@ -1649,6 +1659,7 @@ class StreamsAudio:
         queue_item_id: str | None = None,
         channels: Sequence[SpeakerChannel] | None = None,
         wire_channels: int | None = None,
+        player_channels: Collection[SpeakerChannel] | None = None,
         with_subwoofer: bool = False,
         stereo_source: bool = False,
         publish: bool = True,
@@ -1669,9 +1680,14 @@ class StreamsAudio:
         :param channels: The channels a speaker of the multi-channel player plays, in the
             order it is sent them, in place of the configured output channels. From a 5.1 or
             7.1 `input_format`, which holds the audio in the layout of that player, the plan
-            puts out those channels alone.
+            puts out those channels alone. A speaker on the LFE and other channels of such a
+            format gets on its LFE the plan of the subwoofer and on the others that of a
+            main speaker.
         :param wire_channels: The channel count a speaker on one channel is sent from a 5.1
             or 7.1 `input_format`, with its channel in each of them. None for one.
+        :param player_channels: Every channel that multi-channel player has a speaker for. Of
+            the speaker distances only those of its speakers count then. None for a player
+            that plays every channel of `input_format`.
         :param with_subwoofer: Whether the subwoofer of that multi-channel player plays along,
             which takes over the bass of this speaker.
         :param stereo_source: Whether a 5.1 or 7.1 `input_format` of that multi-channel player
@@ -1681,6 +1697,44 @@ class StreamsAudio:
         :param publish: False to keep the plan out of the playback details, for a plan that a
             stream has not taken yet.
         """
+        # what a speaker picks out of the 5.1 or 7.1 stream of its multi-channel player
+        picked = (
+            tuple(channels)
+            if channels is not None and input_format.channels in MULTI_CHANNEL_LAYOUTS
+            else None
+        )
+        if picked is not None and len(picked) > 1 and SpeakerChannel.LFE in picked:
+            # it plays what a main speaker and a subwoofer of their own play: both plans, so
+            # that every filter works per channel on what it does for those two
+            speaker_plan = partial(
+                self.get_player_output_plan,
+                protocol_id,
+                input_format,
+                output_format,
+                handoff_format=handoff_format,
+                session_id=session_id,
+                queue_item_id=queue_item_id,
+                player_channels=player_channels,
+                stereo_source=stereo_source,
+            )
+            mains = tuple(channel for channel in picked if channel != SpeakerChannel.LFE)
+            main_plan = speaker_plan(
+                shared_player_ids=shared_player_ids,
+                queue_id=queue_id,
+                channels=mains,
+                with_subwoofer=True,
+                publish=publish,
+            )
+            # a subwoofer plays along with the main speakers, which report for their player
+            subwoofer_plan = speaker_plan(channels=(SpeakerChannel.LFE,), publish=False)
+            joined = joined_chains_filter(
+                [
+                    (main_plan.filter_params, [picked.index(channel) for channel in mains]),
+                    (subwoofer_plan.filter_params, [picked.index(SpeakerChannel.LFE)]),
+                ],
+                len(picked),
+            )
+            return replace(main_plan, filter_params=[joined], dsp_param_count=0)
         filter_params: list[str | ComplexFilter] = []
         player = self.mass.players.get_output_protocol(protocol_id)
         destination_player_id = player.player.player_id if player and player.player else protocol_id
@@ -1697,12 +1751,6 @@ class StreamsAudio:
             dsp_config_id = protocol_id
             dsp = self._get_dsp_config(protocol_id)
         room_correction: StoredProfile | None = None
-        # what a speaker picks out of the 5.1 or 7.1 stream of its multi-channel player
-        picked = (
-            tuple(channels)
-            if channels is not None and input_format.channels in MULTI_CHANNEL_LAYOUTS
-            else None
-        )
         # of a stereo stream a speaker on one channel plays that channel, any other all of it
         channel = channels[0] if channels is not None and len(channels) == 1 else None
         splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
@@ -1764,6 +1812,12 @@ class StreamsAudio:
                         filter_params.extend(loudness_params(loudness_bass))
                     continue
                 if isinstance(dsp_filter, SpeakerDistanceFilter):
+                    if player_channels is not None:
+                        # a distance stays stored for a speaker the player no longer has
+                        dsp_filter = replace(  # noqa: PLW2901
+                            dsp_filter,
+                            distances=speaker_distances(dsp_filter, player_channels),
+                        )
                     # reported apart from the filters, which older models fail to read with it
                     for name, samples in speaker_delays(dsp_filter, input_format).items():
                         speaker_delays_ms[AudioChannel(name)] = round(

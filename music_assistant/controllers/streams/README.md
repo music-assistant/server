@@ -1113,12 +1113,35 @@ stream in this order:
   a gain.
 - The DSP filters of the player, on the whole stream, so a filter, a trim or a distance of a
   speaker works on what that speaker plays: for the subwoofer the LFE with the bass it got.
+  The plan names the channels the player has a speaker for (`player_channels=`), and only the
+  distances of those count: a distance that is still stored for a speaker the player lost
+  would otherwise make the others wait for it.
 - The pick of the channels of the speaker.
 - For the subwoofer a limiter at full scale, last. The LFE of the audio and the bass of the
   main speakers together pass full scale, measured up to +12.2 dBFS in 5.1 and +14.1 dBFS in
   7.1 with a 20 Hz tone at full scale on every channel. Behind the pick the limiter works on
   what the subwoofer is sent, whatever the DSP of the player added, and turns no other speaker
   down.
+
+A speaker that plays the LFE next to other channels, such as a stereo device on the centre
+and the subwoofer, plays what a subwoofer and a main speaker of their own play. Its plan is
+those two plans side by side (`joined_chains_filter()`): the plan of a main speaker for its
+other channels and the plan of the subwoofer for its LFE. Each reads the stream of the player
+and runs every stage above, and their outputs are joined in the order the speaker is sent its
+channels. So the level and the limiter of the subwoofer work on its LFE alone, and a filter of
+the DSP that turns every channel down together (a limiter, a compressor) is given per channel
+what it is given for a speaker of its own. The bass the crossover moves to the subwoofer and
+the level of the subwoofer never turn its other channel down, and the LFE of the source
+counts for such a filter as it does for every main speaker. The DSP of the player runs twice
+for this speaker, as it does for two speakers.
+
+Each of its channels is, to the sample, what a speaker of its own on that channel is sent in
+one channel, with the DSP of the player on as well. A subwoofer of its own that is sent two
+channels plays the same while its limiter is idle. Once the bass passes full scale it does
+not: FFmpeg's limiter holds one channel back further than two equal ones. With a 20 Hz tone at
+full scale on every channel of a 5.1 stream the subwoofer that is sent two channels plays
+2.0 dB louder (RMS) than the one that is sent one channel and than the LFE of this speaker,
+all three within full scale.
 
 Of a stereo item on the front pair the subwoofer plays, to the sample, what the subwoofer of a
 2.1 player plays of a stereo stream, at every setting of the crossover. That holds without a

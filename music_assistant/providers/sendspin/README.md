@@ -474,6 +474,11 @@ Those formats are among its playable formats. The format of such a client is alw
 the server, and a format the client asks for itself has no say in its layout, so it never
 replaces the layout its audio is made in.
 
+A multi-channel player with a center, surround or rear speakers is a member with a layout
+too, its speakers together: what follows holds for it, and
+[Sets with a center, surround or rear speakers](#sets-with-a-center-surround-or-rear-speakers)
+has what differs.
+
 - **What a session pulls.** The stereo audio stays the audio of the session: its format, the
   main channel, the history and the announcements are the ones a group without a layout has.
   While a member has a layout, an item with more than two channels is pulled in the nearest
@@ -573,17 +578,29 @@ Limits that are accepted:
 
 A multi-channel player combines Sendspin speakers into one player, each speaker on channels of
 its own (`players/create_multi_channel_player`, offered through
-`ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER`). A speaker plays one channel, or front left and
-front right when it takes two-channel audio (one of its formats has two channels); on front left
-and right it is streamed in a two-channel format, in the codec of its first one when the codec
-it is streamed in has none. The layout of a set is every channel of its at least two speakers,
-each once. The layouts are a stereo pair,
-a stereo pair or one speaker on front left and right with a subwoofer (2.1) and one speaker on
-the center channel with a subwoofer (1.1); the speakers other than the subwoofer are its main
-speakers. `players/multi_channel_layouts` lists the layouts with their channels in order. A new
-set of one speaker on the center channel with a subwoofer plays front left and right on that
-speaker when it takes two-channel audio; a stored 1.1 set keeps its channels until the user
-changes them.
+`ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER`). The layout of a set is every channel of its at
+least two speakers, each once. The speaker on the LFE is its subwoofer and the speakers on
+the other channels are its main speakers; in a set with a center, surround or rear speakers one
+speaker can be both.
+`LAYOUT_CHANNELS` in `multi_channel.py` is the one table of the layouts a set can have: making a
+set, the choices of its settings, `players/multi_channel_layouts` and the reading of a group
+that speakers report all follow from it. There are two kinds:
+
+- **A stereo pair, 2.1 and 1.1** (a stereo pair or one speaker on front left and right with a
+  subwoofer, and one speaker on the center channel with a subwoofer) play in the stereo stream
+  of the session. A speaker plays one channel, or front left and front right when it takes
+  two-channel audio (one of its formats has two channels); on front left and right it is
+  streamed in a two-channel format, in the codec of its first one when the codec it is streamed
+  in has none. A new set of one speaker on the center channel with a subwoofer plays front left
+  and right on that speaker when it takes two-channel audio; a stored 1.1 set keeps its
+  channels until the user changes them.
+- **3.0, 3.1, 4.0, 4.1, 5.0, 5.1 and 7.1** (a set with a center, surround or rear speakers,
+  `plays_in_layout()`) play in a 5.1 stream, or a 7.1 stream with rear speakers: the set has a
+  layout as a client with a 5.1 or 7.1 output has
+  (see [Players with a 5.1 or 7.1 layout](#players-with-a-51-or-71-layout)), and each speaker
+  picks its own channels from that stream. A speaker can hold any of the channels of the set,
+  one or more, and a speaker on more than one needs a client that takes audio of that many
+  channels. See [Sets with a center, surround or rear speakers](#sets-with-a-center-surround-or-rear-speakers).
 
 - The player is a silent server-side client, like a virtual player, with a stored protocol
   `sendspin_mc_<group id>`. Its record holds the group id (32 random bytes in base64url, as the
@@ -600,9 +617,12 @@ changes them.
     (`front_left||front_right` for left and right together), which the player takes into its
     record, swapping with the speaker that had them. The choices are the channels of each
     speaker it can swap with, and for the main speaker of a speaker with a subwoofer also center
-    or left and right; two channels only for a speaker that takes two-channel audio. A value
-    that is no choice changes nothing, and neither do channels set in one save that make up no
-    layout.
+    or left and right; more than one channel only for a speaker that takes audio of that many
+    channels. A value that is no choice changes nothing, and neither do channels set in one
+    save that make up no layout. The title of a choice comes from `strings.json` alone, which
+    holds each channel, the pairs of a position (left and right, the surround pair, the rear
+    pair) and center with the subwoofer, in the order of the layout. Any other list is sent
+    without a title, for the client to name from the channels in its value.
   - `speaker_<n>_output_delay`: the output delay of the speaker, which also follows a delay the
     speaker reports itself.
 - A set with a subwoofer has the settings of its crossover, above its speakers: whether the
@@ -615,7 +635,8 @@ changes them.
   it plays in, also when it joins another leader. Group members and leaders leave the speakers
   out: a group lists the set.
 - The session of the leader gives each speaker a pipeline of its own: the DSP of the set, then
-  the channel of the speaker, while it is in the group of the set. The subwoofer and a center
+  the channel of the speaker, while it is in the group of the set. What follows in this point
+  and the next is a set in the stereo stream. The subwoofer and a center
   speaker play the mono sum, and a speaker on front left and right the stereo signal as it is.
   The streams controller adds the crossover: the subwoofer is
   low-passed at the crossover frequency, unless it has a crossover of its own, and plays at its
@@ -648,7 +669,11 @@ changes them.
   (`players/remove_multi_channel_speaker`, by its number), as long as the speakers make up a
   layout: a subwoofer goes into a stereo pair and out again, but stays with a single speaker. Adding takes the speaker as combining
   does; removing lets it go as taking apart does, and the speakers after it move up a number with
-  all their `speaker_<n>_*` values, so the numbers stay without a gap.
+  all their `speaker_<n>_*` values, so the numbers stay without a gap. A removal is also refused
+  when a speaker that stays holds channels it can not play in the layout that is left: front
+  left with center on one speaker has no place in a stereo stream, and a speaker on front left
+  and right that is connected and lists no two-channel format can not play the music of a stereo
+  stream alone. A speaker that is away tells nothing: it can come back with other formats.
 - Both commands take an optional second speaker, for two speakers that only together leave a
   layout. The players controller refuses a call that names a speaker twice or one channel for
   both speakers, then hands the provider the channels of each speaker in one mapping for an
@@ -662,11 +687,16 @@ changes them.
 - The set is also stored on each of its speakers that lets a server store its multichannel group
   (`set_multichannel_group` of the Sendspin spec), so another Sendspin server finds it too: the
   group id, the name of the set (at most 64 bytes) and the channels of that speaker, in the
-  order of its stream. A speaker
+  order of its stream. The surround pair of a set without rear speakers is stored under the
+  names of the rear pair (`back_left`, `back_right`), as the Sendspin spec names the surround
+  pair of 5.1, and under its own names (`side_left`, `side_right`) next to a rear pair
+  (`stored_channel_names()`); the record of the set always holds the surround pair as the side
+  pair. A speaker
   gets it when the set takes it, also when it connects again, and when it reports a group
   itself, each time only if it reports another group, other channels or none: the record of the
   set wins. A report agrees with the record when the group id and the channels in their order
-  are the same (`report_agrees()`). The name is no part of that, so a speaker that reports the
+  are the same (`report_agrees()`), where both names of the surround pair stand for it in a set
+  without rear speakers. The name is no part of that, so a speaker that reports the
   group of its set under another name, or without one, gets nothing. A change made here (the
   channels, a speaker added or removed through the API, the name of the set) asks more of a
   report: only a speaker that reports exactly that group, name included, gets nothing; a
@@ -682,9 +712,9 @@ changes them.
   after it got the group of its set (another server stored its own) gets it again only on its
   next connection, or after a change made here that changes its own group (the name of the
   set, its channels); two servers never store theirs in turn. A group counts as sent once the
-  write went out. A speaker that has two channels in the set and whose client takes no
-  two-channel audio is given no group, as its role refuses one, and one that does not let a
-  server store its group plays in its set all the same.
+  write went out. A speaker that has more than one channel in the set and whose client takes
+  no audio of that many channels is given no group, as its role refuses one, and one that does
+  not let a server store its group plays in its set all the same.
 - A speaker that leaves its set, as the set is taken apart or it is removed from it, is let go
   of its group for good. The provider keeps each group a speaker was let go of
   (`multi_channel_released_speakers` in its stored values: by client id, each group id with its
@@ -712,7 +742,13 @@ changes them.
   (`read_reported_set()`): the speakers its record holds, with the channels of the record
   whatever they report, and every other connected speaker that reports it. When all of them
   together make up a layout, those other speakers go up in the set on the same terms and in
-  one edit, such as a subwoofer that connects later. Reading a group stores nothing on a
+  one edit, such as a subwoofer that connects later. The report of a speaker the set holds
+  already starts that reading again, also after it connects, as what it reports can make the
+  group whole for speakers that wait. The names `back_left` and `back_right` are read once for
+  all reports of a group: as the rear pair when the reports also hold the side pair, or the
+  record holds a rear speaker that does not report, else as the surround pair. So a 7.1 set
+  whose surround speakers report later is first a 5.1 set, and its speakers get their rear
+  channels in the same edit that takes the surround speakers. Reading a group stores nothing on a
   speaker: a set found
   without a name, or under a name that differs per speaker, keeps on each speaker what that
   speaker reports until the set is changed here. A
@@ -720,6 +756,90 @@ changes them.
   never written to them. When combining such a group fails, its speakers are players of their
   own again with their group untouched and nothing kept of them, and the group is not tried
   again before a restart.
+
+### Sets with a center, surround or rear speakers
+
+Such a set has a layout, as a client with a 5.1 or 7.1 output has: the set is the one owner of
+it (`SendspinProvider.layout_owner()`), so its speakers count once, as the set, for what the
+session pulls, for the layout of a continuous stream and for the restart
+(`SendspinPlayer.layout_owners()`). The stream its speakers pick from is 5.1, or 7.1 when the
+set has rear speakers (`layout_channel_count()`), whichever of those channels it has a speaker
+for.
+
+- **What a speaker plays** (`SpeakerOutput`, from `SendspinProvider.speaker_output()`). Its
+  pipeline first brings what the session pulls into the layout of the set, by name
+  (`get_ffmpeg_layout_filter()` of the core): a stereo item placed by the "Stereo upmix" setting
+  of the set (the front speakers by default), a 5.1 or 7.1 item with each channel the set has
+  no speaker for mixed into the ones it has, as the center of a 5.1 item on the front pair of a
+  4.0 set. Then the output plan of the set runs on that stream (see the streams controller's
+  README): the bass rule of a set, the DSP of the set, the pick of the channels of this
+  speaker and, for the subwoofer, a limiter last. A speaker on the LFE and another channel
+  gets that plan twice, for its LFE and for its other channel, joined behind the limiter of
+  its LFE. FFmpeg's own conversion is off for these pipelines and no audio is left to
+  aiosendspin to mix down.
+- **The channel count a speaker is sent.** A speaker on more than one channel is sent one
+  channel each. A speaker on one channel is sent it in two equal channels when its client
+  takes two-channel audio, else in the channel count of the first format its client lists. Its
+  format is always set by the server, so a format the client asks for itself never replaces
+  the count its audio is made in.
+- **The subwoofer** is the speaker on the LFE, alone or next to other channels
+  (`SetSpeaker.takes_bass`): with it the set has the settings of its crossover and the main
+  speakers leave their bass to it. It is fed the same placed stream as the main speakers: the
+  bass of every channel below the crossover and the LFE of the music, behind a limiter. While
+  it is away nothing splits the bass and the main speakers play the full range.
+- **A speaker on the LFE and another channel**, such as a stereo device on center and
+  subwoofer, plays on its LFE what a subwoofer of its own is sent in one channel and on its
+  other channel what a main speaker is, to the sample and with the DSP of the set on as well.
+  The bass the crossover moves to the subwoofer, the level of the subwoofer and its limiter
+  never turn its other channel down. For a limiter of the DSP the LFE of the music counts as
+  it does for every main speaker. A subwoofer of its own is usually sent two channels, and
+  then plays louder once its limiter works: 2.0 dB with a 20 Hz tone at full scale on every
+  channel (see the streams controller's README). It counts as a main speaker for who is
+  there to play, so it stays in the group while the others are away, and as the subwoofer for
+  the bass: the stream starts again when it leaves or returns.
+- **A main speaker that is away is not mixed into the others.** Every speaker keeps its own
+  channels, the stream plays on without a gap, and what the missing speaker plays is not
+  heard until it is back; its state line says so. It joins the stream that runs when it
+  returns, on the timeline of the others.
+- **A continuous stream** of a queue is built in the layout of the set by the streams
+  controller (`get_stream(flow_layout=)`) when every member of the group plays in that one
+  layout and at least one of them is a set (`_item_pull()`): the session hands the layout and
+  the "Stereo upmix" setting of the player that leads with the read, and the speakers pick from
+  it without a conversion of their own. Such a stream does not tell its stereo items, so the
+  subwoofer is fed as for music in 5.1. Every other read is without a layout, and the
+  speakers bring it into theirs: an item of a player that plays item by item, a station, a
+  live input, the stereo stream of a group with a stereo player or with a player of another
+  layout, and the stream of a group that renders one stream for all its members.
+- **Sets of different layouts in one group** share a continuous stream in stereo, which each
+  places on its own speakers. The layouts are compared, not the width of their streams
+  (`pull_channel_count()`): a 3.0 and a 5.1 set both pick from a 5.1 stream, but one that is
+  built in the layout of the 5.1 set would be folded once more for the 3.0 set, at another
+  level. Item by item, each item is pulled in the channels of its source and every set brings
+  it into its own layout.
+- **A stream keeps the set-up it started with** (`StreamSetup`): the layout, the channels and
+  the channel count of each speaker, whether the subwoofer plays, the crossover settings and
+  the "Stereo upmix" setting. A change of any of them while the set is sent audio (a speaker
+  added or removed, channels swapped, a saved setting, the subwoofer that leaves or returns)
+  leaves the pipelines and formats of that stream as they are and asks the session for one
+  restart (`stream_outdated()`, read by `SendspinPlaybackSession.check_restart_later()`); the
+  start takes the set-up the set has by then. A speaker that is added meanwhile is in the
+  group from that start on. A main speaker without the LFE that leaves or returns is no
+  change of the set-up.
+- **A client that lists other formats when it comes back.** One that no longer takes audio in
+  the channel count its speaker is streamed in leaves the group at once and is never sent the
+  whole mix; its state line names the count. It is back when its client lists the count
+  again, or when the stream starts in a count it takes. The formats are read each time the
+  client connects, also for a speaker that stays out of the group until the next start, as
+  one whose connection came back at once does.
+
+Limits that are accepted:
+
+- The pipeline of every speaker runs the whole DSP of the set ahead of its pick, so a filter
+  of the set runs once per speaker, and twice for a speaker on the LFE and another channel.
+- An announcement is part of what the session pulls, so the pipeline of a speaker brings it
+  into the layout of the set together with the music it is mixed into.
+- The limits of a member with a layout hold for a set, see
+  [Players with a 5.1 or 7.1 layout](#players-with-a-51-or-71-layout).
 
 ## Related Documentation
 

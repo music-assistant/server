@@ -155,6 +155,7 @@ from music_assistant.providers.sendspin.multi_channel import (
     SPEAKER_JOIN_GRACE,
     STEREO_PAIR,
     SendspinMultiChannelPlayer,
+    SpeakerOutput,
     group_id_of,
     group_store,
     layout_of,
@@ -162,8 +163,9 @@ from music_assistant.providers.sendspin.multi_channel import (
     read_reported_set,
     report_agrees,
     reported_group,
+    split_fits,
     stored_speakers,
-    takes_two_channels,
+    takes_channels,
 )
 from music_assistant.providers.sendspin.player import (
     SendspinBasePlayer,
@@ -1230,7 +1232,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         no other protocol left goes with it. Speakers combined from the group they report get
         that group back untouched when combining fails. A new player of one speaker on front
         center with a subwoofer plays front left and right on that speaker when it takes
-        two-channel audio.
+        two-channel audio. In a player with a centre, surround or rear speakers a speaker
+        plays any channels of the layout, more than one when it takes audio of that many
+        channels.
 
         :param name: Name of the new player.
         :param speakers: The channels each speaker plays, in the order of its stream, by its
@@ -1253,12 +1257,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             # a speaker that takes two channels plays them rather than their mono sum
             speakers = {
                 member.protocol_id: STEREO_PAIR
-                if channels == (SpeakerChannel.FRONT_CENTER,) and takes_two_channels(member.api)
+                if channels == (SpeakerChannel.FRONT_CENTER,) and takes_channels(member.api, 2)
                 else channels
                 for member, channels in zip(members, speakers.values(), strict=True)
             }
         for member, channels in zip(members, speakers.values(), strict=True):
-            self._check_speaker_channels(member, channels)
+            self._check_speaker_channels(member, channels, layout)
         from_reports = group_id is not None
         group_id = group_id or new_group_id()
         protocol_id = f"{MULTI_CHANNEL_ID_PREFIX}{group_id}"
@@ -1423,7 +1427,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         return self._multi_channel_speakers.get(client_id)
 
     def write_group(
-        self, client: SendspinClient, group: MultichannelGroup, *, edited: bool = False
+        self,
+        client: SendspinClient,
+        group: MultichannelGroup,
+        layout: ChannelLayout | None,
+        *,
+        edited: bool = False,
     ) -> None:
         """
         Store the multichannel group of a set on a speaker of it that lets a server store it.
@@ -1434,11 +1443,13 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
         :param client: The client of the speaker.
         :param group: The group.
-        :param edited: The set was changed here, so the speaker gets the name of the group too.
+        :param layout: The layout the speakers of the set make together.
+        :param edited: The set was changed here, so the speaker gets the name of the group too,
+            and the names its channels have in that layout.
         """
         reported = reported_group(client)
         if client.client_id not in self._sent_groups and (
-            reported == group if edited else report_agrees(reported, group)
+            reported == group if edited else report_agrees(reported, group, layout)
         ):
             return
         self._send_group(client, group)
@@ -1457,24 +1468,36 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         client = self.server_api.get_client(client_id)
         return client is not None and not has_role_family("player", client.negotiated_role_ids)
 
-    def speaker_output(self, client_id: str) -> tuple[str, SpeakerChannel | None, bool]:
+    def layout_owner(self, client_id: str) -> PlayerProtocol | None:
         """
-        Return the protocol whose output settings a client plays with, and what it plays.
+        Return the protocol that has the layout a client plays in.
 
-        A speaker of a multi-channel player plays with the settings of that player, while it
-        is in the group of that player.
+        That is its multi-channel player for a speaker that is in the group of that player,
+        and the protocol of the client itself otherwise.
 
         :param client_id: The client id.
-        :return: The protocol id, the channel the client plays (None for every channel), and
-            whether the subwoofer of its multi-channel player plays along.
         """
         if (
             (protocol_id := self._multi_channel_speakers.get(client_id)) is not None
             and isinstance(set_player := self.get_protocol(protocol_id), SendspinMultiChannelPlayer)
             and set_player.plays_with(client_id)
         ):
-            return protocol_id, set_player.speaker_channel(client_id), set_player.subwoofer_plays
-        return client_id, None, False
+            return set_player
+        return self.get_protocol(client_id)
+
+    def speaker_output(self, client_id: str) -> SpeakerOutput:
+        """
+        Return what a client plays, and the protocol whose output settings it plays with.
+
+        A speaker of a multi-channel player plays with the settings of that player, while it
+        is in the group of that player.
+
+        :param client_id: The client id.
+        """
+        owner = self.layout_owner(client_id)
+        if isinstance(owner, SendspinMultiChannelPlayer) and owner.protocol_id != client_id:
+            return owner.speaker_output(client_id)
+        return SpeakerOutput(client_id)
 
     def is_held_elsewhere(self, client_id: str) -> bool:
         """Return whether another server holds this client."""
@@ -2302,9 +2325,11 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     def _set_format_again(self, client_id: str) -> None:
         """Set the format of a client again whose connection came back while it is sent audio."""
-        player = self.get_protocol(client_id)
-        if isinstance(player, SendspinPlayer):
-            player.on_reconnected()
+        owner = self.layout_owner(client_id)
+        if isinstance(owner, SendspinMultiChannelPlayer) and owner.protocol_id != client_id:
+            owner.on_speaker_reconnected(client_id)
+        elif isinstance(owner, SendspinPlayer):
+            owner.on_reconnected()
 
     def _refresh_speaker(self, client_id: str) -> None:
         """Let a multi-channel player follow a speaker of it that connected or went away."""
@@ -2734,10 +2759,11 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
     def _follow_reported_group(self, client_id: str) -> None:
         """
-        Follow the multichannel group a connected client that belongs to no set reports.
+        Follow the multichannel group a connected client reports.
 
         Call it on a report of the client, and once the client reported its state on a new
-        connection. A speaker let go of a set that still reports the group of that set gets it
+        connection. The report of a speaker of a set starts the reading of the group of that
+        set again. A speaker let go of a set that still reports the group of that set gets it
         removed, until it reports no group or another one once; that group is left alone then,
         also when another server stores it on the speaker again. The speakers that report a
         group they were never let go of are combined into its multi-channel player once they make
@@ -2745,13 +2771,14 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
 
         :param client_id: The client id.
         """
-        if (
-            client_id in self._multi_channel_speakers
-            or (client := self.server_api.get_client(client_id)) is None
-            or not client.is_connected
-        ):
+        if (client := self.server_api.get_client(client_id)) is None or not client.is_connected:
             return
         reported = reported_group(client)
+        if (protocol_id := self._multi_channel_speakers.get(client_id)) is not None:
+            if reported is not None and reported.id == group_id_of(protocol_id):
+                # with what it reports, speakers that wait can make the group of its set whole
+                self.mass.create_task(self._find_reported_set(reported.id))
+            return
         released = self._released_speakers.get(client_id, {})
         confirmed = [
             group_id
@@ -2783,9 +2810,10 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         Combine the connected speakers that report a group into the multi-channel player of it.
 
         The group is read as a whole: the speakers its player holds already, and every speaker
-        that reports it. That happens only when each of those other speakers reports channels
-        it can play, can go up in a set and was not let go of that group, and all speakers
-        together make up a layout.
+        that reports it. That happens only when each of those other speakers can go up in a
+        set and was not let go of that group, and all speakers together make up a layout in
+        which each of them can play its channels. A speaker the player holds can get other
+        channels by it (see `read_reported_set`).
 
         :param group_id: The group id the speakers report.
         """
@@ -2807,6 +2835,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             # the speakers the set does not hold yet; one of another set that reports the group
             # refuses to go up in it below
             speakers = dict(list(whole.items())[len(held) :])
+            layout = layout_of(whole.values())
             if (
                 not speakers
                 or any(
@@ -2815,7 +2844,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 or any(self._multi_channel_refusal(client_id) is not None for client_id in speakers)
                 or any(
                     self._speaker_channels_refusal(
-                        cast("SendspinPlayer", self.get_protocol(client_id)), channels
+                        cast("SendspinPlayer", self.get_protocol(client_id)), channels, layout
                     )
                     is not None
                     for client_id, channels in speakers.items()
@@ -2824,7 +2853,16 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 return
             if record is not None:
                 if isinstance(self.get_protocol(protocol_id), SendspinMultiChannelPlayer):
-                    await self._add_speakers_to_set(protocol_id, speakers, from_reports=True)
+                    await self._add_speakers_to_set(
+                        protocol_id,
+                        speakers,
+                        from_reports=True,
+                        held={
+                            speaker.client_id: whole[speaker.client_id]
+                            for speaker in held
+                            if whole[speaker.client_id] != speaker.channels
+                        },
+                    )
                 return
             names = [name for client_id in speakers if (name := reported[client_id].name)]
             name = (
@@ -2851,6 +2889,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         speakers: dict[str, tuple[SpeakerChannel, ...]],
         *,
         from_reports: bool,
+        held: dict[str, tuple[SpeakerChannel, ...]] | None = None,
     ) -> None:
         """
         Add Sendspin speakers to a multi-channel player, as add_multi_channel_speakers() does.
@@ -2861,15 +2900,18 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         :param from_reports: The speakers report the group of the player, so nothing is stored
             on a speaker for it. Else the addition is a change made here, and every speaker of
             the player gets the group with the name of the player.
+        :param held: Other channels for speakers the player has already, by client id, as the
+            group the speakers report gives them.
         """
         set_player = self._get_multi_channel_player(protocol_id)
         members = {
             self._get_multi_channel_speaker(client_id): channels
             for client_id, channels in speakers.items()
         }
+        layout = set_player.layout_with(speakers.values(), held)
         for member, channels in members.items():
-            self._check_speaker_channels(member, channels)
-        set_player.add_speakers(members)
+            self._check_speaker_channels(member, channels, layout)
+        set_player.add_speakers(members, held=held)
         group_id = group_id_of(protocol_id)
         for client_id in speakers:
             self._multi_channel_speakers[client_id] = protocol_id
@@ -3013,43 +3055,63 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         return None
 
     def _check_speaker_channels(
-        self, member: SendspinPlayer, channels: tuple[SpeakerChannel, ...]
+        self,
+        member: SendspinPlayer,
+        channels: tuple[SpeakerChannel, ...],
+        layout: ChannelLayout | None,
     ) -> None:
         """
         Check that a speaker can play the channels of a multi-channel player it goes up in.
 
         :param member: The Sendspin protocol of the speaker.
         :param channels: The channels it plays, in the order of its stream.
+        :param layout: The layout the speakers of the player make together.
         :raises InvalidDataError: When it can not play them.
         """
-        if (refusal := self._speaker_channels_refusal(member, channels)) is not None:
+        if (refusal := self._speaker_channels_refusal(member, channels, layout)) is not None:
             raise refusal
 
     def _speaker_channels_refusal(
-        self, member: SendspinPlayer, channels: tuple[SpeakerChannel, ...]
+        self,
+        member: SendspinPlayer,
+        channels: tuple[SpeakerChannel, ...],
+        layout: ChannelLayout | None,
     ) -> InvalidDataError | None:
         """
         Return why a speaker can not play channels of a multi-channel player, None if it can.
 
-        A speaker plays one channel, or front left and right when it takes two-channel audio.
+        In a stereo pair and next to a subwoofer alone a speaker plays one channel, or front
+        left and right. In a layout with a centre, surround or rear speakers it plays any
+        channels of the layout. More than one channel takes a client that takes audio of
+        that many channels.
 
         :param member: The Sendspin protocol of the speaker.
         :param channels: The channels it plays, in the order of its stream.
+        :param layout: The layout the speakers of the player make together.
         """
         name = member.display_name
-        if len(channels) != 1 and channels != STEREO_PAIR:
+        if not split_fits(layout, channels):
             return InvalidDataError(
                 f"{name} can play one channel, or front left and front right",
                 translation_key="multi_channel_speaker_channels",
                 translation_owner=self.translation_owner,
                 translation_args=[name],
             )
-        if len(channels) > 1 and not takes_two_channels(member.api):
+        if len(channels) > 1 and not takes_channels(member.api, len(channels)):
+            if channels == STEREO_PAIR:
+                return InvalidDataError(
+                    f"{name} takes no two-channel audio, so it can not play front left and "
+                    "front right",
+                    translation_key="multi_channel_speaker_one_channel",
+                    translation_owner=self.translation_owner,
+                    translation_args=[name],
+                )
             return InvalidDataError(
-                f"{name} takes no two-channel audio, so it can not play front left and front right",
-                translation_key="multi_channel_speaker_one_channel",
+                f"{name} takes no audio of {len(channels)} channels, so it can not play that "
+                "many together",
+                translation_key="multi_channel_speaker_channel_count",
                 translation_owner=self.translation_owner,
-                translation_args=[name],
+                translation_args=[name, str(len(channels))],
             )
         return None
 

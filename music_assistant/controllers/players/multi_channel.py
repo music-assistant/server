@@ -52,8 +52,10 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
         has no other output left is removed, with its settings and its queue.
 
         A speaker plays one channel, or front left and front right together when it takes
-        two-channel audio. One speaker on front center with a subwoofer plays front left and
-        front right when it takes two-channel audio, else the mono sum on front center.
+        two-channel audio. In a player with a center, surround or rear speakers a speaker can
+        play any of its channels together when it takes audio of that many channels. One
+        speaker on front center with a subwoofer plays front left and front right when it
+        takes two-channel audio, else the mono sum on front center.
 
         :param provider: The provider (id) whose speakers to combine.
         :param name: Name of the new player.
@@ -86,8 +88,8 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
 
         :param player_id: The player id of the multi-channel player.
         :param speaker: The player id of the speaker.
-        :param channel: The channel the speaker plays, or front left and front right as a list
-            for a speaker that takes two-channel audio.
+        :param channel: The channel the speaker plays, or a list of channels for a speaker
+            that takes audio of that many channels.
         :param second_speaker: The player id of a second speaker, another one than the first.
         :param second_channel: The channel, or the list of channels, the second speaker plays.
         """

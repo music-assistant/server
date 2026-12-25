@@ -73,6 +73,7 @@ from music_assistant_models.config_entries import (
 )
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
+    ChannelLayout,
     ConfigEntryType,
     ContentType,
     EventType,
@@ -1617,7 +1618,7 @@ class SendspinPlayer(SendspinBasePlayer):
             (
                 role.get_output_delay_us()
                 for client in self.api.group.clients
-                if provider.speaker_output(client.client_id)[0] == self.protocol_id
+                if provider.speaker_output(client.client_id).protocol_id == self.protocol_id
                 for role in client.roles_by_family("player")
             ),
             default=0,
@@ -1866,7 +1867,7 @@ class SendspinPlayer(SendspinBasePlayer):
         if not any(fmt.channels in MULTI_CHANNEL_LAYOUTS for fmt in formats):
             return None
         provider = cast("SendspinProvider", self.provider)
-        if provider.speaker_output(self.protocol_id)[0] != self.protocol_id:
+        if provider.speaker_output(self.protocol_id).protocol_id != self.protocol_id:
             return None
         codecs = list(dict.fromkeys(_content_type(fmt.codec) for fmt in formats))
         level = self.mass.config.get_protocol_value(self.protocol_id, CONF_PLAYBACK_QUALITY)
@@ -1876,26 +1877,52 @@ class SendspinPlayer(SendspinBasePlayer):
                 return channels
         return None
 
+    def speaker_layout(self, *, streamed: bool = False) -> ChannelLayout | None:
+        """
+        Return the 5.1 or 7.1 layout this client plays in, None for a client that plays stereo.
+
+        :param streamed: The layout its stream was started in, in place of the one it gets
+            at a start.
+        """
+        channels = self.streamed_layout if streamed else self.layout_channel_count()
+        return ChannelLayout(MULTI_CHANNEL_LAYOUTS[channels]) if channels is not None else None
+
+    def stream_outdated(self) -> bool:
+        """Return whether this client is sent audio in another layout than it gets at a start."""
+        return self.layout_channel_count() != self.streamed_layout
+
+    def layout_owners(self) -> list[SendspinPlayer | None]:
+        """
+        Return the players whose layouts the group of this player plays in.
+
+        One for each client that renders audio, and a multi-channel player once for all its
+        speakers. None stands for the clients that have no player, which play stereo.
+        """
+        provider = cast("SendspinProvider", self.provider)
+        owners: dict[str | None, SendspinPlayer | None] = {}
+        for client in self.api.group.clients:
+            if provider.is_silent_client(client.client_id):
+                continue
+            owner = provider.layout_owner(client.client_id)
+            if isinstance(owner, SendspinPlayer):
+                owners[owner.protocol_id] = owner
+            else:
+                owners[None] = None
+        return list(owners.values())
+
     def pull_channel_count(self, source_channels: int | None) -> int:
         """
         Return the channel count the session of this player's group pulls a source in.
 
-        Two while no member of the group has a layout (see `layout_channel_count`), else
-        what `playback.pull_channel_count` gives for the layouts of its members.
+        Two while no member of the group has a layout (see `speaker_layout`), else what
+        `playback.pull_channel_count` gives for the layouts of its members.
 
         :param source_channels: Channel count of the source, None for the most channels any
             source is pulled in.
         """
-        provider = cast("SendspinProvider", self.provider)
         layouts = {
-            member.layout_channel_count()
-            if isinstance(member := provider.get_protocol(client.client_id), SendspinPlayer)
-            else None
-            for client in self.api.group.clients
-            if not provider.is_silent_client(client.client_id)
+            owner.speaker_layout() if owner is not None else None for owner in self.layout_owners()
         }
-        if layouts <= {None}:
-            return 2
         return pull_channel_count(layouts, self.flow_mode, source_channels)
 
     async def on_config_updated(self) -> None:
