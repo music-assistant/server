@@ -16,6 +16,12 @@
       "label": "The selected engine is not available. Choose another one, or bring back the plugin that provides it."
     }
   },
+  "errors": {
+    "no_text_engine": "No AI engine is available. An administrator can choose one in the AI settings.",
+    "text_engine_busy": "The AI engine is busy. Please try again in a minute.",
+    "text_engine_failed": "The AI engine could not answer. Please try again later.",
+    "text_engine_timeout": "The AI engine took too long to answer. Please try again."
+  },
   "manifest": {
     "name": "AI",
     "description": "The default AI engines the features of Music Assistant use."
