@@ -781,8 +781,8 @@ item of the stream plays in the layout, so a mixed queue never changes format:
 
 | Source | In a 5.1 stream | In a 7.1 stream |
 |---|---|---|
-| Mono | On front left and right, at its own level (see stereo sources below) | The same |
-| Stereo | On front left and right (see stereo sources below) | The same |
+| Mono | On front left and right, at its own level (see stereo upmix below) | The same |
+| Stereo | On front left and right (see stereo upmix below) | The same |
 | Four channels (quad) | Its own channels, centre and LFE silent | The same, its second pair on the surround speakers, the rear pair silent too |
 | 5.1 | As it is | Its own channels, the surround pair on the surround speakers, the rear pair silent |
 | 7.1 | Folded: its fronts, centre, LFE and side pair play 4.65 dB lower, the side pair as the surround pair, and each rear channel joins the surround channel of its side at -7.66 dB, so the sum can not clip | As it is |
@@ -817,18 +817,18 @@ that holds another channel count than its player gets now (the setting changed, 
 joined a group) is not valid for any read (`is_valid()`), so every path that reuses a buffer
 makes a new one. A buffer of more than two channels has the byte bound of a DSD buffer.
 
-**Stereo sources.** The stereo sources setting (`get_stereo_sources()`, stored and looked up like
+**Stereo upmix.** The "Stereo upmix" setting (`get_stereo_sources()`, stored and looked up like
 the output channels) of the protocol whose layout the stream gets, found the same way, says how a
-mono or stereo item plays in a 5.1 or 7.1 stream. Front speakers only, the default, is the
-widening above. All speakers also plays each side on every speaker of that side, at its own
-level, with the centre and the LFE silent. Upmix runs FFmpeg's `surround` filter: what both sides
-share goes to the centre and what they do not to the surround speakers. It runs with the LFE
-channel silent, as a receiver that manages its own bass would otherwise play the bass twice, and
-with its look-ahead of 2048 samples (half its window, at every sample rate) padded at the end and
-trimmed off the start, so every sample keeps its position and the item keeps its length. No gain
-makes up for the upmix: next to the source it plays quieter or louder, with the content and the
-layout. A mono source is duplicated to stereo first. A source of more than two channels is never
-placed this way, also where its buffer holds it folded to stereo.
+mono or stereo item plays in a 5.1 or 7.1 stream. Off (front speakers only), the default, is the
+widening above. All channel stereo also plays each side on every speaker of that side, at its
+own level, with the centre and the LFE silent. Surround upmix runs FFmpeg's `surround` filter:
+what both sides share goes to the centre and what they do not to the surround speakers. It runs
+with the LFE channel silent, as a receiver that manages its own bass would otherwise play the
+bass twice, and with its look-ahead of 2048 samples (half its window, at every sample rate)
+padded at the end and trimmed off the start, so every sample keeps its position and the item
+keeps its length. No gain makes up for the upmix: next to the source it plays quieter or louder,
+with the content and the layout. A mono source is duplicated to stereo first. A source of more
+than two channels is never placed this way, also where its buffer holds it folded to stereo.
 The placement is a filter of the read of an item from its buffer (`get_queue_item_stream()`),
 after the volume normalization of the item and in place of FFmpeg's own widening, which would
 run ahead of every other filter. Only there is the channel count of the item known, so a queue
