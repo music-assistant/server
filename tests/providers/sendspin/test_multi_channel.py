@@ -4184,6 +4184,39 @@ async def test_a_speaker_away_when_its_set_was_renamed_gets_the_new_name_once_it
     assert len(right.group_commands) == 2
 
 
+async def test_a_speaker_the_server_forgot_gets_the_new_name_of_its_set_once_it_is_back(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker that was away for so long that the server forgot it gets the renamed group.
+
+    The server drops a client some minutes after it disconnected, so the speaker comes back
+    as one the server does not know, with the group it had before the rename.
+    """
+    sendspin = _sendspin(mass)
+    player, left, _ = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+    before = _stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT)
+    _go_away(sendspin, RIGHT)
+    await sendspin.server_api.remove_client(RIGHT)
+    await _wait_for(lambda: RIGHT not in sendspin._client_event_versions)
+    assert sendspin.server_api.get_client(RIGHT) is None
+    # the set has seen the speaker go, long before it is back
+    await asyncio.sleep(0.2)
+
+    await mass.config.save_player_config(player.player_id, {"name": "Den"})
+    await _wait_for(lambda: len(left.group_commands) == 2)
+    right = await _add_speaker(
+        sendspin, RIGHT, "Kitchen right", stores_group=True, group=before, as_player=False
+    )
+
+    await _wait_for(lambda: set_protocol.plays_with(RIGHT) and RIGHT not in set_protocol._joining)
+    await asyncio.sleep(0.2)
+    assert right.group_commands == [
+        _stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT, name="Den")
+    ]
+
+
 async def test_a_speaker_that_took_no_group_when_its_set_was_renamed_gets_the_new_name_later(
     mass: MusicAssistant,
 ) -> None:
