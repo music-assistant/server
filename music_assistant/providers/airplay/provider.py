@@ -407,7 +407,6 @@ class AirPlayProvider(PlayerProvider):
             return True
         if (player := self.get_player(get_protocol_id(name.split("@", 1)[0]))) is None:
             return True
-        player.said_goodbye = True
         if not await self.mass.discovery.async_confirm_mdns_service(
             RAOP_DISCOVERY_TYPE, name, player.address
         ):
@@ -447,12 +446,8 @@ class AirPlayProvider(PlayerProvider):
         else:
             return
         protocol_id = get_protocol_id(raw_id)
-        if (
-            state_change == ServiceStateChange.Removed
-            and (registered := self.get_player(protocol_id))
-            and not registered.said_goodbye
-        ):
-            # it announced itself since its goodbye, possibly under a new name
+        if state_change == ServiceStateChange.Removed and self._is_announced(protocol_id):
+            # it is back since its goodbye, or on the network under a new name
             return
         if pair_id := self._note_pair_record(protocol_id, info):
             await self._replay_pair_records(pair_id, protocol_id)
@@ -925,6 +920,17 @@ class AirPlayProvider(PlayerProvider):
             return None
         self._pair_carriers[pair_id] = carrier
         return pair_id
+
+    def _is_announced(self, protocol_id: str) -> bool:
+        """
+        Return whether a device has a _raop._tcp record on the network, under any name.
+
+        :param protocol_id: Protocol id of the device.
+        """
+        return any(
+            get_protocol_id(name.split("@", 1)[0]) == protocol_id
+            for name in self.mass.discovery.get_mdns_service_names(RAOP_DISCOVERY_TYPE)
+        )
 
     def _has_stored_player(self, protocol_id: str) -> bool:
         """

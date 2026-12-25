@@ -27,12 +27,7 @@ from tests.providers.airplay.test_group_leader_loss import (
     _ungroup_command,
     cliairplay,  # noqa: F401
 )
-from tests.providers.airplay.test_lifecycle import (
-    _announce,
-    _lose_record,
-    _player_of,
-    _service,
-)
+from tests.providers.airplay.test_lifecycle import _announce, _player_of, _service
 from tests.scenarios.test_grouping import GROUPING
 
 if TYPE_CHECKING:
@@ -306,8 +301,7 @@ async def test_a_follower_gets_a_moment_to_offer_airplay_again_once_it_is_free(
     group = await _play_group(scenario, provider)
     service = _service("Player B", f"00:11:22:33:44:{ord('B')}", f"192.168.1.{ord('B')}")
     await _airplay(scenario, provider, "B")
-    _lose_record(scenario, provider, f"0011223344{ord('B')}@Player B._raop._tcp.local.")
-    await scenario.settle()
+    await _announce(scenario, provider, service, ServiceStateChange.Removed)
     follower = _player(scenario, "B")
     output = follower.get_output_protocol_by_domain("airplay")
     assert output is not None

@@ -329,11 +329,27 @@ class DiscoveryController(CoreController):
                     await asyncio.wait_for(protocol.answered.wait(), MDNS_CONFIRM_RESEND)
                     return True
                 # not every device answers a direct question, but all announce their return
-                if name.lower() in self._cached_mdns_services(service_type):
+                if name.lower() in self.get_mdns_service_names(service_type):
                     return True
         finally:
             transport.close()
         return False
+
+    def get_mdns_service_names(self, service_type: str) -> set[str]:
+        """
+        Return the names of the services of an mDNS type on the network, in lowercase.
+
+        :param service_type: The mDNS service type, e.g. "_raop._tcp.local.".
+        """
+        now = current_time_millis()
+        # the browser keeps the pointers fresh, a service's own records can expire before them
+        return {
+            record.alias_key
+            for record in self.aiozc.zeroconf.cache.async_all_by_details(
+                service_type, _TYPE_PTR, _CLASS_IN
+            )
+            if isinstance(record, DNSPointer) and not record.is_expired(now)
+        }
 
     def is_seen_on_mdns(self, manifest: ProviderManifest, *, identifying: bool = False) -> bool:
         """
@@ -518,7 +534,7 @@ class DiscoveryController(CoreController):
         services = [
             (mdns_type, mdns_name)
             for mdns_type in provider.manifest.mdns_discovery or []
-            for mdns_name in self._cached_mdns_services(mdns_type)
+            for mdns_name in self.get_mdns_service_names(mdns_type)
         ]
         trusted_since = current_time_millis() - MDNS_REPLAY_TRUSTED_AGE * 1000
         unconfirmed = {
@@ -544,22 +560,6 @@ class DiscoveryController(CoreController):
                         await provider.on_mdns_service_state_change(
                             mdns_name, ServiceStateChange.Added, info
                         )
-
-    def _cached_mdns_services(self, service_type: str) -> set[str]:
-        """
-        Return the (lowercase) instance names of the cached services of an mDNS type.
-
-        :param service_type: The mDNS service type, e.g. "_raop._tcp.local.".
-        """
-        now = current_time_millis()
-        # the browser keeps the pointers fresh, a service's own records can expire before them
-        return {
-            record.alias_key
-            for record in self.aiozc.zeroconf.cache.async_all_by_details(
-                service_type, _TYPE_PTR, _CLASS_IN
-            )
-            if isinstance(record, DNSPointer) and not record.is_expired(now)
-        }
 
     async def _async_confirm_mdns_services(self, names: set[str]) -> set[str]:
         """
