@@ -31,6 +31,11 @@ class AuthProvider(Provider):
         return self.instance_id
 
     @property
+    def login_provider_type(self) -> str:
+        """Return the type clients know this kind of sign-in by."""
+        return self.domain
+
+    @property
     def sign_in_label(self) -> str:
         """Return the label of the sign-in button."""
         return self.name
@@ -101,7 +106,7 @@ class AuthProvider(Provider):
         available = self.sign_in_available
         return SignInMethod(
             provider_id=self.sign_in_method_id,
-            provider_type=self.domain,
+            provider_type=self.login_provider_type,
             name=self.sign_in_label,
             icon=self.icon,
             requires_redirect=self.requires_redirect,

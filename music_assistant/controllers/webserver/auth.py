@@ -1042,14 +1042,15 @@ class AuthenticationManager:
                 }
             )
         for auth_provider in self._get_auth_providers():
+            if not auth_provider.sign_in_available:
+                continue
+            method = await auth_provider.get_sign_in_method()
             providers.append(
                 {
-                    "provider_id": auth_provider.sign_in_method_id,
-                    # this list only ever held the built-in and Home Assistant types, whose
-                    # sign-in method ids equal their type
-                    "provider_type": auth_provider.sign_in_method_id,
-                    "requires_redirect": auth_provider.requires_redirect,
-                    "supports_remote_app": await auth_provider.supports_remote_app(),
+                    "provider_id": method.provider_id,
+                    "provider_type": method.provider_type,
+                    "requires_redirect": method.requires_redirect,
+                    "supports_remote_app": method.supports_remote_app,
                 }
             )
         return providers
@@ -1212,14 +1213,17 @@ class AuthenticationManager:
                     "error": "Provider does not support the remote app",
                 }
 
-        started = await self.get_authorization_url(
-            provider_id,
-            return_url,
-            transport=transport,
-            request_host=client.request_host if client else None,
-            redirect_target=cast("RedirectTarget", redirect_target),
-            code_challenge=code_challenge,
-        )
+        try:
+            started = await self.get_authorization_url(
+                provider_id,
+                return_url,
+                transport=transport,
+                request_host=client.request_host if client else None,
+                redirect_target=cast("RedirectTarget", redirect_target),
+                code_challenge=code_challenge,
+            )
+        except LoginFlowError as err:
+            return {"authorization_url": None, "error": str(err)}
         if not started:
             return {
                 "authorization_url": None,
@@ -1254,7 +1258,8 @@ class AuthenticationManager:
         :param redirect_target: Where the browser returns to; "app" must be validated first.
         :param code_challenge: The client's (validated) PKCE S256 code challenge, if any.
         :return: The authorization URL and the started sign-in, or None when the provider
-            does not exist, needs no redirect or is not reachable.
+            does not exist or needs no redirect.
+        :raises LoginFlowError: If the provider can not start the sign-in, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
         provider = self._get_auth_provider(provider_id)
@@ -1284,8 +1289,6 @@ class AuthenticationManager:
         auth_url = None
         try:
             auth_url = await provider.build_authorization_url(pending)
-        except LoginFlowError as err:
-            self.logger.debug("Sign-in with %s not started: %s", provider_id, err)
         finally:
             if not auth_url:
                 self.pending_logins.pop(pending.state)
@@ -2370,19 +2373,16 @@ class AuthenticationManager:
         self.login_providers["builtin"] = BuiltinLoginProvider(self.mass, "builtin", {})
 
     def _get_auth_providers(self) -> list[AuthProvider]:
-        """Return the loaded auth providers whose sign-in method can be used right now."""
+        """Return the loaded auth providers, also those whose sign-in is unavailable right now."""
         return [
             provider
             for provider in self.mass.providers
-            if isinstance(provider, AuthProvider)
-            and provider.available
-            and not provider.unloading
-            and provider.sign_in_available
+            if isinstance(provider, AuthProvider) and provider.available and not provider.unloading
         ]
 
     def _get_auth_provider(self, sign_in_method_id: str) -> AuthProvider | None:
         """
-        Return the usable auth provider of a sign-in method, if any.
+        Return the loaded auth provider of a sign-in method, if any.
 
         :param sign_in_method_id: The id clients start the sign-in with.
         """

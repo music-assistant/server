@@ -84,12 +84,17 @@ class UnavailableAuthProvider(FakeAuthProvider):
 
 
 class RelabelledAuthProvider(FakeAuthProvider):
-    """Auth provider with its own sign-in method id and button label."""
+    """Auth provider with its own sign-in method id, type and button label."""
 
     @property
     def sign_in_method_id(self) -> str:
         """Return a fixed sign-in method id."""
         return "fixed_id"
+
+    @property
+    def login_provider_type(self) -> str:
+        """Return a type that differs from the provider domain."""
+        return "fixed_type"
 
     @property
     def sign_in_label(self) -> str:
@@ -200,6 +205,7 @@ async def test_get_sign_in_method(mass_auth: MusicAssistant) -> None:
     relabelled = RelabelledAuthProvider(mass_auth, _manifest(), _conf())
     method = await relabelled.get_sign_in_method()
     assert method.provider_id == "fixed_id"
+    assert method.provider_type == "fixed_type"
     assert method.name == "Company login"
 
 

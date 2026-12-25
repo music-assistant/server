@@ -105,7 +105,7 @@ async def test_sign_in_method(provider: HomeAssistantAuthProvider) -> None:
     method = await provider.get_sign_in_method()
 
     assert method.provider_id == "homeassistant"
-    assert method.provider_type == "hass_auth"
+    assert method.provider_type == "homeassistant"
     assert method.name == "Home Assistant"
     assert method.icon == "md:home-assistant"
     assert method.available
@@ -133,7 +133,7 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
     auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider, hass_state: str
 ) -> None:
     """
-    Without a usable hass plugin no Home Assistant sign-in is listed, started or completed.
+    Without a usable hass plugin the sign-in is not listed, and starting or completing it says why.
 
     :param hass_state: What is wrong with the hass plugin.
     """
@@ -151,9 +151,14 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
     assert not provider.sign_in_available
     providers = await auth_manager.get_login_providers()
     assert [p["provider_id"] for p in providers] == ["builtin"]
-    assert await auth_manager.get_authorization_url("homeassistant") is None
+    assert await auth_manager.get_auth_url("homeassistant") == {
+        "authorization_url": None,
+        "error": "Home Assistant is not reachable",
+    }
+    # the refused start leaves no sign-in behind
+    assert list(auth_manager.pending_logins._pending) == [pending.state]
     result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
-    assert result == AuthResult(success=False, error="Invalid provider")
+    assert result == AuthResult(success=False, error="Home Assistant URL not configured")
 
 
 async def test_ha_login_callback_creates_a_user_with_the_role_of_its_ha_account(
@@ -716,8 +721,13 @@ async def test_ha_login_as_add_on_exchanges_the_code_on_the_first_reachable_ha_u
     )
     fetch_ha_user_id = AsyncMock(return_value="ha_alice")
 
-    result = await _add_on_ha_login_callback(auth_manager, provider, get_token, fetch_ha_user_id)
+    with patch.object(provider, "resolve_user", wraps=provider.resolve_user) as resolve_user:
+        result = await _add_on_ha_login_callback(
+            auth_manager, provider, get_token, fetch_ha_user_id
+        )
 
+    # the account is the same one, whichever URL accepted the code
+    assert resolve_user.call_args.args[0].issuer == "homeassistant"
     assert get_token.await_args_list == [
         call(ha_url, "ha_code", client_id="http://ma.local:8095", code_verifier="login_verifier")
         for ha_url in tried_ha_urls

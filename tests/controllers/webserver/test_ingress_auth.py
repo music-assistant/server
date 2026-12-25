@@ -30,6 +30,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_authenticated_user,
     set_current_user,
 )
+from music_assistant.controllers.webserver.helpers.login_flow import LoginFlowError
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 
 if TYPE_CHECKING:
@@ -733,6 +734,20 @@ async def test_a_refused_ha_login_start_returns_429(auth_manager: Authentication
         response = await webserver._handle_auth_authorize(request)
 
     assert response.status == 429
+
+
+async def test_a_ha_login_that_can_not_start_answers_with_the_reason(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Starting a HA login over HTTP that the provider refuses answers with the reason."""
+    webserver = auth_manager.mass.webserver
+    request = make_mocked_request("GET", "/auth/authorize?provider_id=homeassistant")
+    error = LoginFlowError("authentication_failed", "Home Assistant is not reachable")
+    with patch.object(auth_manager, "get_authorization_url", AsyncMock(side_effect=error)):
+        response = await webserver._handle_auth_authorize(request)
+
+    assert response.status == 400
+    assert response.text == "Home Assistant is not reachable"
 
 
 async def _link_by_username(

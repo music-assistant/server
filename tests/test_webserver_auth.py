@@ -1690,7 +1690,6 @@ def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
         sign_in_method_id="oauth",
         available=True,
         unloading=False,
-        sign_in_available=True,
         requires_redirect=True,
     )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")

@@ -80,6 +80,11 @@ class HomeAssistantAuthProvider(AuthProvider):
         return SIGN_IN_METHOD_ID
 
     @property
+    def login_provider_type(self) -> str:
+        """Return the type clients know the Home Assistant sign-in by."""
+        return AuthProviderType.HOME_ASSISTANT.value
+
+    @property
     def uses_nonce(self) -> bool:
         """Return False: Home Assistant does not support a nonce."""
         return False
@@ -172,7 +177,8 @@ class HomeAssistantAuthProvider(AuthProvider):
             username = ha_user_id
         return ExternalIdentity(
             provider_type=AuthProviderType.HOME_ASSISTANT,
-            issuer=ha_url,
+            # one connected Home Assistant, whichever of its URLs accepted the code
+            issuer=AuthProviderType.HOME_ASSISTANT.value,
             subject=ha_user_id,
             username=username,
             display_name=display_name,
