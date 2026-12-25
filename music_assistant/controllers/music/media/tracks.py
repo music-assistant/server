@@ -257,6 +257,7 @@ class TracksController(MediaControllerBase[Track]):
     item_cls = Track
     summary_item_cls = TrackSummary
     not_available_translation_key = "track_not_available_on_music_services"
+    artist_link = (DB_TABLE_TRACK_ARTISTS, "track_id")
     # a track found by its recording id is kept under it, for later lookups and top tracks
     stored_external_id_types = frozenset({ExternalID.MB_RECORDING})
 
@@ -498,28 +499,27 @@ class TracksController(MediaControllerBase[Track]):
         if search and " - " in search:
             artist_str, title_str = search.split(" - ", 1)
             search = None
+            title_str = create_safe_string(title_str, True, True)
+            artist_str = create_safe_string(artist_str, True, True)
             extra_query_parts.append(
-                search_name_match_clause(
-                    "tracks",
-                    create_safe_string(title_str, True, True),
-                    "search_title",
-                    extra_query_params,
-                )
+                search_name_match_clause("tracks", title_str, "search_title", extra_query_params)
             )
-            artist_clause = search_name_match_clause(
-                "artists",
-                create_safe_string(artist_str, True, True),
-                "search_artist",
-                extra_query_params,
-            )
-            if artist_join_added:
-                extra_query_parts.append(artist_clause)
-            else:
+            if not artist_join_added:
                 extra_join_parts.append(
                     "JOIN track_artists ON track_artists.track_id = tracks.item_id "
-                    "JOIN artists ON artists.item_id = track_artists.artist_id AND " + artist_clause
+                    "JOIN artists ON artists.item_id = track_artists.artist_id "
+                    "AND "
+                    + search_name_match_clause(
+                        "artists", artist_str, "search_artist", extra_query_params
+                    )
                 )
-
+                artist_join_added = True
+            else:
+                extra_query_parts.append(
+                    search_name_match_clause(
+                        "artists", artist_str, "search_artist", extra_query_params
+                    )
+                )
         result = await self.get_library_items_by_query(
             favorite=favorite,
             search=search,
