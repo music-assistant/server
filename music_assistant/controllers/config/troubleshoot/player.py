@@ -6,7 +6,9 @@ which the flow engine saves when the flow finishes. When the player reaches Musi
 another address than the one players fetch the audio from, it offers that address first. A
 problem its protocol declares can also hand over to something else that helps. For a problem
 that no setting fixes, such as a weak Wi-Fi signal or a firewall, it explains what the user can
-do. When nothing of that helps, the flow ends in a report of the problem instead.
+do. When nothing of that helps, the flow ends in a report of the problem instead. A player that
+fetches its audio over HTTP can first try other playback quirks, on the advice of a maintainer:
+those count until the server restarts and are never saved.
 
 The settings it looks at are those of the protocol the player plays through, as the config of
 the player holds them. Besides its own problems it offers the ones that protocol declares.
@@ -15,11 +17,11 @@ the player holds them. Besides its own problems it offers the ones that protocol
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
-from music_assistant_models.enums import ConfigEntryType, ProviderType
+from music_assistant_models.enums import ConfigEntryType, ProtocolRole, ProviderType
 
 from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
@@ -71,6 +73,7 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     set_target,
 )
 from music_assistant.helpers.util import get_publish_ip_candidates, is_on_local_subnet
+from music_assistant.models.player_protocol import PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -102,6 +105,21 @@ CONF_PUBLISH_IP_HINT: Final[str] = "troubleshoot_publish_ip_hint"
 
 # the step that offers the address the player reaches Music Assistant on as the published one
 PUBLISH_IP_STEP_ID: Final[str] = "publish_ip"
+
+CONF_DELIVERY_ACTION: Final[str] = "troubleshoot_delivery_action"
+CONF_DELIVERY_HINT: Final[str] = "troubleshoot_delivery_hint"
+CONF_DELIVERY_OPTIONS: Final[str] = "troubleshoot_delivery_options"
+DELIVERY_REPORT: Final[str] = "report"
+DELIVERY_TRY: Final[str] = "try"
+DELIVERY_RESET: Final[str] = "reset"
+# the step that offers to try other playback quirks, called delivery options there, or report
+DELIVERY_ACTION_STEP_ID: Final[str] = "report_or_try"
+# the step with the playback quirks to try
+DELIVERY_OPTIONS_STEP_ID: Final[str] = "delivery_options"
+# FINISH steps once the audio is delivered by the quirks to try, or by the declared ones again,
+# with nothing saved; the result holds the player_id
+DELIVERY_TRIED_STEP_ID: Final[str] = "delivery_options_tried"
+DELIVERY_RESET_STEP_ID: Final[str] = "delivery_options_reset"
 
 # the steps that explain what the user can do about a problem no setting fixes, by the problem
 GUIDANCE_STEP_IDS: Final = {
@@ -144,8 +162,9 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     Run the part of the troubleshooter for a player.
 
     Finishes with the values to save, by the key of their entry in the config of the player, on
-    the step a declared problem hands over on, on the step for guidance that helps, or on the
-    report step with the problem and the details of the player to report.
+    the step a declared problem hands over on, on the step for guidance that helps, on a step
+    for the playback quirks the user tries, or on the report step with the problem and the
+    details of the player to report.
 
     :param session: The session of the flow.
     :param player: The player to troubleshoot.
@@ -230,6 +249,10 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     else:
         if (guidance_step_id := GUIDANCE_STEP_IDS.get(problem)) and await offer_guidance(
             session, guidance_step_id
+        ):
+            return
+        if problem == PROBLEM_NOT_LISTED and await _offer_delivery_options(
+            session, player, protocol
         ):
             return
         reported_problem = "" if problem == PROBLEM_NOT_LISTED else problem
@@ -384,6 +407,94 @@ async def _offer_player_changes(
         finish_step_id=PLAYER_SAVED_STEP_ID,
         notes=notes,
     )
+
+
+async def _offer_delivery_options(
+    session: SetupSession, player: Player, protocol: PlayerProtocol | None
+) -> bool:
+    """
+    Offer to try other playback quirks on a player, before its problem is reported.
+
+    A player that does not fetch its audio over HTTP has none to try, and is asked nothing.
+
+    :param session: The session of the flow.
+    :param player: The player.
+    :param protocol: The protocol the player plays through.
+    :return: Whether the flow finished; False when the user goes on to report the problem.
+    """
+    if protocol is None or not _fetches_streams(protocol):
+        return False
+    players = session.mass.players
+    targets = [protocol]
+    notes: list[ConfigEntry] = []
+    if (
+        player.synced_to
+        and (leader := players.get_player(player.synced_to)) is not None
+        and (leader_protocol := players.get_playback_protocol(leader)) is not None
+        and _fetches_streams(leader_protocol)
+    ):
+        targets.append(leader_protocol)
+        notes.append(
+            ConfigEntry(
+                key=CONF_GROUP_LEADER_NOTE,
+                type=ConfigEntryType.LABEL,
+                translation_params=[leader.name],
+            )
+        )
+    actions = [DELIVERY_REPORT, DELIVERY_TRY]
+    if _has_playback_quirks_override(targets):
+        actions.append(DELIVERY_RESET)
+    values = await session.form(
+        [
+            ConfigEntry(
+                key=CONF_DELIVERY_ACTION,
+                type=ConfigEntryType.STRING,
+                required=True,
+                options=[ConfigValueOption(action) for action in actions],
+                expanded_options=True,
+            )
+        ],
+        step_id=DELIVERY_ACTION_STEP_ID,
+    )
+    if (action := values[CONF_DELIVERY_ACTION]) == DELIVERY_REPORT:
+        return False
+    quirks = protocol.declared_playback_quirks
+    if action == DELIVERY_TRY:
+        values = await session.form(
+            [
+                ConfigEntry(key=CONF_DELIVERY_HINT, type=ConfigEntryType.LABEL),
+                ConfigEntry(
+                    key=CONF_DELIVERY_OPTIONS,
+                    type=ConfigEntryType.STRING,
+                    multi_value=True,
+                    # a client puts the default back when the last option is taken out, so an
+                    # empty one is what lets the user take out the only quirk of a player
+                    default_value=[],
+                    value=[
+                        quirk.value for quirk in PlaybackQuirk if quirk in protocol.playback_quirks
+                    ],
+                    required=False,
+                    options=[ConfigValueOption(quirk.value) for quirk in PlaybackQuirk],
+                ),
+                *notes,
+            ],
+            step_id=DELIVERY_OPTIONS_STEP_ID,
+            last_step=True,
+        )
+        quirks = {
+            PlaybackQuirk(value) for value in cast("list[str]", values[CONF_DELIVERY_OPTIONS])
+        }
+    back_to_declared = quirks == protocol.declared_playback_quirks
+    await players.override_playback_quirks(
+        player,
+        {
+            target: target.declared_playback_quirks if back_to_declared else quirks
+            for target in targets
+        },
+    )
+    session.finish_step_id = DELIVERY_RESET_STEP_ID if back_to_declared else DELIVERY_TRIED_STEP_ID
+    await session.finish({"player_id": player.player_id})
+    return True
 
 
 async def _get_publish_ip_change(mass: MusicAssistant, player: Player) -> ConfigEntry | None:
@@ -630,6 +741,7 @@ def _get_report_details(mass: MusicAssistant, player: Player, settings: _Playbac
     :param settings: The playback settings of the player.
     """
     lines = _get_device_lines(player, settings.protocol)
+    lines.extend(_get_playback_quirks_lines(settings.protocol))
     lines.extend(describe_settings(mass, list(settings.entries.values())))
     return "\n".join(lines)
 
@@ -696,6 +808,47 @@ def _get_device_lines(player: Player, protocol: PlayerProtocol | None) -> list[s
     if protocol is not None:
         lines.append(f"Plays through: {protocol.provider.manifest.name}")
     return lines
+
+
+def _get_playback_quirks_lines(protocol: PlayerProtocol | None) -> list[str]:
+    """
+    Return the playback quirks the user tries against the declared ones, in plain English.
+
+    Empty while the declared ones count.
+
+    :param protocol: The protocol the player plays through.
+    """
+    if protocol is None or not _has_playback_quirks_override([protocol]):
+        return []
+    declared, tried = protocol.declared_playback_quirks, protocol.playback_quirks
+    return [
+        f"Delivery options switched {state} to try: {', '.join(sorted(q.value for q in quirks))}"
+        for state, quirks in (("on", tried - declared), ("off", declared - tried))
+        if quirks
+    ]
+
+
+def _has_playback_quirks_override(protocols: Iterable[PlayerProtocol]) -> bool:
+    """
+    Return whether the user tries other playback quirks on any of the given protocols.
+
+    :param protocols: The protocols.
+    """
+    return any(
+        protocol.mass.players.get_playback_quirks_override(protocol.protocol_id) is not None
+        for protocol in protocols
+    )
+
+
+def _fetches_streams(protocol: PlayerProtocol) -> bool:
+    """
+    Return whether a protocol fetches its audio over HTTP by its own playback quirks.
+
+    The streams of a group that Music Assistant forms go by the quirks of its members.
+
+    :param protocol: The protocol.
+    """
+    return protocol.uses_http_streaming and protocol.role != ProtocolRole.VIRTUAL
 
 
 async def _get_failing_player_providers(mass: MusicAssistant) -> list[ProviderConfig]:

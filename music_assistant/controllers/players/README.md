@@ -187,7 +187,8 @@ The modules, by concern:
 - [merging.py](merging.py): merging two players, and taking a protocol off its player.
 - [state_updates.py](state_updates.py): publishing the state of a player, acting on its changes,
   and polling.
-- [config_changes.py](config_changes.py): what a changed player, protocol or DSP config does.
+- [config_changes.py](config_changes.py): what a changed player, protocol or DSP config does,
+  and the playback quirks a user tries on a protocol until the server restarts.
 - [locks.py](locks.py): the player command locks.
 - The player commands: [playback.py](playback.py), [outputs.py](outputs.py) (the output that
   renders), [audio_sources.py](audio_sources.py) (selecting a source, and the commands of a live

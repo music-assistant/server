@@ -397,6 +397,9 @@ class SetupFlowMixin:
           result.
         - ``helped``: what the troubleshooter told the user to check helped, with nothing saved
           and an empty result.
+        - ``delivery_options_tried`` or ``delivery_options_reset``: the player gets its audio by
+          the delivery options the user picked to try until the server restarts, or by its own
+          ones again, with nothing saved; the result holds the ``player_id``.
         - ``report_issue``: nothing helped, with nothing saved; the result holds the
           ``player_id``, the ``domain`` and ``instance_id`` of the provider the report is about
           (each empty when it does not apply), the ``problem``, its English ``summary``, the

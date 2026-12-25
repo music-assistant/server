@@ -12,7 +12,7 @@ def test_a_renderer_fetches_files() -> None:
     player = DLNAPlayer.__new__(DLNAPlayer)
     player.device = None
 
-    assert PlaybackQuirk.FETCHES_FILES in player.playback_quirks
+    assert PlaybackQuirk.FETCHES_FILES in player.declared_playback_quirks
 
 
 def test_a_renderer_needs_no_content_length() -> None:
@@ -20,7 +20,7 @@ def test_a_renderer_needs_no_content_length() -> None:
     player = DLNAPlayer.__new__(DLNAPlayer)
     player.device = None
 
-    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.declared_playback_quirks
 
 
 def test_a_renderer_defaults_to_lossless_uncompressed() -> None:

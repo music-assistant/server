@@ -500,7 +500,7 @@ def test_heos_requires_zero_wav_data_size() -> None:
     """HEOS must not treat a continuous WAV stream as a finite track."""
     player = HeosPlayer.__new__(HeosPlayer)
 
-    assert PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in player.declared_playback_quirks
 
 
 def test_a_player_defaults_to_lossless_uncompressed() -> None:

@@ -22,6 +22,7 @@ from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.delivery import ItemDelivery
 from music_assistant.models.player_protocol import Delivery, PlaybackQuirk, PlayerProtocol
+from tests.common import mock_player_mass
 
 QUEUE_ID = "queue-1"
 NOT_GAPLESS = "does not play gapless"
@@ -67,8 +68,10 @@ def _speaker(method: PlaybackMethod, gapless: bool) -> Any:
     :param gapless: Whether the speaker plays gapless.
     """
     # the protocol's __init__ depends on a full provider and server; what the streams read of
-    # it only needs its config, its features and its name
+    # it only needs its id, its config, its features, its name and a players controller
     speaker: Any = object.__new__(_Speaker)
+    speaker.mass = mock_player_mass()
+    speaker._protocol_id = "speaker_1"
     speaker._cache = {}
     speaker._player = None
     speaker._attr_name = "Kitchen"

@@ -6,6 +6,8 @@ player and to what it plays.
 
 This module provides the ConfigChangesMixin class which is inherited by
 PlayerController to add the handling of config changes.
+
+It also holds the playback quirks a user tries on a protocol until the server restarts.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from .constants import DSP_RESTART_FOLLOW_UP_RETRIES, DSP_RESTART_SETTLE_SECONDS
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
+
+    from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 
 # How long a queue that is restarted for a changed setting waits after its stop before it
@@ -164,6 +168,49 @@ class ConfigChangesMixin(_PlayerControllerBase):
         heard.set_result(self.mass.loop.time() if heard_at is None else heard_at)
         return heard
 
+    def get_playback_quirks_override(self, protocol_id: str) -> set[PlaybackQuirk] | None:
+        """
+        Return the playback quirks that are tried on a protocol instead of the declared ones.
+
+        :param protocol_id: The id of the protocol.
+        :return: The quirks, None while the declared ones count.
+        """
+        override = self._playback_quirks_overrides.get(protocol_id)
+        return None if override is None else set(override)
+
+    async def override_playback_quirks(
+        self, player: Player, quirks: dict[PlayerProtocol, set[PlaybackQuirk]]
+    ) -> None:
+        """
+        Deliver audio by other playback quirks than the declared ones, until the server restarts.
+
+        The declared quirks of a protocol end its override. What the player plays starts again
+        when anything changes.
+
+        :param player: The player to restart the playback of.
+        :param quirks: The quirks to deliver the audio of each protocol by.
+        """
+        changed = False
+        for protocol, chosen in quirks.items():
+            if chosen == protocol.playback_quirks:
+                continue
+            changed = True
+            declared = protocol.declared_playback_quirks
+            if chosen == declared:
+                previous = set(self._playback_quirks_overrides.pop(protocol.protocol_id))
+                action, added, removed = "cleared, was", previous - declared, declared - previous
+            else:
+                self._playback_quirks_overrides[protocol.protocol_id] = frozenset(chosen)
+                action, added, removed = "set", chosen - declared, declared - chosen
+            self.logger.info(
+                "Playback quirks override of %s %s (added: %s, removed: %s)",
+                protocol.protocol_id,
+                action,
+                ", ".join(sorted(quirk.value for quirk in added)) or "none",
+                ", ".join(sorted(quirk.value for quirk in removed)) or "none",
+            )
+        await self._restart_playback_after_config_change(player, requires_restart=changed)
+
     async def _apply_dsp_change(
         self, player_id: str, after_group_change: bool
     ) -> float | asyncio.Future[float] | None:
@@ -262,7 +309,7 @@ class ConfigChangesMixin(_PlayerControllerBase):
         """
         Restart the queue a player is playing, for a changed setting that needs it.
 
-        :param player: The player whose config changed.
+        :param player: The player whose config or playback quirks changed.
         :param requires_restart: Whether a setting changed that only applies to a new stream.
         """
         if not requires_restart or not player.active_source:
