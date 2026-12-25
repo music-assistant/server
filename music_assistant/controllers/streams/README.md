@@ -921,6 +921,12 @@ ends without the item after it. In a continuous stream that window (85 ms at 48 
 -45 dBFS from the two items placed in one go on bass with overtones at -10 dBFS, and -30 dBFS
 on noise at -20 dBFS, without the click of a placement that starts on nothing.
 
+Accepted too: an end is kept as the filters of its read got it, at the one gain of that read,
+not as a limiter or a fade shaped it. So two joins in a continuous recording still step, on
+the same bass signal: -11.5 dBFS where the limiter of a raised item worked on its last tenth
+of a second and the item after it is not raised, and -14 to -20 dBFS where an item ends while
+its fade-in after a resume still runs (a resume within its last three seconds).
+
 **Output.** FLAC, WAV and raw PCM carry the layout, in the order FL FR FC LFE BL BR, in 7.1
 followed by SL SR. A WAV stream of more than two channels gets the extensible header with the
 speaker mask of the layout, one of one or two channels the plain 44-byte header. PCM of more
