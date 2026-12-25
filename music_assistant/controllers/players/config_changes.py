@@ -185,7 +185,7 @@ class ConfigChangesMixin(_PlayerControllerBase):
         Deliver audio by other playback quirks than the declared ones, until the server restarts.
 
         The declared quirks of the protocol end its override. What its player plays starts again
-        when anything changes.
+        when anything changes, unless the player is synced to a leader.
 
         :param protocol: The protocol to deliver the audio of.
         :param quirks: The quirks to deliver its audio by.
@@ -206,7 +206,8 @@ class ConfigChangesMixin(_PlayerControllerBase):
             ", ".join(sorted(quirk.value for quirk in added)) or "none",
             ", ".join(sorted(quirk.value for quirk in removed)) or "none",
         )
-        if protocol.player is not None:
+        # a synced player renders the stream its leader fetches
+        if protocol.player is not None and not protocol.player.synced_to:
             await self._restart_playback_after_config_change(protocol.player, requires_restart=True)
 
     async def _apply_dsp_change(

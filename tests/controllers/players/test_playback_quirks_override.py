@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import PlaybackState, PlayerFeature
 
 from music_assistant.controllers.players.config_changes import CONFIG_CHANGE_RESUME_DELAY
 from music_assistant.models.player_protocol import PlaybackQuirk
-from tests.scenarios.harness import FakeProtocol, Scenario
+from tests.scenarios.harness import DEFAULT_FEATURES, FakeProtocol, Scenario
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -126,3 +126,42 @@ async def test_what_plays_is_started_again_when_the_quirks_change(scenario: Scen
 
     assert states == [PlaybackState.PLAYING, PlaybackState.IDLE, PlaybackState.PLAYING]
     play_media.assert_awaited_once()
+
+
+async def test_a_synced_player_ends_its_try_without_a_restart(scenario: Scenario) -> None:
+    """The group plays on when a synced player stops trying: its leader fetches the audio."""
+    provider = await scenario.add_provider("sonos")
+    features = {*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS}
+    leader, member = (
+        provider.protocol(
+            protocol_id, name, supported_features=set(features), can_group_with={other_id}
+        )
+        for protocol_id, name, other_id in (
+            ("sonos-kitchen", "Kitchen", "sonos-office"),
+            ("sonos-office", "Office", "sonos-kitchen"),
+        )
+    )
+    for speaker in (leader, member):
+        await scenario.register(speaker)
+    await scenario.idle()
+    leader_id, member_id = (
+        scenario.single_player(speaker).player_id for speaker in (leader, member)
+    )
+    players = scenario.mass.players
+    await players.override_playback_quirks(member, set())
+    await players.cmd_set_members(leader_id, player_ids_to_add=[member_id])
+    await scenario.idle()
+    await scenario.play(leader_id)
+    state = scenario.player(member_id)
+    assert state is not None
+    assert state.synced_to == leader_id
+    leader.commands.clear()
+
+    await players.override_playback_quirks(member, set(DECLARED))
+    await scenario.advance(CONFIG_CHANGE_RESUME_DELAY + 5)
+
+    assert players.get_playback_quirks_override(member.protocol_id) is None
+    assert leader.commands == []
+    queue = scenario.queue(leader_id)
+    assert queue is not None
+    assert queue.state == PlaybackState.PLAYING
