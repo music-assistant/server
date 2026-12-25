@@ -90,7 +90,6 @@ class OIDCAuthProvider(AuthProvider):
                 key=CONF_SCOPES,
                 type=ConfigEntryType.STRING,
                 default_value=DEFAULT_SCOPES,
-                requires_reload=True,
                 validate=lambda value: isinstance(value, str) and is_valid_oidc_scopes(value),
             ),
             ConfigEntry(

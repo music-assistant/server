@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +16,7 @@ from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import Role, UserRole
 from music_assistant_models.enums import FlowStepType
 
+from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.models.setup_flow import SetupFlowContext, SetupFlowError, SetupSession
 from music_assistant.providers.oidc import setup_flow
@@ -117,6 +119,9 @@ def flow_mass(idp: IdentityProvider) -> MagicMock:
     mass.webserver.external_url = EXTERNAL_URL
     mass.webserver.base_url = BASE_URL
     mass.webserver.auth.get_provisioning_roles.return_value = ROLES
+    mass.webserver.get_auth_callback_base = partial(
+        WebserverController.get_auth_callback_base, mass.webserver
+    )
     mass.config.get_provider_configs = AsyncMock(return_value=[])
     return mass
 
@@ -325,7 +330,10 @@ async def test_new_instance(start: StartFlow, idp: IdentityProvider) -> None:
     # pasted from the provider, whose issuer has a trailing slash
     step = await flow.submit(issuer=f" {idp.issuer}.well-known/openid-configuration")
     assert step.step_id == "client"
-    assert step.copy_text == f"{EXTERNAL_URL}/auth/callback\n{BASE_URL}/auth/callback"
+    assert step.translation_params == [
+        f"- `{BASE_URL}/auth/callback`\n- `{EXTERNAL_URL}/auth/callback`"
+    ]
+    assert step.copy_text is None
     step = await flow.submit(client_id=f" {CLIENT_ID} ", client_secret=CLIENT_SECRET)
     assert step.step_id == "provisioning"
     assert [(entry.key, entry.default_value) for entry in step.entries] == [
@@ -363,9 +371,22 @@ async def test_google_needs_an_https_external_url(start: StartFlow, flow_mass: M
         "music_assistant.providers.oidc.setup_flow.discover", AsyncMock(return_value=metadata)
     ):
         step = await flow.submit()
-    assert step.copy_text == (
-        f"{EXTERNAL_URL}/auth/callback\nhttps://app.music-assistant.io/auth/callback/"
-    )
+    assert step.translation_params == [
+        f"- `{EXTERNAL_URL}/auth/callback`\n- `https://app.music-assistant.io/auth/callback/`"
+    ]
+    assert step.copy_text is None
+
+
+async def test_a_single_redirect_uri_can_be_copied(
+    start: StartFlow, flow_mass: MagicMock, idp: IdentityProvider
+) -> None:
+    """A server with one address offers its redirect URI to copy."""
+    flow_mass.webserver.external_url = None
+    flow = start()
+    await flow.submit(preset="generic")
+    step = await flow.submit(issuer=idp.issuer)
+    assert step.translation_params == [f"- `{BASE_URL}/auth/callback`"]
+    assert step.copy_text == f"{BASE_URL}/auth/callback"
 
 
 @pytest.mark.parametrize(
@@ -414,6 +435,37 @@ async def test_an_issuer_is_set_up_once(
 
     flow = start({"preset": "generic", "issuer": idp.issuer, **CLIENT})
     assert (await flow.submit()).step_id == "client"
+
+
+async def test_an_issuer_is_set_up_once_by_two_flows(
+    start: StartFlow, flow_mass: MagicMock, idp: IdentityProvider
+) -> None:
+    """The issuer is refused when another setup finished with it while the client was entered."""
+    flow = start()
+    await flow.submit(preset="generic")
+    assert (await flow.submit(issuer=idp.issuer)).step_id == "client"
+    config = SimpleNamespace(instance_id="oidc--other")
+    flow_mass.config.get_provider_configs.return_value = [config]
+    flow_mass.config.get_provider_setup_value.return_value = idp.issuer
+
+    step = await flow.submit(**CLIENT)
+
+    assert step.errors == {"base": "issuer_already_configured"}
+    flow.finish.assert_not_awaited()
+
+
+async def test_a_client_id_of_only_spaces_is_refused(
+    start: StartFlow, idp: IdentityProvider
+) -> None:
+    """A client ID of only spaces is an empty one."""
+    flow = start()
+    await flow.submit(preset="generic")
+    await flow.submit(issuer=idp.issuer)
+
+    step = await flow.submit(client_id="  ", client_secret=CLIENT_SECRET)
+
+    assert step.errors == {"client_id": "required"}
+    flow.finish.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

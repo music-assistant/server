@@ -346,7 +346,7 @@ async def test_remote_app_needs_a_public_identity_provider(
 
 @pytest.mark.parametrize(
     ("preset", "callback_base"),
-    [("google", "https://music.example"), ("generic", "http://127.0.0.1:8095")],
+    [("google", "https://music.example"), ("generic", "http://192.168.1.5:8095")],
 )
 async def test_google_returns_to_the_https_external_url(
     auth_manager: AuthenticationManager, idp: IdentityProvider, preset: str, callback_base: str
@@ -358,14 +358,13 @@ async def test_google_returns_to_the_https_external_url(
     :param callback_base: The address of the server the browser is expected to return to.
     """
     await _load(auth_manager.mass, issuer=idp.issuer, preset=preset)
-    with patch.object(
+    urls = {"external_url": "https://music.example", "base_url": "http://192.168.1.5:8095"}
+    with patch.multiple(
         WebserverController,
-        "external_url",
-        new_callable=PropertyMock,
-        return_value="https://music.example",
+        **{name: PropertyMock(return_value=url) for name, url in urls.items()},
     ):
         started = await auth_manager.get_authorization_url(
-            INSTANCE_ID, origin="http://127.0.0.1:8095"
+            INSTANCE_ID, "http://127.0.0.1:8095/#/home"
         )
 
     assert started is not None

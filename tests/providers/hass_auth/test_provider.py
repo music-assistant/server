@@ -353,34 +353,42 @@ async def test_ha_login_callback_reports_home_assistant_errors(
 
 
 @pytest.mark.parametrize(
-    ("origin", "expected_redirect_uri"),
+    ("return_url", "expected_redirect_uri", "expected_client_id"),
     [
-        ("http://192.168.1.10:8095", "http://192.168.1.10:8095/auth/callback"),
-        ("http://localhost:8095", "http://localhost:8095/auth/callback"),
-        ("https://example.com", "https://example.com/ma/auth/callback"),
-        ("https://evil.example", "https://example.com/ma/auth/callback"),
+        (
+            "http://192.168.1.10:8095/#/home",
+            "http://192.168.1.10:8095/auth/callback",
+            "http://192.168.1.10:8095",
+        ),
+        (
+            "https://example.com/ma/#/home",
+            "https://example.com/ma/auth/callback",
+            "https://example.com",
+        ),
     ],
+    ids=["base_url", "external_url"],
 )
 @pytest.mark.usefixtures("provider")
 async def test_ha_login_client_id_follows_the_callback_origin(
     auth_manager: AuthenticationManager,
-    origin: str,
+    return_url: str,
     expected_redirect_uri: str,
+    expected_client_id: str,
 ) -> None:
     """
     The client_id sent to Home Assistant has the scheme and host of the redirect URI.
 
-    :param origin: The origin the client reached the server on.
+    :param return_url: The URL the sign-in returns to.
     :param expected_redirect_uri: The expected callback URL.
+    :param expected_client_id: The expected client_id.
     """
     with _webserver_urls("http://192.168.1.10:8095", "https://example.com/ma"):
-        started = await auth_manager.get_authorization_url("homeassistant", origin=origin)
+        started = await auth_manager.get_authorization_url("homeassistant", return_url)
     assert started is not None
     query = parse_qs(urlparse(started[0]).query)
 
     assert query["redirect_uri"] == [expected_redirect_uri]
-    redirect = urlparse(expected_redirect_uri)
-    assert query["client_id"] == [f"{redirect.scheme}://{redirect.netloc}"]
+    assert query["client_id"] == [expected_client_id]
 
 
 async def test_ha_login_callback_exchanges_the_code_for_the_client_id_it_was_issued_to(

@@ -33,6 +33,8 @@ from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
 from .process import communicate
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.mass import MusicAssistant
@@ -260,7 +262,9 @@ def wave_header_size(audio_format: AudioFormat) -> int:
     return WAVE_HEADER_SIZE
 
 
-def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | None = None) -> bytes:
+def create_streaming_wave_header(
+    audio_format: AudioFormat, data_size: int | None = None, *, zero_wav_data_size: bool = False
+) -> bytes:
     """
     Generate the wave header of a stream.
 
@@ -269,6 +273,7 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
 
     :param audio_format: The PCM format the audio behind the header is in.
     :param data_size: Size of that audio in bytes, or None when it is not known up front.
+    :param zero_wav_data_size: Declare an unknown data size as zero instead of 0xFFFFFFFF.
     """
     channels = audio_format.channels
     sample_rate = audio_format.sample_rate
@@ -276,9 +281,11 @@ def create_streaming_wave_header(audio_format: AudioFormat, data_size: int | Non
     byte_rate = sample_rate * channels * (bits_per_sample // 8)
     block_align = channels * (bits_per_sample // 8)
     header_size = wave_header_size(audio_format)
-    # RIFF size & data size both set to 0xFFFFFFFF so clients honoring the WAV
-    # length fields don't cut the stream off.
+    # Default both sizes to 0xFFFFFFFF for streams of unknown length.
+    # Some players require a zero data size to avoid stopping at 2 GiB.
     riff_size = data_chunk_size = 0xFFFFFFFF
+    if data_size is None and zero_wav_data_size:
+        data_chunk_size = 0
     if data_size is not None:
         # a size these fields can not hold leaves them as they are
         riff_size = min(header_size - 8 + data_size, riff_size)
@@ -530,6 +537,7 @@ async def audio_source_silence_keepalive(
     pcm_format: AudioFormat,
     silence_chunk_ms: int = 100,
     idle_threshold_s: float = 0.3,
+    on_silence: Callable[[int, int], None] | None = None,
 ) -> AsyncGenerator[bytes]:
     """
     Wrap a live AudioSource PCM stream and emit silence during idle gaps.
@@ -552,6 +560,8 @@ async def audio_source_silence_keepalive(
     :param idle_threshold_s: Seconds without input before silence is inserted.
         The default rides out short event loop stalls without injecting
         silence into a live source.
+    :param on_silence: Called before each silence chunk is emitted, with the number of
+        frames of the inner stream relayed so far and the number of silent frames.
     """
     frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
     bytes_per_second = (
@@ -573,6 +583,10 @@ async def audio_source_silence_keepalive(
     chunk_s = silence_bytes / bytes_per_second
     loop = asyncio.get_running_loop()
     producer_task = asyncio.create_task(_relay_to_queue(inner, queue))
+    relayed_bytes = 0
+    if on_silence is not None:
+        # a provider's bookkeeping must not end the stream for every player
+        on_silence = _log_errors_once(on_silence, "Error handling inserted silence")
     try:
         last_audio = loop.time()
         silence_sent_s = 0.0
@@ -590,6 +604,8 @@ async def audio_source_silence_keepalive(
                 except TimeoutError:
                     # after a loop stall the producer may have queued audio during the timeout
                     if queue.empty():
+                        if on_silence is not None:
+                            on_silence(relayed_bytes // frame_size, silence_bytes // frame_size)
                         yield silence_chunk
                         silence_sent_s += chunk_s
                     continue
@@ -599,6 +615,7 @@ async def audio_source_silence_keepalive(
                 break
             if isinstance(item, Exception):
                 raise item
+            relayed_bytes += len(item)
             yield item
     finally:
         producer_task.cancel()
@@ -1157,3 +1174,21 @@ def _match_float(pattern: re.Pattern[str], text: str) -> float | None:
         return float(match.group(1))
     except ValueError:
         return None
+
+
+def _log_errors_once(
+    callback: Callable[[int, int], None], message: str
+) -> Callable[[int, int], None]:
+    """Wrap a callback that runs repeatedly so its errors are logged once, not raised."""
+    failed = False
+
+    def _call(*args: int) -> None:
+        nonlocal failed
+        try:
+            callback(*args)
+        except Exception:
+            if not failed:
+                LOGGER.warning(message, exc_info=True)
+            failed = True
+
+    return _call

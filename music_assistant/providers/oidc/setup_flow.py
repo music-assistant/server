@@ -9,11 +9,11 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 from music_assistant_models.errors import AuthenticationFailed, RateLimited
 
-from music_assistant.constants import APP_MA_HOST, CONF_VERIFY_SSL, MASS_LOGGER_NAME
+from music_assistant.constants import CONF_VERIFY_SSL, MASS_LOGGER_NAME
 from music_assistant.controllers.webserver.helpers.login_flow import (
     PENDING_LOGIN_TTL,
+    AuthTransport,
     LoginFlowError,
-    get_callback_bases,
 )
 from music_assistant.helpers.oidc import (
     OIDCClient,
@@ -110,8 +110,9 @@ async def _ask_preset(session: SetupSession) -> str:
             errors=errors,
         )
         slug = str(submitted[CONF_PRESET])
-        external_url = session.mass.webserver.external_url or ""
-        if not PRESETS[slug].requires_https_callback or external_url.startswith("https://"):
+        if session.mass.webserver.get_auth_callback_base(
+            AuthTransport.DIRECT, https_only=PRESETS[slug].requires_https_callback
+        ):
             return slug
         errors = {CONF_PRESET: "external_url_required"}
 
@@ -203,15 +204,23 @@ async def _ask_client(
             step_id="client",
             errors=errors,
             translation_params=["\n".join(f"- `{uri}`" for uri in redirect_uris)],
-            copy_text="\n".join(redirect_uris),
+            # one text to copy can not hold several addresses
+            copy_text=redirect_uris[0] if len(redirect_uris) == 1 else None,
         )
         client_id = str(submitted[CONF_CLIENT_ID]).strip()
+        if not client_id:
+            errors = {CONF_CLIENT_ID: "required"}
+            continue
         client_secret = str(submitted.get(CONF_CLIENT_SECRET) or "").strip()
         if not client_secret:
             client_secret = _get_stored_secret(session, metadata["issuer"], client_id)
         auth_method = select_client_auth_method(metadata, has_secret=bool(client_secret))
         if auth_method is None:
             errors = {"base": "client_auth_unsupported"}
+            continue
+        # another setup may have finished while this form was open
+        if await _is_issuer_in_use(session, metadata["issuer"]):
+            errors = {"base": "issuer_already_configured"}
             continue
         setup_data[CONF_CLIENT_ID] = client_id
         setup_data[CONF_CLIENT_SECRET] = client_secret
@@ -450,14 +459,17 @@ def _get_redirect_uris(mass: MusicAssistant, preset: Preset, issuer: str) -> lis
     :param preset: The defaults of the identity provider.
     :param issuer: The issuer of the identity provider.
     """
-    bases = get_callback_bases(
-        mass.webserver.external_url,
-        mass.webserver.base_url,
-        https_only=preset.requires_https_callback,
+    https_only = preset.requires_https_callback
+    get_base = mass.webserver.get_auth_callback_base
+    # a direct sign-in returns to the base URL or, like one over Remote Access, the External URL
+    bases = dict.fromkeys(
+        get_base(transport, https_only=https_only)
+        for transport in (AuthTransport.DIRECT, AuthTransport.REMOTE)
     )
-    redirect_uris = [f"{base}/auth/callback" for base in bases]
+    redirect_uris = [f"{base}/auth/callback" for base in bases if base]
     if is_public_url(issuer):
-        redirect_uris.append(f"{APP_MA_HOST}/auth/callback/")
+        app_base = get_base(AuthTransport.REMOTE, redirect_target="app", https_only=https_only)
+        redirect_uris.append(f"{app_base}/auth/callback/")
     return redirect_uris
 
 

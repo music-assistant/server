@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -743,15 +742,12 @@ async def test_a_ha_login_that_can_not_start_answers_with_the_reason(
     """Starting a HA login over HTTP that the provider refuses answers with the reason."""
     webserver = auth_manager.mass.webserver
     request = make_mocked_request("GET", "/auth/authorize?provider_id=homeassistant")
-    error = LoginFlowError("idp_unreachable", "Home Assistant is not reachable")
+    error = LoginFlowError("authentication_failed", "Home Assistant is not reachable")
     with patch.object(auth_manager, "get_authorization_url", AsyncMock(side_effect=error)):
         response = await webserver._handle_auth_authorize(request)
 
-    assert response.status == 503
-    assert json.loads(response.text or "") == {
-        "error": "Home Assistant is not reachable",
-        "translation_key": "idp_unreachable",
-    }
+    assert response.status == 400
+    assert response.text == "Home Assistant is not reachable"
 
 
 async def _link_by_username(

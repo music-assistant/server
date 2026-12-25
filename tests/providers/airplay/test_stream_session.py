@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from typing import Any, cast
@@ -4340,7 +4341,8 @@ class _LoopClock:
 def _frozen_loop_clock() -> Iterator[_LoopClock]:
     """Run the event loop on a clock that only moves when the test moves it."""
     loop = asyncio.get_running_loop()
-    clock = _LoopClock(loop.time())
+    # from a whole second the grace steps add up without a rounding error
+    clock = _LoopClock(math.ceil(loop.time()))
     with patch.object(loop, "time", clock.time):
         yield clock
 

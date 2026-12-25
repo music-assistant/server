@@ -11,6 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakKeyDictionary
 
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
@@ -48,6 +49,7 @@ from music_assistant.helpers.config_entries import (
     create_publish_name_template_entry,
     resolve_publish_name,
 )
+from music_assistant.helpers.live_timing import LiveTiming
 from music_assistant.helpers.named_pipe import AsyncNamedPipeWriter
 from music_assistant.helpers.player import (
     PlayerAvailabilityTracker,
@@ -63,6 +65,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models.media_capabilities import SourceControlValue
 from music_assistant.models.plugin import PluginProvider
+from music_assistant.providers.airplay_receiver.block_audio import BlockAudioReader, PcmFormat
 from music_assistant.providers.airplay_receiver.helpers import (
     get_shairport_sync_binary,
     get_shairport_sync_capabilities,
@@ -70,7 +73,7 @@ from music_assistant.providers.airplay_receiver.helpers import (
 from music_assistant.providers.airplay_receiver.metadata import MdnsService, MetadataReader
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import AsyncGenerator, Callable, Iterable
 
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.event import MassEvent
@@ -84,15 +87,22 @@ SUPPORTED_FEATURES = {ProviderFeature.AUDIO_SOURCE}
 
 CONF_AIRPLAY2 = "airplay2"
 CONF_LIP_SYNC_CORRECTION = "lip_sync_correction_{player_id}"
-# An iPhone sends its audio 2 s before it is due and shairport-sync hands it over 1 s before
-# that moment. Any more than this on top leaves no time to ask again for a packet that got
-# lost on the way, so every lost packet would be heard as a gap.
-MAX_LIP_SYNC_CORRECTION_MS = 700
+# An iPhone sends its audio 2 s before it is due. Of that, 0.3 s is kept to ask again for a
+# packet that got lost on the way, or every lost packet would be heard as a gap.
+MAX_AUDIO_LEAD_MS = 1700
+# how long before it is due shairport-sync hands its audio over, for MA and the players to
+# play it on time
+AUDIO_LEAD_MS = 1500
+# the same for a player that plays the audio as it arrives, whatever the lip sync correction
+AS_IT_ARRIVES_LEAD_MS = 1000
+MAX_LIP_SYNC_CORRECTION_MS = MAX_AUDIO_LEAD_MS - AS_IT_ARRIVES_LEAD_MS
 
-# seconds the silence nudge waits for the audio pipe's consumer to reattach
-AUDIO_PIPE_READER_TIMEOUT = 1.0
 # milliseconds to wait for a device on the network that already uses a name
 MDNS_NAME_LOOKUP_TIMEOUT = 1000
+# what classic AirPlay and AirPlay 2 realtime audio always are
+DEFAULT_PCM_FORMAT = PcmFormat(sample_rate=44100, channels=2, bit_depth=16)
+# seconds a start waits for the first audio, which tells the format the client sends
+AUDIO_FORMAT_TIMEOUT = 2.0
 
 # seconds a flush of the AirPlay client must last to count as a pause (a seek resumes at once)
 FLUSH_PAUSE_DELAY = 2.0
@@ -165,6 +175,13 @@ class _ReceiverDaemon:
     runner_task: asyncio.Task[None] | None = None
     started: asyncio.Event = field(default_factory=asyncio.Event)
     metadata_reader: MetadataReader | None = None
+    audio_reader: BlockAudioReader | None = None
+    # codec of the audio the client sends, for display
+    source_codec: ContentType = ContentType.ALAC
+    # whether the player that streams the audio plays it at its play times
+    follows_play_times: bool = False
+    # the stream reading the audio and the play times of what it read
+    audio_stream: tuple[StreamDetails, LiveTiming] | None = None
     runner_error_count: int = 0
     stop_called: bool = False
     # Currently active player (the one currently playing or selected)
@@ -230,6 +247,10 @@ class AirPlayReceiverProvider(PluginProvider):
         super().__init__(mass, manifest, config, SUPPORTED_FEATURES)
         self._shairport_bin: str | None = None
         self._daemons: dict[str, _ReceiverDaemon] = {}
+        # each stream's own timing: successive streams of a receiver share their stream details
+        self._stream_timings: WeakKeyDictionary[AsyncGenerator[bytes], LiveTiming] = (
+            WeakKeyDictionary()
+        )
         # players whose daemon gave up permanently; skipped by reconcile until the
         # player comes back or the provider reloads
         self._failed_player_ids: set[str] = set()
@@ -246,26 +267,6 @@ class AirPlayReceiverProvider(PluginProvider):
         # stable across restarts: the AirPlay provider uses them to recognize (and
         # ignore) our own shairport-sync advertisements in discovery.
         self._ports = airplay_receiver_ports(self.instance_id, self._assigned_player_ids)
-        # _audio_format describes the original AirPlay source (ALAC at 44.1/16,
-        # the protocol-native format AirPlay senders use) and is what we
-        # advertise to clients for source-format display.
-        self._audio_format = AudioFormat(
-            content_type=ContentType.ALAC,
-            codec_type=ContentType.ALAC,
-            sample_rate=44100,
-            bit_depth=16,
-            channels=2,
-        )
-        # _decoded_audio_format is what shairport-sync actually pipes into MA
-        # after decoding the ALAC stream; the streams controller hands this to
-        # ffmpeg as the input format so it can read the FIFO correctly.
-        self._decoded_audio_format = AudioFormat(
-            content_type=ContentType.PCM_S16LE,
-            codec_type=ContentType.PCM_S16LE,
-            sample_rate=44100,
-            bit_depth=16,
-            channels=2,
-        )
 
     @property
     def airplay_ports(self) -> set[int]:
@@ -372,16 +373,50 @@ class AirPlayReceiverProvider(PluginProvider):
                 "AirPlay receiver has no active client — start playback from your "
                 "AirPlay-capable device first"
             )
+        pcm_format = await self._get_pcm_format(daemon)
+        # the client's codec is known no earlier than its first audio
+        source_format, decoded_format = _create_audio_formats(daemon.source_codec, pcm_format)
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
-            audio_format=self._audio_format,
-            decoded_audio_format=self._decoded_audio_format,
+            audio_format=source_format,
+            decoded_audio_format=decoded_format,
             media_type=MediaType.AUDIO_SOURCE,
-            stream_type=StreamType.NAMED_PIPE,
-            path=daemon.audio_pipe.path,
+            stream_type=StreamType.CUSTOM,
             stream_metadata=daemon.stream_metadata,
+            # the sender paces its audio already; pacing it again holds back the refill
+            # after every pause until it is too late to play
+            extra_input_args=["-readrate", "0"],
         )
+
+    def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """Return the PCM audio the receiver gets from its AirPlay client."""
+        assert streamdetails.decoded_audio_format is not None  # for type checking
+        timing = LiveTiming(streamdetails.decoded_audio_format.sample_rate)
+        stream = self._iter_audio(streamdetails, timing)
+        self._stream_timings[stream] = timing
+        return stream
+
+    def get_audio_source_timing(self, streamdetails: StreamDetails) -> LiveTiming | None:
+        """Return the play times of the receiver stream opened with these exact stream details."""
+        daemon = self._daemons.get(streamdetails.item_id)
+        if daemon is None or daemon.audio_stream is None:
+            return None
+        stream, timing = daemon.audio_stream
+        return timing if stream is streamdetails else None
+
+    def on_audio_source_silence(
+        self,
+        streamdetails: StreamDetails,
+        stream: AsyncGenerator[bytes],
+        position: int,
+        frames: int,
+    ) -> None:
+        """Account for silence the server inserts while the AirPlay client sends nothing."""
+        if (timing := self._stream_timings.get(stream)) is not None:
+            timing.add_silence(position, frames)
 
     async def on_source_control(
         self,
@@ -447,6 +482,10 @@ class AirPlayReceiverProvider(PluginProvider):
         # tell whether it is the live teardown or a stale callback from a
         # superseded same-queue request.
         daemon.active_session_id = stream_session_id
+        protocol = self.mass.players.get_output_protocol(player_id)
+        daemon.follows_play_times = protocol is not None and protocol.follows_source_play_times
+        # the stream details of a source that plays on are from before its pause
+        self._update_shown_codec(daemon)
 
         # Update the active player
         daemon.active_player_id = active_player_id
@@ -669,7 +708,7 @@ class AirPlayReceiverProvider(PluginProvider):
                     item_id=player_id,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
-                    audio_format=self._audio_format,
+                    audio_format=_create_audio_formats(ContentType.ALAC, DEFAULT_PCM_FORMAT)[0],
                 )
             },
             can_play_pause=False,
@@ -746,8 +785,11 @@ class AirPlayReceiverProvider(PluginProvider):
                 await daemon.runner_task
             daemon.runner_task = None
 
-        # the runner withdraws the service when its process exits, but a stop that lands
-        # while the runner already closes the process cuts that teardown short
+        # the runner does this when its process exits, but a stop that lands while the
+        # runner already closes the process cuts that teardown short
+        if daemon.audio_reader:
+            await daemon.audio_reader.stop()
+            daemon.audio_reader = None
         await self._unpublish_mdns_service(daemon)
 
         # Reset the shairport process reference
@@ -810,6 +852,11 @@ class AirPlayReceiverProvider(PluginProvider):
                 daemon.metadata_pipe.path, self.logger, partial(self._on_metadata_update, daemon)
             )
             await daemon.metadata_reader.start()
+            # drained from the start, so shairport-sync never blocks on the audio pipe
+            daemon.audio_reader = BlockAudioReader(
+                daemon.audio_pipe.path, self.logger, partial(self._on_format_change, daemon)
+            )
+            await daemon.audio_reader.start()
 
             await shairport.start()
 
@@ -838,6 +885,9 @@ class AirPlayReceiverProvider(PluginProvider):
             # Stop metadata reader
             if daemon.metadata_reader:
                 await daemon.metadata_reader.stop()
+            if daemon.audio_reader:
+                await daemon.audio_reader.stop()
+                daemon.audio_reader = None
 
             # nothing answers on the advertised port any more
             await self._unpublish_mdns_service(daemon)
@@ -942,6 +992,9 @@ class AirPlayReceiverProvider(PluginProvider):
         config_content = config_content.replace(
             "{LATENCY_OFFSET}", f"{-daemon.lip_sync_correction_ms / 1000:.3f}"
         )
+        # shairport-sync ignores an offset that doesn't fit next to the lead
+        audio_lead_ms = min(AUDIO_LEAD_MS, MAX_AUDIO_LEAD_MS - daemon.lip_sync_correction_ms)
+        config_content = config_content.replace("{AUDIO_LEAD}", f"{audio_lead_ms / 1000:.3f}")
         config_content = config_content.replace(
             "{SERVICE_LINES}", await self._get_service_lines(daemon)
         )
@@ -1066,27 +1119,6 @@ class AirPlayReceiverProvider(PluginProvider):
                     # e.g. zeroconf already closed at shutdown
                     self.logger.debug("Unable to withdraw mDNS service %s: %s", info.name, err)
 
-    async def _write_silence_to_unblock_stream(self, daemon: _ReceiverDaemon) -> None:
-        """
-        Write silence to a receiver's audio pipe to unblock ffmpeg.
-
-        When shairport-sync stops writing but ffmpeg is still reading,
-        writing silence will cause ffmpeg to output a chunk, which lets the
-        outer consumer make forward progress so the queue's cmd_stop can
-        close the stream cleanly.
-
-        We write enough silence (1 second) to ensure ffmpeg outputs at least one chunk.
-        """
-        self.logger.debug("Writing silence to audio pipe to unblock stream")
-        fmt = self._decoded_audio_format
-        silence = b"\x00" * (fmt.sample_rate * fmt.channels * fmt.bit_depth // 8)
-        # the consumer reopens the pipe shortly after shairport-sync drops it, so the
-        # nudge waits for it to come back instead of landing in that gap
-        if not await daemon.audio_pipe.wait_for_reader(AUDIO_PIPE_READER_TIMEOUT):
-            self.logger.debug("No reader on the audio pipe, skipping the silence write")
-            return
-        await daemon.audio_pipe.write(silence)
-
     def _clear_active_player(self, daemon: _ReceiverDaemon) -> None:
         """
         Clear a receiver's active player.
@@ -1141,6 +1173,11 @@ class AirPlayReceiverProvider(PluginProvider):
             self._handle_play_state_change(daemon, metadata["play_state"])
             return
 
+        if "source_codec" in metadata:
+            daemon.source_codec = ContentType.try_parse(metadata["source_codec"])
+            self._update_shown_codec(daemon)
+            return
+
         # Handle metadata start (new track starting)
         if "metadata_start" in metadata:
             return
@@ -1162,6 +1199,13 @@ class AirPlayReceiverProvider(PluginProvider):
                 daemon.player_id,
                 self.instance_id,
                 daemon.stream_metadata,
+            )
+
+    def _update_shown_codec(self, daemon: _ReceiverDaemon) -> None:
+        """Show the codec a receiver's client sends on the player that plays it, if any."""
+        if daemon.in_use_by_player:
+            self.mass.players.audio_sources.update_codec(
+                daemon.in_use_by_player, daemon.player_id, self.instance_id, daemon.source_codec
             )
 
     def _handle_play_state_change(self, daemon: _ReceiverDaemon, play_state: str) -> None:
@@ -1226,9 +1270,6 @@ class AirPlayReceiverProvider(PluginProvider):
             self._clear_active_player(daemon)
             self._stop_waiting(daemon)
             self._set_client_active(daemon, False)
-            # Write silence to the pipe so ffmpeg can produce a chunk and notice the
-            # stream has stopped; the stop command below closes the generator path.
-            self.mass.create_task(self._write_silence_to_unblock_stream(daemon))
             # Track the stop so a new session cannot overtake it.
             if current_player_id:
                 daemon.pending_stop_task = self.mass.create_task(
@@ -1247,10 +1288,8 @@ class AirPlayReceiverProvider(PluginProvider):
         if daemon.in_use_by_player != player_id:
             return
         daemon.paused_player_id = player_id
-        # shairport-sync writes nothing while paused, so the stream of the player would wait
-        # for audio until it stalls, and a speaker (Sonos) waiting on it is slow to take the
-        # stop that silences it
-        self.mass.create_task(self._write_silence_to_unblock_stream(daemon))
+        # shairport-sync writes nothing while paused; the server's silence keepalive keeps
+        # the player's stream flowing, so a speaker (Sonos) still takes the stop promptly
         try:
             await self.mass.players.pause_audio_source(
                 player_id, daemon.player_id, self.instance_id
@@ -1297,6 +1336,50 @@ class AirPlayReceiverProvider(PluginProvider):
                     target_player_id,
                 )
                 self._wait_for_player(daemon, target_player_id)
+
+    def _on_format_change(self, daemon: _ReceiverDaemon, pcm_format: PcmFormat) -> None:
+        """
+        Restart a receiver's playback, as its stream can't carry the format of the audio.
+
+        :param daemon: The receiver whose AirPlay client switched to another format.
+        :param pcm_format: The format the audio arrives in now.
+        """
+        player_id = daemon.in_use_by_player
+        if daemon.stop_called or daemon.audio_stream is None or not player_id:
+            return
+        self.logger.info(
+            "AirPlay audio changed to %s Hz %s-bit, restarting playback on player %s",
+            pcm_format.sample_rate,
+            pcm_format.bit_depth,
+            player_id,
+        )
+        # a source that starts again on its player keeps its stream details
+        streamdetails = daemon.audio_stream[0]
+        streamdetails.audio_format, streamdetails.decoded_audio_format = _create_audio_formats(
+            daemon.source_codec, pcm_format
+        )
+        daemon.pending_start_task = self.mass.create_task(
+            self._restart_playback(daemon, player_id, daemon.pending_start_task)
+        )
+
+    async def _restart_playback(
+        self,
+        daemon: _ReceiverDaemon,
+        player_id: str,
+        previous_start: asyncio.Task[None] | None,
+    ) -> None:
+        """
+        Start a receiver's playback again on the player that plays it.
+
+        :param daemon: The receiver to restart the playback of.
+        :param player_id: The player that plays the receiver's source.
+        :param previous_start: The start that may still be in flight.
+        """
+        if previous_start is not None:
+            with suppress(Exception):
+                await previous_start
+        if daemon.in_use_by_player == player_id:
+            await self._start_playback(daemon, player_id)
 
     def _wait_for_player(self, daemon: _ReceiverDaemon, player_id: str) -> None:
         """
@@ -1495,3 +1578,52 @@ class AirPlayReceiverProvider(PluginProvider):
         if bind_ip := await self.mass.streams.get_source_ip():
             lines.append(f'address = "{bind_ip}";')
         return "".join(f"\t{line}\n" for line in lines)
+
+    async def _get_pcm_format(self, daemon: _ReceiverDaemon) -> PcmFormat:
+        """Return the format a receiver's audio arrives in, or the usual one if none arrives."""
+        if daemon.audio_reader is not None:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(AUDIO_FORMAT_TIMEOUT):
+                    return await daemon.audio_reader.wait_for_format()
+        return DEFAULT_PCM_FORMAT
+
+    async def _iter_audio(
+        self, streamdetails: StreamDetails, timing: LiveTiming
+    ) -> AsyncGenerator[bytes]:
+        """Yield a receiver's audio, recording the play time of each frame in ``timing``."""
+        daemon = self._daemons.get(streamdetails.item_id)
+        if daemon is None or daemon.audio_reader is None:
+            raise AudioError(f"AirPlay receiver {streamdetails.item_id} is not running")
+        arriving = streamdetails.decoded_audio_format
+        assert arriving is not None  # for type checking
+        pcm_format = PcmFormat(arriving.sample_rate, arriving.channels, arriving.bit_depth)
+        daemon.audio_stream = (streamdetails, timing)
+        max_lead_ms = None if daemon.follows_play_times else AS_IT_ARRIVES_LEAD_MS
+        try:
+            async for chunk in daemon.audio_reader.iter_audio(timing, pcm_format, max_lead_ms):
+                yield chunk
+        finally:
+            if daemon.audio_stream and daemon.audio_stream[1] is timing:
+                daemon.audio_stream = None
+
+
+def _create_audio_formats(
+    source_codec: ContentType, pcm_format: PcmFormat
+) -> tuple[AudioFormat, AudioFormat]:
+    """
+    Return the format of the audio a client sends, and of the PCM shairport-sync decodes it to.
+
+    :param source_codec: The codec the client sends.
+    :param pcm_format: The PCM shairport-sync decodes it to.
+    """
+    source_format, decoded_format = (
+        AudioFormat(
+            content_type=content_type,
+            codec_type=content_type,
+            sample_rate=pcm_format.sample_rate,
+            bit_depth=pcm_format.bit_depth,
+            channels=pcm_format.channels,
+        )
+        for content_type in (source_codec, ContentType.from_bit_depth(pcm_format.bit_depth))
+    )
+    return source_format, decoded_format

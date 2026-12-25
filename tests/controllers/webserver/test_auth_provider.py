@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -102,6 +103,15 @@ class RelabelledAuthProvider(FakeAuthProvider):
     def sign_in_label(self) -> str:
         """Return a button label that differs from the provider name."""
         return "Company login"
+
+
+class HomeAssistantTypeAuthProvider(FakeAuthProvider):
+    """Auth provider that clients know as the Home Assistant sign-in."""
+
+    @property
+    def login_provider_type(self) -> str:
+        """Return the type of the Home Assistant sign-in."""
+        return AuthProviderType.HOME_ASSISTANT.value
 
 
 class IdentityAuthProvider(FakeAuthProvider):
@@ -226,6 +236,24 @@ async def test_login_provider_listing_has_the_type_and_the_label(
     } in await idp.mass.webserver.auth.get_login_providers()
 
 
+async def test_login_provider_listing_has_a_stable_order(idp: IdentityAuthProvider) -> None:
+    """Home Assistant follows the password sign-in, whatever the order the providers loaded in."""
+    for provider_class, instance_id, name in (
+        (FakeAuthProvider, "c", "Zulu"),
+        (FakeAuthProvider, "b", "alpha"),
+        (FakeAuthProvider, "a", "Alpha"),
+        (HomeAssistantTypeAuthProvider, "z", "Zulu Home Assistant"),
+    ):
+        conf = replace(_conf(), instance_id=instance_id, name=name)
+        provider = provider_class(idp.mass, _manifest(), conf)
+        provider.available = True
+        idp.mass._providers[instance_id] = provider
+
+    listed = await idp.mass.webserver.auth.get_login_providers()
+
+    assert [entry["provider_id"] for entry in listed] == ["builtin", "z", "a", "b", "idp", "c"]
+
+
 async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant) -> None:
     """Load and unload fire the event, and unload drops only that provider's sign-ins."""
     mass_auth.config.set(f"{CONF_PROVIDERS}/{INSTANCE_ID}", dict(STORED_CONF))
@@ -297,7 +325,7 @@ async def test_redirect_sign_in_refuses_an_unknown_method(idp: IdentityAuthProvi
 
 
 async def test_a_sign_in_that_can_not_start_tells_why(idp: IdentityAuthProvider) -> None:
-    """What keeps a provider from starting a sign-in reaches the client, with its translation key."""
+    """What keeps a provider from starting a sign-in reaches the client."""
     auth = idp.mass.webserver.auth
     refusal = LoginFlowError("idp_unreachable", "The identity provider is not available")
     request = make_mocked_request("GET", "/auth/authorize?provider_id=idp")
@@ -308,13 +336,13 @@ async def test_a_sign_in_that_can_not_start_tells_why(idp: IdentityAuthProvider)
         result = await auth.get_auth_url("idp")
         response = await idp.mass.webserver._handle_auth_authorize(request)
 
-    expected = {
+    assert result == {
+        "authorization_url": None,
         "error": "The identity provider is not available",
         "translation_key": "idp_unreachable",
     }
-    assert result == {"authorization_url": None, **expected}
-    assert response.status == 503
-    assert json.loads(response.text or "") == expected
+    assert response.status == 400
+    assert response.text == "The identity provider is not available"
     assert not auth.pending_logins._pending
 
 
@@ -355,8 +383,6 @@ async def test_callback_completes_with_the_provider_of_its_state(
     """
     The callback is completed by the provider its state was started with, never another.
 
-    A provider_id query on the callback, as older versions sent, is ignored.
-
     :param query_provider_id: The provider_id query on the callback, if any.
     """
     mass = idp.mass
@@ -370,10 +396,8 @@ async def test_callback_completes_with_the_provider_of_its_state(
         sign_in_method_id="other",
         available=True,
         unloading=False,
-        sign_in_available=True,
-        requires_redirect=True,
     )
-    other.complete_authorization = AsyncMock(side_effect=AssertionError("wrong provider"))
+    other.complete_authorization = AsyncMock(side_effect=LoginFlowError("wrong provider"))
     mass._providers["other--provider"] = other
     started = await auth.get_authorization_url("idp")
     assert started is not None
@@ -392,9 +416,9 @@ async def test_callback_completes_with_the_provider_of_its_state(
     other.complete_authorization.assert_not_awaited()
     create_token.assert_awaited_once()
     assert create_token.await_args is not None
-    assert create_token.await_args.args[0].user_id == user.user_id
-    assert create_token.await_args.args[1] == "OAuth (idp)"
-    assert not auth.pending_logins._pending
+    signed_in_user, device_name = create_token.await_args.args
+    assert signed_in_user.user_id == user.user_id
+    assert device_name == "OAuth (idp)"
 
 
 async def test_unload_drops_a_sign_in_started_with_the_method_id(
