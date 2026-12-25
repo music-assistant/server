@@ -1031,9 +1031,9 @@ that stream. These helpers make that, for the provider of such a player:
   for 3.0, 3.1, 4.0, 4.1, 5.0 and 5.1, eight for 7.1, and none for a layout that plays in a
   stereo stream (a stereo pair, 2.1 and 1.1). In a stream of six channels the surround pair of
   the layout is the surround pair of 5.1.
-- `get_ffmpeg_layout_filter()` brings audio into the layout, as the first filter of a read
-  that leaves FFmpeg's own widening out. A channel of the stream that the layout has no speaker
-  for is silent to the sample. A 5.1 or 7.1 source is folded by the names of its channels in
+- `get_ffmpeg_layout_filter()` brings audio into the layout, in place of FFmpeg's own widening
+  or fold of the channel count. A channel of the stream that the layout has no speaker for is
+  silent to the sample. A 5.1 or 7.1 source is folded by the names of its channels in
   two `aresample` steps, into the speakers of the layout and back into the names of the stream,
   with `rematrix_maxval=1` as in the buffer: a channel without a speaker goes to the speakers
   next to it, and every channel is turned down so far that channels at full scale together
@@ -1061,6 +1061,34 @@ right side mirrors the left one):
 | 4.0, 4.1 | front 0.586 + centre 0.414, surround 0.586 | front 0.586 + centre 0.414, surround 0.586 + rear 0.414 |
 | 5.0, 5.1 | as it is | every channel 0.586, surround 0.586 + rear 0.414 |
 | 7.1 | as it is, its surround pair on the side pair | as it is |
+
+**A continuous stream of such a player is built in its layout.** One that held every item as
+plain 5.1 for the speakers to fold would play a stereo item too quiet, as the fold turns down
+every channel it is given: 4.65 dB into a layout of three or four main speakers. So the
+protocol that pulls the stream names the layout and its stereo upmix choice
+(`get_stream(flow_layout=)`, a `FlowLayout`), in the channel count of the stream of that
+layout, and its speakers pick their channels from a stream nothing folds again.
+`get_queue_flow_stream()` hands the layout to every read of an item it opens: the read of the
+item, the read ahead of a crossfade and the read after a mix that failed.
+
+`get_queue_item_stream()` brings the item into the layout from what its buffer holds, after
+the volume normalization of the item:
+
+- A mono or stereo item is placed by the choice the layout names, whatever the player stores
+  for itself, with the lead-in of a placement described above. So it keeps its level.
+- A wider item is folded from the channel count of its buffer, behind its volume normalization
+  as a fold by whoever plays it by itself is. A 7.1 item in a stream of six channels is folded
+  twice, as its buffer holds it as 5.1: on a layout of three main speakers its fronts and
+  centre play at 0.343 (0.414 when it plays by itself), its side pair at 0.243 and its rear
+  pair at 0.172 (0.293 each), and on one of four main speakers every channel plays 4.65 dB
+  lower (its fronts at 0.343 for 0.586). A layout of five main speakers plays it the same
+  both ways.
+- A layout with a speaker on every channel of its stream (5.1, 7.1) folds nothing: its
+  stream is that of a player with that output and that stereo upmix choice.
+
+Only the items of a continuous stream are read this way. An item of a player that plays item
+by item, a radio station and a live source are read without the layout, also when a layout is
+named for them, and whoever plays them folds them.
 
 The output plan of a speaker (`get_player_output_plan()` with `channels=`) reads a 5.1 or 7.1
 stream in this order:
@@ -1112,6 +1140,14 @@ to the other speakers rolls in below 250 Hz. No bound holds for a single note. M
 
 It does not play the same samples: the split of the placement turns the phase of the bass, for
 the front speakers alike.
+
+A continuous stream in the layout of the player does not tell which of its items are stereo,
+so no plan of such a stream names a stereo source and its subwoofer adds every main speaker
+for each item. Of a stereo item that is the bass of the front pair all the same, within
+0.2 dB below 200 Hz: the low-pass of the crossover leaves little of what a placement puts on
+the other speakers. A subwoofer with a crossover of its own gets every item of such a stream
+through the section at 200 Hz, a stereo item up to 0.2 dB lower below 120 Hz than of a stereo
+stream and nowhere louder.
 
 The bass management setting above does nothing for a speaker of such a player, which splits
 its bass by the settings of its own crossover. Every speaker next to a subwoofer reports

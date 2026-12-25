@@ -190,6 +190,21 @@ class FFMpegStreamInfo:
     channels: int | None = None
 
 
+@dataclass(frozen=True)
+class FlowLayout:
+    """
+    The layout of a multi-channel player that a continuous stream is built in.
+
+    Every item of such a stream is brought into the layout where it is read (see
+    `get_ffmpeg_layout_filter`), so whoever plays the stream does not fold it again.
+    """
+
+    # the layout the speakers of the player make together
+    layout: ChannelLayout
+    # how a mono or stereo item plays (the stereo sources setting)
+    stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
+
+
 class FFMpeg(AsyncProcess):
     """FFMpeg wrapped as AsyncProcess."""
 
@@ -836,11 +851,13 @@ def get_ffmpeg_layout_filter(
 
     It puts out the stream of that layout (see `get_layout_stream_channels`), with every
     channel the layout has no speaker for silent. A mono or stereo source is placed as
-    `get_ffmpeg_stereo_source_filter` places it, on the speakers of the layout. A wider
+    `get_ffmpeg_stereo_source_filter` places it, on the speakers of the layout: a placement
+    that is a fragment (`ComplexFilter`) has the memory described there. A wider
     source keeps the channels the layout has a speaker for and has its other channels
     folded into those, at a level that can not clip: FFmpeg turns every channel down when
     it folds one, and drops the LFE into a layout without a subwoofer. None means the audio
-    is in the layout as it is. Run it as the first filter, with ``channel_conform=False``.
+    is in the layout as it is. The filter takes the place of the widening or the fold of the
+    channel count: pass ``channel_conform=False`` with it.
 
     :param layout: The layout the speakers of the player make together.
     :param input_channels: Channel count of the audio: 1, 2, 6 (5.1) or 8 (7.1).
