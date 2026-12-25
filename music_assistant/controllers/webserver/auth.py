@@ -2007,6 +2007,8 @@ class AuthenticationManager:
             raise InsufficientPermissions(
                 "The users.manage scope is required to set an email address"
             )
+        if email and (normalized_email := _normalize_email(email)):
+            await self._ensure_valid_email(normalized_email, target_user.user_id)
 
         # Update role (requires the users.manage scope)
         if role:

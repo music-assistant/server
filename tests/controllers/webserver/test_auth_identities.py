@@ -227,6 +227,25 @@ async def test_an_email_without_an_at_sign_is_refused(
     assert await _get_email(auth_manager, admin.user_id) is None
 
 
+async def test_a_refused_email_leaves_the_rest_of_an_update_undone(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An update with an email address that is refused changes nothing else of the user."""
+    admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
+    set_current_user(admin)
+    person = await auth_manager.create_user_with_api("person", "password123")
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(
+            user_id=person.user_id, role=UserRole.ADMIN.value, email="person.example.com"
+        )
+
+    assert excinfo.value.translation_key == "email_invalid"
+    unchanged = await auth_manager.get_user(person.user_id)
+    assert unchanged is not None
+    assert unchanged.role == UserRole.USER
+
+
 async def test_a_user_can_not_set_its_own_email(auth_manager: AuthenticationManager) -> None:
     """A user without the users.manage scope can not set or change its email address."""
     user = await auth_manager.create_user(username="person", role=UserRole.USER)
