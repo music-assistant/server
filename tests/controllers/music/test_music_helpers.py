@@ -96,6 +96,15 @@ def test_artist_query_gives_bonus_to_matching_artist() -> None:
     assert by_other in result
 
 
+def test_matching_artist_ranked_before_library_item_of_another_artist() -> None:
+    """For an 'artist - title' query the asked artist counts for more than the library."""
+    library_by_other = _track("1", "Hello", provider="library", artist="Adela")
+    by_adele = _track("2", "Hello", artist="Adele")
+    library_by_adele = _track("3", "Hello", provider="library", artist="Adele")
+    result = sort_search_result("Adele - Hello", [library_by_other, by_adele, library_by_adele])
+    assert list(result) == [library_by_adele, by_adele, library_by_other]
+
+
 def test_duplicate_items_are_deduplicated() -> None:
     """Equal items appearing more than once collapse to a single entry."""
     item = _mapping("1", "Hello")

@@ -126,7 +126,6 @@ from music_assistant.controllers.music.helpers import (
     sibling_instance_mappings,
     sort_search_result,
 )
-from music_assistant.controllers.music.library_search import is_literal_match
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import (
     Listing,
@@ -279,12 +278,17 @@ _ROOT_FOLDERS: Final[dict[ProviderFeature, str]] = {
 }
 
 
-def _is_near_exact_name(name: str, search_query: str) -> bool:
-    """Return whether a name is the search query itself, give or take a few characters."""
-    # a name that only resembles the query can be another item ("Volume 2" for "Volume 1")
-    return is_literal_match(search_query, name) and compare_strings(
-        name, search_query, strict=False
-    )
+# the field of the search results for each media type the library is searched for
+_LIBRARY_SEARCH_FIELDS: Final[dict[MediaType, str]] = {
+    MediaType.ARTIST: "artists",
+    MediaType.ALBUM: "albums",
+    MediaType.GENRE: "genres",
+    MediaType.TRACK: "tracks",
+    MediaType.PLAYLIST: "playlists",
+    MediaType.RADIO: "radio",
+    MediaType.AUDIOBOOK: "audiobooks",
+    MediaType.PODCAST: "podcasts",
+}
 
 
 def _library_folder(provider: MusicProvider, sub_path: str) -> MediaType | None:
@@ -832,10 +836,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # used to deduplicate provider results and to skip provider searches for media
         # types that already have a (near) exact match in the library
         library_results = SearchResults()
+        covered_media_types: set[tuple[MediaType, str]] = set()
         results_per_provider: list[SearchResults] = []
         if include_library:
             library_results = await self.search_library(search_query, media_types, limit=limit)
             results_per_provider.append(library_results)
+            if providers is None:
+                # only apply the exact match shortcut on a regular global search;
+                # an explicit providers selection must always search those providers
+                covered_media_types = self._get_covered_media_types(library_results, search_query)
+            # names that come close to the query are added after the shortcut is decided:
+            # a guess never stands in for a provider
+            await self._add_tolerant_library_results(
+                library_results, search_query, media_types, limit
+            )
         all_results_complete = True
         if search_providers:
             # create a set of all provider item ids already in library
@@ -854,13 +868,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 for item in items
                 for prov_mapping in cast("MediaItemType", item).provider_mappings
             }
-            # only apply the exact match shortcut on a regular global search;
-            # an explicit providers selection must always search those providers
-            covered_media_types = (
-                self._get_covered_media_types(library_results, search_query)
-                if providers is None
-                else set()
-            )
             provider_searches: list[Coroutine[Any, Any, SearchResults | None]] = []
             for provider_instance in search_providers:
                 if not (prov := self.get_visible_provider(provider_instance)):
@@ -1062,6 +1069,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         search_query: str,
         media_types: list[MediaType],
         limit: int = 10,
+        tolerant: bool = False,
     ) -> SearchResults:
         """
         Perform search on the library.
@@ -1069,29 +1077,23 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param search_query: Search query
         :param media_types: A list of media_types to include.
         :param limit: number of items to return in the search (per type).
+        :param tolerant: Return the items whose name comes close to the query (a spelling
+            error, a number written differently) instead of the ones that hold it literally.
         """
-        result_fields: dict[MediaType, str] = {
-            MediaType.ARTIST: "artists",
-            MediaType.ALBUM: "albums",
-            MediaType.GENRE: "genres",
-            MediaType.TRACK: "tracks",
-            MediaType.PLAYLIST: "playlists",
-            MediaType.RADIO: "radio",
-            MediaType.AUDIOBOOK: "audiobooks",
-            MediaType.PODCAST: "podcasts",
-        }
         result = SearchResults()
         # search all media types in parallel, each is an independent db query
-        searchable_media_types = [x for x in media_types if x in result_fields]
+        searchable_media_types = [x for x in media_types if x in _LIBRARY_SEARCH_FIELDS]
         search_results = await asyncio.gather(
             *[
-                self.get_controller(media_type).search(search_query, "library", limit=limit)
-                for media_type in searchable_media_types
+                controller.search_library_tolerant(search_query, limit)
+                if tolerant
+                else controller.search(search_query, "library", limit=limit)
+                for controller in map(self.get_controller, searchable_media_types)
             ]
         )
         for media_type, items in zip(searchable_media_types, search_results, strict=True):
             if items:
-                setattr(result, result_fields[media_type], items)
+                setattr(result, _LIBRARY_SEARCH_FIELDS[media_type], items)
         return result
 
     @api_command("music/browse", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
@@ -3813,13 +3815,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             library_results.podcasts,
         ):
             for item in items:
-                if _is_near_exact_name(item.name, search_query):
+                if compare_strings(item.name, search_query, strict=False):
                     pass
-                elif artist_part and _is_near_exact_name(item.name, title_part):
+                elif artist_part and compare_strings(item.name, title_part, strict=False):
                     # the item name matches the title part only,
                     # so the artist part must match one of the item artists
                     if not any(
-                        _is_near_exact_name(artist.name, artist_part)
+                        compare_strings(artist.name, artist_part, strict=False)
                         for artist in getattr(item, "artists", [])
                     ):
                         continue
@@ -3831,6 +3833,37 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_domain))
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
+
+    async def _add_tolerant_library_results(
+        self,
+        library_results: SearchResults,
+        search_query: str,
+        media_types: list[MediaType],
+        limit: int,
+    ) -> None:
+        """
+        Add the library items whose name comes close to the search query.
+
+        Only the media types without a result so far are searched.
+
+        :param library_results: The results of the literal library search, completed in place.
+        :param search_query: Search query.
+        :param media_types: The media types of the search.
+        :param limit: Number of items to add (per type).
+        """
+        missed_media_types = [
+            media_type
+            for media_type, field in _LIBRARY_SEARCH_FIELDS.items()
+            if media_type in media_types and not getattr(library_results, field)
+        ]
+        if not missed_media_types:
+            return
+        tolerant_results = await self.search_library(
+            search_query, missed_media_types, limit=limit, tolerant=True
+        )
+        for media_type in missed_media_types:
+            field = _LIBRARY_SEARCH_FIELDS[media_type]
+            setattr(library_results, field, getattr(tolerant_results, field))
 
     async def _import_album_tracks_if_enabled(self, album: Album) -> None:
         """Import all album tracks for providers that have this enabled and wait until done."""

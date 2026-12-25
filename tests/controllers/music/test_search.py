@@ -808,17 +808,48 @@ async def test_search_exact_library_match_skips_provider_media_types() -> None:
     assert prov.search.await_args.args[1] == [MediaType.TRACK]
 
 
-async def test_search_similar_library_name_still_searches_provider() -> None:
-    """A library item whose name only resembles the query does not stand in for the provider."""
+async def test_search_approximate_library_match_still_searches_provider() -> None:
+    """A library item whose name only comes close to the query does not stand in for a provider."""
     prov = _make_search_provider("prov_a")
     controller = _make_controller([prov])
+    # close enough to the query to count as a (near) exact match
+    approximate = SearchResults(artists=[_make_library_artist("Hoodie Allen", "prov_a")])
     controller.search_library = AsyncMock(  # type: ignore[method-assign]
-        return_value=SearchResults(artists=[_make_library_artist("Hoodie Allen", "prov_a")])
+        side_effect=lambda *_args, tolerant=False, **_kwargs: (
+            approximate if tolerant else SearchResults()
+        )
     )
 
-    await controller.search("hoodie ellen", media_types=[MediaType.ARTIST], limit=5)
+    result = await controller.search("hoodie ellen", media_types=[MediaType.ARTIST], limit=5)
 
+    assert [artist.item_id for artist in result.artists] == ["lib1"]
     prov.search.assert_awaited_once()
+
+
+async def test_search_approximate_library_matches_only_for_missed_media_types() -> None:
+    """Only a media type without a literal library match gets the approximate ones."""
+    controller = _make_controller([])
+    approximate = SearchResults(
+        artists=[_make_library_artist("Nirvana Tribute", "prov_a")],
+        tracks=[_make_track("lib2", "library", "Nirvanna")],
+    )
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda *_args, tolerant=False, **_kwargs: (
+            approximate
+            if tolerant
+            else SearchResults(artists=[_make_library_artist("Nirvana", "prov_a")])
+        )
+    )
+
+    result = await controller.search(
+        "Nirvana", media_types=[MediaType.ARTIST, MediaType.TRACK], limit=5
+    )
+
+    assert [artist.name for artist in result.artists] == ["Nirvana"]
+    assert [track.item_id for track in result.tracks] == ["lib2"]
+    tolerant_search = controller.search_library.await_args_list[1]
+    assert tolerant_search.args[1] == [MediaType.TRACK]
+    assert tolerant_search.kwargs["tolerant"] is True
 
 
 async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> None:

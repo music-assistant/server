@@ -227,12 +227,13 @@ def sort_search_result[SortItemT: MediaItemType | ItemMapping](
         if create_safe_string(item.name) not in (safe_title_str, safe_title_alt):
             # literal name match is mandatory to get a score at all
             continue
-        # bonus point if artist provided and exact match
+        # bonus if artist provided and exact match; it outweighs the library bonus,
+        # the asked artist's track goes before a library track of another artist
         if safe_artist_str:
             artist: Artist | ItemMapping
             for artist in getattr(item, "artists", []):
                 if create_safe_string(artist.name) == safe_artist_str:
-                    score += 1
+                    score += 2
         # bonus point for library items
         if item.provider == "library":
             score += 1

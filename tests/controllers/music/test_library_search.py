@@ -44,7 +44,7 @@ SEARCH_USER = User(user_id="search-user", username="search-user", role=UserRole.
     [
         # number words to digits, in the groupings people speak
         ("twenty one pilots", ["21 pilots"]),
-        ("Twenty-One Pilots", ["21 pilots"]),
+        ("Twenty-One Pilots", ["21 Pilots"]),
         ("blink one eighty two", ["blink 182"]),
         ("nineteen eighty four", ["1984"]),
         ("three eleven", ["311"]),
@@ -62,8 +62,11 @@ SEARCH_USER = User(user_id="search-user", username="search-user", role=UserRole.
         ("blink 182", []),
         ("1984", []),
         ("007", []),
-        # a number ends at the dash between artist and title
+        # a number ends at the dash between artist and title, a title can hold a dash too
         ("nineteen eighty four - three eleven", ["1984 - 311"]),
+        ("Rush - Part - One", ["Rush - Part - 1"]),
+        # the rest of the query stays as it is
+        ("KoЯn - twenty one gun salute", ["KoЯn - 21 gun salute"]),
         # one or two digits on their own are a part of too many names
         ("one", []),
         ("twenty one", []),
@@ -157,6 +160,12 @@ def test_rank_fuzzy_matches_best_first() -> None:
     assert rank_fuzzy_matches(["beetles"], candidates) == [4, 3, 2, 1]
 
 
+def test_no_search_terms_match_nothing() -> None:
+    """A query without a letter or digit has no terms, and so matches no name."""
+    assert fuzzy_search_terms("!!! - ...") == []
+    assert rank_fuzzy_matches([], [(1, "metallica")]) == []
+
+
 def test_trigram_match_expression() -> None:
     """The expression holds each trigram of the terms once, and needs at least one."""
     assert trigram_match_expression(["adele", "adel"]) == '"ade" OR "del" OR "ele"'
@@ -187,7 +196,7 @@ async def test_search_artists(
     """An artist is found with a spelling error or its number written the other way."""
     for name in ("Twenty One Pilots", "Twenty One Pints", "blink-182", "Hoodie Allen", "Hoodie"):
         await _add_artist(music_mass, name)
-    found = await music_mass.music.artists.search(search_query, "library")
+    found = await music_mass.music.artists.search_library_tolerant(search_query)
     assert [artist.name for artist in found] == expected
 
 
@@ -195,8 +204,8 @@ async def test_search_long_name(music_mass: MusicAssistant) -> None:
     """A long name is found by a spelling error beyond the part that is looked up."""
     for name in ("The Presidents of the United States of America", "The Presidents"):
         await _add_artist(music_mass, name)
-    found = await music_mass.music.artists.search(
-        "the presidents of the united states of amerika", "library"
+    found = await music_mass.music.artists.search_library_tolerant(
+        "the presidents of the united states of amerika"
     )
     assert [artist.name for artist in found] == ["The Presidents of the United States of America"]
 
@@ -226,7 +235,7 @@ async def test_search_albums(
     await _add_album(music_mass, "Trench", pilots)
     await _add_album(music_mass, "Blurryfaced", other)
     await _add_album(music_mass, "Best Of", other)
-    found = await music_mass.music.albums.search(search_query, "library")
+    found = await music_mass.music.albums.search_library_tolerant(search_query)
     assert [album.name for album in found] == expected
 
 
@@ -249,7 +258,7 @@ async def test_search_tracks(
     await _add_track(music_mass, "Stressed Out", pilots)
     await _add_track(music_mass, "Ride", pilots)
     await _add_track(music_mass, "Out", other)
-    found = await music_mass.music.tracks.search(search_query, "library")
+    found = await music_mass.music.tracks.search_library_tolerant(search_query)
     assert [track.name for track in found] == expected
 
 
@@ -261,9 +270,9 @@ async def test_search_artist_items_after_titles(music_mass: MusicAssistant) -> N
     await _add_track(music_mass, "Metallica", metallica)
     await _add_track(music_mass, "Metallica Tribute", cover_band)
     await _add_track(music_mass, "Another Song", cover_band)
-    found = await music_mass.music.tracks.search("metalica", "library")
+    found = await music_mass.music.tracks.search_library_tolerant("metalica")
     assert [track.name for track in found] == ["Metallica", "Metallica Tribute", "Battery"]
-    found = await music_mass.music.tracks.search("metalica", "library", limit=2)
+    found = await music_mass.music.tracks.search_library_tolerant("metalica", limit=2)
     assert [track.name for track in found] == ["Metallica", "Metallica Tribute"]
 
 
@@ -275,11 +284,23 @@ async def test_search_title_of_approximate_artist(music_mass: MusicAssistant) ->
     await _add_track(music_mass, "Master of Puppets", metallica)
     await _add_track(music_mass, "Iffy", tribute_band)
     await _add_track(music_mass, "If", metallica)
-    found = await music_mass.music.tracks.search("metalica - master of pupets", "library")
+    found = await music_mass.music.tracks.search_library_tolerant("metalica - master of pupets")
     assert [track.artists[0].name for track in found] == ["Metallica", "Metallica Tribute Band"]
     # a title too short for the trigram index
-    found = await music_mass.music.tracks.search("metalica - if", "library")
+    found = await music_mass.music.tracks.search_library_tolerant("metalica - if")
     assert [track.name for track in found] == ["If", "Iffy"]
+    # a title without a letter or digit
+    assert await music_mass.music.tracks.search_library_tolerant("metalica - !!!") == []
+
+
+async def test_search_title_of_short_artist_name(music_mass: MusicAssistant) -> None:
+    """An artist name too short for the trigram index is found when it is the query itself."""
+    u2 = await _add_artist(music_mass, "U2")
+    tribute_band = await _add_artist(music_mass, "U2 Tribute Band")
+    await _add_track(music_mass, "Vertigo", tribute_band)
+    await _add_track(music_mass, "Vertigo", u2)
+    found = await music_mass.music.tracks.search_library_tolerant("u2 - vertgo")
+    assert [track.artists[0].name for track in found] == ["U2"]
 
 
 @pytest.mark.parametrize(
@@ -311,7 +332,7 @@ async def test_search_other_media_types(
             )
         )
     for search_query in ("zydecoo 99", "zidecoo ninety nine", "zidecoo 99"):
-        found = await controller.search(search_query, "library")
+        found = await controller.search_library_tolerant(search_query)
         assert [item.name for item in found] == ["Zydecoo Ninety Nine"]
 
 
@@ -324,7 +345,7 @@ async def test_fuzzy_search_follows_the_genre_listing(music_mass: MusicAssistant
         for name in ("Zydecoo", "Zydecoo Blues")
     ]
     await music_mass.music.genres.remove_item_from_library(genres[0].item_id)
-    found = await music_mass.music.genres.search("zidecoo", "library", limit=1)
+    found = await music_mass.music.genres.search_library_tolerant("zidecoo", limit=1)
     assert [genre.name for genre in found] == ["Zydecoo Blues"]
 
 
@@ -332,13 +353,13 @@ async def test_search_best_match_first_within_limit(music_mass: MusicAssistant) 
     """The best matches are returned, in that order, when there are more than the limit."""
     for name in ("A Coldplay Tribute Evening", "Coldplay Tribute", "Coldplay", "Cold Chisel"):
         await _add_artist(music_mass, name)
-    found = await music_mass.music.artists.search("colplay", "library")
+    found = await music_mass.music.artists.search_library_tolerant("colplay")
     assert [artist.name for artist in found] == [
         "Coldplay",
         "Coldplay Tribute",
         "A Coldplay Tribute Evening",
     ]
-    found = await music_mass.music.artists.search("colplay", "library", limit=2)
+    found = await music_mass.music.artists.search_library_tolerant("colplay", limit=2)
     assert [artist.name for artist in found] == ["Coldplay", "Coldplay Tribute"]
 
 
@@ -352,9 +373,13 @@ async def test_search_best_match_first_within_limit(music_mass: MusicAssistant) 
     ],
 )
 async def test_literal_hit_is_not_extended(
-    music_mass: MusicAssistant, media_type: MediaType, search_query: str, expected: list[str]
+    music_mass_with_cache: MusicAssistant,
+    media_type: MediaType,
+    search_query: str,
+    expected: list[str],
 ) -> None:
-    """A search with a literal hit returns only that, without looking for approximate names."""
+    """A global search with a literal library hit returns only that, no approximate names."""
+    music_mass = music_mass_with_cache
     for name, track_name in (
         ("21 Pilots", "Ride"),
         ("Twenty One Pilots", "Rides"),
@@ -362,14 +387,26 @@ async def test_literal_hit_is_not_extended(
         ("21 Pilotz", "Ryde"),
     ):
         await _add_track(music_mass, track_name, await _add_artist(music_mass, name))
-    controller = music_mass.music.get_controller(media_type)
-    literal = await controller.library_items(search=search_query, limit=25, summary=False)
     with patch.object(
-        base, "trigram_match_expression", side_effect=AssertionError("fuzzy search entered")
+        base.MediaControllerBase,
+        "search_library_tolerant",
+        side_effect=AssertionError("tolerant search entered"),
     ):
-        found = await controller.search(search_query, "library")
-    assert [item.name for item in found] == expected
-    assert found == literal
+        found = await music_mass.music.search(search_query, [media_type])
+    assert [item.name for item in getattr(found, f"{media_type.value}s")] == expected
+
+
+async def test_only_the_global_search_is_tolerant(music_mass_with_cache: MusicAssistant) -> None:
+    """The global search adds the approximate names, a search of one media type stays literal."""
+    music_mass = music_mass_with_cache
+    pilots = await _add_artist(music_mass, "Twenty One Pilots")
+    await _add_track(music_mass, "Stressed Out", pilots)
+    await _add_track(music_mass, "Twenty One Pilotz Medley", await _add_artist(music_mass, "DJ"))
+    assert await music_mass.music.artists.search("21 pilotz", "library") == []
+    found = await music_mass.music.search("twenty one pilotz", [MediaType.ARTIST, MediaType.TRACK])
+    # the track holds the query literally, so its media type gets no approximate names
+    assert [artist.name for artist in found.artists] == ["Twenty One Pilots"]
+    assert [track.name for track in found.tracks] == ["Twenty One Pilotz Medley"]
 
 
 @pytest.mark.parametrize(
@@ -394,7 +431,7 @@ async def test_fuzzy_search_hides_what_the_user_may_not_see(
         patch.object(base, "get_current_user", return_value=SEARCH_USER),
         patch.object(base, "visible_music_sources", return_value={"test_inst"}),
     ):
-        found = await music_mass.music.tracks.search(search_query, "library")
+        found = await music_mass.music.tracks.search_library_tolerant(search_query)
     assert [track.name for track in found] == expected
     assert all(
         mapping.provider_instance == "test_inst"
@@ -417,13 +454,13 @@ async def test_fuzzy_search_hides_a_private_playlist(music_mass: MusicAssistant)
             )
         )
     with patch.object(base, "visible_music_sources", return_value=None):
-        found = await music_mass.music.playlists.search("mornin coffee", "library")
+        found = await music_mass.music.playlists.search_library_tolerant("mornin coffee")
         assert len(found) == 2
         with (
             patch.object(base, "get_current_user", return_value=SEARCH_USER),
             patch.object(playlists, "get_current_user", return_value=SEARCH_USER),
         ):
-            found = await music_mass.music.playlists.search("mornin coffee", "library")
+            found = await music_mass.music.playlists.search_library_tolerant("mornin coffee")
     assert [playlist.name for playlist in found] == ["Morning Coffee Mix"]
 
 

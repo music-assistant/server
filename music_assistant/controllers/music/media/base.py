@@ -911,7 +911,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # create safe search string
         search_query = search_query.replace("/", " ").replace("'", "")
         if provider_instance_id_or_domain == "library":
-            return await self._search_library(search_query, limit)
+            return await self.library_items(
+                search=search_query, limit=limit, summary=False, collapse_collections=False
+            )
         if not (prov := self.mass.music.get_visible_provider(provider_instance_id_or_domain)):
             return []
         if prov.type != ProviderType.MUSIC:
@@ -943,6 +945,32 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 return cast("list[ItemCls]", searchresult.radio)
             case _:
                 return []
+
+    @final
+    async def search_library_tolerant(self, search_query: str, limit: int = 25) -> list[ItemCls]:
+        """
+        Search the library for items whose name comes close to the search query.
+
+        Meant for a query the literal library search finds nothing for. The numbers of the
+        query are tried in their other notation first, then names with a spelling error.
+
+        :param search_query: The search query, "artist - title" for the types with artists.
+        :param limit: Maximum number of items to return.
+        """
+        for query in number_variants(search_query):
+            if items := await self.library_items(
+                search=query, limit=limit, summary=False, collapse_collections=False
+            ):
+                return items
+        item_ids = await self._fuzzy_search_item_ids(search_query, limit)
+        if not item_ids:
+            return []
+        items = await self.get_library_items_by_query(
+            limit=len(item_ids),
+            extra_query_parts=[f"{self.db_table}.item_id IN :item_ids"],
+            extra_query_params={"item_ids": item_ids},
+        )
+        return sorted(items, key=lambda item: item_ids.index(int(item.item_id)))
 
     async def get_collection(
         self,
@@ -3190,29 +3218,6 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         return merged[offset : offset + limit]
 
     @final
-    async def _search_library(self, search_query: str, limit: int) -> list[ItemCls]:
-        """
-        Search the library, tolerating spelling errors and other number notations if need be.
-
-        :param search_query: The search query, "artist - title" for the types with artists.
-        :param limit: Maximum number of items to return.
-        """
-        for query in (search_query, *number_variants(search_query)):
-            if items := await self.library_items(
-                search=query, limit=limit, summary=False, collapse_collections=False
-            ):
-                return items
-        item_ids = await self._fuzzy_search_item_ids(search_query, limit)
-        if not item_ids:
-            return []
-        items = await self.get_library_items_by_query(
-            limit=len(item_ids),
-            extra_query_parts=[f"{self.db_table}.item_id IN :item_ids"],
-            extra_query_params={"item_ids": item_ids},
-        )
-        return sorted(items, key=lambda item: item_ids.index(int(item.item_id)))
-
-    @final
     async def _fuzzy_search_item_ids(self, search_query: str, limit: int) -> list[int]:
         """
         Return the ids of the library items that approximately match a query, best match first.
@@ -3260,17 +3265,30 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param query_params: Bound parameters of the conditions.
         """
         search_terms = fuzzy_search_terms(search_query)
-        if not (match_expression := trigram_match_expression(search_terms)):
+        if not search_terms:
             return []
-        fts_table = f"{self.db_table}_fts"
+        params = dict(query_params or {})
+        if match_expression := trigram_match_expression(search_terms):
+            fts_table = f"{self.db_table}_fts"
+            params["trigrams"] = match_expression
+            candidate_query = (
+                f"SELECT rowid AS candidate_id FROM {fts_table} "
+                f"WHERE {fts_table} MATCH :trigrams ORDER BY rank LIMIT {FUZZY_CANDIDATE_LIMIT}"
+            )
+        else:
+            # too short for the trigram index ("U2"): only a name that is the query itself
+            params["search_terms"] = search_terms
+            candidate_query = (
+                f"SELECT item_id AS candidate_id FROM {self.db_table} "
+                "WHERE search_name IN :search_terms"
+            )
         # the conditions only run on the best candidates, a common trigram is in most names
         rows = await self.mass.music.database.get_rows_from_query(
             f"SELECT {self.db_table}.item_id, {self.db_table}.search_name "
-            f"FROM (SELECT rowid AS candidate_id FROM {fts_table} "
-            f"WHERE {fts_table} MATCH :trigrams ORDER BY rank LIMIT {FUZZY_CANDIDATE_LIMIT}) "
+            f"FROM ({candidate_query}) "
             f"JOIN {self.db_table} ON {self.db_table}.item_id = candidate_id "
             f"{'WHERE ' + ' AND '.join(conditions) if conditions else ''}",
-            {**(query_params or {}), "trigrams": match_expression},
+            params,
             limit=0,
         )
         candidates = [(row["item_id"], row["search_name"]) for row in rows]
