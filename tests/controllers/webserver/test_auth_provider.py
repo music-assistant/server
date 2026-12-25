@@ -302,6 +302,21 @@ async def test_redirect_sign_in_dispatches_to_the_auth_provider(
     assert result.user.user_id == user.user_id
 
 
+async def test_unload_drops_a_sign_in_started_with_the_method_id(
+    idp: IdentityAuthProvider,
+) -> None:
+    """A sign-in a client started with the method id is gone once its provider unloads."""
+    mass = idp.mass
+    auth = mass.webserver.auth
+    mass.config.set(f"{CONF_PROVIDERS}/{INSTANCE_ID}", dict(STORED_CONF))
+    started = await auth.get_authorization_url("idp")
+    assert started is not None
+
+    await mass.unload_provider(INSTANCE_ID)
+
+    assert auth.pending_logins.pop(started[1].state) is None
+
+
 async def test_app_sign_in_passes_on_a_refusal(idp: IdentityAuthProvider) -> None:
     """A refused remote app sign-in reports why, with the translation key of the reason."""
     auth = idp.mass.webserver.auth
