@@ -631,7 +631,7 @@ A sign-in that happens at another service is a provider of type `auth` in
 - `get_sign_in_method()` describes the button of the provider for the login page, built from
   `sign_in_method_id`, `sign_in_label`, `icon`, `sign_in_available` and `supports_remote_app()`
 - An enabled auth provider loads before the server runs, in safe mode too, so no sign-in method
-  is missing once clients can connect. One that fails to load does not stop the start
+  is missing once the server state is `RUNNING`. One that fails to load does not stop the start
 - Every load and unload sends `AUTH_SIGNIN_METHODS_UPDATED`, and an unload drops the pending
   sign-ins of that provider
 
