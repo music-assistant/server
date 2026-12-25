@@ -135,6 +135,7 @@ def test_number_variants_of_a_long_run_of_number_words() -> None:
         ("1 2 stepp", "One Two Step"),
         ("four forty four", "4:44"),
         ("piano sonata no. 14 op. 27/2", "Piano Sonata No. 14, Op. 27 No. 2"),
+        ("27/2 moonlight sonata", "Op. 27 No. 2 Moonlight Sonata"),
         # no number in the name where the query has one
         ("one republik", "OneRepublic"),
         ("one republik", "OneRepublic (Live 2013)"),
@@ -185,6 +186,7 @@ def test_fuzzy_match(search_query: str, name: str) -> None:
         # the number of the query further on in the name, another one at its place
         ("symphony no. four", "Symphony No. 41 in C Major, K. 551: 4. Molto allegro"),
         ("symphony no. 4", "Symphony No. 41: 4. Molto allegro"),
+        ("symphony no. five", "Symphony No. 6 (5th Movement)"),
         # another number next to a spelling error
         ("symphny no. 5", "Symphony No. 9 (Live)"),
         ("symphony 5", "Symphony 9 Live at the Proms"),
@@ -195,6 +197,32 @@ def test_fuzzy_match(search_query: str, name: str) -> None:
 def test_no_fuzzy_match(search_query: str, name: str) -> None:
     """A name that is something else than the query does not match."""
     assert not _matches(search_query, name)
+
+
+@pytest.mark.parametrize(
+    ("name", "search_query", "numbers"),
+    [
+        ("Symphony No. 5 in C Minor, Op. 67", "symphony no. {}", {5}),
+        ("Symphony No. 5 in C Minor, Op. 67", "symphny no. {}", {5}),
+        ("Piano Sonata No. 14, Op. 27 No. 2", "op. 27 no. {}", {2}),
+        # a word that the query leaves out
+        ("Symphony No. 5 in C Minor, Op. 67", "symphony {}", {5}),
+        # the same words twice
+        ("Violin Concerto No. 11 / Violin Concerto No. 3", "violin concrto no. {}", {3, 11}),
+        # another number right after or before the one of the query
+        ("Golden Years 3 (1989 Remaster)", "glden years {}", {3}),
+        ("07. Golden Years 3", "golden years {}", {3}),
+        ("Symphony No. 41 in C Major, K. 551: 4. Molto allegro", "symphony no. {}", {41}),
+        ("Symphony No. 41 in C Major, K. 551: 4. Molto allegro", "{} nolto allegro", {4}),
+        # numbers in a row may be one number
+        ("Symphony No. 6 (5th Movement)", "symphony no. {}", {6, 65}),
+        ("1, 2 Step", "{} step", {2, 12}),
+    ],
+)
+def test_fuzzy_match_number_at_its_place(name: str, search_query: str, numbers: set[int]) -> None:
+    """A name matches with the number it has at the place of the match, and with no other."""
+    matching = {number for number in range(200) if _matches(search_query.format(number), name)}
+    assert matching == numbers
 
 
 def test_rank_fuzzy_matches_best_first() -> None:

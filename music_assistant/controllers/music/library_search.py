@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-from itertools import accumulate, islice
-from typing import TYPE_CHECKING, Final, NamedTuple
+from difflib import SequenceMatcher
+from itertools import groupby, islice, product
+from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.helpers import create_safe_string
 from music_assistant_models.unique_list import UniqueList
@@ -127,13 +128,13 @@ def rank_fuzzy_matches(search_query: str, candidates: Iterable[tuple[int, str, s
     :return: The matching ids, best match first.
     """
     search_terms = fuzzy_search_terms(search_query)
-    query_numbers = _read_numbers(search_query)
+    query_symbols = _read_symbols(search_query)
     ranking: dict[int, float] = {}
     for item_id, normalized_name, name in candidates:
         score, whole_name_score = max(
             (_similarity(term, normalized_name) for term in search_terms), default=(0.0, 0.0)
         )
-        if score >= FUZZY_SCORE_CUTOFF and _numbers_match(query_numbers, name):
+        if score >= FUZZY_SCORE_CUTOFF and _numbers_match(query_symbols, name):
             # a name that is close as a whole goes before one that holds a close part
             ranking[item_id] = score + whole_name_score
     return sorted(ranking, key=lambda item_id: ranking[item_id], reverse=True)
@@ -149,7 +150,9 @@ def is_near_exact_match(item: MediaItemType | ItemMapping, search_query: str) ->
     :param item: The item to judge.
     :param search_query: Search query.
     """
-    return _matches_query(item, search_query, _is_near_exact_name)
+    return _is_near_exact_name(item.name, search_query) or _matches_artist_and_title(
+        item, search_query, _is_near_exact_name
+    )
 
 
 def sort_search_result[SortItemT: MediaItemType | ItemMapping](
@@ -160,21 +163,24 @@ def sort_search_result[SortItemT: MediaItemType | ItemMapping](
     Sort search results: the items whose name is the search query go first.
 
     An exact match goes before a near exact one (a spelling error), and both go before the
-    matches for the query with its numbers written the other way. Library items lead among
-    equal matches. All other items keep their order.
+    matches for the query with its numbers written the other way. Among equal matches the
+    library items lead, and for an "artist - title" query the title by that artist goes
+    before an item that has the whole query as its name. All other items keep their order.
 
     :param search_query: Search query.
     :param items: The items to sort, as their sources ordered them.
     """
     queries = (search_query, *number_variants(search_query))
+    closeness = (_is_exact_name, _is_near_exact_name)
 
-    def match_rank(item: SortItemT) -> tuple[int, bool]:
-        for index, query in enumerate(queries):
-            if _matches_query(item, query, _is_exact_name):
-                return (index * 2, item.provider != "library")
-            if is_near_exact_match(item, query):
-                return (index * 2 + 1, item.provider != "library")
-        return (len(queries) * 2, False)
+    def match_rank(item: SortItemT) -> tuple[int, bool, bool]:
+        from_provider = item.provider != "library"
+        for rank, (query, names_match) in enumerate(product(queries, closeness)):
+            if _matches_artist_and_title(item, query, names_match):
+                return (rank, from_provider, False)
+            if names_match(item.name, query):
+                return (rank, from_provider, True)
+        return (len(queries) * len(closeness), False, False)
 
     # search results are already sorted by (streaming) providers on relevance, so we only
     # put the (near) exact name matches on top: the sort is stable, the rest keeps its order.
@@ -182,14 +188,12 @@ def sort_search_result[SortItemT: MediaItemType | ItemMapping](
     return UniqueList(sorted(items, key=match_rank))
 
 
-def _matches_query(
+def _matches_artist_and_title(
     item: MediaItemType | ItemMapping,
     search_query: str,
     names_match: Callable[[str, str], bool],
 ) -> bool:
-    """Return whether an item matches a query by its name, or by its name and one of its artists."""
-    if names_match(item.name, search_query):
-        return True
+    """Return whether an item matches an "artist - title" query by its name and an artist."""
     # extract the artist and title part in case the
     # query is formatted as "artist - title"
     artist_part, separator, title_part = search_query.partition(" - ")
@@ -210,7 +214,7 @@ def _is_near_exact_name(name: str, search_query: str) -> bool:
     if not compare_strings(name, search_query, strict=False):
         return False
     # a name with another number is as close in letters, and yet another name
-    return _digits(name) == _digits(search_query)
+    return _number_rows(name) == _number_rows(search_query)
 
 
 def _similarity(term: str, name: str) -> tuple[float, float]:
@@ -228,87 +232,93 @@ def _similarity(term: str, name: str) -> tuple[float, float]:
     return (max(whole_name, fuzz.partial_ratio(term, f"{padding}{name}{padding}")), whole_name)
 
 
-class _Number(NamedTuple):
-    """A number in a text."""
-
-    digits: str
-    # where it starts in the letters and digits of the text
-    start: int
-    # only spaces or signs keep it apart from the number before it ("7/11", "1, 2 Step")
-    follows_number: bool
-
-
-def _read_numbers(text: str) -> tuple[str, list[_Number]]:
-    """Return the letters and digits of a text, its number words as digits, and its numbers."""
+def _read_symbols(text: str) -> list[str]:
+    """Return a text as symbols: its letters, and for each number a "#" and its digits."""
     # a number word counts the way the search name spells it ("ØNE" as "one")
     ascii_text = _NON_ASCII.sub(lambda letter: create_safe_string(letter[0], False) or " ", text)
-    letters_and_digits = ""
-    numbers: list[_Number] = []
-    follows_number = False
+    symbols: list[str] = []
     for part in _NUMBER_OR_WORD.findall(_SPOKEN_NUMBER.sub(_spoken_to_digits, ascii_text).lower()):
-        is_number = part.isdecimal()
-        if is_number:
-            numbers.append(_Number(part, len(letters_and_digits), follows_number))
-        follows_number = is_number
-        letters_and_digits += part
-    return letters_and_digits, numbers
+        symbols.extend(("#", part) if part.isdecimal() else part)
+    return symbols
 
 
-def _digits(text: str) -> str:
-    """Return the numbers of a text as one row of digits."""
-    return "".join(number.digits.lstrip("0") or "0" for number in _read_numbers(text)[1])
+def _number_rows(text: str) -> list[str]:
+    """Return the numbers of a text, those that only spaces or signs keep apart read as one."""
+    return [
+        "".join(row).replace("#", "").lstrip("0")
+        for is_letters, row in groupby(_read_symbols(text), str.isalpha)
+        if not is_letters
+    ]
 
 
-def _numbers_match(query: tuple[str, list[_Number]], name: str) -> bool:
+def _numbers_match(query: Sequence[str], name: str) -> bool:
     """Return whether a name has the numbers of a query (as read) where it matches that query."""
-    query_text, query_numbers = query
-    if not query_numbers:
+    if "#" not in query:
         return True
-    name_text, name_numbers = _read_numbers(name)
-    if not name_numbers:
+    name_symbols = _read_symbols(name)
+    if "#" not in name_symbols:
         return True
-    # where the query lies in the name; the padding lets it hang over an edge of the name
-    padding = " " * (len(query_text) - 1)
-    alignment = fuzz.partial_ratio_alignment(query_text, f"{padding}{name_text}{padding}")
+    # where the query lies in the name: the window that shares the most with it, in which a
+    # number counts for being a number and again for being the same one. A spelling error
+    # moves a number by a few letters at most, hence the room in the window
+    room = 1 + len(query) * (100 - FUZZY_SCORE_CUTOFF) // 100
+    # the padding lets the window hang over an edge of the name
+    padding = [" "] * (len(query) + room - 1)
+    alignment = fuzz.partial_ratio_alignment(
+        [*query, *[""] * room], [*padding, *name_symbols, *padding]
+    )
     assert alignment is not None  # for type checking
-    name_offset = alignment.dest_start - alignment.src_start - len(padding)
-    # a spelling error moves a number by a few letters at most
-    reach = 1 + len(query_text) * (100 - FUZZY_SCORE_CUTOFF) // 100
-    query_index = name_index = 0
-    while query_index < len(query_numbers):
-        number = query_numbers[query_index]
-        place = number.start + name_offset
-        nearby = [
-            index
-            for index, name_number in enumerate(name_numbers[name_index:], start=name_index)
-            if name_number.start - reach < place + len(number.digits)
-            and place < name_number.start + len(name_number.digits) + reach
-        ]
-        if not nearby:
-            # the name has no number here, as "OneRepublic" has none for "one republic"
-            query_index += 1
-            continue
-        # another number nearby belongs to another part of the name ("14" in "No. 14, Op. 27")
-        name_index = min(nearby, key=lambda index: abs(name_numbers[index].start - place))
-        query_spellings = _spellings(query_numbers, query_index)
-        name_spellings = _spellings(name_numbers, name_index)
-        spelling = next((digits for digits in query_spellings if digits in name_spellings), None)
-        if spelling is None:
-            return False
-        query_index += query_spellings.index(spelling) + 1
-        name_index += name_spellings.index(spelling) + 1
-    return True
+    start = max(0, alignment.dest_start - len(padding))
+    window = name_symbols[start : alignment.dest_end - len(padding)]
+    # the letters around a number tell which number of the name is in its place
+    same_symbols = SequenceMatcher(None, window, query, autojunk=False).get_matching_blocks()
+    return all(
+        _is_same_number(query, query_start + step, name_symbols, start + window_start + step)
+        for window_start, query_start, size in same_symbols
+        for step in range(size)
+        if query[query_start + step] == "#"
+    )
 
 
-def _spellings(numbers: Sequence[_Number], first: int) -> list[str]:
-    """Return the digits of a number, on its own and read as one with those that follow it."""
-    in_a_row = [numbers[first].digits]
-    for number in numbers[first + 1 :]:
-        if not number.follows_number:
-            break
-        in_a_row.append(number.digits)
-    # "one two step" is "1, 2 Step" and "four forty four" is "4:44"; a leading zero says nothing
-    return [digits.lstrip("0") for digits in accumulate(in_a_row)]
+def _is_same_number(query: Sequence[str], index: int, name: Sequence[str], name_index: int) -> bool:
+    """Return whether a number of a query is the number (or row of numbers) of a name."""
+    row_start, row_end = _number_row(query, index)
+    name_row_start, name_row_end = _number_row(name, name_index)
+    # numbers in a row may count as one: "one two step" is "1, 2 Step", "four forty four" is "4:44"
+    query_readings = _readings(
+        query, range(row_start, index + 1, 2), range(index + 2, row_end + 1, 2)
+    )
+    # a letter right before the number of the query makes it the first of the row in the name
+    # ("no. 5" is not the "5th" of "No. 6 (5th Movement)"), a letter right after it the last
+    follows_letter = index == row_start > 0
+    leads_letter = index + 2 == row_end < len(query)
+    name_readings = _readings(
+        name,
+        [name_row_start] if follows_letter else range(name_row_start, name_row_end, 2),
+        [name_row_end] if leads_letter else range(name_row_start + 2, name_row_end + 1, 2),
+    )
+    return not query_readings.isdisjoint(name_readings)
+
+
+def _number_row(symbols: Sequence[str], index: int) -> tuple[int, int]:
+    """Return where the row of numbers around the number at an index starts and ends."""
+    start, end = index, index + 2
+    while start >= 2 and symbols[start - 2] == "#":
+        start -= 2
+    while end < len(symbols) and symbols[end] == "#":
+        end += 2
+    return start, end
+
+
+def _readings(symbols: Sequence[str], starts: Sequence[int], ends: Sequence[int]) -> set[str]:
+    """Return the numbers in a row read as one, for every start and end of the reading."""
+    # a leading zero says nothing
+    return {
+        "".join(symbols[start + 1 : end : 2]).lstrip("0")
+        for start in starts
+        for end in ends
+        if start < end
+    }
 
 
 def _spoken_to_digits(spoken_number: re.Match[str]) -> str:

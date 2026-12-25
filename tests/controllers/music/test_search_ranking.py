@@ -156,6 +156,7 @@ def test_other_number_notation_ranked_after_the_query_as_typed() -> None:
         ("Sum 41 - Fat Lip", "Fat Lip", "Sum 412", False),
         ("chapter seventy one", "Chapter Seventy Nine", None, False),
         ("My Song", "My Song 2", None, False),
+        ("Concerto Op. 1 No. 12", "Concerto Op. 11 No. 2", None, False),
         ("Shrek 2", "Shrek", None, False),
     ],
 )
@@ -164,6 +165,32 @@ def test_is_near_exact_match(
 ) -> None:
     """A name is a near exact match apart from a spelling error, with the same numbers."""
     assert is_near_exact_match(_track("1", name, artist=artist), search_query) is expected
+
+
+def test_artist_and_title_matches_ranked_by_closeness() -> None:
+    """An "artist - title" match is ranked like a name: exact, near exact, other notation."""
+    other_notation = _track("1", "Stressed Out", provider="library", artist="21 Pilots")
+    near = _track("2", "Stressed Out", provider="library", artist="Twenty One Pilotz")
+    exact = _track("3", "Stressed Out", artist="Twenty One Pilots")
+    result = sort_search_result("Twenty One Pilots - Stressed Out", [other_notation, near, exact])
+    assert list(result) == [exact, near, other_notation]
+
+
+def test_title_by_the_artist_ranked_before_item_named_as_the_query() -> None:
+    """Among equal matches the library leads, then the title by the artist that was asked."""
+    named_as_query = _track("1", "Nirvana - Come As You Are", artist="Tribute Band")
+    by_artist = _track("2", "Come As You Are", artist="Nirvana")
+    library = _track("3", "Nirvana - Come As You Are", provider="library", artist="Tribute Band")
+    result = sort_search_result("Nirvana - Come As You Are", [named_as_query, by_artist, library])
+    assert list(result) == [library, by_artist, named_as_query]
+
+
+def test_same_digits_in_other_numbers_are_not_ranked() -> None:
+    """A name that divides the digits of the query over other numbers is another name."""
+    asked = _track("1", "Concerto Op. 1 No. 12 in D Minor, RV 63: La Folia", artist="Vivaldi")
+    another = _track("2", "Concerto Op. 11 No. 2", artist="Vivaldi")
+    result = sort_search_result("Vivaldi - Concerto Op. 1 No. 12", [asked, another])
+    assert list(result) == [asked, another]
 
 
 def test_another_number_is_not_ranked() -> None:
