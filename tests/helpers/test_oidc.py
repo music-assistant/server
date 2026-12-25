@@ -60,6 +60,7 @@ class IdentityProvider:
     signing_key: Any = None
     id_token: str | None = None
     published_keys: dict[str, Any] | None = None
+    keys_status: int = 200
     token_status: int = 200
     token_body: bytes | None = None
     userinfo_status: int = 200
@@ -139,10 +140,11 @@ class IdentityProvider:
         """Serve the public key set."""
         self.keys_requests += 1
         if self.published_keys is not None:
-            return web.json_response(self.published_keys)
+            return web.json_response(self.published_keys, status=self.keys_status)
         public_key = json_loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key()))
         return web.json_response(
-            {"keys": [{**public_key, "kid": self.kid, "alg": self.algorithm, "use": "sig"}]}
+            {"keys": [{**public_key, "kid": self.kid, "alg": self.algorithm, "use": "sig"}]},
+            status=self.keys_status,
         )
 
     async def token(self, request: web.Request) -> web.Response:
@@ -947,6 +949,16 @@ async def test_discover_needs_a_provider_with_readable_keys(idp: IdentityProvide
     with pytest.raises(OIDCError) as err:
         await discover(idp.session, idp.issuer)
     assert err.value.reason is OIDCErrorReason.KEYS_UNAVAILABLE
+
+
+async def test_discover_counts_a_failing_key_endpoint_as_an_unreachable_provider(
+    idp: IdentityProvider,
+) -> None:
+    """A key endpoint that fails says that the provider is down, not that its keys are wrong."""
+    idp.keys_status = 503
+    with pytest.raises(OIDCError) as err:
+        await discover(idp.session, idp.issuer)
+    assert err.value.reason is OIDCErrorReason.UNREACHABLE
 
 
 @pytest.mark.parametrize(

@@ -133,10 +133,7 @@ async def discover(session: ClientSession, issuer: str) -> dict[str, Any]:
     if not isinstance(published_issuer, str) or published_issuer.rstrip("/") != issuer.rstrip("/"):
         raise _issuer_mismatch_error(published_issuer)
     _check_metadata(metadata, published_issuer)
-    try:
-        await _fetch_keys(session, metadata["jwks_uri"])
-    except OIDCError as err:
-        raise OIDCError(str(err), OIDCErrorReason.KEYS_UNAVAILABLE) from err
+    await _fetch_keys(session, metadata["jwks_uri"])
     return metadata
 
 
