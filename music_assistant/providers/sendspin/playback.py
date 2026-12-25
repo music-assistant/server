@@ -2850,9 +2850,9 @@ class SendspinPlaybackSession:
             and plays_loudness(output_plan.output_details.dsp),
         )
 
-    def _stereo_source_placement(self, player_id: str, layout: int) -> str | None:
+    def _stereo_source_placement(self, player_id: str, layout: int) -> ComplexFilter | None:
         """
-        Return the filter that places the item that is pulled in the layout of a member.
+        Return the fragment that places the item that is pulled in the layout of a member.
 
         None for an item that plays on the front pair, or that is pulled in a layout itself.
 
