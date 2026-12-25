@@ -3407,6 +3407,7 @@
   "provider.webdav.config_entries.content_type.label": "Content type",
   "provider.webdav.config_entries.url.description": "Include the path to the folder, for example `https://example.com/webdav/music`.",
   "provider.webdav.config_entries.url.label": "WebDAV URL",
+  "provider.webdav.config_entries.verify_ssl.description": "Check the certificate of the server on an `https://` address. Turn this on, unless the server uses a certificate that is not trusted, such as a self-signed one.",
   "provider.webdav.manifest.description": "Stream music and audiobooks stored on any WebDAV-compatible server",
   "provider.webdav.setup_flow.user.description": "Choose what you want to add, and enter the address of the folder it is in. Leave the username and password empty when your server does not ask for them.\n\nMusic, audiobooks and podcasts each need a source of their own, so add WebDAV again for the next one.",
   "provider.webdav.setup_flow.user.title": "Connect to your WebDAV server",

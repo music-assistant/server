@@ -21,7 +21,7 @@
     },
     "verify_ssl": {
       "label": "[%key:common::config_entries::verify_ssl::label%]",
-      "description": "[%key:common::config_entries::verify_ssl::description%]"
+      "description": "Check the certificate of the server on an `https://` address. Turn this on, unless the server uses a certificate that is not trusted, such as a self-signed one."
     }
   },
   "setup_flow": {

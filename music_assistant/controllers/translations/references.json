@@ -104,7 +104,6 @@
   "provider.webdav.config_entries.content_type.options.podcasts": "common.config_entries.content_type.options.podcasts",
   "provider.webdav.config_entries.password.label": "common.config_entries.password.label",
   "provider.webdav.config_entries.username.label": "common.config_entries.username.label",
-  "provider.webdav.config_entries.verify_ssl.description": "common.config_entries.verify_ssl.description",
   "provider.webdav.config_entries.verify_ssl.label": "common.config_entries.verify_ssl.label",
   "provider.yandex_music.media.folder.2000s.name": "common.media.folder.2000s.name",
   "provider.yandex_music.media.folder.80s.name": "common.media.folder.80s.name",

@@ -31,9 +31,7 @@ _ENTRIES = (
     ConfigEntry(key=CONF_URL, type=ConfigEntryType.STRING, required=True),
     ConfigEntry(key=CONF_USERNAME, type=ConfigEntryType.STRING, required=False),
     ConfigEntry(key=CONF_PASSWORD, type=ConfigEntryType.SECURE_STRING, required=False),
-    ConfigEntry(
-        key=CONF_VERIFY_SSL, type=ConfigEntryType.BOOLEAN, default_value=False, advanced=True
-    ),
+    ConfigEntry(key=CONF_VERIFY_SSL, type=ConfigEntryType.BOOLEAN, default_value=False),
 )
 
 
