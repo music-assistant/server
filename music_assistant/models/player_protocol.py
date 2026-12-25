@@ -494,6 +494,16 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def keeps_live_source_reserve(self) -> bool:
+        """
+        Return if the player keeps a reserve of its own of the raw PCM of a live source.
+
+        A source that can deliver faster than it plays is then read at playback speed from the
+        start. Any other player gets the first half second of it at once, as its reserve.
+        """
+        return False
+
+    @property
     @final
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
         """

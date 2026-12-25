@@ -369,6 +369,11 @@ class AirPlayPlayer(PlayerProtocol):
         return True
 
     @property
+    def keeps_live_source_reserve(self) -> bool:
+        """Return True: the session keeps a live source at a fixed lead."""
+        return True
+
+    @property
     def needs_setup(self) -> bool:
         """Return if the player needs setup."""
         # A stored password satisfies password protection on its own (the binary

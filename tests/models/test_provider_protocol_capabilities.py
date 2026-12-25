@@ -90,6 +90,26 @@ def test_the_built_in_protocols_that_follow_the_play_times_of_a_source(
     assert prop.fget(None) is follows
 
 
+# --------------------------------------------------------- keeps_live_source_reserve
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "keeps"),
+    [
+        (PlayerProtocol, False),
+        (SnapCastPlayer, False),
+        (SendspinBasePlayer, False),
+        (AirPlayPlayer, True),
+    ],
+)
+def test_the_built_in_protocols_that_keep_the_reserve_of_a_live_source(
+    protocol_class: type[PlayerProtocol], keeps: bool
+) -> None:
+    """A protocol leaves the reserve of a live source to the server, unless it declares otherwise."""
+    prop = inspect.getattr_static(protocol_class, "keeps_live_source_reserve")
+    assert prop.fget(None) is keeps
+
+
 # ---------------------------------------------------------------- protocol_priority
 
 

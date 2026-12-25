@@ -890,6 +890,7 @@ async def test_delivery_lead_knows_the_queue_depth_the_binary_was_started_with()
     ):
         args = await stream._build_cli_args()
     assert _arg_value(args, "--latency") == "2500"
+    assert stream.queue_depth_ms == 2500
     stream._parse_route_status("[STATUS] route protocol=airplay2 flow=native timing=ptp buffered=1")
     stream._parse_latency_status(
         "[STATUS] latency lead_ms=2000 device_min_frames=0 device_max_frames=0 warm_lead_ms=0"
@@ -5964,6 +5965,17 @@ def test_content_cut_after_a_new_anchor_is_not_reconciled() -> None:
     )
 
     assert stream._start_position == 30.0
+
+
+def test_a_new_position_base_counts_what_was_heard_since_the_start() -> None:
+    """The player reports the position of now, and later progress counts from the base."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+
+    stream.rebase_position(30_000, played=12.5)
+
+    assert stream._start_position == 30.0
+    assert player.set_state_from_stream.call_args.kwargs["elapsed_time"] == 42.5
 
 
 def test_content_cut_status_line_tolerates_malformed_line() -> None:

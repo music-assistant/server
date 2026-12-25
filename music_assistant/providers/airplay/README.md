@@ -68,7 +68,7 @@ airplay/
 ├── player.py             # AirPlayPlayer implementation
 ├── speaker.py            # AirPlaySpeaker: a speaker of a set that plays as one player
 ├── stream_session.py     # Manages streaming sessions for synchronized playback
-├── live_feed.py          # LiveFeed: places a live source at the play times it gives
+├── live_feed.py          # LiveFeed: makes one stream of a live source, at a short, fixed delay
 ├── pairing.py           # Pairing: HAP via cliairplay --pair-setup, RAOP native
 ├── helpers.py           # Utility functions (binary lookup, TXT serialization, etc.)
 ├── constants.py         # Constants and enums
@@ -410,7 +410,7 @@ The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manag
    - Takes out a member that plays but stops taking audio, before the others run dry: once
      another member took its chunk, it gets `AIRPLAY_MEMBER_WRITE_GRACE` and then leaves its
      group like a lost stream and re-joins it (see [Lost Stream Recovery](#lost-stream-recovery)).
-     With a live source at its play times the others have far less audio left, so there it gets
+     With a live source the others have far less audio left, so there it gets
      `AIRPLAY_LIVE_MEMBER_WRITE_GRACE`. The grace only counts while the event loop runs on time,
      so a stalled loop takes nobody out. A member that has not played since its START, or plays
      alone, is waited for up to 35 s
@@ -496,39 +496,73 @@ source that keeps stalling cannot restart the group in a loop.
 
 ### Live Source Re-sync
 
-A live source that counts audio as played when it is read (Spotify Connect) runs ahead of
-what is heard by the audio already queued for the receivers. After a seek, its plugin
-calls `resync_live_source()` on the player, and `AirPlayStreamSession.resync_live()`
-drops that queued audio: it flushes the members and restarts their ffmpeg as a warm
-`replace()` does (so the Apple TV of a set is waited for, started and added again the
-same way), but on the same source, which keeps feeding, and re-anchors them on a short
-lead at the source's position. The receivers are then sent their new position, and that
-position becomes the base a later joiner maps onto, as a `replace()` takes it from its
-new media. A start is not re-synced, since that would drop the first seconds of the
-track. A seek within the long lead of a cold start lands on that start, so it lags as
-much as the start did. A session without a live timeline (not started, parked, paused, or
-its source ended) is left alone, and so is media that started while the re-sync waited
-for the player: each of those plays a new stream from the source's position anyway.
+A live source can jump to another position while it plays. The plugin of one that does not tell
+so in its play times (Spotify Connect) then calls `resync_live_source()` on the player, and
+`AirPlayStreamSession.resync_live()` takes the new position for the audio that is fed next. What
+is queued for the receivers plays out first: that is about half a second
+(see [Live Sources](#live-sources)), less than the members need to start again. The receivers
+are sent their new position, and that position becomes the base a later joiner maps onto.
 
-### Live Sources with Play Times
+A source with play times flushes its audio itself. That goes the same way, but drops what is
+queued: the members are flushed and their ffmpeg is restarted as a warm `replace()` does (so the
+Apple TV of a set is waited for, started and added again the same way), but on the same source,
+which keeps feeding, and they are re-anchored on a short lead.
 
-A live source can tell when each part of its audio has to be heard, as the AirPlay Receiver
-does for the device that sends to it (`gives_play_times`, see
-[Live Sources](../../controllers/streams/README.md#live-sources)). The members then play it at
-those times, in step with the other speakers and the picture of that device. `LiveFeed`
-([live_feed.py](live_feed.py)) sits between such a source and the feed of the session, and makes
-one stream without gaps of it:
+A session without a live timeline (not started, parked, paused, or its source ended) is left
+alone, and so is media that started while the re-sync waited for the player: each of those plays
+a new stream from the source's position anyway.
 
-- **The start is on silence.** The source is read from the start, but its audio only gets a
-  place once the timeline runs. The session hands the members 100 ms of silence, sends one
-  shared `START` as soon as their clocks allow (without the long lead of a cold group), and the
-  first audio comes in at its play time. What was due before that is left out. When a member
-  can only start later than asked, all of them are flushed and get new silence for the next
-  `START`, as each lost what it had already taken.
-- **Silence fills every gap.** While the source gives nothing, before its first audio too, the
-  members are kept `AIRPLAY_LIVE_LEAD_MS` ahead with silence (`AIRPLAY_LIVE_LEAD_BUFFERED_MS`
-  when one streams buffered, and more when a sync adjustment has one play earlier). So the
-  timeline never runs dry, and a source that plays on after a pause needs no new `START`.
+### Live Sources
+
+A live source, such as Spotify Connect, a line-in or the AirPlay Receiver, has to be heard soon
+after it came in. `LiveFeed` ([live_feed.py](live_feed.py)) sits between such a source and the
+feed of the session, and makes one stream without gaps of it:
+
+- **The start is on silence.** The session hands the members 100 ms of silence and sends one
+  shared `START` as soon as their clocks allow (without the long lead of a cold group). The
+  audio of the source only gets a place once that timeline runs. When a member can only start
+  later than asked, all of them are flushed and get new silence for the next `START`, as each
+  lost what it had already taken.
+- **Silence fills every gap**, so the timeline never runs dry, and a source that plays on after a
+  pause needs no new `START`.
+
+To the rest of the session it is an ordinary source: joining, leaving, announcements and the
+devices of a set work the same.
+
+Most sources only say what to play. `UntimedLiveFeed` plays their audio as it comes in, each part
+of it the same short time (the lead) after it came:
+
+- **The lead** is `AIRPLAY_LIVE_SOLO_LEAD_MS` for one member, `AIRPLAY_LIVE_LEAD_MS` for a group
+  and `AIRPLAY_LIVE_LEAD_BUFFERED_MS` when a member streams buffered, which needs its audio
+  sooner. A deeper receiver queue that is set for a member (the `buffer_depth` setting) counts
+  as the lead when it is longer, so its audio is there to fill that queue. Automatic only counts
+  for a device that has a depth in `AIRPLAY_BUFFER_DEPTH_DEFAULTS`. A member that a sync
+  adjustment has play earlier needs its audio that much sooner. The lead follows the members of
+  the moment.
+- **The source is opened late**: when the audio it gives is heard a lead later, so nothing of it
+  waits for the start. The start waits for its first audio, so a source that refuses or fails
+  fails the start. A source that can run ahead gets no head start
+  (`keeps_live_source_reserve`), as that would add to the delay for good.
+- **The reserve is kept.** What is fed but not heard yet covers a source that stalls. A clock of
+  the source that is slightly off and a small loss of audio are steered out with
+  `DriftResampler`, by at most 0.05%, in both directions. Once less than
+  `AIRPLAY_LIVE_MIN_RESERVE_MS` is left (`AIRPLAY_LIVE_MIN_RESERVE_BUFFERED_MS` with a buffered
+  member, and more with a sync adjustment), silence brings it back to the lead at once: a
+  receiver that is fed too late drops audio for as long as that lasts.
+- **Audio is never left out.** A source that was held up for longer than the reserve and then
+  catches up plays that much later from there on. Steering takes it back slowly, by up to 30 ms
+  a minute, and silence of the source at once: while the reserve is over the lead, silence is
+  left out, such as what the server inserted while the source was held up.
+
+A source can also tell when each part of its audio has to be heard, as the AirPlay Receiver does
+for the device that sends to it (`gives_play_times`, see
+[Live Sources](../../controllers/streams/README.md#live-sources)). `TimedLiveFeed` has the members
+play it at those times, in step with the other speakers and the picture of that device:
+
+- **The source is read from the start.** The first audio comes in at its play time, and what was
+  due before the timeline runs is left out. While the source gives nothing, the members are kept
+  `AIRPLAY_LIVE_LEAD_MS` ahead with silence (`AIRPLAY_LIVE_LEAD_BUFFERED_MS` when one streams
+  buffered, and more when a sync adjustment has one play earlier).
 - **Each part goes to its play time.** `LiveTimeline` (`helpers/live_timeline.py`) compares it
   with where the fed audio ends. Within 20 ms it follows on, and `DriftResampler` steers out
   the difference between the two clocks, by at most 0.05%. Further off, silence fills the gap
@@ -541,9 +575,8 @@ one stream without gaps of it:
   members and has them start again on silence. It is a [re-sync](#live-source-re-sync) of the
   player, so it takes turns with a change of the group, and one that fails stops the player.
 
-To the rest of the session it is an ordinary source: joining, leaving, announcements and the
-devices of a set work the same. The protocol of the player that leads the group decides: under a
-leader that does not follow play times the source plays as it arrives.
+The protocol of the player that leads the group decides: under a leader that does not follow play
+times the source plays as it arrives.
 
 ### Lost Stream Recovery
 
@@ -730,9 +763,8 @@ protocol path (RAOP, AirPlay 2 RAOP-compat and native).
    all stream buffered sends a far-out `START` first
    (`AIRPLAY_ANCHOR_SEAT_LEAD_MS`) and only commands this instant once every
    member has accepted that one: audio sent before a re-`START` is skipped on
-   that member, leaving it ahead of the group. A live source at its play times
-   starts on silence instead, without the lead of a cold group (see
-   [Live Sources with Play Times](#live-sources-with-play-times))
+   that member, leaving it ahead of the group. A live source starts on silence
+   instead, without the lead of a cold group (see [Live Sources](#live-sources))
 4. **Warm seek / next-track / grouped resume** reuse the live connections: MA
    stops feeding old audio, kills the per-seek ffmpeg (never the persistent
    stdin), sends `ACTION=FLUSH` to every member and awaits `[STATUS] flushed`,
@@ -913,10 +945,8 @@ The troubleshooter of a player that plays through AirPlay offers `sync_adjust` f
    on Apple receivers), so keeping it is an accepted trade-off. It is most
    noticeable on pause, where playback is expected to stop at once. On a
    receiver that needs a deep queue to render at all, the delay cannot be tuned
-   away without silencing it. For a live source a seek is re-synced instead (see
-   [Live Source Re-sync](#live-source-re-sync)): the audio MA queued ahead is
-   dropped, and only the receiver's own short queue plays out before the seek is
-   heard
+   away without silencing it. A seek in a live source is heard once its short
+   delay has passed (see [Live Source Re-sync](#live-source-re-sync))
 
 ## Development Notes
 

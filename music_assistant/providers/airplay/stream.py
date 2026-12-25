@@ -379,6 +379,11 @@ class AirPlayStream:
         return self._cli_proc.stdin_bytes_written if self._cli_proc else 0
 
     @property
+    def queue_depth_ms(self) -> int:
+        """Return the receiver queue depth this stream was started with, 0 for the default (ms)."""
+        return self._queue_depth_ms
+
+    @property
     def delivery_lead_ms(self) -> int:
         """
         Return how far ahead of the audible position audio is sent to the receiver (ms).
@@ -970,7 +975,7 @@ class AirPlayStream:
             abort_existing=True,
         )
 
-    def rebase_position(self, position_ms: int) -> None:
+    def rebase_position(self, position_ms: int, played: float = 0) -> None:
         """
         Re-map reported progress onto a start instant that moved after the command.
 
@@ -980,10 +985,11 @@ class AirPlayStream:
 
         :param position_ms: Media position of the first sample the binary
             renders at the acked instant.
+        :param played: Seconds of audio that were heard since that instant.
         """
         self._start_position = position_ms / 1000
         self._pending_content_cut_ms = 0
-        self.player.set_state_from_stream(elapsed_time=self._start_position, stream=self)
+        self.player.set_state_from_stream(elapsed_time=self._start_position + played, stream=self)
 
     def reset_reanchor_shift(self) -> None:
         """Clear the accumulated re-anchor shift."""

@@ -19,6 +19,8 @@ from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
 from music_assistant.controllers.streams.constants import (
     DECLARED_STREAM_LENGTH_SECONDS,
+    LIVE_SOURCE_INPUT_BURST,
+    LIVE_SOURCE_NO_INPUT_BURST,
     STREAM_HEAD_START,
     PacingProfile,
     output_pacing_args,
@@ -144,13 +146,16 @@ class AudioSourceStream:
         """
         self._serving = True
 
-    def stream(self, pcm_format: AudioFormat) -> AsyncGenerator[bytes]:
+    def stream(
+        self, pcm_format: AudioFormat, input_burst: float = LIVE_SOURCE_INPUT_BURST
+    ) -> AsyncGenerator[bytes]:
         """
         Stream the source as raw PCM, releasing it when the stream ends.
 
         :param pcm_format: The PCM format the consumer wants.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
-        return self._streams._count_as_output_stream(self._iter_pcm(pcm_format))
+        return self._streams._count_as_output_stream(self._iter_pcm(pcm_format, input_burst))
 
     async def aclose(self) -> None:
         """Release the source, and take it off its player when it never streamed."""
@@ -165,7 +170,7 @@ class AudioSourceStream:
             served=self._serving,
         )
 
-    async def _iter_pcm(self, pcm_format: AudioFormat) -> AsyncGenerator[bytes]:
+    async def _iter_pcm(self, pcm_format: AudioFormat, input_burst: float) -> AsyncGenerator[bytes]:
         session = self._session
         players = self._streams.mass.players
         self._serving = True
@@ -178,6 +183,7 @@ class AudioSourceStream:
                     display_name=players.get_audio_source_name(session.source, session.player_id),
                     source_session=session,
                     stream_session_id=self._stream_session_id,
+                    input_burst=input_burst,
                 )
             ) as source_pcm:
                 async for chunk in source_pcm:
@@ -328,8 +334,11 @@ class LiveSources:
         :param consumer_player_id: The player consuming this stream, which is not
             necessarily the one that owns the source.
         """
+        consumer = self.mass.players.get_output_protocol(consumer_player_id)
+        keeps_reserve = consumer is not None and consumer.keeps_live_source_reserve
+        input_burst = LIVE_SOURCE_NO_INPUT_BURST if keeps_reserve else LIVE_SOURCE_INPUT_BURST
         source_stream = await self._open_audio_source_stream(session, consumer_player_id)
-        async with aclosing(source_stream.stream(pcm_format)) as chunks:
+        async with aclosing(source_stream.stream(pcm_format, input_burst)) as chunks:
             async for chunk in chunks:
                 yield chunk
 
