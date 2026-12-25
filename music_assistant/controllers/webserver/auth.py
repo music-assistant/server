@@ -23,6 +23,7 @@ from music_assistant_models.auth import (
     Scope,
     User,
     UserAuthProvider,
+    UserIdentity,
     UserRole,
 )
 from music_assistant_models.enums import EventType
@@ -1112,6 +1113,18 @@ class AuthenticationManager:
             )
         return providers
 
+    def get_sign_in_label(self, provider_id: str) -> str | None:
+        """
+        Return the label of the sign-in button of an auth provider, None if it is not loaded.
+
+        :param provider_id: The instance id of the auth provider, or the id clients start a
+            sign-in with.
+        """
+        provider = self._get_auth_provider_by_instance_id(provider_id) or self._get_auth_provider(
+            provider_id
+        )
+        return provider.sign_in_label if provider else None
+
     def on_auth_provider_changed(self, instance_id: str, loaded: bool) -> None:
         """
         Handle an auth provider that was loaded or unloaded.
@@ -2134,6 +2147,58 @@ class AuthenticationManager:
         )
         return True
 
+    @api_command("auth/user/identities")
+    async def get_identities(self, user_id: str | None = None) -> list[UserIdentity]:
+        """
+        Get the accounts at identity providers and Home Assistant that a user signs in with.
+
+        The profile of an identity is the one its provider gave at the last sign-in. A Home
+        Assistant account has provider_id "homeassistant" and no profile. A password is not an
+        identity, so it is not listed.
+
+        :param user_id: The user to get the identities of, defaults to the current user.
+            Another user requires the users.read scope.
+        :return: The identities of the user, oldest first.
+        :raises InsufficientPermissions: If the caller may not read other users.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_READ)
+        return await self.identities.get_linked_identities(user.user_id)
+
+    @api_command("auth/user/identity/unlink")
+    async def unlink_identity(self, identity_id: str, user_id: str | None = None) -> None:
+        """
+        Unlink an identity from a user, so it no longer signs that user in.
+
+        Sessions that are signed in stay signed in: use auth/token/revoke or
+        auth/user/disable to end them. An unlinked account is linked again when it signs in
+        and still matches the user: by its verified email address, or for Home Assistant by
+        its username.
+
+        Users can not unlink their own last way to sign in: without a password or another
+        identity they have to set a password first. That does not hold for unlinking an
+        identity of another user.
+
+        :param identity_id: The identity_id of the identity, as auth/user/identities returns it.
+        :param user_id: The user the identity is linked to, defaults to the current user.
+            Another user requires the users.manage scope.
+        :raises InsufficientPermissions: If the caller may not manage other users.
+        :raises InvalidDataError: If the user does not exist, has no such identity, or would
+            lose its own last way to sign in.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_MANAGE)
+        current_user = get_current_user()
+        assert current_user is not None  # the lookup above raises without a user
+        identity = await self.identities.unlink_identity(
+            user.user_id, identity_id, keep_last=user.user_id == current_user.user_id
+        )
+        self.logger.info(
+            "Sign-in with '%s' unlinked from user '%s' by user '%s'",
+            identity.provider_id,
+            user.username,
+            current_user.username,
+        )
+
     # ==================== Join Code Methods ====================
 
     async def generate_join_code(
@@ -2901,6 +2966,30 @@ class AuthenticationManager:
             raise InvalidDataError(
                 f"The email address {email} is already in use", translation_key="email_taken"
             )
+
+    async def _get_identity_user(self, user_id: str | None, scope: Scope) -> User:
+        """
+        Return the user whose identities the current user asks for.
+
+        :param user_id: The ID of the user, None for the current user.
+        :param scope: The scope the current user needs when it asks for another user.
+        :raises AuthenticationRequired: If there is no current user.
+        :raises InsufficientPermissions: If the current user lacks the scope.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        current_user = get_current_user()
+        if not current_user:
+            raise AuthenticationRequired("Not authenticated")
+        if not user_id or user_id == current_user.user_id:
+            return current_user
+        if not has_scope(current_user, scope):
+            raise InsufficientPermissions(
+                f"The {scope} scope is required for the identities of other users"
+            )
+        user = await self.get_user(user_id, include_disabled=True)
+        if not user:
+            raise InvalidDataError("User not found")
+        return user
 
     async def _ensure_not_last_admin(self, user_row: Mapping[str, Any]) -> None:
         """

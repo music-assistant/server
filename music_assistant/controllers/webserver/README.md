@@ -172,9 +172,9 @@ Manages individual WebSocket connections:
 **Identities ([identities.py](identities.py)):**
 - What is stored of the external identities linked to a user (`StoredIdentity`)
 - `IdentityManager`, which the authentication manager holds as `identities`: links an identity to
-  a user and finds, links or creates the user of a sign-in. It works on the users and the database
-  of the authentication manager, which keeps the schema and the rules for usernames, email
-  addresses and roles
+  a user, lists and unlinks those of a user, and finds, links or creates the user of a sign-in. It
+  works on the users and the database of the authentication manager, which keeps the schema and
+  the rules for usernames, email addresses and roles
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
@@ -364,6 +364,22 @@ The email address of a user is set by an administrator (`auth/user/create` and `
 take `email`, which needs the `users.manage` scope). It is returned with the user: to the user
 itself (`auth/me`) and to a caller with the `users.read` scope (`auth/user`, `auth/users`). Other
 members only get a `UserSummary`, which has no email address.
+
+**Listing and unlinking.** `auth/user/identities` lists what a user signs in with next to a
+password: its rows in `user_identities` and its Home Assistant links in one shape
+(`UserIdentity`), without the subject and the claims. `auth/user/identity/unlink` removes one of
+them. Users do both for themselves; for another user listing needs the `users.read` scope and
+unlinking the `users.manage` scope.
+
+- Users can not unlink their own last way in: with no password and no other identity left, the
+  unlink is refused (`last_sign_in_method`). An administrator can unlink the last one of another
+  user. The password itself is never unlinked this way
+- An identity that is not of the given user is refused as not found (`identity_not_found`), also
+  when another user has it
+- Unlinking ends no session: that is for `auth/token/revoke` and for disabling the user
+- The next sign-in of an unlinked account goes through the steps above again, so it is linked
+  again to a user that still has its verified email address. A Home Assistant account is linked
+  again to the user with its username
 
 The Home Assistant provider overrides `resolve_user`: it keeps its links in `user_auth_providers`
 and its own rules (see the Home Assistant login flow above).

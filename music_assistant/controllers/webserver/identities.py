@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from sqlite3 import IntegrityError
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
-from music_assistant_models.auth import AuthProviderType, User, UserRole
+from music_assistant_models.auth import AuthProviderType, User, UserIdentity, UserRole
 from music_assistant_models.errors import AuthenticationFailed, InvalidDataError
 
 from music_assistant.controllers.webserver.helpers.auth_providers import (
@@ -162,6 +163,54 @@ class IdentityManager:
         """
         await self._auth.database.delete("user_identities", {"identity_id": identity_id})
 
+    async def get_linked_identities(self, user_id: str) -> list[UserIdentity]:
+        """
+        Get everything a user signs in with next to a password, oldest first.
+
+        These are the identities at identity providers and the Home Assistant accounts.
+
+        :param user_id: The user ID.
+        """
+        links = await self._auth.database.get_rows(
+            "user_auth_providers",
+            {"user_id": user_id, "provider_type": AuthProviderType.HOME_ASSISTANT.value},
+        )
+        linked = [
+            *(self._linked_from_stored(row) for row in await self.get_user_identities(user_id)),
+            *(self._linked_from_home_assistant(row) for row in links),
+        ]
+        return sorted(linked, key=lambda identity: identity.created_at)
+
+    async def unlink_identity(
+        self, user_id: str, identity_id: str, *, keep_last: bool
+    ) -> UserIdentity:
+        """
+        Unlink one of the identities get_linked_identities returns and return what it was.
+
+        :param user_id: The ID of the user that has the identity.
+        :param identity_id: The ID of the identity.
+        :param keep_last: Refuse to unlink the last way the user has to sign in.
+        :raises InvalidDataError: If the user has no such identity, or it is the last way in.
+        """
+        # under the lock, so two unlinks at once can not each leave the other as the last way in
+        async with self._lock:
+            linked = await self.get_linked_identities(user_id)
+            identity = next((one for one in linked if one.identity_id == identity_id), None)
+            if not identity:
+                raise InvalidDataError(
+                    "This sign-in is not linked to the user", translation_key="identity_not_found"
+                )
+            if keep_last and len(linked) == 1 and not await self._has_password(user_id):
+                raise InvalidDataError(
+                    "This is the only way the user can sign in, a password has to be set first",
+                    translation_key="last_sign_in_method",
+                )
+            if identity.provider_type == AuthProviderType.HOME_ASSISTANT:
+                await self._auth.database.delete("user_auth_providers", {"link_id": identity_id})
+            else:
+                await self.delete_identity(identity_id)
+            return identity
+
     async def resolve_federated_user(
         self, identity: ExternalIdentity, pending: PendingLogin, provisioning: ProvisioningSettings
     ) -> User:
@@ -256,6 +305,58 @@ class IdentityManager:
         if not user or not can_have_identities(user):
             raise AuthenticationFailed("This user can not have a sign-in linked")
         return user
+
+    def _linked_from_stored(self, stored: StoredIdentity) -> UserIdentity:
+        """
+        Return a stored identity as clients get it, without its subject and claims.
+
+        :param stored: The stored identity.
+        """
+        return UserIdentity(
+            identity_id=stored.identity_id,
+            user_id=stored.user_id,
+            provider_type=stored.provider_type,
+            provider_id=stored.provider_id,
+            provider_name=self._auth.get_sign_in_label(stored.provider_id)
+            or urlsplit(stored.issuer).hostname
+            or stored.issuer,
+            issuer=stored.issuer,
+            email=stored.email,
+            email_verified=stored.email_verified,
+            display_name=stored.display_name,
+            created_at=stored.created_at,
+            last_login_at=stored.last_login_at,
+        )
+
+    def _linked_from_home_assistant(self, row: Mapping[str, Any]) -> UserIdentity:
+        """
+        Return the link to a Home Assistant account as clients get it.
+
+        :param row: The user_auth_providers row.
+        """
+        provider_id = AuthProviderType.HOME_ASSISTANT.value
+        return UserIdentity(
+            identity_id=row["link_id"],
+            user_id=row["user_id"],
+            provider_type=AuthProviderType.HOME_ASSISTANT,
+            provider_id=provider_id,
+            provider_name=self._auth.get_sign_in_label(provider_id) or "Home Assistant",
+            issuer=provider_id,
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    async def _has_password(self, user_id: str) -> bool:
+        """
+        Return whether a user can sign in with a password.
+
+        :param user_id: The user ID.
+        """
+        return bool(
+            await self._auth.database.get_row(
+                "user_auth_providers",
+                {"user_id": user_id, "provider_type": AuthProviderType.BUILTIN.value},
+            )
+        )
 
     async def _get_user_by_verified_email(self, identity: ExternalIdentity) -> User | None:
         """

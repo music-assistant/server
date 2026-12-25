@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.auth import AuthProviderType, UserRole
+from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
 from music_assistant_models.errors import InsufficientPermissions, InvalidDataError
 
 from music_assistant.controllers.webserver.auth import AuthenticationManager
 from music_assistant.controllers.webserver.controller import WebserverController
-from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    set_current_user,
+    set_custom_role_scopes,
+)
 from music_assistant.controllers.webserver.helpers.login_flow import ExternalIdentity
 from music_assistant.helpers.datetime import utc
+from music_assistant.models.auth_provider import AuthProvider
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -61,6 +66,64 @@ def _identity(subject: str = "sub-1", issuer: str = ISSUER) -> ExternalIdentity:
         display_name="Person",
         claims={"groups": ["music"]},
     )
+
+
+def _load_auth_provider(
+    mass: MusicAssistant, instance_id: str, sign_in_method_id: str, label: str
+) -> None:
+    """
+    Load an auth provider on the server.
+
+    :param mass: The server.
+    :param instance_id: The instance id of the provider.
+    :param sign_in_method_id: The id clients start a sign-in with.
+    :param label: The label of its sign-in button.
+    """
+    provider = MagicMock(spec=AuthProvider)
+    provider.instance_id = instance_id
+    provider.sign_in_method_id = sign_in_method_id
+    provider.sign_in_label = label
+    provider.available = True
+    provider.unloading = False
+    mass._providers[instance_id] = provider
+
+
+async def _link(auth_manager: AuthenticationManager, user: User, kind: str) -> str:
+    """
+    Give a user an identity or a Home Assistant link and return its identity_id.
+
+    :param auth_manager: The authentication manager.
+    :param user: The user.
+    :param kind: "oidc" or "homeassistant".
+    """
+    if kind == "homeassistant":
+        link = await auth_manager.link_user_to_provider(
+            user, AuthProviderType.HOME_ASSISTANT, f"ha-{user.username}"
+        )
+        return link.link_id
+    await auth_manager.identities.add_identity(
+        user.user_id, "oidc--main", _identity(f"sub-{user.username}")
+    )
+    stored = await auth_manager.identities.get_identity(ISSUER, f"sub-{user.username}")
+    assert stored is not None
+    return stored.identity_id
+
+
+async def _is_linked(auth_manager: AuthenticationManager, user: User, kind: str) -> bool:
+    """
+    Return whether a sign-in with the identity that _link gave a user finds that user.
+
+    :param auth_manager: The authentication manager.
+    :param user: The user.
+    :param kind: "oidc" or "homeassistant".
+    """
+    if kind == "homeassistant":
+        return bool(
+            await auth_manager.get_user_by_provider_link(
+                AuthProviderType.HOME_ASSISTANT, f"ha-{user.username}"
+            )
+        )
+    return bool(await auth_manager.identities.get_identity(ISSUER, f"sub-{user.username}"))
 
 
 async def _get_email(auth_manager: AuthenticationManager, user_id: str) -> str | None:
@@ -285,3 +348,234 @@ async def test_the_email_of_a_user_is_returned_with_the_user(
     }
     set_current_user(await auth_manager.get_user(created.user_id))
     assert (await auth_manager.get_current_user_info()).email == "person@example.com"
+
+
+async def test_a_user_lists_its_own_identities(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """Identities and the Home Assistant link are listed in one shape, the password is not."""
+    _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
+    _load_auth_provider(mass_minimal, "hass_auth", "homeassistant", "Our Home Assistant")
+    user = await auth_manager.create_user(username="person")
+    other = await auth_manager.create_user(username="other")
+    await auth_manager.link_user_to_provider(user, AuthProviderType.BUILTIN, "password-hash")
+    link_id = await _link(auth_manager, user, "homeassistant")
+    signed_in_at = utc()
+    await auth_manager.identities.add_identity(
+        user.user_id, "oidc--main", _identity("the-subject"), last_login_at=signed_in_at
+    )
+    await _link(auth_manager, other, "oidc")
+    set_current_user(user)
+
+    home_assistant, oidc = await auth_manager.get_identities()
+
+    assert home_assistant.identity_id == link_id
+    assert home_assistant.user_id == user.user_id
+    assert home_assistant.provider_type == AuthProviderType.HOME_ASSISTANT
+    assert home_assistant.provider_id == "homeassistant"
+    assert home_assistant.provider_name == "Our Home Assistant"
+    assert home_assistant.issuer == "homeassistant"
+    assert home_assistant.email is None
+    assert home_assistant.display_name is None
+    assert home_assistant.last_login_at is None
+    assert home_assistant.created_at < oidc.created_at
+    assert oidc.user_id == user.user_id
+    assert oidc.provider_type == AuthProviderType.OIDC
+    assert oidc.provider_id == "oidc--main"
+    assert oidc.provider_name == "Company login"
+    assert oidc.issuer == ISSUER
+    assert oidc.email == "Person@Example.com"
+    assert oidc.email_verified
+    assert oidc.display_name == "Person"
+    assert oidc.last_login_at == signed_in_at
+    served = f"{home_assistant.to_json()}{oidc.to_json()}"
+    for private in ("the-subject", "ha-person", "groups", "claims", "username", "password-hash"):
+        assert private not in served
+
+
+async def test_an_identity_keeps_a_name_without_its_provider(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The issuer's host names an identity whose provider is gone."""
+    user = await auth_manager.create_user(username="person")
+    await _link(auth_manager, user, "oidc")
+    await _link(auth_manager, user, "homeassistant")
+    set_current_user(user)
+
+    assert [one.provider_name for one in await auth_manager.get_identities()] == [
+        "idp.example.com",
+        "Home Assistant",
+    ]
+
+
+async def test_listing_the_identities_of_another_user_needs_a_scope(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Only a caller with the users.read scope lists the identities of another user."""
+    user = await auth_manager.create_user(username="person")
+    identity_id = await _link(auth_manager, user, "oidc")
+    set_current_user(await auth_manager.create_user(username="other"))
+
+    with pytest.raises(InsufficientPermissions, match=r"users\.read"):
+        await auth_manager.get_identities(user.user_id)
+
+    set_current_user(await auth_manager.create_user(username="service", role=UserRole.SERVICE))
+    listed = await auth_manager.get_identities(user.user_id)
+    assert [one.identity_id for one in listed] == [identity_id]
+    with pytest.raises(InvalidDataError, match="User not found"):
+        await auth_manager.get_identities("gone")
+    set_current_user(user)
+    assert await auth_manager.get_identities(user.user_id) == listed
+
+
+async def test_an_admin_unlinks_an_identity_of_a_disabled_user(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The identities of a disabled user can still be listed and unlinked."""
+    admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="person")
+    identity_id = await _link(auth_manager, user, "oidc")
+    set_current_user(admin)
+    await auth_manager.disable_user(user.user_id)
+
+    assert len(await auth_manager.get_identities(user.user_id)) == 1
+    await auth_manager.unlink_identity(identity_id, user.user_id)
+
+    assert await auth_manager.get_identities(user.user_id) == []
+
+
+@pytest.mark.parametrize("kind", ["oidc", "homeassistant"])
+async def test_a_user_with_a_password_unlinks_its_own_identity(
+    auth_manager: AuthenticationManager, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    """An unlinked identity no longer finds the user, and the password stays."""
+    user = await auth_manager.create_user(username="person")
+    await auth_manager.link_user_to_provider(user, AuthProviderType.BUILTIN, "password-hash")
+    identity_id = await _link(auth_manager, user, kind)
+    token = await auth_manager.create_token(user, "Session")
+    set_current_user(user)
+    assert await _is_linked(auth_manager, user, kind)
+
+    with caplog.at_level("INFO"):
+        await auth_manager.unlink_identity(identity_id)
+
+    assert not await _is_linked(auth_manager, user, kind)
+    assert await auth_manager.get_identities() == []
+    assert await auth_manager.get_user_by_provider_link(AuthProviderType.BUILTIN, "password-hash")
+    assert await auth_manager.authenticate_with_token(token)
+    provider_id = "oidc--main" if kind == "oidc" else "homeassistant"
+    (logged,) = [record.message for record in caplog.records if "unlinked" in record.message]
+    assert logged == f"Sign-in with '{provider_id}' unlinked from user 'person' by user 'person'"
+
+
+@pytest.mark.parametrize("kind", ["oidc", "homeassistant"])
+async def test_a_user_can_not_unlink_its_last_way_in(
+    auth_manager: AuthenticationManager, kind: str
+) -> None:
+    """The last identity of a user without a password stays until there is another way in."""
+    user = await auth_manager.create_user(username="person")
+    identity_id = await _link(auth_manager, user, kind)
+    set_current_user(user)
+
+    for user_id in (None, user.user_id):
+        with pytest.raises(InvalidDataError) as excinfo:
+            await auth_manager.unlink_identity(identity_id, user_id)
+        assert excinfo.value.translation_key == "last_sign_in_method"
+    assert await _is_linked(auth_manager, user, kind)
+
+    await _link(auth_manager, user, "homeassistant" if kind == "oidc" else "oidc")
+    await auth_manager.unlink_identity(identity_id)
+    assert not await _is_linked(auth_manager, user, kind)
+
+
+async def test_an_admin_keeps_its_own_last_way_in(auth_manager: AuthenticationManager) -> None:
+    """The scope to manage users does not let an administrator lock itself out."""
+    admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
+    identity_id = await _link(auth_manager, admin, "oidc")
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.unlink_identity(identity_id, admin.user_id)
+    assert excinfo.value.translation_key == "last_sign_in_method"
+
+
+async def test_two_unlinks_at_once_leave_a_way_in(auth_manager: AuthenticationManager) -> None:
+    """A user that unlinks both of its identities at the same time keeps one of them."""
+    user = await auth_manager.create_user(username="person")
+    identity_ids = [
+        await _link(auth_manager, user, "oidc"),
+        await _link(auth_manager, user, "homeassistant"),
+    ]
+    set_current_user(user)
+
+    results = await asyncio.gather(
+        *(auth_manager.unlink_identity(identity_id) for identity_id in identity_ids),
+        return_exceptions=True,
+    )
+
+    assert sum(isinstance(result, InvalidDataError) for result in results) == 1
+    assert len(await auth_manager.get_identities()) == 1
+
+
+@pytest.mark.parametrize("kind", ["oidc", "homeassistant"])
+async def test_unlinking_an_identity_of_another_user_needs_a_scope(
+    auth_manager: AuthenticationManager, kind: str
+) -> None:
+    """Only a manager of users unlinks for another user, also the last way in."""
+    user = await auth_manager.create_user(username="person")
+    identity_id = await _link(auth_manager, user, kind)
+    # reading users is not enough
+    set_custom_role_scopes({"reader": {Scope.USERS_READ}})
+    try:
+        set_current_user(await auth_manager.create_user(username="reader", role="reader"))
+        with pytest.raises(InsufficientPermissions, match=r"users\.manage"):
+            await auth_manager.unlink_identity(identity_id, user.user_id)
+    finally:
+        set_custom_role_scopes({})
+    assert await _is_linked(auth_manager, user, kind)
+
+    set_current_user(await auth_manager.create_user(username="admin", role=UserRole.ADMIN))
+    await auth_manager.unlink_identity(identity_id, user.user_id)
+    assert not await _is_linked(auth_manager, user, kind)
+
+
+@pytest.mark.parametrize("kind", ["oidc", "homeassistant"])
+async def test_an_identity_of_another_user_is_not_found(
+    auth_manager: AuthenticationManager, kind: str
+) -> None:
+    """An identity that is not of the given user is refused like one that does not exist."""
+    owner = await auth_manager.create_user(username="owner")
+    user = await auth_manager.create_user(username="person")
+    admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
+    identity_id = await _link(auth_manager, owner, kind)
+    errors = []
+
+    for caller, unlink_id, user_id in (
+        (user, "unknown", None),
+        (user, identity_id, None),
+        (admin, identity_id, None),
+        (admin, identity_id, user.user_id),
+    ):
+        set_current_user(caller)
+        with pytest.raises(InvalidDataError) as excinfo:
+            await auth_manager.unlink_identity(unlink_id, user_id)
+        assert excinfo.value.translation_key == "identity_not_found"
+        errors.append(str(excinfo.value))
+
+    assert len(set(errors)) == 1
+    assert await _is_linked(auth_manager, owner, kind)
+
+
+async def test_a_password_is_not_unlinked(auth_manager: AuthenticationManager) -> None:
+    """The password link of a user is no identity, also not for an administrator."""
+    admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="person")
+    link = await auth_manager.link_user_to_provider(user, AuthProviderType.BUILTIN, "password-hash")
+
+    for caller in (user, admin):
+        set_current_user(caller)
+        with pytest.raises(InvalidDataError) as excinfo:
+            await auth_manager.unlink_identity(link.link_id, user.user_id)
+        assert excinfo.value.translation_key == "identity_not_found"
+
+    assert await auth_manager.get_user_by_provider_link(AuthProviderType.BUILTIN, "password-hash")
