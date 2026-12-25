@@ -7,15 +7,10 @@ from aiomusiccast.capabilities import NumberSetter as MCNumberSetter
 from aiomusiccast.capabilities import OptionSetter as MCOptionSetter
 from aiomusiccast.capabilities import TextSensor as MCTextSensor
 
-from music_assistant.constants import (
-    CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED,
-    create_sample_rates_config_entry,
-)
+from music_assistant.constants import create_sample_rates_config_entry
 
 # Constants for players
-# icy didn't matter for me testing it.
 PLAYER_CONFIG_ENTRIES = [
-    CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED,
     create_sample_rates_config_entry(max_sample_rate=192000, max_bit_depth=24),
 ]
 # player id is {device_id}{ZONE_SPLITTER}{zone_name}
@@ -74,11 +69,11 @@ MC_NETUSB_SOURCE_IDS = [
     "juke",
     "radiko",
 ]
-MC_CONTROL_SOURCE_IDS = MC_NETUSB_SOURCE_IDS
-MC_CONTROL_SOURCE_IDS.append(
+MC_CONTROL_SOURCE_IDS = [
+    *MC_NETUSB_SOURCE_IDS,
     # tuner can be controlled, will change the station
     "tuner",
-)
+]
 
 # for most sound modes we can just split at '_' and capitalize
 # here are some exceptions:

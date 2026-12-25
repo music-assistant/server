@@ -19,6 +19,7 @@ import pytest
 
 from music_assistant import __main__ as main_module
 from music_assistant.constants import MASS_LOGGER_NAME
+from music_assistant.helpers.diagnostics import sanitize_log
 
 
 def _arguments(monkeypatch: pytest.MonkeyPatch, *argv: str) -> Any:
@@ -125,6 +126,24 @@ def test_setup_logger_writes_to_a_log_file_in_the_data_directory(tmp_path: Path)
     assert "hello from the test" in (tmp_path / "musicassistant.log").read_text()
     assert logging.getLogger(MASS_LOGGER_NAME).level == logging.DEBUG
     assert logging.getLogger("aiosqlite").level == logging.WARNING
+
+
+@pytest.mark.usefixtures("restored_logging")
+def test_log_file_is_sanitized_per_record(tmp_path: Path) -> None:
+    """What sanitize_log() takes for a record is one in the format of the log file."""
+    with patch.object(main_module, "install_diagnostics_log_handler"):
+        main_module.setup_logger(str(tmp_path), "INFO")
+    logger = logging.getLogger(MASS_LOGGER_NAME)
+    # without its closing quote, only the end of the record tells where the password ends
+    logger.info('password="open sesame')
+    logger.info("Music Assistant is ready")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    log = sanitize_log((tmp_path / "musicassistant.log").read_text())
+
+    assert "sesame" not in log
+    assert "Music Assistant is ready" in log
 
 
 @pytest.mark.usefixtures("restored_logging")

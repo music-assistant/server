@@ -24,6 +24,7 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, CONF_SAMPLE_RATES, PlaybackMethod
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.raumfeld.constants import PLAYER_CONFIG_ENTRIES
 from music_assistant.providers.raumfeld.helpers import library_uri, play_mode_for
 from music_assistant.providers.raumfeld.player import (
@@ -40,7 +41,7 @@ from music_assistant.providers.raumfeld.player import (
     _near_track_end,
 )
 from music_assistant.providers.raumfeld.upnp import SERVICE_AV_TRANSPORT, SERVICE_RENDERING_CONTROL
-from tests.common import MockProvider
+from tests.common import MockProvider, use_queue_id_binding
 
 BASE_URL = "http://mass.local:8097"
 # a track of the room's queue with flow mode off, in a codec that can be a file
@@ -83,6 +84,7 @@ def _flow_player() -> RaumfeldPlayer:
     mass = MagicMock()
     mass.streams.base_url = BASE_URL
     player.mass = mass
+    use_queue_id_binding(mass.player_queues)
     player._provider = MagicMock(get_protocol=lambda pid: player.mass.players.get_protocol(pid))
     return player
 
@@ -188,7 +190,7 @@ def test_continuous_stream_is_the_default_playback_method() -> None:
 
 def test_a_room_fetches_files() -> None:
     """A room gets a track as a file where that is possible, so no setting has to tell."""
-    assert _flow_player().fetches_files is True
+    assert PlaybackQuirk.FETCHES_FILES in _flow_player().playback_quirks
 
 
 def test_a_room_plays_flac_by_default() -> None:
@@ -1526,6 +1528,7 @@ def _zone_player() -> tuple[RaumfeldPlayer, AsyncMock]:
     mass = MagicMock()
     mass.streams.base_url = BASE_URL
     mass.streams.resolve_stream_url = AsyncMock(return_value=f"{BASE_URL}/flow/x.flac")
+    use_queue_id_binding(mass.player_queues)
     player.mass = mass
     action = AsyncMock()
     player._transport_action = action  # type: ignore[method-assign]
@@ -1709,6 +1712,7 @@ def _taken_leader(queue_state: PlaybackState) -> tuple[RaumfeldPlayer, MagicMock
     mass = MagicMock()
     mass.players.get_active_queue.return_value = queue
     player.mass = mass
+    use_queue_id_binding(mass.player_queues)
     return player, mass
 
 

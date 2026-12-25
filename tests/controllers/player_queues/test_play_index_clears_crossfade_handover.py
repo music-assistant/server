@@ -11,6 +11,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "sonos-1"
 PROVIDER = "spotify--1"
@@ -38,7 +39,7 @@ def _track(item_id: str) -> QueueItem:
 
 def _controller(items: list[QueueItem]) -> PlayerQueuesController:
     """Build a bare controller holding the tracks, with everything beyond the start stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Sonos", available=True, items=len(items)

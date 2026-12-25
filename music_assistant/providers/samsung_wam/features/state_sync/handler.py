@@ -178,7 +178,9 @@ class StateSyncHandler(WamPlayerFeatureBase):
 
         queue_id = None
         if (player := self.player.player) and (
-            queue := self.mass.player_queues.get(player.player_id)
+            queue := self.mass.player_queues.get(
+                self.mass.player_queues.queue_id_for(player.player_id)
+            )
         ):
             queue_id = queue.queue_id
 

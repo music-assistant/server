@@ -13,6 +13,7 @@ from music_assistant_models.media_items import ItemMapping, ProviderMapping, Tra
 from music_assistant.controllers.music.favorites import DislikedTrackKeys
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 from music_assistant.helpers.provider_access import PlaybackSources
 
@@ -136,7 +137,9 @@ async def test_a_dynamic_batch_of_only_disliked_tracks_is_empty() -> None:
 async def test_a_track_the_user_added_to_a_dynamic_queue_is_kept() -> None:
     """What the user added by name is theirs to hear, dislike or not: the loader never filters."""
     loader = _loader(userid=USER_ID)
-    loader._managed_pool.fill = AsyncMock(return_value=[_track(DISLIKED), _track(LIKED)])
+    loader._managed_pool.fill = AsyncMock(
+        return_value=[ResolvedItem(_track(DISLIKED)), ResolvedItem(_track(LIKED))]
+    )
 
     await QueueLoaderMixin._fill_dynamic_tracks(loader, QUEUE_ID)
 

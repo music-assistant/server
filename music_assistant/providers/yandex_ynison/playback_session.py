@@ -65,6 +65,7 @@ class PlaybackSession:
         self.session_id: str | None = None
         self.track_id: str | None = None
         self.index = -1
+        self.queue_length = -1
         self.progress_ms = 0
         self.duration_ms = 0
         self.externally_paused = False

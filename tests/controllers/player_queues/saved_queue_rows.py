@@ -13,7 +13,7 @@ from typing import Any
 
 # 2.11 betas and release candidates: the state envelope of `PlayerQueueData.to_cache` and the
 # items of `items_to_cache`, from before the code saved the play-next picks, the Smart Fades batch
-# end and the Autoplay mark of an item.
+# end, the Autoplay mark of an item and the used-up sources of a mix.
 STATE_2_11: dict[str, Any] = {
     "cache_format_version": 1,
     "queue": {
@@ -442,6 +442,7 @@ ITEMS_2_11: list[dict[str, Any]] = [
 # one of these rows.
 STATE_CURRENT: dict[str, Any] = {
     **STATE_2_11,
+    "retired_source_items": [],
     "fade_ordered_until": "item_2",
     "play_next_item_ids": ["item_1", "item_2"],
 }

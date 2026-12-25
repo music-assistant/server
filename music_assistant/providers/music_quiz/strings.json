@@ -41,6 +41,7 @@
     "music_quiz_answer_duration_max": "The answer duration must be at most {0} seconds.",
     "music_quiz_source_required": "At least one source is required.",
     "music_quiz_sources_unavailable": "None of the configured sources could be loaded.",
+    "music_quiz_sources_not_shared": "None of the selected music is on a music source shared with Everyone, including guests.",
     "music_quiz_source_count_max": "Music Quiz supports at most {0} sources.",
     "music_quiz_invalid_difficulty": "The selected difficulty is not valid.",
     "music_quiz_invalid_language": "The selected Trivia language is not valid.",

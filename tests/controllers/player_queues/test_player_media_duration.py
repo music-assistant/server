@@ -10,6 +10,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 FULL_DURATION = 300
@@ -19,7 +20,7 @@ def _controller_with_item(
     seek_position: int = 0, streamdetails_duration: int | None = FULL_DURATION
 ) -> tuple[PlayerQueuesController, QueueItem]:
     """Build a bare controller holding a single track, optionally seeked into."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue_item = QueueItem(
         queue_id=QUEUE_ID,
         queue_item_id="item1",

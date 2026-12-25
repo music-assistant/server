@@ -13,8 +13,8 @@ the parts that must survive a restart; the wire model itself carries no cache lo
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple
+from dataclasses import MISSING, dataclass, field, fields
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import (
@@ -55,6 +55,20 @@ class SleepTimerTarget(NamedTuple):
     stop_position: float
 
 
+class RunningPlay(NamedTuple):
+    """A play of a queue's current item that runs on while the item's next play is loaded."""
+
+    session_id: str
+    queue_item_id: str
+    # the position in the item the play started at, and how far it got, in seconds
+    start: float
+    reached: float = 0
+    # the position from the start of the play a seek in it went to, while the player can still
+    # report from before it, and the monotonic time of the seek
+    seek_target: float | None = None
+    seek_time: float = 0
+
+
 @dataclass(slots=True)
 class PlayerQueueData:
     """The complete server-side record for a queue: the wire `PlayerQueue` plus all server-only state."""
@@ -65,6 +79,9 @@ class PlayerQueueData:
     # the full media items behind the queue's dynamic `sources`; mutated as finite sources are
     # added and retired, projected onto the lighter `queue.sources` for the wire
     source_items: list[MediaItemType] = field(default_factory=list)
+    # the finite sources the managed pool used up, listed behind `source_items` on the wire while
+    # the current or an upcoming item still comes from them. Persisted.
+    retired_source_items: list[MediaItemType] = field(default_factory=list)
     # the parent media items the user enqueued; the seed for autoplay's "similar" mode.
     # Persisted so autoplay survives a restart.
     enqueued_media_items: list[MediaItemType] = field(default_factory=list)
@@ -124,6 +141,9 @@ class PlayerQueueData:
     # the play log entry the player's flow stream position was last found in; each pass of a
     # repeating item has an entry of its own
     flow_log_entry_playing: PlayLogEntry | None = None
+    # the play of the current item that runs on while the stream details of an item that repeats
+    # itself already start its next play
+    running_play: RunningPlay | None = None
     # queue_item_id most recently handed to the player as the next item
     next_item_id_enqueued: str | None = None
     # the player can still replace the next item it was handed, until shortly before it plays
@@ -192,6 +212,7 @@ class PlayerQueueData:
             "enqueued_media_items": [item.to_dict() for item in self.enqueued_media_items],
             "credited_albums": sorted(self.credited_albums),
             "source_items": [item.to_dict() for item in self.source_items],
+            "retired_source_items": [item.to_dict() for item in self.retired_source_items],
             "userid": self.userid,
             "autoplay_override": self.autoplay_override,
             "crossfade_override": self.crossfade_override,
@@ -217,13 +238,18 @@ class PlayerQueueData:
 
     @classmethod
     def from_cache(
-        cls, state_data: dict[str, Any], items_data: list[dict[str, Any]]
+        cls,
+        state_data: dict[str, Any],
+        items_data: list[dict[str, Any]],
+        queue_id: str | None = None,
     ) -> PlayerQueueData:
         """
         Rebuild a `PlayerQueueData` from its cached state and items.
 
         :param state_data: The cached state dict (as written by `to_cache`).
         :param items_data: The cached queue items (as written by `items_to_cache`).
+        :param queue_id: The id the queue and its items get, in place of the one stored with
+            them; the stored one when omitted.
         """
         stored_version = state_data.get("cache_format_version")
         if stored_version is not None and stored_version != CACHE_FORMAT_VERSION:
@@ -246,6 +272,8 @@ class PlayerQueueData:
         raw_sources = queue_data.get("sources", queue_data.get("radio_source", []))
         wire = {k: v for k, v in queue_data.items() if k not in ("sources", "radio_source")}
         queue = PlayerQueue.from_dict(wire)
+        if queue_id is not None:
+            queue.queue_id = queue_id
         # reset the play-action-in-progress flag on restore (MA may have been killed mid-action)
         queue.extra_attributes[ATTR_PLAY_ACTION_IN_PROGRESS] = False
         # the hold of an announcement ended with the restart, also in a cache that still has it
@@ -263,6 +291,13 @@ class PlayerQueueData:
             if not isinstance(item, ItemMapping)
         ]
         source_items = cls._source_items_from_cache(state_data, queue, enqueued_media_items)
+        retired_source_items = [
+            item
+            for item in cls._deserialize_media(
+                state_data.get("retired_source_items"), queue.queue_id, "retired source item"
+            )
+            if not isinstance(item, ItemMapping)
+        ]
         queue.is_dynamic = has_dynamic_source(source_items)
         items: list[QueueItem] = []
         for item_data in items_data:
@@ -275,6 +310,8 @@ class PlayerQueueData:
                 continue
             if cached_without_user:
                 item.userid = state_data.get("userid")
+            if queue_id is not None:
+                item.queue_id = queue_id
             if item.media_type == MediaType.AUDIO_SOURCE:
                 # a live source plays when it is selected on a player, never from a queue: one
                 # that a stored queue still holds stays in its place as an unavailable item
@@ -288,6 +325,7 @@ class PlayerQueueData:
             queue=queue,
             items=items,
             source_items=source_items,
+            retired_source_items=retired_source_items,
             enqueued_media_items=enqueued_media_items,
             credited_albums=set(state_data.get("credited_albums") or []),
             userid=state_data.get("userid"),
@@ -337,6 +375,143 @@ class PlayerQueueData:
             )
             if not isinstance(item, ItemMapping)
         ]
+
+
+# What a move of the music to another player, which swaps the queues of the two players, does with
+# each field of a queue: a field of the wire `PlayerQueue` as `queue.<name>`, one of
+# `PlayerQueueData` by its name. Every field is in exactly one of the three groups.
+# The content and its play settings go along with the queue to the other player.
+FIELDS_THAT_MOVE: Final = frozenset(
+    {
+        "queue.queue_id",
+        "queue.items",
+        "queue.current_index",
+        "queue.current_item",
+        "queue.next_item",
+        "queue.sources",
+        "queue.is_dynamic",
+        "queue.ended",
+        "queue.shuffle_enabled",
+        "queue.repeat_mode",
+        "queue.crossfade_enabled",
+        "queue.autoplay_enabled",
+        "queue.elapsed_time",
+        "queue.elapsed_time_last_updated",
+        "queue.resume_pos",
+        "queue.playback_speed",
+        "queue.extra_attributes",
+        "items",
+        "source_items",
+        "retired_source_items",
+        "enqueued_media_items",
+        "credited_albums",
+        "userid",
+        "fade_ordered_until",
+        "play_next_item_ids",
+        "autoplay_override",
+        "crossfade_override",
+        "own_play_action",
+        "play_action_refcount",
+        "running_play",
+        "last_counted_play",
+        "flow_buffer_completed",
+        "flow_queue_exhausted",
+        "flow_started_over",
+        "flow_restarted_session_id",
+        "flow_restart_times",
+        "next_item_id_enqueued",
+        "next_item_replaceable",
+        "next_item_id_preparing",
+        "failed_source_items",
+        "audio_buffers",
+        "items_cache_dirty",
+        "last_saved_state",
+        "announcement_position",
+    }
+)
+# Of what mirrors the player, whether its player plays the queue: a queue that moves while it plays
+# keeps these, as the player it moves to plays it on.
+PLAY_STATE_OF_THE_PLAYER: Final = frozenset({"queue.active", "queue.state"})
+# What mirrors the player (its name, availability, state and the overlay its stream carries)
+# stays with the player: the two queues exchange these.
+FIELDS_OF_THE_PLAYER: Final = frozenset(
+    {
+        *PLAY_STATE_OF_THE_PLAYER,
+        "queue.display_name",
+        "queue.available",
+        "queue.overlay_enabled",
+        "queue.overlay_source",
+        "queue.overlay_volume",
+    }
+)
+# What describes the play on the player a queue leaves goes back to its default on both queues.
+FIELDS_RESET_BY_A_MOVE: Final = frozenset(
+    {
+        "queue.index_in_buffer",
+        "queue.flow_mode",
+        "queue.smart_fades_active",
+        "queue.crossfade_available",
+        "queue.smart_shuffle_active",
+        "queue.last_locked_index",
+        "halted_by_command",
+        "prev_state",
+        "flow_mode_stream_log",
+        "flow_log_entry_playing",
+        "transitioning",
+        "session_id",
+        "started_session_id",
+        "played_session_id",
+        "last_served_item_id",
+        "served_item_ids",
+        "pending_skip_seconds",
+        "pending_skip_item_id",
+        "sleep_timer_target",
+        "sleep_timer_stopped_target",
+    }
+)
+
+
+def exchange_fields_of_the_player(
+    first: PlayerQueueData, second: PlayerQueueData, *, play_state: bool = True
+) -> None:
+    """
+    Exchange the fields of `FIELDS_OF_THE_PLAYER` between two queues whose players swap them.
+
+    :param first: One of the two queues.
+    :param second: The other queue.
+    :param play_state: Exchange those of `PLAY_STATE_OF_THE_PLAYER` too; each queue keeps its
+        own when False.
+    """
+    for name in FIELDS_OF_THE_PLAYER:
+        if not play_state and name in PLAY_STATE_OF_THE_PLAYER:
+            continue
+        first_owner, attribute = _field_owner(first, name)
+        second_owner, _ = _field_owner(second, name)
+        first_value = getattr(first_owner, attribute)
+        setattr(first_owner, attribute, getattr(second_owner, attribute))
+        setattr(second_owner, attribute, first_value)
+
+
+def reset_fields_of_a_move(queue_data: PlayerQueueData) -> None:
+    """
+    Put the fields of `FIELDS_RESET_BY_A_MOVE` of a queue that moves back to their defaults.
+
+    :param queue_data: The queue that moves to another player.
+    """
+    for name in FIELDS_RESET_BY_A_MOVE:
+        owner, attribute = _field_owner(queue_data, name)
+        owner_field = next(item for item in fields(owner) if item.name == attribute)
+        if owner_field.default_factory is not MISSING:
+            setattr(owner, attribute, owner_field.default_factory())
+        else:
+            setattr(owner, attribute, owner_field.default)
+
+
+def _field_owner(queue_data: PlayerQueueData, name: str) -> tuple[Any, str]:
+    """Return the object that holds a field of a swap group, and the field's attribute name."""
+    if name.startswith("queue."):
+        return queue_data.queue, name.removeprefix("queue.")
+    return queue_data, name
 
 
 @dataclass(frozen=True, slots=True)

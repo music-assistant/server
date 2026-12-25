@@ -39,11 +39,11 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 MODULE = "music_assistant.controllers.player_queues.queue_loader"
 # the queue as the user loaded it, its first track playing
@@ -89,7 +89,7 @@ def ctrl(monkeypatch: pytest.MonkeyPatch) -> Any:
     Starting playback is stubbed: the queue only moves onto the item it was asked to play.
     """
     monkeypatch.setattr(random, "sample", _scramble)
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = Mock()
     controller.mass = MagicMock()
     controller.mass.players.get_player = Mock(
@@ -397,8 +397,11 @@ async def test_a_transferred_queue_keeps_the_autoplay_mark(ctrl: Any) -> None:
 
     await ctrl.transfer_queue("q1", "q2", auto_play=False)
 
-    assert _order(ctrl, "q2") == ["A", "B", "X", "Y"]
-    assert _autoplay_ids(ctrl, "q2") == ["X", "Y"]
+    # the player "q2" holds the queue "q1" now
+    assert ctrl.queue_id_for("q2") == "q1"
+    assert _order(ctrl, "q1") == ["A", "B", "X", "Y"]
+    assert _autoplay_ids(ctrl, "q1") == ["X", "Y"]
+    assert _order(ctrl, ctrl.queue_id_for("q1")) == []
 
 
 # --- what each refill marks ---
@@ -506,7 +509,7 @@ async def test_the_next_episode_is_marked() -> None:
 async def test_the_refill_of_a_dynamic_source_is_not_marked() -> None:
     """The tracks a dynamic source tops the queue up with are what the user chose to play."""
     loader = _loader()
-    loader._managed_pool.fill = AsyncMock(return_value=[_track("X")])
+    loader._managed_pool.fill = AsyncMock(return_value=[ResolvedItem(_track("X"))])
 
     await QueueLoaderMixin._fill_dynamic_tracks(loader, "q1")
 

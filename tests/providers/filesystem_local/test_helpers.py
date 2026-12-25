@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from music_assistant.providers.filesystem_local.helpers import (
     FileSystemItem,
+    get_audiobook_folder,
     get_folder_signature,
     get_valid_isrcs,
     sorted_scandir,
@@ -111,6 +112,35 @@ def test_folder_signature_cannot_be_forged_by_a_filename() -> None:
     forged = [_file_item("a.mp3:1700000000:1024|b.mp3", checksum="1800000000", file_size=2048)]
 
     assert get_folder_signature(forged) != get_folder_signature(real)
+
+
+def test_a_disc_folder_belongs_to_the_audiobook_folder_above_it() -> None:
+    """A disc folder inside another folder belongs to the book of that folder."""
+    for folder in (
+        "Author/Book/CD1",
+        "Author/Book/cd 2",
+        "Author/Book/Disc 004",
+        "Author/Book/Disk3",
+        "Author/Book/Disc_1",
+        "Author/Book/Disc 1 - The Beginning",
+        "Author/Book/DVD 1",
+    ):
+        assert get_audiobook_folder(folder) == "Author/Book"
+
+
+def test_other_folders_are_audiobook_folders_of_their_own() -> None:
+    """A volume or part folder and a disc folder at the root of the source hold a book."""
+    for folder in (
+        "Author/Series/Volume 1",
+        "Author/Series/Vol 2",
+        "Author/Book/Part 1",
+        "Author/Book/CD1a",
+        "Author/Discography",
+        "Author/Book",
+        "CD1",
+        "",
+    ):
+        assert get_audiobook_folder(folder) == folder
 
 
 def test_get_valid_isrcs_discards_invalid_values(caplog: pytest.LogCaptureFixture) -> None:

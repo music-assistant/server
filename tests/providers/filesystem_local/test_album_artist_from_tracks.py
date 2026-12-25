@@ -34,6 +34,7 @@ class Library:
         """
         self.root = root
         self.tags: dict[str, dict[str, str]] = {}
+        self.durations: dict[str, float] = {}
 
     def add(self, path: str, **tags: str) -> None:
         """
@@ -60,6 +61,17 @@ class Library:
         modified = file.stat().st_mtime + 10
         os.utime(file, (modified, modified))
 
+    def replace(self, path: str, duration: float, **tags: str) -> None:
+        """
+        Put another audio file in the place of a file.
+
+        :param path: The path of the file in the folder of the source.
+        :param duration: The length of the new file in seconds.
+        :param tags: The tags of the new file.
+        """
+        self.durations[str(self.root / path)] = duration
+        self.change(path, **tags)
+
     def remove(self, path: str) -> None:
         """
         Remove a file.
@@ -83,7 +95,7 @@ class Library:
             bits_per_sample=16,
             format="mp3",
             bit_rate=128,
-            duration=180.0,
+            duration=self.durations.get(path, 180.0),
             tags={"title": Path(path).stem, **self.tags[path]},
             has_cover_image=False,
             filename=Path(path).name,

@@ -203,7 +203,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 target = self.get_playback_owner(player) if to_playback_owner else player
                 # the queue the target plays, which shows the start from the start of the
                 # power on while it does not play
-                queue_id = target.active_source or target.player_id
+                queue_id = self.queue_id_for_source(target.player_id, target.active_source)
                 with ExitStack() as showing:
                     if is_switched_off and switched_off == SwitchedOffAction.POWER_ON:
                         showing.enter_context(self.mass.player_queues._show_play_action(queue_id))

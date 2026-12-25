@@ -94,7 +94,7 @@ async def test_smart_shuffle_pushes_recently_played_to_back(e2e_mass: MusicAssis
     )
     # enable smart shuffle on the queue
     await e2e_mass.config.save_player_queue_config(
-        queue_id,
+        e2e_mass.player_queues.queue_id_for(queue_id),
         {CONF_SMART_SHUFFLE_ENABLED: CONF_VALUE_ENABLED},
     )
 

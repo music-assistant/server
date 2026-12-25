@@ -32,16 +32,21 @@ from music_assistant_models.player import DeviceInfo, OutputProtocol, PlayerMedi
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.constants import EXTERNAL_PAUSE_IDLE_TIMEOUT, PlaybackQuality
+from music_assistant.constants import (
+    EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    IcyMetadata,
+    PlaybackQuality,
+)
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     user_auth_context,
 )
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import AnnouncementFeature
+from music_assistant.models.player_protocol import AnnouncementFeature, PlaybackQuirk
 from music_assistant.providers.sonos.const import (
     PLAYER_SOURCE_MAP,
     SOURCE_AIRPLAY,
@@ -51,6 +56,7 @@ from music_assistant.providers.sonos.const import (
     UPNP_PORT,
 )
 from music_assistant.providers.sonos.player import SonosPlayer, _has_device_feature
+from tests.common import bare_queue_controller, use_queue_id_binding
 from tests.providers.sonos.test_cloud_queue import _error_report, _make_cloud_queue
 
 if TYPE_CHECKING:
@@ -80,20 +86,21 @@ def _bind_player(mass: MusicAssistant | MagicMock) -> tuple[SonosPlayer, MagicMo
     player._marked_asleep = False
     player._woken_from_sleep = False
     player.cloud_queue_id = None
-    player.group_queue_id = None
+    player.cloud_queue_path_tag = None
+    player._renders_group_queue = False
     player._loaded_session_id = None
+    player._played_since_load = True
     player._stepping_out = False
     player._taken_over_item_id = None
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
     player._window_open_end = None
     player._served_bindings = {}
-    player._loaded_session_id = None
     player._ran_dry = (None, set())
     player._evicted_cloud_queue = None
     player._flow_queue_id = None
     player._flow_media = None
-    player._stream_url_offset = None
+    player._stream_position = StreamPositionCounter()
     player._stream_media = None
     player._queue_session_id = None
     player._hand_over_tasks = set()
@@ -661,6 +668,7 @@ def _connected_player() -> tuple[SonosPlayer, MagicMock, MagicMock]:
     """Create a connected player with the attributes the state calculation reads."""
     mass = MagicMock()
     mass.closing = False
+    use_queue_id_binding(mass.player_queues)
     player, client = _bind_player(mass)
     player.connected = True
     player._attr_source_list = []
@@ -1083,7 +1091,7 @@ def _real_queues(queue_id: str, item_ids: list[str]) -> PlayerQueuesController:
         QueueItem(queue_id=queue_id, queue_item_id=x, name=x, duration=180) for x in item_ids
     ]
     queue.items = len(data.items)
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.mass = MagicMock()
     queues._queue_data = {queue_id: data}
     return queues
@@ -2174,7 +2182,7 @@ def test_a_speaker_fetches_files() -> None:
     """Test a speaker asks for a track as a file, where the stream server has one."""
     player, _ = _make_player()
 
-    assert player.fetches_files is True
+    assert PlaybackQuirk.FETCHES_FILES in player.playback_quirks
 
 
 @pytest.mark.parametrize(
@@ -2201,7 +2209,7 @@ def test_a_speaker_shows_the_titles_in_a_stream() -> None:
     """Test a radio station a speaker plays as one stream carries its titles by default."""
     player, _ = _make_player()
 
-    assert player.shows_stream_titles is True
+    assert player.default_icy_metadata is IcyMetadata.BASIC
 
 
 def test_a_speaker_defaults_to_lossless_compressed() -> None:
@@ -2215,4 +2223,4 @@ def test_a_speaker_needs_no_content_length() -> None:
     """Test a stream that is not a file reaches a speaker without a made-up length."""
     player, _ = _make_player()
 
-    assert player.requires_content_length is False
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.playback_quirks

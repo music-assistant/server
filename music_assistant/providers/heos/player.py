@@ -28,7 +28,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlaybackQuirk, PlayerProtocol
 from music_assistant.providers.heos.helpers import media_uri_from_now_playing_media
 
 from .constants import (
@@ -80,9 +80,15 @@ class HeosPlayer(PlayerProtocol):
 
     @property
     def trusts_reported_source(self) -> bool:
-        """Return whether a source the device lists counts as a takeover: an input only."""
-        # a local music source can be Music Assistant's own stream, which HEOS reports as one
-        return self._device.now_playing_media.source_id == const.MUSIC_SOURCE_AUX_INPUT
+        """Return whether a listed source can take over the Music Assistant queue."""
+        # HEOS reports Music Assistant's own URL stream as local music.
+        return self._device.now_playing_media.source_id != const.MUSIC_SOURCE_LOCAL_MUSIC
+
+    @property
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of HEOS in how it wants its audio delivered."""
+        # HEOS stops near 2 GiB when the WAV data chunk declares 0xFFFFFFFF
+        return {PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE}
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -211,6 +217,12 @@ class HeosPlayer(PlayerProtocol):
         """
         prov = cast("HeosPlayerProvider", self.provider)
         self._attr_source_list = prov.music_source_list[:]  # copy so we can modify
+        # Spotify Connect can play even when HEOS omits it from its music source list.
+        spotify_id = str(const.MUSIC_SOURCE_SPOTIFY)
+        if not any(source.id == spotify_id for source in self._attr_source_list):
+            self._attr_source_list.append(
+                PlayerSource(id=spotify_id, name="Spotify", passive=True, can_play_pause=True)
+            )
 
         for input_source in self._listed_inputs():
             own = str(input_source.source_id) == self.protocol_id
@@ -260,6 +272,14 @@ class HeosPlayer(PlayerProtocol):
         """Handle PAUSE command on the player."""
         await self._device.pause()
 
+    async def can_restart_lost_stream(self) -> bool:
+        """Check the device source before restarting an MA URL stream."""
+        # HEOS reports play state and now-playing separately; the player state can lag a takeover.
+        await self._device.refresh_now_playing_media()
+        self._update_player_current_media()
+        self.update_state()
+        return self._device.now_playing_media.source_id == const.MUSIC_SOURCE_LOCAL_MUSIC
+
     async def next_track(self) -> None:
         """Handle NEXT_TRACK command on the player."""
         await self._device.play_next()
@@ -277,6 +297,7 @@ class HeosPlayer(PlayerProtocol):
             media.uri,
         )
 
+        await cast("HeosPlayerProvider", self.provider).wait_for_reconnect()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         self._cancel_ma_playback_transition()
         self._ma_playback_starting = True
@@ -318,17 +339,25 @@ class HeosPlayer(PlayerProtocol):
         if player_ids_to_add is None and player_ids_to_remove is None:
             return
 
+        await cast("HeosPlayerProvider", self.provider).wait_for_reconnect()
         members: list[str] = copy(self._attr_group_members)
 
         #  Make sure we are always in the group
         if self.protocol_id not in members:
             members = [self.protocol_id, *members]
 
+        current_members = copy(members)
         for added_player_id in player_ids_to_add or []:
-            members.append(added_player_id)
+            if added_player_id not in members:
+                members.append(added_player_id)
 
         for removed_player_id in player_ids_to_remove or []:
-            members.remove(removed_player_id)
+            if removed_player_id in members:
+                members.remove(removed_player_id)
+
+        if members == current_members:
+            # the speakers made this change themselves during a controller outage
+            return
 
         if len(members) <= 1:
             await self._heos.remove_group(self._device.player_id)

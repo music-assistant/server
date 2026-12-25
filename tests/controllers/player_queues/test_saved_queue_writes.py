@@ -19,6 +19,7 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 from tests.controllers.player_queues.saved_queue_rows import ITEMS_2_11, STATE_CURRENT
 
 QUEUE_ID = "p1"
@@ -122,7 +123,7 @@ async def test_a_failed_write_is_tried_again_at_the_next_save() -> None:
 
 async def _saved_controller() -> tuple[PlayerQueuesController, AsyncMock]:
     """Build a bare controller with a restored queue whose rows were just saved."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.mass.cache.set = AsyncMock()
     ctrl.logger = MagicMock()

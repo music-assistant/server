@@ -150,6 +150,16 @@ def configure_plex_identity(client_id: str) -> None:
     plexapi.BASE_HEADERS["X-Plex-Client-Identifier"] = client_id
 
 
+def disable_plexapi_auto_reload() -> None:
+    """
+    Make plexapi return a missing attribute as is, instead of requesting the item again.
+
+    Applies to every Plex object created afterwards. An explicit reload() still works.
+    """
+    # plexapi sends that request from a plain attribute read, so it would block the event loop
+    plexapi.CONFIG.data.setdefault("plexapi", {})["autoreload"] = "false"
+
+
 def compute_client_id(plex_provider_id: str, ma_player_id: str) -> str:
     """
     Return the stable Plex client identifier of a Music Assistant player.
@@ -251,11 +261,13 @@ def resolve_server_auth_token(
         resources = account.resources()
     except PlexApiException as err:
         raise PlexServerAccessError("plex.tv did not list the servers of this account") from err
+    # another app using the server's own token can make plex.tv list it as provides="sync"
     resource = next(
         (
             r
             for r in resources
-            if r.clientIdentifier == machine_id and "server" in (r.provides or "")
+            if r.clientIdentifier == machine_id
+            and ("server" in (r.provides or "") or (r.owned and r.product == "Plex Media Server"))
         ),
         None,
     )

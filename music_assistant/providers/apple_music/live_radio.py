@@ -25,6 +25,7 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from pywidevine import PSSH
 
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.streams.constants import HLS_RADIO_INPUT_CATCHUP
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.hls import HLSMediaPlaylist, HLSMediaPlaylistParser, HLSMediaSegment
 from music_assistant.helpers.playlists import parse_m3u
@@ -188,6 +189,8 @@ class AppleMusicLiveRadioManager:
                 "1",
                 "-readrate_initial_burst",
                 INPUT_BURST_SECONDS,
+                "-readrate_catchup",
+                str(HLS_RADIO_INPUT_CATCHUP),
             ],
             can_seek=False,
             allow_seek=False,

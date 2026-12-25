@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -73,6 +74,7 @@ from music_assistant.helpers.compare import (
     get_keep_remasters_apart,
     loose_compare_strings,
     track_durations_agree,
+    track_versions_conflict,
     tracks_share_title_or_artist,
 )
 from music_assistant.helpers.database import UNSET
@@ -120,6 +122,10 @@ PROVIDER_MATCH_ERRORS: Final[tuple[type[Exception], ...]] = (
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
     TimeoutError,
+)
+# the recording a found track is being stored as; no row of another song may take it in
+_RECORDING_BEING_STORED: ContextVar[MusicBrainzRecording | None] = ContextVar(
+    "_RECORDING_BEING_STORED", default=None
 )
 
 
@@ -251,6 +257,8 @@ class TracksController(MediaControllerBase[Track]):
     item_cls = Track
     summary_item_cls = TrackSummary
     not_available_translation_key = "track_not_available_on_music_services"
+    # a track found by its recording id is kept under it, for later lookups and top tracks
+    stored_external_id_types = frozenset({ExternalID.MB_RECORDING})
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
@@ -979,6 +987,7 @@ class TracksController(MediaControllerBase[Track]):
                 int(other.item_id) == int(track.item_id)
                 or len(self._recording_ids(other)) != 1
                 or not track_durations_agree(other, track)
+                or track_versions_conflict(other, track)
                 or not await self._confirm_library_candidate(other, track)
             ):
                 continue
@@ -1078,6 +1087,44 @@ class TracksController(MediaControllerBase[Track]):
                     overwrite=True,
                 )
         return True
+
+    async def correct_recording_ids(self, prov_tracks: Iterable[Track]) -> None:
+        """
+        Correct library tracks that hold their release track id as recording id.
+
+        The external ids of the provider track are stored in its place. Any other external id
+        of the library track is kept.
+
+        :param prov_tracks: Tracks as a provider lists them. One without a MusicBrainz release
+            track id, or not in the library, is ignored.
+        """
+        # the sync leaves an unchanged track alone and an update only adds external ids,
+        # so neither takes a wrong recording id away
+        release_tracks = [
+            (prov_track, release_track_id)
+            for prov_track in prov_tracks
+            if (release_track_id := prov_track.get_external_id(ExternalID.MB_TRACK))
+        ]
+        stored = await self.get_library_items_by_external_id_batch(
+            ExternalID.MB_RECORDING, (release_track_id for _, release_track_id in release_tracks)
+        )
+        for prov_track, release_track_id in release_tracks:
+            if (library_track := stored.get(release_track_id)) is None or not any(
+                mapping.provider_instance == prov_track.provider
+                and mapping.item_id == prov_track.item_id
+                for mapping in library_track.provider_mappings
+            ):
+                continue
+            try:
+                # read again, to keep any id added since the lookup
+                library_track = await self.get_library_item(library_track.item_id)
+            except MediaNotFoundError:
+                continue  # removed in the meantime
+            await self.set_external_ids(
+                library_track.item_id,
+                (library_track.external_ids - {(ExternalID.MB_RECORDING, release_track_id)})
+                | prov_track.external_ids,
+            )
 
     async def get_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
         """Return url to short preview sample."""
@@ -1349,6 +1396,7 @@ class TracksController(MediaControllerBase[Track]):
         ref_albums: list[Album] | None = None,
         *,
         match_remasters: bool = False,
+        first_match_only: bool = False,
     ) -> list[ProviderMapping]:
         """
         Try to find match on (streaming) provider for the provided track.
@@ -1358,6 +1406,7 @@ class TracksController(MediaControllerBase[Track]):
 
         :param match_remasters: Ignore the option that keeps remastered versions apart. Do not
             link such a match to the track.
+        :param first_match_only: Stop at the first playable match instead of collecting every copy.
         """
         if ref_albums is None:
             ref_albums = await self.albums(base_track.item_id, base_track.provider, limit=None)
@@ -1367,10 +1416,15 @@ class TracksController(MediaControllerBase[Track]):
             matches = await self._match_provider_by_isrc(
                 base_track, provider, strict, ref_albums, match_remasters
             )
-        for artist in base_track.artists:
+        search_strings = [f"{artist.name} - {base_track.name}" for artist in base_track.artists]
+        if base_track.version and base_track.artists:
+            # a release named after its version can be missing from a search without it
+            search_strings.append(
+                f"{base_track.artists[0].name} - {base_track.name} {base_track.version}"
+            )
+        for search_str in search_strings:
             if matches:
                 break
-            search_str = f"{artist.name} - {base_track.name}"
             search_result = await self.search(search_str, provider.domain, limit=MATCH_SEARCH_LIMIT)
             for search_result_item in search_result:
                 if not search_result_item.available:
@@ -1378,12 +1432,15 @@ class TracksController(MediaControllerBase[Track]):
                 # do a basic compare first
                 if not compare_media_item(base_track, search_result_item, strict=False):
                     continue
-                # we must fetch the full version, search results can be simplified objects
-                prov_track = await self.get_provider_item(
-                    search_result_item.item_id,
-                    search_result_item.provider,
-                    fallback=search_result_item,
-                )
+                prov_track = search_result_item
+                # a search result that holds all the compare needs saves a provider request
+                if not self._search_result_is_complete(base_track, search_result_item):
+                    # we must fetch the full version, search results can be simplified objects
+                    prov_track = await self.get_provider_item(
+                        search_result_item.item_id,
+                        search_result_item.provider,
+                        fallback=search_result_item,
+                    )
                 if compare_track(
                     base_track,
                     prov_track,
@@ -1392,6 +1449,9 @@ class TracksController(MediaControllerBase[Track]):
                     match_remasters=match_remasters,
                 ):
                     matches.extend(prov_track.provider_mappings)
+                    # a fetched copy can turn out unplayable: only a playable one ends the search
+                    if first_match_only and prov_track.available:
+                        break
 
         if not matches:
             self.logger.debug(
@@ -1485,6 +1545,21 @@ class TracksController(MediaControllerBase[Track]):
                 return list(prov_track.provider_mappings)
         return []
 
+    @staticmethod
+    def _search_result_is_complete(base_track: Track, search_result: Track) -> bool:
+        """Return whether a search result holds what the strict track compare decides on."""
+        if any(kind == ExternalID.ISRC for kind, _ in base_track.external_ids) and not any(
+            kind == ExternalID.ISRC for kind, _ in search_result.external_ids
+        ):
+            return False
+        # an album known only by name is compared less thoroughly than a full one
+        return bool(
+            isinstance(search_result.album, Album)
+            and search_result.duration
+            and search_result.track_number
+            and search_result.metadata.explicit is not None
+        )
+
     async def _search_provider_track_matches(
         self,
         base_track: Track,
@@ -1497,7 +1572,7 @@ class TracksController(MediaControllerBase[Track]):
         known_dead_mappings: frozenset[tuple[str, str]] | None = None,
     ) -> list[tuple[int, TrackProviderMatch]]:
         """
-        Return ranked provider candidates from every credited-artist search query.
+        Return ranked provider candidates from the track's search queries.
 
         :param known_dead_mappings: Exact ``(instance_id, item_id)`` pairs already
             confirmed unresolvable.
@@ -1505,11 +1580,18 @@ class TracksController(MediaControllerBase[Track]):
         search_queries = list(
             dict.fromkeys(f"{artist.name} - {base_track.name}" for artist in base_track.artists)
         )
+        version_query = None
+        if base_track.version and base_track.artists:
+            # a release named after its version can be missing from a search without it
+            version_query = f"{base_track.artists[0].name} - {base_track.name} {base_track.version}"
+            search_queries.append(version_query)
         candidates: list[tuple[int, TrackProviderMatch]] = (
             [(0, mapped_match)] if mapped_match else []
         )
         seen_candidates: set[tuple[str, str]] = set()
         for search_query in search_queries:
+            if search_query == version_query and candidates:
+                break
             try:
                 search_results = await self.mass.music.search_provider(
                     search_query,
@@ -2136,6 +2218,8 @@ class TracksController(MediaControllerBase[Track]):
         """
         Return the track a MusicBrainz recording is, if the library or a music provider has it.
 
+        A track a music provider has is stored under the recording, and returned as its row.
+
         :param recording_id: MusicBrainz recording id.
         :raises ProviderUnavailableError: The MusicBrainz provider is not loaded.
         :raises MusicAssistantError: One of TEMPORARY_LOOKUP_ERRORS, when the track was not
@@ -2161,19 +2245,22 @@ class TracksController(MediaControllerBase[Track]):
             }
         )
         # an ISRC is occasionally reused, so whatever carries one only counts when it is
-        # the recording, in the library as much as on a provider
+        # the recording, in the library as much as on a provider; a row outside the library
+        # whose copies are all gone is looked up anew, as a stored find is
         for isrc in isrcs:
             for library_track in await self.get_library_items_by_external_id(
                 isrc, ExternalID.ISRC, limit=None
             ):
-                if self._has_visible_source(library_track) and recording_matches_track(
-                    recording, library_track
+                if (
+                    self._has_visible_source(library_track)
+                    and self._in_library_or_available(library_track)
+                    and recording_matches_track(recording, library_track)
                 ):
                     return library_track
         could_not_answer: MusicAssistantError | None = None
+        track: Track | None = None
         try:
-            if track := await self.resolve_musicbrainz_recording(recording):
-                return track
+            track = await self.resolve_musicbrainz_recording(recording)
         except EXTERNAL_ID_LOOKUP_ERRORS as err:
             # a linked provider in trouble is still asked by ISRC, as are the others
             self.logger.debug("Linked track of recording %s not fetched: %s", recording_id, err)
@@ -2181,8 +2268,7 @@ class TracksController(MediaControllerBase[Track]):
             could_not_answer = self._unanswered_lookup_error(
                 err, "the linked music provider", named=False
             )
-        track = None
-        if isrcs:
+        if track is None and isrcs:
             # one ISRC keeps this to a single request per provider
             track = await self._provider_item_by_external_id(
                 isrcs[0],
@@ -2191,7 +2277,25 @@ class TracksController(MediaControllerBase[Track]):
             )
         if track is None and could_not_answer is not None:
             raise could_not_answer
-        return track
+        if track is None or track.provider == "library":
+            return track
+        return await self._store_recording_find(recording_id, recording, track)
+
+    async def _store_recording_find(
+        self, recording_id: str, recording: MusicBrainzRecording, track: Track
+    ) -> Track:
+        """
+        Store a track a music provider has as a recording under its id, and return its row.
+
+        :param recording_id: MusicBrainz recording id, as it is stored.
+        :param recording: The recording, with its title and artist credits.
+        :param track: The track as its music provider serves it.
+        """
+        token = _RECORDING_BEING_STORED.set(recording)
+        try:
+            return await self._store_external_id_find(recording_id, ExternalID.MB_RECORDING, track)
+        finally:
+            _RECORDING_BEING_STORED.reset(token)
 
     async def _confirm_library_candidate(self, db_item: Track, item: Track | ItemMapping) -> bool:
         """Return True if a library track is the same track as the given one."""
@@ -2199,6 +2303,11 @@ class TracksController(MediaControllerBase[Track]):
             return False
         if not isinstance(item, Track):
             return True
+        recording = _RECORDING_BEING_STORED.get()
+        if recording is not None and not recording_matches_track(recording, db_item):
+            # an ISRC is occasionally reused, so the same ISRC and about the same length can
+            # still be another song, whose row a found recording does not join
+            return False
         # an id in the tags of a user's own file may be wrong or reused, so a match that
         # involves such a file also needs the title or an artist to agree
         instances = {

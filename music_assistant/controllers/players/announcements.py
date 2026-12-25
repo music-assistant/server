@@ -98,6 +98,7 @@ class _RestorePoint:
     media_name: str | None
     # whether playback is resumed after the clip
     restore_playback: bool
+    source_session_id: str | None = None
     # filled while the players are unmuted and the temporary volume is applied: the
     # previous volume level per player id and the ids of the players that were muted
     volumes: dict[str, int] = field(default_factory=dict)
@@ -345,7 +346,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             if player.type == PlayerType.GROUP:
                 # the output that announces for a member is resolved once the audio is
                 # there, so the decision below is taken on the state the members act on
-                await render.wait_ready()
+                await self._wait_for_announcement_audio(render)
                 # a group announcement is only handed to the individual members when the output
                 # that would announce for each member can line up its start with the others.
                 # Members that cannot would be heard out of step, so such a group plays the clip
@@ -375,7 +376,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 None
                 if skip_native
                 else await self._resolve_ready_announce_player(
-                    player, render, url, volume_level, announce_through
+                    player, render, volume_level, announce_through
                 )
             )
             if native_only and (
@@ -466,9 +467,11 @@ class AnnouncementsMixin(_PlayerControllerBase):
         held_queue_id = player.extra_data.pop(ATTR_ANNOUNCEMENT_HELD_QUEUE, None)
         if held_queue_id is not None:
             self._release_held_queue(player, held_queue_id)
-        if held_queue_id != player.player_id:
+        if held_queue_id != self.mass.player_queues.queue_id_for(player.player_id):
             # the queue of the player followed its player again too, held or not
-            self.mass.player_queues.release_after_announcement(player.player_id)
+            self.mass.player_queues.release_after_announcement(
+                self.mass.player_queues.queue_id_for(player.player_id)
+            )
         # the idle power off counts from here, also after a native announcement that
         # leaves the playback state as it was
         player.extra_data.pop(ATTR_IDLE_SINCE, None)
@@ -602,7 +605,6 @@ class AnnouncementsMixin(_PlayerControllerBase):
         self,
         player: Player,
         render: AnnouncementRender,
-        url: str,
         volume_level: int | None,
         announce_player: PlayerProtocol | None = None,
     ) -> PlayerProtocol | None:
@@ -614,10 +616,10 @@ class AnnouncementsMixin(_PlayerControllerBase):
 
         :param player: The player the announcement is played on.
         :param render: The announcement audio being rendered.
-        :param url: URL of the announcement, for logging.
         :param volume_level: Optional volume level override for the announcement.
         :param announce_player: The protocol the group of the player picked to play the
             announcement of the group, None for the one the player picks itself.
+        :raises PlayerCommandFailed: When the announcement has no audio to play.
         """
         if announce_player is None:
             announce_player = self._resolve_announce_player(player)
@@ -625,12 +627,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             return None
         # hand the url to the player as soon as there is audio to serve from;
         # its exact length is resolved further downstream, while it plays
-        if not await render.wait_ready():
-            self.logger.warning(
-                "Announcement to player %s - no audio available for %s",
-                player.name,
-                url,
-            )
+        await self._wait_for_announcement_audio(render)
         if PlayerFeature.PLAY_ANNOUNCEMENT not in announce_player.supported_features:
             # Rendering the audio can take a while. An output that announces by mixing
             # the clip into what it is already playing stops offering the feature once
@@ -832,14 +829,10 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 if announcement.custom_data
                 else None
             )
-            if render is not None and not await render.wait_ready():
-                # the render has been filling while the player was prepared above; play on
-                # regardless when it came up empty, so the restore still runs
-                self.logger.warning(
-                    "Announcement to player %s - no audio available for %s",
-                    player.name,
-                    announcement.uri,
-                )
+            if render is not None:
+                # the render has been filling while the player was prepared above; an
+                # announcement without audio fails here, and the restore below still runs
+                await self._wait_for_announcement_audio(render)
             await self._handle_play_media(player.player_id, announcement)
             # wait for the player(s) to play
             await self._wait_for_playback_state(player, PlaybackState.PLAYING, 10, minimal_time=0.1)
@@ -902,6 +895,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             else []
         )
         prev_source = player.active_source
+        session = self.audio_sources.get(player.player_id)
         prev_media = player.current_media
         prev_media_name = prev_media.title or prev_media.uri if prev_media else None
         # An announcement is transient: a player that is still busy with an earlier
@@ -924,6 +918,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             lending_group=lending_group,
             members=prev_members,
             source=prev_source,
+            source_session_id=session.playback_session_id if session else None,
             media=prev_media,
             media_name=prev_media_name,
             restore_playback=restore_playback,
@@ -996,6 +991,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 elif player.extra_data.pop(ATTR_ANNOUNCEMENT_HELD_QUEUE, None) is not None:
                     player.update_state(force_update=True)
             else:
+                if restore_point.restore_playback and restore_point.source_session_id:
+                    await self._pause_source_for_announcement(player)
                 await self._handle_cmd_stop(player.player_id)
             # wait for the player to stop
             await self._wait_for_playback_state(player, PlaybackState.IDLE, 10, 0.4)
@@ -1023,6 +1020,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     not in (
                         player.active_source,
                         volume_player.player_id,
+                        self.mass.player_queues.queue_id_for(volume_player.player_id),
                         None,
                     )
                     and volume_player.playback_state == PlaybackState.PLAYING
@@ -1120,8 +1118,9 @@ class AnnouncementsMixin(_PlayerControllerBase):
                         player.player_id, player_ids_to_add=restore_point.members
                     )
                 if restore_point.restore_playback:
-                    # player was playing something before the announcement - try to resume
-                    # that here
+                    if restore_point.source_session_id:
+                        await self._restore_live_source(player, restore_point.source_session_id)
+                        return
                     await self._handle_cmd_resume(
                         player.player_id, restore_point.source, restore_point.media
                     )
@@ -1134,6 +1133,32 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 player.name,
                 err,
             )
+
+    async def _pause_source_for_announcement(self, player: Player) -> None:
+        """Give a live source a chance to pause before its output stops."""
+        if not (active := self._get_active_audio_source(player)):
+            return
+        source, provider = active
+        if source.can_play_pause:
+            try:
+                await provider.pause_for_announcement(source.item_id, player.player_id)
+            except Exception as err:  # noqa: BLE001 - the clip must still play
+                self.logger.warning("Could not pause %s: %s", source.name, err)
+
+    async def _restore_live_source(self, player: Player, source_session_id: str) -> None:
+        """Restore only the live source selection interrupted by this announcement."""
+        session = self.audio_sources.get(player.player_id)
+        if not session or session.playback_session_id != source_session_id:
+            return
+        if not (active := self._get_active_audio_source(player)):
+            return
+        source, provider = active
+        if await provider.resume_after_announcement(source.item_id, player.player_id):
+            # Until the provider reselects the source, Stop has no stream to close.
+            if session.playback_session_id == source_session_id:
+                session.paused = True
+            return
+        await self.select_source(player.player_id, session.active_source)
 
     async def _unmute_and_set_announcement_volume(
         self,
@@ -1227,6 +1252,25 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # deliberately broad: a failing publish or release must not replace the error of
             # the announcement itself or skip the cleanup that follows
             self.logger.exception("Failed to release queue %s after announcement", queue_id)
+
+    async def _wait_for_announcement_audio(self, render: AnnouncementRender) -> None:
+        """Wait for the audio of an announcement, failing the announcement when it has none."""
+        if await render.wait_ready():
+            return
+        if render.failure is None:
+            raise PlayerCommandFailed(
+                f"No audio was received from {render.announcement_url} for the announcement",
+                translation_key="announcement_no_audio",
+                translation_owner=self.translation_owner,
+                translation_args=[render.announcement_url],
+            )
+        url, error = render.failure
+        raise PlayerCommandFailed(
+            f"Could not load the announcement from {url}: {error}",
+            translation_key="announcement_source_failed",
+            translation_owner=self.translation_owner,
+            translation_args=[url, error],
+        )
 
     def _members_announcing_in_step(
         self, group_player: Player, volume_level: int | None

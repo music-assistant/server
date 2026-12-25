@@ -26,6 +26,7 @@ from music_assistant.constants import (
     CONF_POWER_CONTROL,
     CONF_VOLUME_CONTROL,
 )
+from music_assistant.controllers.player_queues.constants import QUEUE_ID_PATTERN
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -83,6 +84,8 @@ class _PlayerControllerBase(CoreController):
     _register_lock: asyncio.Lock
     _pending_protocol_evaluations: dict[str, asyncio.TimerHandle]
     audio_sources: AudioSourceSessions
+    _dsp_restarted_at: dict[str, float]
+    _dsp_follow_ups: dict[str, asyncio.Future[float]]
     _member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]]
     _power_on_waits: dict[str, _PowerOnWait]
     _power_cuts: dict[str, bool]
@@ -244,22 +247,36 @@ class _PlayerControllerBase(CoreController):
         Return the protocol that renders the audio a stream is asked for under a protocol id.
 
         A protocol fetches its stream under its own id. An id that names no attached
-        protocol is taken as that of a player: the protocol that renders for it now.
-        Code that holds a player id asks the player instead
-        (``get_player(player_id).resolve_output_protocol()``): a player id that is not
+        protocol is taken as that of a queue or a player. A queue's id stands for the own
+        protocol of the queue's player, whichever output the player has selected; a player's id
+        gives the protocol that renders now for the player. The queue of a removed player, or
+        one its player no longer has, gets None. Code that holds a player id asks the player
+        instead (``get_player(player_id).resolve_output_protocol()``): a player id that is not
         minted can be the id of one of its protocols, which this returns also while another
         of its protocols renders.
 
         A protocol whose streams another protocol renders, such as a group whose leader plays
         its stream, answers with that protocol (`PlayerProtocol.resolve_output_protocol`), so
-        a stream asked for under the id of a group follows a change of its leader.
+        a stream asked for under the id of a group, or of its queue, follows a change of its
+        leader.
 
-        :param protocol_or_player_id: ID of an attached protocol, else of a player or one
-            of the legacy ids of a player.
+        :param protocol_or_player_id: ID of an attached protocol, else of a queue, a player or
+            one of the legacy ids of a player.
         """
         protocol = self._protocols.get(protocol_or_player_id)
-        if protocol is None and (player := self.get_player(protocol_or_player_id)):
-            protocol = player.resolve_output_protocol()
+        if protocol is None:
+            queues = self.mass.player_queues
+            player_id = queues.player_id_for(protocol_or_player_id)
+            if player_id != protocol_or_player_id:
+                # a queue, which stands for the own protocol of its player
+                player = self.get_player(player_id)
+                if player and queues.queue_id_for(player.player_id) == protocol_or_player_id:
+                    protocol = player.own_protocol
+            # an id shaped like a queue's that no queue has is no player's either
+            elif not QUEUE_ID_PATTERN.fullmatch(protocol_or_player_id) and (
+                player := self.get_player(protocol_or_player_id)
+            ):
+                protocol = player.resolve_output_protocol()
         return protocol.resolve_output_protocol() if protocol else None
 
     def get_player_by_protocol(self, protocol_or_player_id: str) -> Player | None:
@@ -512,10 +529,26 @@ class _PlayerControllerBase(CoreController):
             if group_player := self.get_player(player.active_group):
                 return self.get_active_queue(group_player)
         # active_source may be filled queue id (or None)
-        active_source = player.active_source or player.player_id
-        if active_queue := self.mass.player_queues.get(active_source):
+        if active_queue := self.mass.player_queues.get(
+            self.queue_id_for_source(player.player_id, player.active_source)
+        ):
             return active_queue
         return None
+
+    def queue_id_for_source(self, player_id: str, source: str | None) -> str:
+        """
+        Return the id of the queue that a source of a player stands for.
+
+        No source, or the player's own id as its source, stands for the player's own queue.
+        Any other source is returned as it is: the id of a queue, or of a source that is no
+        queue.
+
+        :param player_id: The id of the player.
+        :param source: A source of the player, such as its active source.
+        """
+        if not source or source == player_id:
+            return self.mass.player_queues.queue_id_for(player_id)
+        return source
 
     def get_playback_owner(self, player: Player) -> Player:
         """
@@ -680,6 +713,7 @@ class _PlayerControllerBase(CoreController):
         def get_group_and_player_lock(
             self, player_id: str
         ) -> AbstractAsyncContextManager[None]: ...
+        def get_playback_locks(self, *player_ids: str) -> AbstractAsyncContextManager[None]: ...
         def _playback_owner_locks(
             self, player_id: str, *, hold_player: bool
         ) -> AbstractAsyncContextManager[None]: ...
@@ -693,7 +727,7 @@ class _PlayerControllerBase(CoreController):
         async def _run_attach(self, protocol: PlayerProtocol, final: bool = False) -> None: ...
         def _schedule_protocol_roles(self, player_id: str) -> None: ...
         async def _get_protocol_config(self, protocol: PlayerProtocol) -> PlayerConfig: ...
-        async def _hold_derived_protocols_without_place(self, protocol_id: str) -> None: ...
+        async def _hold_derived_protocols_without_place(self, player: Player) -> None: ...
         async def _settle_player(self, player: Player) -> None: ...
         async def _unbind(self, protocol: PlayerProtocol) -> Player | None: ...
         def _create_player(
@@ -719,6 +753,7 @@ class _PlayerControllerBase(CoreController):
         def _has_other_protocol_of_domain(
             self, protocol: PlayerProtocol, player_id: str, include_away: bool = False
         ) -> bool: ...
+        def _rides_on_another(self, protocol_id: str) -> bool: ...
         def _get_protocol_ids(self, player_id: str) -> set[str]: ...
         def _identity_of(self, protocol: PlayerProtocol) -> DeviceIdentity: ...
         def _identity_parts(
@@ -865,6 +900,8 @@ class _PlayerControllerBase(CoreController):
             target_player: str,
             player_ids_to_add: list[str] | None = None,
             player_ids_to_remove: list[str] | None = None,
+            *,
+            on_request: bool = False,
         ) -> None: ...
         async def cmd_ungroup(self, player_id: str) -> None: ...
         def _handle_membership_cleanup_on_state_change(
@@ -878,6 +915,7 @@ class _PlayerControllerBase(CoreController):
             player_ids_to_remove: list[str] | None = None,
             *,
             new_content: bool = False,
+            on_request: bool = False,
         ) -> tuple[PlayerProtocol, object] | None: ...
         async def _transfer_ad_hoc_leadership(
             self, leader: Player, remaining_members: list[str]

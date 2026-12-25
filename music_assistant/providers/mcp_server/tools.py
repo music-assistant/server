@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Literal
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import MediaType, PlayerType, QueueOption, RepeatMode
 from music_assistant_models.media_items import Playlist
+
+from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 
 from .registry import ToolError, mcp_tool
 
@@ -90,7 +93,9 @@ async def play(
     target = _resolve_player(mass, player)
     item = await _resolve_media(mass, media, media_type)
     to_play = f"radio_playlist://playlist/{item.uri}" if radio_mode else item
-    await mass.player_queues.play_media(target.player_id, to_play, QueueOption(mode))
+    await mass.player_queues.play_media(
+        mass.player_queues.queue_id_for(target.player_id), to_play, QueueOption(mode)
+    )
     return {"player": target.name, "playing": _compact_item(item)}
 
 
@@ -277,6 +282,29 @@ async def get_playlists(mass: MusicAssistant) -> dict[str, Any]:
     }
 
 
+@mcp_tool("get_playlist_items", Scope.LIBRARY_READ)
+async def get_playlist_items(
+    mass: MusicAssistant,
+    playlist: str,
+    search: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """
+    List the items of a playlist in the library, in playlist order.
+
+    :param playlist: The uri or name of the playlist.
+    :param search: Only return items whose name, album or artist contains this text.
+    :param limit: The maximum number of items to return, at most 50.
+    :param offset: The number of items to skip, to read on when limit items were returned.
+    """
+    target = await _resolve_playlist(mass, playlist)
+    items = await mass.music.playlists.tracks(
+        target.item_id, "library", search=search, limit=_clamp_limit(limit), offset=max(0, offset)
+    )
+    return {"playlist": target.name, "items": [_compact_item(item) for item in items]}
+
+
 @mcp_tool("add_to_playlist", Scope.LIBRARY_WRITE)
 async def add_to_playlist(mass: MusicAssistant, playlist: str, uris: list[str]) -> dict[str, Any]:
     """
@@ -291,16 +319,57 @@ async def add_to_playlist(mass: MusicAssistant, playlist: str, uris: list[str]) 
     return {"playlist": target.name, "requested": len(uris), "status": "adding in the background"}
 
 
+@mcp_tool("remove_from_playlist", Scope.LIBRARY_WRITE)
+async def remove_from_playlist(
+    mass: MusicAssistant, playlist: str, uris: list[str]
+) -> dict[str, Any]:
+    """
+    Remove items from a playlist in the library, every time they occur in it.
+
+    :param playlist: The uri or name of the playlist.
+    :param uris: The uris of the items to remove, as returned by get_playlist_items.
+    """
+    target = await _resolve_playlist(mass, playlist)
+    if isinstance(target, Playlist) and not target.is_editable:
+        raise ToolError(f"Playlist {target.name} is not editable")
+    wanted = set(uris)
+    to_remove: dict[int, str] = {}
+    for item in await mass.music.playlists.tracks(target.item_id, "library", limit=0):
+        await asyncio.sleep(0)  # yield to eventloop
+        if item.uri in wanted and item.position is not None:
+            to_remove[item.position] = item.uri
+    if missing := wanted - set(to_remove.values()):
+        raise ToolError(
+            f"No item of {target.name} has the uri {', '.join(sorted(missing))}. "
+            "Use the uris get_playlist_items returns, they can differ from those of a search."
+        )
+    if not to_remove:
+        raise ToolError(f"Nothing to remove from the playlist {target.name}")
+    # the uris make the removal fail when the playlist changed since it was listed
+    await mass.music.playlists.remove_playlist_tracks(
+        target.item_id, tuple(to_remove), list(to_remove.values())
+    )
+    # the items are removed by a background task
+    return {
+        "playlist": target.name,
+        "removing": len(to_remove),
+        "status": "removing in the background",
+    }
+
+
 @mcp_tool("group_players", Scope.PLAYERS_CONTROL)
 async def group_players(mass: MusicAssistant, player: str, members: list[str]) -> dict[str, Any]:
     """
     Group players so they play the same audio in sync, with the first player as the leader.
 
     :param player: The name or id of the player that leads the group.
-    :param members: The names or ids of the players to add to the group.
+    :param members: The names or ids of the players to add to the group, which can also be
+        lights or screens that follow the music.
     """
     target = _resolve_player(mass, player)
-    member_ids = [_resolve_player(mass, member).player_id for member in members]
+    member_ids = [
+        _resolve_player(mass, member, include_group_only=True).player_id for member in members
+    ]
     mass.players.check_grouping_access(target.player_id, player_ids_to_add=member_ids)
     await mass.players.cmd_set_members(target.player_id, player_ids_to_add=member_ids)
     return _compact_player(mass, target)
@@ -313,19 +382,34 @@ async def ungroup_player(mass: MusicAssistant, player: str) -> dict[str, Any]:
 
     :param player: The name or id of the player.
     """
-    target = _resolve_player(mass, player)
+    target = _resolve_player(mass, player, include_group_only=True)
     await mass.players.cmd_ungroup(target.player_id)
     return _compact_player(mass, target)
 
 
-def _players(mass: MusicAssistant) -> list[Player]:
-    """Return the players the current user may use."""
-    return [player for player in mass.players.all_players() if not player.hide_in_ui]
+def _players(mass: MusicAssistant, include_group_only: bool = False) -> list[Player]:
+    """
+    Return the players the current user may use.
+
+    :param include_group_only: Also return the players that play no audio and can only join
+        a group, such as lights and screens.
+    """
+    return [
+        player
+        for player in mass.players.all_players()
+        if not player.hide_in_ui and (include_group_only or player.type in PLAYBACK_TARGET_TYPES)
+    ]
 
 
-def _resolve_player(mass: MusicAssistant, player: str) -> Player:
-    """Return the player the current user may use with the given id or name."""
-    players = _players(mass)
+def _resolve_player(mass: MusicAssistant, player: str, include_group_only: bool = False) -> Player:
+    """
+    Return the player the current user may use with the given id or name.
+
+    :param player: The id or name of the player.
+    :param include_group_only: Also accept a player that plays no audio and can only join a
+        group, such as a light or a screen.
+    """
+    players = _players(mass, include_group_only)
     # an id can be a legacy id of a player that answers to another id now
     player_id = mass.players.resolve_player_id(player)
     for candidate in players:

@@ -6,13 +6,19 @@ import hmac
 import re
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
-from music_assistant_models.errors import RateLimited
+from music_assistant_models.errors import MusicAssistantError, RateLimited
 
 from music_assistant.helpers.pkce import pkce_challenge
+
+if TYPE_CHECKING:
+    import asyncio
+    from collections.abc import Mapping
+
+    from music_assistant_models.auth import AuthProviderType
 
 # Seconds a sign-in may take, and how many may be pending at once
 PENDING_LOGIN_TTL: Final = 600
@@ -23,10 +29,14 @@ NATIVE_APP_SCHEME: Final = "musicassistant://"
 PKCE_CHALLENGE_RE: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 # a PKCE code verifier (RFC 7636: 43 to 128 unreserved characters)
 PKCE_VERIFIER_RE: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")
-# an authorization code as identity providers issue them (URL safe characters only)
-AUTH_CODE_RE: Final = re.compile(r"[A-Za-z0-9._~-]{1,512}")
+# an authorization code (RFC 6749 A.11: printable ASCII), long enough for the ones that hold
+# the whole sign-in
+AUTH_CODE_RE: Final = re.compile(r"[\x20-\x7e]{1,4096}")
 
 type RedirectTarget = Literal["server", "app"]
+# login signs a user in, link adds the identity to the user who started the sign-in and test
+# hands the identity to the setup flow that started it
+type LoginPurpose = Literal["login", "link", "test"]
 
 
 class AuthTransport(StrEnum):
@@ -42,14 +52,79 @@ class PendingLogin:
     """A sign-in that was started and waits for the browser to return."""
 
     state: str  # "w.<token>" (web) or "n.<token>" (native app)
-    provider_id: str
+    provider_id: str  # empty for a test, which a setup flow starts before its provider exists
     transport: AuthTransport
     redirect_uri: str  # exactly what was sent to the identity provider
     redirect_target: RedirectTarget
     expires_at: float  # monotonic
     idp_code_verifier: str
+    purpose: LoginPurpose = "login"
+    link_user_id: str | None = None  # purpose link: the user who started it
+    nonce: str | None = None
     return_url: str | None = None
     client_code_challenge: str | None = None  # S256 only
+
+
+@dataclass
+class ExternalIdentity:
+    """A verified identity that an auth provider returns at the end of a sign-in."""
+
+    provider_type: AuthProviderType
+    issuer: str
+    subject: str
+    email: str | None = None
+    email_verified: bool = False
+    username: str | None = None
+    display_name: str | None = None
+    avatar_url: str | None = None  # https only
+    groups: list[str] = field(default_factory=list)
+    claims: dict[str, Any] = field(default_factory=dict)  # snapshot, size-capped
+
+
+class SignInAuthorizer(Protocol):
+    """What sends the browser to an identity provider and verifies what it returns with."""
+
+    async def build_authorization_url(self, pending: PendingLogin) -> str:
+        """
+        Return the URL of the identity provider that the browser opens to sign in.
+
+        :param pending: The sign-in that was started.
+        """
+
+    async def complete_authorization(
+        self, pending: PendingLogin, params: Mapping[str, str]
+    ) -> ExternalIdentity:
+        """
+        Turn the parameters the browser returned with into a verified identity.
+
+        :param pending: The sign-in the browser returned for.
+        :param params: The query parameters of the callback request.
+        :raises LoginFlowError: If the sign-in cannot be completed.
+        """
+
+
+@dataclass
+class SignInTest:
+    """A sign-in that a setup flow started to see what an identity provider returns."""
+
+    authorization_url: str
+    state: str
+    # resolves when the browser returns, with a LoginFlowError when the sign-in failed
+    identity: asyncio.Future[ExternalIdentity]
+
+
+class LoginFlowError(MusicAssistantError):
+    """A sign-in that cannot be completed, with a translation key that tells the user why."""
+
+    def __init__(self, translation_key: str, message: str | None = None) -> None:
+        """
+        Initialize the error.
+
+        :param translation_key: The translation key of the reason shown to the user.
+        :param message: The reason in English, which a client without the translation shows
+            to the user; the translation key if omitted. Details belong in the log.
+        """
+        super().__init__(message or translation_key, translation_key=translation_key)
 
 
 class PendingLoginStore:
@@ -66,7 +141,10 @@ class PendingLoginStore:
         redirect_uri: str,
         idp_code_verifier: str,
         *,
+        purpose: LoginPurpose = "login",
+        link_user_id: str | None = None,
         redirect_target: RedirectTarget = "server",
+        nonce: str | None = None,
         return_url: str | None = None,
         client_code_challenge: str | None = None,
     ) -> PendingLogin:
@@ -77,7 +155,10 @@ class PendingLoginStore:
         :param transport: How the client that starts the sign-in reaches the server.
         :param redirect_uri: The callback URL sent to the identity provider.
         :param idp_code_verifier: The PKCE code verifier for the identity provider.
+        :param purpose: What the sign-in is for.
+        :param link_user_id: The id of the user a sign-in with purpose link is for.
         :param redirect_target: Whether the browser returns to the server or the remote app.
+        :param nonce: The nonce the identity provider must return, if the provider uses one.
         :param return_url: The validated URL the client returns to after signing in.
         :param client_code_challenge: The client's PKCE S256 code challenge, if any.
         :raises RateLimited: If too many sign-ins are pending.
@@ -98,6 +179,9 @@ class PendingLoginStore:
             redirect_target=redirect_target,
             expires_at=now + PENDING_LOGIN_TTL,
             idp_code_verifier=idp_code_verifier,
+            purpose=purpose,
+            link_user_id=link_user_id,
+            nonce=nonce,
             return_url=return_url,
             client_code_challenge=client_code_challenge,
         )
@@ -114,6 +198,16 @@ class PendingLoginStore:
         if pending is None or pending.expires_at <= time.monotonic():
             return None
         return pending
+
+    def drop_provider(self, provider_id: str) -> None:
+        """
+        Remove the pending sign-ins of a login provider.
+
+        :param provider_id: The id of the login provider.
+        """
+        states = [key for key, entry in self._pending.items() if entry.provider_id == provider_id]
+        for state in states:
+            del self._pending[state]
 
 
 def verify_pkce(code_verifier: str, code_challenge: str) -> bool:

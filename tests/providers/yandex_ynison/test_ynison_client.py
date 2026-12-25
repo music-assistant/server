@@ -339,6 +339,41 @@ class TestYnisonClientParseState:
 
         assert client.state.last_update_is_echo is True
 
+    async def test_latest_heartbeat_updates_retained_progress(self, client: YnisonClient) -> None:
+        """A heartbeat echoing our newest send advances state instead of being dropped."""
+        client.state.player_state = {
+            "player_queue": {
+                "current_playable_index": 0,
+                "playable_list": [{"playable_id": "TRACK_A"}],
+            },
+            "status": {
+                "paused": False,
+                "progress_ms": "403",
+                "duration_ms": "164000",
+            },
+        }
+        ws = MagicMock(closed=False)
+        ws.send_str = AsyncMock()
+        client._ws = ws
+
+        await client.update_playing_status(9317, 164000, paused=False)
+        client._parse_state(
+            {
+                "player_state": {
+                    "status": {
+                        "progress_ms": "9318",
+                        "duration_ms": "164000",
+                        "paused": False,
+                        "version": {"device_id": "", "version": "0", "timestamp_ms": "0"},
+                    }
+                }
+            }
+        )
+
+        assert client.state.progress_ms == 9318
+        assert client.state.last_update_is_echo is True
+        assert client.state.status_is_relay is True
+
     async def test_foreign_status_wins_over_matching_heartbeat(self, client: YnisonClient) -> None:
         """A peer-authored status is authoritative even when its values match."""
         client.state.player_state = {

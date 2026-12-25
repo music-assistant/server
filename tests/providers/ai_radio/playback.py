@@ -13,6 +13,7 @@ from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
+from tests.common import bare_queue_controller
 
 
 class _EveryMethodProtocol(PlayerProtocol):
@@ -98,7 +99,7 @@ def queue_controller(
     :param queue_id: The id of the queue.
     :param name: The name of the queue's player.
     """
-    controller: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller: Any = bare_queue_controller()
     controller.mass = MagicMock()
     controller.mass.players.get_playback_protocol.return_value = protocol
     queue = PlayerQueue(queue_id=queue_id, active=True, display_name=name, available=True, items=0)

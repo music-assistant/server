@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import EventType
+from music_assistant_models.enums import CoreState, EventType
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import MASS_LOGGER_NAME
@@ -23,6 +23,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
+from tests.common import bind_queue_id
 
 if TYPE_CHECKING:
     import pytest
@@ -278,7 +279,8 @@ async def test_stop_persists_a_recent_queue_change(
     mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A queue change still waiting out the save delay is persisted when the server stops."""
-    queue_id = "shutdown_queue"
+    player_id = "shutdown_player"
+    queue_id = bind_queue_id(mass.player_queues, player_id)
     queue = PlayerQueue(
         queue_id=queue_id, active=False, display_name="Queue", available=True, items=0
     )
@@ -290,7 +292,7 @@ async def test_stop_persists_a_recent_queue_change(
 
     async def unload_provider_removing_the_player(instance_id: str) -> None:
         # unloading a player provider unregisters its players, which removes their queues
-        mass.player_queues.on_player_remove(queue_id, permanent=False)
+        mass.player_queues.on_player_remove(player_id, permanent=False)
         await unload_provider(instance_id)
 
     saved: list[dict[str, Any]] = []
@@ -374,3 +376,27 @@ async def test_stop_closes_the_queues_while_tasks_and_timers_still_run(
 
     assert alive_at_queue_close == [True]
     assert listener.cancelled()
+
+
+async def test_stop_goes_on_after_room_correction_fails_to_close(
+    mass: MusicAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An error while room correction closes is logged, and the rest of the shutdown still runs."""
+    queues_close = mass.player_queues.close
+    queues_closed: list[bool] = []
+
+    async def record_queues_close() -> None:
+        queues_closed.append(True)
+        await queues_close()
+
+    with (
+        patch.object(
+            mass.room_correction, "close", side_effect=RuntimeError("room correction broke")
+        ),
+        patch.object(mass.player_queues, "close", record_queues_close),
+    ):
+        await mass.stop()
+
+    assert queues_closed == [True]
+    assert mass.state == CoreState.STOPPED
+    assert "room correction broke" in caplog.text

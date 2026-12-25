@@ -29,6 +29,7 @@ from music_assistant.constants import (
     CONF_ENTRY_SYNC_ADJUST,
     CONF_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -140,11 +141,22 @@ class SqueezelitePlayer(PlayerProtocol):
         """
         Return the playback quality level to use when the user picked none.
 
-        Compressed (MP3) for a player on Logitech firmware, uncompressed (WAV) for any other.
+        Compressed (MP3) for a player on Logitech firmware, lossless compressed (FLAC) for any
+        other.
         """
         if self.client.device_type in LOGITECH_FIRMWARE_DEVICE_TYPES:
             return PlaybackQuality.COMPRESSED
-        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+        return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None: its titles go to its display over the SlimProto connection."""
+        return None
+
+    @property
+    def reads_wav_header(self) -> bool:
+        """Return False: slimproto tells the player the PCM format of a stream."""
+        return False
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:

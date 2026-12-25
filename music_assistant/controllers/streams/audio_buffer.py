@@ -15,7 +15,7 @@ import logging
 import os
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from contextlib import aclosing, contextmanager, nullcontext, suppress
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final
@@ -46,6 +46,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.helpers.audio import (
     arriving_audio_format,
+    decoded_channels,
     decoded_pcm_format,
     is_dsd_stream,
 )
@@ -53,6 +54,7 @@ from music_assistant.helpers.ffmpeg import (
     AUDIO_PROBE_TIMEOUT,
     apply_stream_info,
     get_ffmpeg_stream,
+    get_lead_in_gain_filters,
     probe_audio_stream,
 )
 from music_assistant.helpers.throttle_retry import (
@@ -67,6 +69,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.streams.item_gain import GainStage
+    from music_assistant.helpers.dsp import ComplexFilter
     from music_assistant.mass import MusicAssistant
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_buffer")
@@ -94,6 +97,108 @@ def read_position_ms(seek_position_ms: int, exact_seek: bool) -> int:
     """
     # align regular user seeks to 100ms steps to avoid rounding issues
     return seek_position_ms if exact_seek else (seek_position_ms // 100) * 100
+
+
+class FilterLeadIn:
+    """
+    The audio ahead of a read of a buffer, for filters that have a memory.
+
+    Filters that start on the audio that came before work on what follows as filters that
+    never stopped. A read that gets a FilterLeadIn starts that much earlier and cuts what its
+    filters make of it. Inside an item that is the audio ahead of its position in its
+    buffer. At the start of an item it is the end of the read before it: a stream that plays
+    its items back to back gives each of their reads the one FilterLeadIn it keeps.
+    """
+
+    def __init__(self, frames: Callable[[int], int]) -> None:
+        """
+        Initialize FilterLeadIn.
+
+        :param frames: Returns how many frames ahead of a read its filters start on, given
+            how many frames lie ahead of it: in its item, or that the filters of the read
+            before it were given.
+        """
+        self.frames = frames
+        self._end = b""
+        self._end_layout: tuple[ContentType, int, int, int] | None = None
+        self._end_gain = 0.0
+        # of the read that asked for an end last
+        self._asked_layout: tuple[ContentType, int, int, int] | None = None
+
+    @property
+    def holds_end(self) -> bool:
+        """Return whether the end of a read is held for the read after it."""
+        return bool(self._end)
+
+    def clear(self) -> None:
+        """Forget the end of the last read: what plays next does not follow it."""
+        self._end, self._end_layout, self._end_gain = b"", None, 0.0
+
+    def take_end(self, pcm_format: AudioFormat) -> tuple[bytes, float]:
+        """
+        Return the end of the last read, with the gain in dB it played at, and forget it.
+
+        :param pcm_format: The PCM format of the read that starts on it. An end in another
+            format is no start for it, so it gets none.
+        """
+        end, end_layout, gain = self._end, self._end_layout, self._end_gain
+        self.clear()
+        self._asked_layout = self._layout(pcm_format)
+        return (end, gain) if end_layout == self._asked_layout else (b"", 0.0)
+
+    def holds_start_of(self, read: FilterLeadIn) -> bool:
+        """
+        Return whether the end held here is the start a read asked its own lead-in for.
+
+        :param read: The lead-in of a read that was started before this end was there.
+        """
+        return self.holds_end and self._end_layout == read._asked_layout
+
+    async def keep_end(
+        self,
+        stream: AsyncGenerator[bytes],
+        pcm_format: AudioFormat,
+        gain: float = 0.0,
+        start: bytes = b"",
+        start_gain: float = 0.0,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Pass on the audio a read gives its filters and keep its end once it has given all.
+
+        :param stream: The audio of the read, which is closed together with this stream.
+        :param pcm_format: The PCM format of that audio.
+        :param gain: The gain in dB the filters give that audio, which its end played at.
+        :param start: Audio the filters get ahead of the stream.
+        :param start_gain: The gain in dB the start played at.
+        """
+        # an end has one gain, so a start at another gain is no part of it
+        kept_start = start if start_gain == gain else b""
+        # the filters got the whole start, and the read after this one starts where they did
+        size = len(start)
+        last_two = (b"", kept_start)
+        if start:
+            yield start
+        async with aclosing(stream):
+            async for chunk in stream:
+                size += len(chunk)
+                last_two = (last_two[1], chunk)
+                yield chunk
+        frame_size = pcm_format.bit_depth // 8 * pcm_format.channels
+        end = b"".join(last_two)
+        # a read shorter than its lead-in leaves the audio it has
+        if end_size := min(self.frames(size // frame_size) * frame_size, len(end)):
+            self._end, self._end_layout = end[-end_size:], self._layout(pcm_format)
+            self._end_gain = gain
+
+    @staticmethod
+    def _layout(pcm_format: AudioFormat) -> tuple[ContentType, int, int, int]:
+        """Return what tells the PCM of one format from that of another."""
+        return (
+            pcm_format.content_type,
+            pcm_format.sample_rate,
+            pcm_format.bit_depth,
+            pcm_format.channels,
+        )
 
 
 class AudioBufferEOF(Exception):
@@ -167,6 +272,7 @@ class AudioBuffer:
         mode: BufferMode = BufferMode.SEEKABLE,
         ready_threshold: int = 1,
         is_realtime: bool = False,
+        is_live_stream: bool = False,
     ) -> None:
         """
         Initialize AudioBuffer.
@@ -176,9 +282,13 @@ class AudioBuffer:
         :param mode: Buffer mode (SEEKABLE for tracks, ROLLING for radio).
         :param ready_threshold: Seconds of audio to buffer before signaling ready.
         :param is_realtime: Whether the source hands its audio over at playback pace.
+        :param is_live_stream: Whether the source is a live stream without a start, such as a
+            radio station, which a reader joins where it is rather than at a position. A reader
+            that comes after another one gets the last ready_threshold seconds of that one again.
         """
         self.pcm_format = pcm_format
         self.is_realtime = is_realtime
+        self.is_live_stream = is_live_stream
         self.max_size_seconds = (
             RADIO_BUFFER_SIZE if mode == BufferMode.ROLLING else BUFFER_SIZE_MAP[buffer_size]
         )
@@ -186,6 +296,9 @@ class AudioBuffer:
         self._ready_at_chunk = ready_threshold  # updated by get_buffer to account for seek
         self._chunks: deque[bytes] = deque()
         self._discarded_chunks = 0
+        # what a live stream handed out last, as much as its start takes: a player that asks
+        # twice at the start (a Sonos does) drops this, and starts from it on its second request
+        self._last_handed_out: deque[bytes] = deque(maxlen=ready_threshold)
         # furthest chunk a playback reader has requested
         self._read_position = 0
         self._lock = asyncio.Lock()
@@ -212,9 +325,15 @@ class AudioBuffer:
         self.may_release: Callable[[AudioBuffer], bool] | None = None
         # the queue this buffer was made for, if any
         self.queue_id: str | None = None
+        # the channel count the stream this buffer plays in asks of it now; None for a
+        # buffer of one or two channels, which every stream takes
+        self.wanted_channels: Callable[[], int] | None = None
         # seconds of audio the whole item has, as an earlier stream measured or its source
         # reports, once the source has been opened and when that length can be trusted
         self.source_duration: float | None = None
+        # whether that length is exact: one an earlier stream measured or the provider of the
+        # stream reported, not one ffmpeg read from a header
+        self.source_duration_exact = False
         # whether ffmpeg read a length from the source, be it one it estimated
         self.source_length_read = False
 
@@ -328,13 +447,24 @@ class AudioBuffer:
         """
         Check if the buffer can serve the given seek position.
 
+        A live stream serves any position, from where it is, while its source runs and
+        nobody else reads it. A buffer that holds another channel count than the stream it
+        plays in asks of it now serves nothing.
+
         :param seek_position_ms: The position to seek to in milliseconds.
         """
         if self.cancelled:
             return False
+        if self.wanted_channels is not None and self.wanted_channels() != self.pcm_format.channels:
+            return False
 
         # reset inactivity timer — checking validity is activity
         self._last_access_time = time.time()
+
+        if self.is_live_stream:
+            # a rolling buffer hands each chunk to one reader, so a second reader would
+            # split the audio with the first
+            return not self._eof_received and not self.has_readers
 
         seek_chunk = seek_position_ms // 1000
 
@@ -358,6 +488,7 @@ class AudioBuffer:
         seek_position_ms: int = 0,
         exact_seek: bool = False,
         gain_stage: GainStage | None = None,
+        lead_in_frames: int = 0,
     ) -> AsyncGenerator[bytes]:
         """
         Get raw (unprocessed) PCM audio from the buffer.
@@ -366,20 +497,24 @@ class AudioBuffer:
         :param exact_seek: Preserve millisecond precision instead of quantizing to 100 ms.
         :param gain_stage: Applies a volume normalization gain; the audio then comes in the
             stage's output format.
+        :param lead_in_frames: Start this many frames ahead of the position, with silence
+            for the frames the buffer does not hold.
         """
         seek_position_ms = read_position_ms(seek_position_ms, exact_seek)
         chunk_number = seek_position_ms // 1000
         # handle fractional seek: trim leading samples from the first chunk
         fractional_ms = seek_position_ms % 1000
         trim_bytes = 0
+        out_format = gain_stage.output_format if gain_stage else self.pcm_format
+        bytes_per_sample = (out_format.bit_depth // 8) * out_format.channels
         if fractional_ms > 0:
-            out_format = gain_stage.output_format if gain_stage else self.pcm_format
             samples_to_trim = out_format.sample_rate * fractional_ms // 1000
-            bytes_per_sample = (out_format.bit_depth // 8) * out_format.channels
             trim_bytes = samples_to_trim * bytes_per_sample
+        lead_in_bytes = lead_in_frames * bytes_per_sample
 
         reader = BufferUser("reader")
         reader.attach(self)
+        self._take_back_last_handed_out()
         try:
             while True:
                 try:
@@ -394,6 +529,13 @@ class AudioBuffer:
                         )
                         # the gain applies to the whole second, before a seek trims it
                         chunk = gain_stage.apply(position, chunk)
+                    if lead_in_bytes > 0:
+                        ahead = chunk[:trim_bytes]
+                        if len(ahead) < lead_in_bytes:
+                            ahead = self._second_ahead(chunk_number, gain_stage) + ahead
+                        ahead = ahead[-lead_in_bytes:]
+                        chunk = bytes(lead_in_bytes - len(ahead)) + ahead + chunk[trim_bytes:]
+                        lead_in_bytes = trim_bytes = 0
                     if trim_bytes > 0:
                         chunk = chunk[trim_bytes:]
                         trim_bytes = 0
@@ -436,9 +578,13 @@ class AudioBuffer:
         self,
         output_format: AudioFormat,
         seek_position_ms: int = 0,
-        filter_params: list[str] | None = None,
+        filter_params: Sequence[str | ComplexFilter] | None = None,
         exact_seek: bool = False,
         gain_stage: GainStage | None = None,
+        channel_conform: bool = True,
+        lead_in: FilterLeadIn | None = None,
+        start_on_lead_in: bool = True,
+        filter_gain: float = 0.0,
     ) -> AsyncGenerator[bytes]:
         """
         Get processed audio from the buffer.
@@ -451,18 +597,61 @@ class AudioBuffer:
         :param filter_params: FFmpeg filter parameters to apply.
         :param exact_seek: Preserve millisecond precision for the input buffer position.
         :param gain_stage: Applies a volume normalization gain ahead of the filters.
+        :param channel_conform: Widen or fold the channel count before the filters.
+            False when those filters already place the channels.
+        :param lead_in: Starts the filters on the audio ahead of the read, which is no part
+            of the audio returned, and takes the end of the read for the one after it.
+        :param start_on_lead_in: False for a read that only leaves its end and starts its
+            filters on nothing: its audio starts from silence, or its filters do not keep
+            the number of frames.
+        :param filter_gain: The gain in dB the filters give the audio of the read. The end
+            of the read before it, which they start on, keeps the gain it played at.
         """
         input_format = gain_stage.output_format if gain_stage else self.pcm_format
         needs_ffmpeg = bool(filter_params) or input_format != output_format
+        if not filter_params:
+            # nothing that would cut it again
+            lead_in = None
+        own_frames, previous_end, previous_gain = 0, b"", 0.0
+        if lead_in is not None:
+            position = (
+                read_position_ms(seek_position_ms, exact_seek) * input_format.sample_rate // 1000
+            )
+            if not start_on_lead_in:
+                lead_in.clear()
+            elif position and self.mode == BufferMode.SEEKABLE:
+                # inside the item its own audio lies ahead
+                lead_in.clear()
+                own_frames = lead_in.frames(position)
+            else:
+                previous_end, previous_gain = lead_in.take_end(input_format)
         stream = self.get_raw_stream(
-            seek_position_ms=seek_position_ms, exact_seek=exact_seek, gain_stage=gain_stage
+            seek_position_ms=seek_position_ms,
+            exact_seek=exact_seek,
+            gain_stage=gain_stage,
+            lead_in_frames=own_frames,
         )
+        if lead_in is not None:
+            stream = lead_in.keep_end(
+                stream, input_format, filter_gain, previous_end, previous_gain
+            )
+            frame_size = input_format.bit_depth // 8 * input_format.channels
+            if lead_in_frames := own_frames + len(previous_end) // frame_size:
+                filter_params = [*(filter_params or ()), f"atrim=start_sample={lead_in_frames}"]
+            if previous_end and previous_gain != filter_gain:
+                filter_params = [
+                    *get_lead_in_gain_filters(
+                        lead_in_frames, round(previous_gain - filter_gain, 2)
+                    ),
+                    *(filter_params or ()),
+                ]
         if needs_ffmpeg:
             stream = get_ffmpeg_stream(
                 audio_input=stream,
                 input_format=input_format,
                 output_format=output_format,
                 filter_params=filter_params,
+                channel_conform=channel_conform,
             )
         # closed together with this stream, so its reader leaves the buffer right away
         async with aclosing(stream):
@@ -567,6 +756,7 @@ class AudioBuffer:
 
         async with self._lock:
             self._chunks = deque()
+            self._last_handed_out.clear()
             self._discarded_chunks = 0
             self._read_position = 0
             self._eof_received = False
@@ -590,6 +780,7 @@ class AudioBuffer:
         may_release: Callable[[AudioBuffer], bool] | None = None,
         on_created: Callable[[AudioBuffer], None] | None = None,
         wanted: Callable[[], bool] | None = None,
+        stream_channels: Callable[[], int] | None = None,
     ) -> AudioBuffer:
         """
         Get or create an AudioBuffer for the given streamdetails.
@@ -615,6 +806,9 @@ class AudioBuffer:
             fill it. Not called when an existing buffer is reused.
         :param wanted: Tells whether the audio is still wanted, asked before a new buffer is
             made and before its source is probed. Not asked when an existing buffer is reused.
+        :param stream_channels: Tells the channel count of the stream the audio plays in
+            (see `StreamsAudio.stream_channel_count`), which sets how many channels a newly
+            created buffer holds and whether it can be reused later. Stereo without it.
         :raises AudioNotWanted: If the audio is no longer wanted before a buffer is made, or
             the buffer gave its audio up while this call waited for it.
         :raises AudioError: If the buffer does not become ready: the producer's own AudioError
@@ -678,7 +872,12 @@ class AudioBuffer:
         if wanted is not None and not wanted():
             raise AudioNotWanted(streamdetails.uri)
         audio_buffer, buffer_seek_seconds = _new_buffer(
-            mass, streamdetails, seek_position_ms, log_prefix, session_start=reason == "prepare"
+            mass,
+            streamdetails,
+            seek_position_ms,
+            log_prefix,
+            session_start=reason == "prepare",
+            stream_channels=stream_channels,
         )
         if on_created is not None:
             on_created(audio_buffer)
@@ -896,8 +1095,29 @@ class AudioBuffer:
 
         result = self._chunks.popleft()
         self._discarded_chunks += 1
+        if self.is_live_stream:
+            self._last_handed_out.append(result)
         self._space_available.notify_all()
         return result
+
+    def _second_ahead(self, chunk_number: int, gain_stage: GainStage | None) -> bytes:
+        """
+        Return the second of audio ahead of a chunk, or nothing when the buffer does not hold it.
+
+        :param chunk_number: The chunk the second lies ahead of.
+        :param gain_stage: Applies a volume normalization gain.
+        """
+        index = chunk_number - 1 - self._discarded_chunks
+        if self.mode != BufferMode.SEEKABLE or not 0 <= index < len(self._chunks):
+            return b""
+        chunk = self._chunks[index]
+        return gain_stage.apply(chunk_number - 1, chunk) if gain_stage else chunk
+
+    def _take_back_last_handed_out(self) -> None:
+        """Put the audio a live stream handed out last in front again, for a new reader."""
+        self._chunks.extendleft(reversed(self._last_handed_out))
+        self._discarded_chunks -= len(self._last_handed_out)
+        self._last_handed_out.clear()
 
     async def _get_seekable(self, chunk_number: int) -> bytes:
         """
@@ -1032,6 +1252,7 @@ def _new_buffer(
     log_prefix: str,
     *,
     session_start: bool = False,
+    stream_channels: Callable[[], int] | None = None,
 ) -> tuple[AudioBuffer, int]:
     """
     Create the buffer for the given stream details and attach it to them.
@@ -1042,6 +1263,8 @@ def _new_buffer(
     :param log_prefix: Caller context for logging.
     :param session_start: Whether this buffer starts a playback session rather than
         preparing the next item of one.
+    :param stream_channels: Tells the channel count of the stream the audio plays in, stereo
+        without it.
     :return: The buffer and the position (in seconds) its producer should start at.
     """
     # determine buffer size from config
@@ -1062,7 +1285,12 @@ def _new_buffer(
     # so it always seeks at the source instead of buffering up to the seek point.
     buffer_seek_seconds = seek_seconds if streamdetails.is_realtime or seek_seconds > 60 else 0
 
-    pcm_format = _buffer_pcm_format(streamdetails)
+    # the stream details take the channel count ffmpeg reads once the source is open, so
+    # what the buffer is sized on is kept. One and two channels are buffered as they are,
+    # whatever the stream they play in
+    source_channels = arriving_audio_format(streamdetails).channels
+    follows_stream = stream_channels if source_channels > 2 else None
+    pcm_format = _buffer_pcm_format(streamdetails, follows_stream() if follows_stream else 2)
 
     # determine ready threshold: how many seconds of audio must be buffered
     # before signaling ready for playback
@@ -1077,7 +1305,10 @@ def _new_buffer(
         # nothing for such a source, because its fade streams in as it arrives and
         # is sized by the tail the outgoing track banked, not by what is resident
         # here.
-        ready_threshold = 1
+        # A radio station gets one second more: one that sends no burst at its start
+        # fills one chunk per second, and a player that starts on a single chunk (a
+        # Sonos does on 24-bit FLAC) runs dry each time before the next one is in.
+        ready_threshold = 2 if streamdetails.media_type == MediaType.RADIO else 1
         remaining = (streamdetails.duration or 0) - seek_seconds
         if (
             session_start
@@ -1095,9 +1326,11 @@ def _new_buffer(
     else:
         ready_threshold = 2
 
-    # Limit DSD retention without reducing decoded precision or sample rate.
+    # Limit DSD retention without reducing decoded precision or sample rate. A buffer of
+    # more than two channels takes a multiple of the bytes per second too and gets the
+    # same bound.
     max_size = RADIO_BUFFER_SIZE if mode == BufferMode.ROLLING else BUFFER_SIZE_MAP[buffer_size]
-    if is_dsd_stream(streamdetails):
+    if is_dsd_stream(streamdetails) or pcm_format.channels > 2:
         max_size = min(
             max_size, max(1, DSD_BUFFER_MAX_BYTES[buffer_size] // pcm_format.pcm_sample_size)
         )
@@ -1120,6 +1353,7 @@ def _new_buffer(
         mode,
         ready_threshold=ready_threshold,
         is_realtime=streamdetails.is_realtime,
+        is_live_stream=streamdetails.media_type == MediaType.RADIO and not streamdetails.duration,
     )
     audio_buffer.max_size_seconds = max_size
     # align chunk numbering with the actual stream start position so that
@@ -1130,6 +1364,8 @@ def _new_buffer(
     seek_chunk = seek_position_ms // 1000
     audio_buffer._ready_at_chunk = seek_chunk + ready_threshold
     streamdetails.buffer = audio_buffer
+    if follows_stream is not None:
+        audio_buffer.wanted_channels = lambda: decoded_channels(source_channels, follows_stream())
     if streamdetails.queue_id:
         audio_buffer.playback_position = partial(
             _queue_playback_position, mass, streamdetails.queue_id
@@ -1138,8 +1374,12 @@ def _new_buffer(
     # attach analyze jobs for ahead-of-time processing
     # skip AudioSource and SoundEffect — they should not feed the long-running analyzer flow
     # (radio still runs analysis; the analyzer caps it at 10 minutes)
-    if streamdetails.media_type not in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT) and (
-        seek_position_ms == 0 or streamdetails.media_type in ANALYZED_FROM_ANY_POSITION
+    # the analysis reads the stereo mix of a buffer of more than two channels, which is that
+    # of the item only when the buffer holds the channels of its source as they are
+    if (
+        streamdetails.media_type not in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT)
+        and (seek_position_ms == 0 or streamdetails.media_type in ANALYZED_FROM_ANY_POSITION)
+        and (pcm_format.channels <= 2 or pcm_format.channels == source_channels)
     ):
         # audio analysis providers (loudness, beat tracking, key detection, etc.).
         # Fire-and-forget: analysis setup — including a possible model (re)load — must never
@@ -1153,18 +1393,20 @@ def _new_buffer(
     return audio_buffer, buffer_seek_seconds
 
 
-def _buffer_pcm_format(streamdetails: StreamDetails) -> AudioFormat:
+def _buffer_pcm_format(streamdetails: StreamDetails, stream_channels: int = 2) -> AudioFormat:
     """
     Return the PCM format a buffer for these streamdetails holds.
 
     The buffer stores decoded PCM, so it follows the audio that actually
     arrives: ``audio_format`` may describe a source the provider decoded on our
     behalf and can differ in depth or rate, in which case deriving the buffer
-    from it would resample or truncate real audio.
+    from it would resample or truncate real audio. It holds the channels of the
+    source, in no more of them than the stream it plays in has.
 
     :param streamdetails: The stream the buffer is for.
+    :param stream_channels: Channel count of the stream the audio plays in.
     """
-    return decoded_pcm_format(streamdetails)
+    return decoded_pcm_format(streamdetails, stream_channels)
 
 
 def _has_single_source_slot(mass: MusicAssistant, streamdetails: StreamDetails) -> bool:

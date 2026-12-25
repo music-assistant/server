@@ -15,6 +15,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player-1"
 DURATION = 3000
@@ -37,7 +38,7 @@ def _controller() -> PlayerQueuesController:
             },
         ),
     )
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="P", available=True, items=1)
     ctrl._queue_data = {QUEUE_ID: PlayerQueueData(queue=queue, items=[item])}

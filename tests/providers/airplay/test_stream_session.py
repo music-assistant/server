@@ -3,13 +3,14 @@
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState
 from music_assistant_models.errors import AudioError, PlayerCommandFailed
 
 from music_assistant.helpers.timeline_clock import TimelineClock
@@ -39,6 +40,7 @@ from music_assistant.providers.airplay.constants import (
     ClockReadiness,
     StreamingProtocol,
 )
+from music_assistant.providers.airplay.stream import AirPlayStream
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
 
 PCM_SAMPLE_SIZE = 176400  # 44.1kHz / 16-bit / 2ch
@@ -789,6 +791,41 @@ def test_warm_replace_supports_every_streaming_protocol(
     assert session.can_replace(players, session.pcm_format)
 
 
+def test_a_changed_codec_takes_the_cold_path() -> None:
+    """A session is not replaced warm once a member plays in another codec than it was started in."""
+    session = _make_session(0, 0)
+    player: Any = session.sync_clients[0]
+    player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
+    player.stream_codec = ContentType.ALAC
+    stream = AirPlayStream(player)
+    stream._cli_proc = MagicMock(closed=False, stdin_closed=False)
+    stream._connected.set()
+    player.stream = stream
+    assert session.can_replace([player], session.pcm_format)
+
+    player.stream_codec = ContentType.AAC
+
+    assert not session.can_replace([player], session.pcm_format)
+
+
+@pytest.mark.parametrize(("codec", "bit_rate"), [(ContentType.ALAC, None), (ContentType.AAC, 256)])
+def test_the_output_plan_names_the_codec_that_is_sent(
+    codec: ContentType, bit_rate: int | None
+) -> None:
+    """The playback details of a member show the codec its stream goes out in."""
+    session = _make_session(0, 0)
+    player: Any = session.sync_clients[0]
+    stream = MagicMock(output_codec=codec, pcm_format=AIRPLAY_PCM_FORMAT)
+
+    session.publish_output_plan(player, stream, session.media)
+
+    get_plan = cast("MagicMock", session.mass.streams.audio.get_player_output_plan)
+    output_format = get_plan.call_args.kwargs["output_format"]
+    assert (output_format.content_type, output_format.bit_rate) == (codec, bit_rate)
+    assert (output_format.sample_rate, output_format.bit_depth) == (44100, 16)
+    assert get_plan.call_args.kwargs["handoff_format"] == AIRPLAY_PCM_FORMAT
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "protocols",
@@ -1081,6 +1118,30 @@ def test_warm_anchor_clears_the_receivers_queued_audio(
     assert anchor == 100_000 + expected_requirement_ms + AIRPLAY_SPLICE_LEAD_MARGIN_MS
 
 
+def test_warm_anchor_leaves_a_member_its_lead_after_its_sync_adjust() -> None:
+    """
+    A warm re-anchor leaves a member with a sync_adjust the full lead on its own instant.
+
+    A member is commanded at the anchor minus its sync_adjust. A member that reports
+    no warm lead (an AirPlay 1 receiver) still needs the group lead on that instant,
+    or it misses it and every warm start pays a corrective round.
+    """
+    session = _make_session(0, 0)
+    first: Any = session.sync_clients[0]
+    first.sync_offset_ms = -300
+    second = MagicMock(protocol_id="second", protocol=StreamingProtocol.AIRPLAY2)
+    second.stream = _stream_defaults(MagicMock(running=True, connected=True))
+    second.sync_offset_ms = 0
+    session.sync_clients.append(second)
+
+    with patch(
+        "music_assistant.providers.airplay.stream_session.cli_clock_time", return_value=100.0
+    ):
+        anchor = session._anchor_start_unix_ms(warm=True)
+
+    assert anchor == 100_000 + AIRPLAY_GROUP_START_LEAD_MS + 300
+
+
 def test_warm_anchor_clears_the_head_every_flushed_member_froze() -> None:
     """
     A warm re-anchor lands beyond the frozen head the flushed members reported.
@@ -1157,13 +1218,6 @@ async def test_start_player_ffmpeg_keeps_no_write_buffer_on_the_member_stdin() -
     stream = _stream_defaults(MagicMock())
     stream.pcm_format = session.pcm_format
     stream._cli_proc = MagicMock()
-    ffmpeg_stdin = MagicMock()
-    new_ffmpeg = MagicMock(proc=None)
-
-    async def start() -> None:
-        new_ffmpeg.proc = MagicMock(stdin=ffmpeg_stdin)
-
-    new_ffmpeg.start = AsyncMock(side_effect=start)
 
     with (
         patch(
@@ -1174,12 +1228,14 @@ async def test_start_player_ffmpeg_keeps_no_write_buffer_on_the_member_stdin() -
             "music_assistant.providers.airplay.stream_session.get_media_session_id",
             return_value="session-id",
         ),
-        patch("music_assistant.providers.airplay.stream_session.FFMpeg", return_value=new_ffmpeg),
+        patch(
+            "music_assistant.providers.airplay.stream_session.FFMpeg",
+            return_value=MagicMock(start=AsyncMock()),
+        ) as ffmpeg_factory,
     ):
         await session._start_player_ffmpeg(player, MagicMock(), stream)
 
-    # set on the stdin of the process the start spawned
-    ffmpeg_stdin.transport.set_write_buffer_limits.assert_called_once_with(high=0)
+    assert ffmpeg_factory.call_args.kwargs["buffer_stdin"] is False
 
 
 @pytest.mark.asyncio
@@ -4321,7 +4377,8 @@ class _LoopClock:
 def _frozen_loop_clock() -> Iterator[_LoopClock]:
     """Run the event loop on a clock that only moves when the test moves it."""
     loop = asyncio.get_running_loop()
-    clock = _LoopClock(loop.time())
+    # from a whole second the grace steps add up without a rounding error
+    clock = _LoopClock(math.ceil(loop.time()))
     with patch.object(loop, "time", clock.time):
         yield clock
 

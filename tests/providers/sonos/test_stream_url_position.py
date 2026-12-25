@@ -1,9 +1,10 @@
 """
 Tests for the position a Sonos speaker reports while it plays a stream from its stream url.
 
-A speaker that plays a radio station or live source from its stream url starts its count at 0
-again at every new title in the stream. The position Music Assistant reports runs on from the
-start of the load, so the queue, the titles and the UI follow what the listener hears.
+A speaker that plays a radio station, a live source or a queue in flow mode from its stream url
+starts its count at 0 again at every new title in the stream. The position Music Assistant reports
+runs on from the start of the load, so the queue, the titles and the UI follow what the listener
+hears.
 """
 
 import asyncio
@@ -32,13 +33,14 @@ BUFFERING = SonosPlayBackState.PLAYBACK_STATE_BUFFERING
 pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 
-def _speaker(monkeypatch: pytest.MonkeyPatch) -> SonosPlayer:
+def _speaker(monkeypatch: pytest.MonkeyPatch, *, flow_mode: bool = False) -> SonosPlayer:
     """
-    Create a speaker that reports its state and plays radio and live sources compressed.
+    Create a speaker that reports its state and plays every stream without an end compressed.
 
     :param monkeypatch: The fixture that sets the flow mode of the speaker.
+    :param flow_mode: Whether the speaker plays its queue in flow mode.
     """
-    speaker, group = _make_speaker(monkeypatch)
+    speaker, group = _make_speaker(monkeypatch, flow_mode=flow_mode)
     _set_radio_quality(speaker, "compressed")
     speaker._sleeps = False
     speaker._own_airplay_session = False
@@ -126,12 +128,16 @@ async def _play_until_a_new_title(speaker: SonosPlayer, *members: SonosPlayer) -
     _read(*members, speaker)
 
 
-@pytest.mark.parametrize("media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE])
+@pytest.mark.parametrize(
+    ("media_type", "flow_mode"),
+    [(MediaType.RADIO, False), (MediaType.AUDIO_SOURCE, False), (MediaType.TRACK, True)],
+    ids=["radio", "live_source", "flow_mode"],
+)
 async def test_the_position_runs_on_when_the_speaker_counts_anew_at_a_new_title(
-    monkeypatch: pytest.MonkeyPatch, media_type: MediaType
+    monkeypatch: pytest.MonkeyPatch, media_type: MediaType, flow_mode: bool
 ) -> None:
-    """A station or live source counts on over the titles, from the start of the load."""
-    speaker = _speaker(monkeypatch)
+    """A stream without an end counts on over the titles, from the start of the load."""
+    speaker = _speaker(monkeypatch, flow_mode=flow_mode)
     group = cast("MagicMock", speaker.client.player.group)
     await speaker.play_media(_media(media_type))
 

@@ -25,12 +25,14 @@ from music_assistant.controllers.streams.smart_fades.filters import (
     MIX_CEILING_DB,
     EchoOutFilter,
     Filter,
+    GradualTimeStretchFilter,
     HighPassSweepFilter,
     StreamingCrossfadeFilter,
 )
 from music_assistant.controllers.streams.smart_fades.models import (
     TransitionPlan,
     TransitionStyle,
+    TransitionTier,
 )
 from music_assistant.controllers.streams.smart_fades.planner.assembly import PlanAssembler
 from music_assistant.controllers.streams.smart_fades.planner.candidates import (
@@ -42,6 +44,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
 )
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.models.audio_analysis import AudioAnalysisData
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 PCM = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2)
 SR = 44100
@@ -149,6 +152,28 @@ async def _render_outgoing(audio_filter: Filter, fade_out: np.ndarray) -> np.nda
     silence = np.zeros(SR * 2, dtype=np.float32).tobytes()
     chunks = [chunk async for chunk in fade.apply(fade_out.tobytes(), silence, PCM)]
     return np.frombuffer(b"".join(chunks), dtype=np.float32)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [44100, 48000])
+async def test_tempo_ramp_starts_at_the_playing_level(rate: int) -> None:
+    """The buffered tail must continue the playing waveform before the tempo starts moving."""
+    pcm = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=rate, bit_depth=32, channels=2
+    )
+    ramp = GradualTimeStretchFilter(logging.getLogger(), [(0.0, 1.0), (1.0, 1.01), (2.0, 1.02)])
+    t = np.arange(4 * rate) / rate
+    wave = np.repeat(0.5 * np.cos(2 * np.pi * 437 * t), 2).astype(np.float32)
+    fade = _OutgoingFilterFade(ramp, len(wave) // 2)
+    silence = bytes(pcm.pcm_sample_size)
+
+    chunks = [chunk async for chunk in fade.apply(wave.tobytes(), silence, pcm)]
+    audio = np.frombuffer(b"".join(chunks), dtype=np.float32)
+
+    # Check both the first sample and the join back into the stretcher.
+    prefix = 2 * rate // 5
+    np.testing.assert_allclose(audio[:prefix], wave[:prefix], atol=1e-5)
+    assert 3.9 < len(audio) / (2 * rate) < 4.0
 
 
 async def _render(
@@ -417,6 +442,131 @@ async def test_an_echo_out_plan_echoes_the_last_beat_over_the_next_track() -> No
     # the next track enters at full level on its downbeat at the cut
     entered = _band_rms(_window(mix, cut + 0.05, end), 4950, 5050)
     assert entered / _band_rms(_window(fade_in, 0.05, end - cut), 4950, 5050) > 0.97
+
+
+@pytest.mark.asyncio
+async def test_vocal_segue_lifts_the_opening_without_clipping_or_moving_it() -> None:
+    """A quiet tail can still have a loud transient under the singer."""
+    plan = TransitionPlan(
+        tier=TransitionTier.QUICK_FADE,
+        style=TransitionStyle.VOCAL_SEGUE,
+        fade_out_window=10.0,
+        crossfade_duration=8.0,
+        fadeout_curve="nofade",
+        fadein_curve="cbr",
+    )
+    fade_out = _tone(200.0, 10.0, level=0.1)
+    _window(fade_out, 7.0, 8.0)[:] = _tone(200.0, 1.0, level=0.95)
+    fade_in = _tone(1000.0, 12.0, level=0.8)
+
+    mix = await _render_plan(plan, fade_out, fade_in)
+
+    # One second into the eight-second fade the singer is already at half gain.
+    voice = _band_rms(_window(mix, 2.9, 3.1), 990, 1010)
+    assert voice / _band_rms(_window(fade_in, 0.9, 1.1), 990, 1010) == pytest.approx(0.5, abs=0.01)
+    assert 20 * np.log10(float(np.max(np.abs(mix)))) <= MIX_CEILING_DB + 0.05
+    assert len(mix) == 14 * SR * 2
+    np.testing.assert_allclose(_window(mix, 12.0, 13.0), _window(fade_in, 10.0, 11.0), atol=1e-5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("head", "overlap"), [(9.0, 8.0), (4.0, 4.0), (3.0, 2.0)])
+async def test_short_incoming_window_gets_a_complete_bass_swap(head: float, overlap: float) -> None:
+    """The bass reaches full level before raw playback, even on an exact fit."""
+    out = analysis_with_bands(0.6, 0.1, 0.1, 0.1, key="C")
+    inc = analysis_with_bands(0.5, 0.4, 0.1, 0.1, key="F#", duration=2 * head)
+    out.vocal_activity = inc.vocal_activity = [0.03] * 1800
+    fade = SmartCrossFade(logging.getLogger(), out, inc)
+    incoming = np.roll(_tone(50.0, head, 0.3), 2 * round(SR / (4 * 50)))
+    outgoing = _tone(70.0, 45.0, 0.3)
+    fade.build(outgoing.nbytes, incoming.nbytes, PCM)
+    assert fade.plan is not None
+    assert fade.plan.crossfade_duration == fade.timing_info.crossfade_duration == overlap
+    assert fade.timing_info.pre_crossfade_duration == 43.0 - overlap
+    mix = await _apply(fade, outgoing.tobytes(), incoming.tobytes())
+    np.testing.assert_allclose(mix[-2:], incoming[-2:], atol=1e-3)
+
+
+@pytest.mark.asyncio
+async def test_loud_blend_has_no_gain_step_across_either_edge() -> None:
+    """An abrupt change of limiter ceiling creates a click even on a steady low note."""
+    track = _analysis_with_instrumental_bands(120.0, 240.0)
+    fade = SmartCrossFade(logging.getLogger(), track, track)
+    tone = np.roll(_tone(60.0, 24.0, 0.99), 2 * round(SR / (4 * 60)))
+    fade.build(tone.nbytes, tone.nbytes, PCM)
+    assert fade.timing_info.crossfade_duration == 16
+    mix = await _apply(fade, tone.tobytes(), tone.tobytes())
+    assert np.max(np.abs(mix)) <= 1.0
+    assert np.max(np.abs(np.diff(mix[::2], n=2))) < 0.001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("style", [TransitionStyle.VOCAL_SEGUE, TransitionStyle.BASS_BLEND])
+async def test_loud_solo_audio_at_the_buffer_edges_keeps_its_level(style: TransitionStyle) -> None:
+    """Joining the rendered window to raw PCM must not introduce a sudden gain step."""
+    plan = TransitionPlan(
+        tier=TransitionTier.FULL_BLEND,
+        style=style,
+        fade_out_window=8.0,
+        crossfade_duration=4.0,
+    )
+    # Put the cut at a peak instead of a zero crossing.
+    signal = np.roll(_tone(60.0, 8.0, level=1.0), 2 * round(SR / (4 * 60)))
+    mix = await _render_plan(plan, signal, signal)
+    np.testing.assert_allclose(mix[:SR], signal[:SR], atol=1e-5)
+    np.testing.assert_allclose(mix[-SR:], signal[-SR:], atol=1e-5)
+
+
+@pytest.mark.asyncio
+async def test_quiet_blend_keeps_its_level_through_both_limiter_ramps() -> None:
+    """The gain ramps around the limiter leave quieter passages within 0.01 dB."""
+    plan = TransitionPlan(
+        tier=TransitionTier.FULL_BLEND,
+        style=TransitionStyle.BLEND,
+        fade_out_window=8.0,
+        crossfade_duration=4.0,
+    )
+    signal = _tone(220.0, 8.0)
+    mix = await _render_plan(plan, signal, signal)
+    original = await _render_plan(plan, signal, signal, limited=False)
+    assert len(mix) == len(original)
+    assert np.max(np.abs(mix - original)) < (10 ** (0.01 / 20) - 1) * np.max(np.abs(original))
+
+
+@pytest.mark.asyncio
+async def test_blend_limiter_releases_even_without_solo_audio() -> None:
+    """Keep both ends at full scale when the mix fills the input buffers."""
+    plan = TransitionPlan(
+        tier=TransitionTier.FULL_BLEND,
+        style=TransitionStyle.BLEND,
+        fade_out_window=4.0,
+        crossfade_duration=4.0,
+    )
+    signal = np.roll(_tone(60.0, 4.0, level=1.0), 2 * round(SR / (4 * 60)))
+    mix = await _render_plan(plan, signal, signal)
+    assert len(mix) == len(signal)
+    assert mix[0] == pytest.approx(signal[0], abs=0.005)
+    assert mix[-1] == pytest.approx(signal[-1], abs=0.005)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "style", [TransitionStyle.BASS_BLEND, TransitionStyle.BLEND, TransitionStyle.SEGUE]
+)
+async def test_blend_limits_overlapping_kicks(style: TransitionStyle) -> None:
+    """A pair of in-phase kicks can sum above full scale over a long overlap."""
+    plan = TransitionPlan(
+        tier=TransitionTier.FULL_BLEND,
+        style=style,
+        fade_out_window=10.0,
+        crossfade_duration=8.0,
+    )
+    outgoing = _tone(60.0, 10.0, level=0.85)
+    incoming = _tone(60.0, 12.0, level=0.85)
+    mix = await _render_plan(plan, outgoing, incoming)
+    assert 20 * np.log10(float(np.max(np.abs(mix)))) == pytest.approx(MIX_CEILING_DB, abs=0.05)
+    assert len(mix) == 14 * SR * 2
+    np.testing.assert_allclose(_window(mix, 12.0, 13.0), _window(incoming, 10.0, 11.0), atol=1e-5)
 
 
 @pytest.mark.asyncio

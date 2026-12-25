@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import tempfile
 import time
 from contextlib import suppress
@@ -239,6 +240,19 @@ def soloist_session_present(data_dir: Path) -> bool:
     :param data_dir: The soloist data directory to inspect.
     """
     return bool(_soloist_session_accounts(data_dir))
+
+
+def forget_soloist_session(data_dir: Path) -> None:
+    """
+    Remove what is left of a stored session the engine itself erased (blocking).
+
+    Afterwards the data dir no longer reads as paired, so setup pairs it again.
+
+    :param data_dir: The soloist data directory to clear.
+    """
+    users_dir = data_dir / "settings" / "Users"
+    for account in _soloist_session_accounts(data_dir):
+        shutil.rmtree(users_dir / f"{account}{SOLOIST_USER_DIR_SUFFIX}", ignore_errors=True)
 
 
 async def await_loopback_authorization(port: int, path: str) -> dict[str, str]:

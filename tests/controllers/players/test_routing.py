@@ -1021,7 +1021,7 @@ async def test_static_member_of_a_group_of_players_that_is_not_there_stays_liste
     assert group_state.static_group_members == [speaker_id, "pl0123456789ab"]
 
 
-async def test_device_that_plays_the_queue_of_its_player_has_the_player_as_source(
+async def test_device_that_plays_the_queue_of_its_player_has_that_queue_as_source(
     scenario: Scenario,
 ) -> None:
     """A protocol that reports its own id as active source plays the queue of its player."""
@@ -1037,7 +1037,7 @@ async def test_device_that_plays_the_queue_of_its_player_has_the_player_as_sourc
 
     state = scenario.player(player_id)
     assert state is not None
-    assert state.active_source == player_id
+    assert state.active_source == scenario.mass.player_queues.queue_id_for(player_id)
 
 
 async def test_published_type_is_never_protocol(scenario: Scenario) -> None:
@@ -1183,4 +1183,6 @@ async def test_sync_the_protocols_report_in_their_own_ids_is_one_of_players() ->
 
     await controller.cmd_set_members("a", player_ids_to_remove=["b"])
 
-    cast("AsyncMock", controller._handle_set_members).assert_awaited_once_with(leader, None, ["b"])
+    cast("AsyncMock", controller._handle_set_members).assert_awaited_once_with(
+        leader, None, ["b"], on_request=False
+    )

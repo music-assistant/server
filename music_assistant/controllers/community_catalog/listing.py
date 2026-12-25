@@ -88,6 +88,8 @@ def installed_provider(
         failed_version=installed.failed_version,
         added=entry.added if entry is not None else None,
         released=release.released if release is not None else None,
+        release_url=own_entry.release_url(latest) if own_entry is not None else None,
+        release_notes=own_entry.notes if own_entry is not None and update == latest else None,
         reason=reason,
         reason_url=reason_url,
         error=error,
@@ -160,6 +162,7 @@ def available_provider(
         latest_version=latest,
         added=entry.added,
         released=entry.versions[latest].released,
+        release_url=entry.release_url(latest),
         reason=entry.reason,
         reason_url=entry.reason_url,
     )

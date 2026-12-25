@@ -65,6 +65,7 @@ from .constants import (
     AIRPLAY_HIRES_FORMATS,
     AIRPLAY_HIRES_SAMPLE_RATES,
     AIRPLAY_NATIVE_START_VOLUME_PROVIDERS,
+    AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_REJOIN_ATTEMPT_DELAYS,
     AIRPLAY_VOLUME_DB_PER_POINT,
@@ -106,6 +107,7 @@ from .helpers import (
     get_decoded_property,
     get_protocol_id,
     get_sync_offset_ms,
+    is_homepod,
     is_macos_device,
     parse_airplay_features,
     parse_set_membership,
@@ -131,7 +133,21 @@ if TYPE_CHECKING:
     from .stream import AirPlayStream
 
 # Docker bridge subnet, sometimes wrongly advertised via mDNS by containerized devices.
-_DOCKER_SUBNET = ipaddress.ip_network("172.16.0.0/12")
+_DOCKER_SUBNET = ipaddress.ip_network("172.17.0.0/16")
+
+
+def _native_start_volume_db(domain: str, level: int) -> float:
+    """
+    Return the AirPlay volume (dB) a session starts at for a native level.
+
+    :param domain: Domain of the provider of the native start protocol, a key of
+        AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.
+    :param level: The native level, 0 to 100.
+    """
+    if level <= 0:
+        return AIRPLAY_VOLUME_MUTE
+    points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS[domain]
+    return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
 
 
 class AirPlayPlayer(PlayerProtocol):
@@ -157,6 +173,9 @@ class AirPlayPlayer(PlayerProtocol):
         # Audio formats the receiver advertises, learned from its /info response;
         # zero until that lands (or when the device publishes no format tables).
         self.advertised_audio_formats = 0
+        # Whether the receiver can be sent AAC: what its /info response lists, then what the
+        # binary reports of the streams it played. None while neither told.
+        self.aac_supported: bool | None = None
         self._attr_enabled_by_default = not is_macos_device(manufacturer, model)
         super().__init__(provider, protocol_id)
         self.address = address
@@ -182,6 +201,9 @@ class AirPlayPlayer(PlayerProtocol):
         self._rejoin_group_id: str | None = None
         # set when the device announces itself on the network
         self._announced = asyncio.Event()
+        # the streaming mode in which the device did not answer the PTP clock of its last stream,
+        # so it played silence; None when it answered
+        self.ptp_clock_stalled_mode: str | None = None
         # Set (static) player attributes
         self._attr_name = display_name
         self._attr_available = True
@@ -297,33 +319,34 @@ class AirPlayPlayer(PlayerProtocol):
     def hires_playback_enabled(self) -> bool:
         """Return if 24-bit hi-res playback is possible and enabled for this player."""
         if self.carries_set:
-            # a set plays on its speakers, and a stereo pair also on the speaker that carries it
+            # the toggle of a set decides for all of its speakers, as far as their route allows
             endpoints = self.endpoints
-            return bool(endpoints) and all(
-                endpoint._hires_enabled_here
-                if endpoint is self
-                else endpoint.hires_playback_enabled
-                for endpoint in endpoints
+            return (
+                bool(endpoints)
+                and self._hires_enabled_here
+                and all(endpoint._hires_route for endpoint in endpoints)
             )
         return self._hires_enabled_here
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
-        """Return ALAC, in its 24 bit sample rates while hi-res playback is enabled."""
-        # the cliairplay binary always encodes ALAC
+        """
+        Return ALAC, in its 24 bit sample rates while hi-res playback is enabled, and AAC.
+
+        AAC only when every device the player is heard on can be sent it.
+        """
+        base_pair = (AIRPLAY_PCM_FORMAT.sample_rate, AIRPLAY_PCM_FORMAT.bit_depth)
         # Both 24-bit rates, also for a receiver that lists one: every member
         # converts the shared session audio to its own stream format (see
         # get_stream_pcm_format), and a narrower list could leave a group without
         # a common rate.
-        if self.hires_playback_enabled:
-            return playable_formats_for((ContentType.ALAC,), AIRPLAY_HIRES_SAMPLE_RATES)
-        return [
-            PlayableFormat(
-                ContentType.ALAC,
-                (AIRPLAY_PCM_FORMAT.sample_rate,),
-                (AIRPLAY_PCM_FORMAT.bit_depth,),
-            )
-        ]
+        formats = playable_formats_for(
+            (ContentType.ALAC,),
+            AIRPLAY_HIRES_SAMPLE_RATES if self.hires_playback_enabled else [base_pair],
+        )
+        if (endpoints := self.endpoints) and all(endpoint._takes_aac for endpoint in endpoints):
+            formats += playable_formats_for((ContentType.AAC,), [base_pair])
+        return formats
 
     @property
     def declares_supported_sample_rates(self) -> bool:
@@ -657,6 +680,7 @@ class AirPlayPlayer(PlayerProtocol):
                 hidden=len(mode_options) < 2,
                 category="protocol_generic",
                 advanced=True,
+                requires_reload=True,
             )
         )
 
@@ -670,7 +694,7 @@ class AirPlayPlayer(PlayerProtocol):
                 key=CONF_ENABLE_HIRES,
                 type=ConfigEntryType.BOOLEAN,
                 default_value=self._hires_default_enabled,
-                hidden=not self._hires_route or self.carries_set,
+                hidden=not self._hires_route,
                 category="protocol_generic",
                 requires_reload=True,
             )
@@ -730,8 +754,18 @@ class AirPlayPlayer(PlayerProtocol):
     async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
         """Return the problems the troubleshooter offers for a player playing through AirPlay."""
         problems = [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        if len(self.streaming_mode_options) > 1 and any(
+            # the speakers of a set play with the streaming mode of their set
+            endpoint.ptp_clock_stalled_mode == endpoint.streaming_mode
+            for endpoint in self.endpoints
+        ):
+            # no buffer helps a speaker that does not follow the clock; which other streaming
+            # mode works depends on the device, so the user picks it
+            problems.append(
+                TroubleshootProblem("ptp_clock_stalled", settings={CONF_STREAMING_MODE: None})
+            )
         # the buffer depth applies to the AirPlay 2 route only
-        if (
+        elif (
             self.protocol == StreamingProtocol.AIRPLAY2
             and (deeper_depth := self._deeper_buffer_depth) is not None
         ):
@@ -1021,6 +1055,11 @@ class AirPlayPlayer(PlayerProtocol):
                             await session.remove_client(
                                 endpoint, reason="leader removed from group"
                             )
+                        # the members that play on got no play command for this session,
+                        # so they take its media from the session itself
+                        for member_id in remaining_members:
+                            if member := self.provider.get_protocol(member_id):
+                                member._attr_current_media = session.media
                     elif stream_session:
                         # The whole group is being removed, tear the session down
                         await stream_session.stop()
@@ -1246,6 +1285,7 @@ class AirPlayPlayer(PlayerProtocol):
                 continue
             if receiver.audio_formats:
                 self.advertised_audio_formats = receiver.audio_formats
+                self.aac_supported = receiver.lists_aac
             if address != self.address:
                 self._take_address(address)
                 self.update_state()
@@ -1292,15 +1332,25 @@ class AirPlayPlayer(PlayerProtocol):
             self._attr_elapsed_time_last_updated = time.time()
         self.update_state()
 
-    def get_stream_pcm_format(self, session_pcm_format: AudioFormat) -> AudioFormat:
-        """
-        Return the PCM format to feed this player's cliairplay process.
+    @property
+    def stream_codec(self) -> ContentType:
+        """Return the codec this player is to be sent, that of its set for a speaker of one."""
+        # the Apple TV of a set is not heard, so it keeps the default
+        if not self.renders_audio or (owner := self.owner) is None:
+            return ContentType.ALAC
+        return owner.output_codec
 
-        :param session_pcm_format: The PCM format of the (shared) stream session.
-        """
-        # the speakers of a set decide whether it plays 24-bit; its own device is not heard
-        if not self.hires_playback_enabled or not self.renders_audio:
-            return AIRPLAY_PCM_FORMAT
+    @property
+    def stream_pcm_formats(self) -> list[AudioFormat]:
+        """Return the PCM formats this player's cliairplay process takes, its default first."""
+        # AAC goes out in the base format, whatever the 24-bit toggle says, and
+        # the Apple TV of a set is not heard, so it keeps the base format
+        if (
+            not self.hires_playback_enabled
+            or not self.renders_audio
+            or self.stream_codec == ContentType.AAC
+        ):
+            return [AIRPLAY_PCM_FORMAT]
         # 24-bit: the binary expects raw s32le input on stdin (--bitdepth 24)
         # and truncates to 24-bit ALAC internally.
         # only the 24-bit rates the receiver lists (Shairport Sync decodes 48 kHz
@@ -1310,16 +1360,22 @@ class AirPlayPlayer(PlayerProtocol):
             for bit, sample_rate in AIRPLAY_HIRES_FORMATS.items()
             if self.advertised_audio_formats & bit
         ] or list(AIRPLAY_HIRES_FORMATS.values())
+        return [
+            AudioFormat(content_type=ContentType.PCM_S32LE, sample_rate=sample_rate, bit_depth=24)
+            for sample_rate in listed_rates
+        ]
+
+    def get_stream_pcm_format(self, session_pcm_format: AudioFormat) -> AudioFormat:
+        """
+        Return the PCM format to feed this player's cliairplay process.
+
+        :param session_pcm_format: The PCM format of the (shared) stream session.
+        """
+        formats = self.stream_pcm_formats
         # an unlisted session rate falls back to the first listed one
-        sample_rate = (
-            session_pcm_format.sample_rate
-            if session_pcm_format.sample_rate in listed_rates
-            else listed_rates[0]
-        )
-        return AudioFormat(
-            content_type=ContentType.PCM_S32LE,
-            sample_rate=sample_rate,
-            bit_depth=24,
+        return next(
+            (fmt for fmt in formats if fmt.sample_rate == session_pcm_format.sample_rate),
+            formats[0],
         )
 
     @property
@@ -1337,26 +1393,80 @@ class AirPlayPlayer(PlayerProtocol):
         return player.output_owns_volume(self.protocol_id)
 
     @property
-    def native_start_volume(self) -> float | None:
+    def native_start_protocol(self) -> PlayerProtocol | None:
         """
-        Return the AirPlay volume (dB) of the native level a session starts at.
+        Return the protocol whose level a session to this device starts at.
 
-        None when the native protocol does not own the volume of this output, the player
-        is muted, or its device keeps its own level when a session starts without one.
+        That is the device's own protocol, whether it is native or only controls the device
+        (a generic LinkPlay speaker). None when that protocol does not own the volume of this
+        output, or its device keeps its own level when a session starts without one.
         """
-        if (player := self.player) is None or player.volume_muted:
+        if (player := self.player) is None:
             return None
         if player.volume_control_for_output(self.protocol_id) != PLAYER_CONTROL_NATIVE:
             return None
         native = player.get_control_protocol(PLAYER_CONTROL_NATIVE)
-        if native is None or native.role != ProtocolRole.NATIVE:
+        if native is None or native.provider.domain not in AIRPLAY_NATIVE_START_VOLUME_PROVIDERS:
             return None
-        points_below = AIRPLAY_NATIVE_START_VOLUME_PROVIDERS.get(native.provider.domain)
-        if points_below is None or (level := native.volume_level) is None:
+        return native
+
+    @property
+    def native_start_volume(self) -> float | None:
+        """
+        Return the AirPlay volume (dB) of the native level a session starts at.
+
+        The native level is the one of the native start protocol (see native_start_protocol).
+        None when there is none, or the player is muted.
+        """
+        if (player := self.player) is None or player.volume_muted:
             return None
-        if level <= 0:
-            return AIRPLAY_VOLUME_MUTE
-        return (level - points_below - 100) * AIRPLAY_VOLUME_DB_PER_POINT
+        if (native := self.native_start_protocol) is None:
+            return None
+        if (level := native.volume_level) is None:
+            return None
+        return _native_start_volume_db(native.provider.domain, level)
+
+    def commanded_start_volume(self, since: float) -> tuple[float, float] | None:
+        """
+        Return the AirPlay volume (dB) of a level commanded since then, and when it was.
+
+        A volume command given through Music Assistant after a session read its native start
+        level wins over that level, which the native protocol may not report yet. None when
+        no volume command went to the player since, or the session has no native start level.
+        The command holds the logical level, which the device plays within the volume limits
+        of the player.
+
+        :param since: A time.monotonic() timestamp.
+        """
+        if (player := self.player) is None or (native := self.native_start_protocol) is None:
+            return None
+        target = player.extra_data.get(ATTR_VOLUME_TARGET)
+        if target is None or target[1] <= since:
+            return None
+        level, commanded_at = target
+        if level > 0:
+            level = self.mass.players.scale_volume_to_device(player.player_id, level)
+        return _native_start_volume_db(native.provider.domain, level), commanded_at
+
+    async def refresh_native_start_volume(self) -> None:
+        """
+        Read the level a session would start at afresh, from the native start protocol.
+
+        A protocol that only polls its device (a generic LinkPlay speaker, every 30 seconds)
+        can still hold a level from before a change made on the device itself, with its remote
+        or its app, and a session must not start louder than the device was turned down to.
+        A device that does not answer in time starts at the level already known.
+        """
+        if (native := self.native_start_protocol) is None:
+            return
+        try:
+            async with asyncio.timeout(AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S):
+                await native.refresh_volume()
+        except TimeoutError:
+            self.logger.debug(
+                "%s did not report its level in time, its session starts at the known level",
+                self.display_name,
+            )
 
     def volume_commanded_since(self, since: float) -> bool:
         """
@@ -2256,8 +2366,25 @@ class AirPlayPlayer(PlayerProtocol):
         )
 
     @property
+    def _takes_aac(self) -> bool:
+        """Return whether this device can be sent AAC on its current streaming route."""
+        # only the native AirPlay 2 flow with PTP timing carries it
+        if self.protocol != StreamingProtocol.AIRPLAY2 or self.streaming_mode in (
+            STREAMING_MODE_AP2_COMPAT,
+            STREAMING_MODE_AP2_NTP,
+        ):
+            return False
+        if self.aac_supported is None:
+            # a HomePod takes it, but does not answer the /info probe
+            return is_homepod(self.device_info.manufacturer or "", self.device_info.model or "")
+        return self.aac_supported
+
+    @property
     def _hires_default_enabled(self) -> bool:
         """Return the per-device default for the 24-bit toggle."""
+        # the speakers of a set are HomePods, which default to 16-bit
+        if self.carries_set:
+            return False
         return bool(self.advertised_audio_formats & AIRPLAY_HIRES_AUDIO_FORMATS) and (
             default_hires_enabled(self.device_info.manufacturer or "", self.device_info.model or "")
         )

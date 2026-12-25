@@ -28,7 +28,7 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import Player, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 from .constants import (
     BACKEND_OFFICIAL,
@@ -191,9 +191,10 @@ class WiimPlayer(PlayerProtocol):
         return self._attr_supported_features
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: the device pauses, resumes and seeks by asking for a part of a track."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the device in how it wants its audio delivered."""
+        # the device pauses, resumes and seeks by asking for a part of a track
+        return {PlaybackQuirk.FETCHES_FILES}
 
     @property
     def can_seek_in_file(self) -> bool:
@@ -508,8 +509,14 @@ class WiimPlayer(PlayerProtocol):
         if not sdk_mode:
             self.logger.warning("Unknown source '%s' for %s", source, self.display_name)
             return
+        input_already_active = (
+            INPUT_MODE_SOURCES[sdk_mode].is_input and self.device.play_mode == sdk_mode
+        )
         try:
             await self.device.async_set_play_mode(sdk_mode)
+            if input_already_active:
+                # a stopped device stays on its input: switching to it again does not start it
+                await self.device.async_play()
         except WiimException as err:
             self._handle_command_error("select_source", err)
             return
@@ -630,7 +637,11 @@ class WiimPlayer(PlayerProtocol):
     @property
     def _queue_id(self) -> str | None:
         """Return the id of the queue of the player this protocol is attached to."""
-        return self.player.player_id if self.player is not None else None
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else None
+        )
 
     async def _connect(self) -> None:
         """Set up the SDK device and follow its events."""
@@ -1035,7 +1046,12 @@ class WiimPlayer(PlayerProtocol):
         if self.player is None:
             return None
         queue = self.mass.players.get_active_queue(self.player)
-        if not queue or queue.queue_id != self.player.active_source:
+        active_source = self.player.active_source
+        if (
+            not queue
+            or not active_source
+            or queue.queue_id != self.mass.player_queues.queue_id_for(active_source)
+        ):
             return None
         if not queue.active or not queue.current_item:
             return None
@@ -1088,7 +1104,9 @@ class WiimPlayer(PlayerProtocol):
     async def _seek_after_join_restart(self, watch: _JoinRestartWatch, position: int) -> None:
         """Play the queue's item again from a position, in a new stream the firmware keeps."""
         try:
-            async with self.mass.players.get_group_and_player_lock(watch.queue_id):
+            async with self.mass.players.get_group_and_player_lock(
+                self.mass.player_queues.player_id_for(watch.queue_id)
+            ):
                 # a command that waited behind the join ran first and dropped the resume
                 if self._pending_join_resume is not watch:
                     return

@@ -60,6 +60,7 @@ from music_assistant.providers.sync_group.player import SyncGroupPlayer
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     attach_mock,
     make_player_state,
     mock_player_mass,
@@ -121,6 +122,7 @@ def _make_mock_mass() -> MagicMock:
     mass = mock_player_mass()
     players = mass.players
     players._handle_cmd_stop = AsyncMock()
+    players._stop_player_or_its_queue = AsyncMock()
     players._handle_cmd_resume = AsyncMock()
     players._handle_play_media = AsyncMock()
     players.cmd_set_members = AsyncMock()
@@ -1855,25 +1857,21 @@ class TestLeaderLeftByItself:
         assert reported == [PlaybackState.PLAYING, PlaybackState.PLAYING]
         assert sgp._idle_grace_task is None
 
-    async def test_a_group_with_fixed_members_brings_the_leader_back_after_the_debounce(
+    async def test_a_group_with_fixed_members_leaves_the_leader_out_until_it_plays_again(
         self,
     ) -> None:
-        """The leader that left is a member that is missing, as one that does not lead."""
+        """The leader that left stays a member, out of the playback as one that left by itself."""
         mass, sgp, members = self._playing_group(dynamic=False)
 
         assert await sgp.on_session_moved(
             _protocol(members["a"], "sonos"), _protocol(members["c"], "sonos")
         )
-        mass.call_later.assert_not_called()
         members["a"]._state = replace(members["a"]._state, playback_state=PlaybackState.IDLE)
         sgp.on_group_member_updated(members["a"], {})
 
-        assert sgp._missing_members(members["c"]) == ["a"]
-        mass.call_later.assert_called_once_with(
-            REFORM_DEBOUNCE_SECONDS,
-            sgp._rejoin_members,
-            task_id="sync_group_rejoin_syncgroup_test",
-        )
+        assert "a" in sgp._attr_group_members
+        assert sgp._missing_members(members["c"]) == []
+        mass.call_later.assert_not_called()
 
     async def test_a_dynamic_group_does_not_bring_the_leader_back(self) -> None:
         """The leader that left is no member of the group anymore."""
@@ -2447,7 +2445,7 @@ class TestCommandOnAMemberOfASyncGroup:
         child.own_protocol.play_media.assert_not_awaited()  # type: ignore[union-attr]
 
 
-class _LoadingQueue:
+class _LoadingQueue(UnlinkedQueueIds):
     """Queue controller stand-in with one queue, whose play actions are the real decorated ones."""
 
     mass: MusicAssistant
@@ -3331,6 +3329,30 @@ class TestPresetMembersInDynamicGroup:
 
         assert "solo_only" not in sgp.can_group_with
 
+    @pytest.mark.parametrize(
+        ("protocol_can_group_with", "offered"),
+        [({"kitchen"}, True), (set(), False)],
+        ids=["protocols_can_group", "protocols_can_not_group"],
+    )
+    async def test_can_group_with_offers_a_player_on_its_own_input_its_protocols_can_group(
+        self, protocol_can_group_with: set[str], offered: bool
+    ) -> None:
+        """
+        A player that plays a source of its own is offered while its audio protocols can group.
+
+        Its source, such as a TV input, keeps what they can group with out of can_group_with.
+        """
+        mass = _make_mock_mass()
+        sgp = _make_sync_group(mass)
+        await sgp.on_config_updated()
+        receiver = _make_member(
+            mass, "receiver", audio=("airplay",), playback_state=PlaybackState.PLAYING
+        )
+        receiver.state.active_source = "tv"
+        receiver._protocol_can_group_with = protocol_can_group_with
+
+        assert ("receiver" in sgp.can_group_with) is offered
+
     async def test_can_group_with_ignores_a_member_that_is_still_slaved(self) -> None:
         """
         A member that is still slaved must not narrow down what the group offers.
@@ -3381,6 +3403,27 @@ class TestGetConfigEntriesMemberPicker:
 
         # the options name players, never their protocols
         assert option_ids == {"leader", "follower"}
+
+    async def test_a_player_on_its_own_input_is_offered_while_its_protocols_can_group(
+        self,
+    ) -> None:
+        """A player that plays a source of its own stays selectable if its protocols can group."""
+        mass = _make_mock_mass()
+        players = []
+        for player_id, protocol_can_group_with in (("receiver", {"kitchen"}), ("solo", set())):
+            player = _make_member(
+                mass, player_id, audio=("airplay",), playback_state=PlaybackState.PLAYING
+            )
+            player.state.active_source = "tv"
+            player._protocol_can_group_with = protocol_can_group_with
+            players.append(player)
+        sgp = _make_sync_group(mass)
+        mass.players.all_players = MagicMock(return_value=[*players, sgp.player])
+
+        entries = await sgp.get_config_entries()
+        members_entry = next(x for x in entries if x.key == CONF_GROUP_MEMBERS)
+
+        assert {option.value for option in members_entry.options} == {"receiver"}
 
 
 class TestIsActiveSession:
@@ -4468,8 +4511,8 @@ class TestLeaderTransportForwarding:
         )
         mass.players._handle_select_source.assert_awaited_once_with(leader.player_id, "line_in")
 
-    async def test_a_group_that_is_not_formed_selects_no_source(self) -> None:
-        """Without a sync leader the group has no sources to select."""
+    async def test_a_group_without_members_selects_no_source(self) -> None:
+        """Without a member to lead it the group has no sources to select."""
         mass = _make_mock_mass()
         mass.players._handle_select_source = AsyncMock()
         sgp = _make_sync_group(mass)
@@ -4788,6 +4831,7 @@ class TestDebouncedReform:
         assert sgp._reform_task is None
         mass.players.cmd_resume.assert_not_awaited()
         mass.players._handle_play_media.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     def _setup_offline_leader_with_stale_members(
         self, mass: MagicMock
@@ -4864,6 +4908,7 @@ class TestDebouncedReform:
         assert "still report synced_to after recovery attempts" in caplog.text
         assert sgp.sync_leader is None
         mass.players.cmd_resume.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     async def test_cascaded_unjoins_coalesce_into_single_reform(self) -> None:
         """A second unjoin within the window re-arms it: one re-form, final member list."""
@@ -4934,6 +4979,7 @@ class TestDebouncedReform:
             await asyncio.gather(pending, return_exceptions=True)
 
         play.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     async def test_a_skipped_reform_logs_why(self, caplog: pytest.LogCaptureFixture) -> None:
         """A re-form that finds nothing to do says so instead of returning silently."""
@@ -4957,6 +5003,7 @@ class TestDebouncedReform:
 
         play.assert_not_awaited()
         assert "the group was re-formed meanwhile" in caplog.text
+        mass.players._stop_player_or_its_queue.assert_not_awaited()
 
     async def test_explicit_play_supersedes_pending_reform(self) -> None:
         """A user play during the window forms right away; the pending re-form is dropped."""
@@ -5158,6 +5205,7 @@ class TestOrderOfStopAndRelease:
         players.schedule_active_output_protocol_clear = MagicMock(
             side_effect=lambda _player: calls.append("clear")
         )
+        players._stop_player_or_its_queue.side_effect = lambda _player: calls.append("stop queue")
         _run_scheduled_tasks(mass)
         return sgp, calls
 
@@ -5187,7 +5235,11 @@ class TestOrderOfStopAndRelease:
         sgp._cancel_reform_timer()
 
     async def test_a_group_no_member_can_lead_ends_in_the_same_order(self) -> None:
-        """A leader that leaves only offline members behind releases them first as well."""
+        """
+        A leader that leaves only offline members behind releases them first as well.
+
+        The queue of the group stops once the group is dissolved.
+        """
         mass = _make_mock_mass()
         sgp, calls = self._group(mass, "airplay", "sonos")
         member = mass.players.get_player("m2")
@@ -5197,7 +5249,7 @@ class TestOrderOfStopAndRelease:
         with patch.object(sgp, "update_state"):
             await sgp._dynamic_leader_switch("leader")
 
-        assert calls == ["release", "stop", "clear"]
+        assert calls == ["release", "stop", "clear", "stop queue"]
         assert sgp.sync_leader is None
         assert sgp.is_active_session is False
 
@@ -5809,6 +5861,49 @@ class TestProtocolLookups:
 
         assert sgp.active_source == "spotify"
         assert sgp.source_list == native.source_list
+
+    @pytest.mark.parametrize(
+        ("active_output", "reported", "trusted", "shown"),
+        [
+            (None, "optical", True, "optical"),
+            ("airplay", "optical", True, "own queue"),
+            (None, "optical", False, "own queue"),
+            # a resume can not bring the group back to these
+            (None, "aux with play", True, "own queue"),
+            (None, "passive aux", True, "own queue"),
+            (None, "service", True, "own queue"),
+        ],
+    )
+    def test_an_input_of_the_leader_takes_over_from_the_queue_of_the_group(
+        self, active_output: str | None, reported: str, trusted: bool, shown: str
+    ) -> None:
+        """
+        An input the leader reports accurately and can be sent back to takes over.
+
+        :param active_output: Domain of the audio protocol the leader plays over, if any.
+        :param reported: The source the leader's device reports.
+        :param trusted: Whether the device reports its source accurately.
+        :param shown: The source the group then shows.
+        """
+        sgp, leader = self._setup()
+        leader._active_output_protocol = active_output and f"{active_output}_leader"
+        native = _protocol(leader, "sonos")
+        native._attr_trusts_reported_source = trusted
+        native._attr_active_source = reported
+        native._attr_source_list = [
+            PlayerSource(id="optical", name="Optical In", is_input=True),
+            PlayerSource(id="aux with play", name="Aux", is_input=True, can_play_pause=True),
+            PlayerSource(id="passive aux", name="Aux", is_input=True, passive=True),
+            PlayerSource(id="service", name="Service"),
+        ]
+        sgp._attr_playback_state = PlaybackState.PLAYING
+        group = sgp.player
+        assert group is not None
+        group.set_active_mass_source("own queue")
+
+        group.update_state(signal_event=False)
+
+        assert group.active_source == shown
 
 
 class TestStreamUnderTheIdOfTheGroup:

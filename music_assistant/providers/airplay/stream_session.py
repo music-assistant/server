@@ -54,6 +54,7 @@ from .stream import AirPlayStream
 if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
 
+    from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
     from music_assistant.models.player import PlayerMedia
 
     from .player import AirPlayPlayer
@@ -294,7 +295,11 @@ class AirPlayStreamSession:
         if pcm_format != self.pcm_format:
             return False
         return all(
-            p.stream is not None and p.stream.accepts_audio and p.stream.connected for p in audible
+            p.stream is not None
+            and p.stream.accepts_audio
+            and p.stream.connected
+            and p.stream.plays_chosen_codec
+            for p in audible
         )
 
     def feeds_only(self, airplay_player: AirPlayPlayer) -> bool:
@@ -305,6 +310,25 @@ class AirPlayStreamSession:
         """
         return bool(self.sync_clients) and all(
             (client.owner or client) is airplay_player for client in self.sync_clients
+        )
+
+    def publish_output_plan(
+        self, player: AirPlayPlayer, stream: AirPlayStream, media: PlayerMedia
+    ) -> AudioOutputPlan:
+        """
+        Publish how the audio of a member is processed and sent, and return that plan.
+
+        :param player: The member the plan is for.
+        :param stream: The stream that carries the member's audio.
+        :param media: Media whose queue and session identify the plan.
+        """
+        return self.mass.streams.audio.get_player_output_plan(
+            player.output_plan_protocol_id,
+            input_format=self.pcm_format,
+            output_format=get_final_output_format(stream.pcm_format, stream.output_codec),
+            handoff_format=stream.pcm_format,
+            queue_id=media.source_id,
+            session_id=get_media_session_id(media),
         )
 
     async def replace(self, audio_source: AsyncGenerator[bytes], media: PlayerMedia) -> bool:
@@ -1560,31 +1584,27 @@ class AirPlayStreamSession:
             # Cold group start: cover the members' receiver-side clock
             # acquisition (see AIRPLAY_COLD_GROUP_START_LEAD_MS).
             lead_ms = AIRPLAY_COLD_GROUP_START_LEAD_MS
-        anchor = int(cli_clock_time(self.mass.timeline_clock) * 1000) + lead_ms
+        now_ms = int(cli_clock_time(self.mass.timeline_clock) * 1000)
+        anchor = now_ms + lead_ms
         if ready_at_unix_ms:
             anchor = max(anchor, ready_at_unix_ms + AIRPLAY_CLOCK_READY_LEAD_MS)
         if not warm:
             return anchor
         # Splice-timeline members honor the commanded instant only when that
         # instant (plus their sync offset) lands beyond their queued audio.
-        # A NEGATIVE sync offset moves a member's commanded instant earlier,
+        # A NEGATIVE sync offset moves any member's commanded instant earlier,
         # eating into the lead, so it must be added to that member's
         # requirement — otherwise the first round can never succeed for that
         # member and every group start pays a corrective round.
-        member_requirement = 0
         for player in audible:
-            stream = player.stream
-            if stream is None or stream.warm_lead_ms <= 0:
+            if (stream := player.stream) is None:
                 continue
-            adjust_ms = player.sync_offset_ms
-            member_requirement = max(member_requirement, stream.warm_lead_ms - min(0, adjust_ms))
-        if member_requirement > 0:
-            anchor = max(
-                anchor,
-                int(cli_clock_time(self.mass.timeline_clock) * 1000)
-                + member_requirement
-                + AIRPLAY_SPLICE_LEAD_MARGIN_MS,
-            )
+            member_lead_ms = lead_ms
+            if stream.warm_lead_ms > 0:
+                member_lead_ms = max(
+                    member_lead_ms, stream.warm_lead_ms + AIRPLAY_SPLICE_LEAD_MARGIN_MS
+                )
+            anchor = max(anchor, now_ms + member_lead_ms - min(0, player.sync_offset_ms))
         for player in audible:
             stream = player.stream
             if stream is None or stream.flushed_head_unix_ms <= 0:
@@ -2157,14 +2177,7 @@ class AirPlayStreamSession:
             await ffmpeg.close()
         handoff_format = stream.pcm_format
         if player.renders_audio:
-            filter_params = self.mass.streams.audio.get_player_output_plan(
-                player.output_plan_protocol_id,
-                input_format=self.pcm_format,
-                output_format=get_final_output_format(handoff_format),
-                handoff_format=handoff_format,
-                queue_id=media.source_id,
-                session_id=get_media_session_id(media),
-            ).filter_params
+            filter_params = self.publish_output_plan(player, stream, media).filter_params
         else:
             # what an Apple TV of a set is fed can not be heard, so it is fed silence
             filter_params = ["volume=0"]
@@ -2180,13 +2193,11 @@ class AirPlayStreamSession:
             output_format=handoff_format,
             filter_params=filter_params,
             audio_output=audio_output,
+            # without a write buffer a write waits until its slice reached the pipe, so a
+            # feed round holds the session lock for about one slice
+            buffer_stdin=False,
         )
         await ffmpeg.start()
-        assert ffmpeg.proc
-        assert ffmpeg.proc.stdin
-        # without a write buffer a write waits until its slice reached the pipe, so a feed
-        # round holds the session lock for about one slice
-        ffmpeg.proc.stdin.transport.set_write_buffer_limits(high=0)
         self._player_ffmpeg[player.protocol_id] = ffmpeg
 
 

@@ -17,6 +17,7 @@ from music_assistant_models.config_entries import (
 )
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
+    ChannelLayout,
     ConfigEntryType,
     ContentType,
     CrossfadeMode,
@@ -71,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 133
+API_SCHEMA_VERSION: Final[int] = 141
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -126,6 +127,7 @@ CONF_ENCRYPTION_KEY: Final[str] = "encryption_key"
 CONF_ENCRYPTION_KEY_MIGRATED: Final[str] = "encryption_key_migrated"
 CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED: Final[str] = "apple_music_sync_schedule_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED: Final[str] = "emby_album_artists_heal_migrated"
+CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: Final[str] = "library_sync_schedule_migrated"
 CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: Final[str] = "local_files_album_artist_migrated"
 CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: Final[str] = "local_files_file_names_migrated"
 CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: Final[str] = "local_files_folder_names_migrated"
@@ -135,6 +137,7 @@ CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: Final[str] = "sendspin_one_output_migrated"
 CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED: Final[str] = "cast_sendspin_static_delays_migrated"
 CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: Final[str] = "smart_fades_below_recommended_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING: Final[str] = "emby_album_artists_heal_pending"
+CONF_LIBRARY_SYNC_SCHEDULE_PENDING: Final[str] = "library_sync_schedule_pending"
 CONF_RETIRED_LOCAL_AUDIO_CLEANED: Final[str] = "retired_local_audio_cleaned"
 CONF_PROVIDER_ACCESS_MIGRATED: Final[str] = "provider_access_migrated"
 CONF_AI_DEFAULT_ENGINES_MIGRATED: Final[str] = "ai_default_engines_migrated"
@@ -146,6 +149,8 @@ CONF_PLAYER_SPLIT_SESSION_ONLY: Final[str] = "player_split_session_only"
 CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 # the rate correction the timeline clock runs on, as measured on this host
 CONF_TIMELINE_RATE_PPB: Final[str] = "timeline_rate_ppb"
+CONF_DSP_GAINS_MIGRATED: Final[str] = "dsp_gains_migrated"
+CONF_DSP_LIMITER_MIGRATED: Final[str] = "dsp_limiter_migrated"
 CONF_STORAGE_FOLDERS: Final[str] = "storage_folders"
 # the registered folders that were a mountpoint when they were registered
 CONF_STORAGE_FOLDER_MOUNTS: Final[str] = "storage_folder_mounts"
@@ -156,6 +161,8 @@ CONF_PROVIDERS: Final[str] = "providers"
 CONF_PLAYERS: Final[str] = "players"
 CONF_PLAYER_PROTOCOLS: Final[str] = "player_protocols"
 CONF_PLAYER_QUEUES: Final[str] = "player_queues"
+# the stored links of players to their queues: the queue id by player id
+CONF_PLAYER_QUEUE_IDS: Final[str] = "player_queue_ids"
 CONF_AI: Final[str] = "ai"
 CONF_CORE: Final[str] = "core"
 CONF_PATH: Final[str] = "path"
@@ -172,18 +179,35 @@ DSP_IRS_DIRNAME: Final[str] = "dsp_irs"
 # impulse response ids are lowercased shortuuids, so plain lowercase alphanumerics;
 # validating against this keeps a caller-supplied id from escaping the storage dir
 DSP_IR_ID_RE: Final = re.compile(r"^[a-z0-9]+$")
+# global cache key telling whether the ffmpeg in use has libsoxr
+CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 # subdirectory under the storage path holding user-uploaded custom media item images
 CUSTOM_IMAGES_DIRNAME: Final[str] = "custom_images"
 CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
+# The layouts a stream of more than two channels plays in, by channel count. They are the
+# output channel choices next to stereo, and FFmpeg names the layouts by the same values.
+MULTI_CHANNEL_LAYOUTS: Final[dict[int, str]] = {
+    6: ChannelLayout.LAYOUT_5_1.value,
+    8: ChannelLayout.LAYOUT_7_1.value,
+}
+# How a stereo or mono source plays in a 5.1 or 7.1 stream.
+CONF_STEREO_SOURCES: Final[str] = "stereo_sources"
+STEREO_SOURCES_FRONT_SPEAKERS: Final[str] = "front_speakers"
+STEREO_SOURCES_ALL_SPEAKERS: Final[str] = "all_speakers"
+STEREO_SOURCES_UPMIX: Final[str] = "upmix"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
 CONF_SUBWOOFER_OWN_CROSSOVER: Final[str] = "subwoofer_own_crossover"
 CONF_HIGH_PASS_MAIN_SPEAKERS: Final[str] = "high_pass_main_speakers"  # noqa: S105 - config key
+# the crossover frequencies (Hz) a player offers
+CROSSOVER_FREQUENCIES: Final = range(40, 201, 10)
 DEFAULT_CROSSOVER_FREQUENCY: Final[int] = 80
 DEFAULT_SUBWOOFER_LEVEL: Final[int] = 0
 DEFAULT_SUBWOOFER_OWN_CROSSOVER: Final[bool] = False
 DEFAULT_HIGH_PASS_MAIN_SPEAKERS: Final[bool] = True
+# Whether a 5.1 or 7.1 player plays the bass of its main speakers on its LFE channel.
+CONF_BASS_MANAGEMENT: Final[str] = "bass_management"
 CONF_PLAYBACK_METHOD: Final[str] = "playback_method"
 CONF_LOG_LEVEL: Final[str] = "log_level"
 CONF_HIDE_GROUP_CHILDS: Final[str] = "hide_group_childs"
@@ -484,6 +508,16 @@ class PlaybackMethod(StrEnum):
     CONTINUOUS = "continuous"
 
 
+class IcyMetadata(StrEnum):
+    """What track info goes out inside an endless stream, the value of the ICY metadata setting."""
+
+    DISABLED = "disabled"
+    # the title and artist
+    BASIC = "basic"
+    # the title and artist, and the url of the cover art
+    FULL = "full"
+
+
 # some reusable player config entries
 
 CONF_ENTRY_AUTO_PLAY = ConfigEntry(
@@ -572,6 +606,47 @@ CONF_ENTRY_OUTPUT_CHANNELS = ConfigEntry(
     requires_reload=True,
 )
 
+CONF_ENTRY_STEREO_SOURCES = ConfigEntry(
+    key=CONF_STEREO_SOURCES,
+    type=ConfigEntryType.STRING,
+    options=[
+        ConfigValueOption(STEREO_SOURCES_FRONT_SPEAKERS),
+        ConfigValueOption(STEREO_SOURCES_ALL_SPEAKERS),
+        ConfigValueOption(STEREO_SOURCES_UPMIX),
+    ],
+    default_value=STEREO_SOURCES_FRONT_SPEAKERS,
+    category="protocol_generic",
+    # one value only can be named: left, right and mono enable it too, where it does nothing
+    depends_on=CONF_OUTPUT_CHANNELS,
+    depends_on_value_not="stereo",
+    requires_reload=True,
+)
+
+CONF_ENTRY_BASS_MANAGEMENT = ConfigEntry(
+    key=CONF_BASS_MANAGEMENT,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    category="protocol_generic",
+    # one value only can be named: left, right and mono enable it too, where it does nothing
+    depends_on=CONF_OUTPUT_CHANNELS,
+    depends_on_value_not="stereo",
+    requires_reload=True,
+)
+
+CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY = ConfigEntry(
+    key=CONF_CROSSOVER_FREQUENCY,
+    type=ConfigEntryType.INTEGER,
+    options=[
+        ConfigValueOption(frequency, title=f"{frequency} Hz") for frequency in CROSSOVER_FREQUENCIES
+    ],
+    default_value=DEFAULT_CROSSOVER_FREQUENCY,
+    category="protocol_generic",
+    depends_on=CONF_BASS_MANAGEMENT,
+    requires_reload=True,
+    # a provider has texts of its own under this key, for its multi-channel players
+    translation_key="bass_management_frequency",
+)
+
 CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(
     key=CONF_VOLUME_NORMALIZATION_TARGET,
     type=ConfigEntryType.INTEGER,
@@ -600,7 +675,7 @@ CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     default_value=8,
     category="crossfade",
     depends_on=CONF_CROSSFADE_MODE,
-    depends_on_value=CrossfadeMode.STANDARD_CROSSFADE.value,
+    depends_on_value=CrossfadeMode.STANDARD_CROSSFADE,
 )
 
 
@@ -723,37 +798,16 @@ CONF_ENTRY_SAMPLE_RATES = ConfigEntry(
 CONF_ENTRY_ENABLE_ICY_METADATA = ConfigEntry(
     key=CONF_ENABLE_ICY_METADATA,
     type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption("disabled"),
-        ConfigValueOption("basic"),
-        ConfigValueOption("full"),
-    ],
-    depends_on=CONF_PLAYBACK_METHOD,
-    depends_on_value=PlaybackMethod.CONTINUOUS.value,
-    default_value="disabled",
+    options=[ConfigValueOption(option.value) for option in IcyMetadata],
+    default_value=IcyMetadata.DISABLED.value,
     category="protocol_generic",
     advanced=True,
     requires_reload=True,
 )
 
+# only used by community providers, a provider in the server sets default_icy_metadata to None
 CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN = ConfigEntry.from_dict(
     {**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "hidden": True}
-)
-
-CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED = ConfigEntry.from_dict(
-    {
-        **CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(),
-        "default_value": "disabled",
-        "value": "disabled",
-        "hidden": True,
-    }
-)
-
-CONF_ENTRY_ICY_METADATA_DEFAULT_FULL = ConfigEntry.from_dict(
-    {
-        **CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(),
-        "default_value": "full",
-    }
 )
 
 CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
@@ -765,7 +819,7 @@ CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
     requires_reload=True,
     depends_on=CONF_PLAYBACK_METHOD,
     # the player queue is the one playback method that mixes item streams into each other
-    depends_on_value=PlaybackMethod.PLAYER_QUEUE.value,
+    depends_on_value=PlaybackMethod.PLAYER_QUEUE,
 )
 
 CONF_ENTRY_WARN_PREVIEW = ConfigEntry(
@@ -936,7 +990,6 @@ DEFAULT_STREAM_HEADERS = {
     "transferMode.dlna.org": "Streaming",
     "Cache-Control": "no-cache",
     "Pragma": "no-cache",
-    "Accept-Ranges": "none",
     "Connection": "close",
     "icy-name": APPLICATION_NAME,
 }
@@ -1007,6 +1060,8 @@ ATTR_VOLUME_CONTROL: Final[str] = "volume_control"
 ATTR_POWER_CONTROL: Final[str] = "power_control"
 ATTR_PLAY_ACTION_IN_PROGRESS: Final[str] = "play_action_in_progress"
 ATTR_IDLE_SINCE: Final[str] = "idle_since"
+# a queue item the managed pool mixed into a dynamic queue
+ATTR_MIXED_IN: Final[str] = "mixed_in"
 
 # Album type detection patterns
 LIVE_INDICATORS = [
@@ -1171,5 +1226,8 @@ EXTERNAL_SOURCES: Final[set[str]] = {
     # external, used by hass_players
     "external",
 }
+
+# object_id of the PROVIDER_EVENT that sends the blind block of a room correction session
+ROOM_CORRECTION_BLIND_EVENT_ID: Final[str] = "room_correction/blind"
 
 COLLECTION_ITEM_ID_SEPARATOR = "___"

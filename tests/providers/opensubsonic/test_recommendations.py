@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import pathlib
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
-from libopensonic.media import AlbumID3
+from libopensonic.media import AlbumID3, Child
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import ItemMapping, RecommendationFolder, UniqueList
 
@@ -201,6 +201,180 @@ async def test_get_recommendation_items_config_disabled_row_returns_empty(
 
     mocks["_new_recommendations"].assert_not_awaited()
     assert len(result) == 0
+
+
+@pytest.mark.asyncio
+async def test_recommendation_rows_use_music_folder(
+    provider: OpenSonicProvider,
+) -> None:
+    """Recommendation rows use the configured folder and keep folder results isolated."""
+    store_tasks = _install_dict_backed_cache(provider)
+    _enable_all_rows(provider)
+
+    def make_album(item_id: str) -> AlbumID3:
+        album = AlbumID3.from_json(
+            (FIXTURES_DIR / "albums" / "spec.album.json").read_text(encoding="utf-8")
+        )
+        album.id = item_id
+        album.name = item_id
+        return album
+
+    folder_albums = {
+        "1": {
+            "starred": make_album("starred-folder-1"),
+            "newest": make_album("new-folder-1"),
+            "frequent": make_album("played-folder-1"),
+        },
+        "2": {
+            "starred": make_album("starred-folder-2"),
+            "newest": make_album("new-folder-2"),
+            "frequent": make_album("played-folder-2"),
+        },
+    }
+
+    async def get_starred2(*, music_folder_id: str | None) -> Mock:
+        return Mock(
+            album=[folder_albums[music_folder_id]["starred"]] if music_folder_id else None,
+            artist=None,
+            song=None,
+        )
+
+    async def get_album_list2(
+        *, ltype: str, size: int, music_folder_id: int | None
+    ) -> list[AlbumID3]:
+        assert size == provider._reco_limit
+        return [folder_albums[str(music_folder_id)][ltype]]
+
+    provider.conn = Mock()
+    provider.conn.get_starred2 = AsyncMock(side_effect=get_starred2)
+    provider.conn.get_album_list2 = AsyncMock(side_effect=get_album_list2)
+
+    results = {}
+    for folder_id in (1, 2):
+        provider._music_folder_id = folder_id
+        results[folder_id] = {
+            row_id: await provider.get_recommendation_items(row_id)
+            for row_id in (
+                "subsonic_starred_albums",
+                "subsonic_new_albums",
+                "subsonic_most_played",
+            )
+        }
+    await asyncio.gather(*store_tasks)
+
+    assert [item.item_id for item in results[1]["subsonic_starred_albums"]] == ["starred-folder-1"]
+    assert [item.item_id for item in results[2]["subsonic_starred_albums"]] == ["starred-folder-2"]
+    assert [item.item_id for item in results[1]["subsonic_new_albums"]] == ["new-folder-1"]
+    assert [item.item_id for item in results[2]["subsonic_new_albums"]] == ["new-folder-2"]
+    assert [item.item_id for item in results[1]["subsonic_most_played"]] == ["played-folder-1"]
+    assert [item.item_id for item in results[2]["subsonic_most_played"]] == ["played-folder-2"]
+
+    provider._music_folder_id = 1
+    warm_folder_1 = {
+        row_id: await provider.get_recommendation_items(row_id)
+        for row_id in (
+            "subsonic_starred_albums",
+            "subsonic_new_albums",
+            "subsonic_most_played",
+        )
+    }
+    provider._music_folder_id = 2
+    warm_folder_2 = {
+        row_id: await provider.get_recommendation_items(row_id)
+        for row_id in (
+            "subsonic_starred_albums",
+            "subsonic_new_albums",
+            "subsonic_most_played",
+        )
+    }
+
+    assert [item.item_id for item in warm_folder_1["subsonic_starred_albums"]] == [
+        "starred-folder-1"
+    ]
+    assert [item.item_id for item in warm_folder_1["subsonic_new_albums"]] == ["new-folder-1"]
+    assert [item.item_id for item in warm_folder_1["subsonic_most_played"]] == ["played-folder-1"]
+    assert [item.item_id for item in warm_folder_2["subsonic_starred_albums"]] == [
+        "starred-folder-2"
+    ]
+    assert [item.item_id for item in warm_folder_2["subsonic_new_albums"]] == ["new-folder-2"]
+    assert [item.item_id for item in warm_folder_2["subsonic_most_played"]] == ["played-folder-2"]
+
+    assert provider.conn.get_starred2.await_args_list == [
+        call(music_folder_id="1"),
+        call(music_folder_id="2"),
+    ]
+    assert provider.conn.get_album_list2.await_args_list == [
+        call(ltype="newest", size=provider._reco_limit, music_folder_id=1),
+        call(ltype="frequent", size=provider._reco_limit, music_folder_id=1),
+        call(ltype="newest", size=provider._reco_limit, music_folder_id=2),
+        call(ltype="frequent", size=provider._reco_limit, music_folder_id=2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_uses_music_folder_with_shared_cache(
+    provider: OpenSonicProvider,
+) -> None:
+    """The same search for separate folders remains isolated in the shared cache."""
+    store_tasks = _install_dict_backed_cache(provider)
+
+    def make_track(item_id: str) -> Child:
+        track = Child.from_json(
+            (FIXTURES_DIR / "tracks" / "spec-child.track.json").read_text(encoding="utf-8")
+        )
+        track.id = item_id
+        track.title = item_id
+        track.replay_gain = None
+        return track
+
+    folder_tracks = {
+        1: make_track("track-folder-1"),
+        2: make_track("track-folder-2"),
+    }
+
+    async def search3(*, music_folder_id: int, **_kwargs: Any) -> Mock:
+        return Mock(artist=None, album=None, song=[folder_tracks[music_folder_id]])
+
+    provider.conn = Mock()
+    provider.conn.search3 = AsyncMock(side_effect=search3)
+
+    provider._music_folder_id = 1
+    folder_1 = await provider.search("query", [MediaType.TRACK], limit=3)
+    provider._music_folder_id = 2
+    folder_2 = await provider.search("query", [MediaType.TRACK], limit=3)
+    await asyncio.gather(*store_tasks)
+
+    provider._music_folder_id = 1
+    warm_folder_1 = await provider.search("query", [MediaType.TRACK], limit=3)
+    provider._music_folder_id = 2
+    warm_folder_2 = await provider.search("query", [MediaType.TRACK], limit=3)
+
+    assert [track.item_id for track in folder_1.tracks] == ["track-folder-1"]
+    assert [track.item_id for track in folder_2.tracks] == ["track-folder-2"]
+    assert [track.item_id for track in warm_folder_1.tracks] == ["track-folder-1"]
+    assert [track.item_id for track in warm_folder_2.tracks] == ["track-folder-2"]
+    assert provider.conn.search3.await_args_list == [
+        call(
+            query="query",
+            artist_count=0,
+            artist_offset=0,
+            album_count=0,
+            album_offset=0,
+            song_count=3,
+            song_offset=0,
+            music_folder_id=1,
+        ),
+        call(
+            query="query",
+            artist_count=0,
+            artist_offset=0,
+            album_count=0,
+            album_offset=0,
+            song_count=3,
+            song_offset=0,
+            music_folder_id=2,
+        ),
+    ]
 
 
 @pytest.mark.asyncio

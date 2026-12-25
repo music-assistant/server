@@ -440,6 +440,16 @@ async def test_sync_player_volume_restores_cache_on_failure() -> None:
     assert daemon.last_volume_sent is None
 
 
+async def test_volume_change_after_the_session_ended_is_not_synced() -> None:
+    """A player volume change without a Spotify session neither syncs nor fails."""
+    provider, _, set_volume = _volume_sync_provider(25)
+
+    # raising here would abort the player's own volume set (music-assistant/support#7490)
+    await provider.on_volume_change(_PLAYER_ID, 18)
+
+    set_volume.assert_not_awaited()
+
+
 def _tethered_provider() -> tuple[SpotifyConnectProvider, _PlayerDaemon, AsyncMock]:
     """Build a provider tethered to queue 'player1' with an active (paused) Spotify session."""
     provider = object.__new__(SpotifyConnectProvider)
@@ -1493,3 +1503,40 @@ async def test_give_up_on_a_replaced_daemon_is_a_noop() -> None:
     mocks.stop_daemon.assert_not_awaited()
     assert not prov._failed_player_ids
     assert prov._daemons["p1"] is replacement
+
+
+async def test_diagnostics_describe_each_soloist_daemon_by_player_id(tmp_path: Path) -> None:
+    """Every daemon is listed under its player id, without the names or secrets it runs with."""
+    api_key = "soloist-api-key-0123456789abcdef"
+    provider = _provider_with_stored_config(
+        {CONF_BACKEND: BACKEND_SOLOIST, CONF_API_KEY: api_key, CONF_SOLOIST_CONSENT: True},
+        tmp_path,
+    )
+    daemon = _make_daemon("Living Room Speaker")
+    daemon.backend = provider._create_backend(daemon, "Living Room")
+    provider._daemons = {_PLAYER_ID: daemon}
+    provider._failed_player_ids = {"player2"}
+    manager = MagicMock()
+    manager.diagnostics.return_value = {"installed": True, "version": "1.3.7.345"}
+
+    with patch(
+        "music_assistant.providers.spotify_connect.provider.SoloistBinaryManager",
+        return_value=manager,
+    ):
+        diagnostics = await provider.get_diagnostics()
+
+    assert diagnostics is not None
+    assert diagnostics["soloist"] == {"installed": True, "version": "1.3.7.345"}
+    daemons = cast("dict[str, Any]", diagnostics["daemons"])
+    assert list(daemons) == [_PLAYER_ID]
+    assert daemons[_PLAYER_ID]["running"] is False
+    assert diagnostics["given_up_players"] == ["player2"]
+    assert "Living Room" not in repr(diagnostics)
+    assert api_key not in repr(diagnostics)
+
+
+async def test_a_go_librespot_instance_has_no_diagnostics(tmp_path: Path) -> None:
+    """Only the Soloist daemons are described."""
+    provider = _provider_with_stored_config({}, tmp_path)
+
+    assert await provider.get_diagnostics() is None

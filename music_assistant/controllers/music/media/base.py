@@ -460,8 +460,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         new_item = False
         # batch the many writes of an item add/update into a single commit
         async with self.mass.music.database.deferred_commit():
-            # check for existing item first
-            if library_id := await self._get_library_item_by_match(item):
+            # check for existing item first, outside the add lock only by its own mappings:
+            # an item another task is still adding could match on other evidence
+            if library_id := await self._get_library_item_by_own_mapping(item):
                 # update existing item
                 await self._update_library_item(library_id, item, overwrite=overwrite_existing)
             else:
@@ -1234,6 +1235,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         external_id_type: ExternalID,
         external_ids: Iterable[str],
         in_library_only: bool = False,
+        in_library_or_available: bool = False,
     ) -> dict[str, ItemCls]:
         """
         Return the library items on the user's sources that carry one of the external ids.
@@ -1244,6 +1246,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param external_ids: The external ids to look up.
         :param in_library_only: Only an item with a provider mapping that is in that
             provider's library counts.
+        :param in_library_or_available: Only an item in the library, or one with a copy
+            available on the user's sources (such as an item stored under one of the
+            stored_external_id_types), counts.
         :returns: The items by (canonical) external id; an id that several items carry names
             the first.
         """
@@ -1275,6 +1280,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
         found: dict[str, ItemCls] = {}
         for item in items:
+            if in_library_or_available and not self._in_library_or_available(item):
+                continue
             for id_type, value in item.external_ids:
                 if id_type == external_id_type:
                     found.setdefault(normalize_external_id(id_type, value), item)
@@ -1800,9 +1807,21 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
     @final
     async def remove_provider_mapping(
-        self, item_id: str | int, provider_instance_id: str, provider_item_id: str
+        self,
+        item_id: str | int,
+        provider_instance_id: str,
+        provider_item_id: str,
+        remaining_item: ItemCls | None = None,
     ) -> None:
-        """Remove provider mapping(s) from item."""
+        """
+        Remove a provider mapping from a library item, and the item along with its last mapping.
+
+        :param item_id: Library id of the item.
+        :param provider_instance_id: The provider instance of the mapping.
+        :param provider_item_id: The item id of the mapping on that provider.
+        :param remaining_item: A remaining copy of the item, as its provider has it. When given,
+            no provider is asked for details of what is left.
+        """
         db_id = int(item_id)  # ensure integer
         try:
             library_item = await self.get_library_item(db_id)
@@ -1857,9 +1876,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # data merged in from the removed mapping (e.g. its artists) can only be told apart
         # from the rest when a single source is left, so the item is rebuilt from that one
         refreshed = len(remaining_mappings) == 1 and await self._refresh_from_provider_mapping(
-            db_id, next(iter(remaining_mappings))
+            db_id, next(iter(remaining_mappings)), remaining_item
         )
-        await self._after_provider_mapping_removed(db_id, provider_instance_id)
+        if remaining_item is None:
+            await self._after_provider_mapping_removed(db_id, provider_instance_id)
         self.logger.debug(
             "removed provider_mapping %s/%s from item id %s",
             provider_instance_id,
@@ -2180,6 +2200,28 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             ],
         )
 
+    @final
+    async def remove_external_ids(
+        self, item_id: str | int, external_ids: Iterable[tuple[ExternalID, str]]
+    ) -> None:
+        """
+        Remove external ids from a library item, which may leave it without any.
+
+        :param item_id: Library id of the item.
+        :param external_ids: The external ids to remove; one the item does not have is ignored.
+        """
+        async with self.mass.music.database.deferred_commit():
+            for external_id_type, external_id in normalize_external_ids(external_ids):
+                await self.mass.music.database.delete(
+                    DB_TABLE_EXTERNAL_ID_LOOKUP,
+                    {
+                        "media_type": self.media_type.value,
+                        "item_id": int(item_id),
+                        "external_id_type": external_id_type.value,
+                        "external_id": external_id,
+                    },
+                )
+
     @abstractmethod
     async def match_providers(self, db_item: ItemCls) -> None:
         """
@@ -2493,18 +2535,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
     @final
     async def _get_library_item_by_match(self, item: ItemCls | ItemMapping) -> int | None:
-        if item.provider == "library":
-            return int(item.item_id)
-        # search by provider mappings if item is ItemMapping
-        if isinstance(item, ItemMapping):
-            if cur_item := await self.get_library_item_by_prov_id(item.item_id, item.provider):
-                return int(cur_item.item_id)
-
-        # for all other items that are MediaItemType, check provider_mappings if it exists
-        provider_mappings = getattr(item, "provider_mappings", None)
-        if provider_mappings:
-            if cur_item := await self.get_library_item_by_prov_mappings(provider_mappings):
-                return int(cur_item.item_id)
+        if (library_id := await self._get_library_item_by_own_mapping(item)) is not None:
+            return library_id
         # fetch candidates per external id (best identifier first) and stop at the
         # first verified match; external identifiers may be reused, so verify
         # every candidate before accepting it
@@ -2532,6 +2564,23 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         ):
             if await self._confirm_library_candidate(db_item, item):
                 return int(db_item.item_id)
+        return None
+
+    @final
+    async def _get_library_item_by_own_mapping(self, item: ItemCls | ItemMapping) -> int | None:
+        """Return the library id of the item itself by its id or provider mappings, else None."""
+        if item.provider == "library":
+            return int(item.item_id)
+        # search by provider mappings if item is ItemMapping
+        if isinstance(item, ItemMapping):
+            if cur_item := await self.get_library_item_by_prov_id(item.item_id, item.provider):
+                return int(cur_item.item_id)
+
+        # for all other items that are MediaItemType, check provider_mappings if it exists
+        provider_mappings = getattr(item, "provider_mappings", None)
+        if provider_mappings:
+            if cur_item := await self.get_library_item_by_prov_mappings(provider_mappings):
+                return int(cur_item.item_id)
         return None
 
     def _library_match_names(self, item: ItemCls | ItemMapping) -> list[str]:
@@ -4586,10 +4635,18 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     ) -> None:
         """Handle a single provider mapping removed from a library item that is kept."""
 
-    async def _refresh_from_provider_mapping(self, db_id: int, mapping: ProviderMapping) -> bool:
-        """Rebuild a library item from one of its provider mappings, return True on success."""
+    async def _refresh_from_provider_mapping(
+        self, db_id: int, mapping: ProviderMapping, provider_item: ItemCls | None = None
+    ) -> bool:
+        """
+        Rebuild a library item from one of its provider mappings, return True on success.
+
+        :param db_id: Library id of the item.
+        :param mapping: The mapping to rebuild the item from.
+        :param provider_item: The item of that mapping, fetched when not given.
+        """
         try:
-            update = await self.get_provider_item(
+            update = provider_item or await self.get_provider_item(
                 mapping.item_id,
                 mapping.provider_instance,
                 allow_fallback=False,

@@ -626,7 +626,7 @@ class TestSessionBoundNativeGrouping:
 
     Such native members are attached to that very stream, so they cannot stay natively
     grouped once the group is moved onto one of the parent's output protocols. Parents
-    with device-side native grouping are unaffected and keep their hybrid groups.
+    with device-side native grouping keep the members without that protocol natively grouped.
     """
 
     @pytest.mark.parametrize("bridge_only_first", [False, True])
@@ -673,20 +673,21 @@ class TestSessionBoundNativeGrouping:
             "protocol, which Bedroom does not support" in caplog.text
         )
 
-    def test_device_side_parent_keeps_its_hybrid_group(self) -> None:
-        """A parent with device-side native grouping keeps its members natively grouped."""
+    def test_device_side_parent_keeps_only_members_without_the_protocol_native(self) -> None:
+        """A parent with device-side native grouping keeps the members without the protocol."""
         controller, mass, _ = _controller()
-        group = _SessionBoundGroup(mass, MockProtocol)
+        group = _SessionBoundGroup(mass, MockProtocol, with_orphan=True)
+        assert group.orphan is not None
 
         protocol_members, native_members, _, protocol_domain = _grouping(
             controller,
             group.leader,
-            [group.member.player_id, group.bridge_only.player_id],
+            [group.member.player_id, group.orphan.player_id, group.bridge_only.player_id],
             group_protocol=None,
         )
 
-        assert native_members == ["speaker_member"]
-        assert protocol_members == ["bridge_only"]
+        assert native_members == ["speaker_orphan"]
+        assert protocol_members == ["bridge_only", "bridge_member"]
         assert protocol_domain == "sendspin"
 
 

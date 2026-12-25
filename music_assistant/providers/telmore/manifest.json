@@ -2,7 +2,7 @@
   "type": "music",
   "domain": "telmore",
   "name": "Telmore Musik",
-  "stage": "experimental",
+  "stage": "beta",
   "description": "Telmore Musik, a Danish music streaming service.",
   "codeowners": [
     "@math625f"

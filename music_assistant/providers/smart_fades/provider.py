@@ -19,7 +19,7 @@ from torchaudio.transforms import SpectralCentroid
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.datetime import utc
-from music_assistant.helpers.util import is_arm, system_meets_requirements
+from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
     ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS,
@@ -216,15 +216,6 @@ class SmartFadesProvider(AudioAnalysisProvider):
                 "Check your internet connection or try again later."
             )
             raise SetupFailedError(msg) from err
-        # torch aarch64 wheels advertise fbgemm in supported_engines but its kernels are x86-only.
-        preference = ("qnnpack", "fbgemm") if is_arm() else ("fbgemm", "qnnpack")
-        supported_engines = torch.backends.quantized.supported_engines
-        quantized_engine = next((e for e in preference if e in supported_engines), None)
-        if quantized_engine is not None and torch.backends.quantized.engine != quantized_engine:
-            torch.backends.quantized.engine = quantized_engine
-        beat_this_model.model = torch.ao.quantization.quantize_dynamic(  # type: ignore[no-untyped-call]
-            beat_this_model.model, {torch.nn.Linear}, dtype=torch.qint8
-        )
         beat_this_post_processor = DBNDownBeatTracker(
             beats_per_bar=[3, 4], min_bpm=55, max_bpm=215, fps=50
         )

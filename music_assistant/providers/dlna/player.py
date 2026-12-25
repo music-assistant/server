@@ -22,7 +22,7 @@ from music_assistant_models.player import PlayerSource
 from music_assistant.constants import VERBOSE_LOG_LEVEL, PlaybackQuality
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 from .constants import (
     COMMAND_REFRESH_DELAYS,
@@ -121,9 +121,19 @@ class DLNAPlayer(PlayerProtocol):
         self.last_command = time.time()
 
     @property
-    def fetches_files(self) -> bool:
-        """Return if the renderer is built around files."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the renderer in how it wants its audio delivered."""
+        quirks = {PlaybackQuirk.FETCHES_FILES}
+        if self.device is None:
+            return quirks
+        # most renderers take a file that ends early as the end of the track and play on
+        # gapless, so silence to fill it up would be a gap. A Sonos S1 speaker beeps at such a
+        # file instead, and AirScreen (which ends the name of its renderer with [DMR]) plays
+        # the track again
+        manufacturer = (self.device.manufacturer or "").lower()
+        if "sonos" in manufacturer or (self.device.name or "").endswith("[DMR]"):
+            quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
+        return quirks
 
     @property
     def can_seek_in_file(self) -> bool:
@@ -143,6 +153,23 @@ class DLNAPlayer(PlayerProtocol):
             self.device is not None
             and self.device.has_stop
             and self.get_config_value("replace_pause_with_stop", return_type=bool)
+        )
+
+    @property
+    def listed_formats(self) -> list[str]:
+        """Return the formats other than video and images that the renderer lists for HTTP."""
+        if self.device is None:
+            return []
+        # an entry reads protocol:network:format:info, such as http-get:*:audio/flac:*
+        entries = (entry.split(":", 3) for entry in self.device.sink_protocol_info)
+        return sorted(
+            {
+                parts[2]
+                for parts in entries
+                if len(parts) == 4
+                and parts[0] == "http-get"
+                and not parts[2].startswith(("video/", "image/"))
+            }
         )
 
     def set_available(self, available: bool) -> None:
@@ -573,6 +600,10 @@ class DLNAPlayer(PlayerProtocol):
             # Indicates a failure to resubscribe, check if device is still available
             self.force_poll = True
             return
+        if any(state_variable.name == "SinkProtocolInfo" for state_variable in state_variables):
+            self.logger.debug(
+                "%s lists these formats: %s", self.display_name, ", ".join(self.listed_formats)
+            )
         poll_first = False
         if service.service_id == "urn:upnp-org:serviceId:AVTransport":
             current_uri = self._attr_current_media.uri if self._attr_current_media else ""

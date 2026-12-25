@@ -270,6 +270,7 @@ class Player:
         self._external_pause_since: float | None = None
         self._ended_external_source: str | None = None
         self._foreign_protocol_id: str | None = None
+        self._protocol_can_group_with: set[str] = set()
         # the protocols the state lists, with what they were built from
         self._protocol_infos_cache: tuple[Any, list[PlayerProtocolInfo]] | None = None
         # the level and mute the player had, by feature, when its own protocol became
@@ -578,6 +579,16 @@ class Player:
         device that the announcement needs.
         """
         return self._device_playback_state
+
+    @property
+    def protocol_can_group_with(self) -> set[str]:
+        """
+        Return the ids of the players the audio protocols of the player can group with.
+
+        These are also given while the player plays a source of its own, such as a TV input,
+        which keeps them out of can_group_with.
+        """
+        return self._protocol_can_group_with
 
     @property
     def config(self) -> PlayerConfig:
@@ -1281,6 +1292,15 @@ class Player:
         self._active_mass_source_expires_at = None
         self._active_mass_source = value
         self.update_state()
+
+    def forget_active_mass_source(self, *source_ids: str) -> None:
+        """
+        Forget the (last) active mass source when it is one of the given sources.
+
+        :param source_ids: The sources to forget, such as queues that moved to another player.
+        """
+        if self._active_mass_source is not None and self._active_mass_source in source_ids:
+            self.set_active_mass_source(None)
 
     @property
     def fake_paused(self) -> bool:
@@ -2091,6 +2111,7 @@ class Player:
     ) -> None:
         """Apply the effects of the newly derived state and signal what changed."""
         self._foreign_protocol_id = effects.foreign_protocol_id
+        self._protocol_can_group_with = effects.protocol_can_group_with
         if effects.clear_active_output:
             self.logger.info("Clearing active output protocol on %s", self.name)
             self._active_output_protocol = None
@@ -2188,10 +2209,18 @@ class Player:
         standing_sources = self._collect_standing_sources()
         input_sources = self._collect_input_sources()
         source_ids = {self._active_mass_source, own.active_source}
+        # the own queue is kept under its own id, the player's active source when nothing else
+        # is, and under the player's id, which its entry in the source list has
+        own_queue_id = self.mass.player_queues.queue_id_for(self.player_id)
         queues = {
-            queue_id: QueueSnapshot(queue=queue)
-            for queue_id in {self.player_id, *source_ids}
-            if queue_id is not None and (queue := self.mass.player_queues.get(queue_id))
+            source_id: QueueSnapshot(queue=queue)
+            for source_id in {self.player_id, own_queue_id, *source_ids}
+            if source_id is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    own_queue_id if source_id == self.player_id else source_id
+                )
+            )
         }
         source_ids.update(group.state.active_source for group in groups)
         if session is not None:
@@ -2241,6 +2270,7 @@ class Player:
             protocols=self._protocol_infos(),
             active_output_protocol=self._active_output_protocol,
             active_mass_source=self._active_mass_source,
+            own_queue_id=own_queue_id,
             fake_paused=self._fake_paused,
             fake_pause_ending=self._fake_pause_ending,
             sleep_timer_expires_at=self._sleep_timer_expires_at,

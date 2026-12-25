@@ -106,7 +106,7 @@ def test_summarize_aggregates_tiers_triggers_and_reasons() -> None:
     rows = [
         _plan_row("FULL_BLEND", 16.0, "neither", "blend: short top rung", style="BLEND"),
         _plan_row("QUICK_FADE", 2.0, "both sing", "QF: tempo", qf_trigger="tempo"),
-        _plan_row("QUICK_FADE", 3.0, "outgoing only", "QF: meter", qf_trigger="meter"),
+        _plan_row("QUICK_FADE", 3.0, "outgoing only", "QF: intro", qf_trigger="intro"),
         _plan_row(
             "QUICK_FADE", 8.0, "neither", "QF: tempo", qf_trigger="tempo", style="FILTER_OUT"
         ),
@@ -123,9 +123,11 @@ def test_summarize_aggregates_tiers_triggers_and_reasons() -> None:
 
     assert summary.startswith("header\n")
     assert "QUICK_FADE: 4 (66.7%), FULL_BLEND: 1 (16.7%), not_applicable: 1 (16.7%)" in summary
-    assert "== QUICK_FADE 4; trigger: {'tempo': 3, 'meter': 1}" in summary
+    assert "== QUICK_FADE 4; trigger: {'tempo': 3, 'intro': 1}" in summary
     assert "== short (<8 s) shipped: 3 of 5, by cause" in summary
     assert "   both sing         1 100.0%  2.00s | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0" in summary
+    assert "QF: tempo | QF: meter | QF: beat_grid | QF: intro" in summary
+    assert "   outgoing only     1 100.0%  3.00s | 0 | 0 | 0 | 1" in summary
     assert "  BLEND            1  16.00  16.00  16.00   0.0%   0.0%" in summary
     assert "  FILTER_OUT       1   8.00   8.00   8.00   0.0%   0.0%" in summary
     assert "  ECHO_OUT         1   2.00   2.00   2.00 100.0% 100.0%" in summary
@@ -258,6 +260,57 @@ def test_replayer_reports_a_segue_and_its_cause(
     assert (row["rhythm_clash_bars"] > 0.0) is kick_in_head
 
 
+@pytest.mark.parametrize(
+    ("duration", "overlap", "cause"),
+    [(240.0, 12.0, "segue: short quiet material"), (18.0, 8.0, "segue: short incoming window")],
+)
+def test_replayer_keeps_the_vocal_segue_length_and_curves(
+    monkeypatch: pytest.MonkeyPatch, duration: float, overlap: float, cause: str
+) -> None:
+    """A vocal segue has an ideal overlap in seconds and no bar count."""
+    monkeypatch.setattr(CandidateSelector, "select", CandidateSelector.select)
+    monkeypatch.setattr(CandidateSelector, "_score", CandidateSelector._score)
+    outgoing, incoming = ("out", "filesystem--x"), ("in", "filesystem--x")
+    tail = analysis_with_bands([0.5] * 1710 + [0.01] * 90, 0.3, 0.3, 0.3)
+    tail.rms_energy = [0.5] * 1710 + [0.1] * 90
+    tail.vocal_activity = [0.05] * 1800
+    head = analysis_with_bands(0.5, 0.3, 0.3, 0.3, bpm=144.0, duration=duration)
+    singing = round(5 * 1800 / duration)
+    head.vocal_activity = [0.9] * singing + [0.05] * (1800 - singing)
+    analyses = {outgoing: tail, incoming: head}
+    tracks = {key: TrackInfo(name=key[0]) for key in analyses}
+
+    row = Replayer(analyses, tracks, ceiling=45.0).replay(outgoing, incoming)
+
+    assert row["style"] == "VOCAL_SEGUE"
+    assert row["bars"] == ""
+    assert row["segue_ideal_s"] == 12.0
+    assert row["overlap_s"] == overlap
+    assert row["cause"] == cause
+    bass = _plan_row("FULL_BLEND", 8.0, "neither", "blend: short top rung", style="BASS_BLEND")
+    summary = summarize([row, bass], tracks, "header")
+    assert "VOCAL_SEGUE" in summary
+    assert "nofade/cbr" in summary
+    assert "BASS_BLEND" in summary
+
+
+def test_replayer_reports_a_preferred_shorter_blend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pair permits a long blend but its two loud keys clash."""
+    monkeypatch.setattr(CandidateSelector, "select", CandidateSelector.select)
+    monkeypatch.setattr(CandidateSelector, "_score", CandidateSelector._score)
+    out_key, in_key = ("out", "filesystem--x"), ("in", "filesystem--x")
+    analyses = {
+        out_key: analysis_with_bands(1.0, 0.5, 0.5, 0.3),
+        in_key: analysis_with_bands(1.0, 0.5, 0.5, 0.3, key="F#", mode="major"),
+    }
+    tracks = {key: TrackInfo(name=key[0]) for key in analyses}
+
+    row = Replayer(analyses, tracks, ceiling=45.0).replay(out_key, in_key)
+
+    assert row["bars"] == 4
+    assert row["cause"] == "blend: shorter rung preferred"
+
+
 def test_replayer_reports_a_filter_out(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two loud kicked ends 11.7% apart ship a filter out, with its kick clash and trim."""
     monkeypatch.setattr(CandidateSelector, "select", CandidateSelector.select)
@@ -273,10 +326,10 @@ def test_replayer_reports_a_filter_out(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert row["style"] == "FILTER_OUT"
     assert row["source"] == "filter-out"
-    assert row["bars"] == 4
+    assert row["bars"] == 2
     assert row["cause"] == "QF: tempo"
     assert (row["fadeout_curve"], row["fadein_curve"]) == ("qsin", "qsin")
-    assert row["overlap_s"] == pytest.approx(8.0)
+    assert row["overlap_s"] == pytest.approx(4.0)
     # the filter ends on the last downbeat, 2s before the loud end of the buffer
     assert row["audible_trim_s"] == pytest.approx(2.0)
     assert 0.0 < row["rhythm_clash_bars"] <= 2.0
