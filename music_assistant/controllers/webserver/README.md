@@ -169,11 +169,18 @@ Manages individual WebSocket connections:
   `hass_auth` provider)
 - Rate limiting implementation
 
+**Identities ([identities.py](identities.py)):**
+- What is stored of the external identities linked to a user (`StoredIdentity`)
+- `IdentityManager`, which the authentication manager holds as `identities`: links an identity to
+  a user and finds, links or creates the user of a sign-in. It works on the users and the database
+  of the authentication manager, which keeps the schema and the rules for usernames, email
+  addresses and roles
+
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
   Each has a purpose: `login`, `link` or `test`
 - What an auth provider returns: the verified identity (`ExternalIdentity`) or the reason the
-  sign-in fails (`LoginFlowError`), and what is stored of an identity (`StoredIdentity`)
+  sign-in fails (`LoginFlowError`)
 - What a sign-in test needs of an identity provider (`SignInAuthorizer`) and gives to the setup
   flow that started it (`SignInTest`)
 - How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
@@ -288,7 +295,7 @@ over Remote Access.
 
 An auth provider verifies who signed in and returns an `ExternalIdentity`: the issuer and subject
 of the account, with the profile the identity provider gave. `AuthProvider.resolve_user` decides
-which user that is. Its default is `AuthenticationManager.resolve_federated_user`, which takes the
+which user that is. Its default is `IdentityManager.resolve_federated_user`, which takes the
 first of these that applies:
 
 1. **Linked identity**: the user that `user_identities` links the issuer and subject to is signed
@@ -839,6 +846,7 @@ webserver/
 ├── __init__.py                         # Module exports
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
+├── identities.py                       # External identities of users and the user they sign in
 ├── websocket_client.py                 # WebSocket client handler
 ├── sendspin_proxy.py                   # Authenticated WebSocket proxy to the Sendspin server
 ├── api_docs.py                         # API documentation generator

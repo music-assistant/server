@@ -181,7 +181,7 @@ async def test_set_up_test_and_sign_in(mass: MusicAssistant, idp: IdentityProvid
         "- `groups`: -"
     ]
     # the test signs nobody in and stores nothing by itself
-    assert await auth.get_identity(idp.issuer, "subject-1") is None
+    assert await auth.identities.get_identity(idp.issuer, "subject-1") is None
     step = await _submit(mass, step, link_to_my_account=True)
     assert step.type is FlowStepType.FINISH, step
     assert step.result is not None
@@ -194,7 +194,7 @@ async def test_set_up_test_and_sign_in(mass: MusicAssistant, idp: IdentityProvid
     assert provider is not None
     assert provider.name == "OpenID Connect"
     await _wait_for_identity(auth, idp.issuer, "subject-1")
-    linked = await auth.get_user_identities(admin.user_id)
+    linked = await auth.identities.get_user_identities(admin.user_id)
     assert [(identity.subject, identity.provider_id) for identity in linked] == [
         ("subject-1", instance_id)
     ]
@@ -317,7 +317,7 @@ async def test_a_test_without_a_user_to_link_to_only_shows_its_result(
     assert step.entries == []
     step = await _submit(mass, step)
     assert step.type is FlowStepType.FINISH, step
-    assert await auth.get_user_identities(holder.user_id) == []
+    assert await auth.identities.get_user_identities(holder.user_id) == []
 
 
 async def test_new_instance(start: StartFlow, idp: IdentityProvider) -> None:
@@ -677,5 +677,5 @@ async def _wait_for_identity(auth: AuthenticationManager, issuer: str, subject: 
     :param subject: The subject of the identity.
     """
     async with asyncio.timeout(10):
-        while await auth.get_identity(issuer, subject) is None:
+        while await auth.identities.get_identity(issuer, subject) is None:
             await asyncio.sleep(0.01)

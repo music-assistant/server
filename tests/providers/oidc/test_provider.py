@@ -381,7 +381,7 @@ async def test_a_sign_in_without_a_user_is_refused_unless_users_are_created(
     assert not result.success
     assert result.error == "No Music Assistant account belongs to this sign-in"
     assert await auth_manager.list_users() == []
-    assert await auth_manager.get_identity(idp.issuer, "subject-1") is None
+    assert await auth_manager.identities.get_identity(idp.issuer, "subject-1") is None
 
 
 async def test_a_sign_in_creates_a_user_with_the_role_of_its_group(
@@ -407,7 +407,7 @@ async def test_a_sign_in_creates_a_user_with_the_role_of_its_group(
     assert first.user.username == "listener"
     assert first.user.display_name == "A Listener"
     assert first.user.role == UserRole.ADMIN
-    stored = await auth_manager.get_identity(idp.issuer, "subject-1")
+    stored = await auth_manager.identities.get_identity(idp.issuer, "subject-1")
     assert stored is not None
     assert (stored.user_id, stored.provider_id) == (first.user.user_id, INSTANCE_ID)
     assert stored.email == "listener@example.com"

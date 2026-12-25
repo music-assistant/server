@@ -40,6 +40,7 @@ DEFAULT_TRACKING_WINDOW: Final = timedelta(minutes=30)
 PRUNE_THRESHOLD: Final = 128
 # Salt for the password hash of a login with an unknown username
 UNKNOWN_USER_ID: Final = "unknown-user"
+USERNAME_MIN_LENGTH: Final = 2
 HA_LINK_REFUSED_MESSAGE: Final = (
     "This Home Assistant account can not be linked to the Music Assistant account with the "
     "same username. Please ask an administrator."

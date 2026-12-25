@@ -1,0 +1,399 @@
+"""The identities at identity providers that are linked to users, and the user they sign in."""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+from dataclasses import dataclass, field
+from datetime import datetime
+from sqlite3 import IntegrityError
+from typing import TYPE_CHECKING, Any
+
+from music_assistant_models.auth import AuthProviderType, User, UserRole
+from music_assistant_models.errors import AuthenticationFailed, InvalidDataError
+
+from music_assistant.controllers.webserver.helpers.auth_providers import (
+    USERNAME_MIN_LENGTH,
+    normalize_username,
+)
+from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.json import json_dumps, json_loads
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from music_assistant.controllers.webserver.auth import AuthenticationManager
+    from music_assistant.controllers.webserver.helpers.login_flow import (
+        ExternalIdentity,
+        PendingLogin,
+    )
+    from music_assistant.models.auth_provider import ProvisioningSettings
+
+# The longest username taken over from an identity provider for a new user
+PROVISIONED_USERNAME_MAX_LENGTH = 64
+# The roles whose accounts never sign in at an identity provider: a guest account is shared
+# and signs in with a join code, the service account is not a person
+IDENTITY_FREE_ROLES = frozenset({UserRole.GUEST.value, UserRole.SERVICE.value})
+
+
+@dataclass
+class StoredIdentity:
+    """An external identity linked to a user, as the auth database stores it."""
+
+    identity_id: str
+    user_id: str
+    provider_type: AuthProviderType
+    provider_id: str  # instance id of the auth provider that verified it
+    issuer: str
+    subject: str
+    created_at: datetime
+    email: str | None = None
+    email_verified: bool = False
+    display_name: str | None = None
+    username_hint: str | None = None
+    claims: dict[str, Any] = field(default_factory=dict)
+    last_login_at: datetime | None = None
+
+
+class IdentityManager:
+    """Stores the external identities of users and finds the user an identity signs in."""
+
+    def __init__(self, auth: AuthenticationManager) -> None:
+        """
+        Initialize the identity manager.
+
+        :param auth: The authentication manager that holds the users and the database.
+        """
+        self._auth = auth
+        # Holds finding the user of an identity and linking or creating it together, so two
+        # sign-ins of one new identity cannot both create a user
+        self._lock = asyncio.Lock()
+
+    async def get_identity(self, issuer: str, subject: str) -> StoredIdentity | None:
+        """
+        Get the stored external identity with the given issuer and subject, if any.
+
+        :param issuer: The issuer that identifies the identity provider.
+        :param subject: The identity provider's id of the account.
+        """
+        row = await self._auth.database.get_row(
+            "user_identities", {"issuer": issuer, "subject": subject}
+        )
+        return _identity_from_row(row) if row else None
+
+    async def get_user_identities(self, user_id: str) -> list[StoredIdentity]:
+        """
+        Get the external identities linked to a user.
+
+        :param user_id: The user ID.
+        """
+        rows = await self._auth.database.get_rows(
+            "user_identities", {"user_id": user_id}, order_by="created_at"
+        )
+        return [_identity_from_row(row) for row in rows]
+
+    async def add_identity(
+        self,
+        user_id: str,
+        provider_id: str,
+        identity: ExternalIdentity,
+        last_login_at: datetime | None = None,
+    ) -> StoredIdentity:
+        """
+        Link an external identity to a user.
+
+        :param user_id: The ID of the user to link the identity to.
+        :param provider_id: The instance ID of the auth provider that verified the identity.
+        :param identity: The verified identity.
+        :param last_login_at: When the identity signed in, None when it only got linked.
+        :raises InvalidDataError: If the identity is already linked to a user.
+        """
+        stored = StoredIdentity(
+            identity_id=secrets.token_urlsafe(32),
+            user_id=user_id,
+            provider_type=identity.provider_type,
+            provider_id=provider_id,
+            issuer=identity.issuer,
+            subject=identity.subject,
+            created_at=utc(),
+            email=identity.email,
+            email_verified=identity.email_verified,
+            display_name=identity.display_name,
+            username_hint=identity.username,
+            claims=identity.claims,
+            last_login_at=last_login_at,
+        )
+        try:
+            await self._auth.database.insert(
+                "user_identities",
+                {
+                    "identity_id": stored.identity_id,
+                    "user_id": user_id,
+                    "provider_type": stored.provider_type.value,
+                    "provider_id": provider_id,
+                    "issuer": stored.issuer,
+                    "subject": stored.subject,
+                    "email": stored.email,
+                    "email_verified": stored.email_verified,
+                    "display_name": stored.display_name,
+                    "username_hint": stored.username_hint,
+                    "claims": json_dumps(stored.claims),
+                    "created_at": stored.created_at.isoformat(),
+                    "last_login_at": last_login_at.isoformat() if last_login_at else None,
+                },
+            )
+        except IntegrityError as err:
+            raise InvalidDataError("This identity is already linked to a user") from err
+        return stored
+
+    async def update_identity_snapshot(
+        self, identity_id: str, identity: ExternalIdentity, last_login_at: datetime | None = None
+    ) -> None:
+        """
+        Store what the identity provider returned for a linked identity at its latest sign-in.
+
+        :param identity_id: The ID of the stored identity.
+        :param identity: The verified identity as the provider returned it.
+        :param last_login_at: When the identity signed in, None for now.
+        """
+        await self._auth.database.update(
+            "user_identities",
+            {"identity_id": identity_id},
+            {
+                "email": identity.email,
+                "email_verified": identity.email_verified,
+                "display_name": identity.display_name,
+                "username_hint": identity.username,
+                "claims": json_dumps(identity.claims),
+                "last_login_at": (last_login_at or utc()).isoformat(),
+            },
+        )
+
+    async def delete_identity(self, identity_id: str) -> None:
+        """
+        Unlink an external identity from its user.
+
+        :param identity_id: The ID of the stored identity.
+        """
+        await self._auth.database.delete("user_identities", {"identity_id": identity_id})
+
+    async def resolve_federated_user(
+        self, identity: ExternalIdentity, pending: PendingLogin, provisioning: ProvisioningSettings
+    ) -> User:
+        """
+        Return the user an external identity signs in, linking or creating it as allowed.
+
+        An identity that is linked signs its user in. Any other is linked to the user whose
+        email address the identity provider verified for it, else to a new user when the auth
+        provider creates users. A username never links.
+
+        :param identity: The verified identity an auth provider returned.
+        :param pending: The sign-in the identity was verified for.
+        :param provisioning: What the auth provider allows for an identity without a user.
+        :raises AuthenticationFailed: If no user may sign in with the identity.
+        """
+        async with self._lock:
+            if pending.purpose == "link":
+                link_user = await self.get_linkable_user(pending.link_user_id)
+                await self._link_identity(link_user, pending.provider_id, identity)
+                return link_user
+            stored = await self.get_identity(identity.issuer, identity.subject)
+            if stored:
+                user = await self._auth.get_user(stored.user_id, include_disabled=True)
+                if user:
+                    if not user.enabled:
+                        raise _user_disabled_error()
+                    await self.update_identity_snapshot(stored.identity_id, identity)
+                    return user
+                await self.delete_identity(stored.identity_id)
+            user = await self._get_user_by_verified_email(identity)
+            if not user and provisioning.create_users:
+                user = await self._create_user_for_identity(identity, provisioning)
+            if not user:
+                raise AuthenticationFailed(
+                    "No Music Assistant account belongs to this sign-in",
+                    translation_key="login_no_account",
+                )
+            await self.add_identity(
+                user.user_id, pending.provider_id, identity, last_login_at=utc()
+            )
+            return user
+
+    async def link_identity(
+        self, user_id: str, provider_id: str, identity: ExternalIdentity
+    ) -> User:
+        """
+        Link an external identity to the user who asked for it and return that user.
+
+        :param user_id: The ID of the user.
+        :param provider_id: The instance ID of the auth provider that verified the identity.
+        :param identity: The verified identity.
+        :raises AuthenticationFailed: If the identity is linked to another user, or the user
+            can not have a sign-in linked.
+        """
+        async with self._lock:
+            user = await self.get_linkable_user(user_id)
+            await self._link_identity(user, provider_id, identity)
+            return user
+
+    async def can_link_identity(self, user: User, identity: ExternalIdentity) -> bool:
+        """
+        Return whether a user can link an identity that it does not hold yet.
+
+        :param user: The user.
+        :param identity: The verified identity.
+        """
+        if not user.enabled or not can_have_identities(user):
+            return False
+        stored = await self.get_identity(identity.issuer, identity.subject)
+        return not stored or not await self._auth.get_user(stored.user_id, include_disabled=True)
+
+    async def get_linkable_user(self, user_id: str | None) -> User:
+        """
+        Return the user that asked to have a sign-in linked.
+
+        :param user_id: The ID of the user.
+        :raises AuthenticationFailed: If the user can not have a sign-in linked.
+        """
+        user = await self._auth.get_user(user_id) if user_id else None
+        if not user or not can_have_identities(user):
+            raise AuthenticationFailed("This user can not have a sign-in linked")
+        return user
+
+    async def _link_identity(
+        self, user: User, provider_id: str, identity: ExternalIdentity
+    ) -> None:
+        """
+        Link an identity to a user; the caller holds the identity lock.
+
+        :param user: The user.
+        :param provider_id: The instance ID of the auth provider that verified the identity.
+        :param identity: The verified identity.
+        :raises AuthenticationFailed: If the identity is linked to another user.
+        """
+        stored = await self.get_identity(identity.issuer, identity.subject)
+        if stored and stored.user_id == user.user_id:
+            return
+        if stored and await self._auth.get_user(stored.user_id, include_disabled=True):
+            raise AuthenticationFailed(
+                "This sign-in is linked to another user",
+                translation_key="login_identity_linked_elsewhere",
+            )
+        if stored:
+            await self.delete_identity(stored.identity_id)
+        await self.add_identity(user.user_id, provider_id, identity)
+        self._auth.logger.info("Sign-in linked to user '%s'", user.username)
+
+    async def _get_user_by_verified_email(self, identity: ExternalIdentity) -> User | None:
+        """
+        Return the user that holds the email address verified for an identity, if any.
+
+        :param identity: The verified identity.
+        :raises AuthenticationFailed: If the user is disabled.
+        """
+        if not identity.email or not identity.email_verified:
+            return None
+        user = await self._auth.get_user_by_email(identity.email, include_disabled=True)
+        if not user:
+            return None
+        if not user.enabled:
+            raise _user_disabled_error()
+        return user if can_have_identities(user) else None
+
+    async def _create_user_for_identity(
+        self, identity: ExternalIdentity, provisioning: ProvisioningSettings
+    ) -> User:
+        """
+        Create the user of an identity that no user is linked to.
+
+        :param identity: The verified identity.
+        :param provisioning: The roles the auth provider gives to new users.
+        :raises AuthenticationFailed: If the role of the new user can not be given.
+        """
+        role = next(
+            (
+                role_id
+                for group, role_id in provisioning.role_mapping.items()
+                if group in identity.groups
+            ),
+            provisioning.default_role,
+        )
+        if role not in {allowed.role_id for allowed in self._auth.get_provisioning_roles()}:
+            self._auth.logger.warning(
+                "No user created for a sign-in: the role %s can not be given to it", role
+            )
+            raise AuthenticationFailed(
+                "No account could be created the way this sign-in method is set up",
+                translation_key="login_role_unavailable",
+            )
+        email_name = (identity.email or "").partition("@")[0]
+        username = await self._get_free_username(identity.username or email_name)
+        user = await self._auth.create_user(
+            username, role=role, display_name=identity.display_name, avatar_url=identity.avatar_url
+        )
+        if (
+            identity.email
+            and identity.email_verified
+            and not await self._auth.get_user_by_email(identity.email, include_disabled=True)
+        ):
+            await self._auth.update_user(user, email=identity.email)
+        self._auth.logger.info("User '%s' created for a sign-in (role: %s)", username, role)
+        return user
+
+    async def _get_free_username(self, wanted: str) -> str:
+        """
+        Return a username no user holds, as close to the wanted one as possible.
+
+        :param wanted: The name the identity provider has for the user, which may be empty.
+        :raises AuthenticationFailed: If no username can be found.
+        """
+        base = normalize_username(wanted)[:PROVISIONED_USERNAME_MAX_LENGTH]
+        if len(base) < USERNAME_MIN_LENGTH:
+            base = "user"
+        candidates = [base, *(f"{base}-{number}" for number in range(2, 10))]
+        candidates.append(f"{base}-{secrets.token_hex(8)}")
+        for candidate in candidates:
+            try:
+                await self._auth.ensure_valid_username(candidate)
+            except InvalidDataError:
+                continue
+            return candidate
+        raise AuthenticationFailed("No username is free for a new user")
+
+
+def can_have_identities(user: User) -> bool:
+    """
+    Return whether a sign-in at an identity provider can be linked to a user.
+
+    :param user: The user.
+    """
+    return user.role not in IDENTITY_FREE_ROLES
+
+
+def _user_disabled_error() -> AuthenticationFailed:
+    """Return the error that refuses the sign-in of a disabled user."""
+    return AuthenticationFailed("User account is disabled", translation_key="user_account_disabled")
+
+
+def _identity_from_row(row: Mapping[str, Any]) -> StoredIdentity:
+    """
+    Build a stored identity from its user_identities row.
+
+    :param row: The user_identities row.
+    """
+    last_login_at = row["last_login_at"]
+    return StoredIdentity(
+        identity_id=row["identity_id"],
+        user_id=row["user_id"],
+        provider_type=AuthProviderType(row["provider_type"]),
+        provider_id=row["provider_id"],
+        issuer=row["issuer"],
+        subject=row["subject"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        email=row["email"],
+        email_verified=bool(row["email_verified"]),
+        display_name=row["display_name"],
+        username_hint=row["username_hint"],
+        claims=json_loads(row["claims"]),
+        last_login_at=datetime.fromisoformat(last_login_at) if last_login_at else None,
+    )

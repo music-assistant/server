@@ -1704,7 +1704,9 @@ def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
     provider.supports_remote_app = AsyncMock(return_value=True)
 
     async def resolve_user(identity: ExternalIdentity, pending: PendingLogin) -> User:
-        return await auth_manager.resolve_federated_user(identity, pending, ProvisioningSettings())
+        return await auth_manager.identities.resolve_federated_user(
+            identity, pending, ProvisioningSettings()
+        )
 
     provider.resolve_user = resolve_user
     auth_manager.mass._providers["oauth"] = provider
@@ -1725,7 +1727,7 @@ async def _linked_identity(auth_manager: AuthenticationManager, user: User) -> E
         username=user.username,
         display_name=user.display_name,
     )
-    await auth_manager.add_identity(user.user_id, "oauth", identity)
+    await auth_manager.identities.add_identity(user.user_id, "oauth", identity)
     return identity
 
 

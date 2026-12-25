@@ -124,7 +124,7 @@ class AuthProvider(Provider):
         :param pending: The sign-in the identity was verified for.
         :raises AuthenticationFailed: If no user may sign in with the identity.
         """
-        return await self.mass.webserver.auth.resolve_federated_user(
+        return await self.mass.webserver.auth.identities.resolve_federated_user(
             identity, pending, self.provisioning
         )
 

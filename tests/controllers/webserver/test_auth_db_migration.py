@@ -352,7 +352,7 @@ async def test_a_version_7_database_stamped_back_to_6_upgrades_again(
     user = await auth_manager.get_user_by_username("admin")
     assert user is not None
     await auth_manager.update_user(user, email="admin@example.com")
-    await auth_manager.add_identity(
+    await auth_manager.identities.add_identity(
         user.user_id, "oidc", ExternalIdentity(AuthProviderType.OIDC, "https://idp", "sub-1")
     )
     await auth_manager.close()
@@ -363,7 +363,7 @@ async def test_a_version_7_database_stamped_back_to_6_upgrades_again(
 
     await auth_manager.setup()
 
-    assert await auth_manager.get_identity("https://idp", "sub-1") is not None
+    assert await auth_manager.identities.get_identity("https://idp", "sub-1") is not None
     await auth_manager.close()
     assert _rows(db_path, "users", "email") == [("admin@example.com",)]
     assert _get_stored_version(db_path) == str(DB_SCHEMA_VERSION)

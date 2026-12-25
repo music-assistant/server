@@ -353,7 +353,7 @@ async def test_redirect_sign_in_dispatches_to_the_auth_provider(
     auth = idp.mass.webserver.auth
     user = await auth.create_user(username="alice", display_name="Alice")
     idp.identity = _identity("sub-alice", username="alice", display_name="Alice at the IdP")
-    await auth.add_identity(user.user_id, INSTANCE_ID, idp.identity)
+    await auth.identities.add_identity(user.user_id, INSTANCE_ID, idp.identity)
 
     started = await auth.get_authorization_url("idp")
     assert started is not None
@@ -370,7 +370,7 @@ async def test_redirect_sign_in_dispatches_to_the_auth_provider(
     assert result.user.user_id == user.user_id
     # the profile of a user is its own, a sign-in only updates what is stored of the identity
     assert result.user.display_name == "Alice"
-    stored = await auth.get_identity(ISSUER, "sub-alice")
+    stored = await auth.identities.get_identity(ISSUER, "sub-alice")
     assert stored is not None
     assert stored.display_name == "Alice at the IdP"
     assert stored.last_login_at is not None
@@ -389,7 +389,7 @@ async def test_callback_completes_with_the_provider_of_its_state(
     auth = mass.webserver.auth
     user = await auth.create_user(username="alice")
     idp.identity = _identity("sub-alice")
-    await auth.add_identity(user.user_id, INSTANCE_ID, idp.identity)
+    await auth.identities.add_identity(user.user_id, INSTANCE_ID, idp.identity)
     other = MagicMock(
         spec=AuthProvider,
         instance_id="other--provider",
@@ -501,7 +501,7 @@ async def test_a_username_or_an_unverified_email_never_links(
     assert result == AuthResult(
         success=False, error="No Music Assistant account belongs to this sign-in"
     )
-    assert await auth.get_identity(ISSUER, "sub-1") is None
+    assert await auth.identities.get_identity(ISSUER, "sub-1") is None
     assert len(await auth.list_users()) == 1
 
 
@@ -520,7 +520,7 @@ async def test_a_verified_email_links_the_identity_to_its_user(idp: IdentityAuth
     assert later.user is not None
     assert first.user.user_id == later.user.user_id == user.user_id
     assert first.user.username == "alice"
-    stored = await auth.get_identity(ISSUER, "sub-1")
+    stored = await auth.identities.get_identity(ISSUER, "sub-1")
     assert stored is not None
     assert stored.user_id == user.user_id
     assert stored.provider_id == INSTANCE_ID
@@ -543,14 +543,14 @@ async def test_a_disabled_user_is_refused_and_gets_no_second_account(
     await auth.update_user(user, email="alice@example.com")
     identity = _identity("sub-1", email="alice@example.com", email_verified=True)
     if linked:
-        await auth.add_identity(user.user_id, INSTANCE_ID, identity)
+        await auth.identities.add_identity(user.user_id, INSTANCE_ID, identity)
     await auth.database.update("users", {"user_id": user.user_id}, {"enabled": 0})
 
     result = await _sign_in(idp, identity)
 
     assert result == AuthResult(success=False, error="User account is disabled")
     assert len(await auth.list_users()) == 1
-    assert (await auth.get_identity(ISSUER, "sub-1") is not None) is linked
+    assert (await auth.identities.get_identity(ISSUER, "sub-1") is not None) is linked
 
 
 async def test_a_provider_that_creates_users_creates_one_for_a_new_identity(
@@ -579,7 +579,7 @@ async def test_a_provider_that_creates_users_creates_one_for_a_new_identity(
     assert first.user.display_name == "Alice A"
     assert first.user.avatar_url == "https://idp.example/alice.png"
     assert await _get_email(auth, first.user) == "alice@example.com"
-    stored = await auth.get_identity(ISSUER, "sub-1")
+    stored = await auth.identities.get_identity(ISSUER, "sub-1")
     assert stored is not None
     assert stored.user_id == first.user.user_id
     assert len(await auth.list_users()) == 1
@@ -636,7 +636,7 @@ async def test_a_new_user_does_not_take_the_email_of_another_user(
     assert result.user is not None
     assert result.user.username == "alice"
     assert await _get_email(auth, result.user) is None
-    assert await auth.get_user_identities(guest.user_id) == []
+    assert await auth.identities.get_user_identities(guest.user_id) == []
 
 
 @pytest.mark.parametrize(
@@ -695,7 +695,7 @@ async def test_no_user_is_created_with_a_role_that_can_not_be_given(
         success=False, error="No account could be created the way this sign-in method is set up"
     )
     assert await auth.list_users() == []
-    assert await auth.get_identity(ISSUER, "sub-1") is None
+    assert await auth.identities.get_identity(ISSUER, "sub-1") is None
 
 
 async def test_two_sign_ins_of_a_new_identity_create_one_user(idp: IdentityAuthProvider) -> None:
@@ -736,9 +736,9 @@ async def test_a_sign_in_to_link_adds_the_identity_to_the_user_who_started_it(
     assert response.status == 200
     assert "linked to your account" in (response.text or "")
     create_token.assert_not_awaited()
-    assert [identity.subject for identity in await auth.get_user_identities(user.user_id)] == [
-        "sub-1"
-    ]
+    assert [
+        identity.subject for identity in await auth.identities.get_user_identities(user.user_id)
+    ] == ["sub-1"]
     # the profile stays that of the user
     linked_user = await auth.get_user(user.user_id)
     assert linked_user is not None
@@ -786,7 +786,7 @@ async def test_a_sign_in_to_link_keeps_the_identity_of_another_user(
     other = await auth.create_user(username="bob")
     idp.identity = _identity("sub-1")
     holder = user if linked_to == "the_same_user" else other
-    await auth.add_identity(holder.user_id, INSTANCE_ID, idp.identity)
+    await auth.identities.add_identity(holder.user_id, INSTANCE_ID, idp.identity)
     if linked_to == "a_deleted_user":
         # a user that is gone without its identities, as a restored database can hold
         await auth.database.delete("users", {"user_id": other.user_id})
@@ -795,7 +795,7 @@ async def test_a_sign_in_to_link_keeps_the_identity_of_another_user(
 
     result = await auth.handle_oauth_callback("idp_code", started[1].state)
 
-    stored = await auth.get_identity(ISSUER, "sub-1")
+    stored = await auth.identities.get_identity(ISSUER, "sub-1")
     assert stored is not None
     if linked_to == "another_user":
         assert result == AuthResult(success=False, error="This sign-in is linked to another user")
@@ -832,14 +832,14 @@ async def test_an_app_sign_in_to_link_is_completed_by_the_user_who_started_it(
     refused = await auth.exchange_authorization_code(start().state, "idp_code", verifier)
     set_current_user(None)
     anonymous = await auth.exchange_authorization_code(start().state, "idp_code", verifier)
-    assert await auth.get_identity(ISSUER, "sub-1") is None
+    assert await auth.identities.get_identity(ISSUER, "sub-1") is None
     set_current_user(user)
     linked = await auth.exchange_authorization_code(start().state, "idp_code", verifier)
 
     assert isinstance(refused, AuthFailure)
     assert isinstance(anonymous, AuthFailure)
     assert linked == {"success": True}
-    stored = await auth.get_identity(ISSUER, "sub-1")
+    stored = await auth.identities.get_identity(ISSUER, "sub-1")
     assert stored is not None
     assert stored.user_id == user.user_id
 
@@ -868,7 +868,7 @@ async def test_a_sign_in_test_hands_its_identity_to_the_one_who_started_it(
     assert identity is idp.identity
     create_token.assert_not_awaited()
     assert await auth.list_users() == []
-    assert await auth.get_identity(ISSUER, "sub-1") is None
+    assert await auth.identities.get_identity(ISSUER, "sub-1") is None
     assert not auth.pending_logins._pending
     assert not auth._sign_in_tests
 

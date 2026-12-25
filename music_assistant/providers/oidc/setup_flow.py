@@ -301,7 +301,9 @@ async def _test_and_finish(
             continue
         if identity and link_to_user:
             try:
-                await auth.link_identity(link_to_user.user_id, result["instance_id"], identity)
+                await auth.identities.link_identity(
+                    link_to_user.user_id, result["instance_id"], identity
+                )
             except AuthenticationFailed as err:
                 LOGGER.warning("The tested sign-in was not linked: %s", err)
         return
@@ -348,7 +350,7 @@ async def _ask_to_link(
     """
     user = session.context.user
     auth = session.mass.webserver.auth
-    can_link = user is not None and await auth.can_link_identity(user, identity)
+    can_link = user is not None and await auth.identities.can_link_identity(user, identity)
     submitted = await session.form(
         [
             ConfigEntry(

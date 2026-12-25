@@ -40,7 +40,7 @@ list S256; one that lists none is used as well.
 
 ## Who signs in
 
-Core finds the user of an identity (`AuthenticationManager.resolve_federated_user`, described in
+Core finds the user of an identity (`IdentityManager.resolve_federated_user`, described in
 the [webserver README](../../controllers/webserver/README.md)). In short:
 
 1. The user the identity is linked to, by issuer and subject.

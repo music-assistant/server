@@ -201,7 +201,7 @@ class HomeAssistantAuthProvider(AuthProvider):
         """
         auth = self.mass.webserver.auth
         if pending.purpose == "link":
-            link_user = await auth.get_linkable_user(pending.link_user_id)
+            link_user = await auth.identities.get_linkable_user(pending.link_user_id)
             linked_user = await auth.get_user_by_provider_link(
                 AuthProviderType.HOME_ASSISTANT, identity.subject, include_disabled=True
             )
