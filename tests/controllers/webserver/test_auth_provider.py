@@ -1140,6 +1140,9 @@ async def test_the_callback_asks_before_it_returns_to_another_site(
 
     assert response.status == 200
     assert "Location" not in response.headers
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
     page = response.text or ""
     assert "<b>https://other.example.com:8443</b>" in page
     assert "<script" not in page

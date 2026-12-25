@@ -178,6 +178,14 @@ SIGN_IN_CONSENT_HTML: Final = """
 </body>
 </html>
 """
+# A click on that page hands a sign-in over, so it is never shown inside another page, and the
+# address it links to does not learn the callback address
+SIGN_IN_CONSENT_HEADERS: Final = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
 
 
 def _get_publish_addresses(
@@ -1664,7 +1672,9 @@ class WebserverController(CoreController):
             origin=html.escape(str(URL(return_url).origin())),
             redirect_url=html.escape(redirect_url),
         )
-        return web.Response(text=consent_html, content_type="text/html")
+        return web.Response(
+            text=consent_html, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS
+        )
 
     def _get_failure_redirect_url(
         self, request: web.Request, state: str, result: AuthResult
