@@ -635,14 +635,20 @@ changes them.
   set wins. A report agrees with the record when the group id and the channels in their order
   are the same (`report_agrees()`). The name is no part of that, so a speaker that reports the
   group of its set under another name, or without one, gets nothing. A change made here (the
-  channels, a removed speaker, the name of the set) is stored on every connected speaker that
-  does not report exactly that group, name included. A speaker
-  gets a group at most once per connection, so one that answers late gets no second copy, and
-  one that reports another group after it got the group of its set (another server stored its
-  own) gets it again only on its next connection; two servers never store theirs in turn. A
-  group counts as sent once the write went out. A speaker whose client takes no audio of as
-  many channels as it has in the set is given no group, as its role refuses one, and one that
-  does not let a server store its group plays in its set all the same.
+  channels, a speaker added or removed through the API, the name of the set) is stored on every
+  connected speaker that does not report exactly that group, name included; a speaker that
+  joins from the group it reports is no such change. The set remembers which of its speakers
+  could not be given such a change, as they were away or did not let a server store a group at
+  that moment, and gives them the group with its name the next time it stores their group: when
+  it takes them again or they report a group. That note is kept in memory only, so a restart
+  in between leaves such a speaker the name it holds. A speaker is not sent the group it was
+  sent last over its connection again, so one that answers late gets no second copy, and one
+  that reports another group after it got the group of its set (another server stored its own)
+  gets it again only on its next connection, or after a change made here; two servers never
+  store theirs in turn. A group counts as sent once the write went out. A speaker that has two
+  channels in the set and whose client takes no two-channel audio is given no group, as its
+  role refuses one, and one that does not let a server store its group plays in its set all
+  the same.
 - A speaker that leaves its set, as the set is taken apart or it is removed from it, is let go
   of its group for good. The provider keeps each group a speaker was let go of
   (`multi_channel_released_speakers` in its stored values: by client id, each group id with its

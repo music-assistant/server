@@ -318,6 +318,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._left: set[str] = set()
         # subwoofers kept out of the group while no main speaker plays in it
         self._set_aside: set[str] = set()
+        # speakers that could not be given a change of this player made here
+        self._missed_change: set[str] = set()
         self._take_lock = asyncio.Lock()
         self._load_speakers()
         self._played_channels: dict[str, tuple[SpeakerChannel, ...] | None] = {
@@ -444,6 +446,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             self._joining.discard(client_id)
             self._left.discard(client_id)
             self._set_aside.discard(client_id)
+            self._missed_change.discard(client_id)
             for sent in (self._sent_volumes, self._sent_mutes, self._sent_delays):
                 sent.pop(client_id, None)
             self._reported_levels.pop(client_id, None)
@@ -490,8 +493,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         Store the group of this player on each of its speakers that lets a server store it.
 
         :param edited: The player was changed here, so each speaker gets the group with its
-            name. Without a change only a speaker that reports another group or other
-            channels gets it.
+            name, one that can not be given it now once it can. Without a change only a
+            speaker that reports another group or other channels gets it.
         """
         for speaker in self._speakers:
             self._store_group(speaker.client_id, edited=edited)
@@ -1137,8 +1140,16 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         :param edited: The player was changed here, so the speaker gets the group with its name.
         """
         speaker = next((s for s in self._speakers if s.client_id == client_id), None)
+        if speaker is None:
+            return
+        edited = edited or client_id in self._missed_change
         client = self._sendspin_provider.server_api.get_client(client_id)
-        if speaker is None or client is None or not self._can_hold(speaker, speaker.channels):
+        if client is None or group_store(client) is None:
+            if edited:
+                # it gets the change the next time its group is stored
+                self._missed_change.add(client_id)
+            return
+        if not self._can_hold(speaker, speaker.channels):
             return
         self._sendspin_provider.write_group(
             client,
@@ -1152,6 +1163,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             ),
             edited=edited,
         )
+        self._missed_change.discard(client_id)
 
     def _refresh_speaker_state(self) -> None:
         """Refresh what this player reports from its speakers."""

@@ -1319,31 +1319,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         :raises InvalidDataError: When the channels make up no layout a player can have, or a
             speaker can not play its channels.
         """
-        set_player = self._get_multi_channel_player(protocol_id)
-        members = {
-            self._get_multi_channel_speaker(client_id): channels
-            for client_id, channels in speakers.items()
-        }
-        for member, channels in members.items():
-            self._check_speaker_channels(member, channels)
-        set_player.add_speakers(members)
-        group_id = group_id_of(protocol_id)
-        for client_id in speakers:
-            self._multi_channel_speakers[client_id] = protocol_id
-            # combined into the group on purpose, the speaker may hold it again
-            if (released := self._released_speakers.get(client_id)) is not None and (
-                released.pop(group_id, None) is not None
-            ):
-                if not released:
-                    del self._released_speakers[client_id]
-                self._store_released_speakers()
-        await set_player.take_speakers()
-        await self._signal_multi_channel_config_updated(set_player)
-        self.logger.info(
-            "Speaker %s added to multi-channel player %s",
-            ", ".join(member.display_name for member in members),
-            set_player.display_name,
-        )
+        await self._add_speakers_to_set(protocol_id, speakers, from_reports=False)
 
     async def remove_multi_channel_speakers(
         self, protocol_id: str, numbers: tuple[int, ...]
@@ -1452,9 +1428,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         Store the multichannel group of a set on a speaker of it that lets a server store it.
 
-        A speaker gets a group at most once per connection. While nothing was sent to it over
-        that connection, it gets none it reports already, and a group that was not changed here
-        only when it reports another group or other channels.
+        A speaker is not sent the group it was sent last over its connection again. While
+        nothing was sent to it over that connection, it gets none it reports already, and a
+        group that was not changed here only when it reports another group or other channels.
 
         :param client: The client of the speaker.
         :param group: The group.
@@ -2848,7 +2824,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 return
             if record is not None:
                 if isinstance(self.get_protocol(protocol_id), SendspinMultiChannelPlayer):
-                    await self.add_multi_channel_speakers(protocol_id, speakers)
+                    await self._add_speakers_to_set(protocol_id, speakers, from_reports=True)
                 return
             names = [name for client_id in speakers if (name := reported[client_id].name)]
             name = (
@@ -2869,6 +2845,51 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                     err,
                 )
 
+    async def _add_speakers_to_set(
+        self,
+        protocol_id: str,
+        speakers: dict[str, tuple[SpeakerChannel, ...]],
+        *,
+        from_reports: bool,
+    ) -> None:
+        """
+        Add Sendspin speakers to a multi-channel player, as add_multi_channel_speakers() does.
+
+        :param protocol_id: Id of the protocol of the multi-channel player.
+        :param speakers: The channels each speaker plays, in the order of its stream, by its
+            client id.
+        :param from_reports: The speakers report the group of the player, so nothing is stored
+            on a speaker for it. Else the addition is a change made here, and every speaker of
+            the player gets the group with the name of the player.
+        """
+        set_player = self._get_multi_channel_player(protocol_id)
+        members = {
+            self._get_multi_channel_speaker(client_id): channels
+            for client_id, channels in speakers.items()
+        }
+        for member, channels in members.items():
+            self._check_speaker_channels(member, channels)
+        set_player.add_speakers(members)
+        group_id = group_id_of(protocol_id)
+        for client_id in speakers:
+            self._multi_channel_speakers[client_id] = protocol_id
+            # combined into the group on purpose, the speaker may hold it again
+            if (released := self._released_speakers.get(client_id)) is not None and (
+                released.pop(group_id, None) is not None
+            ):
+                if not released:
+                    del self._released_speakers[client_id]
+                self._store_released_speakers()
+        await set_player.take_speakers()
+        if not from_reports:
+            set_player.store_group()
+        await self._signal_multi_channel_config_updated(set_player)
+        self.logger.info(
+            "Speaker %s added to multi-channel player %s",
+            ", ".join(member.display_name for member in members),
+            set_player.display_name,
+        )
+
     def _follow_reports_of(self, client_id: str) -> None:
         """Follow the groups a client reports, from its first state on and also without a protocol."""
         if (client := self.server_api.get_client(client_id)) is None:
@@ -2883,7 +2904,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self._report_listeners[client_id] = client.add_event_listener(_on_client_event)
 
     def _send_group(self, client: SendspinClient, group: MultichannelGroup | None) -> None:
-        """Send a group to a speaker that lets a server store it, unless it got it over this connection."""
+        """Send a group to a speaker that lets a server store it, unless it was sent that group last."""
         client_id = client.client_id
         if (store := group_store(client)) is None or (
             client_id in self._sent_groups and self._sent_groups[client_id] == group

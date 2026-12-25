@@ -4151,6 +4151,87 @@ async def test_a_speaker_away_when_its_set_changed_gets_the_change_once_it_is_ba
     assert right.group_commands[1] == _stored_group(set_protocol, SpeakerChannel.FRONT_LEFT)
 
 
+async def test_a_speaker_away_when_its_set_was_renamed_gets_the_new_name_once_it_is_back(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker that was away when its set got a new name gets the group under that name.
+
+    It gets it once: from then on the speaker is one that the change reached, which keeps a
+    name another server gives the group.
+    """
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+    renamed = _stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT, name="Den")
+    _go_away(sendspin, RIGHT)
+
+    await mass.config.save_player_config(player.player_id, {"name": "Den"})
+    await _wait_for(lambda: len(left.group_commands) == 2)
+    assert len(right.group_commands) == 1
+    _come_back(sendspin, RIGHT)
+
+    await _wait_for(lambda: len(right.group_commands) == 2)
+    assert right.group_commands[1] == renamed
+    await _wait_for(lambda: right.multichannel_group == renamed)
+    _go_away(sendspin, RIGHT)
+    right.multichannel_group = _stored_group(
+        set_protocol, SpeakerChannel.FRONT_RIGHT, name="Lounge"
+    )
+    _come_back(sendspin, RIGHT)
+    await _wait_for(lambda: set_protocol.plays_with(RIGHT) and RIGHT not in set_protocol._joining)
+    await asyncio.sleep(0.2)
+    assert len(right.group_commands) == 2
+
+
+async def test_a_speaker_that_took_no_group_when_its_set_was_renamed_gets_the_new_name_later(
+    mass: MusicAssistant,
+) -> None:
+    """A connected speaker that let no server store a group at the rename gets it once it does."""
+    sendspin = _sendspin(mass)
+    player, left, right = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+    right.stores_group = False
+
+    await mass.config.save_player_config(player.player_id, {"name": "Den"})
+    await _wait_for(lambda: len(left.group_commands) == 2)
+    assert len(right.group_commands) == 1
+    _go_away(sendspin, RIGHT)
+    right.stores_group = True
+    _come_back(sendspin, RIGHT)
+
+    await _wait_for(lambda: len(right.group_commands) == 2)
+    assert right.group_commands[1] == _stored_group(
+        set_protocol, SpeakerChannel.FRONT_RIGHT, name="Den"
+    )
+
+
+async def test_a_speaker_that_got_the_new_name_of_its_set_gets_nothing_once_it_is_back(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker a rename reached keeps the name another server gives the group after it."""
+    sendspin = _sendspin(mass)
+    player, _, right = await _compose(mass, sendspin, stores_group=True)
+    set_protocol = _set_of(sendspin, player)
+    await mass.config.save_player_config(player.player_id, {"name": "Den"})
+    await _wait_for(
+        lambda: (
+            right.multichannel_group
+            == _stored_group(set_protocol, SpeakerChannel.FRONT_RIGHT, name="Den")
+        )
+    )
+
+    _go_away(sendspin, RIGHT)
+    right.multichannel_group = _stored_group(
+        set_protocol, SpeakerChannel.FRONT_RIGHT, name="Lounge"
+    )
+    _come_back(sendspin, RIGHT)
+
+    await _wait_for(lambda: set_protocol.plays_with(RIGHT) and RIGHT not in set_protocol._joining)
+    await asyncio.sleep(0.2)
+    assert len(right.group_commands) == 2
+
+
 async def test_a_set_combined_before_its_speakers_could_store_it_is_stored_once_they_can(
     mass: MusicAssistant,
 ) -> None:
@@ -4924,6 +5005,116 @@ async def test_a_subwoofer_that_reports_the_group_of_a_set_under_another_name_jo
     assert found.player.channel_layout == ChannelLayout.LAYOUT_2_1
     assert sub.group_commands == []
     assert sub.multichannel_group == _reported("lfe", name=name)
+
+
+async def _find_set_named_differently(
+    sendspin: SendspinProvider,
+) -> tuple[SendspinMultiChannelPlayer, _SpeakerRole, _SpeakerRole]:
+    """Let a left and a right speaker report one group, as Living room and as Lounge."""
+    left = await _add_speaker(
+        sendspin, LEFT, "Kitchen left", stores_group=True, group=_reported("front_left")
+    )
+    right = await _add_speaker(
+        sendspin,
+        RIGHT,
+        "Kitchen right",
+        stores_group=True,
+        group=_reported("front_right", name="Lounge"),
+        as_player=False,
+    )
+    await _wait_for_found_set(sendspin)
+    found = _found_set(sendspin)
+    assert found is not None
+    await _wait_for(lambda: {LEFT, RIGHT} <= _group_client_ids(found))
+    return found, left, right
+
+
+async def test_a_subwoofer_added_here_to_a_found_set_gives_each_speaker_the_name_of_the_set(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker added to a set here is a change made here: each speaker gets the name of the set.
+
+    A speaker that reports the group under that name already gets nothing.
+    """
+    sendspin = _sendspin(mass)
+    found, left, right = await _find_set_named_differently(sendspin)
+    assert found.player is not None
+    sub = await _add_speaker(sendspin, SUB, "Kitchen sub", stores_group=True)
+
+    await mass.players.add_multi_channel_speaker(
+        found.player.player_id, _player_id(sendspin, SUB), SpeakerChannel.LFE
+    )
+
+    await _wait_for(lambda: SUB in _group_client_ids(found))
+    await asyncio.sleep(0.2)
+    assert left.group_commands == []
+    assert right.group_commands == [_reported("front_right")]
+    assert sub.group_commands == [_reported("lfe")]
+
+
+async def test_a_subwoofer_that_joins_a_found_set_from_its_report_leaves_each_speaker_its_name(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker that joins a set from the group it reports is no change made here."""
+    sendspin = _sendspin(mass)
+    found, left, right = await _find_set_named_differently(sendspin)
+
+    sub = await _add_speaker(
+        sendspin,
+        SUB,
+        "Kitchen sub",
+        stores_group=True,
+        group=_reported("lfe", name="Den"),
+        as_player=False,
+    )
+
+    await _wait_for(lambda: SUB in _group_client_ids(found))
+    await asyncio.sleep(0.2)
+    assert (left.group_commands, right.group_commands, sub.group_commands) == ([], [], [])
+    assert right.multichannel_group == _reported("front_right", name="Lounge")
+
+
+async def test_two_speakers_that_report_the_group_of_a_set_join_it_together(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Speakers that only together make up a layout with a found set join it in one go.
+
+    The first of them to report changes nothing, and nothing is stored on a speaker.
+    """
+    _allow_a_four_speaker_layout(monkeypatch)
+    sendspin = _sendspin(mass)
+    found, left, right = await _find_set_named_differently(sendspin)
+    assert found.player is not None
+    saved: list[MassEvent] = []
+    mass.subscribe(saved.append, EventType.PLAYER_CONFIG_UPDATED, found.player.player_id)
+
+    center = await _add_speaker(
+        sendspin, CENTER, "Kitchen center", stores_group=True, group=_reported("front_center")
+    )
+    await asyncio.sleep(0.3)
+    assert sendspin.multi_channel_player_of(CENTER) is None
+    assert saved == []
+    sub = await _add_speaker(
+        sendspin, SUB, "Kitchen sub", stores_group=True, group=_reported("lfe"), as_player=False
+    )
+
+    await _wait_for(lambda: {CENTER, SUB} <= _group_client_ids(found))
+    await asyncio.sleep(0.2)
+    assert found.player.channel_layout == ChannelLayout.LAYOUT_3_1
+    assert [list(event.data.values).count("speaker_4_channel_setting") for event in saved] == [1]
+    assert _speakers_of(mass, found) == {
+        "speaker_1_client_id": LEFT,
+        "speaker_1_channel": ["front_left"],
+        "speaker_2_client_id": RIGHT,
+        "speaker_2_channel": ["front_right"],
+        "speaker_3_client_id": CENTER,
+        "speaker_3_channel": ["front_center"],
+        "speaker_4_client_id": SUB,
+        "speaker_4_channel": ["lfe"],
+    }
+    assert [role.group_commands for role in (left, right, center, sub)] == [[], [], [], []]
 
 
 async def test_a_speaker_that_reports_its_set_under_another_name_gets_the_record_only_for_channels(
