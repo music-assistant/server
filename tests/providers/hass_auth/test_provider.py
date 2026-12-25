@@ -124,6 +124,7 @@ async def test_listed_for_clients_as_a_login_provider(
         '[{"provider_id": "builtin", "provider_type": "builtin", '
         '"requires_redirect": false, "supports_remote_app": false}, '
         '{"provider_id": "homeassistant", "provider_type": "homeassistant", '
+        '"name": "Home Assistant", "icon": "md:home-assistant", '
         '"requires_redirect": true, "supports_remote_app": true}]'
     )
 
@@ -154,6 +155,7 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
     assert await auth_manager.get_auth_url("homeassistant") == {
         "authorization_url": None,
         "error": "Home Assistant is not reachable",
+        "translation_key": "idp_unreachable",
     }
     # the refused start leaves no sign-in behind
     assert list(auth_manager.pending_logins._pending) == [pending.state]

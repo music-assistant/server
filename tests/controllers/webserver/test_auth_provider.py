@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -102,6 +103,15 @@ class RelabelledAuthProvider(FakeAuthProvider):
     def sign_in_label(self) -> str:
         """Return a button label that differs from the provider name."""
         return "Company login"
+
+
+class HomeAssistantTypeAuthProvider(FakeAuthProvider):
+    """Auth provider that clients know as the Home Assistant sign-in."""
+
+    @property
+    def login_provider_type(self) -> str:
+        """Return the type of the Home Assistant sign-in."""
+        return AuthProviderType.HOME_ASSISTANT.value
 
 
 class IdentityAuthProvider(FakeAuthProvider):
@@ -211,6 +221,38 @@ async def test_get_sign_in_method(mass_auth: MusicAssistant) -> None:
     assert method.name == "Company login"
 
 
+async def test_login_provider_listing_has_the_type_and_the_label(
+    idp: IdentityAuthProvider,
+) -> None:
+    """The login page gets a type that every instance shares, and the label of the button."""
+    assert {
+        "provider_id": "idp",
+        "provider_type": DOMAIN,
+        "name": "Fake sign-in",
+        "icon": "mdi-key",
+        "requires_redirect": True,
+        "supports_remote_app": False,
+    } in await idp.mass.webserver.auth.get_login_providers()
+
+
+async def test_login_provider_listing_has_a_stable_order(idp: IdentityAuthProvider) -> None:
+    """Home Assistant follows the password sign-in, whatever the order the providers loaded in."""
+    for provider_class, instance_id, name in (
+        (FakeAuthProvider, "c", "Zulu"),
+        (FakeAuthProvider, "b", "alpha"),
+        (FakeAuthProvider, "a", "Alpha"),
+        (HomeAssistantTypeAuthProvider, "z", "Zulu Home Assistant"),
+    ):
+        conf = replace(_conf(), instance_id=instance_id, name=name)
+        provider = provider_class(idp.mass, _manifest(), conf)
+        provider.available = True
+        idp.mass._providers[instance_id] = provider
+
+    listed = await idp.mass.webserver.auth.get_login_providers()
+
+    assert [entry["provider_id"] for entry in listed] == ["builtin", "z", "a", "b", "idp", "c"]
+
+
 async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant) -> None:
     """Load and unload fire the event, and unload drops only that provider's sign-ins."""
     mass_auth.config.set(f"{CONF_PROVIDERS}/{INSTANCE_ID}", dict(STORED_CONF))
@@ -278,6 +320,28 @@ async def test_redirect_sign_in_refuses_an_unknown_method(idp: IdentityAuthProvi
     callback = await auth.handle_oauth_callback("code", pending.state)
 
     assert callback == AuthResult(success=False, error="Invalid provider")
+    assert not auth.pending_logins._pending
+
+
+async def test_a_sign_in_that_can_not_start_tells_why(idp: IdentityAuthProvider) -> None:
+    """What keeps a provider from starting a sign-in reaches the client."""
+    auth = idp.mass.webserver.auth
+    refusal = LoginFlowError("idp_unreachable", "The identity provider is not available")
+    request = make_mocked_request("GET", "/auth/authorize?provider_id=idp")
+
+    with patch.object(idp, "build_authorization_url", AsyncMock(side_effect=refusal)):
+        with pytest.raises(LoginFlowError):
+            await auth.get_authorization_url("idp")
+        result = await auth.get_auth_url("idp")
+        response = await idp.mass.webserver._handle_auth_authorize(request)
+
+    assert result == {
+        "authorization_url": None,
+        "error": "The identity provider is not available",
+        "translation_key": "idp_unreachable",
+    }
+    assert response.status == 400
+    assert response.text == "The identity provider is not available"
     assert not auth.pending_logins._pending
 
 

@@ -26,8 +26,9 @@ NATIVE_APP_SCHEME: Final = "musicassistant://"
 PKCE_CHALLENGE_RE: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 # a PKCE code verifier (RFC 7636: 43 to 128 unreserved characters)
 PKCE_VERIFIER_RE: Final = re.compile(r"[A-Za-z0-9._~-]{43,128}")
-# an authorization code as identity providers issue them (URL safe characters only)
-AUTH_CODE_RE: Final = re.compile(r"[A-Za-z0-9._~-]{1,512}")
+# an authorization code (RFC 6749 A.11: printable ASCII), long enough for the ones that hold
+# the whole sign-in
+AUTH_CODE_RE: Final = re.compile(r"[\x20-\x7e]{1,4096}")
 
 type RedirectTarget = Literal["server", "app"]
 
@@ -51,6 +52,7 @@ class PendingLogin:
     redirect_target: RedirectTarget
     expires_at: float  # monotonic
     idp_code_verifier: str
+    nonce: str | None = None
     return_url: str | None = None
     client_code_challenge: str | None = None  # S256 only
 
@@ -79,7 +81,8 @@ class LoginFlowError(MusicAssistantError):
         Initialize the error.
 
         :param translation_key: The translation key of the reason shown to the user.
-        :param message: Optional message for the log, the translation key if omitted.
+        :param message: The reason in English, which a client without the translation shows
+            to the user; the translation key if omitted. Details belong in the log.
         """
         super().__init__(message or translation_key, translation_key=translation_key)
 
@@ -99,6 +102,7 @@ class PendingLoginStore:
         idp_code_verifier: str,
         *,
         redirect_target: RedirectTarget = "server",
+        nonce: str | None = None,
         return_url: str | None = None,
         client_code_challenge: str | None = None,
     ) -> PendingLogin:
@@ -110,6 +114,7 @@ class PendingLoginStore:
         :param redirect_uri: The callback URL sent to the identity provider.
         :param idp_code_verifier: The PKCE code verifier for the identity provider.
         :param redirect_target: Whether the browser returns to the server or the remote app.
+        :param nonce: The nonce the identity provider must return, if the provider uses one.
         :param return_url: The validated URL the client returns to after signing in.
         :param client_code_challenge: The client's PKCE S256 code challenge, if any.
         :raises RateLimited: If too many sign-ins are pending.
@@ -130,6 +135,7 @@ class PendingLoginStore:
             redirect_target=redirect_target,
             expires_at=now + PENDING_LOGIN_TTL,
             idp_code_verifier=idp_code_verifier,
+            nonce=nonce,
             return_url=return_url,
             client_code_challenge=client_code_challenge,
         )

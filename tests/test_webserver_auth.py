@@ -75,6 +75,7 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AuthTransport,
+    LoginFlowError,
     PendingLogin,
 )
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
@@ -1696,6 +1697,7 @@ def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
         available=True,
         unloading=False,
         requires_redirect=True,
+        requires_https_callback=False,
     )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")
     provider.supports_remote_app = AsyncMock(return_value=True)
@@ -1966,6 +1968,44 @@ async def test_sign_in_only_calls_back_on_a_configured_url(
     assert callback_base == expected_callback_base
 
 
+@pytest.mark.parametrize(
+    "return_url",
+    [None, f"{LAN_URL}/#/home", f"{PUBLIC_URL}/#/home"],
+    ids=["no_return_url", "base_url", "external_url"],
+)
+async def test_a_provider_that_needs_https_calls_back_on_the_external_url(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock, return_url: str | None
+) -> None:
+    """
+    A provider that needs https gets the https External URL, wherever the sign-in started.
+
+    :param return_url: The URL the sign-in returns to.
+    """
+    oauth_provider.requires_https_callback = True
+    with _webserver_urls(PUBLIC_URL):
+        await auth_manager.get_authorization_url("oauth", return_url)
+
+    assert _started_login(oauth_provider).redirect_uri == f"{PUBLIC_URL}/auth/callback"
+
+
+@pytest.mark.parametrize("external_url", [None, "http://ma.example.com"])
+async def test_a_provider_that_needs_https_is_refused_without_an_https_external_url(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock, external_url: str | None
+) -> None:
+    """
+    Without an https External URL the sign-in tells what is missing.
+
+    :param external_url: The configured External URL.
+    """
+    oauth_provider.requires_https_callback = True
+    with _webserver_urls(external_url), pytest.raises(LoginFlowError) as err:
+        await auth_manager.get_authorization_url("oauth")
+
+    assert err.value.translation_key == "https_external_url_required"
+    oauth_provider.build_authorization_url.assert_not_awaited()
+    assert not auth_manager.pending_logins._pending
+
+
 async def test_login_page_behind_a_proxy_calls_back_on_the_external_url(
     auth_manager: AuthenticationManager, oauth_provider: MagicMock
 ) -> None:
@@ -1997,6 +2037,7 @@ async def test_no_redirect_sign_in_over_ingress(
     assert result == {
         "authorization_url": None,
         "error": "Sign-in with a redirect is not available over Ingress",
+        "translation_key": "authentication_failed",
     }
     oauth_provider.build_authorization_url.assert_not_awaited()
     assert not auth_manager.pending_logins._pending
@@ -2152,7 +2193,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
         ("app", "idp_code", "wrong-verifier", False, "authentication_failed"),
         ("server", "idp_code", CLIENT_VERIFIER, False, "authentication_failed"),
         ("app", "idp_code", CLIENT_VERIFIER, True, "sign_in_expired"),
-        ("app", "idp_code&code_verifier=x", CLIENT_VERIFIER, False, "authentication_failed"),
+        ("app", "idp_code\n", CLIENT_VERIFIER, False, "authentication_failed"),
     ],
     ids=["wrong_verifier", "server_target", "expired", "malformed_code"],
 )

@@ -51,6 +51,11 @@ class AuthProvider(Provider):
         return True
 
     @property
+    def requires_https_callback(self) -> bool:
+        """Return whether the identity provider only returns the browser to an https address."""
+        return False
+
+    @property
     def uses_nonce(self) -> bool:
         """Return whether a nonce is sent to the identity provider and checked on return."""
         return True

@@ -1030,7 +1030,12 @@ class AuthenticationManager:
         self.logger.info("User account disabled (user_id=%s)", user_id)
 
     async def get_login_providers(self) -> list[dict[str, Any]]:
-        """Get list of available login providers, including the usable auth providers."""
+        """
+        Get list of available login providers, including the usable auth providers.
+
+        The username and password sign-in comes first, then Home Assistant, then the other auth
+        providers by name.
+        """
         providers = []
         for provider_id, provider in list(self.login_providers.items()):
             providers.append(
@@ -1041,7 +1046,15 @@ class AuthenticationManager:
                     "supports_remote_app": await provider.supports_remote_app(),
                 }
             )
-        for auth_provider in self._get_auth_providers():
+        # the mobile apps know only the first two and use the list index as the selected tab
+        for auth_provider in sorted(
+            self._get_auth_providers(),
+            key=lambda provider: (
+                provider.login_provider_type != AuthProviderType.HOME_ASSISTANT.value,
+                provider.sign_in_label.casefold(),
+                provider.instance_id,
+            ),
+        ):
             if not auth_provider.sign_in_available:
                 continue
             method = await auth_provider.get_sign_in_method()
@@ -1049,6 +1062,8 @@ class AuthenticationManager:
                 {
                     "provider_id": method.provider_id,
                     "provider_type": method.provider_type,
+                    "name": method.name,
+                    "icon": method.icon,
                     "requires_redirect": method.requires_redirect,
                     "supports_remote_app": method.supports_remote_app,
                 }
@@ -1146,7 +1161,8 @@ class AuthenticationManager:
 
         Returns information about all available login providers including
         whether they require OAuth redirect flow and whether a sign-in can
-        return to the remote app.
+        return to the remote app. A provider that signs in elsewhere also
+        has the name and the icon of its button.
         """
         return await self.get_login_providers()
 
@@ -1175,7 +1191,8 @@ class AuthenticationManager:
             code_challenge and is completed with auth/exchange.
         :return: Dictionary with authorization_url, the state of the sign-in and when it
             expires (ISO 8601), or authorization_url None plus an error when the request is
-            invalid or the provider does not support it.
+            invalid or the provider does not support it. A sign-in that can not be started
+            adds the translation_key of its reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
         if return_url:
@@ -1223,7 +1240,11 @@ class AuthenticationManager:
                 code_challenge=code_challenge,
             )
         except LoginFlowError as err:
-            return {"authorization_url": None, "error": str(err)}
+            return {
+                "authorization_url": None,
+                "error": str(err),
+                "translation_key": err.translation_key,
+            }
         if not started:
             return {
                 "authorization_url": None,
@@ -1271,10 +1292,16 @@ class AuthenticationManager:
             redirect_target=redirect_target,
             return_url=return_url,
             request_host=request_host,
+            https_only=provider.requires_https_callback,
         )
         if callback_base_url is None:
+            if transport is AuthTransport.INGRESS:
+                raise LoginFlowError(
+                    "authentication_failed", "Sign-in with a redirect is not available over Ingress"
+                )
             raise LoginFlowError(
-                "authentication_failed", "Sign-in with a redirect is not available over Ingress"
+                "https_external_url_required",
+                "This sign-in needs an External URL that starts with https",
             )
         # the provider is found from the state, so one callback URL serves every provider
         if transport is AuthTransport.REMOTE and redirect_target == "app":
@@ -1289,6 +1316,7 @@ class AuthenticationManager:
             return_url=return_url,
             client_code_challenge=code_challenge,
             idp_code_verifier=secrets.token_urlsafe(64),
+            nonce=secrets.token_urlsafe(32) if provider.uses_nonce else None,
         )
         auth_url = None
         try:
@@ -1298,12 +1326,15 @@ class AuthenticationManager:
                 self.pending_logins.pop(pending.state)
         return (auth_url, pending) if auth_url else None
 
-    async def handle_oauth_callback(self, code: str, state: str) -> AuthResult:
+    async def handle_oauth_callback(
+        self, code: str, state: str, issuer: str | None = None
+    ) -> AuthResult:
         """
         Handle OAuth callback, with the provider the sign-in was started with.
 
         :param code: OAuth authorization code.
         :param state: OAuth state parameter.
+        :param issuer: The issuer the identity provider names itself with (RFC 9207), if any.
         """
         pending = self.pending_logins.pop(state)
         # a sign-in that returns to the app is completed by the app itself (auth/exchange)
@@ -1314,8 +1345,11 @@ class AuthenticationManager:
             return AuthResult(success=False, error="Invalid provider")
         if not AUTH_CODE_RE.fullmatch(code):
             return AuthResult(success=False, error="Invalid authorization code")
+        params = {"code": code}
+        if issuer is not None:
+            params["iss"] = issuer
         try:
-            user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
+            user = await self._complete_redirect_sign_in(provider, pending, params)
         except AuthenticationFailed as err:
             return AuthResult(success=False, error=str(err))
         return AuthResult(
