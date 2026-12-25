@@ -68,6 +68,7 @@ from music_assistant_models.media_items import Album, AudioFormat, ItemMapping, 
 from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.constants import (
+    CONF_BASS_MANAGEMENT,
     CONF_CROSSOVER_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
@@ -194,9 +195,11 @@ from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import (
     ComplexFilter,
     RoomCorrectionPreview,
+    bass_to_lfe_filter,
     convolution_ir_ids,
     filter_to_ffmpeg_params,
     has_subwoofer,
+    lfe_limiter_filter,
     room_correction_params,
     speaker_delays,
 )
@@ -235,6 +238,7 @@ from music_assistant.models.music_provider import (
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ConfigValueType
     from music_assistant_models.media_items import (
         PlayableMediaItemType,
         ProviderMapping,
@@ -1655,6 +1659,9 @@ class StreamsAudio:
         if correction is not None:
             filter_params.extend(correction[0])
             room_correction = correction[1]
+        # ahead of the DSP of the player, which then works on what each speaker plays
+        bass_management = self._get_bass_management_params(player, protocol_id, input_format)
+        filter_params.extend(bass_management)
         if (
             player
             and not dsp.enabled
@@ -1808,7 +1815,8 @@ class StreamsAudio:
                 )
             )
             # a preview has no profile name to tell it by
-            or bool(correction and correction[0]),
+            or bool(correction and correction[0])
+            or bool(bass_management),
             input_format=input_format,
             handoff_format=handoff_format,
             dsp_config_id=dsp_config_id,
@@ -6143,9 +6151,9 @@ class StreamsAudio:
         # layout the start plays
         return self.mass.players.get_next_play_protocol(player) if player is not None else None
 
-    def _get_rendering_protocol_value(
-        self, player: PlayerProtocol | None, protocol_id: str, key: str, default: str
-    ) -> str:
+    def _get_rendering_protocol_value[ValueT: ConfigValueType](
+        self, player: PlayerProtocol | None, protocol_id: str, key: str, default: ValueT
+    ) -> ValueT:
         """
         Return an audio setting of the protocol that renders the audio (see `get_output_channels`).
 
@@ -6467,6 +6475,41 @@ class StreamsAudio:
                 if not open_stages and playing is not None:
                     self._open_item_stages.pop(playing[:2], None)
             await handover.close()
+
+    def _get_bass_management_params(
+        self, player: PlayerProtocol | None, protocol_id: str, audio_format: AudioFormat
+    ) -> list[str | ComplexFilter]:
+        """
+        Return the filters that play the bass of the main speakers of a player on its LFE channel.
+
+        Nothing unless the audio has a 5.1 or 7.1 layout and bass management is on for the
+        protocol. The LFE channel they hand on stays within full scale.
+
+        :param player: The protocol that renders the audio, if it is attached.
+        :param protocol_id: The id of the protocol that renders the audio.
+        :param audio_format: The PCM format the filters run at.
+        """
+        if audio_format.channels not in MULTI_CHANNEL_LAYOUTS or not (
+            self._get_rendering_protocol_value(player, protocol_id, CONF_BASS_MANAGEMENT, False)
+        ):
+            return []
+        frequency = self._get_rendering_protocol_value(
+            player, protocol_id, CONF_CROSSOVER_FREQUENCY, DEFAULT_CROSSOVER_FREQUENCY
+        )
+        high_pass = HighLowPassFilter(
+            enabled=True,
+            mode=HighLowPassMode.HIGH_PASS,
+            frequency=frequency,
+            slope=HighLowPassSlope.DB12,
+        )
+        return [
+            # reads the main speakers before their bass is taken off
+            bass_to_lfe_filter(audio_format, frequency),
+            # the bass of every main speaker together can pass full scale on the LFE channel
+            lfe_limiter_filter(audio_format),
+            # two sections, as the low-pass of the bass has
+            *filter_to_ffmpeg_params(high_pass, audio_format, ir_dir="", irs={}) * 2,
+        ]
 
     def _get_crossover_params(
         self, protocol_id: str, audio_format: AudioFormat, *, subwoofer: bool
