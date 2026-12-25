@@ -1456,7 +1456,7 @@ class SendspinPlaybackSession:
         reported_upcoming: tuple[PlayerMedia | None, float | None] = (None, None)
         live_timing: LiveTiming | None = None
         live_timeline = LiveTimeline(self._pcm_format.sample_rate)
-        drift_resampler = DriftResampler(self._pcm_format.sample_rate, self._pcm_format.channels)
+        drift_resampler = DriftResampler(self._pcm_format.sample_rate)
         last_timeline_log_us = 0
         # a flush only needs the clients cleared when audio went out since the last clear
         committed_since_clear = False
@@ -2114,14 +2114,14 @@ class SendspinPlaybackSession:
                 return await _leave_out(pending.duration_us)
             if placement.play_start_us is not None:
                 drift_resampler.reset()
-            start = offset * frame_size
-            (_, pcm), *resampled_members = drift_resampler.process(
-                placement.adjust,
-                [
-                    (MAIN_CHANNEL, pending.pcm[start:]),
-                    *((pipeline.channel_id, chunk[start:]) for pipeline, chunk in member_chunks),
-                ],
-            )
+            to_resample = [
+                (MAIN_CHANNEL, pending.pcm[offset * frame_size :], self._pcm_format.channels)
+            ]
+            for pipeline, chunk in member_chunks:
+                channels = pipeline.config.output_channels
+                start = offset * channels * self._pcm_format.bit_depth // 8
+                to_resample.append((pipeline.channel_id, chunk[start:], channels))
+            pcm, *resampled_members = drift_resampler.process(placement.adjust, to_resample)
             frames_out = len(pcm) // frame_size
             if not frames_out:
                 # a new anchor's first frames are all still inside the resampler
@@ -2133,12 +2133,9 @@ class SendspinPlaybackSession:
             committed_since_clear = True
             commit_start_us = await _commit(
                 pcm,
-                [
-                    (pipeline, chunk)
-                    for (pipeline, _), (_, chunk) in zip(
-                        member_chunks, resampled_members, strict=True
-                    )
-                ],
+                list(
+                    zip((pipeline for pipeline, _ in member_chunks), resampled_members, strict=True)
+                ),
                 member_pipelines,
                 frames_out * 1_000_000 // sample_rate,
                 waiting_since_us,

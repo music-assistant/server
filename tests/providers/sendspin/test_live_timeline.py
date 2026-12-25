@@ -340,23 +340,24 @@ def test_late_audio_is_dropped_and_anchors_anew(play_us: int, end_us: int) -> No
     assert later.play_start_us == play_us + 500_000
 
 
-def _indexed(frames: int, first: int = 0) -> bytes:
-    """Return stereo float32 PCM whose left channel ramps with the frame index."""
-    ramp = np.arange(first, first + frames, dtype=np.float32) / 1e6
-    return np.column_stack([ramp, np.zeros(frames, np.float32)]).tobytes()
+def _indexed(frames: int, first: int = 0, channels: int = 2) -> bytes:
+    """Return float32 PCM whose first channel ramps with the frame index."""
+    pcm = np.zeros((frames, channels), np.float32)
+    pcm[:, 0] = np.arange(first, first + frames, dtype=np.float32) / 1e6
+    return pcm.tobytes()
 
 
 @pytest.mark.parametrize("adjust", [0.0, 500e-6, -500e-6])
 def test_resampler_keeps_time_alignment(adjust: float) -> None:
     """Resampled audio starts where the input did: the delay only holds frames back."""
-    resampler = DriftResampler(_RATE, 2)
+    resampler = DriftResampler(_RATE)
     channel = uuid4()
     pcm = bytearray(_FRAMES * 8 * 3)
     impulse = 1000
     pcm[impulse * 8 : impulse * 8 + 4] = np.float32(1).tobytes()
 
     out = b"".join(
-        resampler.process(adjust, [(channel, bytes(pcm[i : i + _FRAMES * 8]))])[0][1]
+        resampler.process(adjust, [(channel, bytes(pcm[i : i + _FRAMES * 8]), 2)])[0]
         for i in range(0, len(pcm), _FRAMES * 8)
     )
 
@@ -365,18 +366,26 @@ def test_resampler_keeps_time_alignment(adjust: float) -> None:
     assert abs(int(np.argmax(left)) - impulse * (1 + adjust)) <= 3
 
 
-def test_late_channel_stays_in_lock_step() -> None:
+@pytest.mark.parametrize("channels", [2, 6], ids=["stereo", "5.1"])
+def test_late_channel_stays_in_lock_step(channels: int) -> None:
     """A channel that joins mid-stream stays within two frames (42 us) of the reference."""
-    resampler = DriftResampler(_RATE, 2)
+    resampler = DriftResampler(_RATE)
     main, member = uuid4(), uuid4()
-    resampler.process(300e-6, [(main, _indexed(_FRAMES))])
+    resampler.process(300e-6, [(main, _indexed(_FRAMES), 2)])
     outputs = [
-        resampler.process(300e-6 * (-1) ** i, [(main, chunk), (member, chunk)])
-        for i, chunk in ((i, _indexed(_FRAMES, i * _FRAMES)) for i in range(1, 50))
+        resampler.process(
+            300e-6 * (-1) ** i,
+            [
+                (main, _indexed(_FRAMES, i * _FRAMES), 2),
+                (member, _indexed(_FRAMES, i * _FRAMES, channels), channels),
+            ],
+        )
+        for i in range(1, 50)
     ]
 
     main_ramp, member_ramp = (
-        np.frombuffer(b"".join(out[n][1] for out in outputs), np.float32)[::2] for n in (0, 1)
+        np.frombuffer(b"".join(out[n] for out in outputs), np.float32)[::count]
+        for n, count in enumerate((2, channels))
     )
     frames = min(len(main_ramp), len(member_ramp))
     # the member's first chunk has silence where the reference has its held-back tail
@@ -495,7 +504,7 @@ async def test_player_receives_one_continuous_stream(
     clock = ManualClock(now_us_value=_START_US)
     stream, connection = _pcm_player(clock, min_buffer_ms)
     timeline = LiveTimeline(_RATE)
-    resampler = DriftResampler(_RATE, 2)
+    resampler = DriftResampler(_RATE)
     pcm = bytes(_FRAMES * 8)
 
     for i, play_us in enumerate(_drifting(300, 300, jitter_us=2_000)):
@@ -504,7 +513,7 @@ async def test_player_receives_one_continuous_stream(
         if placement.play_start_us is not None:
             resampler.reset()
         start = placement.skip_frames * 8
-        ((_, out),) = resampler.process(placement.adjust, [(MAIN_CHANNEL, pcm[start:])])
+        (out,) = resampler.process(placement.adjust, [(MAIN_CHANNEL, pcm[start:], 2)])
         if out:
             stream.prepare_audio(out, _F32)
             start_us = await stream.commit_audio(play_start_us=placement.play_start_us)

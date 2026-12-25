@@ -12,6 +12,8 @@ import soxr
 if TYPE_CHECKING:
     from uuid import UUID
 
+    import numpy.typing as npt
+
 # beyond this the source's play times broke (seek, pause, dropout) instead of drifting
 MAX_DEVIATION_US = 20_000
 # under one cent of pitch, and far more than the skew between two real clocks
@@ -226,46 +228,46 @@ class LiveTimeline:
 class DriftResampler:
     """Resample the channels of one stream in lock-step, at a ratio close to one."""
 
-    def __init__(self, sample_rate: int, channels: int) -> None:
+    def __init__(self, sample_rate: int) -> None:
         """
         Initialize the resampler.
 
         :param sample_rate: Sample rate of the float32 PCM in and out.
-        :param channels: Number of interleaved audio channels.
         """
         self.sample_rate = sample_rate
-        self.channels = channels
         self._streams: dict[UUID, soxr.ResampleStream] = {}
         # input frames each stream holds back
         self._held: dict[UUID, float] = {}
 
-    def process(self, adjust: float, chunks: list[tuple[UUID, bytes]]) -> list[tuple[UUID, bytes]]:
+    def process(self, adjust: float, chunks: list[tuple[UUID, bytes, int]]) -> list[bytes]:
         """
         Resample one chunk of each channel, the first being the reference.
 
         :param adjust: Fraction of extra output per input frame.
-        :param chunks: Channel id and float32 PCM of each channel.
+        :param chunks: Channel id, interleaved float32 PCM and its audio channel count, of each
+            channel.
         """
         rate = self.sample_rate
-        frame_size = 4 * self.channels
         reference_held = round(self._held.get(chunks[0][0], 0.0))
-        out: list[tuple[UUID, bytes]] = []
-        for channel_id, pcm in chunks:
+        out: list[bytes] = []
+        for channel_id, pcm, audio_channels in chunks:
             stream = self._streams.get(channel_id)
             joining = stream is None
             if stream is None:
                 stream = self._streams[channel_id] = soxr.ResampleStream(
-                    rate * (1 + _MAX_ADJUST), rate, self.channels, dtype="float32", vr=True
+                    rate * (1 + _MAX_ADJUST), rate, audio_channels, dtype="float32", vr=True
                 )
                 self._held[channel_id] = 0.0
             stream.set_io_ratio(rate * (1 - adjust), rate)
             if joining and out:
                 # a channel joining late starts as far behind as the reference, so its
                 # frames line up with the reference's
-                self._feed(channel_id, stream, bytes(reference_held * frame_size), adjust)
+                silence = np.zeros((reference_held, audio_channels), np.float32)
+                self._feed(channel_id, stream, silence, adjust)
             # aiosendspin times each channel by its own frames, so a frame of rounding
             # between them needs no trimming
-            out.append((channel_id, self._feed(channel_id, stream, pcm, adjust)))
+            frames = np.frombuffer(pcm, dtype=np.float32).reshape(-1, audio_channels)
+            out.append(self._feed(channel_id, stream, frames, adjust))
         return out
 
     def reset(self) -> None:
@@ -274,9 +276,12 @@ class DriftResampler:
         self._held.clear()
 
     def _feed(
-        self, channel_id: UUID, stream: soxr.ResampleStream, pcm: bytes, adjust: float
+        self,
+        channel_id: UUID,
+        stream: soxr.ResampleStream,
+        frames: npt.NDArray[np.float32],
+        adjust: float,
     ) -> bytes:
-        frames = np.frombuffer(pcm, dtype=np.float32).reshape(-1, self.channels)
         resampled = stream.resample_chunk(frames)
         self._held[channel_id] += len(frames) - len(resampled) / (1 + adjust)
         return np.ascontiguousarray(resampled).tobytes()

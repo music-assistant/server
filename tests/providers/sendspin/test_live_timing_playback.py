@@ -63,6 +63,8 @@ class _FakePushStream:
         self.commits: list[tuple[int | None, int, int]] = []
         # main channel audio of each commit
         self.audio: list[bytes] = []
+        # audio of the players with a stream of their own, and its format
+        self.member_audio: list[tuple[bytes, SendspinAudioFormat]] = []
         # start time of the audio sent to a player that joined, for each part of it
         self.historical_starts: list[int | None] = []
         self.clears = 0
@@ -86,9 +88,13 @@ class _FakePushStream:
     def set_live_source(self, _live: bool) -> None:
         pass
 
-    def prepare_audio(self, pcm: bytes, *_args: object, channel_id: UUID) -> None:
+    def prepare_audio(
+        self, pcm: bytes, audio_format: SendspinAudioFormat, *, channel_id: UUID
+    ) -> None:
         if channel_id == MAIN_CHANNEL:
             self._pcm = pcm
+        else:
+            self.member_audio.append((pcm, audio_format))
 
     def prepare_historical_audio(
         self, *_args: object, start_time_us: int | None, **_: UUID
@@ -316,6 +322,43 @@ async def test_breaks_in_the_play_times(
 
     assert push_stream.explicit_starts == explicit_starts
     assert push_stream.commits[1][2] == pytest.approx(second_frames, abs=1)
+
+
+async def test_player_with_a_layout_gets_the_same_part_of_the_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 5.1 player in the group gets its own channels, cut and resampled like the stereo audio."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    levels = np.arange(1, 7, dtype=np.float32) / 10
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        processor = MagicMock(
+            push=AsyncMock(),
+            close=AsyncMock(),
+            write_eof=AsyncMock(),
+            read_duration_us=AsyncMock(return_value=np.tile(levels, _CHUNK_FRAMES).tobytes()),
+        )
+        config = _PipelineConfig(requires_transform=True, filter_params=(), output_channels=6)
+        pipeline = _MemberPipeline("surround", uuid4(), config, processor=processor)
+        session = push_stream.session
+        session._members.add("surround")
+        session._member_pipelines["surround"] = pipeline
+        monkeypatch.setattr(session, "_sync_member_pipeline", AsyncMock(return_value=pipeline))
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+        yield _CHUNK
+        # repeats 30 ms of the audio before it, which is cut off
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + 70_000_000)
+        yield _CHUNK
+
+    push_stream, _ = await _play(monkeypatch, timing, _source)
+
+    frames = [len(pcm) // (6 * 4) for pcm, _ in push_stream.member_audio]
+    assert frames == [frames for _, _, frames in push_stream.commits]
+    assert frames[1] == pytest.approx(_CHUNK_FRAMES - 1440, abs=1)
+    for pcm, audio_format in push_stream.member_audio:
+        assert audio_format.channels == 6
+        middle = np.frombuffer(pcm, np.float32).reshape(-1, 6)[len(pcm) // 48]
+        assert middle == pytest.approx(levels, abs=0.01)
 
 
 async def test_late_audio_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
