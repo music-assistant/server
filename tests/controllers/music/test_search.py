@@ -808,6 +808,19 @@ async def test_search_exact_library_match_skips_provider_media_types() -> None:
     assert prov.search.await_args.args[1] == [MediaType.TRACK]
 
 
+async def test_search_similar_library_name_still_searches_provider() -> None:
+    """A library item whose name only resembles the query does not stand in for the provider."""
+    prov = _make_search_provider("prov_a")
+    controller = _make_controller([prov])
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        return_value=SearchResults(artists=[_make_library_artist("Hoodie Allen", "prov_a")])
+    )
+
+    await controller.search("hoodie ellen", media_types=[MediaType.ARTIST], limit=5)
+
+    prov.search.assert_awaited_once()
+
+
 async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> None:
     """An explicit providers selection always searches those providers."""
     prov = _make_search_provider("prov_a")

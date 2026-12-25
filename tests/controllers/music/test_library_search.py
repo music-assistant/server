@@ -44,7 +44,7 @@ SEARCH_USER = User(user_id="search-user", username="search-user", role=UserRole.
     [
         # number words to digits, in the groupings people speak
         ("twenty one pilots", ["21 pilots"]),
-        ("Twenty-One Pilots", ["21 Pilots"]),
+        ("Twenty-One Pilots", ["21 pilots"]),
         ("blink one eighty two", ["blink 182"]),
         ("nineteen eighty four", ["1984"]),
         ("three eleven", ["311"]),
@@ -62,14 +62,22 @@ SEARCH_USER = User(user_id="search-user", username="search-user", role=UserRole.
         ("blink 182", []),
         ("1984", []),
         ("007", []),
-        # both ways, and a number ends at the dash between artist and title
-        ("zero 7", ["0 7", "zero seven"]),
-        ("twenty one - nine", ["21 - 9"]),
+        # a number ends at the dash between artist and title
+        ("nineteen eighty four - three eleven", ["1984 - 311"]),
+        # one or two digits on their own are a part of too many names
+        ("one", []),
+        ("twenty one", []),
+        ("zero 7", ["zero seven"]),
+        ("u2 - one", []),
+        ("u2 - nineteen eighty four", ["u2 - 1984"]),
         # nothing to convert
         ("someone like you", []),
         ("attention", []),
         ("hundreds of ways", []),
         ("", []),
+        # letters that only equal those of a number word when case is ignored
+        ("FİVE", []),
+        ("\N{LATIN SMALL LETTER LONG S}ix", []),
     ],
 )
 def test_number_variants(search_query: str, expected: list[str]) -> None:
@@ -96,6 +104,9 @@ def test_number_variants(search_query: str, expected: list[str]) -> None:
         ("21 pilotz", "Twenty One Pilots"),
         ("twenty one pilotz", "21 Pilots"),
         ("u2", "U2"),
+        # a word that the name writes as a sign or leaves out
+        ("simon and garfunkel", "Simon & Garfunkel"),
+        ("the rolling stones", "Rolling Stones"),
     ],
 )
 def test_fuzzy_match(search_query: str, name: str) -> None:
@@ -113,6 +124,11 @@ def test_fuzzy_match(search_query: str, name: str) -> None:
         ("the best of me", "Best"),
         ("twenty one pilots stressed out", "Out"),
         ("twenty one pilots stressed out", "Stressed Out"),
+        ("comfortably numb live", "Comfortably Numb"),
+        # a part of the query at the edge of a name
+        ("train", "Rainbow"),
+        ("heart", "Earth, Wind & Fire"),
+        ("prince", "Principal"),
         # a different name
         ("stairway to heaven", "Highway to Hell"),
         ("michael jackson", "Janet Jackson"),
@@ -251,6 +267,21 @@ async def test_search_artist_items_after_titles(music_mass: MusicAssistant) -> N
     assert [track.name for track in found] == ["Metallica", "Metallica Tribute"]
 
 
+async def test_search_title_of_approximate_artist(music_mass: MusicAssistant) -> None:
+    """A title is matched among the tracks of the approximate artists, the closest artist first."""
+    metallica = await _add_artist(music_mass, "Metallica")
+    tribute_band = await _add_artist(music_mass, "Metallica Tribute Band")
+    await _add_track(music_mass, "Master of Puppets", tribute_band)
+    await _add_track(music_mass, "Master of Puppets", metallica)
+    await _add_track(music_mass, "Iffy", tribute_band)
+    await _add_track(music_mass, "If", metallica)
+    found = await music_mass.music.tracks.search("metalica - master of pupets", "library")
+    assert [track.artists[0].name for track in found] == ["Metallica", "Metallica Tribute Band"]
+    # a title too short for the trigram index
+    found = await music_mass.music.tracks.search("metalica - if", "library")
+    assert [track.name for track in found] == ["If", "Iffy"]
+
+
 @pytest.mark.parametrize(
     ("item_cls", "media_type", "extra_fields"),
     [
@@ -282,6 +313,19 @@ async def test_search_other_media_types(
     for search_query in ("zydecoo 99", "zidecoo ninety nine", "zidecoo 99"):
         found = await controller.search(search_query, "library")
         assert [item.name for item in found] == ["Zydecoo Ninety Nine"]
+
+
+async def test_fuzzy_search_follows_the_genre_listing(music_mass: MusicAssistant) -> None:
+    """A genre that the genre listing leaves out does not take the place of one it shows."""
+    genres = [
+        await music_mass.music.genres.add_item_to_library(
+            Genre(item_id="0", provider="library", name=name, provider_mappings=set())
+        )
+        for name in ("Zydecoo", "Zydecoo Blues")
+    ]
+    await music_mass.music.genres.remove_item_from_library(genres[0].item_id)
+    found = await music_mass.music.genres.search("zidecoo", "library", limit=1)
+    assert [genre.name for genre in found] == ["Zydecoo Blues"]
 
 
 async def test_search_best_match_first_within_limit(music_mass: MusicAssistant) -> None:
@@ -373,13 +417,13 @@ async def test_fuzzy_search_hides_a_private_playlist(music_mass: MusicAssistant)
             )
         )
     with patch.object(base, "visible_music_sources", return_value=None):
-        found = await music_mass.music.playlists.search("mornin cofee", "library")
+        found = await music_mass.music.playlists.search("mornin coffee", "library")
         assert len(found) == 2
         with (
             patch.object(base, "get_current_user", return_value=SEARCH_USER),
             patch.object(playlists, "get_current_user", return_value=SEARCH_USER),
         ):
-            found = await music_mass.music.playlists.search("mornin cofee", "library")
+            found = await music_mass.music.playlists.search("mornin coffee", "library")
     assert [playlist.name for playlist in found] == ["Morning Coffee Mix"]
 
 

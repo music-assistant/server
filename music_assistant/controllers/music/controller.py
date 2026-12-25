@@ -126,6 +126,7 @@ from music_assistant.controllers.music.helpers import (
     sibling_instance_mappings,
     sort_search_result,
 )
+from music_assistant.controllers.music.library_search import is_literal_match
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import (
     Listing,
@@ -276,6 +277,14 @@ _ROOT_FOLDERS: Final[dict[ProviderFeature, str]] = {
     ProviderFeature.SOUND_EFFECTS: "sound_effects",
     ProviderFeature.RECOMMENDATIONS: "recommendations",
 }
+
+
+def _is_near_exact_name(name: str, search_query: str) -> bool:
+    """Return whether a name is the search query itself, give or take a few characters."""
+    # a name that only resembles the query can be another item ("Volume 2" for "Volume 1")
+    return is_literal_match(search_query, name) and compare_strings(
+        name, search_query, strict=False
+    )
 
 
 def _library_folder(provider: MusicProvider, sub_path: str) -> MediaType | None:
@@ -3804,13 +3813,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             library_results.podcasts,
         ):
             for item in items:
-                if compare_strings(item.name, search_query, strict=False):
+                if _is_near_exact_name(item.name, search_query):
                     pass
-                elif artist_part and compare_strings(item.name, title_part, strict=False):
+                elif artist_part and _is_near_exact_name(item.name, title_part):
                     # the item name matches the title part only,
                     # so the artist part must match one of the item artists
                     if not any(
-                        compare_strings(artist.name, artist_part, strict=False)
+                        _is_near_exact_name(artist.name, artist_part)
                         for artist in getattr(item, "artists", [])
                     ):
                         continue

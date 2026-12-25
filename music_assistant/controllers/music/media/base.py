@@ -95,6 +95,7 @@ from music_assistant.controllers.music.helpers import (
     usable_thumb,
 )
 from music_assistant.controllers.music.library_search import (
+    FUZZY_ARTIST_ITEM_LIMIT,
     FUZZY_ARTIST_LIMIT,
     FUZZY_CANDIDATE_LIMIT,
     fuzzy_search_terms,
@@ -3229,14 +3230,17 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             artist_query, FUZZY_ARTIST_LIMIT
         )
         if separator:
-            if not artist_ids:
-                return []
-            return await self._fuzzy_match_item_ids(
-                title_query, limit, conditions, query_params, artist_ids
+            # every item of those artists is a candidate: there are few, and a short title
+            # is not in the trigram index
+            candidates = await self._artist_items(
+                artist_ids, FUZZY_ARTIST_ITEM_LIMIT, conditions, query_params
             )
+            search_terms = fuzzy_search_terms(title_query)
+            return (await asyncio.to_thread(rank_fuzzy_matches, search_terms, candidates))[:limit]
         item_ids = await self._fuzzy_match_item_ids(search_query, limit, conditions, query_params)
-        if artist_ids and len(item_ids) < limit:
-            item_ids += await self._artist_item_ids(artist_ids, limit, conditions, query_params)
+        if len(item_ids) < limit:
+            artist_items = await self._artist_items(artist_ids, limit, conditions, query_params)
+            item_ids += [item_id for item_id, _ in artist_items]
         return list(dict.fromkeys(item_ids))[:limit]
 
     @final
@@ -3246,7 +3250,6 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         limit: int,
         conditions: Sequence[str] = (),
         query_params: Mapping[str, Any] | None = None,
-        artist_ids: Sequence[int] | None = None,
     ) -> list[int]:
         """
         Return the ids of the items whose name approximately matches a query, best match first.
@@ -3255,55 +3258,49 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param limit: Maximum number of ids to return.
         :param conditions: SQL conditions the items must meet.
         :param query_params: Bound parameters of the conditions.
-        :param artist_ids: Only match items linked to one of these artists.
         """
         search_terms = fuzzy_search_terms(search_query)
         if not (match_expression := trigram_match_expression(search_terms)):
             return []
         fts_table = f"{self.db_table}_fts"
-        params = {**(query_params or {}), "trigrams": match_expression}
-        artist_clause = ""
-        if artist_ids and self.artist_link:
-            link_table, id_column = self.artist_link
-            params["artist_ids"] = artist_ids
-            artist_clause = (
-                f"AND EXISTS(SELECT 1 FROM {link_table} WHERE {id_column} = {fts_table}.rowid "
-                "AND artist_id IN :artist_ids) "
-            )
         # the conditions only run on the best candidates, a common trigram is in most names
         rows = await self.mass.music.database.get_rows_from_query(
             f"SELECT {self.db_table}.item_id, {self.db_table}.search_name "
             f"FROM (SELECT rowid AS candidate_id FROM {fts_table} "
-            f"WHERE {fts_table} MATCH :trigrams {artist_clause}"
-            f"ORDER BY rank LIMIT {FUZZY_CANDIDATE_LIMIT}) "
+            f"WHERE {fts_table} MATCH :trigrams ORDER BY rank LIMIT {FUZZY_CANDIDATE_LIMIT}) "
             f"JOIN {self.db_table} ON {self.db_table}.item_id = candidate_id "
             f"{'WHERE ' + ' AND '.join(conditions) if conditions else ''}",
-            params,
+            {**(query_params or {}), "trigrams": match_expression},
             limit=0,
         )
         candidates = [(row["item_id"], row["search_name"]) for row in rows]
         return (await asyncio.to_thread(rank_fuzzy_matches, search_terms, candidates))[:limit]
 
     @final
-    async def _artist_item_ids(
+    async def _artist_items(
         self,
         artist_ids: Sequence[int],
         limit: int,
         conditions: Sequence[str],
         query_params: Mapping[str, Any],
-    ) -> list[int]:
+    ) -> list[tuple[int, str]]:
         """
-        Return the ids of the items of the given artists, in the order of the artists.
+        Return the id and normalized name of the items of the given artists.
+
+        The items come in the order of the artists, and by name within an artist.
 
         :param artist_ids: Library ids of the artists.
-        :param limit: Maximum number of ids to return.
+        :param limit: Maximum number of items to return.
         :param conditions: SQL conditions the items must meet.
         :param query_params: Bound parameters of the conditions.
         """
+        if not artist_ids:
+            return []
         assert self.artist_link is not None  # for type checking
         link_table, id_column = self.artist_link
         rows = await self.mass.music.database.get_rows_from_query(
-            f"SELECT {self.db_table}.item_id FROM json_each(:artist_ids) AS artist "
+            f"SELECT {self.db_table}.item_id, {self.db_table}.search_name "
+            "FROM json_each(:artist_ids) AS artist "
             f"CROSS JOIN {link_table} ON {link_table}.artist_id = artist.value "
             f"JOIN {self.db_table} ON {self.db_table}.item_id = {link_table}.{id_column} "
             f"WHERE {' AND '.join(conditions)} "
@@ -3312,7 +3309,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             {**query_params, "artist_ids": serialize_to_json(artist_ids)},
             limit=limit,
         )
-        return [row["item_id"] for row in rows]
+        return [(row["item_id"], row["search_name"]) for row in rows]
 
     def _searchable_item_conditions(self, query_params: dict[str, Any]) -> list[str]:
         """
