@@ -293,14 +293,17 @@ async def test_search_title_of_approximate_artist(music_mass: MusicAssistant) ->
     assert await music_mass.music.tracks.search_library_tolerant("metalica - !!!") == []
 
 
-async def test_search_title_of_short_artist_name(music_mass: MusicAssistant) -> None:
+@pytest.mark.parametrize("artist_name", ["U2", "22"])
+async def test_search_title_of_short_artist_name(
+    music_mass: MusicAssistant, artist_name: str
+) -> None:
     """An artist name too short for the trigram index is found when it is the query itself."""
-    u2 = await _add_artist(music_mass, "U2")
-    tribute_band = await _add_artist(music_mass, "U2 Tribute Band")
+    artist = await _add_artist(music_mass, artist_name)
+    tribute_band = await _add_artist(music_mass, f"{artist_name} Tribute Band")
     await _add_track(music_mass, "Vertigo", tribute_band)
-    await _add_track(music_mass, "Vertigo", u2)
-    found = await music_mass.music.tracks.search_library_tolerant("u2 - vertgo")
-    assert [track.artists[0].name for track in found] == ["U2"]
+    await _add_track(music_mass, "Vertigo", artist)
+    found = await music_mass.music.tracks.search_library_tolerant(f"{artist_name} - vertgo")
+    assert [track.artists[0].name for track in found] == [artist_name]
 
 
 @pytest.mark.parametrize(

@@ -85,6 +85,7 @@ from music_assistant.controllers.music.constants import (
     RESUME_POSITION_TOLERANCE_SECONDS,
 )
 from music_assistant.controllers.music.helpers import (
+    MIN_FTS_TERM_LENGTH,
     ResumePoint,
     mappings_within_sources,
     preferred_thumb,
@@ -3268,19 +3269,19 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         if not search_terms:
             return []
         params = dict(query_params or {})
-        if match_expression := trigram_match_expression(search_terms):
-            fts_table = f"{self.db_table}_fts"
-            params["trigrams"] = match_expression
-            candidate_query = (
-                f"SELECT rowid AS candidate_id FROM {fts_table} "
-                f"WHERE {fts_table} MATCH :trigrams ORDER BY rank LIMIT {FUZZY_CANDIDATE_LIMIT}"
-            )
-        else:
+        if len(search_terms[0]) < MIN_FTS_TERM_LENGTH:
             # too short for the trigram index ("U2"): only a name that is the query itself
             params["search_terms"] = search_terms
             candidate_query = (
                 f"SELECT item_id AS candidate_id FROM {self.db_table} "
                 "WHERE search_name IN :search_terms"
+            )
+        else:
+            fts_table = f"{self.db_table}_fts"
+            params["trigrams"] = trigram_match_expression(search_terms)
+            candidate_query = (
+                f"SELECT rowid AS candidate_id FROM {fts_table} "
+                f"WHERE {fts_table} MATCH :trigrams ORDER BY rank LIMIT {FUZZY_CANDIDATE_LIMIT}"
             )
         # the conditions only run on the best candidates, a common trigram is in most names
         rows = await self.mass.music.database.get_rows_from_query(

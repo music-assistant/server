@@ -852,6 +852,36 @@ async def test_search_approximate_library_matches_only_for_missed_media_types() 
     assert tolerant_search.kwargs["tolerant"] is True
 
 
+async def test_search_limit_keeps_exact_provider_match() -> None:
+    """An exact match of a provider is not cut off by a limit below the number of sources."""
+    prov = _make_search_provider("prov_a")
+    prov.search.return_value = SearchResults(
+        artists=[
+            Artist(
+                item_id="artist1",
+                provider="prov_a",
+                name="The Killers",
+                provider_mappings={
+                    ProviderMapping(
+                        item_id="artist1", provider_domain="prov_a", provider_instance="prov_a"
+                    )
+                },
+            )
+        ]
+    )
+    controller = _make_controller([prov])
+    approximate = SearchResults(artists=[_make_library_artist("The Kills", "prov_b")])
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda *_args, tolerant=False, **_kwargs: (
+            approximate if tolerant else SearchResults()
+        )
+    )
+
+    result = await controller.search("The Killers", media_types=[MediaType.ARTIST], limit=1)
+
+    assert [artist.name for artist in result.artists] == ["The Killers"]
+
+
 async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> None:
     """An explicit providers selection always searches those providers."""
     prov = _make_search_provider("prov_a")

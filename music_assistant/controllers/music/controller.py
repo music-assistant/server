@@ -913,60 +913,61 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 for sublist in zip_longest(*[x.artists for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
             albums=[
                 item
                 for sublist in zip_longest(*[x.albums for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
             genres=[
                 item
                 for sublist in zip_longest(*[x.genres for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
             tracks=[
                 item
                 for sublist in zip_longest(*[x.tracks for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
             playlists=[
                 item
                 for sublist in zip_longest(*[x.playlists for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
             radio=[
                 item
                 for sublist in zip_longest(*[x.radio for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
             audiobooks=[
                 item
                 for sublist in zip_longest(*[x.audiobooks for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
             podcasts=[
                 item
                 for sublist in zip_longest(*[x.podcasts for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
             sound_effects=[
                 item
                 for sublist in zip_longest(*[x.sound_effects for x in results_per_provider])
                 for item in sublist
                 if item is not None
-            ][:limit],
+            ],
         )
 
         # the search results should already be sorted by relevance
         # but we apply one extra round of sorting and that is to put exact name
-        # matches and library items first
+        # matches and library items first; the limit comes after it, so that an
+        # exact match is never cut off in favour of the first item of another source
         for field in (
             "artists",
             "albums",
@@ -978,7 +979,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "podcasts",
             "sound_effects",
         ):
-            setattr(result, field, sort_search_result(search_query, getattr(result, field)))
+            setattr(result, field, sort_search_result(search_query, getattr(result, field))[:limit])
         # only cache the combined result if all providers contributed,
         # so a failed or timed out provider is retried on a next search
         if all_results_complete:
