@@ -17,6 +17,7 @@ import aiohttp
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import (
     ArtistType,
+    CollectionType,
     EventType,
     ExternalID,
     ImageType,
@@ -996,6 +997,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         hidden_sources = self._hidden_sources()
         items: UniqueList[ItemCls | MediaCollection[ItemCls]] = UniqueList()
         metadata = MediaCollectionMetadata()
+        collection_type = CollectionType(db_rows[0]["collection_type"])
         for db_row in db_rows:
             if db_row["type"] == "total":
                 metadata = self._parse_collection_metadata(db_row, hidden_sources)
@@ -1027,6 +1029,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             provider_mappings=set(),
             items=items,
             metadata=metadata,
+            collection_type=collection_type,
         )
 
     async def get_library_item(self, item_id: int | str) -> ItemCls:
@@ -4285,6 +4288,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             provider_mappings=set(),
             items=items,
             metadata=self._parse_collection_metadata(db_row, hidden_sources),
+            collection_type=CollectionType(db_row["collection_type"]),
         )
 
     def _collection_entry_clause(
@@ -4469,7 +4473,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         singles = f"""
             UNION ALL
 
-            SELECT 'single', NULL, item_id as random_item_id, name, search_name, search_sort_name,
+            SELECT 'single', NULL, NULL, item_id as random_item_id, name, search_name, search_sort_name,
                 timestamp_added, timestamp_modified, last_played, play_count,
                 {single_extra_order_keys}
                 NULL as collection_metadata,
@@ -4504,6 +4508,11 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                             WHERE json_extract(iter_img.value, '$.type') = 'thumb'
                         ) as has_thumb,
                         json_extract(iter_coll.value, '$.provider_instance') as collection_account,
+                        -- entries stored before the type existed are all series
+                        COALESCE(
+                            json_extract(iter_coll.value, '$.collection_type'),
+                            '{CollectionType.SERIES.value}'
+                        ) as collection_type,
                         {path_column} as collection_path,
                         json_extract(iter_coll.value, '$.sequence') as collection_sequence,
                         json_extract(iter_coll.value, '$.search_title') as collection_search_title,
@@ -4546,6 +4555,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             SELECT
                 CASE WHEN is_total THEN 'total' ELSE 'collection' END as type,
                 collection_account as account,
+                MIN(collection_type) as collection_type,
                 MIN(CASE WHEN in_view THEN item_id END) as random_item_id,
                 collection_title as name,
                 COALESCE(

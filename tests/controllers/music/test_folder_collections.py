@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import ImageType, MediaType, ProviderType
+from music_assistant_models.enums import CollectionType, ImageType, MediaType, ProviderType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Audiobook,
@@ -71,7 +71,11 @@ def _folder(
     """Return the folder with the given path, whose titles are separated by " > "."""
     *parents, title = path.split(" > ")
     return MediaItemCollection(
-        title=title, parents=parents, sequence=sequence, provider_instance=account
+        title=title,
+        collection_type=CollectionType.FOLDER,
+        parents=parents,
+        sequence=sequence,
+        provider_instance=account,
     )
 
 
@@ -363,6 +367,11 @@ async def test_audiobook_folders_next_to_a_series(mass: MusicAssistant) -> None:
         "audiobook___Saga": ["Book 1", "Book 2"],
         f"audiobook___{ACCOUNT_A}___Saga": ["Book 1", "Book 2", "Book 3"],
     }
+    for by_id in (collections_by_id, opened):
+        assert {item_id: c.collection_type for item_id, c in by_id.items()} == {
+            "audiobook___Saga": CollectionType.SERIES,
+            f"audiobook___{ACCOUNT_A}___Saga": CollectionType.FOLDER,
+        }
     # combined from the subfolders and the own books, but the same as in the listing
     assert {x: c.metadata for x, c in opened.items()} == {
         x: c.metadata for x, c in collections_by_id.items()
@@ -370,6 +379,21 @@ async def test_audiobook_folders_next_to_a_series(mass: MusicAssistant) -> None:
     folder = opened[f"audiobook___{ACCOUNT_A}___Saga"]
     assert [x.name for x in folder.items] == ["Part 1", "Book 2", "Book 3"]
     assert (folder.metadata.duration, folder.metadata.in_progress) == (70, True)
+
+
+async def test_collection_stored_without_a_type_is_a_series(mass: MusicAssistant) -> None:
+    """An entry an older server stored is shown as the series it is."""
+    await mass.music.audiobooks.add_item_to_library(
+        _item(Audiobook, "Book 1", [MediaItemCollection(title="Saga")])
+    )
+    await mass.music.database.execute(
+        "UPDATE audiobooks SET metadata = json_remove(metadata, '$.collections[0].collection_type')"
+    )
+
+    (listed,) = await mass.music.audiobooks.library_items(collapse_collections=True)
+    assert isinstance(listed, MediaCollection)
+    opened = await mass.music.audiobooks.get_collection(listed.item_id)
+    assert listed.collection_type == opened.collection_type == CollectionType.SERIES
 
 
 async def test_item_in_several_subfolders_counts_once(mass: MusicAssistant) -> None:
