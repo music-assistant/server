@@ -111,6 +111,6 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
   `invalid_grant` means that the code was used before or has expired, or that the redirect URI
   differs from the one the code was issued for.
 - **"The answer of the identity provider could not be verified"**: look for "refused" in the log. A
-  check on `exp` or `iat` that fails means that the clocks differ by more than 30 seconds.
+  check on `exp` or `iat` that fails means that the clocks differ by more than 60 seconds.
 - **The provider signs with HS256**: choose a signing key for the application at the provider.
   Music Assistant only accepts RSA and elliptic curve signatures.
