@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -102,6 +103,15 @@ class RelabelledAuthProvider(FakeAuthProvider):
     def sign_in_label(self) -> str:
         """Return a button label that differs from the provider name."""
         return "Company login"
+
+
+class HomeAssistantTypeAuthProvider(FakeAuthProvider):
+    """Auth provider that clients know as the Home Assistant sign-in."""
+
+    @property
+    def login_provider_type(self) -> str:
+        """Return the type of the Home Assistant sign-in."""
+        return AuthProviderType.HOME_ASSISTANT.value
 
 
 class IdentityAuthProvider(FakeAuthProvider):
@@ -223,6 +233,24 @@ async def test_login_provider_listing_has_the_type_and_the_label(
         "requires_redirect": True,
         "supports_remote_app": False,
     } in await idp.mass.webserver.auth.get_login_providers()
+
+
+async def test_login_provider_listing_has_a_stable_order(idp: IdentityAuthProvider) -> None:
+    """Home Assistant follows the password sign-in, whatever the order the providers loaded in."""
+    for provider_class, instance_id, name in (
+        (FakeAuthProvider, "c", "Zulu"),
+        (FakeAuthProvider, "b", "alpha"),
+        (FakeAuthProvider, "a", "Alpha"),
+        (HomeAssistantTypeAuthProvider, "z", "Zulu Home Assistant"),
+    ):
+        conf = replace(_conf(), instance_id=instance_id, name=name)
+        provider = provider_class(idp.mass, _manifest(), conf)
+        provider.available = True
+        idp.mass._providers[instance_id] = provider
+
+    listed = await idp.mass.webserver.auth.get_login_providers()
+
+    assert [entry["provider_id"] for entry in listed] == ["builtin", "z", "a", "b", "idp", "c"]
 
 
 async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant) -> None:

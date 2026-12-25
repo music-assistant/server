@@ -1030,7 +1030,12 @@ class AuthenticationManager:
         self.logger.info("User account disabled (user_id=%s)", user_id)
 
     async def get_login_providers(self) -> list[dict[str, Any]]:
-        """Get list of available login providers, including the usable auth providers."""
+        """
+        Get list of available login providers, including the usable auth providers.
+
+        The username and password sign-in comes first, then Home Assistant, then the other auth
+        providers by name.
+        """
         providers = []
         for provider_id, provider in list(self.login_providers.items()):
             providers.append(
@@ -1041,7 +1046,15 @@ class AuthenticationManager:
                     "supports_remote_app": await provider.supports_remote_app(),
                 }
             )
-        for auth_provider in self._get_auth_providers():
+        # the mobile apps know only the first two and use the list index as the selected tab
+        for auth_provider in sorted(
+            self._get_auth_providers(),
+            key=lambda provider: (
+                provider.login_provider_type != AuthProviderType.HOME_ASSISTANT.value,
+                provider.sign_in_label.casefold(),
+                provider.instance_id,
+            ),
+        ):
             if not auth_provider.sign_in_available:
                 continue
             method = await auth_provider.get_sign_in_method()
