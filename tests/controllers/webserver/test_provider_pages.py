@@ -7,6 +7,7 @@ import os
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp import WSMsgType
@@ -523,6 +524,19 @@ async def test_demo_page_refuses_other_items(mass: MusicAssistant, body: Any) ->
     async with _post(mass, f"{address}api/items", **kwargs) as response:
         assert response.status == 400
         assert (await response.json())["error"]
+
+
+async def test_demo_page_looks_up_no_builtin_track(mass: MusicAssistant) -> None:
+    """The demo plugin's page refuses a built-in track, whose id is an address, unseen."""
+    address = await _open_demo_page(mass)
+    uri = "builtin://track/https://example.org/track.mp3"
+
+    with patch.object(mass.music, "get_item_by_uri", AsyncMock()) as lookup:
+        async with _post(mass, f"{address}api/items", json={"uris": [uri]}) as response:
+            assert response.status == 400
+            assert (await response.json())["error"]
+
+    lookup.assert_not_awaited()
 
 
 def _assert_page_headers(response: ClientResponse) -> None:

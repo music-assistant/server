@@ -607,8 +607,12 @@ class MyDemoPluginprovider(PluginProvider):
         items = []
         try:
             for uri in uris:
-                # only media items: a URL would make the server look up that address
-                if (await parse_uri(uri))[0] not in PAGE_MEDIA_TYPES:
+                # only media items: a URL would make the server look up that address, and so
+                # would a built-in track, whose id is an address
+                media_type, provider, _ = await parse_uri(uri)
+                if media_type not in PAGE_MEDIA_TYPES or (
+                    provider == "builtin" and media_type == MediaType.TRACK
+                ):
                     return web.json_response({"error": f"Not a media item: {uri}"}, status=400)
                 item = await self.mass.music.get_item_by_uri(uri)
                 items.append({"uri": item.uri, "name": item.name, "media_type": item.media_type})
