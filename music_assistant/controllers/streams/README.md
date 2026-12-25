@@ -898,8 +898,9 @@ too. On a stereo stream the stored setting does nothing. In the order of the pla
   another channel down.
 - Two high-pass sections of 12 dB per octave at that frequency take the bass off the main
   speakers. With the two sections of the low-pass in the fragment they make a Linkwitz-Riley
-  crossover, so a speaker and the LFE add up to the source. The fragment comes first, as it
-  reads the main speakers with their bass.
+  crossover: a speaker and the LFE, played 10 dB louder, together have the level of the source
+  at every frequency (not its waveform, as the crossover turns the phase). The fragment comes
+  first, as it reads the main speakers with their bass.
 - The DSP filters of the player follow, so a filter, a trim or a distance of a speaker works on
   what that speaker plays, the bass it got included.
 
