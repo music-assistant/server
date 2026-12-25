@@ -115,11 +115,17 @@ The sync leader is the **source of truth** for the group's playback state:
 
 ## Protocol Compatibility
 
-Players can only be grouped if they support the same sync protocol. The group goes by what a player can group with once the group plays on it: its `can_group_with`, plus what its audio protocols can group with. A source of its own, such as a TV input, keeps the latter out of its `can_group_with`, and the queue of the group replaces that source.
+Players can only be grouped if they support the same sync protocol. This is enforced through the `can_group_with` mechanism. When a group is created:
 
-1. **Empty group**: Offers every player that can group, including one that follows another player
-2. **Group with members**: Offers its members and every player one of them can group with. `can_group_with` holds what a player can take as a member right now: it leaves out a player that leads a playing group, and a player that follows another one lists nothing, so its sync leader's list stands in for it
-3. **Incompatible players**: Silently skipped during group formation
+1. **First member added**: The first member that lists players to group with becomes the reference
+2. **Subsequent members**: Are added when the reference and the member can group, which is when either of the two lists the other. `can_group_with` holds what a player can take as a member right now: it leaves out a player that leads a playing group, and a player that follows another one lists nothing, so its sync leader's list stands in for it
+3. **Incompatible players**: Silently skipped
+
+A group goes by what a member can group with once the group plays on it: its `can_group_with`, plus what its audio protocols can group with. A source of its own, such as a TV input, keeps the latter out of its `can_group_with`, and the queue of the group replaces that source. The sync leader of a formed group counts with its `can_group_with` alone, as the group hands new members to it: a group that plays the TV input of its leader takes no member that only the audio protocols of the leader can group with.
+
+- **Empty group**: Offers every player that can group, including one that follows another player
+- **Group with members**: Offers its members and every player one of them can group with. It passes over a member that is offline or follows another player, which lists nothing; with no member left, it offers as an empty group
+- **Forming**: Drops the members the sync leader can not group with, unless it lists none
 
 ### Compatible Protocol Examples
 

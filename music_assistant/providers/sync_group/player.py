@@ -350,7 +350,7 @@ class SyncGroupPlayer(PlayerProtocol):
             member_player = self.mass.players.get_player(member_id)
             if not member_player or not _is_online(member_player):
                 continue
-            member_can_group_with = _can_group_with_once_playing(member_player)
+            member_can_group_with = self._can_group_with_in_group(member_player)
             if not member_can_group_with and member_player.synced_to:
                 # slaved: its compatibility list is empty for now, it can tell us nothing
                 continue
@@ -738,7 +738,7 @@ class SyncGroupPlayer(PlayerProtocol):
         members = self._attr_group_members.copy()
         # handle additions
         final_players_to_add: list[str] = []
-        can_group_with = _can_group_with_once_playing(sync_leader) if sync_leader else set()
+        can_group_with = self._can_group_with_in_group(sync_leader) if sync_leader else set()
         # A leader that still reports being slaved has no compatibility list yet (it is
         # empty while synced), so it can't tell us anything about the other joiners.
         # Accept them here and let the form drop the incompatible ones again once the
@@ -1461,6 +1461,18 @@ class SyncGroupPlayer(PlayerProtocol):
             return self.sync_leader or self._find_sync_leader()[0]
         # a member that is taken out of the group meanwhile takes its inputs with it
         return selected if selected.player_id in self._attr_group_members else None
+
+    def _can_group_with_in_group(self, player: Player) -> set[str]:
+        """
+        Return the ids of the players a member can group with in this group.
+
+        :param player: A member of the group, or a player that would lead it.
+        """
+        if player is self.sync_leader:
+            # a formed group hands new members to its leader, which takes only the ones in its
+            # can_group_with, also while it plays a source of its own such as its TV input
+            return player.can_group_with
+        return _can_group_with_once_playing(player)
 
     def _find_sync_leader(
         self,

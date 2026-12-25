@@ -2774,6 +2774,41 @@ async def test_a_sync_group_takes_a_receiver_on_its_tv_input_and_another_speaker
     await _stop(scenario, group_id)
 
 
+async def test_a_sync_group_that_plays_the_tv_input_of_its_receiver_refuses_another_speaker(
+    scenario: Scenario,
+) -> None:
+    """
+    A sync group that plays the TV input of its receiver neither offers nor keeps Kitchen.
+
+    Kitchen could only play along through the AirPlay protocol of the receiver, which its TV
+    input keeps out of what it can group with.
+    """
+    receiver_id, kitchen_id, group_id = await _receiver_on_its_tv(scenario, listed=True)
+    receiver = scenario.protocol("hass_receiver")
+    receiver.supported_features.add(PlayerFeature.SELECT_SOURCE)
+    # the receiver joins at rest, and the group switches it to its TV
+    await scenario.report(receiver, active_source=None, playback_state=PlaybackState.IDLE)
+    await scenario.idle()
+    players = scenario.mass.players
+    await players.cmd_set_members(group_id, player_ids_to_add=[receiver_id])
+    await scenario.idle()
+    await players.select_source(group_id, "tv")
+    await scenario.report(receiver, playback_state=PlaybackState.PLAYING)
+    await scenario.idle()
+    assert _state(scenario, group_id).active_source == "tv"
+    scenario.timeline.clear()
+    scenario.expect_log("can not be grouped with")
+
+    await players.cmd_set_members(group_id, player_ids_to_add=[kitchen_id])
+    await scenario.idle()
+
+    assert kitchen_id not in _state(scenario, group_id).can_group_with
+    assert _sent(scenario) == []
+    await _stop(scenario, group_id)
+    # a stopped group shows the members it keeps
+    assert _state(scenario, group_id).group_members == [receiver_id]
+
+
 async def test_a_playing_sync_group_streams_with_the_dsp_config_of_its_leader(
     scenario: Scenario,
 ) -> None:
