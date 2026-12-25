@@ -199,6 +199,21 @@ class HomeAssistantAuthProvider(AuthProvider):
         :param pending: The sign-in the account was verified for.
         :raises AuthenticationFailed: If no user may sign in with the account.
         """
+        auth = self.mass.webserver.auth
+        if pending.purpose == "link":
+            link_user = await auth.identities.get_linkable_user(pending.link_user_id)
+            linked_user = await auth.get_user_by_provider_link(
+                AuthProviderType.HOME_ASSISTANT, identity.subject, include_disabled=True
+            )
+            if linked_user and linked_user.user_id != link_user.user_id:
+                raise AuthenticationFailed(
+                    "This sign-in is linked to another user",
+                    translation_key="login_identity_linked_elsewhere",
+                )
+            await auth.link_user_to_provider(
+                link_user, AuthProviderType.HOME_ASSISTANT, identity.subject
+            )
+            return link_user
         allow_create = bool(self.mass.webserver.config.get_value(CONF_AUTH_ALLOW_SELF_REGISTRATION))
         try:
             user = await get_or_create_ha_user(

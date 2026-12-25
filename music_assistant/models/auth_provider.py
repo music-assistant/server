@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, final
 
-from music_assistant_models.auth import SignInMethod
+from music_assistant_models.auth import SignInMethod, UserRole
 
 from .provider import Provider
 
@@ -22,8 +23,23 @@ if TYPE_CHECKING:
 DEFAULT_SIGN_IN_ICON = "mdi-login"
 
 
+@dataclass
+class ProvisioningSettings:
+    """What an auth provider allows for an identity that no user is linked to."""
+
+    create_users: bool = False
+    default_role: str = UserRole.USER.value
+    # group at the identity provider to role id, the first group an identity is in wins
+    role_mapping: dict[str, str] = field(default_factory=dict)
+
+
 class AuthProvider(Provider):
-    """Base representation of a provider that offers a way to sign in to Music Assistant."""
+    """
+    Base representation of a provider that offers a way to sign in to Music Assistant.
+
+    The provider verifies who signs in. Which user that is, is decided by the linked
+    identities of the users, unless the provider overrides resolve_user.
+    """
 
     @property
     def sign_in_method_id(self) -> str:
@@ -95,15 +111,22 @@ class AuthProvider(Provider):
         :raises LoginFlowError: If the sign-in cannot be completed.
         """
 
-    @abstractmethod
+    @property
+    def provisioning(self) -> ProvisioningSettings:
+        """Return what the provider allows for an identity that no user is linked to."""
+        return ProvisioningSettings()
+
     async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:
         """
-        Return the user a verified identity signs in.
+        Return the user a verified identity signs in, or is linked to for a sign-in to link.
 
         :param identity: The identity that complete_authorization returned.
         :param pending: The sign-in the identity was verified for.
         :raises AuthenticationFailed: If no user may sign in with the identity.
         """
+        return await self.mass.webserver.auth.identities.resolve_federated_user(
+            identity, pending, self.provisioning
+        )
 
     @final
     async def get_sign_in_method(self) -> SignInMethod:
