@@ -10,7 +10,11 @@ import pytest
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.helpers.ffmpeg import get_ffmpeg_args, get_ffmpeg_stereo_source_filter
+from music_assistant.helpers.ffmpeg import (
+    get_ffmpeg_args,
+    get_ffmpeg_stereo_source_filter,
+    get_stereo_source_lead_in,
+)
 from tests.controllers.streams.multi_channel_rig import (
     LEVEL,
     RATE,
@@ -72,6 +76,7 @@ def _place(
     output_channels: int,
     sample_rate: int = RATE,
     bit_depth: int = 32,
+    lead_in: int = 0,
 ) -> np.ndarray[Any, Any]:
     """
     Run audio through FFmpeg with the arguments a read of an item builds, and return the result.
@@ -81,13 +86,18 @@ def _place(
     :param output_channels: Channel count of the stream.
     :param sample_rate: Sample rate of the source and of the stream.
     :param bit_depth: 32 for a float source and stream, 16 or 24 for integer ones.
+    :param lead_in: The number of frames the source starts ahead of the read, which the read
+        cuts from the placed audio.
     """
     input_channels = frames.shape[1]
     placement = get_ffmpeg_stereo_source_filter(stereo_sources, input_channels, output_channels)
+    filters: list[Any] = [placement] if placement else []
+    if lead_in:
+        filters.append(f"atrim=start_sample={lead_in}")
     args = get_ffmpeg_args(
         _pcm_format(input_channels, sample_rate, bit_depth),
         _pcm_format(output_channels, sample_rate, bit_depth),
-        [placement] if placement else [],
+        filters,
         channel_conform=placement is None,
     )
     placed = subprocess.run(  # noqa: S603
@@ -458,3 +468,67 @@ def test_front_speakers_only_adds_nothing(stereo_sources: str) -> None:
     """The default, and a value the server does not know, leave the widening onto the front pair."""
     assert get_ffmpeg_stereo_source_filter(stereo_sources, 2, 6) is None
     assert get_ffmpeg_stereo_source_filter(stereo_sources, 1, 8) is None
+
+
+def _music(sample_rate: int, seconds: int = 3) -> np.ndarray[Any, Any]:
+    """Return stereo audio of bass that plays on and of noise the sides share in part."""
+    time = np.arange(seconds * sample_rate) / sample_rate
+    noise = np.random.default_rng(7).uniform(-0.1, 0.1, (3, len(time)))
+    return np.stack(
+        [
+            0.3 * np.sin(2 * np.pi * 110 * time + side) + noise[0] + noise[1 + side]
+            for side in (0, 1)
+        ],
+        axis=1,
+    )
+
+
+@pytest.mark.parametrize("frames_ahead", [0, 1, 4095, 4096, 4097, 6143, 6144, 480000, 1234567])
+def test_the_lead_in_starts_on_a_window_of_the_upmix(frames_ahead: int) -> None:
+    """A read starts a window of the upmix ahead, where a window from the first frame starts."""
+    lead_in = get_stereo_source_lead_in(frames_ahead)
+
+    if frames_ahead < 6144:
+        # all there is, which starts on the first frame
+        assert lead_in == frames_ahead
+    else:
+        assert 4096 <= lead_in < 6144
+        assert (frames_ahead - lead_in) % 2048 == 0
+
+
+@pytest.mark.parametrize("sample_rate", [44100, 48000, 96000, 192000])
+@pytest.mark.parametrize("position", [1234, 6789, 100000])
+@pytest.mark.parametrize("stereo_sources", PLACEMENTS)
+def test_a_placement_that_starts_on_its_lead_in_goes_on_as_one_that_never_stopped(
+    stereo_sources: str, position: int, sample_rate: int
+) -> None:
+    """A read inside a source places it as the read from its start does, to within -80 dBFS."""
+    source = _music(sample_rate)
+    whole = _place(stereo_sources, source, 6, sample_rate)
+    lead_in = get_stereo_source_lead_in(position)
+
+    placed = _place(stereo_sources, source[position - lead_in :], 6, sample_rate, lead_in=lead_in)
+
+    assert len(placed) == len(source) - position
+    np.testing.assert_allclose(placed, whole[position:], atol=1e-4)
+    # which a placement that starts at the read does not: it clicks
+    cold = _place(stereo_sources, source[position:], 6, sample_rate)
+    assert np.abs(cold - whole[position:]).max() > 0.05
+
+
+@pytest.mark.parametrize("frames", [0, 1, 319, 2047, 2049])
+@pytest.mark.parametrize("output_channels", [6, 8])
+@pytest.mark.parametrize("stereo_sources", PLACEMENTS)
+def test_a_short_or_an_empty_source_keeps_its_length(
+    stereo_sources: str, output_channels: int, frames: int
+) -> None:
+    """A source shorter than a window of the upmix, or without audio, comes out as long as it is."""
+    source = _music(RATE, 1)[:frames]
+
+    placed = _place(stereo_sources, source, output_channels)
+
+    assert len(placed) == frames
+    if frames:
+        # its first and its last frame are there
+        assert placed[0, :2].any()
+        assert placed[-1, :2].any()

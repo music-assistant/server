@@ -821,15 +821,19 @@ makes a new one. A buffer of more than two channels has the byte bound of a DSD 
 the output channels) of the protocol whose layout the stream gets, found the same way, says how a
 mono or stereo item plays in a 5.1 or 7.1 stream. Off (front speakers only), the default, is the
 widening above and nothing else. The two other choices (`get_ffmpeg_stereo_source_filter()`)
-play the item as loud as Off does, with the same bass:
+play the item about as loud as Off does, with similar bass:
 
 - The item is split at 250 Hz (`_PLACEMENT_SPLIT_HZ`) by a Linkwitz-Riley pair of 24 dB per
   octave, whose two parts add up to the level of the source. The part below the split stays on
   the front pair at its own level. Copies of bass on more speakers add up in the room and on
   the LFE of bass management (below), so without the split the bass would change with the
-  choice and the layout. With it the LFE holds the same bass for every choice: within 0.1 dB
-  for a tone at the default crossover of 80 Hz, 0.5 dB at 120 Hz and 2.8 dB at 200 Hz, the
-  highest crossover, which lies close to the split.
+  choice and the layout. With it the LFE holds similar bass for every choice. Two examples,
+  measured where the difference is largest (the upmix in 7.1, a tone at the crossover
+  frequency), not bounds: with a tone on the left and one 7 Hz above it on the right the LFE
+  lies 0.1 dB above that of Off at the default crossover of 80 Hz, 0.5 dB at 120 Hz and
+  2.8 dB at 200 Hz, the highest crossover, which lies close to the split. With one tone a
+  quarter of a cycle apart on the two sides that is 0.1, 0.6 and 3.2 dB. The levels match the
+  power of the speakers together, not every signal or every seat.
 - All channel stereo plays the part above the split of each side on every speaker of that side,
   each at 1/√N of its level for the N speakers of a side (two in 5.1, three in 7.1), so
   together they carry the power of the one front speaker. Centre and LFE stay silent.
@@ -837,15 +841,17 @@ play the item as loud as Off does, with the same bass:
   share goes to the centre and what they do not to the surround speakers. It runs with the LFE
   channel silent, as a receiver that manages its own bass would otherwise play the bass twice,
   and with its look-ahead of 2048 samples (half its window, at every sample rate) padded at the
-  end and trimmed off the start, so every sample keeps its position, next to the part below
-  the split too, and the item keeps its length. The filter loses 1 to 3 dB over the speakers
+  end and trimmed off the start, so the upmix adds no delay, next to the part below the split
+  too, and the item keeps its number of frames. The filter loses 1 to 3 dB over the speakers
   together, with the content and the layout, so its part gets 2 dB back (`_UPMIX_MAKE_UP_DB`):
-  the upmix plays within 1 dB of the source (measured on mono, one-sided and noise sources
-  with nothing to three quarters shared by both sides).
+  the upmix plays within 1 dB of the source on mono, one-sided and noise sources with nothing
+  to three quarters shared by both sides. Those are the sources measured, not a bound for
+  every recording.
 - The fragment works in float from its start, whatever the format of the stream: its parts
   are added up again, which integer samples would round and clip on the way.
 
-Accepted: the split turns the phase of the source, as every crossover does, and that raises the
+Accepted: the split turns the phase of the source, as every crossover does: a pulse of bass
+peaks about 1.9 ms later than in the source. That raises the
 peaks of a master that is clipped or limited to full scale. Measured on a master clipped 6 dB
 into full scale: +2.2 dBFS for all channel stereo and +2.9 dBFS for the upmix, about 1 dB of
 it from the make-up, on up to 0.3 % of the samples. The high-pass of bass management alone
@@ -853,8 +859,11 @@ takes the same master to +3.2 dBFS. Volume normalization turns such a master dow
 placement. Without it those peaks clip where the stream becomes integers: at the output of the
 read for a stream of integer PCM, at the output to the player for a float one.
 
-A mono source is duplicated to stereo first. A source of more than two channels is never placed
-this way, also where its buffer holds it folded to stereo. The placement is a fragment
+A mono source is duplicated to stereo first. A source of more than two channels that plays
+in a stream with a layout is never placed this way, also where its buffer holds it folded to
+stereo. (A Sendspin group whose members do not share one layout plays a continuous stream in
+stereo, and its members with a layout place that stream, whatever was recorded: see the
+limits in the Sendspin README.) The placement is a fragment
 (`ComplexFilter`) of the read of an item from its buffer (`get_queue_item_stream()`),
 after the volume normalization of the item and in place of FFmpeg's own widening, which would
 run ahead of every other filter. Only there is the channel count of the item known, so a queue
@@ -862,10 +871,44 @@ that mixes stereo and 5.1 items keeps one format and a crossfade mixes two strea
 layout. The analysis of a queue item reads its buffer and never sees the placement. A live source
 follows the setting where it is widened (`_iter_audio_source_pcm()`), on the player of its
 session, and its analysis gets the audio after the placement. An announcement and the audio
-overlay stay on the front pair. Accepted: the upmix works in windows, so a read that starts
-elsewhere in an item (a seek, a restart, where a smart fade hands over to the rest of the item)
-can place the sound a little differently from there on than one continuous read; no sample is
-lost or moved.
+overlay stay on the front pair.
+
+The placement has a memory: the filters of the split ring on for some milliseconds, and the
+upmix works in windows of 4096 frames. A read that starts where music plays on would click
+(a step of -11 dBFS on bass at -10 dBFS), so it starts the placement on the audio that came
+before (`FilterLeadIn`) and cuts what the placement makes of that. The lead-in is
+`get_stereo_source_lead_in()` frames long: a window of the upmix, counted back to a frame
+where a window of a placement that ran from the first frame starts, as the upmix only repeats
+its output on the same windows. The split has settled within 20 ms, which a window covers up
+to 192 kHz.
+
+- A read that starts inside an item (a seek, a stream that takes an item over, the rest of an
+  item whose start a crossfade played) starts on the audio ahead of its position in the
+  buffer of the item (`AudioBuffer.get_raw_stream()`), with silence for audio the buffer no
+  longer holds.
+- In a continuous stream the read of an item that plays right after another one, without a
+  crossfade, starts on the end of the read before it, which the stream keeps in the one
+  `FilterLeadIn` it gives its reads (`get_queue_flow_stream()`). A track that was read ahead
+  for a fade that does not play (the next track of an album) started on nothing, so it is
+  read again from its buffer. The end goes through the filters of the read it starts, its volume
+  normalization included: the tracks of an album, which share one gain, join as one file, and
+  two items at different gains join with the step their gains make, as they do without the
+  placement.
+- Starting on nothing is right for the first item of a stream, an item that fades in (over
+  the item before it, or after a resume), an item behind one that was not placed or that has
+  another PCM format, and a read at another playback speed, which leaves no frame count to
+  cut by.
+- The item streams of a player that plays its items gapless itself each start on nothing, as
+  every filter of the player's output plan does there: only the player knows whether it plays
+  the stream behind the item before it or after a skip, and audio the listener did not hear is
+  no start for it.
+
+A read that starts on its lead-in lies within -100 dBFS of the same audio placed in one go
+(measured at 44.1 and 48 kHz, -88 dBFS at 192 kHz). Accepted: the upmix looks half a window
+ahead, so it places the last window of an item that ends without the item after it. In a
+continuous stream that window (85 ms at 48 kHz) lies -45 dBFS from the two items placed in one
+go on bass with overtones at -10 dBFS, and -30 dBFS on noise at -20 dBFS, without the click of
+a placement that starts on nothing.
 
 **Output.** FLAC, WAV and raw PCM carry the layout, in the order FL FR FC LFE BL BR, in 7.1
 followed by SL SR. A WAV stream of more than two channels gets the extensible header with the

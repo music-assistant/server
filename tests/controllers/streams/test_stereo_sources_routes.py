@@ -16,7 +16,8 @@ from music_assistant_models.enums import (
     PlayerFeature,
     VolumeNormalizationMode,
 )
-from music_assistant_models.media_items import AudioFormat, AudioSource
+from music_assistant_models.media_items import Album, AudioFormat, AudioSource, ItemMapping
+from music_assistant_models.queue_item import QueueItemOrigin
 
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
@@ -30,6 +31,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.controllers.players import config_changes
+from music_assistant.controllers.streams import audio as audio_module
 from music_assistant.helpers import ffmpeg as ffmpeg_helper
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from tests.controllers.streams.multi_channel_rig import (
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from music_assistant_models.player import PlayerMedia
+    from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
     from music_assistant.helpers.dsp import ComplexFilter
@@ -73,6 +76,11 @@ SIDES = {6: ("L", "R", "", "", "L", "R"), 8: ("L", "R", "", "", "L", "R", "L", "
 CENTRE, LFE = 2, 3
 # where the placement splits a file: below it a file stays on the front pair
 SPLIT = 250
+# how far a file that plays on in another read may lie from the file placed in one go: -80 dBFS
+JOINED = 1e-4
+# the upmix looks half a window ahead, so it places the last window of a file that ends
+# without the file that follows: how far that window may lie from the files placed in one go
+UPMIX_WINDOW, UPMIX_FILE_END = 4096, 0.01
 
 
 @pytest.fixture
@@ -168,6 +176,24 @@ def _on_every_speaker(channels: int, left: int, right: int) -> list[dict[int, fl
 def _sine(tone: int, seconds: float) -> np.ndarray:
     """Return a tone at the level of the rig."""
     return LEVEL * np.sin(2 * np.pi * tone * np.arange(int(seconds * RATE)) / RATE)
+
+
+def _bass(seconds: float) -> np.ndarray:
+    """Return stereo music whose bass plays on at full level wherever it is cut."""
+    time = np.arange(int(seconds * RATE)) / RATE
+    return np.stack(
+        [
+            np.sum(
+                [
+                    level * np.sin(2 * np.pi * tone * time + side * phase)
+                    for tone, level, phase in ((110, 0.3, 0.7), (220, 0.06, 0.3), (330, 0.03, 1.1))
+                ],
+                axis=0,
+            )
+            for side in (0, 1)
+        ],
+        axis=1,
+    )
 
 
 def _write_flac(path: Path, frames: np.ndarray, bit_depth: int = 24) -> AudioFormat:
@@ -574,3 +600,290 @@ async def test_a_live_source_follows_the_setting_of_the_player_it_plays_on(
         played_in(2, 6) if stereo_sources == "front_speakers" else _on_every_speaker(6, LEFT, RIGHT)
     )
     assert_tones(pcm, pcm_format, expected)
+
+
+def _crossfade(mass: MusicAssistant, seconds: int) -> None:
+    """Let the queues crossfade over a number of seconds."""
+    mass.config.set_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, seconds)
+    mass.config.set_raw_core_config_value(
+        CONF_PLAYER_QUEUES, CONF_CROSSFADE_MODE, CrossfadeMode.STANDARD_CROSSFADE
+    )
+
+
+async def _load_cut(
+    mass: MusicAssistant,
+    player: PlayerProtocol,
+    tmp_path: Path,
+    whole: np.ndarray,
+    cuts: list[int],
+) -> list[QueueItem]:
+    """
+    Put audio on the queue of a player as files that follow each other.
+
+    :param mass: The booted server.
+    :param player: The player the files play on.
+    :param tmp_path: Where the files are written.
+    :param whole: The audio.
+    :param cuts: The frames where a file ends and the next one starts.
+    """
+    files = []
+    for index, (start, end) in enumerate(zip([0, *cuts], [*cuts, len(whole)], strict=True)):
+        path = tmp_path / f"{index}.flac"
+        files.append((path, _write_flac(path, whole[start:end]), (end - start) / RATE))
+    return await load_files(mass, player, files)
+
+
+def _assert_joined(stereo_sources: str, frames: np.ndarray, want: np.ndarray, join: int) -> None:
+    """
+    Assert that files played back to back are the files placed in one go.
+
+    :param stereo_sources: The stereo sources choice.
+    :param frames: The stream.
+    :param want: The files placed in one go.
+    :param join: The frame where the second file starts.
+    """
+    assert len(frames) == len(want)
+    file_end = slice(join - UPMIX_WINDOW, join)
+    np.testing.assert_allclose(frames[: file_end.start], want[: file_end.start], atol=JOINED)
+    np.testing.assert_allclose(
+        frames[file_end],
+        want[file_end],
+        atol=UPMIX_FILE_END if stereo_sources == "upmix" else JOINED,
+    )
+    np.testing.assert_allclose(frames[join:], want[join:], atol=JOINED)
+
+
+@pytest.mark.parametrize("stereo_sources", ["front_speakers", "all_speakers", "upmix"])
+async def test_two_files_back_to_back_play_as_one_in_the_continuous_stream(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    stereo_sources: str,
+) -> None:
+    """The second file starts on the end of the first: no click where music plays on."""
+    _play_in(mass, 6, stereo_sources)
+    whole = _bass(6)
+    items = await _load_cut(mass, wide_player, tmp_path, whole, [3 * RATE])
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    _assert_joined(
+        stereo_sources, _frames(pcm, pcm_format), _place(stereo_sources, whole, 6), 3 * RATE
+    )
+    if stereo_sources == "front_speakers":
+        # nothing is placed, so no read starts ahead of its file
+        assert _buffer_reads(built_args) == [ffmpeg_helper._get_channel_conform_filter(2, 6)] * 2
+
+
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_the_tracks_of_an_album_play_as_one_in_a_queue_that_crossfades(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    stereo_sources: str,
+) -> None:
+    """A track that follows its album without a fade starts on the end of the track before."""
+    _play_in(mass, 6, stereo_sources)
+    _crossfade(mass, 3)
+    whole = _bass(16)
+    items = await _load_cut(mass, wide_player, tmp_path, whole, [8 * RATE])
+    album = Album(item_id="1", provider="library", name="Album", provider_mappings=set())
+    for item in items:
+        item.origin = QueueItemOrigin(container=ItemMapping.from_item(album))
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    _assert_joined(
+        stereo_sources, _frames(pcm, pcm_format), _place(stereo_sources, whole, 6), 8 * RATE
+    )
+    # each file is still decoded once
+    opened = [args[args.index("-i") + 1] for args in built_args]
+    assert sorted(path for path in opened if path != "-") == [
+        str(tmp_path / "0.flac"),
+        str(tmp_path / "1.flac"),
+    ]
+
+
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_a_short_and_an_empty_file_sit_between_two_files_unheard(
+    mass: MusicAssistant, wide_player: PlayerProtocol, tmp_path: Path, stereo_sources: str
+) -> None:
+    """A file shorter than a lead-in, and one without audio, pass the end before them on."""
+    _play_in(mass, 6, stereo_sources)
+    whole = _bass(6)
+    cuts = [3 * RATE, 3 * RATE + 1000, 3 * RATE + 1000]
+    items = await _load_cut(mass, wide_player, tmp_path, whole, cuts)
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    frames, want = _frames(pcm, pcm_format), _place(stereo_sources, whole, 6)
+    assert len(frames) == len(want)
+    # the upmix places the end of each file without the file that follows
+    settled = cuts[1] if stereo_sources == "upmix" else 0
+    np.testing.assert_allclose(frames[settled:], want[settled:], atol=JOINED)
+    np.testing.assert_allclose(frames[:settled], want[:settled], atol=UPMIX_FILE_END)
+
+
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_the_item_stream_after_a_crossfade_goes_on_as_its_file(
+    mass: MusicAssistant, wide_player: PlayerProtocol, tmp_path: Path, stereo_sources: str
+) -> None:
+    """The stream of an item whose start the fade before it played starts on that start."""
+    _play_in(mass, 6, stereo_sources)
+    _crossfade(mass, 3)
+    second = _bass(8)
+    files: list[tuple[Path, AudioFormat, float]] = [
+        (tmp_path / "first.flac", _write_flac(tmp_path / "first.flac", _bass(8)), 8),
+        (tmp_path / "second.flac", _write_flac(tmp_path / "second.flac", second), 8),
+    ]
+    items = await load_files(mass, wide_player, files)
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+    await fetch_stream(mass, "single", items[0], wide_player, 6)
+
+    pcm, pcm_format = await fetch_stream(mass, "single", items[1], wide_player, 6)
+
+    frames, want = _frames(pcm, pcm_format), _place(stereo_sources, second, 6)
+    # the stream starts in the audio the fade read, and reads on from 3 seconds into the file
+    assert 5 * RATE < len(frames) < 6 * RATE
+    np.testing.assert_allclose(frames, want[-len(frames) :], atol=JOINED)
+
+
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_a_seek_starts_on_the_audio_ahead_of_it(
+    mass: MusicAssistant, wide_player: PlayerProtocol, tmp_path: Path, stereo_sources: str
+) -> None:
+    """An item stream that starts inside its file plays the file as placed from its start."""
+    _play_in(mass, 6, stereo_sources)
+    whole = _bass(5)
+    (item,) = await _load_cut(mass, wide_player, tmp_path, whole, [])
+    assert item.streamdetails is not None
+    item.streamdetails.seek_position = 2
+
+    pcm, pcm_format = await fetch_stream(mass, "single", item, wide_player, 6)
+
+    frames = _frames(pcm, pcm_format)
+    assert len(frames) == 3 * RATE
+    np.testing.assert_allclose(frames, _place(stereo_sources, whole, 6)[2 * RATE :], atol=JOINED)
+
+
+@pytest.mark.parametrize("starts", ["fades in", "at another speed"])
+async def test_a_read_that_fades_in_or_plays_at_another_speed_starts_on_nothing(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    starts: str,
+) -> None:
+    """A fade-in starts on silence, and another speed leaves no frame count to cut by."""
+    _play_in(mass, 6, "all_speakers")
+    (item,) = await _load_cut(mass, wide_player, tmp_path, _bass(5), [])
+    assert item.streamdetails is not None
+    item.streamdetails.seek_position = 2
+    if starts == "fades in":
+        item.streamdetails.fade_in = True
+    else:
+        item.extra_attributes["playback_speed"] = 1.25
+
+    await fetch_stream(mass, "single", item, wide_player, 6)
+
+    (graph,) = _buffer_reads(built_args)
+    assert "asplit" in graph
+    assert "atrim" not in graph
+
+
+async def test_a_file_after_a_file_in_5_1_starts_on_nothing(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+) -> None:
+    """The end of a stereo file is no start for the stereo file after the next one."""
+    _play_in(mass, 6, "all_speakers")
+    files: list[tuple[Path, AudioFormat, float]] = [
+        (tmp_path / "0.flac", _write_flac(tmp_path / "0.flac", _bass(2)), 2),
+        (tmp_path / "wide.flac", write_tones(tmp_path / "wide.flac", 6, 2), 2),
+        (tmp_path / "2.flac", _write_flac(tmp_path / "2.flac", _bass(2)), 2),
+    ]
+    items = await load_files(mass, wide_player, files)
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    assert len(_frames(pcm, pcm_format)) == 6 * RATE
+    placed = [graph for graph in _buffer_reads(built_args) if "asplit" in graph]
+    assert len(placed) == 2
+    assert not any("atrim" in graph for graph in placed)
+
+
+@pytest.mark.parametrize("read_ahead", [True, False])
+async def test_a_file_that_fades_in_over_the_one_before_starts_on_nothing(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    read_ahead: bool,
+) -> None:
+    """A crossfade plays the start of a file over the end of the one before, not after it."""
+    _play_in(mass, 6, "all_speakers")
+    _crossfade(mass, 3)
+    items = await _load_cut(mass, wide_player, tmp_path, _bass(16), [8 * RATE])
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+    if not read_ahead:
+        # as for a file whose start the stream could not read while the one before played
+        monkeypatch.setattr(
+            audio_module._IncomingFadePrefetcher, "ensure_started", lambda *_args: None
+        )
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    assert len(_frames(pcm, pcm_format)) == 13 * RATE
+    placed = [graph for graph in _buffer_reads(built_args) if "asplit" in graph]
+    assert len(placed) == 2
+    assert not any("atrim" in graph for graph in placed)
+
+
+async def test_the_track_after_one_that_faded_in_starts_on_its_end(
+    mass: MusicAssistant, wide_player: PlayerProtocol, tmp_path: Path
+) -> None:
+    """A track that was read ahead for its fade leaves its end for the next track of its album."""
+    _play_in(mass, 6, "all_speakers")
+    _crossfade(mass, 3)
+    album_tracks = _bass(16)
+    whole = np.concatenate([_bass(8), album_tracks])
+    items = await _load_cut(mass, wide_player, tmp_path, whole, [8 * RATE, 16 * RATE])
+    album = Album(item_id="1", provider="library", name="Album", provider_mappings=set())
+    for item in items[1:]:
+        item.origin = QueueItemOrigin(container=ItemMapping.from_item(album))
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    frames = _frames(pcm, pcm_format)
+    assert len(frames) == 21 * RATE
+    # from where the fade into the album is over, through the join of its two tracks
+    np.testing.assert_allclose(
+        frames[-12 * RATE :], _place("all_speakers", album_tracks, 6)[-12 * RATE :], atol=JOINED
+    )

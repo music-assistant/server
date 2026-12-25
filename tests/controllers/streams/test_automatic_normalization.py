@@ -209,8 +209,9 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
             exact_seek: bool = False,
             gain_stage: GainStage | None = None,
             channel_conform: bool = True,
+            lead_in: object = None,
         ) -> AsyncGenerator[bytes]:
-            del output_format, seek_position_ms, exact_seek, channel_conform
+            del output_format, seek_position_ms, exact_seek, channel_conform, lead_in
             test_harness.filter_params = filter_params or []
             test_harness.gain_stage = gain_stage
             if test_harness.while_streaming is not None:

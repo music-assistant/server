@@ -110,6 +110,7 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
     AudioNotWanted,
     BufferUser,
+    FilterLeadIn,
     read_position_ms,
 )
 from music_assistant.controllers.streams.audio_processing import (
@@ -210,6 +211,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
+    get_stereo_source_lead_in,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
 )
@@ -744,6 +746,8 @@ class _IncomingFadePrefetcher:
         self._target = 0
         self._failed = False
         self._collected_at_handover = 0
+        self._lead_in: FilterLeadIn | None = None
+        self._lead_in_at_handover: FilterLeadIn | None = None
         self._task: asyncio.Task[None] | None = None
         self._pending_read: asyncio.Task[bytes] | None = None
 
@@ -807,6 +811,8 @@ class _IncomingFadePrefetcher:
         self._seek_position = seek_position
         self._chunks = deque()
         self._read_ahead = ReadAhead(self._audio, streamdetails, from_item_start=not seek_position)
+        # one of its own: the item before still plays, so this read starts on nothing
+        self._lead_in = FilterLeadIn(get_stereo_source_lead_in)
         self._stream = self._audio.get_queue_item_stream(
             next_item,
             pcm_format=self._pcm_format,
@@ -816,6 +822,7 @@ class _IncomingFadePrefetcher:
             session_id=self._session_id,
             prepared_buffer=audio_buffer,
             read_ahead=self._read_ahead,
+            lead_in=self._lead_in,
         )
         self._task = asyncio.create_task(self._collect(self._stream, self._chunks))
         self._audio.logger.debug(
@@ -857,6 +864,7 @@ class _IncomingFadePrefetcher:
         assert stream is not None
         assert read_ahead is not None
         self._collected_at_handover = sum(len(chunk) for chunk in chunks)
+        self._lead_in_at_handover = self._lead_in
         self._reset()
         return self._replay(chunks, stream, read_ahead, pending_read)
 
@@ -864,6 +872,12 @@ class _IncomingFadePrefetcher:
     def collected_at_handover(self) -> int:
         """Return how many bytes the last handover already had in hand."""
         return self._collected_at_handover
+
+    @property
+    def lead_in_at_handover(self) -> FilterLeadIn:
+        """Return the lead-in that takes the end of the stream handed over last."""
+        assert self._lead_in_at_handover is not None
+        return self._lead_in_at_handover
 
     async def close(self) -> None:
         """Abandon a pending prefetch and release the incoming track's stream."""
@@ -882,6 +896,7 @@ class _IncomingFadePrefetcher:
         self._pending_read = None
         self._stream = None
         self._read_ahead = None
+        self._lead_in = None
         self._queue_item_id = None
         self._streamdetails = None
         self._seek_position = 0
@@ -2240,6 +2255,7 @@ class StreamsAudio:
         seek_position_ms: int | None = None,
         read_ahead: ReadAhead | None = None,
         continues_play_from_start: bool = False,
+        lead_in: FilterLeadIn | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -2267,6 +2283,8 @@ class StreamsAudio:
             reports to the provider until the reader starts that playback.
         :param continues_play_from_start: Whether the stream continues a play of the item from
             its start, whose audio up to the seek position its consumer had from elsewhere.
+        :param lead_in: For a stream that plays its items back to back: holds the end of the
+            item that played right before this one, and takes the end of this one.
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -2427,6 +2445,7 @@ class StreamsAudio:
             # if no processing needed, this yields directly from the buffer
             read_filters: list[str | ComplexFilter] = [*filter_params]
             channel_conform = True
+            placement_lead_in: FilterLeadIn | None = None
             if pcm_format.channels > 2 and (
                 stereo_source_filter := self._stereo_source_filter(
                     self.mass.player_queues.player_id_for(queue_item.queue_id),
@@ -2440,6 +2459,16 @@ class StreamsAudio:
                 # the front pair, which FFmpeg would run ahead of every filter
                 read_filters.append(stereo_source_filter)
                 channel_conform = False
+                if not streamdetails.fade_in and playback_speed == 1.0:
+                    # the placement has a memory, so it starts on the audio that came
+                    # before. A fade-in starts on silence, and another speed changes the
+                    # number of frames
+                    placement_lead_in = (
+                        lead_in if lead_in is not None else FilterLeadIn(get_stereo_source_lead_in)
+                    )
+            if lead_in is not None and placement_lead_in is None:
+                # this read leaves no end for the next one to start on
+                lead_in.clear()
             media_stream_gen = audio_buffer.get_stream(
                 output_format=pcm_format,
                 seek_position_ms=seek_position_ms,
@@ -2447,6 +2476,7 @@ class StreamsAudio:
                 exact_seek=exact_seek,
                 gain_stage=gain_stage,
                 channel_conform=channel_conform,
+                lead_in=placement_lead_in,
             )
 
             first_chunk_received = False
@@ -3219,6 +3249,8 @@ class StreamsAudio:
 
         queue_exhausted = False
         incoming_prefetcher = _IncomingFadePrefetcher(self, pcm_format, flow_session_id)
+        # the end of the item that plays, for the item that plays right after it
+        lead_in = FilterLeadIn(get_stereo_source_lead_in)
         # this stream's claim on the track it selected, which no other stream can take away
         flow_claim = ItemClaim(f"flow stream of {queue.display_name}", flow_session_id)
         try:
@@ -3447,6 +3479,13 @@ class StreamsAudio:
                 source_buffer: AudioBuffer | None = None
                 holding_back = item_crossfade_mode != CrossfadeMode.DISABLED
 
+                if last_fadeout_part:
+                    # the item fades in over the one before: it does not start on its end
+                    lead_in.clear()
+                elif lead_in.holds_end:
+                    # the item starts on the end of the one before, which a read that was
+                    # started ahead of it did not have
+                    await incoming_prefetcher.close()
                 item_stream = await incoming_prefetcher.take(queue_track, int(raw_seek_position))
                 prefetched_size = incoming_prefetcher.collected_at_handover if item_stream else 0
                 if item_stream is None:
@@ -3458,7 +3497,10 @@ class StreamsAudio:
                         raise_on_error=False,
                         session_id=flow_session_id,
                         prepared_buffer=incoming_audio_buffer,
+                        lead_in=lead_in,
                     )
+                else:
+                    lead_in = incoming_prefetcher.lead_in_at_handover
 
                 # closing here releases the decoders on an early exit,
                 # instead of leaving them to the garbage collector

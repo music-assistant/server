@@ -79,6 +79,9 @@ _UPMIX_MAKE_UP_DB: Final[float] = 2.0
 # every sample rate. Padding the end and trimming that much off the start lines the upmix up
 # with its source to the sample and keeps its length.
 _UPMIX_DELAY_SAMPLES: Final[int] = 2048
+# The least a placement starts ahead of a read that goes on inside audio that plays: a
+# window of the surround filter. The split has settled by then at every sample rate.
+_PLACEMENT_LEAD_IN_FRAMES: Final[int] = 2 * _UPMIX_DELAY_SAMPLES
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
 # so every input we open has to bring its own copy.
@@ -747,10 +750,12 @@ def get_ffmpeg_stereo_source_filter(
     The fragment puts out the full layout, so it takes the place of the widening onto the
     front pair: pass ``channel_conform=False`` with it. The placed audio is about as loud as
     the source on the front pair alone and keeps the bass of the source on the front pair. It
-    keeps its length and every sample its position, and it is float, whatever the format of
-    the source. None means the source plays on the front pair as it does without the
-    fragment: for front speakers only, for a source of more than two channels and for a
-    stream that is not 5.1 or 7.1.
+    adds no delay and keeps the number of frames, and it is float, whatever the format of
+    the source. The fragment has a memory: where it starts inside audio that plays on, start
+    it ``get_stereo_source_lead_in()`` frames earlier and cut what it makes of those. None
+    means the source plays on the front pair as it does without the fragment: for front
+    speakers only, for a source of more than two channels and for a stream that is not 5.1
+    or 7.1.
 
     :param stereo_sources: How stereo sources play (the stereo sources setting).
     :param input_channels: Channel count of the source.
@@ -792,6 +797,21 @@ def get_ffmpeg_stereo_source_filter(
             )
         )
     )
+
+
+def get_stereo_source_lead_in(frames_ahead: int) -> int:
+    """
+    Return how many frames ahead of a read the placement of a stereo source starts.
+
+    A placement that starts that much earlier places the read as one that never stopped,
+    once what it made of those frames is cut.
+
+    :param frames_ahead: How many frames lie ahead of the read: in its source, or that the
+        placement of the read it follows was given.
+    """
+    # from a frame where a window of the surround filter starts, counted from the first
+    # frame: the filter only repeats its output on the same windows
+    return min(frames_ahead, frames_ahead % _UPMIX_DELAY_SAMPLES + _PLACEMENT_LEAD_IN_FRAMES)
 
 
 def get_ffmpeg_args(  # noqa: PLR0915
