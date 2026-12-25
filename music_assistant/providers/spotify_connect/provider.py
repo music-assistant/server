@@ -1593,7 +1593,7 @@ class SpotifyConnectProvider(PluginProvider):
         )
 
     async def _resync_player(self, daemon: _PlayerDaemon, delay_s: float) -> None:
-        """Drop the audio the player has queued, so it plays on from Spotify's position."""
+        """Have the player follow Spotify to the position it jumped to."""
         await asyncio.sleep(delay_s)
         if (
             daemon.playing
