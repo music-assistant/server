@@ -63,6 +63,7 @@ CONF_TEST_SIGN_IN: Final = "test_sign_in"
 CONF_LINK_TO_MY_ACCOUNT: Final = "link_to_my_account"
 # The longest value of a claim that the result of a test shows
 MAX_SHOWN_CLAIM_LENGTH: Final = 200
+MAX_SHOWN_GROUPS_LENGTH: Final = 1000
 
 
 async def run_setup(session: SetupSession) -> None:
@@ -436,21 +437,27 @@ def _describe_identity(identity: ExternalIdentity, claim_names: ClaimNames) -> s
         (claim_names.display_name, identity.display_name),
         ("email", identity.email),
         ("email_verified", str(identity.email_verified).lower() if identity.email else None),
-        (claim_names.groups, ", ".join(identity.groups) or None),
     ]
+    lines = [(name, value, MAX_SHOWN_CLAIM_LENGTH) for name, value in claims]
+    lines.append((claim_names.groups, ", ".join(identity.groups), MAX_SHOWN_GROUPS_LENGTH))
     return "\n".join(
-        f"- `{name}`: {_as_code(value) if value else '-'}" for name, value in claims if name
+        f"- `{name}`: {_as_code(value, max_length) if value else '-'}"
+        for name, value, max_length in lines
+        if name
     )
 
 
-def _as_code(value: str) -> str:
+def _as_code(value: str, max_length: int) -> str:
     """
     Return a value of the identity provider as text that is shown as it is, never formatted.
 
     :param value: The value of a claim.
+    :param max_length: The number of characters to show, an ellipsis stands for the rest.
     """
     text = " ".join(value.replace("`", "'").split())
-    return f"`{text[:MAX_SHOWN_CLAIM_LENGTH]}`"
+    if len(text) > max_length:
+        text = f"{text[:max_length]}…"
+    return f"`{text}`"
 
 
 def _get_redirect_uris(mass: MusicAssistant, preset: Preset, issuer: str) -> list[str]:

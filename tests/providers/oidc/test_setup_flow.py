@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -13,14 +14,16 @@ from urllib.parse import urlencode
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.auth import Role, UserRole
+from music_assistant_models.auth import AuthProviderType, Role, UserRole
 from music_assistant_models.enums import FlowStepType
 
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
+from music_assistant.controllers.webserver.helpers.login_flow import ExternalIdentity
 from music_assistant.models.setup_flow import SetupFlowContext, SetupFlowError, SetupSession
 from music_assistant.providers.oidc import setup_flow
-from music_assistant.providers.oidc.setup_flow import run_setup
+from music_assistant.providers.oidc.setup_flow import _describe_identity, run_setup
+from music_assistant.providers.oidc.sign_in import ClaimNames
 from tests.helpers.test_oidc import CLIENT_ID, CLIENT_SECRET
 
 if TYPE_CHECKING:
@@ -351,6 +354,22 @@ async def test_a_test_without_a_user_to_link_to_only_shows_its_result(
     step = await _submit(mass, step)
     assert step.type is FlowStepType.FINISH, step
     assert await auth.identities.get_user_identities(holder.user_id) == []
+
+
+def test_the_test_shows_that_a_claim_is_cut_off() -> None:
+    """A long claim ends in an ellipsis, and the groups have more room than the others."""
+    identity = ExternalIdentity(
+        AuthProviderType.OIDC, "https://idp.example", "s" * 200, display_name="n" * 201
+    )
+    many_groups = replace(identity, groups=["g" * 600, "h" * 600])
+
+    short = _describe_identity(replace(identity, groups=["g" * 600]), ClaimNames()).split("\n")
+    long = _describe_identity(many_groups, ClaimNames()).split("\n")
+
+    assert short[0] == f"- `sub`: `{'s' * 200}`"
+    assert short[2] == f"- `name`: `{'n' * 200}…`"
+    assert short[5] == f"- `groups`: `{'g' * 600}`"
+    assert long[5] == f"- `groups`: `{'g' * 600}, {'h' * 398}…`"
 
 
 async def test_new_instance(start: StartFlow, idp: IdentityProvider) -> None:

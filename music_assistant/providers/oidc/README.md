@@ -176,8 +176,9 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
   user is linked to another account (`sub`) at this identity provider, for example one that was
   deleted and created again there. The log names the user.
 - **A new user did not get the role of its group**: run the test of a reconfigure and look at the
-  groups claim. No groups means that the scope or the claim name is wrong, or that the identity
-  provider does not send groups for this client. A user that exists keeps its role.
+  groups claim, which ends in an ellipsis when it is too long to show in full. No groups means
+  that the scope or the claim name is wrong, or that the identity provider does not send groups for
+  this client. A user that exists keeps its role.
 - **"No account could be created the way this sign-in method is set up"**: the role for this
   user no longer exists. The log names it; correct `default_role` or `role_mapping`.
 - **The test does not come back**: the identity provider refused the redirect URI, or the browser
