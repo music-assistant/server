@@ -202,6 +202,43 @@ def layout_of(speaker_channels: Iterable[Sequence[SpeakerChannel]]) -> ChannelLa
     return None
 
 
+def report_agrees(reported: MultichannelGroup | None, group: MultichannelGroup) -> bool:
+    """
+    Return whether the group a speaker reports is the group of its set, whatever its name.
+
+    :param reported: The group the speaker reports, None for none.
+    :param group: The group of the set for that speaker.
+    """
+    return reported is not None and reported.id == group.id and reported.speakers == group.speakers
+
+
+def read_reported_set(
+    record: Iterable[SetSpeaker], reports: Mapping[str, MultichannelGroup]
+) -> dict[str, tuple[SpeakerChannel, ...]] | None:
+    """
+    Return the speakers of the set that a group makes up, read as a whole.
+
+    Those are the speakers its record holds, with the channels of the record whatever they
+    report, and every other speaker that reports the group.
+
+    :param record: The speakers the record of the set holds, none for a group without a set.
+    :param reports: The group each connected client reports, by client id.
+    :return: The channels of each speaker by client id, the speakers of the record first and
+        the other ones after them in the order of the layout, or None when they make up no
+        layout.
+    """
+    speakers = {speaker.client_id: speaker.channels for speaker in record}
+    reported = {
+        client_id: tuple(SpeakerChannel(speaker.channel) for speaker in group.speakers)
+        for client_id, group in reports.items()
+        if client_id not in speakers
+    }
+    if (layout := layout_of([*speakers.values(), *reported.values()])) is None:
+        return None
+    order = LAYOUT_CHANNELS[layout]
+    return speakers | dict(sorted(reported.items(), key=lambda item: order.index(item[1][0])))
+
+
 def takes_two_channels(client: SendspinClient) -> bool:
     """
     Return whether a client takes two-channel audio, which it needs to play two channels.
@@ -281,6 +318,8 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         self._left: set[str] = set()
         # subwoofers kept out of the group while no main speaker plays in it
         self._set_aside: set[str] = set()
+        # speakers that could not be given a change of this player made here
+        self._missed_change: set[str] = set()
         self._take_lock = asyncio.Lock()
         self._load_speakers()
         self._played_channels: dict[str, tuple[SpeakerChannel, ...] | None] = {
@@ -407,6 +446,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             self._joining.discard(client_id)
             self._left.discard(client_id)
             self._set_aside.discard(client_id)
+            self._missed_change.discard(client_id)
             for sent in (self._sent_volumes, self._sent_mutes, self._sent_delays):
                 sent.pop(client_id, None)
             self._reported_levels.pop(client_id, None)
@@ -448,10 +488,16 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 self._set_aside.discard(client_id)
         self._on_speakers_changed()
 
-    def store_group(self) -> None:
-        """Store the group of this player on each of its speakers that lets a server store it."""
+    def store_group(self, *, edited: bool = True) -> None:
+        """
+        Store the group of this player on each of its speakers that lets a server store it.
+
+        :param edited: The player was changed here, so each speaker gets the group with its
+            name, one that can not be given it now once it can. Without a change only a
+            speaker that reports another group or other channels gets it.
+        """
         for speaker in self._speakers:
-            self._store_group(speaker.client_id)
+            self._store_group(speaker.client_id, edited=edited)
 
     async def volume_set(self, volume_level: int) -> None:
         """Set the volume of every speaker of this player."""
@@ -584,7 +630,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         """Apply a changed channel or output delay of a speaker, or a changed crossover."""
         channels_changed = self._take_channel_settings()
         self._load_speakers()
-        self.store_group()
+        self.store_group(edited=channels_changed)
         for client_id, role in self._speaker_roles():
             self._send_output_delay(client_id, role)
             if channels_changed:
@@ -1086,11 +1132,24 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             )
         )
 
-    def _store_group(self, client_id: str) -> None:
-        """Store the group of this player on a speaker of it."""
+    def _store_group(self, client_id: str, *, edited: bool = False) -> None:
+        """
+        Store the group of this player on a speaker of it that takes audio of its channel count.
+
+        :param client_id: The client id of the speaker.
+        :param edited: The player was changed here, so the speaker gets the group with its name.
+        """
         speaker = next((s for s in self._speakers if s.client_id == client_id), None)
+        if speaker is None:
+            return
+        edited = edited or client_id in self._missed_change
         client = self._sendspin_provider.server_api.get_client(client_id)
-        if speaker is None or client is None:
+        if client is None or group_store(client) is None:
+            if edited:
+                # it gets the change the next time its group is stored
+                self._missed_change.add(client_id)
+            return
+        if not self._can_hold(speaker, speaker.channels):
             return
         self._sendspin_provider.write_group(
             client,
@@ -1102,7 +1161,9 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                     MultichannelSpeaker(channel=channel.value) for channel in speaker.channels
                 ],
             ),
+            edited=edited,
         )
+        self._missed_change.discard(client_id)
 
     def _refresh_speaker_state(self) -> None:
         """Refresh what this player reports from its speakers."""
