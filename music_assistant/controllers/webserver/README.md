@@ -219,10 +219,14 @@ Manages individual WebSocket connections:
    the sign-in returns to the External URL, Home Assistant opens on its external or Cloud URL when
    that is public. The server sends its own PKCE pair to Home Assistant on every sign-in, and uses
    the origin of the callback URL as `client_id`
-3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state, on the
-   External URL when the sign-in started there or over Remote Access (judged by the return URL,
-   or for a native app by how its websocket connection came in), else on the base URL
-   (`WebserverController.get_auth_callback_base`)
+3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state. This one path
+   serves every provider: the pending sign-in that `state` names tells which one, and a
+   `provider_id` query is ignored. The callback is on the External URL when the sign-in started
+   there or over Remote Access (judged by the return URL, or for a native app by how its websocket
+   connection came in), else on the base URL. It is never on another address the client used, as
+   an identity provider only accepts the callback URLs registered with it
+   (`WebserverController.get_auth_callback_base`). Over Ingress, where the user is already signed
+   in, a redirect sign-in is refused
 4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
    as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
 5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
@@ -256,9 +260,8 @@ Home Assistant without an External URL. The login token never travels in a URL o
    `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
    `auth/providers`. For Home Assistant that is when it reports an external or Home Assistant
    Cloud URL, or the configured `hass` URL is public: the user's browser must reach it
-2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` (no
-   `provider_id`, the sign-in is found by its `state`) and the Home Assistant `client_id` is
-   `https://app.music-assistant.io`
+2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` and the
+   Home Assistant `client_id` is `https://app.music-assistant.io`
 3. **Callback page**: HA redirects to that page, which hands `code` and `state` to the app window
    or, for an `n.` state (a `musicassistant://` return URL), to the mobile app
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)` over its remote
