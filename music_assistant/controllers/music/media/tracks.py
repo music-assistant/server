@@ -714,7 +714,11 @@ class TracksController(MediaControllerBase[Track]):
         # of this track, including those already mapped in the library
         search_providers = ["library", *self.mass.music.get_unique_providers()]
         search_results = await self.mass.music.search(
-            search_query, [MediaType.TRACK], providers=search_providers
+            search_query,
+            [MediaType.TRACK],
+            providers=search_providers,
+            # a track with a name that only comes close is another track
+            tolerant=False,
         )
         for prov_item in search_results.tracks:
             if not isinstance(prov_item, Track):  # for type checking
