@@ -92,6 +92,7 @@ from music_assistant.controllers.streams.block_stream import (
     BlockStream,
     asked_block,
     declared_block_stream_size,
+    declared_wav_data_size,
     serve_block,
 )
 from music_assistant.controllers.streams.constants import (
@@ -1785,6 +1786,7 @@ class StreamsController(CoreController):
         player: PlayerProtocol,
         plan: _ItemStreamPlan,
         wanted: Callable[[], bool] | None = None,
+        wav_data_size: int | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of a queue item as the player gets it, paced for its stream.
@@ -1796,6 +1798,8 @@ class StreamsController(CoreController):
         :param plan: The formats and the mixing the item is streamed with.
         :param wanted: Reports whether the audio is still wanted, for audio that outlives the
             request. By default the audio is wanted while the player of the request is connected.
+        :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares,
+            None for a stream of unknown length.
         """
         assert queue_item.streamdetails is not None  # for type checking
         queue_id = request.match_info["queue_id"]
@@ -1838,6 +1842,7 @@ class StreamsController(CoreController):
             queue_item_id=queue_item.queue_item_id,
             pacing_args=output_pacing_args(pacing),
             stage_pacing=None if queue_item.streamdetails.is_realtime else pacing,
+            wav_data_size=wav_data_size,
         )
 
     async def _write_item_stream(
@@ -3267,7 +3272,13 @@ class StreamsController(CoreController):
         try:
             encoded = self._follow_single_item_stream(
                 self._encode_item_stream(
-                    request, queue, queue_item, player, plan, wanted=blocks.wanted
+                    request,
+                    queue,
+                    queue_item,
+                    player,
+                    plan,
+                    wanted=blocks.wanted,
+                    wav_data_size=declared_wav_data_size(plan.output_format),
                 ),
                 queue_item,
                 session_id,
@@ -3570,6 +3581,7 @@ class StreamsController(CoreController):
         allow_stage: bool = True,
         stage_pacing: PacingProfile | None = None,
         head_start: float | None = None,
+        wav_data_size: int | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return audio encoded for a player, through the filters of its output plan.
@@ -3597,6 +3609,8 @@ class StreamsController(CoreController):
             before, instead of `pacing_args`.
         :param head_start: Seconds of audio `pacing_args` hand over ahead of playback, None for
             the head start of a buffered track.
+        :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares,
+            None for a stream of unknown length.
         """
         # this final ffmpeg process in the chain converts raw lossless PCM into
         # the desired output format for the player including any player specific
@@ -3645,6 +3659,7 @@ class StreamsController(CoreController):
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,
             zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in player.playback_quirks,
+            wav_data_size=wav_data_size,
         )
 
     async def _pace_live_item_stream(

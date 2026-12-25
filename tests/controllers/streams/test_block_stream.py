@@ -24,8 +24,10 @@ from music_assistant.controllers.streams.block_stream import (
     BlockStream,
     asked_block,
     declared_block_stream_size,
+    declared_wav_data_size,
     serve_block,
 )
+from music_assistant.helpers.audio import create_streaming_wave_header
 from tests.controllers.streams.route_rig import Download, always_connected
 
 if TYPE_CHECKING:
@@ -231,6 +233,34 @@ def test_a_stream_declares_no_more_bytes_than_a_file_reader_counts(
     assert size == header + seconds * second
     # what a player that counts the bytes of a file in 32 bits with a sign can hold
     assert size < 2**31
+
+
+@pytest.mark.parametrize(
+    ("content_type", "bit_depth", "channels", "data_size"),
+    [
+        (ContentType.WAV, 16, 2, 2_146_788_000),
+        (ContentType.WAV, 24, 2, 2_146_964_400),
+        # more than two channels have a longer header
+        (ContentType.WAV, 24, 6, 2_147_229_000),
+        (ContentType.FLAC, 16, 2, None),
+        (ContentType.MP3, 16, 2, None),
+        (ContentType.PCM_S16LE, 16, 2, None),
+    ],
+    ids=["wav", "wav_24_bit", "wav_5.1", "flac", "mp3", "pcm"],
+)
+def test_the_header_of_a_wav_stream_declares_the_audio_of_the_declared_size(
+    content_type: ContentType, bit_depth: int, channels: int, data_size: int | None
+) -> None:
+    """The header of a WAV stream and the audio it declares are the size the stream declares."""
+    output_format = AudioFormat(
+        content_type=content_type, sample_rate=44100, bit_depth=bit_depth, channels=channels
+    )
+
+    assert declared_wav_data_size(output_format) == data_size
+    if data_size is not None:
+        header = create_streaming_wave_header(output_format, data_size)
+        assert len(header) + data_size == declared_block_stream_size(output_format)
+        assert int.from_bytes(header[4:8], "little") == len(header) + data_size - 8
 
 
 async def test_blocks_asked_in_order_join_to_the_output_of_the_encode() -> None:

@@ -16,10 +16,11 @@ from functools import partial
 from typing import TYPE_CHECKING, Final
 
 from aiohttp import web
+from music_assistant_models.enums import ContentType
 
 from music_assistant.controllers.streams.constants import DECLARED_STREAM_LENGTH_SECONDS
 from music_assistant.controllers.streams.file_stream import is_connected
-from music_assistant.helpers.audio import calculate_content_length
+from music_assistant.helpers.audio import calculate_content_length, wave_header_size
 
 if TYPE_CHECKING:
     import logging
@@ -85,6 +86,21 @@ def declared_block_stream_size(output_format: AudioFormat) -> int:
         MAX_DECLARED_BYTES // calculate_content_length(output_format, 1),
     )
     return calculate_content_length(output_format, seconds)
+
+
+def declared_wav_data_size(output_format: AudioFormat) -> int | None:
+    """
+    Return the size in bytes the header of a WAV stream declares for its audio.
+
+    For a stream that a player reads in blocks: the header and that audio together are the
+    size the stream declares, see `declared_block_stream_size`.
+
+    :param output_format: The format of the stream.
+    :return: The size, None for a stream in another format.
+    """
+    if output_format.content_type != ContentType.WAV:
+        return None
+    return declared_block_stream_size(output_format) - wave_header_size(output_format)
 
 
 async def serve_block(

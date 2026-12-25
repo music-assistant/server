@@ -638,6 +638,7 @@ async def get_ffmpeg_stream(  # noqa: PLR0913
     channel_conform: bool = True,
     *,
     zero_wav_data_size: bool = False,
+    wav_data_size: int | None = None,
 ) -> AsyncGenerator[bytes]:
     """
     Get the ffmpeg audio stream as async generator.
@@ -659,6 +660,8 @@ async def get_ffmpeg_stream(  # noqa: PLR0913
     :param channel_conform: Widen or fold the channel count before the caller's filters.
         False when those filters already place the channels, as a stereo upmix does.
     :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
+    :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares, None
+        for a stream of unknown length.
     :raises ProviderStreamLimitError: When the source had no free stream slot.
     :raises AudioSourceRefusedError: When the live source refused the consumer.
     :raises AudioError: When ffmpeg exits uncleanly or feeding it the input audio fails.
@@ -672,7 +675,7 @@ async def get_ffmpeg_stream(  # noqa: PLR0913
         from .audio import create_streaming_wave_header  # noqa: PLC0415
 
         wave_header = create_streaming_wave_header(
-            output_format, zero_wav_data_size=zero_wav_data_size
+            output_format, wav_data_size, zero_wav_data_size=zero_wav_data_size
         )
         output_format = copy(output_format)
         output_format.content_type = ContentType.from_bit_depth(output_format.bit_depth)

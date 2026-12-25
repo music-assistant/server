@@ -22,6 +22,7 @@ from music_assistant.controllers.streams.block_stream import (
     BlockStream,
     asked_block,
     declared_block_stream_size,
+    declared_wav_data_size,
     serve_block,
 )
 from music_assistant.controllers.streams.constants import (
@@ -89,7 +90,11 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
 
 
 async def _pcm_passthrough_stream(
-    audio_input: AsyncGenerator[bytes], output_format: AudioFormat, *, zero_wav_data_size: bool
+    audio_input: AsyncGenerator[bytes],
+    output_format: AudioFormat,
+    *,
+    zero_wav_data_size: bool,
+    wav_data_size: int | None,
 ) -> AsyncGenerator[bytes]:
     """
     Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
@@ -101,10 +106,14 @@ async def _pcm_passthrough_stream(
     :param audio_input: The PCM stream to pass through.
     :param output_format: Format the stream is sent in: WAV or raw PCM.
     :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
+    :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares, None
+        for a stream of unknown length.
     """
     async with aclosing(audio_input):
         if output_format.content_type == ContentType.WAV:
-            yield create_streaming_wave_header(output_format, zero_wav_data_size=zero_wav_data_size)
+            yield create_streaming_wave_header(
+                output_format, wav_data_size, zero_wav_data_size=zero_wav_data_size
+            )
         async for chunk in audio_input:
             yield chunk
 
@@ -500,6 +509,7 @@ class LiveSources:
         stream_session_id: str,
         pcm_format: AudioFormat,
         output_format: AudioFormat,
+        wav_data_size: int | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of a live source as a player gets it.
@@ -510,6 +520,8 @@ class LiveSources:
         :param stream_session_id: Token of the stream request that claimed the session.
         :param pcm_format: PCM format the source is read in.
         :param output_format: Format the stream is sent in.
+        :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares,
+            None for a stream of unknown length.
         """
         audio_input = self.streams.audio.get_audio_source_stream(
             streamdetails=streamdetails,
@@ -547,6 +559,7 @@ class LiveSources:
                 output_format,
                 zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
                 in player.playback_quirks,
+                wav_data_size=wav_data_size,
             )
         else:
             audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
@@ -565,6 +578,7 @@ class LiveSources:
                 extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
                 zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
                 in player.playback_quirks,
+                wav_data_size=wav_data_size,
             )
         return audio_bytes
 
@@ -877,6 +891,7 @@ class LiveSources:
                 source_stream.stream_session_id,
                 pcm_format,
                 output_format,
+                wav_data_size=declared_wav_data_size(output_format),
             )
         )
         try:

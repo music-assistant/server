@@ -4,15 +4,16 @@ Tests for the routes when a player reads a stream without a length in blocks.
 A Cambridge Audio NP30 reads the stream of a live source as it reads a file: it asks for
 bytes 0-127999, then for 127871-127999, then for 0-127999 again, and goes on in blocks of
 128000 bytes. Of a station in WAV it asks for 0-127999 twice and then for 12-127999, behind
-the RIFF header. Such a player gets every part it asks for of one stream. Every other
-request is answered as for any player.
+the RIFF header. Such a player gets every part it asks for of one stream, and the header of
+a WAV stream declares the sizes that stream declares. Every other request is answered as
+for any player.
 """
 
 from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -25,6 +26,7 @@ from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.streams.block_stream import IDLE_TIMEOUT
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.kept_streams import KeptStreams
+from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from tests.common import pass_live_dsp_through
 from tests.controllers.streams.route_rig import Download
 from tests.controllers.streams.test_audio_source_route import (
@@ -63,6 +65,12 @@ WAV_FORMAT = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_de
 WAV_DECLARED_SIZE = 2_146_788_044
 # what the NP30 asks of a station in WAV before it plays, and the block after
 NP30_WAV_REQUESTS = ("0-127999", "0-127999", "12-127999", "128000-255999")
+# the size a stream of WAV at 44.1 kHz declares when it is read in blocks, by its bit depth
+WAV_DECLARED_SIZES = {16: WAV_DECLARED_SIZE, 24: 2_146_964_444}
+FLAC_FORMAT = AudioFormat(
+    content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
+)
+FLAC_DECLARED_SIZE = 2_147_468_727
 
 
 class _Encoder:
@@ -89,6 +97,76 @@ class _Encoder:
                 await asyncio.Event().wait()
         finally:
             self.closed += 1
+
+
+class _FfmpegProcess:
+    """Stands in for the ffmpeg process of an encode, which delivers audio without a header."""
+
+    stdin_feeder_exception = None
+    returncode = 0
+    concat_error = False
+
+    def __init__(self, encoder: _Encoder) -> None:
+        """
+        Initialize the process.
+
+        :param encoder: The encoder whose audio the process writes.
+        """
+        self._audio = encoder.run()
+
+    async def __aenter__(self) -> Self:
+        """Start the process."""
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """End the process."""
+        await self._audio.aclose()
+
+    def iter_any(self) -> AsyncGenerator[bytes]:
+        """Return what the process writes."""
+        return self._audio
+
+
+def _encode_for_real(monkeypatch: pytest.MonkeyPatch, encoder: _Encoder) -> None:
+    """
+    Let a rig encode for real, with only the ffmpeg process stood in for.
+
+    The encode writes the header of a WAV stream itself, and ffmpeg delivers the audio.
+
+    :param monkeypatch: The fixture that stands in for the ffmpeg process.
+    :param encoder: The encoder whose audio the process writes.
+    """
+    for module in ("controller", "live_sources"):
+        monkeypatch.setattr(
+            f"music_assistant.controllers.streams.{module}.get_ffmpeg_stream", get_ffmpeg_stream
+        )
+    monkeypatch.setattr(
+        "music_assistant.helpers.ffmpeg.FFMpeg", lambda **_kwargs: _FfmpegProcess(encoder)
+    )
+
+
+def _wav_format(bit_depth: int) -> AudioFormat:
+    """
+    Return the format of a WAV stream at 44.1 kHz.
+
+    :param bit_depth: The bit depth of the stream.
+    """
+    return AudioFormat(
+        content_type=ContentType.WAV, sample_rate=44100, bit_depth=bit_depth, channels=2
+    )
+
+
+def _wav_header_sizes(body: bytes) -> tuple[int, int]:
+    """
+    Return the sizes that the plain WAV header at the start of a stream declares.
+
+    :param body: The first bytes of the stream.
+    :return: The size of the RIFF chunk and the size of the audio.
+    """
+    assert body[:4] == b"RIFF"
+    assert body[8:16] == b"WAVEfmt "
+    assert body[36:40] == b"data"
+    return int.from_bytes(body[4:8], "little"), int.from_bytes(body[40:44], "little")
 
 
 def _live_source_rig(
@@ -120,6 +198,34 @@ def _live_source_rig(
         "music_assistant.controllers.streams.live_sources.get_ffmpeg_stream", encoder.run
     )
     return ctrl, provider, player, session, encoder
+
+
+def _wav_live_source_rig(
+    monkeypatch: pytest.MonkeyPatch, bit_depth: int, filter_params: list[str]
+) -> tuple[Any, MagicMock, AudioSourceSession, _Encoder]:
+    """
+    Build a streams controller that serves a live source as WAV, with the header of it.
+
+    :param monkeypatch: The fixture that stands in for the ffmpeg process.
+    :param bit_depth: The bit depth the source is read and sent in.
+    :param filter_params: The filters of the player: with none the audio of the source is
+        passed through, with any it is encoded.
+    :return: The controller, the protocol of the player, the session of the source and the
+        encoder.
+    """
+    ctrl, _provider, player, session, encoder = _live_source_rig(monkeypatch)
+    ctrl.audio.select_pcm_format.return_value = AudioFormat(
+        content_type=ContentType.from_bit_depth(bit_depth),
+        sample_rate=44100,
+        bit_depth=bit_depth,
+        channels=2,
+    )
+    ctrl.audio.get_output_format.return_value = _wav_format(bit_depth)
+    ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=filter_params)
+    if not filter_params:
+        ctrl.audio.get_audio_source_stream = MagicMock(side_effect=lambda **_kwargs: encoder.run())
+    _encode_for_real(monkeypatch, encoder)
+    return ctrl, player, session, encoder
 
 
 async def _fetch_source(
@@ -490,3 +596,110 @@ async def test_any_other_request_for_a_queue_item_gets_a_stream_of_its_own(
 
     assert encoder.starts == encoder.closed == 2
     ctrl.logger.info.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("bit_depth", "filter_params", "asks_zero_size"),
+    [(16, [], False), (24, [], False), (16, ["volume=0.5"], False), (16, [], True)],
+    ids=["passed_through", "passed_through_24_bit", "encoded", "player_that_asks_zero"],
+)
+async def test_the_wav_header_of_a_live_source_read_in_blocks_declares_the_size_of_its_stream(
+    monkeypatch: pytest.MonkeyPatch, bit_depth: int, filter_params: list[str], asks_zero_size: bool
+) -> None:
+    """The header says what the stream says over HTTP, so a player that reads a file finds one."""
+    declared = WAV_DECLARED_SIZES[bit_depth]
+    ctrl, player, session, encoder = _wav_live_source_rig(monkeypatch, bit_depth, filter_params)
+    player.requires_zero_wav_data_size = asks_zero_size
+
+    resp, body = await _fetch_source(ctrl, session, "bytes=0-127999", wanted=128_000, fmt="wav")
+
+    assert resp.headers["Content-Range"] == f"bytes 0-127999/{declared}"
+    assert _wav_header_sizes(body) == (declared - 8, declared - 44)
+    assert body[44:] == AUDIO[: 128_000 - 44]
+    # what the NP30 asks next: all that follows the RIFF header, in one request
+    resp, body = await _fetch_source(
+        ctrl, session, f"bytes=12-{declared - 1}", wanted=200_000, fmt="wav"
+    )
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == f"bytes 12-{declared - 1}/{declared}"
+    assert resp.content_length == declared - 12
+    assert body[32:] == AUDIO[: 200_000 - 32]
+    assert encoder.starts == 1
+    ctrl.release_live_source_streams(OWNER_ID)
+    await _released(encoder)
+
+
+@pytest.mark.parametrize(
+    ("bit_depth", "asks_zero_size"),
+    [(16, False), (24, False), (16, True)],
+    ids=["16_bit", "24_bit", "player_that_asks_zero"],
+)
+async def test_the_wav_header_of_a_station_read_in_blocks_declares_the_size_of_its_stream(
+    monkeypatch: pytest.MonkeyPatch, bit_depth: int, asks_zero_size: bool
+) -> None:
+    """The header says what the stream says over HTTP, so a player that reads a file finds one."""
+    declared = WAV_DECLARED_SIZES[bit_depth]
+    ctrl, player, encoder = _radio_rig(monkeypatch, _wav_format(bit_depth))
+    player.requires_zero_wav_data_size = asks_zero_size
+    _encode_for_real(monkeypatch, encoder)
+
+    resp, body = await _fetch_station(ctrl, "bytes=0-127999", wanted=128_000, fmt="wav")
+
+    assert resp.headers["Content-Range"] == f"bytes 0-127999/{declared}"
+    assert _wav_header_sizes(body) == (declared - 8, declared - 44)
+    assert body[44:] == AUDIO[: 128_000 - 44]
+    # what the NP30 asks next: all that follows the RIFF header, in one request
+    resp, body = await _fetch_station(ctrl, f"bytes=12-{declared - 1}", wanted=200_000, fmt="wav")
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == f"bytes 12-{declared - 1}/{declared}"
+    assert resp.content_length == declared - 12
+    assert body[32:] == AUDIO[: 200_000 - 32]
+    assert encoder.starts == 1
+    ctrl.release_queue_streams(QUEUE_ID, None)
+    await _released(encoder)
+
+
+async def test_a_live_source_in_flac_read_in_blocks_is_what_its_encode_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream in another format than WAV has no such header: nothing is added to it."""
+    ctrl, _provider, _player, session, encoder = _live_source_rig(monkeypatch)
+    ctrl.audio.get_output_format.return_value = FLAC_FORMAT
+    _encode_for_real(monkeypatch, encoder)
+
+    resp, body = await _fetch_source(ctrl, session, "bytes=0-127999", wanted=128_000, fmt="flac")
+
+    assert resp.status == 206
+    assert resp.headers["Content-Range"] == f"bytes 0-127999/{FLAC_DECLARED_SIZE}"
+    assert body == AUDIO[:128_000]
+    ctrl.release_live_source_streams(OWNER_ID)
+    await _released(encoder)
+
+
+@pytest.mark.parametrize("asks_zero_size", [False, True])
+async def test_the_wav_header_of_a_live_source_outside_blocks_declares_no_size(
+    monkeypatch: pytest.MonkeyPatch, asks_zero_size: bool
+) -> None:
+    """A WAV stream that is not read in blocks has no length, said the way its player takes it."""
+    ctrl, player, session, _encoder = _wav_live_source_rig(monkeypatch, 16, [])
+    player.requires_zero_wav_data_size = asks_zero_size
+
+    resp, body = await _fetch_source(ctrl, session, None, wanted=128_000, fmt="wav")
+
+    assert resp.status == 200
+    assert _wav_header_sizes(body) == (0xFFFFFFFF, 0 if asks_zero_size else 0xFFFFFFFF)
+
+
+@pytest.mark.parametrize("asks_zero_size", [False, True])
+async def test_the_wav_header_of_a_station_outside_blocks_declares_no_size(
+    monkeypatch: pytest.MonkeyPatch, asks_zero_size: bool
+) -> None:
+    """A WAV stream that is not read in blocks has no length, said the way its player takes it."""
+    ctrl, player, encoder = _radio_rig(monkeypatch, WAV_FORMAT)
+    player.requires_zero_wav_data_size = asks_zero_size
+    _encode_for_real(monkeypatch, encoder)
+
+    resp, body = await _fetch_station(ctrl, None, wanted=128_000, fmt="wav")
+
+    assert resp.status == 200
+    assert _wav_header_sizes(body) == (0xFFFFFFFF, 0 if asks_zero_size else 0xFFFFFFFF)
