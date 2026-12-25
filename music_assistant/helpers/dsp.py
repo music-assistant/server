@@ -2,7 +2,7 @@
 
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
@@ -25,6 +25,7 @@ from music_assistant_models.dsp import (
     ToneControlFilter,
     TransposeFilter,
 )
+from music_assistant_models.enums import SpeakerChannel
 from music_assistant_models.helpers import get_global_cache_value
 
 from music_assistant.constants import (
@@ -48,11 +49,27 @@ STREAM_SPEAKERS: Final[dict[int, tuple[str, ...]]] = {
 }
 # FFmpeg names the surround pair of its 5.1 layout BL/BR
 _FFMPEG_CHANNEL_NAMES: Final[dict[int, dict[str, str]]] = {6: {"SL": "BL", "SR": "BR"}}
+# the speaker that plays a channel of a multi-channel player, as a DSP config names it
+SPEAKER_CHANNEL_SPEAKERS: Final[dict[SpeakerChannel, str]] = {
+    SpeakerChannel.FRONT_LEFT: "FL",
+    SpeakerChannel.FRONT_RIGHT: "FR",
+    SpeakerChannel.FRONT_CENTER: "FC",
+    SpeakerChannel.LFE: "LFE",
+    SpeakerChannel.SIDE_LEFT: "SL",
+    SpeakerChannel.SIDE_RIGHT: "SR",
+    SpeakerChannel.BACK_LEFT: "BL",
+    SpeakerChannel.BACK_RIGHT: "BR",
+}
 # turns the distance of a speaker into the time its sound takes to the listener
 SPEED_OF_SOUND_M_S: Final = 343.0
 # An amplifier or receiver plays the LFE channel 10 dB louder than a main channel, the playback
 # convention of that channel, so the bass of a main speaker goes to the LFE channel 10 dB lower.
 BASS_MANAGEMENT_GAIN: Final = 0.316
+# The subwoofer of a multi-channel player plays the bass of each main speaker at half its
+# level: left and right at full scale together then stay within full scale. The LFE channel
+# of the audio plays 10 dB louder than that, by the playback convention of the channel.
+SUBWOOFER_BASS_GAIN: Final = 0.5
+SUBWOOFER_LFE_GAIN: Final = 1.58
 
 COOKBOOK_BAND_TYPES: Final = (
     ParametricEQBandType.PEAK,
@@ -606,24 +623,35 @@ def speaker_delays(dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat)
     return {name: samples for name, samples in delays.items() if samples}
 
 
-def bass_to_lfe_filter(input_format: AudioFormat, frequency: float) -> ComplexFilter:
+def bass_to_lfe_filter(
+    input_format: AudioFormat,
+    frequency: float,
+    *,
+    bass_gain: float = BASS_MANAGEMENT_GAIN,
+    lfe_gain: float = 1.0,
+    sections: int = 2,
+) -> ComplexFilter:
     """
     Return the fragment that adds the bass of the main speakers of a stream to its LFE channel.
 
     The LFE channel keeps its own audio and gets the sum of the other channels below the
-    crossover frequency on top, each of them 10 dB lower. Every other channel passes as it
-    is and the stream keeps its length. The fragment puts out float, whatever the format of
-    the stream. The LFE channel can pass full scale behind it (see `lfe_limiter_filter`).
+    crossover frequency on top, each of them 10 dB lower unless another gain is given. Every
+    other channel passes as it is and the stream keeps its length. The fragment puts out
+    float, whatever the format of the stream. The LFE channel can pass full scale behind it
+    (see `lfe_limiter_filter`).
 
     :param input_format: Format of the 5.1 or 7.1 stream it runs on.
     :param frequency: The crossover frequency in Hz.
+    :param bass_gain: The gain of each main speaker in the sum.
+    :param lfe_gain: The gain of the audio the LFE channel holds itself.
+    :param sections: How many low-pass sections of 12 dB per octave the sum passes. Two sum
+        flat with two high-pass sections on the main speakers, none leaves the sum at its
+        full range.
     """
     channels = input_format.channels
-    bass = "+".join(
-        f"{BASS_MANAGEMENT_GAIN}*{_ffmpeg_channel(name, channels)}"
-        for name in _stream_speakers(channels)
-        if name != "LFE"
-    )
+    layout = MULTI_CHANNEL_LAYOUTS[channels]
+    names = [_ffmpeg_channel(name, channels) for name in _stream_speakers(channels)]
+    bass = "+".join(f"{bass_gain}*{name}" for name in names if name != "LFE")
     # two 12 dB/oct Butterworth sections make the Linkwitz-Riley low-pass, which sums flat with
     # the same two sections as the high-pass of the main speakers
     w_0 = 2 * math.pi * frequency / input_format.sample_rate
@@ -632,16 +660,18 @@ def bass_to_lfe_filter(input_format: AudioFormat, frequency: float) -> ComplexFi
     # the bass is added from a branch of its own, so every main speaker passes bit for bit.
     # amix takes its length from the main path. The sum of the main speakers passes full scale
     # where they play loud bass together, which integer samples would clip
-    return ComplexFilter(
-        body=";".join(
-            (
-                "[{in}]aformat=sample_fmts=fltp,asplit=2[{out}main][{out}mains]",
-                f"[{{out}}mains]pan=mono|c0={bass},{low_pass},{low_pass},"
-                f"pan={MULTI_CHANNEL_LAYOUTS[channels]}|LFE=c0[{{out}}bass]",
-                "[{out}main][{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]",
-            )
+    graph = ["[{in}]aformat=sample_fmts=fltp,asplit=2[{out}main][{out}mains]"]
+    main = "[{out}main]"
+    if lfe_gain != 1.0:
+        own = "|".join(
+            f"{name}={lfe_gain}*{name}" if name == "LFE" else f"{name}={name}" for name in names
         )
-    )
+        graph.append(f"{main}pan={layout}|{own}[{{out}}own]")
+        main = "[{out}own]"
+    bass_chain = [f"pan=mono|c0={bass}", *[low_pass] * sections, f"pan={layout}|LFE=c0"]
+    graph.append("[{out}mains]" + ",".join(bass_chain) + "[{out}bass]")
+    graph.append(main + "[{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]")
+    return ComplexFilter(body=";".join(graph))
 
 
 def lfe_limiter_filter(input_format: AudioFormat) -> ComplexFilter:
@@ -657,6 +687,38 @@ def lfe_limiter_filter(input_format: AudioFormat) -> ComplexFilter:
         SafetyLimiterFilter(enabled=True, ceiling=0), input_format, ir_dir="", irs={}
     )
     return _speaker_branches(input_format.channels, {"LFE": f"[{{out}}LFE]{limiter}[{{out}}LFEf]"})
+
+
+def speaker_pick_filter(
+    speaker_channels: Sequence[SpeakerChannel],
+    stream_channels: int,
+    wire_channels: int | None = None,
+) -> str:
+    """
+    Return the filter that picks the channels of one speaker out of a 5.1 or 7.1 stream.
+
+    The filter puts out the channels of the speaker in their order and nothing else, each
+    at its own level. A speaker on one channel can get that channel in more than one.
+
+    :param speaker_channels: The channels the speaker plays, in the order it is sent them.
+    :param stream_channels: Channel count of the stream the filter runs on.
+    :param wire_channels: Channel count the filter puts out, None for the count of the
+        channels of the speaker.
+    :raises ValueError: For a channel the stream does not hold, and for a count that the
+        channels of the speaker do not fill.
+    """
+    speakers = _stream_speakers(stream_channels) if stream_channels > 2 else ()
+    names = [SPEAKER_CHANNEL_SPEAKERS.get(channel, "") for channel in speaker_channels]
+    if not names or not all(name in speakers for name in names):
+        raise ValueError(f"A stream of {stream_channels} channels does not hold {speaker_channels}")
+    picked = [_ffmpeg_channel(name, stream_channels) for name in names]
+    count = wire_channels or len(picked)
+    if len(picked) == 1:
+        picked *= count
+    elif len(picked) != count:
+        raise ValueError(f"{speaker_channels} do not fill {count} channels")
+    layout = {1: "mono", 2: "stereo"}.get(count, f"{count}c")
+    return f"pan={layout}|" + "|".join(f"c{index}={name}" for index, name in enumerate(picked))
 
 
 def get_resampler_filter() -> str:

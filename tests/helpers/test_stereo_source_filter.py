@@ -10,6 +10,7 @@ import pytest
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
+from music_assistant.helpers.dsp import ComplexFilter
 from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_args,
     get_ffmpeg_stereo_source_filter,
@@ -462,6 +463,52 @@ def test_a_stream_that_is_not_surround_gets_no_placement(
 ) -> None:
     """Only a 5.1 or 7.1 stream has speakers to place a stereo source on."""
     assert get_ffmpeg_stereo_source_filter(stereo_sources, 2, output_channels) is None
+
+
+@pytest.mark.parametrize("source_channels", [1, 2])
+@pytest.mark.parametrize(
+    ("stereo_sources", "output_channels", "placement"),
+    [
+        (
+            "all_speakers",
+            6,
+            "pan=5.1|FL=0.7071067811865476*FL|FR=0.7071067811865476*FR"
+            "|BL=0.7071067811865476*FL|BR=0.7071067811865476*FR",
+        ),
+        (
+            "all_speakers",
+            8,
+            "pan=7.1|FL=0.5773502691896257*FL|FR=0.5773502691896257*FR"
+            "|BL=0.5773502691896257*FL|BR=0.5773502691896257*FR"
+            "|SL=0.5773502691896257*FL|SR=0.5773502691896257*FR",
+        ),
+        (
+            "upmix",
+            6,
+            "apad=pad_len=2048,surround=chl_out=5.1:lfe=0,atrim=start_sample=2048,volume=2.0dB",
+        ),
+        (
+            "upmix",
+            8,
+            "apad=pad_len=2048,surround=chl_out=7.1:lfe=0,atrim=start_sample=2048,volume=2.0dB",
+        ),
+    ],
+)
+def test_the_placement_in_a_5_1_or_7_1_stream_is_this_graph(
+    stereo_sources: str, output_channels: int, placement: str, source_channels: int
+) -> None:
+    """The fragment of each placement, to the character."""
+    layout = {6: "5.1", 8: "7.1"}[output_channels]
+    both_sides = "pan=stereo|c0=c0|c1=c0," if source_channels == 1 else ""
+
+    fragment = get_ffmpeg_stereo_source_filter(stereo_sources, source_channels, output_channels)
+
+    assert fragment == ComplexFilter(
+        body=f"[{{in}}]aformat=sample_fmts=fltp,{both_sides}asplit=2[{{out}}low][{{out}}high];"
+        f"[{{out}}low]lowpass=f=250:p=2,lowpass=f=250:p=2,pan={layout}|FL=FL|FR=FR[{{out}}front];"
+        f"[{{out}}high]highpass=f=250:p=2,highpass=f=250:p=2,{placement}[{{out}}placed];"
+        "[{out}front][{out}placed]amix=inputs=2:normalize=0:duration=first[{out}]"
+    )
 
 
 @pytest.mark.parametrize("stereo_sources", ["front_speakers", "unknown"])
