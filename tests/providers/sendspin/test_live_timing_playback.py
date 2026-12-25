@@ -17,12 +17,12 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.helpers.announcements import ANNOUNCEMENT_DUCK_LEAD_S
+from music_assistant.helpers.live_timeline import MAX_DEVIATION_US
 from music_assistant.helpers.live_timing import LiveTiming
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sendspin.announce_overlay import AnnouncementOverlay
-from music_assistant.providers.sendspin.live_timeline import MAX_DEVIATION_US
 from music_assistant.providers.sendspin.playback import (
     _START_LOG_COMMITS,
     SendspinPlaybackSession,

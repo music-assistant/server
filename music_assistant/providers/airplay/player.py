@@ -364,6 +364,11 @@ class AirPlayPlayer(PlayerProtocol):
         return False
 
     @property
+    def follows_source_play_times(self) -> bool:
+        """Return True: a live source plays at the play times it gives."""
+        return True
+
+    @property
     def needs_setup(self) -> bool:
         """Return if the player needs setup."""
         # A stored password satisfies password protection on its own (the binary

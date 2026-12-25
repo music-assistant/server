@@ -19,7 +19,7 @@ from aiosendspin.server.clock import ManualClock
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream
 from aiosendspin.server.roles import AudioRequirements
 
-from music_assistant.providers.sendspin.live_timeline import (
+from music_assistant.helpers.live_timeline import (
     MAX_DEVIATION_US,
     MIN_LEAD_US,
     DriftResampler,

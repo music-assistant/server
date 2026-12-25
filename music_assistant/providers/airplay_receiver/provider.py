@@ -399,6 +399,11 @@ class AirPlayReceiverProvider(PluginProvider):
         self._stream_timings[stream] = timing
         return stream
 
+    @property
+    def gives_play_times(self) -> bool:
+        """Return True: an AirPlay client tells when its audio has to be heard."""
+        return True
+
     def get_audio_source_timing(self, streamdetails: StreamDetails) -> LiveTiming | None:
         """Return the play times of the receiver stream opened with these exact stream details."""
         daemon = self._daemons.get(streamdetails.item_id)
@@ -992,8 +997,7 @@ class AirPlayReceiverProvider(PluginProvider):
         config_content = config_content.replace(
             "{LATENCY_OFFSET}", f"{-daemon.lip_sync_correction_ms / 1000:.3f}"
         )
-        # shairport-sync ignores an offset that doesn't fit next to the lead
-        audio_lead_ms = min(AUDIO_LEAD_MS, MAX_AUDIO_LEAD_MS - daemon.lip_sync_correction_ms)
+        audio_lead_ms = _get_audio_lead_ms(daemon.lip_sync_correction_ms)
         config_content = config_content.replace("{AUDIO_LEAD}", f"{audio_lead_ms / 1000:.3f}")
         config_content = config_content.replace(
             "{SERVICE_LINES}", await self._get_service_lines(daemon)
@@ -1597,6 +1601,7 @@ class AirPlayReceiverProvider(PluginProvider):
         arriving = streamdetails.decoded_audio_format
         assert arriving is not None  # for type checking
         pcm_format = PcmFormat(arriving.sample_rate, arriving.channels, arriving.bit_depth)
+        timing.max_lead = _get_audio_lead_ms(daemon.lip_sync_correction_ms) / 1000
         daemon.audio_stream = (streamdetails, timing)
         max_lead_ms = None if daemon.follows_play_times else AS_IT_ARRIVES_LEAD_MS
         try:
@@ -1605,6 +1610,16 @@ class AirPlayReceiverProvider(PluginProvider):
         finally:
             if daemon.audio_stream and daemon.audio_stream[1] is timing:
                 daemon.audio_stream = None
+
+
+def _get_audio_lead_ms(lip_sync_correction_ms: int) -> int:
+    """
+    Return how long before its play time shairport-sync hands audio over.
+
+    :param lip_sync_correction_ms: The lip sync correction of the receiver.
+    """
+    # shairport-sync ignores an offset that doesn't fit next to the lead
+    return min(AUDIO_LEAD_MS, MAX_AUDIO_LEAD_MS - lip_sync_correction_ms)
 
 
 def _create_audio_formats(

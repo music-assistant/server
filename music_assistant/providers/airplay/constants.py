@@ -343,6 +343,13 @@ AIRPLAY_MEMBER_WRITE_GRACE: Final[float] = 3.0
 # Steps in which that wait is counted: a stalled event loop holds up every write alike, so a
 # step that ran late does not count.
 AIRPLAY_MEMBER_WRITE_GRACE_STEP: Final[float] = 0.25
+# The same wait when the members play a live source at its own play times: they then have less
+# than 1.5 s of audio, so a member that stops reading silences the others much sooner.
+AIRPLAY_LIVE_MEMBER_WRITE_GRACE: Final[float] = 0.2
+# How far ahead of the audible position such a source is fed, in silence while it has nothing to
+# play, and the same with a member that streams buffered, which needs its audio sooner.
+AIRPLAY_LIVE_LEAD_MS: Final[int] = 500
+AIRPLAY_LIVE_LEAD_BUFFERED_MS: Final[int] = 700
 
 # How far ahead of the audible position the binary sends audio to the receiver,
 # which is audio that can no longer be changed (AirPlayStream.delivery_lead_ms).

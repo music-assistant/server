@@ -44,6 +44,8 @@ class LiveTiming:
         :param sample_rate: Sample rate of the stream the source yields.
         """
         self.sample_rate = sample_rate
+        # seconds before its play time the source yields its audio at the earliest, if it tells
+        self.max_lead: float | None = None
         self.epoch = 0
         self._spans: deque[_Span] = deque()
         self._end = 0
