@@ -79,6 +79,9 @@ SUPPORTED_FEATURES = {ProviderFeature.AUDIO_SOURCE}
 AUDIO_PIPE_READER_TIMEOUT = 1.0
 # seconds a flush of the AirPlay client must last to count as a pause (a seek resumes at once)
 FLUSH_PAUSE_DELAY = 2.0
+# seconds after a resume in which a flush still belongs to that same start: shairport-sync
+# reports the two from different threads, so the flush can come in last
+FLUSH_AFTER_RESUME_WINDOW = 0.25
 
 
 def airplay_receiver_mdns_host(server_id: str) -> str:
@@ -162,6 +165,8 @@ class _ReceiverDaemon:
     pending_start_task: asyncio.Task[None] | None = None
     # pauses the player once a flush of the AirPlay client is not followed by a resume
     pending_pause_task: asyncio.Task[None] | None = None
+    # loop time of the last resume of the AirPlay client
+    resumed_at: float | None = None
     # the player the source was paused on, which a resume of the AirPlay client plays on again
     paused_player_id: str | None = None
     first_volume_event_received: bool = False  # Track if we've received the first volume event
@@ -1025,12 +1030,18 @@ class AirPlayReceiverProvider(PluginProvider):
         :param play_state: The new play state ("playing", "flushed", "resumed" or "stopped").
         """
         if play_state == "flushed":
+            if (
+                daemon.resumed_at is not None
+                and self.mass.loop.time() - daemon.resumed_at < FLUSH_AFTER_RESUME_WINDOW
+            ):
+                return
             if (player_id := daemon.in_use_by_player) and daemon.pending_pause_task is None:
                 daemon.pending_pause_task = self.mass.create_task(
                     self._pause_after_flush(daemon, player_id)
                 )
             return
         if play_state == "resumed":
+            daemon.resumed_at = self.mass.loop.time()
             self._cancel_pending_pause(daemon)
             if not (player_id := daemon.paused_player_id):
                 return
