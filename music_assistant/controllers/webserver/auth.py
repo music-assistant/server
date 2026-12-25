@@ -20,7 +20,6 @@ from music_assistant_models.auth import (
     AuthToken,
     Role,
     Scope,
-    SignInMethod,
     User,
     UserAuthProvider,
     UserRole,
@@ -79,7 +78,6 @@ from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.jwt_auth import JWTHelper
 from music_assistant.helpers.provider_access import own_music_sources, with_derived_provider_filter
 from music_assistant.helpers.redirect_validation import is_allowed_redirect_url
-from music_assistant.models.auth_provider import AuthProvider
 
 if TYPE_CHECKING:
     from music_assistant.controllers.webserver import WebserverController
@@ -1049,16 +1047,6 @@ class AuthenticationManager:
                 }
             )
         return providers
-
-    def get_sign_in_methods(self) -> list[SignInMethod]:
-        """Return the sign-in methods of the loaded auth providers."""
-        # registered providers rather than initialized ones: signing in needs none of the API
-        # commands loaded_in_mass() registers, and the startup awaits registration only
-        return [
-            provider.get_sign_in_method()
-            for provider in self.mass.providers
-            if isinstance(provider, AuthProvider) and provider.available and not provider.unloading
-        ]
 
     def on_auth_provider_changed(self, instance_id: str, loaded: bool) -> None:
         """

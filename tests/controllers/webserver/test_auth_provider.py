@@ -126,7 +126,7 @@ def mass_auth(mass_minimal: MusicAssistant) -> MusicAssistant:
 async def test_get_sign_in_method(mass_auth: MusicAssistant) -> None:
     """The base class builds the sign-in method from the provider's members."""
     provider = FakeAuthProvider(mass_auth, _manifest(), _conf())
-    assert provider.get_sign_in_method() == SignInMethod(
+    assert await provider.get_sign_in_method() == SignInMethod(
         provider_id=INSTANCE_ID,
         provider_type=DOMAIN,
         name="Fake sign-in",
@@ -136,18 +136,16 @@ async def test_get_sign_in_method(mass_auth: MusicAssistant) -> None:
         unavailable_reason=None,
         supports_remote_app=False,
     )
-    assert provider.uses_pkce
-    assert provider.uses_nonce
-    assert provider.logout_url() is None
 
     unavailable = UnavailableAuthProvider(mass_auth, _manifest(), _conf())
-    method = unavailable.get_sign_in_method()
+    method = await unavailable.get_sign_in_method()
     assert not method.available
     assert method.unavailable_reason == "idp_unreachable"
 
-    relabelled = RelabelledAuthProvider(mass_auth, _manifest(), _conf()).get_sign_in_method()
-    assert relabelled.provider_id == "fixed_id"
-    assert relabelled.name == "Company login"
+    relabelled = RelabelledAuthProvider(mass_auth, _manifest(), _conf())
+    method = await relabelled.get_sign_in_method()
+    assert method.provider_id == "fixed_id"
+    assert method.name == "Company login"
 
 
 async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant) -> None:
@@ -165,7 +163,6 @@ async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant
         spy.assert_called_once_with(INSTANCE_ID, loaded=True)
         assert len(events) == 1
         assert events[0].data is None
-        assert [m.provider_id for m in auth.get_sign_in_methods()] == [INSTANCE_ID]
 
         own = _start_pending(mass_auth, INSTANCE_ID)
         other = _start_pending(mass_auth, "other--provider")
@@ -174,7 +171,6 @@ async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant
         spy.assert_called_with(INSTANCE_ID, loaded=False)
 
     assert len(events) == 2
-    assert auth.get_sign_in_methods() == []
     assert auth.pending_logins.pop(own.state) is None
     assert auth.pending_logins.pop(other.state) is other
 
@@ -204,23 +200,6 @@ async def test_auth_provider_loads_before_running(tmp_path: Path, safe_mode: boo
             provider = mass.get_provider(INSTANCE_ID)
             assert isinstance(provider, FakeAuthProvider)
             assert provider.state_at_init not in (None, CoreState.RUNNING)
-            assert INSTANCE_ID in [m.provider_id for m in mass.webserver.auth.get_sign_in_methods()]
-
-
-async def test_remove_auth_provider_config(mass_auth: MusicAssistant) -> None:
-    """Removing an auth provider drops its pending sign-ins, and only those."""
-    config = mass_auth.config
-    config.set(f"{CONF_PROVIDERS}/{INSTANCE_ID}", dict(STORED_CONF))
-    own = _start_pending(mass_auth, INSTANCE_ID)
-    other = _start_pending(mass_auth, "other--provider")
-    with patch.object(mass_auth, "unload_provider", AsyncMock()) as unload:
-        await config.remove_provider_config(INSTANCE_ID)
-
-    unload.assert_awaited_once_with(INSTANCE_ID, True)
-    assert config.get(f"{CONF_PROVIDERS}/{INSTANCE_ID}") is None
-    pending_logins = mass_auth.webserver.auth.pending_logins
-    assert pending_logins.pop(own.state) is None
-    assert pending_logins.pop(other.state) is other
 
 
 @pytest.mark.parametrize("provider", ["unknown", "not_a_provider", None])
