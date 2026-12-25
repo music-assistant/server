@@ -3489,19 +3489,5 @@
   "provider.ytmusic.errors.cookies_expired": "Your YouTube Music cookies have expired. Reconfigure this provider with fresh cookies, and close the browser window you exported them from right away.",
   "provider.ytmusic.errors.po_token_server_unreachable": "The PO Token server is not reachable. Make sure the YT Music PO Token Generator is installed and running.",
   "provider.ytmusic.manifest.description": "Stream songs and podcasts from YouTube Music.",
-  "provider.ytmusic.media.recommendations.mixed_for_you.name": "Mixed for you",
-  "provider.zvuk_music.config_entries.quality.description": "Select preferred audio quality.",
-  "provider.zvuk_music.config_entries.quality.label": "Audio quality",
-  "provider.zvuk_music.config_entries.quality.options.high": "High (320 kbps)",
-  "provider.zvuk_music.config_entries.quality.options.lossless": "Lossless (FLAC)",
-  "provider.zvuk_music.config_entries.token.description": "Enter your Zvuk Music X-Auth-Token. See the documentation for how to obtain it.",
-  "provider.zvuk_music.config_entries.token.label": "Zvuk Music Token",
-  "provider.zvuk_music.errors.login_failed": "Could not sign in to Zvuk Music with this token. See the documentation for how to obtain a fresh X-Auth-Token.",
-  "provider.zvuk_music.manifest.description": "Stream music from Zvuk Music service.",
-  "provider.zvuk_music.media.folder.editorial.name": "Collections",
-  "provider.zvuk_music.media.folder.made_for_you.name": "Made for you",
-  "provider.zvuk_music.media.recommendations.editorial.name": "Collections",
-  "provider.zvuk_music.media.recommendations.editorial.subtitle": "Editorial playlists from Zvuk by genre",
-  "provider.zvuk_music.setup_flow.user.description": "Music Assistant needs your personal Zvuk X-Auth-Token to reach your account and library.",
-  "provider.zvuk_music.setup_flow.user.title": "Connect to Zvuk"
+  "provider.ytmusic.media.recommendations.mixed_for_you.name": "Mixed for you"
 }
