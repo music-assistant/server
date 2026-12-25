@@ -112,6 +112,7 @@ from music_assistant.providers.sonos.const import (
     PREVIOUS_ITEMS,
     RENDERING_CONTROL_SERVICE,
     SOURCE_AIRPLAY,
+    SOURCE_EXTERNAL,
     SOURCE_LINE_IN,
     SOURCE_LINE_IN_OF,
     SOURCE_MUSIC_ASSISTANT,
@@ -352,6 +353,8 @@ class SonosPlayer(PlayerProtocol):
         self._moved_to: asyncio.Future[str] | None = None
         # the item this speaker took over from the leader of its group while it played
         self._taken_over_item_id: str | None = None
+        # the item the speaker last reported while it played out of a session of ours
+        self._own_item_id: str | None = None
         # the members the running AirPlay group restore still has to bring back
         self._airplay_rejoin_members: set[str] = set()
         # the AirPlay session on the speaker is Music Assistant's own; the speaker keeps
@@ -1773,6 +1776,8 @@ class SonosPlayer(PlayerProtocol):
         foreign_session = active_service == MusicService.MUSIC_ASSISTANT and not (
             group_parent or self
         )._plays_own_session(active_group)
+        if active_service == MusicService.MUSIC_ASSISTANT and not foreign_session:
+            self._own_item_id = active_group.playback_item_id
         playing = self._attr_playback_state == PlaybackState.PLAYING
         if container_type != ContainerType.AIRPLAY:
             self._own_airplay_session = False
@@ -1819,6 +1824,8 @@ class SonosPlayer(PlayerProtocol):
             self._attr_active_source = active_service
         elif container_type:
             self._attr_active_source = container_type
+        elif (group_parent or self)._plays_nameless_load(active_group):
+            self._attr_active_source = SOURCE_EXTERNAL
         else:
             # the player has nothing loaded at all (empty queue and no service active)
             self._attr_active_source = None
@@ -2075,7 +2082,7 @@ class SonosPlayer(PlayerProtocol):
             self._attr_source_list.append(
                 PlayerSource(
                     id=source_id,
-                    name=source_id,
+                    name="External source" if source_id == SOURCE_EXTERNAL else source_id,
                     passive=True,
                     # the speaker reports the action for its current state only
                     can_play_pause=actions.get("canPlay", False) or actions.get("canPause", False),
@@ -2391,6 +2398,25 @@ class SonosPlayer(PlayerProtocol):
         # the library forgets our session on a reconnect, the queue we loaded is kept until a
         # stop or an eviction
         return group.active_session_id is not None or self._playing_queue_id() is not None
+
+    def _plays_nameless_load(self, group: SonosGroup) -> bool:
+        """
+        Return whether a group without a named source plays what another controller loaded.
+
+        That is a URL without a title or the speaker's own queue.
+
+        :param group: The group this player coordinates, as a connection reports it.
+        """
+        if (
+            not group.playback_metadata.get("container")
+            or PLAYBACK_STATE_MAP[group.playback_state] == PlaybackState.IDLE
+            or self._plays_own_session(group)
+        ):
+            return False
+        # our own playback is nameless for a moment as well: at a stop the speaker drops the
+        # name before it reports idle, and an AirPlay session plays before it is named, without
+        # an item
+        return group.playback_item_id not in (None, self._own_item_id)
 
     def _plays_item_in_parts(self, group: SonosGroup) -> bool:
         """
