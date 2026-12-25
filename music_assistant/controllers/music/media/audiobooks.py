@@ -22,6 +22,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     ItemMappingSummary,
     MediaCollection,
+    MediaItemCollection,
     ProviderMapping,
     UniqueList,
 )
@@ -730,7 +731,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         self, provider_mappings: Iterable[ProviderMapping]
     ) -> tuple[str, str, dict[str, Any]]:
         """Return extra (columns, joins, params) for the audiobooks sync-details query."""
-        # the sync loop needs the stored authors/narrators (linked and plain)
+        # the sync loop needs the stored authors/narrators (linked and plain) and collections
         # plus the user-scoped resume state to detect changes on the provider side
         params: dict[str, Any] = {}
         # scope the playlog lookup to the user _set_playlog writes for (if any) and
@@ -752,6 +753,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             ) AS artist_links
             , audiobooks.authors AS stored_authors
             , audiobooks.narrators AS stored_narrators
+            , json_extract(audiobooks.metadata, '$.collections') AS collections
             , playlog.fully_played AS fully_played
             , playlog.seconds_played * 1000 AS resume_position_ms
             , playlog.timestamp AS resume_position_timestamp
@@ -790,6 +792,9 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             narrators=tuple(
                 x for x in json_loads(db_row["stored_narrators"] or "[]") if isinstance(x, str)
             ),
+            collections=[
+                MediaItemCollection.from_dict(x) for x in json_loads(db_row["collections"] or "[]")
+            ],
             fully_played=parse_optional_bool(db_row["fully_played"]),
             resume_position_ms=int(resume_position_ms) if resume_position_ms is not None else None,
             resume_position_timestamp=from_utc_timestamp(resume_position_timestamp)

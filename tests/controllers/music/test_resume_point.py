@@ -161,6 +161,7 @@ def test_sync_updates_only_a_winning_resume_point(
         artist_links=frozenset(),
         authors=(),
         narrators=(),
+        collections=[],
         fully_played=stored_point.fully_played if stored_point else None,
         resume_position_ms=stored_point.position_ms if stored_point else None,
         resume_position_timestamp=stored_point.timestamp if stored_point else None,

@@ -48,6 +48,7 @@ from music_assistant_models.media_items import (
     MediaCollection,
     MediaCollectionMetadata,
     MediaItem,
+    MediaItemCollection,
     MediaItemImage,
     MediaItemMetadata,
     MediaItemMetadataSummary,
@@ -274,6 +275,7 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
     # the plain names stored on the audiobook itself
     authors: tuple[str, ...]
     narrators: tuple[str, ...]
+    collections: list[MediaItemCollection]
     fully_played: bool | None
     resume_position_ms: int | None
     resume_position_timestamp: datetime | None
@@ -335,6 +337,18 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
             if prov_names and prov_names != stored_names:
                 return True
         return False
+
+    def collections_changed(self, audiobook: Audiobook) -> bool:
+        """
+        Return True when the provider's collections differ from the stored ones.
+
+        :param audiobook: The audiobook as the provider currently reports it.
+        """
+        # collections are shared by all providers of the book, so only a sole one owns them
+        if {x.provider_instance for x in self.provider_mappings} != {audiobook.provider}:
+            return False
+        prov_collections = audiobook.metadata.collections
+        return prov_collections is not None and prov_collections != self.collections
 
 
 @dataclass(slots=True)

@@ -35,6 +35,7 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    MediaItemCollection,
     MediaItemImage,
     MediaItemMetadata,
     ProviderMapping,
@@ -920,6 +921,7 @@ class MetadataEnrichmentMixin:
         # prefer local providers over online providers
         unique_keys: set[str] = set()
         prov_images: UniqueList[MediaItemImage] | None = None
+        prov_collections: UniqueList[MediaItemCollection] | None = None
         for prov_mapping in sorted(
             audiobook.provider_mappings, key=lambda x: x.priority, reverse=True
         ):
@@ -939,6 +941,8 @@ class MetadataEnrichmentMixin:
                 )
                 if prov_images is None and prov_item.metadata.images:
                     prov_images = prov_item.metadata.images
+                if not prov_collections and prov_item.metadata.collections is not None:
+                    prov_collections = prov_item.metadata.collections
                 audiobook.metadata.update(prov_item.metadata)
                 if audiobook.publisher is None and prov_item.publisher:
                     audiobook.publisher = prov_item.publisher
@@ -953,6 +957,9 @@ class MetadataEnrichmentMixin:
         # images to keep it in sync with the provider; revisit if a picker is added
         if prov_images is not None:
             audiobook.metadata.images = prov_images
+        # replaced as well, or a book moved to another series stays in the old one
+        if prov_collections is not None:
+            audiobook.metadata.collections = prov_collections
 
         # update final item in library database
         # set timestamp, used to determine when this function was last called
