@@ -81,7 +81,7 @@ async def test_changed_library_syncs_and_stores_marker() -> None:
     super_sync.assert_awaited_once_with(MediaType.TRACK)
     [kwargs] = [c.kwargs for c in cache_set.await_args_list if c.kwargs["key"] == STATE_KEY]
     assert kwargs["data"]["marker"] == MARKER
-    assert kwargs["expiration"] == LIBRARY_FULL_SYNC_INTERVAL
+    assert kwargs["expiration"] == 2 * LIBRARY_FULL_SYNC_INTERVAL
 
 
 async def test_old_full_sync_forces_sync() -> None:
