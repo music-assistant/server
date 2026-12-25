@@ -616,6 +616,13 @@ changes them.
   layout: a subwoofer goes into a stereo pair and out again, but stays with a single speaker. Adding takes the speaker as combining
   does; removing lets it go as taking apart does, and the speakers after it move up a number with
   all their `speaker_<n>_*` values, so the numbers stay without a gap.
+- Both commands take an optional second speaker, for two speakers that only together leave a
+  layout. The players controller refuses a call that names a speaker twice or one channel for
+  both speakers, then hands the provider the channels of each speaker in one mapping for an
+  addition (`add_multi_channel_speakers()`) and the numbers for a removal
+  (`remove_multi_channel_speakers()`). What one speaker can play is the provider's to judge. The
+  whole result is checked before anything is stored, so both speakers go in or out, or none
+  does. A removal stores the group again on the speakers that stay.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
   one that is away once it connects again. A speaker belongs to one set; a second request for it
   is refused.
