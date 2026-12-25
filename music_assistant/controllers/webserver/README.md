@@ -164,6 +164,8 @@ Manages individual WebSocket connections:
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once
+- What an auth provider returns: the verified identity (`ExternalIdentity`) or the reason the
+  sign-in fails (`LoginFlowError`)
 - How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
 - PKCE S256 verification of client code verifiers
 
@@ -618,6 +620,22 @@ Sendspin server directly is bound to nothing.
 4. Register provider in `AuthenticationManager._setup_login_providers()`, passing its
    configuration as a `LoginProviderConfig` (subclass it for provider-specific keys, see
    `HomeAssistantProviderConfig`)
+
+A sign-in that happens at another service is a provider of type `auth` in
+`music_assistant/providers/`, with a class that inherits from `AuthProvider`
+([models/auth_provider.py](../../models/auth_provider.py)):
+
+- `build_authorization_url(pending)` returns the URL the browser opens, and
+  `complete_authorization(pending, params)` turns the parameters of the callback into a verified
+  `ExternalIdentity`, or raises a `LoginFlowError` with the translation key of the reason
+- `get_sign_in_method()` describes the button of the provider for the login page, built from
+  `sign_in_method_id`, `sign_in_label`, `icon`, `sign_in_available` and `supports_remote_app()`
+- An enabled auth provider loads before the server runs, in safe mode too, so no sign-in method
+  is missing once clients can connect. One that fails to load does not stop the start
+- Every load and unload sends `AUTH_SIGNIN_METHODS_UPDATED`, and an unload drops the pending
+  sign-ins of that provider
+
+The authentication manager itself signs in through the `LoginProvider` classes above only.
 
 ### Adding New API Endpoints
 
