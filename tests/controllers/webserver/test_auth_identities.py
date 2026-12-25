@@ -477,6 +477,7 @@ async def test_a_user_can_not_unlink_its_last_way_in(
 ) -> None:
     """The last identity of a user without a password stays until there is another way in."""
     _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
+    _load_auth_provider(mass_minimal, "hass_auth", "homeassistant", "Home Assistant")
     user = await auth_manager.create_user(username="person")
     identity_id = await _link(auth_manager, user, kind)
     set_current_user(user)
@@ -524,11 +525,33 @@ async def test_an_identity_without_its_provider_is_no_way_in(
     assert [one.identity_id for one in await auth_manager.get_identities()] == [identity_id]
 
 
+@pytest.mark.parametrize("hass_addon", [False, True])
+async def test_a_home_assistant_account_without_its_provider_is_a_way_in_for_the_add_on_only(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant, hass_addon: bool
+) -> None:
+    """Without its auth provider a Home Assistant account signs in through the add-on only."""
+    _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
+    mass_minimal.running_as_hass_addon = hass_addon
+    user = await auth_manager.create_user(username="person")
+    identity_id = await _link(auth_manager, user, "oidc")
+    await _link(auth_manager, user, "homeassistant")
+    set_current_user(user)
+
+    if hass_addon:
+        await auth_manager.unlink_identity(identity_id)
+        assert not await _is_linked(auth_manager, user, "oidc")
+    else:
+        with pytest.raises(InvalidDataError) as excinfo:
+            await auth_manager.unlink_identity(identity_id)
+        assert excinfo.value.translation_key == "last_sign_in_method"
+
+
 async def test_two_unlinks_at_once_leave_a_way_in(
     auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
 ) -> None:
     """A user that unlinks both of its identities at the same time keeps one of them."""
     _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
+    _load_auth_provider(mass_minimal, "hass_auth", "homeassistant", "Home Assistant")
     user = await auth_manager.create_user(username="person")
     identity_ids = [
         await _link(auth_manager, user, "oidc"),

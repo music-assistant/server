@@ -356,8 +356,11 @@ class IdentityManager:
 
         :param identity: The linked identity.
         """
-        if identity.provider_type == AuthProviderType.HOME_ASSISTANT:
-            # also signs in through the Home Assistant add-on, which needs no auth provider
+        if (
+            identity.provider_type == AuthProviderType.HOME_ASSISTANT
+            and self._auth.mass.running_as_hass_addon
+        ):
+            # the add-on signs a Home Assistant account in without an auth provider
             return True
         return self._auth.get_sign_in_label(identity.provider_id) is not None
 
