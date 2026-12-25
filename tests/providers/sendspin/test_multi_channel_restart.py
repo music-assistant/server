@@ -90,7 +90,8 @@ class _RestartRig:
         self.roles: dict[str, PlayerV1Role] = {}
         for player_id, layout in (case.after | case.before).items():
             player, role = _member(LAYOUT_CLIENT, _OUTPUT_CHANNELS[layout], player_id=player_id)
-            cast("Any", player.provider).get_protocol = self.players.get
+            provider = cast("Any", player.provider)
+            provider.get_protocol = provider.layout_owner = self.players.get
             self.players[player_id], self.roles[player_id] = player, role
         leader = self.leader = self.players[LEADER_ID]
         leader._player = cast("Any", SimpleNamespace(player_id="leader-player"))
