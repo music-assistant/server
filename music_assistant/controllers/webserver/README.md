@@ -361,8 +361,9 @@ What holds for every step:
 - An identity whose user was deleted is linked again as if it were new
 
 The email address of a user is set by an administrator (`auth/user/create` and `auth/user/update`
-take `email`, which needs the `users.manage` scope). The `User` model has no email field yet, so
-the API does not return it.
+take `email`, which needs the `users.manage` scope). It is returned with the user: to the user
+itself (`auth/me`) and to a caller with the `users.read` scope (`auth/user`, `auth/users`). Other
+members only get a `UserSummary`, which has no email address.
 
 The Home Assistant provider overrides `resolve_user`: it keeps its links in `user_auth_providers`
 and its own rules (see the Home Assistant login flow above).

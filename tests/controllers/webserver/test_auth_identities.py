@@ -259,3 +259,29 @@ async def test_a_user_can_not_set_its_own_email(auth_manager: AuthenticationMana
     assert await _get_email(auth_manager, user.user_id) is None
     renamed = await auth_manager.update_user_profile(display_name="Person")
     assert renamed.display_name == "Person"
+
+
+async def test_the_email_of_a_user_is_returned_with_the_user(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The commands that return a user return its email address."""
+    admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
+    set_current_user(admin)
+
+    created = await auth_manager.create_user_with_api(
+        "person", "password123", email="Person@Example.com"
+    )
+    new_user = await auth_manager.create_user("other", email="Other@Example.com")
+
+    assert created.email == "person@example.com"
+    assert new_user.email == "other@example.com"
+    user_info = await auth_manager.get_user_info(created.user_id)
+    assert user_info is not None
+    assert user_info.to_dict()["email"] == "person@example.com"
+    assert {user.username: user.email for user in await auth_manager.list_users()} == {
+        "admin": None,
+        "person": "person@example.com",
+        "other": "other@example.com",
+    }
+    set_current_user(await auth_manager.get_user(created.user_id))
+    assert (await auth_manager.get_current_user_info()).email == "person@example.com"

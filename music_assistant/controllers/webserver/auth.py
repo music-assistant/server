@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from sqlite3 import IntegrityError, OperationalError
 from typing import TYPE_CHECKING, Any, cast
@@ -371,17 +372,7 @@ class AuthenticationManager:
         if not user_row or not (user_row["enabled"] or include_disabled):
             return None
 
-        return User(
-            user_id=user_row["user_id"],
-            username=user_row["username"],
-            role=user_row["role"],
-            enabled=bool(user_row["enabled"]),
-            created_at=datetime.fromisoformat(user_row["created_at"]),
-            display_name=user_row["display_name"],
-            avatar_url=user_row["avatar_url"],
-            preferences=json_loads(user_row["preferences"]),
-            player_filter=json_loads(user_row["player_filter"]),
-        )
+        return _user_from_row(user_row)
 
     async def get_user_by_username(
         self, username: str, *, include_disabled: bool = False
@@ -500,6 +491,7 @@ class AuthenticationManager:
             preferences = {}
         if player_filter is None:
             player_filter = []
+        normalized_email = _normalize_email(email) if email else None
 
         user_data = {
             "user_id": user_id,
@@ -512,7 +504,7 @@ class AuthenticationManager:
             "preferences": json_dumps(preferences),
             "player_filter": json_dumps(player_filter),
             "provider_filter": "[]",
-            "email": _normalize_email(email) if email else None,
+            "email": normalized_email,
         }
 
         await self.database.insert("users", user_data)
@@ -527,6 +519,7 @@ class AuthenticationManager:
             avatar_url=avatar_url,
             preferences=preferences,
             player_filter=player_filter,
+            email=normalized_email,
         )
 
         # If this is the first non-system user, migrate playlog entries to them
@@ -966,22 +959,7 @@ class AuthenticationManager:
         :return: List of user objects.
         """
         user_rows = await self.database.get_rows("users", limit=1000)
-        users = []
-        for row in user_rows:
-            users.append(
-                User(
-                    user_id=row["user_id"],
-                    username=row["username"],
-                    role=row["role"],
-                    enabled=bool(row["enabled"]),
-                    created_at=datetime.fromisoformat(row["created_at"]),
-                    display_name=row["display_name"],
-                    avatar_url=row["avatar_url"],
-                    preferences=json_loads(row["preferences"]),
-                    player_filter=json_loads(row["player_filter"]),
-                )
-            )
-        return [with_derived_provider_filter(self.mass, user) for user in users]
+        return [with_derived_provider_filter(self.mass, _user_from_row(row)) for row in user_rows]
 
     async def update_user_role(self, user_id: str, new_role: str, admin_user: User) -> bool:
         """
@@ -1011,7 +989,7 @@ class AuthenticationManager:
         # config.providers.own is the scope a member needs to manage the sources it owns. A user
         # that owns one is not given a role without it, or it would keep the source with no way
         # left to manage it.
-        user_with_new_role = User(user_id=user_id, username=user_row["username"], role=new_role)
+        user_with_new_role = replace(_user_from_row(user_row), role=new_role)
         if not has_scope(user_with_new_role, Scope.CONFIG_PROVIDERS_OWN) and own_music_sources(
             self.mass, user_with_new_role
         ):
@@ -1089,9 +1067,7 @@ class AuthenticationManager:
 
         # A disabled account's tokens stop authenticating, so credentials bound to its
         # access must be withdrawn with them (they return on the next login after enable).
-        self._notify_user_access_revoked(
-            User(user_id=user_row["user_id"], username=user_row["username"], role=user_row["role"])
-        )
+        self._notify_user_access_revoked(_user_from_row(user_row))
 
         self.logger.info("User account disabled (user_id=%s)", user_id)
 
@@ -1730,9 +1706,7 @@ class AuthenticationManager:
 
         # The token rows are removed directly rather than through revoke_tokens_for_user,
         # so nothing else announces the withdrawal for credentials bound to this user.
-        self._notify_user_access_revoked(
-            User(user_id=user_row["user_id"], username=user_row["username"], role=user_row["role"])
-        )
+        self._notify_user_access_revoked(_user_from_row(user_row))
 
         # the playlists it owned or was given access to outlive it as well; this comes last
         # so the sockets of the user are gone before the deletion first awaits
@@ -3349,6 +3323,26 @@ def _refuse_system_user(username: str) -> None:
             "or given another role or password.",
             translation_key="system_user_protected",
         )
+
+
+def _user_from_row(row: Mapping[str, Any]) -> User:
+    """
+    Build a user from its users row.
+
+    :param row: The users row.
+    """
+    return User(
+        user_id=row["user_id"],
+        username=row["username"],
+        role=row["role"],
+        enabled=bool(row["enabled"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+        display_name=row["display_name"],
+        avatar_url=row["avatar_url"],
+        preferences=json_loads(row["preferences"]),
+        player_filter=json_loads(row["player_filter"]),
+        email=row["email"],
+    )
 
 
 def _normalize_email(email: str) -> str | None:
