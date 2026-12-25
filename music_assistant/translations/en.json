@@ -1892,6 +1892,7 @@
   "provider.hass.setup_flow.auth.title": "Sign in to Home Assistant",
   "provider.hass.setup_flow.user.description": "Enter the URL of your Home Assistant instance. Continue to sign in, or paste a long-lived access token to skip the browser step.",
   "provider.hass.setup_flow.user.title": "Connect to Home Assistant",
+  "provider.hass_auth.manifest.description": "Sign in to Music Assistant with your Home Assistant account.",
   "provider.hass_players.config_entries.players.description": "Specify which HA media_player entity id's you like to import as players in Music Assistant.\n\nNote that only Media player entities will be listed which are compatible with Music Assistant.",
   "provider.hass_players.config_entries.players.label": "Player entities",
   "provider.hass_players.config_entries.warn_hass_integration.label": "Music Assistant has native support for this player type - it is strongly recommended to use that instead of the generic version that comes through Home Assistant.",
