@@ -880,7 +880,7 @@
     'duration': 224,
     'external_ids': list([
       list([
-        'musicbrainz_recordingid',
+        'musicbrainz_trackid',
         '17d1019d-d4f4-326c-b4bb-d8aec2607bd7',
       ]),
     ]),

@@ -24,6 +24,7 @@ from music_assistant.controllers.dashboard.controller import (
     ALL_DASHBOARD_TYPES,
     DASHBOARD_VIEWER_USERNAME,
     NOW_PLAYING_WAVEFORM_KEY,
+    URL_DASHBOARD_EXPIRY_SECONDS,
     VIEWER_KEY_PARAM,
     _Cast,
     _RegisteredDashboard,
@@ -97,7 +98,7 @@ async def test_resolve_dashboard_url_uses_https_base_url_when_configured() -> No
 
 
 async def test_resolve_dashboard_url_uses_remote_access_when_no_https_base() -> None:
-    """Falls back to the app.music-assistant.io signaling portal, including the remote_id."""
+    """Falls back to the app.music-assistant.io portal, with the remote_id and the local url."""
     controller = _make_controller()
     controller.mass.webserver.base_url = "http://192.168.1.10:8095"  # type: ignore[misc]
     controller.mass.webserver.remote_access.is_enabled = True  # type: ignore[misc]
@@ -111,7 +112,12 @@ async def test_resolve_dashboard_url_uses_remote_access_when_no_https_base() -> 
 
     assert url.startswith("https://app.music-assistant.io/stable/?")
     query = _query(url)
-    assert query == {"remote_id": "remote123", "dashboard": "code456", "path": "/party"}
+    assert query == {
+        "remote_id": "remote123",
+        "local_url": "http://192.168.1.10:8095",
+        "dashboard": "code456",
+        "path": "/party",
+    }
 
 
 async def test_resolve_dashboard_url_uses_https_external_url_when_base_is_http() -> None:
@@ -1107,20 +1113,6 @@ async def test_get_dashboard_sessions_returns_stored_sessions() -> None:
     assert sessions == [session]
 
 
-async def test_get_url_for_dashboard_returns_resolved_url() -> None:
-    """An authorized caller gets a thin wrapper around URL resolution."""
-    controller = _make_controller()
-    controller.mass.webserver.base_url = "https://mass.example.com"  # type: ignore[misc]
-
-    with (
-        patch.object(DashboardController, "_can_resolve_url_for_caller", return_value=(True, None)),
-        patch.object(DashboardController, "_get_dashboard_code", AsyncMock(return_value="code456")),
-    ):
-        url = await controller.get_url_for_dashboard(DashboardType.PARTY)
-
-    assert _query(url) == {"dashboard": "code456", "path": "/party"}
-
-
 async def test_get_url_for_dashboard_allows_users_invite_scope() -> None:
     """A user holding the users.invite scope may resolve any dashboard url."""
     controller = _make_controller()
@@ -1140,7 +1132,9 @@ async def test_get_url_for_dashboard_allows_users_invite_scope() -> None:
     ):
         url = await controller.get_url_for_dashboard(DashboardType.PARTY)
 
-    assert _query(url) == {"dashboard": "code456", "path": "/party"}
+    assert _query(url)["dashboard"] == "code456"
+    assert urlparse(_query(url)["path"]).path == "/party"
+    assert _route_query(url).keys() == {"dashboard_id", VIEWER_KEY_PARAM}
 
 
 async def test_get_url_for_dashboard_allows_owner_with_matching_session() -> None:
@@ -1230,6 +1224,95 @@ async def test_get_url_for_dashboard_now_playing_session_must_match_player() -> 
         pytest.raises(InsufficientPermissions),
     ):
         await controller.get_url_for_dashboard(DashboardType.NOW_PLAYING, player_id="player2")
+
+
+async def _get_now_playing_url_query(controller: DashboardController) -> dict[str, str]:
+    """Return the Now Playing route query for user-1 with the users.invite scope."""
+    controller.mass.webserver.base_url = "https://mass.example.com"  # type: ignore[misc]
+    with (
+        patch(
+            "music_assistant.controllers.dashboard.controller.get_current_user",
+            return_value=_owner_user("user-1", None),
+        ),
+        patch(
+            "music_assistant.controllers.dashboard.controller.has_scope",
+            return_value=True,
+        ),
+        patch.object(DashboardController, "_get_dashboard_code", AsyncMock(return_value="code456")),
+    ):
+        url = await controller.get_url_for_dashboard(DashboardType.NOW_PLAYING, player_id="player1")
+    return _route_query(url)
+
+
+async def test_url_dashboard_follows_the_callers_preferences() -> None:
+    """A URL dashboard follows the caller's settings without appearing in the session list."""
+    controller = _make_controller()
+    controller.mass.webserver.auth.get_user = AsyncMock(  # type: ignore[method-assign]
+        return_value=_owner_user("user-1", {NOW_PLAYING_WAVEFORM_KEY: False, "theme": "dark"})
+    )
+
+    route_query = await _get_now_playing_url_query(controller)
+
+    assert route_query["player"] == "player1"
+    prefs = await controller.get_viewer_preferences(
+        route_query["dashboard_id"], route_query[VIEWER_KEY_PARAM]
+    )
+    assert prefs == {NOW_PLAYING_WAVEFORM_KEY: False}
+    controller.mass.webserver.auth.get_user.assert_awaited_once_with("user-1")
+    assert await controller.get_dashboard_sessions() == []
+
+
+async def test_get_url_skips_url_dashboard_for_ambiguous_display() -> None:
+    """Two matching displays prevent URL dashboard creation even with users.invite."""
+    controller = _make_controller()
+    with patch(
+        "music_assistant.controllers.dashboard.controller.get_current_client_id",
+        return_value="bridge",
+    ):
+        for name in ("left", "right"):
+            await controller.register_dashboard(name, name)
+            _add_cast(controller, name, DashboardType.NOW_PLAYING, player_id="player1")
+        route_query = await _get_now_playing_url_query(controller)
+
+    assert route_query == {"player": "player1"}
+    assert controller._url_dashboards == {}
+
+
+async def test_url_dashboard_receives_preference_changes() -> None:
+    """A changed setting notifies the URL dashboard viewer without listing a session."""
+    controller = _make_controller()
+    await _get_now_playing_url_query(controller)
+
+    controller.notify_user_preferences_changed(
+        "user-1", {NOW_PLAYING_WAVEFORM_KEY: True}, {NOW_PLAYING_WAVEFORM_KEY: False}
+    )
+
+    controller.mass.signal_event.assert_called_once_with(  # type: ignore[attr-defined]
+        EventType.DASHBOARD_SESSIONS_UPDATED, data=[]
+    )
+
+
+async def test_url_dashboard_expires() -> None:
+    """A URL dashboard expires even if the viewer stays connected."""
+    controller = _make_controller()
+    controller.mass.webserver.auth.get_user = AsyncMock(  # type: ignore[method-assign]
+        return_value=_owner_user("user-1", {NOW_PLAYING_WAVEFORM_KEY: False})
+    )
+    route_query = await _get_now_playing_url_query(controller)
+    dashboard_id, viewer_key = route_query["dashboard_id"], route_query[VIEWER_KEY_PARAM]
+    with patch(
+        "music_assistant.controllers.dashboard.controller.get_current_client_id",
+        return_value="viewer1",
+    ):
+        assert await controller.get_viewer_preferences(dashboard_id, viewer_key) == {
+            NOW_PLAYING_WAVEFORM_KEY: False
+        }
+        delay, expire, *args = controller.mass.call_later.call_args.args  # type: ignore[attr-defined]
+        assert delay == URL_DASHBOARD_EXPIRY_SECONDS
+        expire(*args)
+
+        with pytest.raises(InsufficientPermissions):
+            await controller.get_viewer_preferences(dashboard_id, viewer_key)
 
 
 async def test_handle_client_disconnected_removes_owned_registrations_and_sessions() -> None:

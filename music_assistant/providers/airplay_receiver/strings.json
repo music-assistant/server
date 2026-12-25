@@ -7,6 +7,10 @@
     "publish_name_template": {
       "label": "[%key:common::config_entries::publish_name_template::label%]",
       "description": "How each receiver shown in the AirPlay device list is named, based on the connected player's name."
+    },
+    "lip_sync_correction": {
+      "label": "Lip sync correction for {0} (ms)",
+      "description": "Increase this when you AirPlay a video to this player and the sound comes after the picture. The sound then plays this many milliseconds earlier. A player that lags further behind than the maximum stays a little late. Saving a new value disconnects the device that is playing to this player."
     }
   },
   "setup_flow": {

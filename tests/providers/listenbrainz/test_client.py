@@ -10,11 +10,12 @@ import pytest
 from aiohttp import ClientResponseError, ClientSession, ClientTimeout, web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.errors import RetriesExhausted
+from music_assistant_models.errors import LoginFailed, RetriesExhausted
 
 from music_assistant.constants import MASS_USER_AGENT
 from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
-from music_assistant.providers.musicbrainz.listenbrainz import (
+from music_assistant.providers.listenbrainz.client import (
+    LB_BASE_URL,
     REQUEST_TIMEOUT,
     TOP_TRACKS_LIMIT,
     ListenBrainzClient,
@@ -24,6 +25,7 @@ from music_assistant.providers.musicbrainz.listenbrainz import (
 from .helpers import (
     RADIOHEAD_MBID,
     TOP_RECORDINGS_URL,
+    USER_TOKEN,
     answer_listenbrainz,
     own_throttler,
     recorded_answer,
@@ -38,12 +40,12 @@ WEEK = 7 * 24 * 3600
 DAY = 24 * 3600
 # the moment the cache and the throttler see as now, so no test depends on the wall clock
 NOW = 1_800_000_000
-OTHER_ARTIST_MBID = "8ed2e0b3-aa4c-4e13-bec3-dc7393ed4d6b"
+HEADERS = {"User-Agent": MASS_USER_AGENT, "Authorization": f"Token {USER_TOKEN}"}
 USER_A = User(user_id="user-a", username="user-a", role=UserRole.USER)
 USER_B = User(user_id="user-b", username="user-b", role=UserRole.USER)
 CACHE_CLOCK = "music_assistant.controllers.cache.controller.time"
 THROTTLER_CLOCK = "music_assistant.helpers.throttle_retry.time"
-CLIENT = "music_assistant.providers.musicbrainz.listenbrainz"
+CLIENT = "music_assistant.providers.listenbrainz.client"
 # how long a test waits for something the code under test does in real time
 DEADLINE = 10
 
@@ -52,7 +54,7 @@ DEADLINE = 10
 async def client(mass_minimal: MusicAssistant) -> ListenBrainzClient:
     """Return a client on a real cache."""
     await mass_minimal.cache._setup_database()
-    client = ListenBrainzClient(mass_minimal)
+    client = ListenBrainzClient(mass_minimal, USER_TOKEN)
     client.throttler = own_throttler()
     return client
 
@@ -85,10 +87,8 @@ async def test_most_listened_recording_of_each_title_is_kept_up_to_the_cap(
     ]
     creep = next(recording for recording in top.recordings if recording.name == "Creep")
     assert creep.recording_mbid == answer[4]["recording_mbid"]
-    # the whole list in one request, without a query parameter or a token
-    get.assert_called_once_with(
-        TOP_RECORDINGS_URL, headers={"User-Agent": MASS_USER_AGENT}, timeout=REQUEST_TIMEOUT
-    )
+    # the whole list in one request, without a query parameter
+    get.assert_called_once_with(TOP_RECORDINGS_URL, headers=HEADERS, timeout=REQUEST_TIMEOUT)
 
 
 async def test_recording_not_credited_to_the_artist_is_left_out(
@@ -169,13 +169,9 @@ async def test_list_is_kept_for_a_week(client: ListenBrainzClient) -> None:
     assert kept.recordings == first.recordings
 
 
-async def test_401_is_no_list_kept_for_a_day(client: ListenBrainzClient) -> None:
-    """A 401 means no list, for that artist only, and ListenBrainz is asked again a day later."""
-    get = answer_listenbrainz(
-        client.mass,
-        status=401,
-        body={"code": 401, "error": "you need to provide an Auth token for this endpoint."},
-    )
+async def test_no_list_is_kept_for_a_day(client: ListenBrainzClient) -> None:
+    """An artist ListenBrainz has no list for is asked for again a day later."""
+    get = answer_listenbrainz(client.mass, body=[])
 
     with patch(CACHE_CLOCK) as clock:
         clock.time.return_value = NOW
@@ -183,12 +179,53 @@ async def test_401_is_no_list_kept_for_a_day(client: ListenBrainzClient) -> None
         clock.time.return_value = NOW + DAY
         assert (await client.get_top_recordings(RADIOHEAD_MBID)).recordings == []
         assert get.call_count == 1
-        # an artist ListenBrainz does not know answers the same 401, the others are asked
-        await client.get_top_recordings(OTHER_ARTIST_MBID)
-        assert get.call_count == 2
         clock.time.return_value = NOW + DAY + 1
         await client.get_top_recordings(RADIOHEAD_MBID)
-    assert get.call_count == 3
+    assert get.call_count == 2
+
+
+async def test_rejected_token_is_no_empty_list(client: ListenBrainzClient) -> None:
+    """A rejected user token fails the call and keeps nothing for the artist."""
+    get = answer_listenbrainz(client.mass, status=401, body={"code": 401})
+
+    for _ in range(2):
+        with pytest.raises(LoginFailed) as raised:
+            await client.get_top_recordings(RADIOHEAD_MBID)
+        assert raised.value.translation_key == "token_invalid"
+
+    assert get.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "valid"),
+    [
+        (200, {"code": 200, "message": "Token valid.", "valid": True, "user_name": "me"}, True),
+        (200, {"code": 200, "message": "Token invalid.", "valid": False}, False),
+        (401, {"code": 401, "error": "Invalid authorization token."}, False),
+    ],
+    ids=["valid", "invalid", "refused"],
+)
+async def test_validate_token(
+    client: ListenBrainzClient, status: int, body: dict[str, Any], valid: bool
+) -> None:
+    """ListenBrainz is asked whether it knows the user token."""
+    get = answer_listenbrainz(client.mass, status=status, body=body)
+
+    assert await client.validate_token() is valid
+
+    get.assert_called_once_with(
+        f"{LB_BASE_URL}/validate-token", headers=HEADERS, timeout=REQUEST_TIMEOUT
+    )
+
+
+async def test_validate_token_fails_when_listenbrainz_has_trouble(
+    client: ListenBrainzClient,
+) -> None:
+    """An error of ListenBrainz says nothing about the token."""
+    answer_listenbrainz(client.mass, status=503)
+
+    with pytest.raises(ClientResponseError):
+        await client.validate_token()
 
 
 async def test_rate_limit_is_not_retried_and_holds_back_the_next_call(

@@ -36,7 +36,7 @@ from music_assistant.providers.party import (
     CONF_PREVENT_DUPLICATE_TRACKS,
     PartyPlugin,
 )
-from tests.common import use_queue_id_binding
+from tests.common import bind_queue_id, use_queue_id_binding
 
 
 def _create_party_plugin() -> PartyPlugin:
@@ -423,7 +423,7 @@ async def test_listen_in_attaches_guest_player() -> None:
     """Listen-in attaches the guest's web player to the session."""
     plugin = _create_session_test_plugin(SharedPlaybackMode.REMOTE.value)
     session = MagicMock()
-    session.queue_id = plugin.mass.player_queues.queue_id_for("sendspin_virtual_party")
+    session.queue_id = bind_queue_id(plugin.mass.player_queues, "sendspin_virtual_party")
 
     async def _assert_locked(_web_player_id: str) -> None:
         assert plugin._session_lock.locked()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 from itertools import count
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -14,6 +15,8 @@ from music_assistant_models.enums import MediaType, StreamType
 from music_assistant_models.errors import MediaNotFoundError, UnsupportedFeaturedException
 from music_assistant_models.media_items import BrowseFolder
 
+from music_assistant.controllers.streams.constants import STREAMDETAILS_HLS_START_SECONDS_KEY
+from music_assistant.providers.siriusxm import streaming
 from music_assistant.providers.siriusxm.constants import (
     BROWSE_CHANNELS,
     BROWSE_GENRES,
@@ -289,6 +292,50 @@ async def test_update_stream_metadata_clears_during_ads(
     assert streamdetails.stream_metadata is None
 
 
+async def test_update_stream_metadata_waits_for_the_listener(
+    provider: SiriusXMProvider, stub_client: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new song shows when the listener, who plays behind the live edge, reaches it."""
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(streaming, "time", Mock(time=lambda: clock[0]))
+    stub_client.get_now_playing = AsyncMock(return_value=_cut("Le Freak", clock[0] - 120))
+    streamdetails = await provider.get_stream_details(CHANNEL_ID, MediaType.RADIO)
+    # as the core does when it starts the HLS stream 30 seconds behind the live edge
+    streamdetails.data = {**(streamdetails.data or {}), STREAMDETAILS_HLS_START_SECONDS_KEY: 30}
+    stub_client.get_now_playing.return_value = _cut("Good Times", clock[0])
+
+    await provider.streaming_manager.update_stream_metadata(streamdetails, 15)
+    assert streamdetails.stream_metadata is not None
+    assert streamdetails.stream_metadata.title == "Le Freak"
+
+    clock[0] += 30
+    await provider.streaming_manager.update_stream_metadata(streamdetails, 45)
+    assert streamdetails.stream_metadata.title == "Le Freak"
+    assert streamdetails.stream_metadata_update_interval == 7
+
+    clock[0] += 7
+    await provider.streaming_manager.update_stream_metadata(streamdetails, 52)
+    assert streamdetails.stream_metadata.title == "Good Times"
+
+
+async def test_update_stream_metadata_shows_station_until_first_cut_is_heard(
+    provider: SiriusXMProvider, stub_client: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tuned in just after a song change, the player shows the station until that song plays."""
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(streaming, "time", Mock(time=lambda: clock[0]))
+    stub_client.get_now_playing = AsyncMock(return_value=_cut("Good Times", clock[0] - 25))
+
+    streamdetails = await provider.get_stream_details(CHANNEL_ID, MediaType.RADIO)
+    assert streamdetails.stream_metadata is None
+    assert streamdetails.stream_metadata_update_interval == 5
+
+    # a failing feed is not asked again every second
+    stub_client.get_now_playing.side_effect = RuntimeError("boom")
+    await provider.streaming_manager.update_stream_metadata(streamdetails, 15)
+    assert streamdetails.stream_metadata_update_interval == 15
+
+
 @pytest.mark.usefixtures("stub_client")
 async def test_library_names_are_not_numbered(provider: SiriusXMProvider) -> None:
     """The number prefix is for browsing; library items keep the plain name."""
@@ -425,3 +472,13 @@ async def test_search_uses_stations_from_the_search_response(
 
     assert [p.name for p in results.playlists] == ["Dean Martin"]
     stub_client.search_artist_stations.assert_not_awaited()
+
+
+def _cut(title: str, started_at: float) -> NowPlaying:
+    """Build a now-playing cut as the SiriusXM feed times it."""
+    return NowPlaying(
+        channel_id=CHANNEL_ID,
+        title=title,
+        artist="Chic",
+        started_at=datetime.fromtimestamp(started_at, UTC).isoformat().replace("+00:00", "Z"),
+    )

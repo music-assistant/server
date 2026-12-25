@@ -45,6 +45,7 @@ from __future__ import annotations
 import html
 from collections.abc import AsyncGenerator, Sequence
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from aiohttp import web
 from music_assistant_models.config_entries import ConfigActionResult
@@ -193,8 +194,12 @@ class MyDemoPluginprovider(PluginProvider):
         # look the item up yourself, as below.
         # Answer nothing, or a ConfigActionResult with a message the app shows and/or a url
         # it opens once; its translation_key is looked up in config_actions of strings.json.
+        # A provider that declares a "page" can also answer open_page: a path relative to that
+        # page, with an optional query, that the app opens (show_on_page below).
         # Raise a MusicAssistantError to tell the user the action failed: get_item_by_uri
         # below raises MediaNotFoundError for an unknown item.
+        if action_id == "show_on_page":
+            return ConfigActionResult(open_page=f"item?uri={quote(uri)}")
         if action_id != "show_item":
             return await super().handle_menu_action(action_id, uri, player_id)
         item = await self.mass.music.get_item_by_uri(uri)
@@ -255,10 +260,11 @@ class MyDemoPluginprovider(PluginProvider):
         # through relative urls to its own sub-paths.
         user = get_current_user()
         name = user.display_name or user.username if user else ""
-        return web.Response(
-            text=f"<!doctype html><p>Hello {html.escape(name)}, from the demo plugin.</p>",
-            content_type="text/html",
-        )
+        text = f"<!doctype html><p>Hello {html.escape(name)}, from the demo plugin.</p>"
+        if path == "item":
+            # the path the show_on_page menu action answers
+            text += f"<p>You chose {html.escape(request.query.get('uri', ''))}.</p>"
+        return web.Response(text=text, content_type="text/html")
 
     async def get_audio_sources(self) -> list[AudioSource]:
         """Return the AudioSources this plugin currently exposes."""
@@ -322,6 +328,12 @@ class MyDemoPluginprovider(PluginProvider):
         # mass.players.audio_sources.update_metadata(owner_player_id, ...), with the
         # owner_player_id that on_source_selected received.
         #
+        # Set needs_pacing=True when your source can deliver audio faster than
+        # it plays (a decoder, a sink that is read on demand, or this demo's
+        # silence); the server then holds it to playback speed. Leave it off
+        # for audio a sender pushes at playback pace (a receiver such as
+        # AirPlay or VBAN).
+        #
         # Silence-during-pause contract:
         # - stream_type=CUSTOM: the server wraps your audio generator with a
         #   silence-keepalive, so you can just stop yielding bytes while the
@@ -346,6 +358,7 @@ class MyDemoPluginprovider(PluginProvider):
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.CUSTOM,
             stream_metadata=StreamMetadata(title=self.name),
+            needs_pacing=True,
         )
 
     async def get_audio_stream(

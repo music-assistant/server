@@ -31,6 +31,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     CONF_SAMPLE_RATES,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -411,6 +412,16 @@ class RaumfeldPlayer(PlayerProtocol):
         # self-describing, so a joiner locks on cleanly regardless - hence lossless
         # compressed, not uncompressed.
         return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata:
+        """Return basic: the Raumfeld app follows the titles in the continuous stream."""
+        # The stream never changes - it is one flow for the whole queue - so the ICY
+        # StreamTitle, which the host parses out of the relayed stream, is how the Raumfeld
+        # app follows the title of each track. "basic" rather than "full": the cover link
+        # "full" adds (StreamURL) is not used by the Raumfeld app, and "full" writes the
+        # stream in large blocks that a zone can run dry on at a track change.
+        return IcyMetadata.BASIC
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return the player-specific config entries (sample-rate / bit-depth options)."""

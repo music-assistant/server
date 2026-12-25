@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 from asyncio import Semaphore, Task, TaskGroup
 from collections.abc import AsyncGenerator, Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -38,7 +39,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
 from .constants import (
@@ -48,6 +49,7 @@ from .constants import (
     CACHE_CATEGORY_PODCAST_EPISODE,
     CACHE_CATEGORY_PODCAST_EPISODES,
     CACHE_EXPIRATION_AUDIOBOOK,
+    CACHE_EXPIRATION_AUDIOBOOK_WITHOUT_CHAPTERS,
     CACHE_EXPIRATION_PODCAST,
     CACHE_EXPIRATION_PODCAST_EPISODE,
     CACHE_EXPIRATION_PODCAST_EPISODES,
@@ -348,7 +350,11 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
             provider=self.instance_id,
             category=CACHE_CATEGORY_AUDIOBOOK,
             data=media_item.to_dict(),
-            expiration=CACHE_EXPIRATION_AUDIOBOOK,
+            expiration=(
+                CACHE_EXPIRATION_AUDIOBOOK
+                if media_item.metadata.chapters
+                else CACHE_EXPIRATION_AUDIOBOOK_WITHOUT_CHAPTERS
+            ),
         )
         return cast("Audiobook", media_item)
 
@@ -522,7 +528,12 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
             consumable_id = str(episode.get("id") or "").strip()
             if not consumable_id:
                 return None
-            async with episode_semaphore:
+            # the library sync refreshes the list of a podcast with a new episode count, which
+            # leaves the cached details of its episodes valid
+            keep_details = (
+                self.mass.cache.handle_refresh(False) if SYNC_RUN_STATE.get() else nullcontext()
+            )
+            async with episode_semaphore, keep_details:
                 try:
                     return await self.get_podcast_episode(consumable_id, use_cache=True)
                 except (MediaNotFoundError, ProviderUnavailableError, InvalidDataError) as err:
@@ -533,11 +544,15 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
                     )
                     return None
 
+        podcast = await self.get_podcast(prov_podcast_id, use_cache=use_cache)
+        # a cached episode list only holds while the podcast reports the same episode count
+        episodes_checksum = str(podcast.total_episodes)
         if use_cache:
             cached_episodes = await self.mass.cache.get(
                 key=prov_podcast_id,
                 provider=self.instance_id,
                 category=CACHE_CATEGORY_PODCAST_EPISODES,
+                checksum=episodes_checksum,
                 default=None,
             )
             if cached_episodes is not None:
@@ -553,7 +568,6 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
                 if not yielded_any and failed_provider_error is not None:
                     raise failed_provider_error
                 return
-        podcast = await self.get_podcast(prov_podcast_id, use_cache=use_cache)
         episode_languages = {lang for lang in self.api.languages_query.split(",") if lang}
         podcast_languages: UniqueList[str] = podcast.metadata.languages or UniqueList()
         episode_languages.update(
@@ -573,6 +587,7 @@ class Storytel(RecommendationPayloadMixin, MusicProvider):
                     category=CACHE_CATEGORY_PODCAST_EPISODES,
                     data=podcast_episodes,
                     expiration=CACHE_EXPIRATION_PODCAST_EPISODES,
+                    checksum=episodes_checksum,
                 )
             async with TaskGroup() as tg:
                 live_tasks: list[Task[PodcastEpisode | None]] = []

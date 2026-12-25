@@ -212,7 +212,15 @@ class StreamFeederMixin(_PlayerQueuesBase):
             if current_item is None:
                 return
             current_next = self.get_next_item(queue_id, current_item.queue_item_id)
-            if current_next is None or current_next.queue_item_id != next_item.queue_item_id:
+            if current_next is None:
+                self.logger.debug(
+                    "Not enqueuing next track %s on queue %s: no playable track follows %s",
+                    next_item.name,
+                    queue.display_name,
+                    current_item.name,
+                )
+                return
+            if current_next.queue_item_id != next_item.queue_item_id:
                 # this handover can have replaced the scheduled one of the item that follows now
                 self.update_next_item_on_player(queue_id)
                 return

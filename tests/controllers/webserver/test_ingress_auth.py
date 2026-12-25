@@ -60,6 +60,8 @@ if TYPE_CHECKING:
 INGRESS_IP = "172.30.32.1"
 INTERNAL_HA_URL = "http://192.168.1.5:8123"
 EXTERNAL_HA_URL = "https://ha.example.com"
+BASE_MA_URL = "http://192.168.1.10:8095"
+EXTERNAL_MA_URL = "https://music.example.com"
 
 
 @pytest.fixture
@@ -347,16 +349,15 @@ async def test_ingress_links_a_username_match_keeping_its_role(
     "headers",
     [
         {},
-        {"X-Remote-User-ID": "ha_alice"},
         {"X-Remote-User-Name": "Alice"},
     ],
-    ids=["no_headers", "no_username", "no_user_id"],
+    ids=["no_headers", "no_user_id"],
 )
-async def test_ingress_without_both_user_headers_authenticates_no_user(
+async def test_ingress_without_a_user_id_header_authenticates_no_user(
     auth_manager: AuthenticationManager, headers: dict[str, str]
 ) -> None:
     """
-    An Ingress request missing either user header authenticates nobody.
+    An Ingress request without the user id header authenticates nobody.
 
     :param headers: The incomplete set of ingress headers on the request.
     """
@@ -364,6 +365,87 @@ async def test_ingress_without_both_user_headers_authenticates_no_user(
         user = await get_authenticated_user(request)
 
     assert user is None
+
+
+async def test_ingress_creates_a_user_for_a_home_assistant_account_without_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    An HA account without a username (such as an OpenID Connect one) gets a user of its own.
+
+    The Supervisor sends no username header for it, and Home Assistant confirms the user id.
+    """
+    mass = auth_manager.mass
+    hass_provider = _ready_hass_provider(
+        mass, "ha_oidc", admin=False, details=(None, "Jonas", None)
+    )
+    headers = {"X-Remote-User-ID": "ha_oidc", "X-Remote-User-Display-Name": "Jonas"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is not None
+    assert user.username == "ha_oidc"
+    assert user.display_name == "Jonas"
+    assert user.role == UserRole.USER
+    linked = await auth_manager.get_user_by_provider_link(
+        AuthProviderType.HOME_ASSISTANT, "ha_oidc"
+    )
+    assert linked is not None
+    assert linked.user_id == user.user_id
+
+
+async def test_ingress_signs_in_the_linked_user_of_an_account_without_username(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A linked HA account without a username signs in as its linked user."""
+    mass = auth_manager.mass
+    created = await _create_user(auth_manager, "jonas", ha_user_id="ha_oidc")
+    hass_provider = _ready_hass_provider(
+        mass, "ha_oidc", admin=False, details=(None, "Jonas", None)
+    )
+    headers = {"X-Remote-User-ID": "ha_oidc"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is not None
+    assert user.user_id == created.user_id
+
+
+async def test_ingress_never_links_an_account_without_username_by_name(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An HA account without a username is refused when a user already holds its fallback name."""
+    mass = auth_manager.mass
+    await auth_manager.create_user(username="ha_oidc", role=UserRole.ADMIN)
+    user_count = len(await auth_manager.list_users())
+    hass_provider = _ready_hass_provider(mass, "ha_oidc", admin=True)
+    headers = {"X-Remote-User-ID": "ha_oidc"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is None
+    assert await _get_ha_link(auth_manager, "ha_oidc") is None
+    assert len(await auth_manager.list_users()) == user_count
+
+
+async def test_ingress_refuses_an_account_without_username_unknown_to_home_assistant(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A user id without username that Home Assistant does not list signs in nobody."""
+    mass = auth_manager.mass
+    user_count = len(await auth_manager.list_users())
+    hass_provider = _ready_hass_provider(mass, "ha_someone_else", admin=False)
+    headers = {"X-Remote-User-ID": "ha_unknown"}
+
+    with _ingress_request(mass, headers, hass_provider=hass_provider) as request:
+        user = await get_authenticated_user(request)
+
+    assert user is None
+    assert await _get_ha_link(auth_manager, "ha_unknown") is None
+    assert len(await auth_manager.list_users()) == user_count
 
 
 async def test_a_non_ingress_request_ignores_the_ingress_headers(
@@ -979,6 +1061,75 @@ async def test_ha_login_for_the_remote_app_needs_a_public_home_assistant_url(
     digest = hashlib.sha256(b"ha_verifier").digest()
     assert query["code_challenge"] == [base64.urlsafe_b64encode(digest).rstrip(b"=").decode()]
     assert query["code_challenge_method"] == ["S256"]
+
+
+@pytest.mark.parametrize(
+    ("callback_base", "network_urls", "expected_ha_url"),
+    [
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL},
+            EXTERNAL_HA_URL,
+        ),
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "cloud": "https://cloud.example.com"},
+            "https://cloud.example.com",
+        ),
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "external": "https://ha.lan"},
+            "http://ha.local:8123",
+        ),
+        (EXTERNAL_MA_URL, None, "http://ha.local:8123"),
+        (
+            BASE_MA_URL,
+            {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL},
+            "http://ha.local:8123",
+        ),
+    ],
+    ids=[
+        "external_url",
+        "cloud_url",
+        "no_public_ha_url",
+        "home_assistant_unreachable",
+        "base_url_callback",
+    ],
+)
+async def test_ha_login_returning_to_the_external_url_opens_a_public_home_assistant_url(
+    auth_manager: AuthenticationManager,
+    callback_base: str,
+    network_urls: dict[str, str | None] | None,
+    expected_ha_url: str,
+) -> None:
+    """
+    A HA login that returns to the External URL opens Home Assistant on a public URL, if any.
+
+    Without one, and for a login that returns to the base URL, the browser opens the URL the
+    hass provider is configured with.
+
+    :param callback_base: The URL of this server the sign-in returns to.
+    :param network_urls: What Home Assistant reports as its URLs, None when not connected.
+    :param expected_ha_url: The Home Assistant URL the browser is sent to.
+    """
+    mass = auth_manager.mass
+    provider = _oauth_provider(mass)
+    redirect_uri = f"{callback_base}/auth/callback?provider_id=homeassistant"
+    pending = auth_manager.pending_logins.start(
+        "homeassistant", AuthTransport.DIRECT, redirect_uri, idp_code_verifier="ha_verifier"
+    )
+
+    with (
+        _webserver_urls(BASE_MA_URL, EXTERNAL_MA_URL),
+        patch.object(mass, "get_provider", return_value=_connected_hass_provider(network_urls)),
+    ):
+        auth_url = await provider.build_authorization_url(pending)
+
+    assert auth_url is not None
+    assert auth_url.startswith(f"{expected_ha_url}/auth/authorize?")
+    query = parse_qs(urlparse(auth_url).query)
+    assert query["client_id"] == [callback_base]
+    assert query["redirect_uri"] == [redirect_uri]
 
 
 async def test_ha_network_urls_are_reused_between_sign_in_listings(

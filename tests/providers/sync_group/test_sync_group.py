@@ -122,6 +122,7 @@ def _make_mock_mass() -> MagicMock:
     mass = mock_player_mass()
     players = mass.players
     players._handle_cmd_stop = AsyncMock()
+    players._stop_player_or_its_queue = AsyncMock()
     players._handle_cmd_resume = AsyncMock()
     players._handle_play_media = AsyncMock()
     players.cmd_set_members = AsyncMock()
@@ -4465,8 +4466,8 @@ class TestLeaderTransportForwarding:
         )
         mass.players._handle_select_source.assert_awaited_once_with(leader.player_id, "line_in")
 
-    async def test_a_group_that_is_not_formed_selects_no_source(self) -> None:
-        """Without a sync leader the group has no sources to select."""
+    async def test_a_group_without_members_selects_no_source(self) -> None:
+        """Without a member to lead it the group has no sources to select."""
         mass = _make_mock_mass()
         mass.players._handle_select_source = AsyncMock()
         sgp = _make_sync_group(mass)
@@ -4785,6 +4786,7 @@ class TestDebouncedReform:
         assert sgp._reform_task is None
         mass.players.cmd_resume.assert_not_awaited()
         mass.players._handle_play_media.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     def _setup_offline_leader_with_stale_members(
         self, mass: MagicMock
@@ -4861,6 +4863,7 @@ class TestDebouncedReform:
         assert "still report synced_to after recovery attempts" in caplog.text
         assert sgp.sync_leader is None
         mass.players.cmd_resume.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     async def test_cascaded_unjoins_coalesce_into_single_reform(self) -> None:
         """A second unjoin within the window re-arms it: one re-form, final member list."""
@@ -4931,6 +4934,7 @@ class TestDebouncedReform:
             await asyncio.gather(pending, return_exceptions=True)
 
         play.assert_not_awaited()
+        mass.players._stop_player_or_its_queue.assert_awaited_once_with(sgp._group_player)
 
     async def test_a_skipped_reform_logs_why(self, caplog: pytest.LogCaptureFixture) -> None:
         """A re-form that finds nothing to do says so instead of returning silently."""
@@ -4954,6 +4958,7 @@ class TestDebouncedReform:
 
         play.assert_not_awaited()
         assert "the group was re-formed meanwhile" in caplog.text
+        mass.players._stop_player_or_its_queue.assert_not_awaited()
 
     async def test_explicit_play_supersedes_pending_reform(self) -> None:
         """A user play during the window forms right away; the pending re-form is dropped."""
@@ -5155,6 +5160,7 @@ class TestOrderOfStopAndRelease:
         players.schedule_active_output_protocol_clear = MagicMock(
             side_effect=lambda _player: calls.append("clear")
         )
+        players._stop_player_or_its_queue.side_effect = lambda _player: calls.append("stop queue")
         _run_scheduled_tasks(mass)
         return sgp, calls
 
@@ -5184,7 +5190,11 @@ class TestOrderOfStopAndRelease:
         sgp._cancel_reform_timer()
 
     async def test_a_group_no_member_can_lead_ends_in_the_same_order(self) -> None:
-        """A leader that leaves only offline members behind releases them first as well."""
+        """
+        A leader that leaves only offline members behind releases them first as well.
+
+        The queue of the group stops once the group is dissolved.
+        """
         mass = _make_mock_mass()
         sgp, calls = self._group(mass, "airplay", "sonos")
         member = mass.players.get_player("m2")
@@ -5194,7 +5204,7 @@ class TestOrderOfStopAndRelease:
         with patch.object(sgp, "update_state"):
             await sgp._dynamic_leader_switch("leader")
 
-        assert calls == ["release", "stop", "clear"]
+        assert calls == ["release", "stop", "clear", "stop queue"]
         assert sgp.sync_leader is None
         assert sgp.is_active_session is False
 
@@ -5806,6 +5816,49 @@ class TestProtocolLookups:
 
         assert sgp.active_source == "spotify"
         assert sgp.source_list == native.source_list
+
+    @pytest.mark.parametrize(
+        ("active_output", "reported", "trusted", "shown"),
+        [
+            (None, "optical", True, "optical"),
+            ("airplay", "optical", True, "own queue"),
+            (None, "optical", False, "own queue"),
+            # a resume can not bring the group back to these
+            (None, "aux with play", True, "own queue"),
+            (None, "passive aux", True, "own queue"),
+            (None, "service", True, "own queue"),
+        ],
+    )
+    def test_an_input_of_the_leader_takes_over_from_the_queue_of_the_group(
+        self, active_output: str | None, reported: str, trusted: bool, shown: str
+    ) -> None:
+        """
+        An input the leader reports accurately and can be sent back to takes over.
+
+        :param active_output: Domain of the audio protocol the leader plays over, if any.
+        :param reported: The source the leader's device reports.
+        :param trusted: Whether the device reports its source accurately.
+        :param shown: The source the group then shows.
+        """
+        sgp, leader = self._setup()
+        leader._active_output_protocol = active_output and f"{active_output}_leader"
+        native = _protocol(leader, "sonos")
+        native._attr_trusts_reported_source = trusted
+        native._attr_active_source = reported
+        native._attr_source_list = [
+            PlayerSource(id="optical", name="Optical In", is_input=True),
+            PlayerSource(id="aux with play", name="Aux", is_input=True, can_play_pause=True),
+            PlayerSource(id="passive aux", name="Aux", is_input=True, passive=True),
+            PlayerSource(id="service", name="Service"),
+        ]
+        sgp._attr_playback_state = PlaybackState.PLAYING
+        group = sgp.player
+        assert group is not None
+        group.set_active_mass_source("own queue")
+
+        group.update_state(signal_event=False)
+
+        assert group.active_source == shown
 
 
 class TestStreamUnderTheIdOfTheGroup:

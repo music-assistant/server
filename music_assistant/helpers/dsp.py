@@ -2,8 +2,9 @@
 
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.dsp import (
     AudioChannel,
@@ -11,6 +12,7 @@ from music_assistant_models.dsp import (
     CompressorFilter,
     ConvolutionFilter,
     CrossfeedFilter,
+    DSPConfig,
     DSPFilter,
     GainFilter,
     HighLowPassFilter,
@@ -18,15 +20,63 @@ from music_assistant_models.dsp import (
     ParametricEQBandType,
     ParametricEQFilter,
     SafetyLimiterFilter,
+    SpeakerDistanceFilter,
     StereoWidthFilter,
     ToneControlFilter,
     TransposeFilter,
 )
+from music_assistant_models.helpers import get_global_cache_value
 
-from music_assistant.constants import DSP_IR_ID_RE
+from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
+    DSP_IR_ID_RE,
+    MULTI_CHANNEL_LAYOUTS,
+)
 
 if TYPE_CHECKING:
+    from music_assistant_models.enums import ChannelLayout
     from music_assistant_models.media_items.audio_format import AudioFormat
+
+# a true stereo impulse response holds the paths L to L, R to R, R to L and L to R
+TRUE_STEREO_IR_CHANNELS: Final = 4
+# the speakers of a stream by its channel count, in the order of its channels. The surround
+# pair is SL/SR in 5.1 and 7.1, the rear pair BL/BR exists in 7.1 only
+STREAM_SPEAKERS: Final[dict[int, tuple[str, ...]]] = {
+    2: ("FL", "FR"),
+    6: ("FL", "FR", "FC", "LFE", "SL", "SR"),
+    8: ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"),
+}
+# FFmpeg names the surround pair of its 5.1 layout BL/BR
+_FFMPEG_CHANNEL_NAMES: Final[dict[int, dict[str, str]]] = {6: {"SL": "BL", "SR": "BR"}}
+# turns the distance of a speaker into the time its sound takes to the listener
+SPEED_OF_SOUND_M_S: Final = 343.0
+
+COOKBOOK_BAND_TYPES: Final = (
+    ParametricEQBandType.PEAK,
+    ParametricEQBandType.LOW_SHELF,
+    ParametricEQBandType.HIGH_SHELF,
+    ParametricEQBandType.NOTCH,
+)
+
+# Virtual bass. The overtones reach up to this many times the cutoff.
+VIRTUAL_BASS_TOP_RATIO: Final = 3.7
+# time the filters hold the overtones back, in periods of the cutoff
+VIRTUAL_BASS_LAG_PERIODS: Final = 1.482
+# gain of the overtones, louder ones sounded worse in a listening test
+VIRTUAL_BASS_GAIN: Final = 1.716
+# peak of the bass at which the overtones play at their plain level
+VIRTUAL_BASS_REFERENCE_PEAK: Final = 0.38
+VIRTUAL_BASS_RELEASE_SECONDS: Final = 0.1
+# The bass is split at half the cutoff, and each half gets overtones of its own: a sum of Chebyshev
+# polynomials turns a sine with a peak of 1 into chosen multiples of its frequency. With each goes
+# how much faster than the bass its overtones get louder, as an exponent, since the ear hears a
+# change of level more strongly in low notes.
+VIRTUAL_BASS_BANDS: Final = (
+    # multiples 3 to 6
+    ("ld(1)*ld(1)*(0.636+ld(1)*(-1.692+ld(1)*(-3.816+ld(1)*(2.032+ld(1)*3.392))))", 0.4),
+    # multiples 2 to 5
+    ("ld(1)*ld(1)*(-0.424+ld(1)*(-1.136+ld(1)*(0.848+ld(1)*1.36)))", 0.2),
+)
 
 # ruff: noqa: PLR0915
 
@@ -52,14 +102,18 @@ class ComplexFilterInput:
 @dataclass(slots=True)
 class ComplexFilter:
     """
-    A DSP filter fragment that pulls in one or more extra audio inputs.
+    A DSP filter fragment that pulls in extra audio inputs or splits the audio into branches.
 
     Represents a chain entry that cannot be expressed as a plain single-input
     filter string, such as an FFmpeg ``afir`` convolution that needs an
     impulse-response input.
 
     :param body: The filter consuming the main input followed by each extra
-        input in order (e.g. "afir=irnorm=1").
+        input in order (e.g. "afir=irnorm=1"). The labels of a body with branches
+        must differ from those of every other body in the chain. A body that holds
+        ``{in}`` and ``{out}`` names its pads itself: ``{in}`` is the main input,
+        ``{in0}``, ``{in1}`` and so on the extra inputs and ``{out}`` its output. Each
+        is a label unique in the chain, so ``{out}`` also prefixes its inner labels.
     :param inputs: Extra audio sources for ``body``, in the order it consumes them.
     """
 
@@ -67,8 +121,229 @@ class ComplexFilter:
     inputs: list[ComplexFilterInput] = field(default_factory=list)
 
 
+def get_dsp_filter[T: DSPFilter](dsp: DSPConfig, filter_type: type[T]) -> T | None:
+    """Return the first filter of a type in a DSP config, None when it holds none."""
+    return next((f for f in dsp.filters if isinstance(f, filter_type)), None)
+
+
+@dataclass(slots=True)
+class VirtualBass:
+    """
+    Overtones of the notes a small speaker cannot play, which play on top of the music.
+
+    :param cutoff: Frequency in Hz, the notes below it get overtones.
+    """
+
+    cutoff: float
+
+
+@dataclass(slots=True)
+class RoomCorrectionStage:
+    """
+    A room correction that plays ahead of a player's own DSP filters.
+
+    :param ir_path: WAV file with the correction taps.
+    :param sample_rate: Sample rate of the taps, the stream is convolved at this rate.
+    :param channels: 1 for every channel, 2 for one per channel, or 4 true stereo paths.
+    :param delay: Samples the taps hold the sound back, at their own rate.
+    :param gain_db: Gain after the convolution.
+    :param virtual_bass: Virtual bass that plays ahead of the convolution, None for none.
+    """
+
+    ir_path: str
+    sample_rate: int
+    channels: int
+    delay: int = 0
+    gain_db: float = 0.0
+    virtual_bass: VirtualBass | None = None
+
+
+@dataclass(slots=True)
+class RoomCorrectionPreview:
+    """
+    The room correction a preview plays in place of a stored profile.
+
+    :param stage: The correction to play, None for the version without correction.
+    :param gain_db: The gain it plays at.
+    :param stereo_only: The corrections it is compared with play on two channel streams only,
+        any other stream then plays without this one too.
+    """
+
+    stage: RoomCorrectionStage | None = None
+    gain_db: float = 0.0
+    stereo_only: bool = False
+
+
+def has_subwoofer(layout: ChannelLayout | None) -> bool:
+    """
+    Return whether a speaker set has a subwoofer.
+
+    :param layout: Channel layout of the set, None for a single speaker or an unknown set.
+    """
+    return layout is not None and layout.value.endswith(".1")
+
+
+def room_correction_params(
+    stage: RoomCorrectionStage, input_format: AudioFormat
+) -> list[str | ComplexFilter]:
+    """
+    Convert a room correction stage to FFmpeg filter parameters.
+
+    The stage keeps the timing and the length of the stream: the delay of the taps is taken
+    out at the start, and as much silence is fed at the end to play out the last sound.
+    A stream the correction can not play on gets no parameters: one of more than two
+    channels, and one that is not stereo for a correction with taps per channel.
+
+    :param stage: The room correction to play.
+    :param input_format: Input audio format (sample rate/channels).
+    """
+    # the taps are made for one or two speakers: afir leaves a wider stream with as many
+    # channels as the taps have
+    if input_format.channels > 2 or (stage.channels > 1 and input_format.channels != 2):
+        return []
+    true_stereo = stage.channels == TRUE_STEREO_IR_CHANNELS
+    rate = stage.sample_rate
+    params: list[str | ComplexFilter] = []
+    if rate != input_format.sample_rate:
+        params.append(f"{get_resampler_filter()}:osr={rate}")
+    if stage.virtual_bass is not None:
+        params += virtual_bass_params(stage.virtual_bass, rate, input_format.channels)
+    if stage.delay:
+        params.append(f"apad=pad_len={stage.delay}")
+    if true_stereo:
+        # afir convolves channel n with IR channel n, so feed it L, R, R, L
+        params.append("pan=4c|c0=c0|c1=c1|c2=c1|c3=c0")
+    # afir plays a single channel of taps quieter and can narrow the stream to mono
+    ir_filters = (
+        "pan=stereo|c0=c0|c1=c0" if stage.channels == 1 and input_format.channels == 2 else ""
+    )
+    # the taps carry their own gain, which irnorm would scale away
+    params.append(
+        ComplexFilter(
+            body="afir=irnorm=-1",
+            inputs=[ComplexFilterInput(path=stage.ir_path, filters=ir_filters)],
+        )
+    )
+    if true_stereo:
+        params.append("pan=stereo|c0=c0+c2|c1=c1+c3")
+    if stage.delay:
+        params += [f"atrim=start_sample={stage.delay}", "asetpts=PTS-STARTPTS"]
+    if stage.gain_db:
+        params.append(f"volume={stage.gain_db}dB")
+    if rate != input_format.sample_rate:
+        params.append(f"{get_resampler_filter()}:osr={input_format.sample_rate}")
+    return params
+
+
+def virtual_bass_params(
+    virtual_bass: VirtualBass, sample_rate: int, channels: int
+) -> list[str | ComplexFilter]:
+    """
+    Convert virtual bass to FFmpeg filter parameters.
+
+    The stream keeps its timing and its length. A stream with more than two channels gets no
+    virtual bass.
+
+    :param virtual_bass: The virtual bass, at most one per filter chain.
+    :param sample_rate: Sample rate it plays at.
+    :param channels: Channels of the stream.
+    """
+    if channels > 2:
+        return []
+    cutoff = virtual_bass.cutoff
+    top = cutoff * VIRTUAL_BASS_TOP_RATIO
+    lag = round(VIRTUAL_BASS_LAG_PERIODS / cutoff * sample_rate)
+    decay = math.exp(-1 / (VIRTUAL_BASS_RELEASE_SECONDS * sample_rate))
+    to_mono, from_mono = "", ""
+    if channels == 2:
+        to_mono, from_mono = "pan=mono|c0=0.5*c0+0.5*c1,", ",pan=stereo|c0=c0|c1=c0"
+    # the music waits for the overtones, and as much silence plays out the last of them
+    graph = [
+        "asplit[vb_in][vb_side]",
+        f"[vb_in]adelay=delays={lag}S:all=1[vb_music]",
+        f"[vb_side]{to_mono}apad=pad_len={lag},"
+        f"acrossover=split={cutoff / 2} {cutoff}:order=4th[vb_low0][vb_low1][vb_rest]",
+        "[vb_rest]anullsink",
+    ]
+    for band, (overtones, growth) in enumerate(VIRTUAL_BASS_BANDS):
+        # ld(0) follows the peak of the bass and never reaches 0, ld(1) is the bass at a peak of 1
+        expression = (
+            f"st(0,max(0.0001,max(abs(val(0)),ld(0)*{decay})));st(1,val(0)/ld(0));"
+            f"{overtones}*ld(0)*pow(ld(0)/{VIRTUAL_BASS_REFERENCE_PEAK},{growth})"
+        )
+        graph.append(f"[vb_low{band}]aeval='{expression}':c=same[vb_tones{band}]")
+    graph += [
+        "[vb_tones0][vb_tones1]amix=inputs=2:normalize=0,"
+        f"highpass=f={cutoff},highpass=f={cutoff},lowpass=f={top},lowpass=f={top},"
+        f"volume={VIRTUAL_BASS_GAIN}{from_mono}[vb_tones]",
+        "[vb_music][vb_tones]amix=inputs=2:normalize=0",
+    ]
+    return [
+        ComplexFilter(body=";".join(graph)),
+        f"atrim=start_sample={lag}",
+        "asetpts=PTS-STARTPTS",
+    ]
+
+
+def biquad_coefficients(
+    band_type: str, frequency: float, gain_db: float, q: float, sample_rate: int
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """
+    Return the numerator and denominator of a parametric EQ band as the DSP chain plays it.
+
+    :param band_type: One of `COOKBOOK_BAND_TYPES`.
+    :param frequency: Center or corner frequency in Hz.
+    :param gain_db: Gain of the band in dB, unused for a notch.
+    :param q: Q factor of the band.
+    :param sample_rate: Sample rate the band runs at.
+    """
+    # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
+    a = math.sqrt(10 ** (gain_db / 20))
+    w_0 = 2 * math.pi * frequency / sample_rate
+    alpha = math.sin(w_0) / (2 * q)
+    if band_type == ParametricEQBandType.PEAK:
+        return (
+            (1 + alpha * a, -2 * math.cos(w_0), 1 - alpha * a),
+            (1 + alpha / a, -2 * math.cos(w_0), 1 - alpha / a),
+        )
+    if band_type == ParametricEQBandType.LOW_SHELF:
+        return (
+            (
+                a * ((a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha),
+                2 * a * ((a - 1) - (a + 1) * math.cos(w_0)),
+                a * ((a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha),
+            ),
+            (
+                (a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha,
+                -2 * ((a - 1) + (a + 1) * math.cos(w_0)),
+                (a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha,
+            ),
+        )
+    if band_type == ParametricEQBandType.HIGH_SHELF:
+        return (
+            (
+                a * ((a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha),
+                -2 * a * ((a - 1) + (a + 1) * math.cos(w_0)),
+                a * ((a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha),
+            ),
+            (
+                (a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha,
+                2 * ((a - 1) - (a + 1) * math.cos(w_0)),
+                (a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha,
+            ),
+        )
+    if band_type == ParametricEQBandType.NOTCH:
+        return (1, -2 * math.cos(w_0), 1), (1 + alpha, -2 * math.cos(w_0), 1 - alpha)
+    raise ValueError(f"Unsupported band type: {band_type}")
+
+
 def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
-    dsp_filter: DSPFilter, input_format: AudioFormat, *, ir_dir: str
+    dsp_filter: DSPFilter,
+    input_format: AudioFormat,
+    *,
+    ir_dir: str,
+    irs: Mapping[str, Mapping[str, Any]],
+    mono_widened: bool = True,
 ) -> list[str | ComplexFilter]:
     """
     Convert a DSP filter model to FFmpeg filter parameters.
@@ -77,19 +352,28 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
     :param input_format: Input audio format (sample rate/channels).
     :param ir_dir: Directory holding convolution impulse responses, used to resolve a
         ConvolutionFilter's ir_id to a file path.
+    :param irs: The stored impulse response records by id, which give a ConvolutionFilter
+        the sample rate of its impulse response.
+    :param mono_widened: Whether a mono stream reaches the filter widened to the front pair,
+        False when it goes out in one channel.
     :return: Ordered chain of FFmpeg filter strings and/or ComplexFilter fragments.
     """
     filter_params: list[str | ComplexFilter] = []
 
     if isinstance(dsp_filter, ParametricEQFilter):
-        has_per_channel_preamp = any(value != 0 for value in dsp_filter.per_channel_preamp.values())
+        speakers = _stream_speakers(input_format.channels, mono_widened)
+        # a trim of a speaker the stream does not have needs no pan
+        has_per_channel_preamp = any(
+            dsp_filter.per_channel_preamp.get(AudioChannel(name), 0) != 0 for name in speakers
+        )
         if dsp_filter.preamp and dsp_filter.preamp != 0 and not has_per_channel_preamp:
             filter_params.append(f"volume={dsp_filter.preamp}dB")
         # "volume" is handled for the whole audio stream only, so we'll use the pan filter instead
         elif has_per_channel_preamp:
             channel_config = []
-            all_channels = [AudioChannel.FL, AudioChannel.FR]
-            for channel_id in all_channels:
+            for name in speakers:
+                channel_id = AudioChannel(name)
+                ffmpeg_channel = _ffmpeg_channel(name, input_format.channels)
                 # Get gain for this channel, default to 0 if not specified
                 gain_db = dsp_filter.per_channel_preamp.get(channel_id, 0)
                 # Apply both the overall preamp and the per-channel preamp
@@ -99,80 +383,40 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 if total_gain_db != 0:
                     # Convert dB to linear gain
                     gain = 10 ** (total_gain_db / 20)
-                    channel_config.append(f"{channel_id}={gain}*{channel_id}")
+                    channel_config.append(f"{ffmpeg_channel}={gain}*{ffmpeg_channel}")
                 else:
-                    channel_config.append(f"{channel_id}={channel_id}")
-
-            # Could potentially also be expanded for more than 2 channels
-            filter_params.append("pan=stereo|" + "|".join(channel_config))
+                    channel_config.append(f"{ffmpeg_channel}={ffmpeg_channel}")
+            # a pan in the layout of a 5.1 or 7.1 stream keeps its channels
+            layout = MULTI_CHANNEL_LAYOUTS.get(input_format.channels, "stereo")
+            filter_params.append(f"pan={layout}|" + "|".join(channel_config))
         for b in dsp_filter.bands:
             if not b.enabled:
                 continue
-            channels = ""
-            if b.channel != AudioChannel.ALL:
-                channels = f":c={b.channel}"
-            # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
-
-            f_s = input_format.sample_rate
-            f_0 = b.frequency
-            db_gain = b.gain
-            q = b.q
-
-            a = math.sqrt(10 ** (db_gain / 20))
-            w_0 = 2 * math.pi * f_0 / f_s
-            alpha = math.sin(w_0) / (2 * q)
-
-            if b.type == ParametricEQBandType.PEAK:
-                b0 = 1 + alpha * a
-                b1 = -2 * math.cos(w_0)
-                b2 = 1 - alpha * a
-                a0 = 1 + alpha / a
-                a1 = -2 * math.cos(w_0)
-                a2 = 1 - alpha / a
-
+            channel_option = (
+                _high_low_pass_channel_option
+                if b.type in (ParametricEQBandType.HIGH_PASS, ParametricEQBandType.LOW_PASS)
+                else _channel_option
+            )
+            if (channels := channel_option(b.channel, input_format.channels, mono_widened)) is None:
+                continue
+            if b.type in COOKBOOK_BAND_TYPES:
+                (b0, b1, b2), (a0, a1, a2) = biquad_coefficients(
+                    b.type, b.frequency, b.gain, b.q, input_format.sample_rate
+                )
                 filter_params.append(
                     f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
                 )
-            elif b.type == ParametricEQBandType.LOW_SHELF:
-                b0 = a * ((a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha)
-                b1 = 2 * a * ((a - 1) - (a + 1) * math.cos(w_0))
-                b2 = a * ((a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha)
-                a0 = (a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha
-                a1 = -2 * ((a - 1) + (a + 1) * math.cos(w_0))
-                a2 = (a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha
-
+            elif b.type in (ParametricEQBandType.HIGH_PASS, ParametricEQBandType.LOW_PASS):
+                # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
+                w_0 = 2 * math.pi * b.frequency / input_format.sample_rate
+                alpha = math.sin(w_0) / (2 * b.q)
                 filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
-                )
-            elif b.type == ParametricEQBandType.HIGH_SHELF:
-                b0 = a * ((a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha)
-                b1 = -2 * a * ((a - 1) + (a + 1) * math.cos(w_0))
-                b2 = a * ((a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha)
-                a0 = (a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha
-                a1 = 2 * ((a - 1) - (a + 1) * math.cos(w_0))
-                a2 = (a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha
-
-                filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
-                )
-            elif b.type == ParametricEQBandType.HIGH_PASS:
-                filter_params.append(
-                    _pass_biquad_params(high_pass=True, w_0=w_0, alpha=alpha, channels=channels)
-                )
-            elif b.type == ParametricEQBandType.LOW_PASS:
-                filter_params.append(
-                    _pass_biquad_params(high_pass=False, w_0=w_0, alpha=alpha, channels=channels)
-                )
-            elif b.type == ParametricEQBandType.NOTCH:
-                b0 = 1
-                b1 = -2 * math.cos(w_0)
-                b2 = 1
-                a0 = 1 + alpha
-                a1 = -2 * math.cos(w_0)
-                a2 = 1 - alpha
-
-                filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
+                    _pass_biquad_params(
+                        high_pass=b.type == ParametricEQBandType.HIGH_PASS,
+                        w_0=w_0,
+                        alpha=alpha,
+                        channels=channels,
+                    )
                 )
     if isinstance(dsp_filter, ToneControlFilter):
         # A basic 3-band equalizer
@@ -242,11 +486,18 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
         order = dsp_filter.slope // 6
         w_0 = 2 * math.pi * dsp_filter.frequency / input_format.sample_rate
         sin_w0 = math.sin(w_0)
-        for section in range(order // 2):
+        channels = _high_low_pass_channel_option(
+            dsp_filter.channel, input_format.channels, mono_widened
+        )
+        for section in range(order // 2 if channels is not None else 0):
             # Butterworth pole Q for this section
             q = 1 / (2 * math.cos(math.pi * (2 * section + 1) / (2 * order)))
             alpha = sin_w0 / (2 * q)
-            filter_params.append(_pass_biquad_params(high_pass=high_pass, w_0=w_0, alpha=alpha))
+            filter_params.append(
+                _pass_biquad_params(
+                    high_pass=high_pass, w_0=w_0, alpha=alpha, channels=channels or ""
+                )
+            )
 
     if isinstance(dsp_filter, StereoWidthFilter) and dsp_filter.width != 1.0:
         # width scales the side (L-R) signal; a non-stereo source has no side
@@ -267,19 +518,96 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 f"crossfeed=strength={dsp_filter.strength}:range={dsp_filter.soundstage}:level_in=1"
             )
 
+    if isinstance(dsp_filter, SpeakerDistanceFilter) and (
+        delays := speaker_delays(dsp_filter, input_format)
+    ):
+        # one delay per channel, in the order of the channels
+        filter_params.append(
+            "adelay=delays="
+            + "|".join(
+                f"{delays.get(name, 0)}S" for name in _stream_speakers(input_format.channels)
+            )
+        )
+
+    # afir with a stereo impulse response drops every channel past the front pair, so a 5.1
+    # or 7.1 stream convolves each speaker on its own
+    if isinstance(dsp_filter, ConvolutionFilter) and input_format.channels > 2:
+        if speaker_convolution := _speaker_convolution(dsp_filter, input_format, ir_dir, irs):
+            filter_params.append(speaker_convolution)
     # the id rule also rejects the empty "no impulse response selected" value
-    if isinstance(dsp_filter, ConvolutionFilter) and DSP_IR_ID_RE.match(dsp_filter.ir_id):
+    elif isinstance(dsp_filter, ConvolutionFilter) and DSP_IR_ID_RE.match(dsp_filter.ir_id):
+        ir_rate = irs.get(dsp_filter.ir_id, {}).get("sample_rate", 0)
+        # resampling the IR changes the norm irnorm divides by, so the stream is convolved at
+        # the IR's own rate
+        conv_rate = ir_rate or input_format.sample_rate
         # afir takes the impulse response as its second input; irnorm holds it at
         # unity gain, which afir's deprecated gtype no longer does
         ir_input = ComplexFilterInput(
             path=os.path.join(ir_dir, f"{dsp_filter.ir_id}.wav"),
-            filters=f"aresample={input_format.sample_rate}",
+            filters=f"{get_resampler_filter()}:osr={conv_rate}",
         )
+        if conv_rate != input_format.sample_rate:
+            filter_params.append(f"{get_resampler_filter()}:osr={conv_rate}")
         filter_params.append(ComplexFilter(body="afir=irnorm=1", inputs=[ir_input]))
+        if conv_rate != input_format.sample_rate:
+            filter_params.append(f"{get_resampler_filter()}:osr={input_format.sample_rate}")
         if dsp_filter.gain != 0:
             filter_params.append(f"volume={dsp_filter.gain}dB")
 
     return filter_params
+
+
+def convolution_ir_ids(dsp_filter: ConvolutionFilter, channels: int) -> tuple[str, ...]:
+    """
+    Return the ids of the impulse responses a convolution filter opens on a stream.
+
+    :param dsp_filter: The convolution filter.
+    :param channels: Channel count of the stream it runs on.
+    """
+    if channels > 2:
+        return tuple(
+            ir_id
+            for name in _stream_speakers(channels)
+            if (ir_id := dsp_filter.per_channel_irs.get(AudioChannel(name), ""))
+        )
+    return (dsp_filter.ir_id,) if dsp_filter.ir_id else ()
+
+
+def speaker_delays(dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat) -> dict[str, int]:
+    """
+    Return the delay in samples that the speaker distances give the speakers of a stream.
+
+    The sound of each speaker then reaches the listener at the moment the sound of the
+    farthest one does. The distances play on a 5.1 or 7.1 stream only, a mono or stereo
+    stream gets no delay. Only a speaker of the stream with a distance counts; a speaker
+    without one is not delayed and a speaker without delay is left out.
+
+    :param dsp_filter: The speaker distance filter.
+    :param input_format: Format of the stream it runs on.
+    """
+    # a room correction measured at the seat already holds the arrival times of a stereo pair
+    if input_format.channels <= 2:
+        return {}
+    distances = {
+        name: distance
+        for name in _stream_speakers(input_format.channels)
+        if (distance := dsp_filter.distances.get(AudioChannel(name))) is not None
+    }
+    if not distances:
+        return {}
+    farthest = max(distances.values())
+    delays = {
+        name: round((farthest - distance) / SPEED_OF_SOUND_M_S * input_format.sample_rate)
+        for name, distance in distances.items()
+    }
+    return {name: samples for name, samples in delays.items() if samples}
+
+
+def get_resampler_filter() -> str:
+    """Return the aresample filter of the resampler the server converts sample rates with."""
+    if get_global_cache_value(CACHE_ATTR_LIBSOXR_PRESENT):
+        return "aresample=resampler=soxr:precision=30"
+    return "aresample=resampler=swr"
 
 
 def _pass_biquad_params(*, high_pass: bool, w_0: float, alpha: float, channels: str = "") -> str:
@@ -304,3 +632,148 @@ def _pass_biquad_params(*, high_pass: bool, w_0: float, alpha: float, channels: 
     a1 = -2 * cos_w0
     a2 = 1 - alpha
     return f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
+
+
+def _channel_option(
+    channel: AudioChannel, stream_channels: int, mono_widened: bool = True
+) -> str | None:
+    """
+    Return the FFmpeg channel option of a filter set on a channel, None to leave it out.
+
+    :param channel: The channel the filter is set on, ALL for every channel.
+    :param stream_channels: Channel count of the stream it runs on.
+    :param mono_widened: Whether a mono stream reaches the filter widened to the front pair.
+    """
+    if channel is AudioChannel.ALL:
+        return ""
+    if str(channel) in _stream_speakers(stream_channels, mono_widened):
+        return f":c={_ffmpeg_channel(str(channel), stream_channels)}"
+    # a speaker the stream does not carry, or a channel name these models do not know
+    return None
+
+
+def _high_low_pass_channel_option(
+    channel: AudioChannel, stream_channels: int, mono_widened: bool = True
+) -> str | None:
+    """
+    Return the FFmpeg channel option of a high or low pass filter or band, None to leave it out.
+
+    :param channel: The channel the pass is set on, ALL for every channel.
+    :param stream_channels: Channel count of the stream it runs on.
+    :param mono_widened: Whether a mono stream reaches the filter widened to the front pair.
+    """
+    speakers = _stream_speakers(stream_channels, mono_widened)
+    # a high or low pass on all channels of a 5.1 or 7.1 stream leaves the LFE alone
+    if channel is AudioChannel.ALL and "LFE" in speakers:
+        return ":c=" + "+".join(
+            _ffmpeg_channel(name, stream_channels) for name in speakers if name != "LFE"
+        )
+    return _channel_option(channel, stream_channels, mono_widened)
+
+
+def _speaker_branches(
+    channels: int, chains: Mapping[str, str], inputs: list[ComplexFilterInput] | None = None
+) -> ComplexFilter:
+    """
+    Return a fragment that filters single speakers and leaves the other speakers as they are.
+
+    The stream keeps its length, whatever a chain adds to the speaker it filters.
+
+    :param channels: Channel count of the stream.
+    :param chains: Per speaker, the graph that reads that speaker as one channel from
+        ``[{out}<speaker>]`` and writes it to ``[{out}<speaker>f]``.
+    :param inputs: Extra inputs the graphs read as ``{in0}``, ``{in1}`` and so on.
+    """
+    layout = MULTI_CHANNEL_LAYOUTS.get(channels, "stereo")
+    names = {name: _ffmpeg_channel(name, channels) for name in _stream_speakers(channels)}
+    # each filtered speaker is silent on the main path and added back from its own branch,
+    # so every other speaker passes bit for bit. amix takes its length from the main path
+    graph = [
+        f"[{{in}}]asplit={len(chains) + 1}[{{out}}main]"
+        + "".join(f"[{{out}}{name}in]" for name in chains),
+        f"[{{out}}main]pan={layout}|"
+        + "|".join(f"{ch}=0*{ch}" if name in chains else f"{ch}={ch}" for name, ch in names.items())
+        + "[{out}rest]",
+    ]
+    for name, chain in chains.items():
+        graph.append(f"[{{out}}{name}in]pan=mono|c0={names[name]}[{{out}}{name}]")
+        graph.append(chain)
+        graph.append(f"[{{out}}{name}f]pan={layout}|{names[name]}=c0[{{out}}{name}out]")
+    graph.append(
+        "[{out}rest]"
+        + "".join(f"[{{out}}{name}out]" for name in chains)
+        + f"amix=inputs={len(chains) + 1}:normalize=0:duration=first[{{out}}]"
+    )
+    return ComplexFilter(body=";".join(graph), inputs=inputs or [])
+
+
+def _speaker_convolution(
+    dsp_filter: ConvolutionFilter,
+    input_format: AudioFormat,
+    ir_dir: str,
+    irs: Mapping[str, Mapping[str, Any]],
+) -> ComplexFilter | None:
+    """
+    Return the fragment that convolves each speaker with its own impulse response.
+
+    :param dsp_filter: The convolution filter.
+    :param input_format: Format of the 5.1 or 7.1 stream it runs on.
+    :param ir_dir: Directory holding the impulse responses.
+    :param irs: The stored impulse response records by id.
+    """
+    resampler = get_resampler_filter()
+    chains: dict[str, str] = {}
+    inputs: list[ComplexFilterInput] = []
+    for name in _stream_speakers(input_format.channels):
+        ir_id = dsp_filter.per_channel_irs.get(AudioChannel(name), "")
+        # the id rule also rejects the empty "no impulse response selected" value
+        if not DSP_IR_ID_RE.match(ir_id):
+            continue
+        record = irs.get(ir_id, {})
+        # resampling the IR changes the norm irnorm divides by, so the speaker is convolved
+        # at the IR's own rate
+        conv_rate = record.get("sample_rate", 0) or input_format.sample_rate
+        ir_filters = f"{resampler}:osr={conv_rate}"
+        if record.get("channels", 1) > 1:
+            # a stereo impulse response gives each speaker the channel of its side and the
+            # centre and the LFE the mix of both
+            pick = {"L": "c0", "R": "c1"}.get(name[-1], "0.5*c0+0.5*c1")
+            ir_filters = f"pan=mono|c0={pick},{ir_filters}"
+        inputs.append(
+            ComplexFilterInput(path=os.path.join(ir_dir, f"{ir_id}.wav"), filters=ir_filters)
+        )
+        chain = f"[{{out}}{name}]"
+        if conv_rate != input_format.sample_rate:
+            chain += f"{resampler}:osr={conv_rate}[{{out}}{name}r];[{{out}}{name}r]"
+        chain += f"[{{in{len(inputs) - 1}}}]afir=irnorm=1"
+        if conv_rate != input_format.sample_rate:
+            chain += f",{resampler}:osr={input_format.sample_rate}"
+        if dsp_filter.gain != 0:
+            chain += f",volume={dsp_filter.gain}dB"
+        chains[name] = chain + f"[{{out}}{name}f]"
+    if not chains:
+        return None
+    return _speaker_branches(input_format.channels, chains, inputs)
+
+
+def _stream_speakers(channels: int, mono_widened: bool = True) -> tuple[str, ...]:
+    """
+    Return the speakers of a stream in the order of its channels.
+
+    :param channels: Channel count of the stream.
+    :param mono_widened: Whether a mono stream reaches the DSP widened to the front pair.
+    """
+    if channels == 1:
+        # a mono stream that goes out in one channel has no speaker to set apart
+        return STREAM_SPEAKERS[2] if mono_widened else ()
+    return STREAM_SPEAKERS.get(channels, ())
+
+
+def _ffmpeg_channel(speaker: str, channels: int) -> str:
+    """
+    Return FFmpeg's name of the channel that carries a speaker in a stream.
+
+    :param speaker: The speaker as a DSP config names it.
+    :param channels: Channel count of the stream.
+    """
+    return _FFMPEG_CHANNEL_NAMES.get(channels, {}).get(speaker, speaker)

@@ -114,6 +114,8 @@ class SyncGroupPlayer(PlayerProtocol):
         # Takeover acquired while fake power forms the group before play_media.
         self._pending_content_takeover: tuple[PlayerProtocol, object] | None = None
         self._preparing_play_media = False
+        # the member an input is being selected of, for as long as the selection runs
+        self._selected_input_leader: Player | None = None
         # protocol hint for the debounced re-form, snapshotted before the old
         # leader was cleared so the new leader keeps protocol continuity
         self._reform_protocol_domain: str | None = None
@@ -282,16 +284,34 @@ class SyncGroupPlayer(PlayerProtocol):
         return None
 
     @property
+    def trusts_reported_source(self) -> bool:
+        """Return whether an input the sync leader plays counts as a takeover of the group."""
+        if not (leader := self.sync_leader) or not (device := leader.device_protocol):
+            return False
+        # next to another output the report of the device can be stale, and an input that is
+        # passive or can play is not selected again by a resume, such as after an announcement
+        return (
+            device.trusts_reported_source
+            and self._active_session_protocol() is device
+            and any(
+                x.is_input and not x.passive and not x.can_play_pause
+                for x in device.source_list
+                if x.id == device.active_source
+            )
+        )
+
+    @property
     def source_list(self) -> list[PlayerSource]:
         """
         Return list of available (native) sources for this player.
 
         These are the sources of the sync leader's device, whose inputs belong to the leader.
+        While the group is not formed, that is the member that would lead it.
         """
         # NOTE: Not using 'state' here as we need the 'raw' value provided by the sync leader player
-        if (sync_leader := self.sync_leader) and (device := sync_leader.device_protocol):
+        if (leader := self._input_leader()) and (device := leader.device_protocol):
             return [
-                replace(source, owner_player_id=sync_leader.player_id)
+                replace(source, owner_player_id=leader.player_id)
                 if source.is_input and source.owner_player_id is None
                 else source
                 for source in device.source_list
@@ -640,21 +660,43 @@ class SyncGroupPlayer(PlayerProtocol):
         """
         await self._require_leader_protocol().set_repeat(repeat_mode)
 
+    @asynccontextmanager
+    async def prepare_select_source(self, source: str) -> AsyncIterator[None]:
+        """
+        Keep offering the inputs of the same member while other members power on.
+
+        :param source: The source(id) that is about to be selected.
+        """
+        if not any(x.id == source for x in self.source_list):
+            yield
+            return
+        self._selected_input_leader = self._input_leader()
+        try:
+            yield
+        finally:
+            self._selected_input_leader = None
+
     async def select_source(self, source: str) -> None:
         """
         Handle SELECT SOURCE command on the group.
 
         The sources of the group are those of its sync leader, which switches to the source.
+        A group that is not formed yet is formed first.
 
         :param source: The source(id) to select, as defined in the source_list.
         """
+        if self.sync_leader is None:
+            await self._form_syncgroup()
         sync_leader = self._require_sync_leader()
-        # Use internal handler to target the sync leader directly,
-        # bypassing group/sync redirect that would loop back to this player.
-        async with self.mass.players.get_player_lock(
-            sync_leader.player_id, PlayerLockPurpose.PLAYBACK
-        ):
-            await self.mass.players._handle_select_source(sync_leader.player_id, source)
+        try:
+            # Use internal handler to target the sync leader directly,
+            # bypassing group/sync redirect that would loop back to this player.
+            async with self.mass.players.get_player_lock(
+                sync_leader.player_id, PlayerLockPurpose.PLAYBACK
+            ):
+                await self.mass.players._handle_select_source(sync_leader.player_id, source)
+        finally:
+            self._schedule_idle_grace_unless_playing()
 
     async def set_members(  # noqa: C901, PLR0912, PLR0915
         self,
@@ -787,6 +829,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     # nothing left to re-form for: dropping the pending re-form also
                     # ends the group's claim on the session
                     self._cancel_reform_timer()
+                    await self._stop_queue()
         else:
             # use _handle_set_members directly to avoid the redirect loop
             # (cmd_set_members redirects sync-leader targets back to this syncgroup)
@@ -841,6 +884,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     # the syncgroup. Use internal handler to stop the sync leader directly,
                     # bypassing group redirect that would loop back to this player.
                     await self._stop_and_dissolve(leader)
+                    await self._stop_queue()
                 else:
                     # just a regular member(s) added/removed action,
                     # we can simply update the syncgroup members on the sync leader.
@@ -1066,7 +1110,7 @@ class SyncGroupPlayer(PlayerProtocol):
         """
         # select new sync leader if needed; pin the leader ref: a concurrent command (e.g. a
         # dissolve) may clear or replace self.sync_leader while we await below
-        leader = self.sync_leader or self._select_sync_leader()
+        leader = self.sync_leader or self._selected_input_leader or self._select_sync_leader()
         if not leader:
             # we have no members in the group, so we can't form a syncgroup
             return None
@@ -1240,16 +1284,7 @@ class SyncGroupPlayer(PlayerProtocol):
             ):
                 yield
         finally:
-            # a start that never reaches PLAYING has no PLAYING -> IDLE transition to
-            # arm the idle-grace dissolve, leaving the group formed forever; arm it
-            # here instead (a start that settles late cancels it again on PLAYING)
-            if (
-                self._attr_powered is not True
-                and self.sync_leader is not None
-                and self.sync_leader.playback_state
-                not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-            ):
-                self._schedule_idle_grace_timer()
+            self._schedule_idle_grace_unless_playing()
 
     async def _dissolve_syncgroup(self, leader_to_stop: Player | None = None) -> None:
         """
@@ -1403,6 +1438,32 @@ class SyncGroupPlayer(PlayerProtocol):
         if self.group_members and self.sync_leader and _is_online(self.sync_leader):
             # current leader is still available, no need to select a new one
             return self.sync_leader
+        leader, reason = self._find_sync_leader(
+            new_members, preferred_protocol_domain, preferred_member_ids
+        )
+        if leader:
+            self.logger.debug(
+                "Auto-selected %s as sync leader for group %s (%s)",
+                leader.name,
+                self.display_name,
+                reason,
+            )
+        return leader
+
+    def _input_leader(self) -> Player | None:
+        """Return the member whose inputs the group offers: its leader, or the one to be."""
+        if self.sync_leader or (selected := self._selected_input_leader) is None:
+            return self.sync_leader or self._find_sync_leader()[0]
+        # a member that is taken out of the group meanwhile takes its inputs with it
+        return selected if selected.player_id in self._attr_group_members else None
+
+    def _find_sync_leader(
+        self,
+        new_members: list[str] | None = None,
+        preferred_protocol_domain: str | None = None,
+        preferred_member_ids: Collection[str] | None = None,
+    ) -> tuple[Player | None, str]:
+        """Return the member that would lead a new session, and why (see _select_sync_leader)."""
         # with selecting a new leader, we prioritize the static group members
         group_members = self.static_group_members or self.group_members or new_members or []
         # display, visualizer and lighting members can follow the group but never host it
@@ -1463,14 +1524,8 @@ class SyncGroupPlayer(PlayerProtocol):
                     ),
                     leader,
                 )
-            self.logger.debug(
-                "Auto-selected %s as sync leader for group %s (%s)",
-                leader.name,
-                self.display_name,
-                reason,
-            )
-            return leader
-        return None
+            return leader, reason
+        return None, "no available member"
 
     # -----------------------------------------------------------------------
     # Protocol awareness
@@ -1696,6 +1751,8 @@ class SyncGroupPlayer(PlayerProtocol):
         if resume_playback and self._attr_group_members:
             self._reform_protocol_domain = preferred_protocol_domain
             self._schedule_reform_timer()
+        elif not self._attr_group_members:
+            await self._stop_queue()
 
     async def _stop_and_dissolve(self, leader: Player) -> None:
         """
@@ -1712,6 +1769,12 @@ class SyncGroupPlayer(PlayerProtocol):
             return
         await self._stop_departing_leader(leader)
         await self._dissolve_syncgroup()
+
+    async def _stop_queue(self) -> None:
+        """Stop the queue of the group, once the group is dissolved without a member to play on."""
+        # Stopping the devices leaves the session of the queue open, which keeps loading audio
+        # (a track ahead, too). With the group dissolved, this stop reaches no device anymore.
+        await self.mass.players._stop_player_or_its_queue(self._group_player)
 
     def _members_outside_session(self, leader: Player) -> list[str]:
         """
@@ -1916,6 +1979,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 old_leader.name,
             )
             await self._stop_and_dissolve(old_leader)
+            await self._stop_queue()
             return None
 
         # A seamless handoff requires the new leader to already be a sync_client of
@@ -2397,6 +2461,18 @@ class SyncGroupPlayer(PlayerProtocol):
         )
         self._idle_grace_task = self.mass.create_task(self._idle_grace_runner())
 
+    def _schedule_idle_grace_unless_playing(self) -> None:
+        """Schedule the debounced dissolve after a start the leader does not report as playing."""
+        # a start that never reaches PLAYING has no PLAYING -> IDLE transition to
+        # arm the idle-grace dissolve, leaving the group formed forever; arm it
+        # here instead (a start that settles late cancels it again on PLAYING)
+        if (
+            self._attr_powered is not True
+            and self.sync_leader is not None
+            and self.sync_leader.playback_state not in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+        ):
+            self._schedule_idle_grace_timer()
+
     def _cancel_idle_grace_timer(self) -> None:
         """Cancel any pending idle-grace dissolve task."""
         if self._idle_grace_task is not None:
@@ -2604,6 +2680,7 @@ class SyncGroupPlayer(PlayerProtocol):
                     self.display_name,
                     stuck_members,
                 )
+                await self._stop_queue()
                 return
             # serialize with (un)group and playback commands targeting this group.
             # A cancellation (another unjoin re-arming the window, an explicit
@@ -2633,6 +2710,7 @@ class SyncGroupPlayer(PlayerProtocol):
                         "Not re-forming syncgroup %s: none of its members can lead right now",
                         self.display_name,
                     )
+                    await self._stop_queue()
                     return
                 self.logger.info(
                     "Re-forming syncgroup %s with %s member(s) and resuming playback",

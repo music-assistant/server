@@ -78,14 +78,14 @@
     },
     "enable_icy_metadata": {
       "label": "Send track info in the stream (ICY)",
-      "description": "Send track info along with the audio, so the player can show what is playing during a continuous stream. Not every player handles this well: if playback has problems, switch to Basic or turn it off.",
+      "description": "Send track info along with the audio, so the player itself can show what is playing. This applies to the continuous stream, radio stations and live sources, such as Spotify Connect and AirPlay Receiver. Not every player shows it, and some handle it badly: if playback has problems, switch to Basic or turn it off.",
       "options": {
         "disabled": "Off",
         "basic": "Basic: title and artist",
         "full": "Full: title, artist and cover art"
       },
       "option_descriptions": {
-        "disabled": "Send no track info, so the player won't show what is playing during a continuous stream.",
+        "disabled": "Send no track info. The player may then not show which track is playing.",
         "basic": "Send the title and artist only. Works with most players.",
         "full": "Also send the cover art. Not every player handles this well: if playback has problems, switch to Basic."
       }
@@ -114,7 +114,7 @@
     },
     "ignore_album_playlists": {
       "label": "Ignore playlists with album tracks within album folders",
-      "description": "A digital album often comes with a playlist file (.m3u) that contains the tracks of the album. \nAdding all these playlists to the library, is not very practical so it's better to just ignore them.\n\nIf this option is enabled, all playlists will be ignored which are more than 1 level deep anywhere in the folder structure. E.g. /music/artistname/albumname/playlist.m3u"
+      "description": "A digital album often comes with a playlist file (.m3u) that contains the tracks of the album. \nAdding all these playlists to the library is not very practical, so it's better to just ignore them.\n\nIf this option is enabled, a playlist is ignored when it sits next to the tracks in an album folder (e.g. albumname/playlist.m3u), and so is every playlist two or more folders deep (e.g. artistname/albumname/playlist.m3u). Playlists in the top folder, or in a folder without tracks such as Playlists/, are kept."
     },
     "propagate_track_genres": {
       "label": "Propagate track genres to albums and artists",
@@ -201,6 +201,27 @@
         "left": "Left channel only",
         "right": "Right channel only",
         "mono": "Mono (both channels)"
+      }
+    },
+    "output_channels_multi_channel": {
+      "label": "[%key:common::config_entries::output_channels::label%]",
+      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. With 5.1 or 7.1, music in surround plays on all speakers of this player, and stereo music as set in \"Stereo sources\".",
+      "options": {
+        "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
+        "5.1": "5.1 surround",
+        "7.1": "7.1 surround",
+        "left": "[%key:common::config_entries::output_channels::options::left%]",
+        "right": "[%key:common::config_entries::output_channels::options::right%]",
+        "mono": "[%key:common::config_entries::output_channels::options::mono%]"
+      }
+    },
+    "stereo_sources": {
+      "label": "Stereo sources",
+      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Front speakers only plays it on the front left and right speakers. All speakers also plays the left channel on every left speaker and the right channel on every right speaker. Surround spreads it over the speakers, which can sound a little quieter or louder than the original. The subwoofer (LFE) channel stays silent with stereo music, and music recorded in surround always plays as it is.",
+      "options": {
+        "front_speakers": "Front speakers only",
+        "all_speakers": "All speakers",
+        "upmix": "Surround"
       }
     },
     "playback_quality": {
@@ -510,9 +531,12 @@
     "troubleshoot_problem": {
       "label": "What do you notice?",
       "options": {
+        "no_sound": "Nothing plays, or only noise",
         "dropouts": "Playback stutters, drops out or stops after a few seconds",
         "pause_between_tracks": "A pause or stop between tracks",
         "out_of_sync": "Out of sync with other players or the TV",
+        "output_protocol": "Plays badly here, but fine another way",
+        "not_updating": "Volume, track info or controls do not follow the player",
         "provider_error": "It shows an error or does not work",
         "library_missing": "Something is missing from my library",
         "player_not_found": "My player is not found",
@@ -520,9 +544,12 @@
         "not_listed": "My problem is not listed, or nothing helped"
       },
       "option_descriptions": {
+        "no_sound": "A track does not start, or you hear silence, static or noise instead of music.",
         "dropouts": "The music skips, has gaps or stops by itself while a track plays.",
         "pause_between_tracks": "There is silence between tracks, or the player stops after a track and does not continue right away.",
         "out_of_sync": "It plays a bit ahead of or behind the other players in its group, or the picture on the TV.",
+        "output_protocol": "It keeps dropping out or acting up, while the speaker plays fine through another app or protocol, such as AirPlay or Chromecast.",
+        "not_updating": "The volume jumps back, or the track, progress or controls do not update while it plays.",
         "provider_error": "It reports a problem, or it does not start.",
         "library_missing": "Artists, albums, tracks or other items you expect do not show up in your library.",
         "describe": "Describe the problem in your own words, and your AI engine looks into it.",
@@ -1218,6 +1245,9 @@
     "audio_delay": {
       "name": "Audio delay"
     },
+    "audio_input_format": {
+      "name": "Audio input format"
+    },
     "balance": {
       "name": "Balance"
     },
@@ -1302,6 +1332,9 @@
     "speaker_b": {
       "name": "Speaker B"
     },
+    "speaker_pattern": {
+      "name": "Speaker pattern"
+    },
     "speech_enhancement": {
       "name": "Speech enhancement"
     },
@@ -1319,6 +1352,9 @@
     },
     "surround_3d": {
       "name": "Surround 3D"
+    },
+    "surround_ai": {
+      "name": "Surround AI"
     },
     "surround_decoder_type": {
       "name": "Surround decoder type"

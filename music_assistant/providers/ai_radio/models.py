@@ -81,6 +81,8 @@ class DJQueueState:
     queue_id: str
     host_id: str
     dj_session_id: str
+    # the player the apps last showed this DJ on (they read the status by player)
+    player_id: str = ""
     # non-empty when this DJ was auto-armed by playing a show's radio item, empty for a
     # manual pick (which is never auto-detached)
     station_id: str = ""
@@ -89,9 +91,9 @@ class DJQueueState:
     clip_counter: int = 0
     # queue_item_id of the DJ clip whose current play got its aired stamp, empty between clips
     airing_clip_id: str = ""
-    # wall-clock times of the last hour at which each section aired on this queue; unlike the
-    # stamps on the queue items these outlive a queue clear or replace
-    aired_sections: dict[str, list[float]] = field(default_factory=dict)
+    # wall-clock time at which each section last aired on this queue; unlike the stamps on
+    # the queue items these outlive a queue clear or replace
+    aired_sections: dict[str, float] = field(default_factory=dict)
     # a freshly armed state may only plan once the previous host's clips are cleared
     ready: bool = False
     replan_pending: bool = False

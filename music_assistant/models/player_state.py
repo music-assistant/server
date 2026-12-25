@@ -239,6 +239,8 @@ class StateInputs:
     :param active_output_protocol: Id of the active output: an audio protocol,
         "native" or None.
     :param active_mass_source: Id of the last active Music Assistant source.
+    :param own_queue_id: Id of the player's own queue, its active source when nothing
+        else is.
     :param fake_paused: Show the player as paused while its output is idle.
     :param fake_pause_ending: Playback started since, the pause ends once the player plays.
     :param sleep_timer_expires_at: Timestamp the sleep timer stops playback at.
@@ -312,6 +314,7 @@ class StateInputs:
     protocols: list[PlayerProtocolInfo]
     active_output_protocol: str | None
     active_mass_source: str | None
+    own_queue_id: str
     fake_paused: bool
     fake_pause_ending: bool
     sleep_timer_expires_at: float | None
@@ -936,7 +939,7 @@ def _active_source(
         return own.active_source
 
     # return the (last) known MA source - fallback to player's own queue source if none
-    return inputs.active_mass_source or inputs.player_id
+    return inputs.active_mass_source or inputs.own_queue_id
 
 
 def _reports_source_takeover(inputs: StateInputs) -> bool:
@@ -1215,8 +1218,8 @@ def _plays_external_source(inputs: StateInputs, active_source: str | None) -> bo
     if active_source is None:
         return False
 
-    # Player's own ID means MA queue is (or was) active
-    if active_source == inputs.player_id:
+    # the own queue, by its own id or by the player's, means MA queue is (or was) active
+    if active_source in (inputs.player_id, inputs.own_queue_id):
         return False
 
     return active_source not in inputs.mass_sources

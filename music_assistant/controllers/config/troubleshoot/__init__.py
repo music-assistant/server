@@ -29,6 +29,7 @@ from music_assistant.controllers.config.troubleshoot.ai import (
 )
 from music_assistant.controllers.config.troubleshoot.helpers import (
     NOT_LISTED,
+    caller_has_scope,
     finish_with_report,
     get_provider_title,
 )
@@ -123,15 +124,7 @@ async def run_troubleshooter(
 
 def may_troubleshoot_players() -> bool:
     """Return whether the calling user may change the settings of players."""
-    # imported here: the webserver helpers pull in the full auth stack,
-    # which must not be imported with the config controller at startup
-    from music_assistant.controllers.webserver.helpers.auth_middleware import (  # noqa: PLC0415
-        get_current_user,
-        has_scope,
-    )
-
-    user = get_current_user()
-    return user is None or has_scope(user, Scope.CONFIG_PLAYERS_WRITE)
+    return caller_has_scope(Scope.CONFIG_PLAYERS_WRITE)
 
 
 async def _run_player_area(session: SetupSession) -> None:

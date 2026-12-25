@@ -539,6 +539,11 @@ class StateUpdatesMixin(_PlayerControllerBase):
                 self._last_polls[protocol.protocol_id] = self.mass.loop.time()
                 try:
                     await protocol.poll()
+                except asyncio.CancelledError:
+                    if (task := asyncio.current_task()) is not None and task.cancelling():
+                        raise
+                    # a protocol can cancel its own poll when its connection drops
+                    self.logger.debug("Poll of player %s was cancelled", protocol.display_name)
                 except PlayerUnavailableError:
                     self.logger.debug("Player %s is unavailable", protocol.display_name)
                 except Exception as err:

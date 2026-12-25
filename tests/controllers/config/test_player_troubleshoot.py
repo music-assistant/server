@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from functools import partial
 from types import MethodType
@@ -10,6 +11,8 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
@@ -27,29 +30,40 @@ from music_assistant.constants import (
     CONF_PLAYBACK_QUALITY,
     CONF_PREFERRED_OUTPUT_PROTOCOL,
     CONF_PROTOCOL_KEY_SPLITTER,
+    CONF_PUBLISH_IP,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SYNC_ADJUST,
+    CONF_VALUE_AUTO,
     PlaybackMethod,
     PlaybackQuality,
 )
+from music_assistant.controllers.config.troubleshoot import player as player_troubleshoot
 from music_assistant.controllers.config.troubleshoot.ai import (
     CONF_AI_ACTION,
     CONF_DESCRIPTION,
 )
 from music_assistant.controllers.config.troubleshoot.helpers import (
     CONF_GROUP_LEADER_NOTE,
+    CONF_GUIDANCE_ACTION,
     CONF_PROBLEM,
     DECLARED_FIX_STEP_ID,
     DECLARED_PROBLEM_STEP_ID,
+    GUIDANCE_HELPED_STEP_ID,
     PLAYER_SAVED_STEP_ID,
     REPORT_STEP_ID,
+    STREAMS_SAVED_STEP_ID,
 )
 from music_assistant.controllers.config.troubleshoot.player import (
     CONF_CONTINUOUS_STREAM_HINT,
     CONF_DROPOUTS_HINT,
+    CONF_NO_SOUND_HINT,
+    CONF_OUTPUT_PROTOCOL_HINT,
+    CONF_PUBLISH_IP_HINT,
     CONF_VIA,
+    PUBLISH_IP_STEP_ID,
 )
 from music_assistant.controllers.players.controller import PlayerController
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from scripts.build_translations import build_translations_source
@@ -58,7 +72,7 @@ from tests.common import MockProtocol, use_player_registry
 from .helpers import attach_on_config, use_ai_engine
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
+    from music_assistant_models.config_entries import ConfigValueType
     from music_assistant_models.setup_flow import SetupFlowStep
 
     from music_assistant.mass import MusicAssistant
@@ -74,6 +88,12 @@ QUALITY_REPLY = (
 )
 HANDOVER_STEP_ID = "measure_delay"
 FIX_KEY = f"troubleshoot_{PROBLEM_OUT_OF_SYNC}_fix"
+# a host on two networks that publishes the one the player is not on
+PLAYER_IP = "192.168.3.20"
+PUBLISHED_IP = "192.168.2.56"
+ROUTED_IP = "192.168.3.56"
+# the networks of the addresses of this host, by the prefix of the addresses on them
+NETWORKS = {PUBLISHED_IP: "192.168.2.", ROUTED_IP: "192.168.3."}
 # the protocols play media and take a queue, so they get every playback setting
 FEATURES = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA, PlayerFeature.ENQUEUE}
 
@@ -86,6 +106,18 @@ class _AirPlayLikeProtocol(MockProtocol):
         """Return the codec of its one level."""
         return [
             PlayableFormat(ContentType.ALAC, (44100,), (16,)),
+        ]
+
+
+class _UncompressedAndCompressedProtocol(MockProtocol):
+    """A protocol that streams WAV and MP3, without a lossless compressed level."""
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs of its two levels."""
+        return [
+            PlayableFormat(ContentType.WAV, (44100,), (16,)),
+            PlayableFormat(ContentType.MP3, (44100,), (16,)),
         ]
 
 
@@ -200,6 +232,24 @@ def _attach_player(
     return player, protocol
 
 
+def _attach_dlna(mass: MusicAssistant, player: Player) -> MockProtocol:
+    """Attach a DLNA output to a player, with a stored config."""
+    _, protocol = attach_on_config(
+        mass,
+        "dlna",
+        "dlna_1",
+        PLAYER_NAME,
+        role=ProtocolRole.AUDIO,
+        player=player,
+        features=set(FEATURES),
+    )
+    mass.config.create_protocol_record(
+        "dlna_1", provider="dlna", player_id=PLAYER_ID, role=ProtocolRole.AUDIO, default_name=None
+    )
+    player.refresh_state(signal_event=False)
+    return protocol
+
+
 async def _value(mass: MusicAssistant, player_id: str, key: str) -> ConfigValueType:
     """Return a value of the config of a player."""
     return (await mass.config.get_player_config(player_id)).values[key].value
@@ -218,21 +268,75 @@ def _setting_entries(step: SetupFlowStep) -> dict[str, ConfigValueType]:
     return {entry.key: entry.value for entry in step.entries if entry.type != ConfigEntryType.LABEL}
 
 
+def _attach_player_on_network(
+    mass: MusicAssistant,
+    protocol_class: type[MockProtocol] = MockProtocol,
+    player_ip: str | None = PLAYER_IP,
+) -> Player:
+    """Attach a player with a native protocol that knows the address of the device."""
+    player, protocol = _attach_player(mass, protocol_class)
+    protocol._attr_device_info.ip_address = player_ip
+    player.refresh_state(signal_event=False)
+    return player
+
+
+def _use_streams(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    routed_ip: str = ROUTED_IP,
+    candidates: tuple[str, ...] = (PUBLISHED_IP, ROUTED_IP),
+    networks: dict[str, str] | None = None,
+) -> MagicMock:
+    """Give the server a stream server that publishes an address the player is not routed to."""
+    streams = MagicMock()
+    streams.domain = "streams"
+    streams.publish_ip = PUBLISHED_IP
+    streams.get_source_ip = AsyncMock(return_value=routed_ip)
+    streams.get_config_entries = AsyncMock(
+        return_value=(
+            ConfigEntry(
+                key=CONF_PUBLISH_IP,
+                type=ConfigEntryType.STRING,
+                default_value=CONF_VALUE_AUTO,
+                required=False,
+                requires_reload=True,
+            ),
+        )
+    )
+    streams.update_config = AsyncMock()
+    mass.streams = streams
+    monkeypatch.setattr(
+        player_troubleshoot, "get_publish_ip_candidates", AsyncMock(return_value=candidates)
+    )
+    networks = NETWORKS if networks is None else networks
+    monkeypatch.setattr(
+        player_troubleshoot,
+        "is_on_local_subnet",
+        AsyncMock(side_effect=lambda local, target: target.startswith(networks.get(local, "-"))),
+    )
+    return streams
+
+
 @pytest.mark.parametrize(
     ("protocol_class", "features", "problems"),
     [
-        (MockProtocol, FEATURES, ["dropouts", "pause_between_tracks", "not_listed"]),
+        (
+            MockProtocol,
+            FEATURES,
+            ["no_sound", "dropouts", "pause_between_tracks", "not_updating", "not_listed"],
+        ),
         # a player that takes no queue plays track by track or a continuous stream
         (
             MockProtocol,
             {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA},
-            ["dropouts", "pause_between_tracks", "not_listed"],
+            ["no_sound", "dropouts", "pause_between_tracks", "not_updating", "not_listed"],
         ),
         # a player that gets one stream offers the continuous stream only
         (
             _OneStreamProtocol,
             {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA},
-            ["dropouts", "not_listed"],
+            ["no_sound", "dropouts", "not_updating", "not_listed"],
         ),
     ],
 )
@@ -262,6 +366,136 @@ async def test_problems_offered_per_player(
     assert [option.value for option in entry.options] == problems
     # the protocol labels the problems, its strings falling back to the common ones
     assert entry.translation_owner == protocol.translation_owner
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "stored", "next_level"),
+    [
+        # uncompressed, the default
+        (MockProtocol, None, "lossless_compressed"),
+        (MockProtocol, "lossless_compressed", "compressed"),
+        # without a lossless compressed level the player goes from uncompressed to compressed
+        (_UncompressedAndCompressedProtocol, None, "compressed"),
+    ],
+)
+async def test_no_sound_proposes_the_next_level_and_saves_it(
+    mass: MusicAssistant,
+    protocol_class: type[MockProtocol],
+    stored: str | None,
+    next_level: str,
+) -> None:
+    """The player is offered the next playback quality level down, which is saved on submit."""
+    _attach_player(mass, protocol_class)
+    if stored is not None:
+        await mass.config.save_player_config(PLAYER_ID, {CONF_PLAYBACK_QUALITY: stored})
+    on_player_config_change = cast("AsyncMock", mass.players.on_player_config_change)
+    on_player_config_change.reset_mock()
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    problems = next(entry for entry in step.entries if entry.key == CONF_PROBLEM)
+    assert problems.options[0].value == "no_sound"
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: "no_sound"})
+
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == "no_sound"
+    assert step.entries[0].key == CONF_NO_SOUND_HINT
+    # radio and live sources follow the playback quality, so they need no change
+    assert _setting_entries(step) == {CONF_PLAYBACK_QUALITY: next_level}
+    finish = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == PLAYER_SAVED_STEP_ID
+    assert finish.result == {"player_id": PLAYER_ID}
+    assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == next_level
+    on_player_config_change.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "values", "changes"),
+    [
+        # radio and live sources on the level in effect are set to follow the playback quality
+        (
+            MockProtocol,
+            {
+                CONF_RADIO_PLAYBACK_QUALITY: "lossless_uncompressed",
+                CONF_LIVE_SOURCE_PLAYBACK_QUALITY: "lossless_uncompressed",
+            },
+            {
+                CONF_PLAYBACK_QUALITY: "lossless_compressed",
+                CONF_RADIO_PLAYBACK_QUALITY: "follow_station",
+                CONF_LIVE_SOURCE_PLAYBACK_QUALITY: "same_as_playback_quality",
+            },
+        ),
+        # and so are those on a higher level
+        (
+            MockProtocol,
+            {
+                CONF_PLAYBACK_QUALITY: "lossless_compressed",
+                CONF_RADIO_PLAYBACK_QUALITY: "lossless_uncompressed",
+                CONF_LIVE_SOURCE_PLAYBACK_QUALITY: "lossless_uncompressed",
+            },
+            {
+                CONF_PLAYBACK_QUALITY: "compressed",
+                CONF_RADIO_PLAYBACK_QUALITY: "follow_station",
+                CONF_LIVE_SOURCE_PLAYBACK_QUALITY: "same_as_playback_quality",
+            },
+        ),
+        # those on a lower level are left alone
+        (
+            MockProtocol,
+            {
+                CONF_RADIO_PLAYBACK_QUALITY: "lossless_compressed",
+                CONF_LIVE_SOURCE_PLAYBACK_QUALITY: "compressed",
+            },
+            {CONF_PLAYBACK_QUALITY: "lossless_compressed"},
+        ),
+        # a live source that can not follow takes the next level when it can play it
+        (
+            _SonosLikeProtocol,
+            {CONF_PLAYBACK_QUALITY: "lossless_compressed"},
+            {
+                CONF_PLAYBACK_QUALITY: "compressed",
+                CONF_LIVE_SOURCE_PLAYBACK_QUALITY: "compressed",
+            },
+        ),
+        # and keeps its level when it can not
+        (_SonosLikeProtocol, {}, {CONF_PLAYBACK_QUALITY: "lossless_compressed"}),
+    ],
+)
+async def test_no_sound_also_proposes_radio_and_live_sources_on_a_higher_level(
+    mass: MusicAssistant,
+    protocol_class: type[MockProtocol],
+    values: dict[str, ConfigValueType],
+    changes: dict[str, ConfigValueType],
+) -> None:
+    """Radio and live sources on the level in effect or higher are set to follow the next one."""
+    _attach_player(mass, protocol_class)
+    if values:
+        await mass.config.save_player_config(PLAYER_ID, values)
+
+    step = await _pick(mass, "no_sound")
+
+    assert _setting_entries(step) == changes
+
+
+@pytest.mark.parametrize("already_compressed", [False, True])
+async def test_no_sound_without_a_lower_level_is_not_offered(
+    mass: MusicAssistant, already_compressed: bool
+) -> None:
+    """A player that plays compressed already, or has one level only, is not offered the card."""
+    if already_compressed:
+        _attach_player(mass)
+        await mass.config.save_player_config(PLAYER_ID, {CONF_PLAYBACK_QUALITY: "compressed"})
+    else:
+        # like AirPlay, which plays lossless compressed only
+        _attach_player(mass, _AirPlayLikeProtocol)
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    problems = next(entry for entry in step.entries if entry.key == CONF_PROBLEM)
+    assert problems.options[0].value == "dropouts"
+    assert "no_sound" not in [option.value for option in problems.options]
 
 
 async def test_dropouts_proposes_compressed_and_saves_it(mass: MusicAssistant) -> None:
@@ -363,7 +597,7 @@ async def test_dropouts_sets_the_protocol_the_player_plays_through(mass: MusicAs
 async def test_dropouts_without_a_lighter_level_reports(
     mass: MusicAssistant, already_compressed: bool
 ) -> None:
-    """A player that plays compressed already, or has no such level, goes to the report."""
+    """A player that plays compressed already, or has no such level, can go on to the report."""
     if already_compressed:
         _attach_player(mass)
         await mass.config.save_player_config(PLAYER_ID, {CONF_PLAYBACK_QUALITY: "compressed"})
@@ -374,6 +608,9 @@ async def test_dropouts_without_a_lighter_level_reports(
     on_player_config_change.reset_mock()
 
     step = await _pick(mass, "dropouts")
+
+    assert step.step_id == "wifi_checklist"
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_GUIDANCE_ACTION: "report"})
 
     assert step.type == FlowStepType.FINISH
     assert step.step_id == REPORT_STEP_ID
@@ -386,7 +623,72 @@ async def test_dropouts_without_a_lighter_level_reports(
     on_player_config_change.assert_not_awaited()
 
 
-async def test_grouped_player_also_updates_its_leader(mass: MusicAssistant) -> None:
+@pytest.mark.parametrize(
+    ("problem", "step_id", "title"),
+    [
+        ("dropouts", "wifi_checklist", "Check the Wi-Fi of the player"),
+        ("not_updating", "reach_music_assistant", "Let the player reach Music Assistant"),
+    ],
+)
+async def test_guidance_that_helps_finishes_without_a_change(
+    mass: MusicAssistant, problem: str, step_id: str, title: str
+) -> None:
+    """A problem no setting fixes shows what the user can do, and closes when that helps."""
+    _attach_player(mass)
+    await mass.config.save_player_config(PLAYER_ID, {CONF_PLAYBACK_QUALITY: "compressed"})
+    on_player_config_change = cast("AsyncMock", mass.players.on_player_config_change)
+    on_player_config_change.reset_mock()
+
+    step = await _pick(mass, problem)
+
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == step_id
+    (action,) = step.entries
+    assert action.key == CONF_GUIDANCE_ACTION
+    # the only field, with its options shown: picking one submits the step
+    assert action.required
+    assert action.expanded_options
+    assert [option.value for option in action.options] == ["done", "report"]
+    finish = await mass.config.submit_setup_flow(step.flow_id, {CONF_GUIDANCE_ACTION: "done"})
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == GUIDANCE_HELPED_STEP_ID
+    assert finish.result == {}
+    on_player_config_change.assert_not_awaited()
+    # the texts of the steps resolve under the config controller
+    token = TRANSLATION_RESOLVER.set(partial(mass.translations.get_translation, locale="en"))
+    try:
+        assert step.to_dict()["title"] == title
+        assert step.to_dict()["description"]
+        assert finish.to_dict()["title"] == "Glad it helps"
+    finally:
+        TRANSLATION_RESOLVER.reset(token)
+
+
+async def test_not_updating_reports_the_player(mass: MusicAssistant) -> None:
+    """Volume or track info that does not follow the player can go on to the report."""
+    _attach_player(mass)
+
+    step = await _pick(mass, "not_updating")
+
+    assert step.step_id == "reach_music_assistant"
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_GUIDANCE_ACTION: "report"})
+
+    assert step.type == FlowStepType.FINISH
+    assert step.step_id == REPORT_STEP_ID
+    assert step.result is not None
+    assert step.result["player_id"] == PLAYER_ID
+    assert step.result["problem"] == "not_updating"
+    assert step.result["summary"] == "Volume, track info or controls do not follow the player"
+
+
+@pytest.mark.parametrize(
+    ("problem", "level"),
+    [("dropouts", "compressed"), ("no_sound", "lossless_compressed")],
+)
+async def test_grouped_player_also_updates_its_leader(
+    mass: MusicAssistant, problem: str, level: str
+) -> None:
     """A player synced to a leader gets the change saved on the leader too, which says so."""
     leader, leader_protocol = _attach_player(
         mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
@@ -397,14 +699,110 @@ async def test_grouped_player_also_updates_its_leader(mass: MusicAssistant) -> N
     player.refresh_state(signal_event=False)
     assert player.synced_to == LEADER_ID
 
-    step = await _pick(mass, "dropouts")
+    step = await _pick(mass, problem)
 
     note = next(entry for entry in step.entries if entry.key == CONF_GROUP_LEADER_NOTE)
     assert note.translation_params == ["Living room"]
     await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
 
-    assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == "compressed"
-    assert await _value(mass, LEADER_ID, CONF_PLAYBACK_QUALITY) == "compressed"
+    assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == level
+    assert await _value(mass, LEADER_ID, CONF_PLAYBACK_QUALITY) == level
+
+
+@pytest.mark.parametrize(
+    ("problem", "protocol_class"),
+    [("no_sound", MockProtocol), ("dropouts", MockProtocol), ("no_sound", _AirPlayLikeProtocol)],
+)
+async def test_unreachable_published_address_is_offered_first_and_saved(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+    protocol_class: type[MockProtocol],
+) -> None:
+    """A player on another network than the published address is offered its own address."""
+    _attach_player_on_network(mass, protocol_class)
+    streams = _use_streams(mass, monkeypatch)
+
+    step = await _pick(mass, problem)
+
+    # offered before any playback quality, which can not help while the address is wrong
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == PUBLISH_IP_STEP_ID
+    hint = step.entries[0]
+    assert hint.key == CONF_PUBLISH_IP_HINT
+    assert hint.translation_params == [PUBLISHED_IP, ROUTED_IP]
+    assert _setting_entries(step) == {CONF_PUBLISH_IP: ROUTED_IP}
+    finish = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == STREAMS_SAVED_STEP_ID
+    assert finish.result == {"player_id": PLAYER_ID}
+    assert mass.config.get_raw_core_config_value("streams", CONF_PUBLISH_IP) == ROUTED_IP
+    streams.update_config.assert_awaited_once()
+    cast("AsyncMock", mass.players.on_player_config_change).assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("player_ip", "routed_ip", "candidates", "networks", "role"),
+    [
+        # the address of the player is not known
+        (None, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.ADMIN),
+        # the player reaches the published address already
+        (PLAYER_IP, PUBLISHED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.ADMIN),
+        # the player reaches this host on an address no device on the network may use
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP,), NETWORKS, UserRole.ADMIN),
+        # an address of the other IP family
+        ("fd00::20", "fd00::56", (PUBLISHED_IP, "fd00::56"), NETWORKS, UserRole.ADMIN),
+        # the player is on another network, like a container on a bridged network
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), {}, UserRole.ADMIN),
+        # both addresses of this host are on the network of the player
+        (
+            PLAYER_IP,
+            ROUTED_IP,
+            (PUBLISHED_IP, ROUTED_IP),
+            {PUBLISHED_IP: "192.168.3.", ROUTED_IP: "192.168.3."},
+            UserRole.ADMIN,
+        ),
+        # the caller may not change the settings of Music Assistant itself
+        (PLAYER_IP, ROUTED_IP, (PUBLISHED_IP, ROUTED_IP), NETWORKS, UserRole.SERVICE),
+    ],
+)
+async def test_published_address_is_not_offered_without_a_better_one(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    player_ip: str | None,
+    routed_ip: str,
+    candidates: tuple[str, ...],
+    networks: dict[str, str],
+    role: UserRole,
+) -> None:
+    """The playback quality is offered as usual when no other address can be proposed."""
+    _attach_player_on_network(mass, player_ip=player_ip)
+    _use_streams(mass, monkeypatch, routed_ip=routed_ip, candidates=candidates, networks=networks)
+    set_current_user(User(user_id="caller", username="caller", role=role))
+
+    step = await _pick(mass, "dropouts")
+
+    assert step.step_id == "dropouts"
+    assert _setting_entries(step) == {CONF_PLAYBACK_QUALITY: "compressed"}
+
+
+async def test_published_address_is_not_offered_when_other_players_rely_on_it(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another player on the network of the published address keeps that address."""
+    _attach_player_on_network(mass)
+    other, protocol = _attach_player(
+        mass, player_id="pl_other", protocol_id="own_2", name="Other player"
+    )
+    protocol._attr_device_info.ip_address = "192.168.2.30"
+    other.refresh_state(signal_event=False)
+    _use_streams(mass, monkeypatch)
+
+    step = await _pick(mass, "dropouts")
+
+    assert step.step_id == "dropouts"
+    assert _setting_entries(step) == {CONF_PLAYBACK_QUALITY: "compressed"}
 
 
 async def test_pause_between_tracks_proposes_the_continuous_stream(mass: MusicAssistant) -> None:
@@ -436,6 +834,82 @@ async def test_pause_between_tracks_on_a_continuous_stream_reports(mass: MusicAs
     assert step.result["problem"] == "pause_between_tracks"
     assert step.result["summary"] == "A pause or stop between tracks"
     assert "Playback method: Continuous stream" in step.result["details"]
+
+
+async def test_output_protocol_proposes_the_next_protocol_and_saves_it(
+    mass: MusicAssistant,
+) -> None:
+    """A player with another output is offered to play through it, and then through the first."""
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    problems = next(entry for entry in step.entries if entry.key == CONF_PROBLEM)
+    assert [option.value for option in problems.options] == [
+        "no_sound",
+        "dropouts",
+        "pause_between_tracks",
+        "output_protocol",
+        "not_updating",
+        "not_listed",
+    ]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: "output_protocol"})
+
+    assert step.type == FlowStepType.FORM
+    assert step.step_id == "output_protocol"
+    assert step.entries[0].key == CONF_OUTPUT_PROTOCOL_HINT
+    # the user can pick any of the outputs, starting from the next one
+    assert _setting_entries(step) == {CONF_PREFERRED_OUTPUT_PROTOCOL: "dlna_1"}
+    output = next(entry for entry in step.entries if entry.key == CONF_PREFERRED_OUTPUT_PROTOCOL)
+    assert [option.value for option in output.options] == ["native", "dlna_1"]
+    finish = await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert finish.type == FlowStepType.FINISH
+    assert finish.step_id == PLAYER_SAVED_STEP_ID
+    assert await _value(mass, PLAYER_ID, CONF_PREFERRED_OUTPUT_PROTOCOL) == "dlna_1"
+    # playing through DLNA now, it offers the native protocol
+    step = await _pick(mass, "output_protocol")
+
+    assert _setting_entries(step) == {CONF_PREFERRED_OUTPUT_PROTOCOL: "native"}
+
+
+@pytest.mark.parametrize("other_output", [False, True])
+async def test_output_protocol_without_another_protocol_is_not_offered(
+    mass: MusicAssistant, other_output: bool
+) -> None:
+    """A player without another output it can play through now is not offered the card."""
+    player, _ = _attach_player(mass)
+    if other_output:
+        dlna = _attach_dlna(mass, player)
+        dlna._attr_available = False
+        player.refresh_state(signal_event=False)
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    problems = next(entry for entry in step.entries if entry.key == CONF_PROBLEM)
+    assert "output_protocol" not in [option.value for option in problems.options]
+
+
+async def test_output_protocol_leaves_the_group_leader_alone(mass: MusicAssistant) -> None:
+    """The output is the choice of the player itself, so a group leader keeps its own."""
+    leader, leader_protocol = _attach_player(
+        mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+    leader_protocol._attr_group_members = ["leader_1", "own_1"]
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == LEADER_ID
+
+    step = await _pick(mass, "output_protocol")
+
+    assert CONF_GROUP_LEADER_NOTE not in [entry.key for entry in step.entries]
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert await _value(mass, PLAYER_ID, CONF_PREFERRED_OUTPUT_PROTOCOL) == "dlna_1"
+    assert await _value(mass, LEADER_ID, CONF_PREFERRED_OUTPUT_PROTOCOL) == "native"
 
 
 async def test_not_listed_reports_the_player_without_its_name(mass: MusicAssistant) -> None:
@@ -489,9 +963,11 @@ async def test_protocol_problem_lets_the_user_set_its_delay(mass: MusicAssistant
 
     problems = next(entry for entry in step.entries if entry.key == CONF_PROBLEM)
     assert [option.value for option in problems.options] == [
+        "no_sound",
         "dropouts",
         "pause_between_tracks",
         PROBLEM_OUT_OF_SYNC,
+        "not_updating",
         "not_listed",
     ]
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: PROBLEM_OUT_OF_SYNC})
@@ -608,7 +1084,7 @@ async def test_describe_offers_the_suggested_player_settings(
     prompt = _sent_prompt(ai_query)
     assert "Device: Test Manufacturer Test Model" in prompt
     assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_uncompressed"' in prompt
-    assert "<player> lost its connection" in prompt
+    assert re.search(r"<player-\w{8}> lost its connection", prompt)
     assert PLAYER_NAME not in prompt
     assert step.step_id == "ai_answer"
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})

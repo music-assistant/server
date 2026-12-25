@@ -21,6 +21,7 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat, AudioSource
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.players.audio_source_sessions import (
     AudioSourceSession,
     AudioSourceSessions,
@@ -34,6 +35,7 @@ from music_assistant.helpers.audio import calculate_content_length, get_mime_typ
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
+from tests.common import pass_live_dsp_through
 
 OWNER_ID = "player_1"
 CONSUMER_ID = "spb_bridge_1"
@@ -113,7 +115,7 @@ def _controller(
     player = MagicMock()
     player.protocol_id = CONSUMER_ID
     # a player that shows the titles in a stream gets them framed into its audio
-    player.shows_stream_titles = False
+    player.icy_metadata = IcyMetadata.DISABLED
     ctrl.mass.players.get_output_protocol = MagicMock(return_value=player)
     owner = MagicMock(player_id=OWNER_ID)
     owner.own_protocol.get_shared_stream.return_value = None
@@ -297,6 +299,7 @@ async def test_http_output_is_registered_to_the_source_session(
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_audio_source_stream.return_value = "audio-input"
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     player.group_members = ["member-1"]
     player.requires_content_length = False
     response = MagicMock()
@@ -347,6 +350,7 @@ async def test_the_route_publishes_the_processing_of_the_source_once_it_opened_i
         return SimpleNamespace(filter_params=[])
 
     ctrl.audio.get_player_output_plan.side_effect = output_plan
+    pass_live_dsp_through(ctrl.audio)
     ctrl.audio_processing.update_source_context.side_effect = lambda *_args, **_kwargs: (
         steps.append("source processing")
     )
@@ -389,6 +393,7 @@ async def test_the_route_names_the_source_in_its_logs_as_the_fetching_player_sho
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     player.requires_content_length = False
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
@@ -462,6 +467,7 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
     session = _session()
     ctrl, _provider, player, _store = _controller(session)
     ctrl.audio = MagicMock()
+    pass_live_dsp_through(ctrl.audio)
     bit_depth = 24 if pcm_content_type == ContentType.PCM_S24LE else 32
     pcm_format = AudioFormat(content_type=pcm_content_type, sample_rate=48000, bit_depth=bit_depth)
     output_format = AudioFormat(
@@ -477,7 +483,7 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
     ctrl.audio.get_audio_source_stream.return_value = _source()
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
     player.requires_content_length = False
-    player.shows_stream_titles = False
+    player.icy_metadata = IcyMetadata.DISABLED
     player.live_stream_head_start.return_value = 0
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
@@ -522,7 +528,7 @@ async def test_a_live_source_names_each_parameter_of_its_format_once(
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
     player.requires_content_length = False
-    player.shows_stream_titles = False
+    player.icy_metadata = IcyMetadata.DISABLED
     player.live_stream_head_start.return_value = 0
     monkeypatch.setattr(web, "StreamResponse", _UnsentStreamResponse)
 
@@ -545,6 +551,7 @@ async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     player.requires_content_length = requires_content_length
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
@@ -572,6 +579,7 @@ async def test_the_encode_of_a_live_source_is_paced_for_low_latency(
     ctrl.audio.select_pcm_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
+    pass_live_dsp_through(ctrl.audio)
     player.requires_content_length = False
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))

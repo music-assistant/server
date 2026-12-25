@@ -2458,10 +2458,11 @@ class AirPlayStream:
         )
 
     def _connection_refused_error(self) -> PlayerCommandFailed:
-        """Return the error for a device that declined the handshake outright."""
+        """Return the error for a device that refused the connection or its pairing."""
         return PlayerCommandFailed(
             f"{self.player.display_name} refused the connection. "
-            "Run the setup for this player to pair it again.",
+            "In the Apple Home app, allow speaker access for anyone on the same network, "
+            "or run the setup for this player to pair it again.",
             translation_key="connection_refused",
             translation_owner=self.player.translation_owner,
         )
@@ -2725,6 +2726,7 @@ class AirPlayStream:
             # Deliberately no automatic streaming-mode change: the streaming
             # mode setting stays under the user's control.
             self._clock_stall_warned = True
+            self.player.ptp_clock_stalled_mode = self.player.streaming_mode
             self.player.logger.warning(
                 "%s has not answered the server's PTP clock (%s clock exchange(s), "
                 "probe streak %s ms), so it will not play any audio. Check that UDP "
@@ -2753,6 +2755,8 @@ class AirPlayStream:
             self._clock_readiness = ClockReadiness.STALLED
         else:
             self._clock_readiness = ClockReadiness.PROJECTED
+            if self._describes_the_device():
+                self.player.ptp_clock_stalled_mode = None
         self._clock_ready_at_unix_ms = (
             ready_at_unix_ms if self._clock_readiness is ClockReadiness.PROJECTED else 0
         )
@@ -2803,15 +2807,11 @@ class AirPlayStream:
             if self.player.stream is not self or not owner.group_members:
                 # a command that came first restarted the stream or took the leadership away
                 return
-            group = players.get_player(leader.active_group) if leader.active_group else None
-            if (
-                not self._receiver_closed
-                and group
-                and group.own_protocol
-                and await group.own_protocol.on_session_leader_lost(owner)
-            ):
-                return
-            await players._handle_set_members(leader, player_ids_to_remove=[player_id])
+            if self._receiver_closed:
+                # another sender took the receiver: it leaves its group instead of staying a member
+                await players._handle_set_members(leader, player_ids_to_remove=[player_id])
+            else:
+                await players.handle_session_leader_loss(leader, owner)
 
 
 def _artwork_identity(image_url: str) -> str:

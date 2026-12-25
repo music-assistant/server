@@ -397,8 +397,11 @@ async def test_a_transferred_queue_keeps_the_autoplay_mark(ctrl: Any) -> None:
 
     await ctrl.transfer_queue("q1", "q2", auto_play=False)
 
-    assert _order(ctrl, "q2") == ["A", "B", "X", "Y"]
-    assert _autoplay_ids(ctrl, "q2") == ["X", "Y"]
+    # the player "q2" holds the queue "q1" now
+    assert ctrl.queue_id_for("q2") == "q1"
+    assert _order(ctrl, "q1") == ["A", "B", "X", "Y"]
+    assert _autoplay_ids(ctrl, "q1") == ["X", "Y"]
+    assert _order(ctrl, ctrl.queue_id_for("q1")) == []
 
 
 # --- what each refill marks ---
