@@ -182,6 +182,7 @@ async def test_player_that_needs_the_length_is_sent_the_encoded_signal_as_a_whol
             get_supported_sample_rates=lambda _codec: [(48000, 24)],
             output_codec=ContentType.FLAC,
             reads_wav_header=True,
+            uses_http_streaming=True,
             playable_formats=[],
             requires_content_length=requires_content_length,
         )
@@ -1443,14 +1444,15 @@ async def test_recording_runs_on_for_the_slowest_start_seen_and_the_spread(
     [
         ([(44100, 16), (22050, 16)], "mp3", ["mp3"], (44100, "PCM_16", "mp3")),
         ([(44100, 24), (48000, 24), (96000, 24)], "flac", ["flac"], (48000, "PCM_24", "flac")),
-        # AirPlay plays only ALAC, and its provider decodes the signal itself
-        ([(44100, 16)], "alac", ["alac"], (44100, "PCM_16", "flac")),
+        # AirPlay takes PCM from the server, which decodes the signal itself
+        ([(44100, 16)], "alac pushed", ["alac", "aac"], (44100, "PCM_16", "flac")),
+        ([(44100, 16)], "aac pushed", ["alac", "aac"], (44100, "PCM_16", "flac")),
         ([(48000, 24)], "ogg", ["ogg", "mp3"], (48000, "PCM_24", "mp3")),
         ([(44100, 16), (48000, 24)], "wav", ["flac", "wav"], (44100, "PCM_16", "wav")),
         # a Squeezebox set to WAV would play its header as audio
         ([(44100, 16), (48000, 24)], "wav raw", ["wav", "flac"], (48000, "PCM_24", "flac")),
     ],
-    ids=["mp3", "flac", "alac", "ogg", "wav", "raw_wav"],
+    ids=["mp3", "flac", "alac", "aac", "ogg", "wav", "raw_wav"],
 )
 async def test_test_signal_has_a_format_the_player_takes(
     mass: MusicAssistant,
@@ -1471,6 +1473,7 @@ async def test_test_signal_has_a_format_the_player_takes(
         ),
         output_codec=ContentType.try_parse(codec.partition(" ")[0]),
         reads_wav_header=not codec.endswith("raw"),
+        uses_http_streaming=not codec.endswith("pushed"),
         playable_formats=[SimpleNamespace(codec=ContentType.try_parse(name)) for name in playable],
         requires_content_length=False,
     )

@@ -54,6 +54,7 @@ from .stream import AirPlayStream
 if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
 
+    from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
     from music_assistant.models.player import PlayerMedia
 
     from .player import AirPlayPlayer
@@ -294,7 +295,11 @@ class AirPlayStreamSession:
         if pcm_format != self.pcm_format:
             return False
         return all(
-            p.stream is not None and p.stream.accepts_audio and p.stream.connected for p in audible
+            p.stream is not None
+            and p.stream.accepts_audio
+            and p.stream.connected
+            and p.stream.plays_chosen_codec
+            for p in audible
         )
 
     def feeds_only(self, airplay_player: AirPlayPlayer) -> bool:
@@ -305,6 +310,25 @@ class AirPlayStreamSession:
         """
         return bool(self.sync_clients) and all(
             (client.owner or client) is airplay_player for client in self.sync_clients
+        )
+
+    def publish_output_plan(
+        self, player: AirPlayPlayer, stream: AirPlayStream, media: PlayerMedia
+    ) -> AudioOutputPlan:
+        """
+        Publish how the audio of a member is processed and sent, and return that plan.
+
+        :param player: The member the plan is for.
+        :param stream: The stream that carries the member's audio.
+        :param media: Media whose queue and session identify the plan.
+        """
+        return self.mass.streams.audio.get_player_output_plan(
+            player.output_plan_protocol_id,
+            input_format=self.pcm_format,
+            output_format=get_final_output_format(stream.pcm_format, stream.output_codec),
+            handoff_format=stream.pcm_format,
+            queue_id=media.source_id,
+            session_id=get_media_session_id(media),
         )
 
     async def replace(self, audio_source: AsyncGenerator[bytes], media: PlayerMedia) -> bool:
@@ -2153,14 +2177,7 @@ class AirPlayStreamSession:
             await ffmpeg.close()
         handoff_format = stream.pcm_format
         if player.renders_audio:
-            filter_params = self.mass.streams.audio.get_player_output_plan(
-                player.output_plan_protocol_id,
-                input_format=self.pcm_format,
-                output_format=get_final_output_format(handoff_format),
-                handoff_format=handoff_format,
-                queue_id=media.source_id,
-                session_id=get_media_session_id(media),
-            ).filter_params
+            filter_params = self.publish_output_plan(player, stream, media).filter_params
         else:
             # what an Apple TV of a set is fed can not be heard, so it is fed silence
             filter_params = ["volume=0"]

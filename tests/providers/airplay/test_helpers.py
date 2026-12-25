@@ -262,6 +262,29 @@ async def test_probe_receiver_info_formats(info: dict[str, Any], expected_hires:
     assert mass.http_session.get.call_args.args[0] == "http://10.0.0.5:7000/info"
 
 
+@pytest.mark.parametrize(
+    ("info", "lists_aac"),
+    [
+        # Sonos: AAC at 44.1 kHz for both streams
+        (
+            {"supportedAudioFormatsExtended": {"audioStream": [18, 22], "bufferStream": [18, 22]}},
+            True,
+        ),
+        ({"supportedFormats": {"bufferStream": 1 << 22}}, True),
+        # a realtime stream carries no AAC, whatever the receiver lists for it
+        ({"supportedAudioFormatsExtended": {"audioStream": [22], "bufferStream": [21]}}, False),
+        # AAC at 48 kHz only, which is not the rate it is sent in
+        ({"supportedAudioFormatsExtended": {"bufferStream": [21, 23]}}, False),
+        ({}, False),
+    ],
+)
+async def test_probe_receiver_info_lists_aac(info: dict[str, Any], lists_aac: bool) -> None:
+    """A receiver lists AAC when its buffered stream takes it at 44.1 kHz."""
+    receiver = await probe_receiver_info(_mass_serving_info(info), "10.0.0.5", 7000)
+
+    assert receiver.lists_aac is lists_aac
+
+
 async def test_probe_receiver_info_reads_the_device_id_from_the_same_answer() -> None:
     """One /info answer tells both who the receiver is and the formats it advertises."""
     mass = _mass_serving_info(

@@ -27,7 +27,13 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from zeroconf.asyncio import AsyncServiceInfo
 
-from music_assistant.constants import ATTR_VOLUME_TARGET, CONF_PASSWORD, CONF_SYNC_ADJUST
+from music_assistant.constants import (
+    ATTR_VOLUME_TARGET,
+    CONF_PASSWORD,
+    CONF_PLAYBACK_QUALITY,
+    CONF_SYNC_ADJUST,
+    PlaybackQuality,
+)
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import Player
@@ -937,6 +943,83 @@ def test_get_stream_pcm_format_default(airplay_player: AirPlayPlayer) -> None:
     assert airplay_player.get_stream_pcm_format(session_format) == AIRPLAY_PCM_FORMAT
 
 
+@pytest.mark.parametrize(
+    ("aac_supported", "model", "streaming_mode", "airplay2_capable", "offered"),
+    [
+        (True, "Era 100", STREAMING_MODE_AUTO, True, True),
+        (True, "Era 100", STREAMING_MODE_AP2_PTP, True, True),
+        (False, "Era 100", STREAMING_MODE_AUTO, True, False),
+        # nothing known yet: only a HomePod counts as one that takes it
+        (None, "Era 100", STREAMING_MODE_AUTO, True, False),
+        (None, "HomePod 2", STREAMING_MODE_AUTO, True, True),
+        (None, "Apple TV 4K", STREAMING_MODE_AUTO, True, False),
+        (False, "HomePod 2", STREAMING_MODE_AUTO, True, False),
+        # the routes without a buffered stream
+        (True, "Era 100", STREAMING_MODE_AP2_NTP, True, False),
+        (True, "Era 100", STREAMING_MODE_AP2_COMPAT, True, False),
+        (True, "Era 100", STREAMING_MODE_RAOP, True, False),
+        (True, "Era 100", STREAMING_MODE_AUTO, False, False),
+    ],
+)
+def test_the_compressed_level_is_offered_to_a_device_that_can_be_sent_aac(
+    airplay_player: AirPlayPlayer,
+    aac_supported: bool | None,
+    model: str,
+    streaming_mode: str,
+    airplay2_capable: bool,
+    offered: bool,
+) -> None:
+    """Compressed plays AAC and is only offered where it can be sent; lossless is the default."""
+    _set_discovery_info(
+        airplay_player,
+        raop=True,
+        airplay=True,
+        airplay_features=AP2_FEATURES if airplay2_capable else None,
+    )
+    airplay_player.device_info.manufacturer = "Sonos" if model == "Era 100" else "Apple"
+    airplay_player.device_info.model = model
+    airplay_player.aac_supported = aac_supported
+    config: dict[str, object] = {CONF_STREAMING_MODE: streaming_mode}
+    _configure_player(airplay_player, config)
+    lossless = {PlaybackQuality.LOSSLESS_COMPRESSED: ContentType.ALAC}
+
+    assert airplay_player.playback_quality_codecs == (
+        lossless | ({PlaybackQuality.COMPRESSED: ContentType.AAC} if offered else {})
+    )
+    assert airplay_player.default_playback_quality == PlaybackQuality.LOSSLESS_COMPRESSED
+    assert airplay_player.stream_codec == ContentType.ALAC
+
+    config[CONF_PLAYBACK_QUALITY] = PlaybackQuality.COMPRESSED.value
+
+    assert airplay_player.stream_codec == (ContentType.AAC if offered else ContentType.ALAC)
+
+
+def test_aac_goes_out_in_the_base_format_while_24_bit_is_on(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A player at the compressed level is fed 44.1 kHz / 16-bit; lossless keeps its 24-bit."""
+    _set_discovery_info(airplay_player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+    airplay_player.advertised_audio_formats = ALAC_44100_24 | ALAC_48000_24
+    airplay_player.aac_supported = True
+    config: dict[str, object] = {CONF_STREAMING_MODE: STREAMING_MODE_AUTO}
+    _configure_player(airplay_player, config)
+    session_format = AudioFormat(
+        content_type=ContentType.PCM_S32LE, sample_rate=48000, bit_depth=24
+    )
+
+    assert airplay_player.get_stream_pcm_format(session_format) == session_format
+    assert airplay_player.get_supported_sample_rates(ContentType.ALAC) == [
+        (44100, 24),
+        (48000, 24),
+    ]
+    assert airplay_player.get_supported_sample_rates(ContentType.AAC) == [(44100, 16)]
+
+    config[CONF_PLAYBACK_QUALITY] = PlaybackQuality.COMPRESSED.value
+
+    assert airplay_player.stream_pcm_formats == [AIRPLAY_PCM_FORMAT]
+    assert airplay_player.get_stream_pcm_format(session_format) == AIRPLAY_PCM_FORMAT
+
+
 def _make_hires_player(
     mass: MusicAssistant,
     manufacturer: str,
@@ -1215,6 +1298,64 @@ async def test_group_with_a_48k_only_receiver_and_a_16_bit_member(
     assert session_format.sample_rate == 44100
     # each member converts the session audio to its own stream format
     assert airplay_player.get_stream_pcm_format(session_format).sample_rate == 48000
+    assert member.get_stream_pcm_format(session_format) == AIRPLAY_PCM_FORMAT
+
+
+@pytest.mark.parametrize("compressed_leads", [True, False])
+async def test_a_compressed_member_leaves_a_lossless_one_its_24_bit(
+    airplay_player: AirPlayPlayer, compressed_leads: bool
+) -> None:
+    """Each member of a group plays its own level: only the compressed one is fed 16-bit."""
+    member = AirPlayPlayer(
+        provider=cast("AirPlayProvider", airplay_player.provider),
+        protocol_id="member",
+        display_name="Member",
+        address="127.0.0.2",
+        manufacturer="Test Manufacturer",
+        model="Test Model",
+        raop_discovery_info=None,
+        airplay_discovery_info=None,
+    )
+    for player, quality in (
+        (airplay_player, PlaybackQuality.LOSSLESS_COMPRESSED),
+        (member, PlaybackQuality.COMPRESSED),
+    ):
+        _set_discovery_info(player, raop=True, airplay=True, airplay_features=AP2_FEATURES)
+        player.advertised_audio_formats = ALAC_44100_24 | ALAC_48000_24
+        player.aac_supported = True
+        player.set_config(MagicMock())
+        _configure_player(
+            player,
+            {CONF_STREAMING_MODE: STREAMING_MODE_AUTO, CONF_PLAYBACK_QUALITY: quality.value},
+        )
+    airplay_player.mass.streams.audio = StreamsAudio(airplay_player.mass)
+    cast("MagicMock", airplay_player.mass.config.get_player_dsp_config).return_value = MagicMock(
+        enabled=False
+    )
+    cast("MagicMock", airplay_player.mass.room_correction.playing_profile).return_value = None
+    cast(
+        "MagicMock", airplay_player.mass.streams.get_crossfade_mode
+    ).return_value = CrossfadeMode.DISABLED
+    streamdetails = MagicMock()
+    streamdetails.audio_format = AudioFormat(
+        content_type=ContentType.FLAC, sample_rate=48000, bit_depth=24
+    )
+    streamdetails.decoded_audio_format = None
+    streamdetails.media_type = MediaType.TRACK
+    streamdetails.volume_normalization_mode = VolumeNormalizationMode.DISABLED
+    queue = MagicMock(crossfade_enabled=False, overlay_enabled=False, overlay_source=None)
+    cast("MagicMock", airplay_player.mass.player_queues.get).return_value = queue
+    cast("MagicMock", airplay_player.mass.player_queues.get_item).return_value = MagicMock(
+        streamdetails=streamdetails
+    )
+    media = MagicMock(source_id="queue1", queue_item_id="item1", media_type=MediaType.TRACK)
+    clients = [member, airplay_player] if compressed_leads else [airplay_player, member]
+
+    session_format = await clients[0]._get_session_pcm_format(clients, media)
+
+    assert (session_format.sample_rate, session_format.bit_depth) == (48000, 24)
+    lossless_format = airplay_player.get_stream_pcm_format(session_format)
+    assert (lossless_format.sample_rate, lossless_format.bit_depth) == (48000, 24)
     assert member.get_stream_pcm_format(session_format) == AIRPLAY_PCM_FORMAT
 
 
