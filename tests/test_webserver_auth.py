@@ -80,6 +80,7 @@ from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.auth_provider import AuthProvider
 from tests.common import set_music_source_access
 
 # the port of every stub websocket connection, so that one from the address the stub gateway
@@ -1676,68 +1677,24 @@ async def test_get_login_providers(auth_manager: AuthenticationManager) -> None:
     assert any(p["provider_id"] == "builtin" for p in providers)
 
 
-class _FakeHassProvider:
-    """Minimal stand-in for the Home Assistant provider."""
-
-    domain = "hass"
-    available = True
-
-    def __init__(self, url: str | None) -> None:
-        self._url = url
-
-    @property
-    def url(self) -> str | None:
-        """Return the configured Home Assistant URL, or None if not configured."""
-        return self._url
-
-
-async def test_get_login_providers_with_ha_provider(
-    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
-) -> None:
-    """
-    Test that the HA OAuth login provider is registered when the HA provider has a URL.
-
-    :param auth_manager: AuthenticationManager instance.
-    :param mass_minimal: Minimal MusicAssistant instance.
-    """
-    mass_minimal._providers["hass"] = _FakeHassProvider("http://homeassistant.local:8123")  # type: ignore[assignment]
-
-    providers = await auth_manager.get_login_providers()
-
-    assert any(p["provider_id"] == "homeassistant" for p in providers)
-
-
-async def test_get_login_providers_ha_provider_without_url(
-    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
-) -> None:
-    """
-    Test that a HA provider without a URL does not break the login providers endpoint.
-
-    Regression test for the HA provider storing its URL in setup data instead of
-    config: builtin login must remain available and the endpoint must not raise.
-
-    :param auth_manager: AuthenticationManager instance.
-    :param mass_minimal: Minimal MusicAssistant instance.
-    """
-    mass_minimal._providers["hass"] = _FakeHassProvider(None)  # type: ignore[assignment]
-
-    providers = await auth_manager.get_login_providers()
-
-    assert any(p["provider_id"] == "builtin" for p in providers)
-    assert not any(p["provider_id"] == "homeassistant" for p in providers)
-
-
 @pytest.fixture
 def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
     """
-    Register a stub OAuth login provider as "oauth" on the auth manager.
+    Load a stub auth provider with the sign-in method id and instance id "oauth".
 
     :param auth_manager: AuthenticationManager instance.
     """
-    provider = MagicMock(requires_redirect=True)
+    provider = MagicMock(
+        spec=AuthProvider,
+        instance_id="oauth",
+        sign_in_method_id="oauth",
+        available=True,
+        unloading=False,
+        requires_redirect=True,
+    )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")
     provider.supports_remote_app = AsyncMock(return_value=True)
-    auth_manager.login_providers["oauth"] = provider
+    auth_manager.mass._providers["oauth"] = provider
     return provider
 
 
@@ -2013,7 +1970,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
 ) -> None:
     """An app sign-in is exchanged once, with the matching verifier, for a token of its user."""
     user = await auth_manager.create_user(username="remote", display_name="Remote User")
-    oauth_provider.complete_authorization = AsyncMock(return_value=user)
+    oauth_provider.resolve_user.return_value = user
     pending = _start_app_sign_in(auth_manager)
 
     result = _as_sent(
@@ -2127,7 +2084,7 @@ async def test_failed_exchanges_are_rate_limited_per_connection(
 ) -> None:
     """After repeated failures a connection is throttled, while other connections are not."""
     user = await auth_manager.create_user(username="remote")
-    oauth_provider.complete_authorization = AsyncMock(return_value=user)
+    oauth_provider.resolve_user.return_value = user
     set_current_client_id("connection-a")
     try:
         for _ in range(3):

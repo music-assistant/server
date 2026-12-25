@@ -12,6 +12,8 @@ from .provider import Provider
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from music_assistant_models.auth import User
+
     from music_assistant.controllers.webserver.helpers.login_flow import (
         ExternalIdentity,
         PendingLogin,
@@ -27,6 +29,11 @@ class AuthProvider(Provider):
     def sign_in_method_id(self) -> str:
         """Return the id clients use to start a sign-in with this provider."""
         return self.instance_id
+
+    @property
+    def login_provider_type(self) -> str:
+        """Return the type clients know this kind of sign-in by."""
+        return self.domain
 
     @property
     def sign_in_label(self) -> str:
@@ -68,6 +75,7 @@ class AuthProvider(Provider):
         Return the URL of the identity provider that the browser opens to sign in.
 
         :param pending: The sign-in that was started.
+        :raises LoginFlowError: If the sign-in cannot be started.
         """
 
     @abstractmethod
@@ -82,13 +90,23 @@ class AuthProvider(Provider):
         :raises LoginFlowError: If the sign-in cannot be completed.
         """
 
+    @abstractmethod
+    async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:
+        """
+        Return the user a verified identity signs in.
+
+        :param identity: The identity that complete_authorization returned.
+        :param pending: The sign-in the identity was verified for.
+        :raises AuthenticationFailed: If no user may sign in with the identity.
+        """
+
     @final
     async def get_sign_in_method(self) -> SignInMethod:
         """Return the sign-in method the login page offers for this provider."""
         available = self.sign_in_available
         return SignInMethod(
             provider_id=self.sign_in_method_id,
-            provider_type=self.domain,
+            provider_type=self.login_provider_type,
             name=self.sign_in_label,
             icon=self.icon,
             requires_redirect=self.requires_redirect,
