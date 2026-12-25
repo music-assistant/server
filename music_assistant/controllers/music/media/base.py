@@ -100,6 +100,7 @@ from music_assistant.controllers.music.library_search import (
     FUZZY_ARTIST_LIMIT,
     FUZZY_CANDIDATE_LIMIT,
     fuzzy_search_terms,
+    holds_longer_number_only,
     number_variants,
     rank_fuzzy_matches,
     trigram_match_expression,
@@ -959,9 +960,18 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param limit: Maximum number of items to return.
         """
         for query in number_variants(search_query):
-            if items := await self.library_items(
+            items = await self.library_items(
                 search=query, limit=limit, summary=False, collapse_collections=False
-            ):
+            )
+            # the literal search finds a number inside a longer one too ("the 1" in "The 1975")
+            items = [
+                item
+                for item in items
+                if not holds_longer_number_only(
+                    query, (item.name, *(artist.name for artist in getattr(item, "artists", ())))
+                )
+            ]
+            if items:
                 return items
         item_ids = await self._fuzzy_search_item_ids(search_query, limit)
         if not item_ids:

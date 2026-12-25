@@ -78,6 +78,23 @@ def number_variants(search_query: str) -> list[str]:
     return list(variants.values())[1:]
 
 
+def holds_longer_number_only(search_query: str, names: Iterable[str]) -> bool:
+    """
+    Return whether the names hold a query only where one of its numbers runs on.
+
+    A query that starts or ends with a number is a part of a name with a longer number too
+    ("the 1" of "The 1975"), which is another name.
+
+    :param search_query: The search query, as one name or as "artist - title".
+    :param names: The names the query was found in.
+    """
+    normalized_names = [create_safe_string(name, True, True) for name in names]
+    return any(
+        _term_in_longer_number_only(create_safe_string(part, True, True), normalized_names)
+        for part in search_query.split(" - ", 1)
+    )
+
+
 def fuzzy_search_terms(search_query: str) -> list[str]:
     """
     Return the normalized forms of a query (as is and with its numbers written the other way).
@@ -131,6 +148,9 @@ def rank_fuzzy_matches(
 def _similarity(term: str, name: str) -> tuple[float, float]:
     """Return how well a term matches (a part of) a name, and how well the whole name."""
     whole_name = fuzz.ratio(term, name)
+    if _term_in_longer_number_only(term, (name,)):
+        # another number is another name, however alike the two are ("sum41" and "sum412")
+        return (0.0, whole_name)
     if len(term) < MIN_FUZZY_TERM_LENGTH:
         return (100.0 if term in name else 0.0, whole_name)
     if len(name) < len(term):
@@ -141,6 +161,22 @@ def _similarity(term: str, name: str) -> tuple[float, float]:
     # only ("train" on the "rain" of "Rainbow"); the padding makes such a window a full one
     padding = " " * (len(term) - 1)
     return (max(whole_name, fuzz.partial_ratio(term, f"{padding}{name}{padding}")), whole_name)
+
+
+def _term_in_longer_number_only(term: str, names: Iterable[str]) -> bool:
+    """Return whether the normalized names hold a term only where a number at its edge runs on."""
+    starts_with_digit, ends_with_digit = term[:1].isdigit(), term[-1:].isdigit()
+    if not (starts_with_digit or ends_with_digit):
+        return False
+    holders = [name for name in names if term in name]
+    if not holders:
+        return False
+    whole_number = re.compile(
+        ("(?<![0-9])" if starts_with_digit else "")
+        + re.escape(term)
+        + ("(?![0-9])" if ends_with_digit else "")
+    )
+    return not any(whole_number.search(name) for name in holders)
 
 
 def _spoken_to_digits(spoken_number: re.Match[str]) -> str:

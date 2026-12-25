@@ -27,6 +27,7 @@ from music_assistant_models.unique_list import UniqueList
 from music_assistant.controllers.music.library_search import (
     FUZZY_TRIGRAM_LIMIT,
     fuzzy_search_terms,
+    holds_longer_number_only,
     number_variants,
     rank_fuzzy_matches,
     trigram_match_expression,
@@ -89,6 +90,29 @@ def test_number_variants(search_query: str, expected: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
+    ("search_query", "names", "expected"),
+    [
+        ("the 1", ["The 1975"], True),
+        ("21 pilots", ["121 Pilots"], True),
+        # the name of an artist of the item
+        ("the 1", ["Chocolate", "The 1975"], True),
+        ("the 1 - chocolate", ["Chocolate", "The 1975"], True),
+        # the number itself
+        ("the 1", ["The 1", "The 1975"], False),
+        ("sum 41 - fat lip", ["Fat Lip", "Sum 41"], False),
+        ("catch 22", ["Catch 22nd Street"], False),
+        # no number at the edge of the query
+        ("someone like you", ["Someone Like You Too"], False),
+        # found in something else than these names
+        ("blink 182", ["Greatest Hits"], False),
+    ],
+)
+def test_holds_longer_number_only(search_query: str, names: list[str], expected: bool) -> None:
+    """A number at the edge of a query that runs on in every name that holds it is another one."""
+    assert holds_longer_number_only(search_query, names) is expected
+
+
+@pytest.mark.parametrize(
     ("search_query", "name"),
     [
         ("hoodie ellen", "Hoodie Allen"),
@@ -110,6 +134,10 @@ def test_number_variants(search_query: str, expected: list[str]) -> None:
         # a word that the name writes as a sign or leaves out
         ("simon and garfunkel", "Simon & Garfunkel"),
         ("the rolling stones", "Rolling Stones"),
+        # a number at the edge of the query, as a whole number in the name
+        ("sum forty one", "Sum 41"),
+        ("catch twenty two", "Catch 22nd Street"),
+        ("one twenty one pilots", "Area 121 Pilots"),
     ],
 )
 def test_fuzzy_match(search_query: str, name: str) -> None:
@@ -141,6 +169,11 @@ def test_fuzzy_match(search_query: str, name: str) -> None:
         ("muse", "Mouse"),
         ("abba", "Aba"),
         ("low", "Love"),
+        # a number at the edge of the query that runs on in the name is another number
+        ("the one", "The 1975"),
+        ("number one", "Number 10"),
+        ("sum forty one", "Sum 412"),
+        ("twenty one pilots", "121 Pilots"),
     ],
 )
 def test_no_fuzzy_match(search_query: str, name: str) -> None:
@@ -279,6 +312,26 @@ async def test_search_title_of_approximate_artist(music_mass: MusicAssistant) ->
     assert [track.name for track in found] == ["If", "Iffy"]
     # a title without a letter or digit
     assert await music_mass.music.tracks.search_library_tolerant("metalica - !!!") == []
+
+
+async def test_search_number_that_runs_on_in_a_name(music_mass: MusicAssistant) -> None:
+    """A number written as words does not find a name with a longer number, nor its items."""
+    longer_number = await _add_artist(music_mass, "The 1975")
+    await _add_album(music_mass, "Notes", longer_number)
+    await _add_album(music_mass, "Number 10", longer_number)
+    await _add_track(music_mass, "Chocolate", longer_number)
+    same_number = await _add_artist(music_mass, "Sum 41")
+    await _add_track(music_mass, "Fat Lip", same_number)
+    await _add_track(music_mass, "Lip Service", await _add_artist(music_mass, "Sum 412"))
+    music = music_mass.music
+    for controller in (music.artists, music.albums, music.tracks):
+        assert await controller.search_library_tolerant("the one") == []
+    assert await music.tracks.search_library_tolerant("the one - chocolate") == []
+    assert await music.albums.search_library_tolerant("number one") == []
+    found_artists = await music.artists.search_library_tolerant("sum forty one")
+    assert [artist.name for artist in found_artists] == ["Sum 41"]
+    found_tracks = await music.tracks.search_library_tolerant("sum forty one")
+    assert [track.name for track in found_tracks] == ["Fat Lip"]
 
 
 @pytest.mark.parametrize("artist_name", ["U2", "22"])
