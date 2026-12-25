@@ -677,6 +677,7 @@ def _mdns_provider() -> MagicMock:
     provider = MagicMock(instance_id="stub_mdns")
     provider.manifest.mdns_discovery = [AIRPLAY_TYPE]
     provider.on_mdns_service_state_change = AsyncMock()
+    provider.confirm_mdns_service_removed = AsyncMock(return_value=True)
     return provider
 
 
@@ -790,6 +791,96 @@ async def test_an_mdns_change_reaches_its_provider_as_the_server(mass: MusicAssi
     mass._providers.pop(provider.instance_id, None)
 
     assert provider_users == [None]
+
+
+async def _report_mdns_change(
+    mass: MusicAssistant, name: str, state_change: ServiceStateChange
+) -> None:
+    """
+    Report an mDNS change the way the browser does and let its tasks run.
+
+    :param mass: The server.
+    :param name: The service instance name.
+    :param state_change: What happened to the service.
+    """
+    zeroconf = mass.discovery.aiozc.zeroconf
+    mass.discovery._on_mdns_service_state_change(zeroconf, AIRPLAY_TYPE, name, state_change)
+    await asyncio.sleep(0)
+
+
+async def test_devices_that_leave_together_are_confirmed_at_the_same_time(
+    mass: MusicAssistant,
+) -> None:
+    """A device that is still being asked holds up neither another removal nor a new device."""
+    zeroconf = StubZeroconf(live_names=set())
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    provider = _mdns_provider()
+    silent = asyncio.Event()
+
+    async def confirm(_name: str) -> bool:
+        await silent.wait()
+        return True
+
+    provider.confirm_mdns_service_removed = AsyncMock(side_effect=confirm)
+    mass._providers[provider.instance_id] = provider
+    gone = [f"speaker {index}.{AIRPLAY_TYPE}" for index in range(3)]
+    try:
+        for name in gone:
+            await _report_mdns_change(mass, name, ServiceStateChange.Removed)
+        assert provider.confirm_mdns_service_removed.await_count == len(gone)
+
+        zeroconf.cache.async_add_records(_airplay_records(age=0))
+        await _report_mdns_change(mass, AIRPLAY_NAME, ServiceStateChange.Added)
+        provider.on_mdns_service_state_change.assert_awaited_once()
+        assert provider.on_mdns_service_state_change.await_args.args[0] == AIRPLAY_NAME
+
+        silent.set()
+        await asyncio.sleep(0.01)
+    finally:
+        mass._providers.pop(provider.instance_id, None)
+
+    removed = provider.on_mdns_service_state_change.await_args_list[1:]
+    assert [call.args for call in removed] == [
+        (name, ServiceStateChange.Removed, None) for name in gone
+    ]
+
+
+async def test_a_device_that_is_still_there_is_not_reported_as_removed(
+    mass: MusicAssistant,
+) -> None:
+    """A provider that finds the device still there does not get its removal."""
+    mass.discovery._aiozc = MagicMock(zeroconf=StubZeroconf(live_names=set()))
+    provider = _mdns_provider()
+    provider.confirm_mdns_service_removed.return_value = False
+    mass._providers[provider.instance_id] = provider
+    try:
+        await _report_mdns_change(mass, AIRPLAY_NAME, ServiceStateChange.Removed)
+    finally:
+        mass._providers.pop(provider.instance_id, None)
+
+    provider.confirm_mdns_service_removed.assert_awaited_once_with(AIRPLAY_NAME)
+    provider.on_mdns_service_state_change.assert_not_awaited()
+
+
+async def test_a_device_announced_again_before_its_removal_is_not_reported_as_removed(
+    mass: MusicAssistant,
+) -> None:
+    """A removal that waits for its turn is dropped when the service is back by then."""
+    zeroconf = StubZeroconf(live_names=set())
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    provider = _mdns_provider()
+    lock = mass.discovery._mdns_locks.setdefault(provider.instance_id, asyncio.Lock())
+    mass._providers[provider.instance_id] = provider
+    try:
+        async with lock:
+            await _report_mdns_change(mass, AIRPLAY_NAME, ServiceStateChange.Removed)
+            zeroconf.cache.async_add_records(_airplay_records(age=0))
+        await asyncio.sleep(0.01)
+    finally:
+        mass._providers.pop(provider.instance_id, None)
+
+    provider.confirm_mdns_service_removed.assert_awaited_once_with(AIRPLAY_NAME)
+    provider.on_mdns_service_state_change.assert_not_awaited()
 
 
 @pytest.mark.usefixtures("fast_mdns_confirm")

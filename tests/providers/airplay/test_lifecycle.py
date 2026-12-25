@@ -85,6 +85,18 @@ async def _announce(
     return provider.get_player(protocol_id)
 
 
+def _lose_record(scenario: Scenario, provider: AirPlayProvider) -> None:
+    """Report the RAOP record of the receiver as gone, as the mDNS browser does."""
+    discovery = scenario.mass.discovery
+    with (
+        patch.object(provider, "available", True),
+        patch.object(provider.manifest, "mdns_discovery", [RAOP_DISCOVERY_TYPE]),
+    ):
+        discovery._on_mdns_service_state_change(
+            discovery.aiozc.zeroconf, RAOP_DISCOVERY_TYPE, RAOP_NAME, ServiceStateChange.Removed
+        )
+
+
 async def _lines(*lines: str) -> AsyncGenerator[str]:
     """Yield the stderr lines of a cliairplay process."""
     for line in lines:
@@ -218,8 +230,8 @@ async def test_a_receiver_that_still_answers_keeps_its_player_when_its_record_ru
     confirm = AsyncMock(return_value=True)
 
     with patch.object(scenario.mass.discovery, "async_confirm_mdns_service", confirm):
-        await provider.on_mdns_service_state_change(RAOP_NAME, ServiceStateChange.Removed, None)
-    await scenario.settle()
+        _lose_record(scenario, provider)
+        await scenario.settle()
 
     confirm.assert_awaited_once_with(RAOP_DISCOVERY_TYPE, RAOP_NAME, ADDRESS)
     assert provider.get_player(PROTOCOL_ID) is protocol
@@ -240,7 +252,7 @@ async def test_a_receiver_that_does_not_answer_is_unregistered_when_its_record_g
     protocol = await _announce(scenario, provider, _service())
     player_id = _player_of(protocol).player_id
 
-    await provider.on_mdns_service_state_change(RAOP_NAME, ServiceStateChange.Removed, None)
+    _lose_record(scenario, provider)
     await scenario.settle()
 
     confirm = scenario.mass.discovery.async_confirm_mdns_service

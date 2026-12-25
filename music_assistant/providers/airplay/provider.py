@@ -401,6 +401,20 @@ class AirPlayProvider(PlayerProvider):
         if f"values/{CONF_LOG_LEVEL}" in changed_keys:
             self._set_pyatv_log_level()
 
+    async def confirm_mdns_service_removed(self, name: str) -> bool:
+        """Return whether a service that is gone from mDNS is really gone."""
+        if not name.endswith(RAOP_DISCOVERY_TYPE):
+            return True
+        player = self.get_player(get_protocol_id(name.split("@", 1)[0]))
+        if player is None or not await self.mass.discovery.async_confirm_mdns_service(
+            RAOP_DISCOVERY_TYPE, name, player.address
+        ):
+            return True
+        # its record ran out without a refresh, which happens when multicast gets lost, or the
+        # device restarted its network
+        self.logger.debug("%s still answers on mDNS, keeping it", player.display_name)
+        return False
+
     async def on_mdns_service_state_change(
         self, name: str, state_change: ServiceStateChange, info: AsyncServiceInfo | None
     ) -> None:
@@ -431,16 +445,6 @@ class AirPlayProvider(PlayerProvider):
         else:
             return
         protocol_id = get_protocol_id(raw_id)
-        if (
-            state_change == ServiceStateChange.Removed
-            and (registered := self.get_player(protocol_id))
-            and await self.mass.discovery.async_confirm_mdns_service(
-                RAOP_DISCOVERY_TYPE, name, registered.address
-            )
-        ):
-            # its record ran out without a refresh, which happens when multicast gets lost
-            self.logger.debug("%s still answers on mDNS, keeping it", registered.display_name)
-            return
         if pair_id := self._note_pair_record(protocol_id, info):
             await self._replay_pair_records(pair_id, protocol_id)
         if (membership := self._membership_of(protocol_id, info)) and membership.position == 0:

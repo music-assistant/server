@@ -248,6 +248,17 @@ class Provider:
     ) -> None:
         """Handle MDNS service state callback."""
 
+    async def confirm_mdns_service_removed(self, name: str) -> bool:
+        """
+        Return whether a service that is gone from mDNS is really gone.
+
+        The provider only gets the removal when it is. It may take its time to ask the device:
+        the changes of its other devices do not wait for the answer.
+
+        :param name: The service instance name.
+        """
+        return True
+
     async def on_upnp_service_discovered(
         self, search_target: str, discovery_info: CaseInsensitiveDict
     ) -> None:

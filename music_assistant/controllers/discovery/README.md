@@ -31,4 +31,6 @@ Providers then implement the matching callbacks in their provider class:
 - `on_mdns_service_state_change(...)`
 - `on_upnp_service_discovered(...)`
 
+The changes of one provider are handed over one at a time. A provider that wants to ask a device before it is told that a service is gone does so in `confirm_mdns_service_removed(...)`: that runs per service and outside this order, so a device that stays silent holds up no other one. A service that is announced again before its removal gets its turn is not reported as removed.
+
 Player providers can still keep `discover_players()` for provider-specific discovery paths that are not covered by shared network discovery, such as manual IP configuration or controller-side refresh logic.

@@ -480,10 +480,20 @@ class DiscoveryController(CoreController):
             lock = self._mdns_locks.setdefault(provider.instance_id, asyncio.Lock())
             if state_change == ServiceStateChange.Removed:
                 info = None
+                # before the lock, so a device that does not answer holds up no other device
+                with system_auth_context():
+                    if not await provider.confirm_mdns_service_removed(name):
+                        return
             else:
                 info = AsyncServiceInfo(service_type, name)
                 await info.async_request(zeroconf, 3000)
             async with lock:
+                if (
+                    state_change == ServiceStateChange.Removed
+                    and name.lower() in self._cached_mdns_services(service_type)
+                ):
+                    # announced again before its removal got its turn
+                    return
                 # providers handle discovery as the server: the browser keeps the context it
                 # was created in, which can be that of a user's call
                 with system_auth_context():
