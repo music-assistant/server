@@ -1,18 +1,22 @@
-"""Stateless helpers for the tolerant (spelling errors, written out numbers) library search."""
+"""Stateless helpers for a search that forgives spelling errors and numbers written differently."""
 
 from __future__ import annotations
 
 import re
-from itertools import islice
-from typing import TYPE_CHECKING, Final
+from itertools import accumulate, islice
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 from music_assistant_models.helpers import create_safe_string
+from music_assistant_models.unique_list import UniqueList
 from rapidfuzz import fuzz
 
 from music_assistant.controllers.music.helpers import MIN_FTS_TERM_LENGTH
+from music_assistant.helpers.compare import compare_strings
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable, Sequence
+
+    from music_assistant_models.media_items import ItemMapping, MediaItemType
 
 # how many names (those sharing the most distinctive trigrams first) are scored per search
 FUZZY_CANDIDATE_LIMIT: Final[int] = 500
@@ -43,14 +47,15 @@ _NUMBER_WORDS: Final[dict[str, int]] = {
 # the words ignore case for ASCII letters only: "İ" is not the "i" of a number word
 _ANY_NUMBER_WORD: Final[str] = rf"(?ai:{'|'.join((*_NUMBER_WORDS, 'hundred', 'thousand'))})\b"
 _AFTER_HUNDRED_OR_THOUSAND: Final[str] = r"(?:(?<=(?ai:hundred))|(?<=(?ai:thousand)))"
-# number words in a row; " - " separates artist and title, so it ends the number
+# number words in a row; " - " separates artist and title, so it ends the number.
+# No more than 16 words: the value of a longer run would not fit in digits
 _SPOKEN_NUMBER: Final[re.Pattern[str]] = re.compile(
     rf"\b{_ANY_NUMBER_WORD}"
-    rf"(?:(?:{_AFTER_HUNDRED_OR_THOUSAND}\s+(?ai:and))?(?:\s+|-){_ANY_NUMBER_WORD})*"
+    rf"(?:(?:{_AFTER_HUNDRED_OR_THOUSAND}\s+(?ai:and))?(?:\s+|-){_ANY_NUMBER_WORD}){{0,15}}"
 )
 _SMALL_DIGITS: Final[re.Pattern[str]] = re.compile(r"\b(?:[1-9][0-9]|[0-9])\b")
-_DIGITS: Final[re.Pattern[str]] = re.compile(r"[0-9]+")
-_NON_ASCII: Final[re.Pattern[str]] = re.compile(r"[^\x00-\x7f]+")
+_NUMBER_OR_WORD: Final[re.Pattern[str]] = re.compile(r"[0-9]+|[a-z]+")
+_NON_ASCII: Final[re.Pattern[str]] = re.compile(r"[^\x00-\x7f]")
 
 
 def number_variants(search_query: str) -> list[str]:
@@ -78,20 +83,6 @@ def number_variants(search_query: str) -> list[str]:
             continue
         variants.setdefault(create_safe_string(variant, True, True), variant)
     return list(variants.values())[1:]
-
-
-def numbers_match(search_query: str, names: Iterable[str]) -> bool:
-    """
-    Return whether the names hold the numbers of a query, in digits or in words.
-
-    Names with other numbers only are something else: "the one" is not "The 1975", "part 4"
-    is not "Part Fourteen" and "symphony no. 5" is not "Symphony No. 9". Names without any
-    number match.
-
-    :param search_query: The search query, or its artist or title part.
-    :param names: The names to look in, as they are written.
-    """
-    return _numbers_match(names, _numbers(search_query))
 
 
 def fuzzy_search_terms(search_query: str) -> list[str]:
@@ -127,21 +118,99 @@ def rank_fuzzy_matches(search_query: str, candidates: Iterable[tuple[int, str, s
     """
     Return the ids of the candidates whose name, or a part of it, is close to a search query.
 
+    A number counts in digits or in words, and another number at the place of the match makes
+    another name: "the one" is not "The 1975", "part 4" is not "Part Fourteen" and "symphony
+    no. 4" is not the fourth part of "Symphony No. 41". A name without a number there matches.
+
     :param search_query: The search query, or its artist or title part.
     :param candidates: The item id, normalized name and name of each candidate.
     :return: The matching ids, best match first.
     """
     search_terms = fuzzy_search_terms(search_query)
-    numbers = _numbers(search_query)
+    query_numbers = _read_numbers(search_query)
     ranking: dict[int, float] = {}
     for item_id, normalized_name, name in candidates:
         score, whole_name_score = max(
             (_similarity(term, normalized_name) for term in search_terms), default=(0.0, 0.0)
         )
-        if score >= FUZZY_SCORE_CUTOFF and _numbers_match((name,), numbers):
+        if score >= FUZZY_SCORE_CUTOFF and _numbers_match(query_numbers, name):
             # a name that is close as a whole goes before one that holds a close part
             ranking[item_id] = score + whole_name_score
     return sorted(ranking, key=lambda item_id: ranking[item_id], reverse=True)
+
+
+def is_near_exact_match(item: MediaItemType | ItemMapping, search_query: str) -> bool:
+    """
+    Return whether the name of an item is a (near) exact match for the search query.
+
+    The name may differ by a spelling error, not by a number. For an "artist - title" query
+    it may also be the title, when one of the artists of the item matches the artist.
+
+    :param item: The item to judge.
+    :param search_query: Search query.
+    """
+    return _matches_query(item, search_query, _is_near_exact_name)
+
+
+def sort_search_result[SortItemT: MediaItemType | ItemMapping](
+    search_query: str,
+    items: Sequence[SortItemT],
+) -> UniqueList[SortItemT]:
+    """
+    Sort search results: the items whose name is the search query go first.
+
+    An exact match goes before a near exact one (a spelling error), and both go before the
+    matches for the query with its numbers written the other way. Library items lead among
+    equal matches. All other items keep their order.
+
+    :param search_query: Search query.
+    :param items: The items to sort, as their sources ordered them.
+    """
+    queries = (search_query, *number_variants(search_query))
+
+    def match_rank(item: SortItemT) -> tuple[int, bool]:
+        for index, query in enumerate(queries):
+            if _matches_query(item, query, _is_exact_name):
+                return (index * 2, item.provider != "library")
+            if is_near_exact_match(item, query):
+                return (index * 2 + 1, item.provider != "library")
+        return (len(queries) * 2, False)
+
+    # search results are already sorted by (streaming) providers on relevance, so we only
+    # put the (near) exact name matches on top: the sort is stable, the rest keeps its order.
+    # combine it all with uniquelist, so this will deduplicated by default
+    return UniqueList(sorted(items, key=match_rank))
+
+
+def _matches_query(
+    item: MediaItemType | ItemMapping,
+    search_query: str,
+    names_match: Callable[[str, str], bool],
+) -> bool:
+    """Return whether an item matches a query by its name, or by its name and one of its artists."""
+    if names_match(item.name, search_query):
+        return True
+    # extract the artist and title part in case the
+    # query is formatted as "artist - title"
+    artist_part, separator, title_part = search_query.partition(" - ")
+    if not separator or not names_match(item.name, title_part):
+        return False
+    # the item name matches the title part only,
+    # so the artist part must match one of the item artists
+    return any(names_match(artist.name, artist_part) for artist in getattr(item, "artists", []))
+
+
+def _is_exact_name(name: str, search_query: str) -> bool:
+    """Return whether a name is the search query, apart from case, accents and punctuation."""
+    return create_safe_string(name) == create_safe_string(search_query)
+
+
+def _is_near_exact_name(name: str, search_query: str) -> bool:
+    """Return whether a name is the search query apart from a spelling error."""
+    if not compare_strings(name, search_query, strict=False):
+        return False
+    # a name with another number is as close in letters, and yet another name
+    return _digits(name) == _digits(search_query)
 
 
 def _similarity(term: str, name: str) -> tuple[float, float]:
@@ -159,28 +228,87 @@ def _similarity(term: str, name: str) -> tuple[float, float]:
     return (max(whole_name, fuzz.partial_ratio(term, f"{padding}{name}{padding}")), whole_name)
 
 
-def _numbers(text: str) -> tuple[set[str], set[str]]:
-    """Return the numbers of a text as digits: the way it keeps them apart, and read as one."""
+class _Number(NamedTuple):
+    """A number in a text."""
+
+    digits: str
+    # where it starts in the letters and digits of the text
+    start: int
+    # only spaces or signs keep it apart from the number before it ("7/11", "1, 2 Step")
+    follows_number: bool
+
+
+def _read_numbers(text: str) -> tuple[str, list[_Number]]:
+    """Return the letters and digits of a text, its number words as digits, and its numbers."""
     # a number word counts the way the search name spells it ("ØNE" as "one")
-    ascii_text = _NON_ASCII.sub(lambda letters: create_safe_string(letters[0], False) or " ", text)
-    with_digits = create_safe_string(_SPOKEN_NUMBER.sub(_spoken_to_digits, ascii_text), True, False)
-    return (
-        set(_DIGITS.findall(with_digits)),
-        # numbers that only a space or a sign keeps apart ("1, 2 step", "zero 7")
-        set(_DIGITS.findall(with_digits.replace(" ", ""))),
-    )
+    ascii_text = _NON_ASCII.sub(lambda letter: create_safe_string(letter[0], False) or " ", text)
+    letters_and_digits = ""
+    numbers: list[_Number] = []
+    follows_number = False
+    for part in _NUMBER_OR_WORD.findall(_SPOKEN_NUMBER.sub(_spoken_to_digits, ascii_text).lower()):
+        is_number = part.isdecimal()
+        if is_number:
+            numbers.append(_Number(part, len(letters_and_digits), follows_number))
+        follows_number = is_number
+        letters_and_digits += part
+    return letters_and_digits, numbers
 
 
-def _numbers_match(names: Iterable[str], numbers: tuple[set[str], set[str]]) -> bool:
-    """Return whether the names hold the numbers of a query, kept apart or read as one."""
-    apart, as_one = numbers
-    if not apart:
+def _digits(text: str) -> str:
+    """Return the numbers of a text as one row of digits."""
+    return "".join(number.digits.lstrip("0") or "0" for number in _read_numbers(text)[1])
+
+
+def _numbers_match(query: tuple[str, list[_Number]], name: str) -> bool:
+    """Return whether a name has the numbers of a query (as read) where it matches that query."""
+    query_text, query_numbers = query
+    if not query_numbers:
         return True
-    in_names: set[str] = set()
-    for name in names:
-        in_names.update(*_numbers(name))
-    # another number makes another name; names without a number stay a match
-    return not in_names or apart <= in_names or as_one <= in_names
+    name_text, name_numbers = _read_numbers(name)
+    if not name_numbers:
+        return True
+    # where the query lies in the name; the padding lets it hang over an edge of the name
+    padding = " " * (len(query_text) - 1)
+    alignment = fuzz.partial_ratio_alignment(query_text, f"{padding}{name_text}{padding}")
+    assert alignment is not None  # for type checking
+    name_offset = alignment.dest_start - alignment.src_start - len(padding)
+    # a spelling error moves a number by a few letters at most
+    reach = 1 + len(query_text) * (100 - FUZZY_SCORE_CUTOFF) // 100
+    query_index = name_index = 0
+    while query_index < len(query_numbers):
+        number = query_numbers[query_index]
+        place = number.start + name_offset
+        nearby = [
+            index
+            for index, name_number in enumerate(name_numbers[name_index:], start=name_index)
+            if name_number.start - reach < place + len(number.digits)
+            and place < name_number.start + len(name_number.digits) + reach
+        ]
+        if not nearby:
+            # the name has no number here, as "OneRepublic" has none for "one republic"
+            query_index += 1
+            continue
+        # another number nearby belongs to another part of the name ("14" in "No. 14, Op. 27")
+        name_index = min(nearby, key=lambda index: abs(name_numbers[index].start - place))
+        query_spellings = _spellings(query_numbers, query_index)
+        name_spellings = _spellings(name_numbers, name_index)
+        spelling = next((digits for digits in query_spellings if digits in name_spellings), None)
+        if spelling is None:
+            return False
+        query_index += query_spellings.index(spelling) + 1
+        name_index += name_spellings.index(spelling) + 1
+    return True
+
+
+def _spellings(numbers: Sequence[_Number], first: int) -> list[str]:
+    """Return the digits of a number, on its own and read as one with those that follow it."""
+    in_a_row = [numbers[first].digits]
+    for number in numbers[first + 1 :]:
+        if not number.follows_number:
+            break
+        in_a_row.append(number.digits)
+    # "one two step" is "1, 2 Step" and "four forty four" is "4:44"; a leading zero says nothing
+    return [digits.lstrip("0") for digits in accumulate(in_a_row)]
 
 
 def _spoken_to_digits(spoken_number: re.Match[str]) -> str:

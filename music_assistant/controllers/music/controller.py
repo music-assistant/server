@@ -124,9 +124,11 @@ from music_assistant.controllers.music.helpers import (
     filter_search_results,
     select_resume_point,
     sibling_instance_mappings,
+)
+from music_assistant.controllers.music.library_search import (
+    is_near_exact_match,
     sort_search_result,
 )
-from music_assistant.controllers.music.library_search import number_variants
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import (
     Listing,
@@ -837,7 +839,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # used to deduplicate provider results and to skip provider searches for media
         # types that already have a (near) exact match in the library
         library_results = SearchResults()
-        approximate_fields: set[str] = set()
         covered_media_types: set[tuple[MediaType, str]] = set()
         results_per_provider: list[SearchResults] = []
         if include_library:
@@ -849,7 +850,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 covered_media_types = self._get_covered_media_types(library_results, search_query)
             # names that come close to the query are added after the shortcut is decided:
             # a guess never stands in for a provider
-            approximate_fields = await self._add_tolerant_library_results(
+            await self._add_tolerant_library_results(
                 library_results, search_query, media_types, limit
             )
         all_results_complete = True
@@ -907,9 +908,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 all_results_complete = False
                 if isinstance(res, BaseException):
                     self.logger.error("Search on provider failed", exc_info=res)
-        result = self._combine_search_results(
-            results_per_provider, search_query, limit, approximate_fields
-        )
+        result = self._combine_search_results(results_per_provider, search_query, limit)
         # only cache the combined result if all providers contributed,
         # so a failed or timed out provider is retried on a next search
         if all_results_complete:
@@ -3740,7 +3739,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             library_results.podcasts,
         ):
             for item in items:
-                if not self._is_near_exact_match(item, search_query):
+                if not is_near_exact_match(item, search_query):
                     continue
                 for prov_mapping in cast("MediaItemType", item).provider_mappings:
                     if not prov_mapping.available:
@@ -3749,30 +3748,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
 
-    @staticmethod
-    def _is_near_exact_match(item: MediaItemType | ItemMapping, search_query: str) -> bool:
-        """Return whether the name of an item is a (near) exact match for the search query."""
-        if compare_strings(item.name, search_query, strict=False):
-            return True
-        # extract the artist and title part in case the
-        # query is formatted as "artist - title"
-        artist_part, separator, title_part = search_query.partition(" - ")
-        if not separator or not compare_strings(item.name, title_part, strict=False):
-            return False
-        # the item name matches the title part only,
-        # so the artist part must match one of the item artists
-        return any(
-            compare_strings(artist.name, artist_part, strict=False)
-            for artist in getattr(item, "artists", [])
-        )
-
     async def _add_tolerant_library_results(
         self,
         library_results: SearchResults,
         search_query: str,
         media_types: list[MediaType],
         limit: int,
-    ) -> set[str]:
+    ) -> None:
         """
         Add the library items whose name comes close to the search query.
 
@@ -3782,16 +3764,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param search_query: Search query.
         :param media_types: The media types of the search.
         :param limit: Number of items to add (per type).
-        :return: The fields of the results that now hold such items.
         """
-        approximate_fields: set[str] = set()
         missed_media_types = [
             media_type
             for media_type, field in _LIBRARY_SEARCH_FIELDS.items()
             if media_type in media_types and not getattr(library_results, field)
         ]
         if not missed_media_types:
-            return approximate_fields
+            return
         tolerant_results = await self.search_library(
             search_query, missed_media_types, limit=limit, tolerant=True
         )
@@ -3799,15 +3779,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             field = _LIBRARY_SEARCH_FIELDS[media_type]
             if items := getattr(tolerant_results, field):
                 setattr(library_results, field, items)
-                approximate_fields.add(field)
-        return approximate_fields
 
     def _combine_search_results(
         self,
         results_per_provider: list[SearchResults],
         search_query: str,
         limit: int,
-        approximate_fields: set[str],
     ) -> SearchResults:
         """
         Combine the search results of the library and the providers into one result.
@@ -3815,12 +3792,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param results_per_provider: The results of each source, those of the library first.
         :param search_query: Search query.
         :param limit: Number of items to return (per type).
-        :param approximate_fields: The fields in which the library results are no literal
-            matches, only names that come close to the query.
         """
         result = SearchResults()
-        # a name is as close to the query in the other notation of its numbers
-        queries = (search_query, *number_variants(search_query))
         for field in (
             "artists",
             "albums",
@@ -3832,35 +3805,21 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "podcasts",
             "sound_effects",
         ):
-            items_per_provider = [getattr(results, field) for results in results_per_provider]
-            library_leads = True
-            if field in approximate_fields:
-                library_match, *provider_matches = (
-                    any(
-                        self._is_near_exact_match(item, query)
-                        for item in items
-                        for query in queries
-                    )
-                    for items in items_per_provider
-                )
-                library_leads = library_match or not any(provider_matches)
-            if not library_leads:
-                # a provider has the closer match: the library items follow the providers
-                items_per_provider.append(items_per_provider.pop(0))
             # return result from all providers while keeping index
             # so the result is sorted as each provider delivered
             items = [
                 item
-                for sublist in zip_longest(*items_per_provider)
+                for sublist in zip_longest(
+                    *(getattr(results, field) for results in results_per_provider)
+                )
                 for item in sublist
                 if item is not None
             ]
             # the search results should already be sorted by relevance
-            # but we apply one extra round of sorting and that is to put exact name
-            # matches and library items first; the limit comes after it, so that an
-            # exact match is never cut off in favour of the first item of another source
-            ranked_items = sort_search_result(search_query, items, rank_library=library_leads)
-            setattr(result, field, ranked_items[:limit])
+            # but we apply one extra round of sorting and that is to put the (near) exact
+            # name matches first; the limit comes after it, so that such a match is never
+            # cut off in favour of the first item of another source
+            setattr(result, field, sort_search_result(search_query, items)[:limit])
         return result
 
     async def _import_album_tracks_if_enabled(self, album: Album) -> None:

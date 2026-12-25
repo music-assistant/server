@@ -100,8 +100,6 @@ from music_assistant.controllers.music.library_search import (
     FUZZY_ARTIST_LIMIT,
     FUZZY_CANDIDATE_LIMIT,
     fuzzy_search_terms,
-    number_variants,
-    numbers_match,
     rank_fuzzy_matches,
     trigram_match_expression,
 )
@@ -953,26 +951,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         Search the library for items whose name comes close to the search query.
 
-        Meant for a query the literal library search finds nothing for. The numbers of the
-        query are tried in their other notation first, then names with a spelling error.
+        Meant for a query the literal library search finds nothing for: a name matches with
+        a spelling error, and with its numbers in digits or in words.
 
         :param search_query: The search query, "artist - title" for the types with artists.
         :param limit: Maximum number of items to return.
         """
-        for query in number_variants(search_query):
-            items = await self.library_items(
-                search=query, limit=limit, summary=False, collapse_collections=False
-            )
-            # the literal search finds a number inside a longer one too ("the 1" in "The 1975")
-            items = [
-                item
-                for item in items
-                if numbers_match(
-                    query, (item.name, *(artist.name for artist in getattr(item, "artists", ())))
-                )
-            ]
-            if items:
-                return items
         item_ids = await self._fuzzy_search_item_ids(search_query, limit)
         if not item_ids:
             return []

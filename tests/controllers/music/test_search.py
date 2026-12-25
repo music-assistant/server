@@ -916,7 +916,7 @@ async def test_search_limit_keeps_exact_provider_match() -> None:
 async def test_search_closer_provider_match_goes_before_approximate_library_match(
     limit: int, search_query: str, library_artist: str, provider_artist: str, expected: list[str]
 ) -> None:
-    """An approximate library match leads, unless only a provider has a (near) exact match."""
+    """A (near) exact match goes first, from the library or a provider; the library leads a tie."""
     prov = _make_search_provider("prov_a")
     prov.search.return_value = SearchResults(
         tracks=[_make_track("track1", "prov_a", "Mr. Brightside", provider_artist)]
@@ -941,14 +941,16 @@ async def test_search_closer_provider_match_goes_before_approximate_library_matc
     [
         # only the provider has the asked name, with the number in digits
         ("Blink-182 Tribute Band", "blink-182", ["artist1", "lib1"]),
-        # both have it: the library in digits, the provider close to the words as typed
-        ("blink-182", "Blink One Eighty-Two", ["lib1", "artist1"]),
+        # both have it with the number in digits
+        ("blink-182", "blink-182", ["lib1", "artist1"]),
+        # the provider has it as typed, the library with the number in digits
+        ("blink-182", "Blink One Eighty-Two", ["artist1", "lib1"]),
     ],
 )
-async def test_search_weighs_a_match_in_both_notations_of_a_number(
+async def test_search_ranks_a_number_written_the_other_way(
     library_artist: str, provider_artist: str, expected: list[str]
 ) -> None:
-    """A name that writes the numbers of the query the other way is as close a match."""
+    """A name with the numbers of the query written the other way follows the name as typed."""
     prov = _make_search_provider("prov_a")
     provider_mapping = ProviderMapping(
         item_id="artist1", provider_domain="prov_a", provider_instance="prov_a"
@@ -976,6 +978,43 @@ async def test_search_weighs_a_match_in_both_notations_of_a_number(
     )
 
     assert [artist.item_id for artist in result.artists] == expected
+
+
+async def test_search_another_number_is_no_closer_match() -> None:
+    """A provider item with another number than the query does not go before the library."""
+    prov = _make_search_provider("prov_a")
+    prov.search.return_value = SearchResults(
+        tracks=[_make_track("track1", "prov_a", "Symphony No. 9", "Beethoven")]
+    )
+    controller = _make_controller([prov])
+    approximate = SearchResults(
+        tracks=[_make_track("lib1", "library", "Symphony No. 5 in C Minor", "Beethoven")]
+    )
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda *_args, tolerant=False, **_kwargs: (
+            approximate if tolerant else SearchResults()
+        )
+    )
+
+    result = await controller.search(
+        "Beethoven - Symphony No. Five", media_types=[MediaType.TRACK], limit=5
+    )
+
+    assert [track.item_id for track in result.tracks] == ["lib1", "track1"]
+
+
+async def test_search_long_run_of_number_words() -> None:
+    """A query that is one long run of number words is searched like any other."""
+    prov = _make_search_provider("prov_a")
+    prov.search.return_value = SearchResults(tracks=[_make_track("track1", "prov_a", "Thousand")])
+    controller = _make_controller([prov])
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        return_value=SearchResults()
+    )
+
+    result = await controller.search("thousand " * 1500, media_types=[MediaType.TRACK], limit=5)
+
+    assert [track.item_id for track in result.tracks] == ["track1"]
 
 
 async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> None:

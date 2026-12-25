@@ -28,7 +28,6 @@ from music_assistant.controllers.music.library_search import (
     FUZZY_TRIGRAM_LIMIT,
     fuzzy_search_terms,
     number_variants,
-    numbers_match,
     rank_fuzzy_matches,
     trigram_match_expression,
 )
@@ -38,6 +37,9 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 SEARCH_USER = User(user_id="search-user", username="search-user", role=UserRole.USER)
+_SYMPHONY_41 = "Symphony No. 41 in C Major, K. 551: 4. Molto allegro"
+# "Twenty-One" in full width letters
+_FULL_WIDTH_TWENTY_ONE = "Twenty-One".translate({code: code + 0xFEE0 for code in range(0x21, 0x7F)})
 
 
 @pytest.mark.parametrize(
@@ -89,34 +91,9 @@ def test_number_variants(search_query: str, expected: list[str]) -> None:
     assert number_variants(search_query) == expected
 
 
-@pytest.mark.parametrize(
-    ("search_query", "names", "expected"),
-    [
-        # another number, or the number as a part of a longer one
-        ("the 1", ["The 1975"], False),
-        ("21 pilots", ["121 Pilots"], False),
-        ("symphony no. 5", ["Symphony No. 9"], False),
-        ("part four", ["Part Fourteen"], False),
-        ("the 1 - chocolate", ["Chocolate", "The 1975"], False),
-        # the number itself, in digits or in words, among other numbers or not
-        ("the 1", ["The 1", "The 1975"], True),
-        ("number one", ["Number 1 (2011 Remaster)"], True),
-        ("sum 41 - fat lip", ["Fat Lip", "Sum 41"], True),
-        ("catch 22", ["Catch 22nd Street"], True),
-        ("blink 182", ["Blink One Eighty-Two"], True),
-        ("twenty one pilots", ["TWENTY ØNE PILØTS"], True),
-        # numbers in a row that the query or the name writes as one
-        ("one two step", ["1, 2 Step"], True),
-        ("zero 7", ["Zero Seven"], True),
-        # a query without a number
-        ("someone like you", ["Someone Like You 2"], True),
-        # names without a number: the query was found in something else
-        ("eight bit", ["Chiptune"], True),
-    ],
-)
-def test_numbers_match(search_query: str, names: list[str], expected: bool) -> None:
-    """Names that hold numbers have to hold those of the query, however they are written."""
-    assert numbers_match(search_query, names) is expected
+def test_number_variants_of_a_long_run_of_number_words() -> None:
+    """A run of number words too long to be one number is read in parts."""
+    assert len(number_variants("thousand " * 1500)) == 1
 
 
 @pytest.mark.parametrize(
@@ -146,7 +123,23 @@ def test_numbers_match(search_query: str, names: list[str], expected: bool) -> N
         ("catch twenty two", "Catch 22nd Street"),
         ("one twenty one pilots", "Area 121 Pilots"),
         ("number one", "Number 1 (2011 Remaster)"),
+        ("symphony no. 41", "Symphony No. 41 in C Major, K. 551: 4. Molto allegro"),
+        ("k. 551", "Symphony No. 41 in C Major, K. 551: 4. Molto allegro"),
+        ("op 27 no 2 monlight", "Sonata 14 Op 27 No 2 Moonlight"),
+        # a number that the name spells in its own way
         ("twenty one pilotz", "TWENTY ØNE PILØTS"),
+        ("21 pilots", f"{_FULL_WIDTH_TWENTY_ONE} Pilots 2024"),
+        ("prelude no. one", "Prelude No. 01 in C Major"),
+        # numbers in a row that the query or the name writes as one
+        ("one two step", "1, 2 Step"),
+        ("1 2 stepp", "One Two Step"),
+        ("four forty four", "4:44"),
+        ("piano sonata no. 14 op. 27/2", "Piano Sonata No. 14, Op. 27 No. 2"),
+        # no number in the name where the query has one
+        ("one republik", "OneRepublic"),
+        ("one republik", "OneRepublic (Live 2013)"),
+        ("one republik", "2013 Live: OneRepublic"),
+        ("shrek 2", "Shrek"),
     ],
 )
 def test_fuzzy_match(search_query: str, name: str) -> None:
@@ -185,6 +178,18 @@ def test_fuzzy_match(search_query: str, name: str) -> None:
         ("twenty one pilots", "121 Pilots"),
         ("symphony no. 5", "Symphony No. 9"),
         ("part 4", "Part Fourteen"),
+        ("track two", "Track 20"),
+        ("shrek 2", "Shrek (2001 Soundtrack)"),
+        ("twenty two pilots", f"{_FULL_WIDTH_TWENTY_ONE} Pilots"),
+        ("u2", "U2000"),
+        # the number of the query further on in the name, another one at its place
+        ("symphony no. four", "Symphony No. 41 in C Major, K. 551: 4. Molto allegro"),
+        ("symphony no. 4", "Symphony No. 41: 4. Molto allegro"),
+        # another number next to a spelling error
+        ("symphny no. 5", "Symphony No. 9 (Live)"),
+        ("symphony 5", "Symphony 9 Live at the Proms"),
+        ("5 symphnies live", "The 9 Symphonies Live"),
+        ("piano concerto nr 5", "Piano Concerto No 9 Live"),
     ],
 )
 def test_no_fuzzy_match(search_query: str, name: str) -> None:
@@ -221,7 +226,8 @@ def test_trigram_match_expression() -> None:
 @pytest.mark.parametrize(
     ("search_query", "expected"),
     [
-        ("21 pilots", ["Twenty One Pilots"]),
+        # the number written the other way is one more spelling: the close name follows
+        ("21 pilots", ["Twenty One Pilots", "Twenty One Pints"]),
         ("twenty one pilotz", ["Twenty One Pilots"]),
         ("21 pilotz", ["Twenty One Pilots"]),
         ("blink one eighty two", ["blink-182"]),
@@ -336,7 +342,7 @@ async def test_search_number_that_runs_on_in_a_name(music_mass: MusicAssistant) 
     assert await music.albums.search_library_tolerant("number one") == []
     found_artists = await music.artists.search_library_tolerant("sum forty one")
     assert [artist.name for artist in found_artists] == ["Sum 41"]
-    found_tracks = await music.tracks.search_library_tolerant("sum forty one")
+    found_tracks = await music.tracks.search_library_tolerant("sum forty one - lip")
     assert [track.name for track in found_tracks] == ["Fat Lip"]
 
 
@@ -354,17 +360,42 @@ async def test_search_number_that_runs_on_in_a_name(music_mass: MusicAssistant) 
         ("beethoven - concerto number one", ["Concerto Number 1 (2011 Remaster)"]),
         ("beethoven - concrto number one", ["Concerto Number 1 (2011 Remaster)"]),
         ("concrto number one", ["Concerto Number 1 (2011 Remaster)"]),
+        # the number of the query is a later number of the title, not the one at its place
+        ("beethoven - symphony no. four", []),
+        ("beethoven - symphony no. 41", [_SYMPHONY_41]),
+        # a number the title writes with a zero, or apart from the next one
+        ("beethoven - prelude no. one", ["Prelude No. 01 in C Major"]),
+        ("beethoven - piano sonata no. 14 op. 27/2", ["Piano Sonata No. 14, Op. 27 No. 2"]),
     ],
 )
 async def test_search_number_in_a_title(
     music_mass: MusicAssistant, search_query: str, expected: list[str]
 ) -> None:
-    """Every number of the query has to be a number of the title, in digits or in words."""
+    """A number of the query has to be the number at that place in the title."""
     artist = await _add_artist(music_mass, "Beethoven")
-    for name in ("Symphony No. 9", "Part Fourteen", "Concerto Number 1 (2011 Remaster)"):
+    for name in (
+        "Symphony No. 9",
+        "Part Fourteen",
+        "Concerto Number 1 (2011 Remaster)",
+        _SYMPHONY_41,
+        "Prelude No. 01 in C Major",
+        "Piano Sonata No. 14, Op. 27 No. 2",
+    ):
         await _add_track(music_mass, name, artist)
     found = await music_mass.music.tracks.search_library_tolerant(search_query)
     assert [track.name for track in found] == expected
+
+
+async def test_search_number_of_the_artist_is_not_that_of_the_title(
+    music_mass: MusicAssistant,
+) -> None:
+    """A number in the name of the artist says nothing about the number in the title."""
+    artist = await _add_artist(music_mass, "2 Unlimited")
+    await _add_track(music_mass, "Track 20", artist)
+    assert await music_mass.music.tracks.search_library_tolerant("2 unlimited - track two") == []
+    await _add_track(music_mass, "Track 2", artist)
+    found = await music_mass.music.tracks.search_library_tolerant("2 unlimited - track two")
+    assert [track.name for track in found] == ["Track 2"]
 
 
 @pytest.mark.parametrize("artist_name", ["U2", "22"])
@@ -411,21 +442,6 @@ async def test_search_other_media_types(
     for search_query in ("zydecoo 99", "zidecoo ninety nine", "zidecoo 99"):
         found = await controller.search_library_tolerant(search_query)
         assert [item.name for item in found] == ["Zydecoo Ninety Nine"]
-
-
-async def test_search_genre_by_number_in_an_alias(music_mass: MusicAssistant) -> None:
-    """A genre is found by an alias with the number of the query written the other way."""
-    await music_mass.music.genres.add_item_to_library(
-        Genre(
-            item_id="0",
-            provider="library",
-            name="Chiptune",
-            provider_mappings=set(),
-            genre_aliases={"Chiptune", "8 Bit Music"},
-        )
-    )
-    found = await music_mass.music.genres.search_library_tolerant("eight bit music")
-    assert [genre.name for genre in found] == ["Chiptune"]
 
 
 async def test_fuzzy_search_follows_the_genre_listing(music_mass: MusicAssistant) -> None:
