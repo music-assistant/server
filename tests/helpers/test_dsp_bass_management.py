@@ -7,6 +7,7 @@ changes, every main speaker passes bit for bit.
 
 from __future__ import annotations
 
+import subprocess
 from typing import Any
 
 import numpy as np
@@ -18,6 +19,7 @@ from music_assistant.helpers.dsp import (
     bass_to_lfe_filter,
     lfe_limiter_filter,
 )
+from music_assistant.helpers.ffmpeg import _build_filtergraph_args, get_ffmpeg_channel_args
 from tests.controllers.streams.multi_channel_rig import RATE
 from tests.helpers.test_dsp_multi_channel import _assert_others_untouched, _format, _render
 
@@ -49,6 +51,19 @@ def speaker_tones(
     return frames.astype("<f4")
 
 
+def tone_phasor(frames: np.ndarray[Any, Any], speaker: str, frequency: int) -> complex:
+    """
+    Return the level and phase of a tone on a speaker, measured over the second second of the audio.
+
+    :param frames: The audio, of at least two seconds.
+    :param speaker: The speaker to measure.
+    :param frequency: The frequency of the tone in whole Hz.
+    """
+    part = frames[RATE : 2 * RATE, STREAM_SPEAKERS[frames.shape[1]].index(speaker)]
+    assert len(part) == RATE, "the audio is too short"
+    return complex(np.fft.rfft(part.astype("d"))[frequency] * 2 / RATE)
+
+
 def tone_level(frames: np.ndarray[Any, Any], speaker: str, frequency: int) -> float:
     """
     Return the level of a tone on a speaker, measured over the second second of the audio.
@@ -57,14 +72,50 @@ def tone_level(frames: np.ndarray[Any, Any], speaker: str, frequency: int) -> fl
     :param speaker: The speaker to measure.
     :param frequency: The frequency of the tone in whole Hz.
     """
-    part = frames[RATE : 2 * RATE, STREAM_SPEAKERS[frames.shape[1]].index(speaker)]
-    assert len(part) == RATE, "the audio is too short"
-    return float(np.abs(np.fft.rfft(part))[frequency] * 2 / RATE)
+    return abs(tone_phasor(frames, speaker, frequency))
 
 
 def low_passed(frequency: int, crossover: int) -> float:
     """Return the gain of a Linkwitz-Riley low-pass of 24 dB per octave at a frequency."""
     return 1 / (1 + (frequency / crossover) ** 4)
+
+
+def render_integer(
+    params: list[str | ComplexFilter], samples: np.ndarray[Any, Any], bit_depth: int
+) -> np.ndarray[Any, Any]:
+    """
+    Run integer PCM through filters and return the output frames in float.
+
+    :param params: The filters.
+    :param samples: The integer samples, one column per channel.
+    :param bit_depth: The bit depth the samples are in: 16 or 24.
+    """
+    channels = samples.shape[1]
+    if bit_depth == 16:
+        pcm = samples.astype("<i2").tobytes()
+    else:
+        pcm = samples.astype("<i4").view("u1").reshape(-1, 4)[:, :3].tobytes()
+    input_args, filter_args = _build_filtergraph_args(params)
+    command = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        f"s{bit_depth}le",
+        "-ar",
+        str(RATE),
+        *get_ffmpeg_channel_args(_format(channels)),
+        "-i",
+        "pipe:0",
+        *input_args,
+        *filter_args,
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    result = subprocess.run(command, input=pcm, capture_output=True, check=False)  # noqa: S603
+    assert result.returncode == 0, result.stderr.decode()[-2000:]
+    return np.frombuffer(result.stdout, "<f4").reshape(-1, channels)
 
 
 @pytest.mark.parametrize(("channels", "speaker"), MAIN_SPEAKERS)
@@ -93,6 +144,27 @@ def test_the_crossover_frequency_sets_what_reaches_the_lfe(crossover: int, frequ
     assert tone_level(output, "LFE", frequency) == pytest.approx(
         0.5 * BASS_GAIN * low_passed(frequency, crossover), rel=0.003
     )
+
+
+@pytest.mark.parametrize("bit_depth", [16, 24])
+@pytest.mark.parametrize("channels", [6, 8])
+def test_the_bass_of_integer_samples_sums_as_in_float(channels: int, bit_depth: int) -> None:
+    """Loud bass on every main speaker reaches the LFE over full scale, as float audio does."""
+    main_speakers = [speaker for speaker in STREAM_SPEAKERS[channels] if speaker != "LFE"]
+    full_scale = 2 ** (bit_depth - 1)
+    samples = np.round(
+        speaker_tones(channels, dict.fromkeys(main_speakers, (40, 0.9))) * full_scale
+    ).astype("<i4")
+    # the same audio in float, sample for sample
+    source = (samples / full_scale).astype("<f4")
+    params: list[str | ComplexFilter] = [bass_to_lfe_filter(_format(channels), 80)]
+
+    in_float = _render(params, channels, source.tobytes())
+    output = render_integer(params, samples, bit_depth)
+
+    assert np.abs(in_float[:, STREAM_SPEAKERS[channels].index("LFE")]).max() > 1.0
+    assert tone_level(output, "LFE", 40) == pytest.approx(tone_level(in_float, "LFE", 40))
+    assert np.array_equal(output, in_float)
 
 
 @pytest.mark.parametrize("channels", [6, 8])

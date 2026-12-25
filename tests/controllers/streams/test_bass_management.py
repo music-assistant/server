@@ -26,6 +26,7 @@ from music_assistant.helpers.dsp import (
     filter_to_ffmpeg_params,
     lfe_limiter_filter,
 )
+from tests.controllers.streams.multi_channel_rig import RATE
 from tests.controllers.streams.test_stream_channel_count import WIDE
 from tests.controllers.streams.test_stream_channel_count import _Rig as _ChannelCountRig
 from tests.helpers.test_dsp_bass_management import (
@@ -33,6 +34,7 @@ from tests.helpers.test_dsp_bass_management import (
     low_passed,
     speaker_tones,
     tone_level,
+    tone_phasor,
 )
 from tests.helpers.test_dsp_multi_channel import _band, _format, _render
 
@@ -94,10 +96,10 @@ def _high_pass(channels: int, frequency: int) -> str:
 
 @pytest.mark.parametrize("channels", [6, 8])
 @pytest.mark.parametrize("frequency", [None, 120])
-def test_the_bass_plays_ahead_of_the_dsp_and_its_limiter_last(
+def test_the_bass_and_its_limiter_play_ahead_of_the_dsp(
     channels: int, frequency: int | None
 ) -> None:
-    """The plan moves the bass, runs the filters of the user and holds the LFE at the end."""
+    """The plan moves the bass, holds the LFE, high-passes the speakers, then runs the DSP."""
     stored: dict[str, ConfigValueType] = {CONF_BASS_MANAGEMENT: True}
     if frequency is not None:
         stored[CONF_CROSSOVER_FREQUENCY] = frequency
@@ -107,11 +109,11 @@ def test_the_bass_plays_ahead_of_the_dsp_and_its_limiter_last(
 
     assert plan.filter_params == [
         bass_to_lfe_filter(_format(channels), frequency or 80),
+        lfe_limiter_filter(_format(channels)),
         high_pass,
         high_pass,
         BAND,
         USER_LIMITER,
-        lfe_limiter_filter(_format(channels)),
     ]
     assert high_pass.endswith(f":c={MAIN_SPEAKERS[channels]}")
     assert plan.alters_audio
@@ -156,10 +158,11 @@ def test_the_subwoofer_and_the_speaker_add_up_to_the_source(channels: int, frequ
 
     output = _render(plan.filter_params, channels, source.tobytes())
 
-    on_the_lfe = tone_level(output, "LFE", frequency)
-    assert on_the_lfe == pytest.approx(0.5 * BASS_GAIN * low_passed(frequency, 80), rel=0.003)
-    on_the_speaker = tone_level(output, "SL", frequency)
-    assert on_the_speaker + on_the_lfe / BASS_GAIN == pytest.approx(0.5, rel=0.003)
+    on_the_lfe = tone_phasor(output, "LFE", frequency)
+    assert abs(on_the_lfe) == pytest.approx(0.5 * BASS_GAIN * low_passed(frequency, 80), rel=0.003)
+    on_the_speaker = tone_phasor(output, "SL", frequency)
+    # added with their phase, as the speaker and the subwoofer add up in the room
+    assert abs(on_the_speaker + on_the_lfe / BASS_GAIN) == pytest.approx(0.5, rel=0.003)
     assert output.shape == source.shape
 
 
@@ -193,16 +196,52 @@ def test_a_filter_on_the_lfe_works_on_the_bass_it_got() -> None:
     )
 
 
-def test_the_lfe_is_held_behind_the_filters_of_the_user() -> None:
-    """A gain of the user that takes every speaker over full scale leaves the LFE at full scale."""
+@pytest.mark.parametrize("channels", [6, 8])
+def test_the_dsp_of_the_player_gets_an_lfe_within_full_scale(channels: int) -> None:
+    """Loud bass on every main speaker reaches the DSP of the player on an LFE within full scale."""
+    main_speakers = [speaker for speaker in STREAM_SPEAKERS[channels] if speaker != "LFE"]
+    source = speaker_tones(channels, dict.fromkeys(main_speakers, (40, 1.0)))
+    plan = _plan(channels, {CONF_BASS_MANAGEMENT: True}, USER_FILTERS)
+
+    output = _render(
+        plan.filter_params[: plan.filter_params.index(BAND)], channels, source.tobytes()
+    )
+
+    assert np.abs(output[:, STREAM_SPEAKERS[channels].index("LFE")]).max() <= 1.0
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+def test_the_safety_limiter_turns_the_speakers_down_as_for_a_full_scale_channel(
+    channels: int,
+) -> None:
+    """Loud bass on every main speaker asks no more of the Safety Limiter than a full-scale LFE."""
+    main_speakers = [speaker for speaker in STREAM_SPEAKERS[channels] if speaker != "LFE"]
+    limiter: list[DSPFilter] = [SafetyLimiterFilter(enabled=True)]
+    tone = (0.1 * np.sin(2 * np.pi * 1000 * np.arange(2 * RATE) / RATE)).astype("<f4")
+    loud_bass = speaker_tones(channels, dict.fromkeys(main_speakers, (40, 0.9)))
+    loud_bass[:, 0] += tone
+    full_scale = speaker_tones(channels, {"LFE": (40, 1.0)})
+    full_scale[:, 0] += tone
+
+    def _turned_down(source: np.ndarray[Any, Any], stored: dict[str, ConfigValueType]) -> float:
+        output = _render(_plan(channels, stored, limiter).filter_params, channels, source.tobytes())
+        return float(20 * np.log10(0.1 / tone_level(output, "FL", 1000)))
+
+    for_full_scale = _turned_down(full_scale, {})
+    assert 1.5 < for_full_scale < 2.5
+    assert _turned_down(loud_bass, {CONF_BASS_MANAGEMENT: True}) < for_full_scale + 0.25
+
+
+def test_a_gain_of_the_user_works_on_the_lfe_as_on_every_speaker() -> None:
+    """A gain of the user behind bass management raises the LFE as it raises the front left."""
     source = speaker_tones(6, {"FL": (300, 0.5), "LFE": (40, 0.5)})
     gain: list[DSPFilter] = [ParametricEQFilter(enabled=True, preamp=12.0, bands=[])]
     plan = _plan(6, {CONF_BASS_MANAGEMENT: True}, gain)
 
     output = _render(plan.filter_params, 6, source.tobytes())
 
-    assert np.abs(output[:, STREAM_SPEAKERS[6].index("LFE")]).max() <= 1.0
-    # no other speaker is turned down with it: the front left plays what its high-pass leaves
+    assert tone_level(output, "LFE", 40) == pytest.approx(0.5 * 10 ** (12 / 20), rel=0.003)
+    # the front left plays what its high-pass leaves
     assert tone_level(output, "FL", 300) == pytest.approx(
         0.5 * 10 ** (12 / 20) * (1 - low_passed(300, 80)), rel=0.003
     )

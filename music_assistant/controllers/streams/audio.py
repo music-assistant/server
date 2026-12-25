@@ -1597,7 +1597,7 @@ class StreamsAudio:
             raise
         return inputs, tuple(fds)
 
-    def get_player_output_plan(  # noqa: PLR0912, PLR0913, PLR0915
+    def get_player_output_plan(  # noqa: PLR0913, PLR0915
         self,
         protocol_id: str,
         input_format: AudioFormat,
@@ -1784,9 +1784,6 @@ class StreamsAudio:
                     protocol_id, input_format, subwoofer=channel == SpeakerChannel.LFE
                 )
             )
-        if bass_management:
-            # the bass of every main speaker together can pass full scale on the LFE channel
-            filter_params.append(lfe_limiter_filter(input_format))
 
         output_details = AudioOutputDetails(
             player_ids=sorted(destination_player_ids),
@@ -6486,7 +6483,7 @@ class StreamsAudio:
         Return the filters that play the bass of the main speakers of a player on its LFE channel.
 
         Nothing unless the audio has a 5.1 or 7.1 layout and bass management is on for the
-        protocol. The LFE channel can pass full scale behind them.
+        protocol. The LFE channel they hand on stays within full scale.
 
         :param player: The protocol that renders the audio, if it is attached.
         :param protocol_id: The id of the protocol that renders the audio.
@@ -6508,6 +6505,8 @@ class StreamsAudio:
         return [
             # reads the main speakers before their bass is taken off
             bass_to_lfe_filter(audio_format, frequency),
+            # the bass of every main speaker together can pass full scale on the LFE channel
+            lfe_limiter_filter(audio_format),
             # two sections, as the low-pass of the bass has
             *filter_to_ffmpeg_params(high_pass, audio_format, ir_dir="", irs={}) * 2,
         ]

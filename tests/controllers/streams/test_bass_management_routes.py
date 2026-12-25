@@ -19,12 +19,15 @@ from music_assistant.constants import (
     CONF_CROSSOVER_FREQUENCY,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_QUALITY,
+    CONF_STEREO_SOURCES,
     CONF_VOLUME_NORMALIZATION_TRACKS,
     MULTI_CHANNEL_LAYOUTS,
+    STEREO_SOURCES_ALL_SPEAKERS,
     PlaybackQuality,
 )
 from music_assistant.controllers.players import config_changes
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from tests.controllers.streams import multi_channel_rig
 from tests.controllers.streams.multi_channel_rig import (
     LEVEL,
     RATE,
@@ -42,6 +45,7 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
     from music_assistant_models.player import PlayerMedia
 
+    from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
     from music_assistant.mass import MusicAssistant
 
 PLAYER_ID = "demo_0"
@@ -119,6 +123,57 @@ async def test_a_stereo_file_plays_its_bass_on_the_lfe(
     )
     assert tone_level(frames, "FL", 40) == pytest.approx(LEVEL * (1 - low_passed(40, 80)), rel=0.01)
     assert tone_level(frames, "FR", 500) == pytest.approx(LEVEL, rel=0.01)
+
+
+@pytest.mark.parametrize("route", ["single", "flow"])
+@pytest.mark.parametrize("bit_depth", [16, 24])
+@pytest.mark.parametrize("channels", [6, 8])
+async def test_loud_bass_of_an_integer_stream_plays_as_in_float(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    channels: int,
+    bit_depth: int,
+    route: str,
+) -> None:
+    """The bass of every speaker together, over full scale in integer samples, reaches the LFE."""
+    for key, value in (
+        (CONF_OUTPUT_CHANNELS, MULTI_CHANNEL_LAYOUTS[channels]),
+        (CONF_BASS_MANAGEMENT, True),
+        (CONF_STEREO_SOURCES, STEREO_SOURCES_ALL_SPEAKERS),
+    ):
+        mass.config.set_protocol_value(PLAYER_ID, key, value)
+    level = 0.87
+    monkeypatch.setattr(multi_channel_rig, "LEVEL", level)
+    audio_format = write_tones(tmp_path / "bass.flac", 2, 3, (80, 80), bit_depth=bit_depth)
+    (item,) = await load_files(mass, wide_player, [(tmp_path / "bass.flac", audio_format, 3)])
+    assert item.streamdetails is not None
+    # as the server resolves it when it gets the stream details of a queue item
+    item.streamdetails.volume_normalization_mode = mass.streams.audio._resolve_normalization_mode(
+        item.streamdetails, item.queue_id
+    )
+    assert item.streamdetails.volume_normalization_mode == VolumeNormalizationMode.DISABLED
+    plans: list[AudioOutputPlan] = []
+    get_player_output_plan = mass.streams.audio.get_player_output_plan
+
+    def _get_player_output_plan(*args: Any, **kwargs: Any) -> AudioOutputPlan:
+        plans.append(get_player_output_plan(*args, **kwargs))
+        return plans[-1]
+
+    monkeypatch.setattr(mass.streams.audio, "get_player_output_plan", _get_player_output_plan)
+
+    pcm, pcm_format = await fetch_stream(mass, route, item, wide_player, channels)
+
+    assert {plan.input_format.bit_depth for plan in plans} == {bit_depth}
+    assert pcm_format.content_type == ContentType.PCM_F32LE, pcm_format
+    frames = np.frombuffer(pcm, "<f4").reshape(-1, channels)
+    # the bass of the left and of the right channel on each speaker of its side
+    main_speakers = channels - 2
+    assert tone_level(frames, "LFE", 80) == pytest.approx(
+        level * main_speakers * BASS_GAIN * low_passed(80, 80), rel=0.002
+    )
+    assert tone_level(frames, "LFE", 240) < 1e-5
 
 
 @pytest.mark.parametrize("route", ["single", "flow"])

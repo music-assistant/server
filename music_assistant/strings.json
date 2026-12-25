@@ -217,7 +217,7 @@
     },
     "stereo_sources": {
       "label": "Stereo sources",
-      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Front speakers only plays it on the front left and right speakers. All speakers also plays the left channel on every left speaker and the right channel on every right speaker. Surround spreads it over the speakers, which can sound a little quieter or louder than the original. The subwoofer (LFE) channel stays silent with stereo music unless \"Bass management\" is on, and music recorded in surround always plays as it is.",
+      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Front speakers only plays it on the front left and right speakers. All speakers also plays the left channel on every left speaker and the right channel on every right speaker. Surround spreads it over the speakers, which can sound a little quieter or louder than the original. The subwoofer (LFE) channel stays silent with stereo music unless \"Bass management\" is on. This setting does not change music recorded in surround.",
       "options": {
         "front_speakers": "Front speakers only",
         "all_speakers": "All speakers",
@@ -230,7 +230,7 @@
     },
     "bass_management_frequency": {
       "label": "Crossover frequency",
-      "description": "Sound below this frequency plays on the subwoofer, sound above it on the other speakers. 80 Hz suits most speakers, pick a higher value for very small ones."
+      "description": "The bass of the speakers below this frequency plays on the subwoofer. 80 Hz suits most speakers, pick a higher value for very small ones."
     },
     "playback_quality": {
       "label": "Playback quality",

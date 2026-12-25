@@ -50,8 +50,8 @@ STREAM_SPEAKERS: Final[dict[int, tuple[str, ...]]] = {
 _FFMPEG_CHANNEL_NAMES: Final[dict[int, dict[str, str]]] = {6: {"SL": "BL", "SR": "BR"}}
 # turns the distance of a speaker into the time its sound takes to the listener
 SPEED_OF_SOUND_M_S: Final = 343.0
-# A subwoofer plays the LFE channel 10 dB louder than a main speaker plays its channel, so the
-# bass of a main speaker goes to the LFE channel 10 dB lower.
+# An amplifier or receiver plays the LFE channel 10 dB louder than a main channel, the playback
+# convention of that channel, so the bass of a main speaker goes to the LFE channel 10 dB lower.
 BASS_MANAGEMENT_GAIN: Final = 0.316
 
 COOKBOOK_BAND_TYPES: Final = (
@@ -612,8 +612,8 @@ def bass_to_lfe_filter(input_format: AudioFormat, frequency: float) -> ComplexFi
 
     The LFE channel keeps its own audio and gets the sum of the other channels below the
     crossover frequency on top, each of them 10 dB lower. Every other channel passes as it
-    is and the stream keeps its length. The LFE channel can pass full scale behind it
-    (see `lfe_limiter_filter`).
+    is and the stream keeps its length. The fragment puts out float, whatever the format of
+    the stream. The LFE channel can pass full scale behind it (see `lfe_limiter_filter`).
 
     :param input_format: Format of the 5.1 or 7.1 stream it runs on.
     :param frequency: The crossover frequency in Hz.
@@ -630,11 +630,12 @@ def bass_to_lfe_filter(input_format: AudioFormat, frequency: float) -> ComplexFi
     q = 1 / (2 * math.cos(math.pi / 4))
     low_pass = _pass_biquad_params(high_pass=False, w_0=w_0, alpha=math.sin(w_0) / (2 * q))
     # the bass is added from a branch of its own, so every main speaker passes bit for bit.
-    # amix takes its length from the main path
+    # amix takes its length from the main path. The sum of the main speakers passes full scale
+    # where they play loud bass together, which integer samples would clip
     return ComplexFilter(
         body=";".join(
             (
-                "[{in}]asplit=2[{out}main][{out}mains]",
+                "[{in}]aformat=sample_fmts=fltp,asplit=2[{out}main][{out}mains]",
                 f"[{{out}}mains]pan=mono|c0={bass},{low_pass},{low_pass},"
                 f"pan={MULTI_CHANNEL_LAYOUTS[channels]}|LFE=c0[{{out}}bass]",
                 "[{out}main][{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]",
