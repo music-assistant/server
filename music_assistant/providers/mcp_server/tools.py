@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Literal
 
 from music_assistant_models.auth import Scope
@@ -332,17 +333,16 @@ async def remove_from_playlist(
     if isinstance(target, Playlist) and not target.is_editable:
         raise ToolError(f"Playlist {target.name} is not editable")
     wanted = set(uris)
-    items = await mass.music.playlists.tracks(target.item_id, "library", limit=0)
-    if missing := wanted - {item.uri for item in items}:
+    to_remove: dict[int, str] = {}
+    for item in await mass.music.playlists.tracks(target.item_id, "library", limit=0):
+        await asyncio.sleep(0)  # yield to eventloop
+        if item.uri in wanted and item.position is not None:
+            to_remove[item.position] = item.uri
+    if missing := wanted - set(to_remove.values()):
         raise ToolError(
             f"No item of {target.name} has the uri {', '.join(sorted(missing))}. "
             "Use the uris get_playlist_items returns, they can differ from those of a search."
         )
-    to_remove = {
-        item.position: item.uri
-        for item in items
-        if item.uri in wanted and item.position is not None
-    }
     if not to_remove:
         raise ToolError(f"Nothing to remove from the playlist {target.name}")
     # the uris make the removal fail when the playlist changed since it was listed
