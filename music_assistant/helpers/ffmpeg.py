@@ -557,7 +557,7 @@ def mask_ffmpeg_log(text: str) -> str:
     return _LOG_WORD_PATTERN.sub(_mask_log_word, text)
 
 
-async def get_ffmpeg_stream(
+async def get_ffmpeg_stream(  # noqa: PLR0913
     audio_input: AsyncGenerator[bytes] | str,
     input_format: AudioFormat,
     output_format: AudioFormat,
