@@ -53,6 +53,9 @@ class RankingsMixin(_StatisticsBase):
         """
         Get most played items in a time period.
 
+        Of the items played equally often, the most recently played comes first; not for albums
+        and artists.
+
         :param media_type: The type of media to get top items for.
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
         :param limit: Maximum number of items to return (default 50).
@@ -324,6 +327,7 @@ class RankingsMixin(_StatisticsBase):
                         item_id,
                         media_type,
                         COUNT(*) AS play_count,
+                        MAX(timestamp) AS last_played,
                         MAX(name) AS name,
                         MAX(image) AS image
                     FROM {DB_TABLE_PLAY_HISTORY}
@@ -337,6 +341,7 @@ class RankingsMixin(_StatisticsBase):
                         {PLAYED_ITEM_KEY_COLUMNS},
                         played_pairs.media_type,
                         played_pairs.play_count,
+                        played_pairs.last_played,
                         played_pairs.name,
                         played_pairs.image
                     FROM played_pairs
@@ -351,7 +356,7 @@ class RankingsMixin(_StatisticsBase):
                     SUM(play_count) AS play_count
                 FROM normalized_history
                 GROUP BY item_id, provider, media_type
-                ORDER BY play_count DESC, provider, item_id
+                ORDER BY play_count DESC, MAX(last_played) DESC, provider, item_id
             """
             params = {
                 "user_ids": user_ids,

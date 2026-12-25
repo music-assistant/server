@@ -150,6 +150,34 @@ async def test_top_items_counts_history_not_media_progress(mass: MusicAssistant)
     assert results[0].play_count == 1
 
 
+async def test_top_items_list_the_latest_of_equally_played_first(mass: MusicAssistant) -> None:
+    """Audiobooks finished equally often are listed latest first, each of them once."""
+    user = await mass.webserver.auth.create_user("statistics-finished-books")
+    for item_id, timestamp in (
+        ("book_1", 1_000),
+        ("book_2", 3_000),
+        ("book_3", 2_000),
+        ("book_4", 500),
+        ("book_4", 600),
+    ):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": item_id,
+                "provider": "test-provider",
+                "media_type": MediaType.AUDIOBOOK.value,
+                "userid": user.user_id,
+                "name": item_id,
+                "timestamp": timestamp,
+            },
+        )
+
+    with _as_user(user):
+        results = await mass.statistics.get_top_items(MediaType.AUDIOBOOK, period="all_time")
+
+    assert [result.item.item_id for result in results] == ["book_4", "book_2", "book_3", "book_1"]
+
+
 async def test_statistics_combine_requested_users(mass: MusicAssistant) -> None:
     """An admin gets the summed plays of the requested users, by id or username, or of all."""
     admin = await mass.webserver.auth.create_user("statistics-admin", role=UserRole.ADMIN)
