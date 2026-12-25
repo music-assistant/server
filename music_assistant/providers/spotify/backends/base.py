@@ -22,9 +22,9 @@ class StreamSupersededError(AudioError):
     """
     Raised when Music Assistant replaced the stream that was delivering an item.
 
-    A backend that serves a queue from one session cuts the stream of an item it
-    is asked to serve from a new one - a seek - and refuses it the session again,
-    whichever part of the item it comes back for: nothing beyond the cut is that
+    A backend that plays one item at a time refuses a stream that comes back for
+    a later part of its item (the next chapter of an audiobook) once a new stream
+    of that item - a seek - took over: nothing beyond that point is the old
     stream's to deliver.
     """
 
@@ -102,23 +102,13 @@ class SpotifyPlaybackBackend(ABC):
         :param seek_position: Position in seconds to start from.
         :param streamdetails: The StreamDetails the audio is requested for.
             Backends that fetch each item on its own ignore these; a backend
-            that keeps one session needs them to know which queue and which
-            item of it this audio belongs to.
+            that plays on the account itself needs them to know which queue and
+            which item of it this audio belongs to.
         :param continuation: Whether this URI continues an item stream already
             under way - a later chapter of the audiobook being streamed - rather
             than starting one.
         :raises StreamSupersededError: When Music Assistant took the item off
             this stream, leaving it nothing to deliver.
-        """
-
-    async def feed_next(self, media_key: str, spotify_uri: str) -> None:  # noqa: B027
-        """
-        Line up the item that follows the one being streamed.
-
-        Backends that fetch each item on its own have nothing to line up.
-
-        :param media_key: The StreamDetails uri of the item being streamed.
-        :param spotify_uri: Canonical Spotify URI of the item that follows it.
         """
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:

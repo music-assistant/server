@@ -26,7 +26,7 @@ def _make_provider(base_path: Path) -> LocalFileSystemProvider:
     return provider
 
 
-def _fake_track(name: str, duration: int = 200) -> MagicMock:
+def _fake_track(name: str, duration: float = 200) -> MagicMock:
     track = MagicMock(duration=duration)
     track.name = name
     return track
@@ -284,3 +284,58 @@ def test_move_feature_needs_write_access(base: Path, write_access: bool) -> None
     provider.write_access = write_access
 
     assert (ProviderFeature.PLAYLIST_TRACKS_MOVE in provider.supported_features) is write_access
+
+
+@pytest.mark.parametrize(("duration", "written"), [(200, "200"), (200.0, "200"), (200.6, "201")])
+async def test_add_playlist_tracks_writes_whole_seconds(
+    base: Path, duration: float, written: str
+) -> None:
+    """A whole duration is written as it is, one with a fraction as the nearest second."""
+    playlist = base / "party.m3u"
+    playlist.write_text(ORIGINAL, encoding="utf-8")
+    provider = _make_provider(base)
+    provider.get_track = AsyncMock(  # type: ignore[method-assign]
+        return_value=_fake_track("Added", duration)
+    )
+
+    await provider.add_playlist_tracks("party.m3u", ["some/added.mp3"])
+
+    assert f"\n#EXTINF:{written},Added\n" in playlist.read_text(encoding="utf-8")
+
+
+async def test_add_playlist_tracks_closes_the_playlist_before_replacing_it(
+    base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The old playlist is no longer open for writing when the new one is renamed over it."""
+    playlist = base / "party.m3u"
+    playlist.write_text(ORIGINAL, encoding="utf-8")
+    provider = _make_provider(base)
+    open_for_write: dict[int, str] = {}
+    renamed_to: list[str] = []
+    real_open, real_close, real_rename = os.open, os.close, os.rename
+
+    def _open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+        fd = real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        if flags & os.O_ACCMODE != os.O_RDONLY and not flags & os.O_CREAT:
+            open_for_write[fd] = Path(path).name
+        return fd
+
+    def _close(fd: int) -> None:
+        open_for_write.pop(fd, None)
+        real_close(fd)
+
+    def _rename(src: str, dst: str, **kwargs: object) -> None:
+        # like an SMB server, refuse to replace a file that is still open
+        if dst in open_for_write.values():
+            raise PermissionError(13, "Permission denied", dst)
+        real_rename(src, dst, **kwargs)  # type: ignore[arg-type]
+        renamed_to.append(dst)
+
+    monkeypatch.setattr(os, "open", _open)
+    monkeypatch.setattr(os, "close", _close)
+    monkeypatch.setattr(os, "rename", _rename)
+
+    await provider.add_playlist_tracks("party.m3u", ["some/added.mp3"])
+
+    assert renamed_to == ["party.m3u"]
+    assert "Added" in playlist.read_text(encoding="utf-8")

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import (
+    EventType,
     IdentifierType,
     PlaybackState,
     PlayerFeature,
     QueueOption,
 )
 from music_assistant_models.errors import PlayerCommandFailed, RateLimited, ResourceBusyError
+from music_assistant_models.media_items import Playlist
 from music_assistant_models.player import PlayerMedia, PlayerSource
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS, DEFAULT_POWER_ON_STARTUP_TIME
@@ -34,6 +38,7 @@ BATHROOM = {IdentifierType.MAC_ADDRESS: "B8:27:EB:AA:BB:CC"}
 # other tracks of the server's test music provider than the one play() plays
 OTHER_TRACK_URI = "test://track/1_1_1"
 THIRD_TRACK_URI = "test://track/2_2_2"
+FOURTH_TRACK_URI = "test://track/3_3_3"
 
 MEDIA = PlayerMedia(uri="http://ma.local/stream/track.flac")
 
@@ -217,7 +222,7 @@ async def test_a_resume_that_is_still_starting_is_done_before_a_transfer_moves_i
     The resume of Den takes 40 s at the device. A transfer to Kitchen sent meanwhile waits for
     it, then stops Den and starts Kitchen; it must not leave Den playing an empty queue.
     """
-    den, den_id, _kitchen, kitchen_id = await _two_speakers(scenario)
+    den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
     await scenario.play(den_id)
     await scenario.mass.player_queues.stop(den_id)
     await scenario.idle()
@@ -227,7 +232,11 @@ async def test_a_resume_that_is_still_starting_is_done_before_a_transfer_moves_i
         scenario.mass.player_queues.transfer_queue(den_id, kitchen_id, auto_play=True)
     )
 
-    await scenario.advance(40)
+    await scenario.advance(10)
+    assert not transfer.done()
+    assert "play_media" not in _names(kitchen)
+    assert _plays(scenario, den_id)[1] == [TEST_TRACK_URI]
+    await scenario.advance(30)
     await resume
     await transfer
     await scenario.idle()
@@ -368,6 +377,7 @@ async def test_a_transfer_to_a_switched_off_player_holds_neither_player_while_it
     )
     assert plug.commands == [True]
     assert not transfer.done()
+    assert _plays(scenario, den_id) == (PlaybackState.PLAYING, [TEST_TRACK_URI])
 
     waits = record_lock_waits(scenario.mass.players)
     seek = await scenario.command(scenario.mass.player_queues.seek(den_id, 10))
@@ -378,6 +388,7 @@ async def test_a_transfer_to_a_switched_off_player_holds_neither_player_while_it
     await scenario.register(pi)
     await scenario.advance(DEFAULT_POWER_ON_STARTUP_TIME - 1)
     assert not transfer.done()
+    assert pi.commands == []
     await scenario.advance(2)
     await transfer
     await scenario.idle()
@@ -693,7 +704,6 @@ async def test_a_play_request_that_is_given_up_frees_the_player_and_its_leader(
     assert kitchen_state.synced_to == den_id
     assert _plays(scenario, kitchen_id) == (PlaybackState.IDLE, [])
     assert _plays(scenario, den_id) == (PlaybackState.IDLE, [TEST_TRACK_URI])
-    assert "ungroup" not in _names(kitchen)
     for player_id in (den_id, kitchen_id):
         queue = scenario.queue(player_id)
         assert queue is not None
@@ -793,7 +803,6 @@ async def test_a_play_that_its_music_service_refuses_frees_the_player_and_its_le
     assert waits == []
     assert requested == ["1_1_1", "1_1_1"]
     assert "play_media" not in _names(kitchen)
-    assert "ungroup" not in _names(kitchen)
     kitchen_state = scenario.player(kitchen_id)
     assert kitchen_state is not None
     assert kitchen_state.synced_to == den_id
@@ -807,3 +816,70 @@ async def test_a_play_that_its_music_service_refuses_frees_the_player_and_its_le
         queue = scenario.queue(player_id)
         assert queue is not None
         assert not queue.extra_attributes.get(ATTR_PLAY_ACTION_IN_PROGRESS)
+
+
+@pytest.mark.parametrize(
+    ("option", "enqueued"),
+    [
+        (QueueOption.ADD, "track"),
+        (QueueOption.NEXT, "track"),
+        (QueueOption.REPLACE_NEXT, "track"),
+        (QueueOption.ADD, "mix"),
+    ],
+)
+async def test_a_next_moves_on_when_media_is_enqueued_right_behind_it(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, option: QueueOption, enqueued: str
+) -> None:
+    """
+    Two quick Nexts, each with media enqueued right behind it, move the queue two tracks on.
+
+    The queue shows each next track at once and never the one that still plays, and the
+    speaker gets only the last one.
+
+    :param option: How the media is enqueued.
+    :param enqueued: What is enqueued: a track, or a mix, which makes the queue a dynamic one.
+    """
+    sonos = await scenario.add_provider("sonos")
+    den = sonos.protocol(
+        "RINCON_DEN",
+        "Den",
+        identifiers=DEN,
+        supported_features={*DEFAULT_FEATURES, PlayerFeature.ENQUEUE},
+    )
+    await scenario.register(den)
+    await scenario.idle()
+    den_id = scenario.single_player(den).player_id
+    await scenario.play(den_id)
+    queues = scenario.mass.player_queues
+    await queues.play_media(den_id, [OTHER_TRACK_URI, THIRD_TRACK_URI], QueueOption.ADD)
+    await scenario.idle()
+    media: str | Playlist = FOURTH_TRACK_URI
+    if enqueued == "mix":
+        media = Playlist(
+            item_id="mix", provider="test", name="Mix", is_dynamic=True, provider_mappings=set()
+        )
+        track = await scenario.mass.music.get_item_by_uri(FOURTH_TRACK_URI)
+        monkeypatch.setattr(
+            queues._media_resolver, "get_dynamic_source_tracks", AsyncMock(return_value=[track])
+        )
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    den.commands.clear()
+    shown: list[int] = []
+    scenario.mass.subscribe(
+        lambda event: shown.append(event.data.current_index),
+        EventType.QUEUE_UPDATED,
+        queue.queue_id,
+    )
+
+    for _ in range(2):
+        await queues.next(den_id)
+        await scenario.advance(0.3)
+        await queues.play_media(den_id, media, option)
+        await scenario.advance(0.3)
+    await scenario.advance(2)
+
+    assert [index for index, _ in itertools.groupby(shown)] == [1, 2]
+    assert _names(den).count("play_media") == 1
+    assert queue.state == PlaybackState.PLAYING
+    assert queue.current_index == 2

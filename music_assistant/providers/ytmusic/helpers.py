@@ -9,12 +9,16 @@ This also nicely separates the parsing logic from the Youtube Music provider log
 
 import asyncio
 import logging
+import threading
 from collections.abc import Callable
+from concurrent.futures import CancelledError, Future
+from contextvars import ContextVar
 from functools import cache
 from http.cookies import SimpleCookie
 from time import time
 from typing import Any, Literal
 
+import requests
 import ytmusicapi
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError, RateLimited
 from ytmusicapi import LikeStatus
@@ -24,19 +28,25 @@ from ytmusicapi.models.content.enums import PlaylistSortOrder
 from music_assistant.constants import MASS_LOGGER_NAME
 from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
 from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT
-from music_assistant.providers.ytmusic.constants import YTMRecommendationIcons
+from music_assistant.providers.ytmusic.constants import (
+    UPLOAD_ALBUM_ID_PREFIX,
+    UPLOAD_ARTIST_ID_PREFIX,
+    YTMRecommendationIcons,
+)
 
 # subset of ytmusicapi's accepted search filters that we use
 YTMSearchFilter = Literal["artists", "albums", "songs", "videos", "playlists", "podcasts"]
 
 
 async def get_artist(
-    prov_artist_id: str, headers: dict[str, str], language: str = "en"
+    prov_artist_id: str, headers: dict[str, str], language: str = "en", user: str | None = None
 ) -> dict[str, Any]:
-    """Async wrapper around the ytmusicapi get_artist function."""
+    """Async wrapper around the ytmusicapi get_artist function, also resolving upload artists."""
 
     def _get_artist() -> dict[str, Any]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language)
+        if prov_artist_id.startswith(UPLOAD_ARTIST_ID_PREFIX):
+            return _get_upload_artist(prov_artist_id, headers, language, user)
+        ytm = _client(auth=headers, language=language)
         try:
             artist = ytm.get_artist(channelId=prov_artist_id)
             # ChannelId can sometimes be different and original ID is not part of the response
@@ -44,8 +54,8 @@ async def get_artist(
         except KeyError as err:
             _raise_if_signed_out(err)
             try:
-                user = ytm.get_user(channelId=prov_artist_id)
-                artist = {"channelId": prov_artist_id, "name": user["name"]}
+                channel_user = ytm.get_user(channelId=prov_artist_id)
+                artist = {"channelId": prov_artist_id, "name": channel_user["name"]}
             except KeyError as err:
                 _raise_if_signed_out(err)
                 artist = {"channelId": prov_artist_id, "name": "Unknown"}
@@ -72,7 +82,7 @@ async def get_artist_albums(
     """
 
     def _get_artist_albums() -> list[dict[str, Any]]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         return ytm.get_artist_albums(channelId=channel_id, params=params, limit=ARTIST_ALBUMS_LIMIT)
 
     return await _run_ytmusic(_get_artist_albums)
@@ -84,14 +94,14 @@ async def get_album(
     """Async wrapper around the ytmusicapi get_album function."""
 
     def _get_album() -> dict[str, Any]:
-        if prov_album_id.startswith("FEmusic_library_privately_owned_release"):
-            ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        if prov_album_id.startswith(UPLOAD_ALBUM_ID_PREFIX):
+            ytm = _client(auth=headers, language=language, user=user)
             album = ytm.get_library_upload_album(browseId=prov_album_id)
 
             # sigma67/ytmusicapi#1022 - uploaded album audioPlaylistId currently not resolvable
             album.pop("audioPlaylistId", None)
         else:
-            ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+            ytm = _client(auth=headers, language=language, user=user)
             album = ytm.get_album(browseId=prov_album_id)
 
         playlist_id = album.get("audioPlaylistId")
@@ -128,7 +138,7 @@ async def get_playlist(
     """Async wrapper around the ytmusicapi get_playlist function."""
 
     def _get_playlist() -> dict[str, Any]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         playlist = ytm.get_playlist(playlistId=prov_playlist_id, limit=limit)
         playlist["checksum"] = get_playlist_checksum(playlist)
         # Fix missing playlist id in some edge cases
@@ -139,12 +149,12 @@ async def get_playlist(
 
 
 async def get_track(
-    prov_track_id: str, headers: dict[str, str], language: str = "en"
+    prov_track_id: str, headers: dict[str, str], language: str = "en", user: str | None = None
 ) -> dict[str, Any] | None:
     """Async wrapper around the ytmusicapi get_playlist function."""
 
     def _get_song() -> dict[str, Any] | None:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language)
+        ytm = _client(auth=headers, language=language, user=user)
         track_obj = ytm.get_song(videoId=prov_track_id)
         track: dict[str, Any] = {}
         if "videoDetails" not in track_obj:
@@ -176,7 +186,7 @@ async def get_podcast(
     """Async wrapper around the get_podcast function."""
 
     def _get_podcast() -> dict[str, Any]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language)
+        ytm = _client(auth=headers, language=language)
         try:
             podcast_obj = ytm.get_podcast(playlistId=prov_podcast_id)
         except YTMusicServerError as err:
@@ -195,7 +205,7 @@ async def get_podcast_episode(
     """Async wrapper around the podcast episode function."""
 
     def _get_podcast_episode() -> dict[str, Any]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         episode = ytm.get_episode(videoId=prov_episode_id)
         if "videoId" not in episode:
             episode["videoId"] = prov_episode_id
@@ -210,7 +220,7 @@ async def get_playback_tracking(
     """Async wrapper around the ytmusicapi get_song function, returning its playback tracking."""
 
     def _get_playback_tracking() -> dict[str, Any] | None:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         tracking: dict[str, Any] | None = ytm.get_song(videoId=video_id).get("playbackTracking")
         return tracking
 
@@ -223,7 +233,7 @@ async def get_episode_start_seconds(
     """Return the second YouTube resumes the given episode from, 0 if it has no resume point."""
 
     def _get_episode_start_seconds() -> int:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         # get_song drops this part of the player response, so the request is made directly
         response = ytm._send_request(
             "player",
@@ -243,11 +253,12 @@ async def get_episode_start_seconds(
 async def get_library_artists(
     headers: dict[str, str], language: str = "en", user: str | None = None
 ) -> list[dict[str, Any]]:
-    """Async wrapper around the ytmusicapi get_library_artists function."""
+    """Return the user's subscribed artists and the artists of their uploads."""
 
     def _get_library_artists() -> list[dict[str, Any]]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         artists = ytm.get_library_subscriptions(limit=9999)
+        artists += ytm.get_library_upload_artists(limit=None)
         # Sync properties with uniformal artist object
         for artist in artists:
             artist["id"] = artist["browseId"]
@@ -262,11 +273,12 @@ async def get_library_artists(
 async def get_library_albums(
     headers: dict[str, str], language: str = "en", user: str | None = None
 ) -> list[dict[str, Any]]:
-    """Async wrapper around the ytmusicapi get_library_albums function."""
+    """Return the user's library albums and their upload albums."""
 
     def _get_library_albums() -> list[dict[str, Any]]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
-        return ytm.get_library_albums(limit=9999)
+        ytm = _client(auth=headers, language=language, user=user)
+        albums = ytm.get_library_albums(limit=9999)
+        return albums + ytm.get_library_upload_albums(limit=None)
 
     return await _run_ytmusic(_get_library_albums)
 
@@ -277,7 +289,7 @@ async def get_library_playlists(
     """Async wrapper around the ytmusicapi get_library_playlists function."""
 
     def _get_library_playlists() -> list[dict[str, Any]]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         playlists = ytm.get_library_playlists(limit=9999)
         # Sync properties with uniformal playlist object
         for playlist in playlists:
@@ -292,11 +304,12 @@ async def get_library_playlists(
 async def get_library_tracks(
     headers: dict[str, str], language: str = "en", user: str | None = None
 ) -> list[dict[str, Any]]:
-    """Async wrapper around the ytmusicapi get_library_tracks function."""
+    """Return the user's library songs and their uploaded songs."""
 
     def _get_library_tracks() -> list[dict[str, Any]]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
-        return ytm.get_library_songs(limit=9999)
+        ytm = _client(auth=headers, language=language, user=user)
+        tracks = ytm.get_library_songs(limit=9999)
+        return tracks + ytm.get_library_upload_songs(limit=None)
 
     return await _run_ytmusic(_get_library_tracks)
 
@@ -307,7 +320,7 @@ async def get_library_podcasts(
     """Async wrapper around the ytmusic api get_library_podcasts function."""
 
     def _get_library_podcasts() -> list[dict[str, Any]]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         return ytm.get_library_podcasts(limit=9999)
 
     return await _run_ytmusic(_get_library_podcasts)
@@ -319,7 +332,7 @@ async def library_add_remove_artist(
     """Add or remove an artist to the user's library."""
 
     def _library_add_remove_artist() -> bool:
-        ytm = ytmusicapi.YTMusic(auth=headers, user=user)
+        ytm = _client(auth=headers, user=user)
         if add:
             return "actions" in ytm.subscribe_artists(channelIds=[prov_artist_id])
         return "actions" in ytm.unsubscribe_artists(channelIds=[prov_artist_id])
@@ -334,7 +347,7 @@ async def library_add_remove_album(
     album = await get_album(headers=headers, prov_album_id=prov_item_id, user=user)
 
     def _library_add_remove_album() -> dict[str, Any]:
-        ytm = ytmusicapi.YTMusic(auth=headers, user=user)
+        ytm = _client(auth=headers, user=user)
         playlist_id = album["audioPlaylistId"]
         if add:
             return ytm.rate_playlist(playlist_id, LikeStatus.LIKE)
@@ -349,7 +362,7 @@ async def library_add_remove_playlist(
     """Add or remove an album or playlist to the user's library."""
 
     def _library_add_remove_playlist() -> bool:
-        ytm = ytmusicapi.YTMusic(auth=headers, user=user)
+        ytm = _client(auth=headers, user=user)
         if add:
             return "actions" in ytm.rate_playlist(prov_item_id, LikeStatus.LIKE)
         return "actions" in ytm.rate_playlist(prov_item_id, LikeStatus.INDIFFERENT)
@@ -367,7 +380,7 @@ async def add_remove_playlist_tracks(
     """Async wrapper around adding/removing tracks to a playlist."""
 
     def _add_playlist_tracks() -> str | dict[str, Any]:
-        ytm = ytmusicapi.YTMusic(auth=headers, user=user)
+        ytm = _client(auth=headers, user=user)
         if add:
             # duplicates=True: YT Music silently drops repeated video IDs otherwise,
             # which would desync migrated/added playlists from their source order
@@ -396,7 +409,7 @@ async def move_playlist_entries(
     """
 
     def _move_playlist_entries() -> None:
-        ytm = ytmusicapi.YTMusic(auth=headers, user=user)
+        ytm = _client(auth=headers, user=user)
         # YouTube drops moves on a playlist sorted by date, and only honours the manual
         # order when it is set in a call of its own
         ytm.edit_playlist(prov_playlist_id, sortOrder=PlaylistSortOrder.MANUAL)
@@ -421,7 +434,7 @@ async def rate_track(
     """Async wrapper around the ytmusicapi rate_song function."""
 
     def _rate_track() -> None:
-        ytm = ytmusicapi.YTMusic(auth=headers, user=user)
+        ytm = _client(auth=headers, user=user)
         ytm.rate_song(videoId=prov_track_id, rating=rating)
 
     await _run_ytmusic(_rate_track)
@@ -433,7 +446,7 @@ async def get_song_radio_tracks(
     """Async wrapper around the ytmusicapi radio function."""
 
     def _get_song_radio_tracks() -> dict[str, Any]:
-        ytm = ytmusicapi.YTMusic(auth=headers, user=user)
+        ytm = _client(auth=headers, user=user)
         playlist_id = f"RDAMVM{prov_item_id}"
         result = ytm.get_watch_playlist(
             videoId=prov_item_id, playlistId=playlist_id, limit=limit, radio=True
@@ -456,16 +469,29 @@ async def search(
     query: str,
     ytm_filter: YTMSearchFilter | None = None,
     limit: int = 20,
+    headers: dict[str, str] | None = None,
+    user: str | None = None,
+    scope: Literal["uploads"] | None = None,
 ) -> list[dict[str, Any]]:
-    """Async wrapper around the ytmusicapi search function."""
+    """
+    Async wrapper around the ytmusicapi search function.
+
+    :param query: Search query.
+    :param ytm_filter: Restrict the search to one result type.
+    :param limit: Maximum number of results.
+    :param headers: Account headers to search with, None to search signed out.
+    :param user: Brand account id to search as.
+    :param scope: "uploads" to search the account's own uploads, needs headers and no filter.
+    """
 
     def _search() -> list[dict[str, Any]]:
         # Always search in English: ytmusicapi (1.12.3) matches the result shelf title,
         # which YouTube returns translated, against the English filter name, so a filtered
         # search silently returns nothing in most other languages. Revisit once ytmusicapi
         # compares against the translated title.
-        # Unauthenticated on purpose: an account search lands in the user's YouTube search history.
-        results = _search_client().search(query=query, filter=ytm_filter, limit=limit)
+        # Unauthenticated by default: an account search lands in the user's YouTube search history.
+        ytm = _client(auth=headers, language="en", user=user) if headers else _search_client()
+        results = ytm.search(query=query, filter=ytm_filter, scope=scope, limit=limit)
         # Sync result properties with uniformal objects
         for result in results:
             if result["resultType"] == "artist":
@@ -474,10 +500,9 @@ async def search(
                     result["name"] = result["artists"][0]["name"]
                     del result["artists"]
                 else:
-                    result["id"] = result["browseId"]
-                    result["name"] = result["artist"]
-                    del result["browseId"]
-                    del result["artist"]
+                    result["id"] = result.pop("browseId")
+                    # an upload artist carries its name as the title
+                    result["name"] = result.pop("artist", None) or result["title"]
             elif result["resultType"] == "playlist":
                 if "playlistId" in result:
                     result["id"] = result["playlistId"]
@@ -494,7 +519,7 @@ async def get_visitor_id() -> str:
     """Fetch a visitor id to send as the X-Goog-Visitor-Id header, empty if YouTube has none."""
 
     def _get_visitor_id() -> str:
-        return str(ytmusicapi.YTMusic().base_headers.get("X-Goog-Visitor-Id") or "")
+        return str(_client().base_headers.get("X-Goog-Visitor-Id") or "")
 
     return await _run_ytmusic(_get_visitor_id)
 
@@ -539,7 +564,7 @@ async def get_home(
     """Get the recommendations from the home page."""
 
     def _get_home() -> list[dict[str, Any]]:
-        ytm = ytmusicapi.YTMusic(auth=headers, language=language, user=user)
+        ytm = _client(auth=headers, language=language, user=user)
         return ytm.get_home(limit=limit)
 
     return await _run_ytmusic(_get_home)
@@ -572,7 +597,10 @@ class _YTMusicGate:
 
     @throttle_with_retries
     async def run_ytmusicapi(self, func: Callable[[], Any]) -> Any:
-        """Run a blocking ytmusicapi call in a thread."""
+        """Run a blocking ytmusicapi call in a thread, each of its requests taking a slot."""
+        pacer = _RequestPacer(self, asyncio.get_running_loop())
+        # the worker thread runs in a copy of this context, so its requests find the pacer
+        token = _REQUEST_PACER.set(pacer)
         try:
             return await asyncio.to_thread(func)
         except YTMusicServerError as err:
@@ -583,7 +611,73 @@ class _YTMusicGate:
         except (KeyError, IndexError) as err:
             _raise_if_signed_out(err)
             raise
+        finally:
+            pacer.end()
+            _REQUEST_PACER.reset(token)
 
+    async def take_slot(self) -> None:
+        """Wait until the throttler grants a request a slot."""
+        async with self.throttler.acquire():
+            pass
+
+
+class _RequestPacer:
+    """Holds each request of one ytmusicapi call until the gate grants it a slot."""
+
+    def __init__(self, gate: _YTMusicGate, loop: asyncio.AbstractEventLoop) -> None:
+        """
+        Initialize the pacer of a call.
+
+        :param gate: The gate that runs the call.
+        :param loop: The event loop the gate's throttler runs on.
+        """
+        self._gate = gate
+        self._loop = loop
+        self._lock = threading.Lock()
+        # the gate took a slot for the call itself, which covers its first request
+        self._has_slot = True
+        self._ended = False
+        self._pending_slot: Future[None] | None = None
+
+    def wait_for_slot(self) -> None:
+        """
+        Block the calling worker thread until its next request may be sent.
+
+        :raises CancelledError: When the call has ended, which stops the rest of its requests.
+        """
+        with self._lock:
+            if self._ended:
+                raise CancelledError
+            if self._has_slot:
+                self._has_slot = False
+                return
+            slot = asyncio.run_coroutine_threadsafe(self._gate.take_slot(), self._loop)
+            self._pending_slot = slot
+        slot.result()
+
+    def end(self) -> None:
+        """End the call: a request still waiting for a slot and every later request fail."""
+        with self._lock:
+            self._ended = True
+            if self._pending_slot is not None:
+                self._pending_slot.cancel()
+
+
+class _PacedSession(requests.Session):
+    """Session of a ytmusicapi client, sends a request once the pacer of its call allows it."""
+
+    def request(  # type: ignore[override]
+        self, method: str, url: str, *args: Any, **kwargs: Any
+    ) -> requests.Response:
+        """Send a request once the pacer of the running ytmusicapi call allows it."""
+        _REQUEST_PACER.get().wait_for_slot()
+        # the timeout ytmusicapi gives the sessions it creates itself
+        kwargs.setdefault("timeout", 30)
+        return super().request(method, url, *args, **kwargs)
+
+
+# the pacer of the ytmusicapi call running in the current context
+_REQUEST_PACER: ContextVar[_RequestPacer] = ContextVar("_REQUEST_PACER")
 
 _GATE = _YTMusicGate()
 
@@ -594,10 +688,27 @@ async def _run_ytmusic[T](func: Callable[[], T]) -> T:
     return result
 
 
+def _client(
+    auth: dict[str, str] | None = None, language: str = "en", user: str | None = None
+) -> ytmusicapi.YTMusic:
+    """
+    Return a ytmusicapi client whose requests take a slot of the gate's throttler.
+
+    Only use it within a call run by _run_ytmusic.
+
+    :param auth: Account headers, None for a signed-out client.
+    :param language: Response language.
+    :param user: Optional YTMusic brand-account user id.
+    """
+    return ytmusicapi.YTMusic(
+        auth=auth, language=language, user=user, requests_session=_PacedSession()
+    )
+
+
 @cache
 def _search_client() -> ytmusicapi.YTMusic:
     """Return the anonymous client shared by all searches, so it fetches a visitor id only once."""
-    return ytmusicapi.YTMusic(language="en")
+    return _client(language="en")
 
 
 def _raise_if_signed_out(err: Exception) -> None:
@@ -617,3 +728,22 @@ def _raise_if_rejected_id(err: YTMusicServerError, message: str) -> None:
     # ytmusicapi only exposes the HTTP status through the error message
     if str(err).startswith(("Server returned HTTP 400", "Server returned HTTP 404")):
         raise MediaNotFoundError(message) from err
+
+
+def _get_upload_artist(
+    prov_artist_id: str, headers: dict[str, str], language: str, user: str | None
+) -> dict[str, Any]:
+    """Return an upload artist by its upload browse id."""
+    ytm = _client(auth=headers, language=language, user=user)
+    # the first page of songs is enough to find the credit
+    songs = ytm.get_library_upload_artist(browseId=prov_artist_id, limit=1)
+    name = next(
+        (
+            artist["name"]
+            for song in songs
+            for artist in song.get("artists") or []
+            if artist.get("id") == prov_artist_id
+        ),
+        "Unknown",
+    )
+    return {"channelId": prov_artist_id, "name": name}

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import struct
-import time
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,12 +14,11 @@ from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, 
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.streams.audio import (
-    MIN_CROSSFADE_DURATION,
-    StreamsAudio,
-)
+from music_assistant.constants import MIN_CROSSFADE_DURATION
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 
 
 def _audio(pcm_format: AudioFormat, seconds: float) -> bytes:
@@ -137,6 +135,7 @@ def test_a_tail_below_the_minimum_disables_the_crossfade() -> None:
     assert duration == 0
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_unprepared_next_track_flushes_outgoing_tail_without_opening_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -216,10 +215,12 @@ async def test_unprepared_next_track_flushes_outgoing_tail_without_opening_sourc
         standard_crossfade_duration=8,
     )
 
-    started = time.monotonic()
+    # measured on the loop's clock, which only the waits of the code move
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     output = b"".join([chunk async for chunk in stream])
 
-    assert time.monotonic() - started < 0.5
+    assert loop.time() - started < 0.5
     assert len(output) == pcm_format.pcm_sample_size * 16
     assert next_item.available
     build.assert_not_awaited()
@@ -288,12 +289,7 @@ async def test_crossfade_reads_its_window_past_the_resident_buffer(
     audio.crossfade_allowed = MagicMock(return_value=True)  # type: ignore[method-assign]
     crossfade_duration = 8
     smart_fade = SimpleNamespace(
-        timing_info=SimpleNamespace(
-            pre_crossfade_duration=0,
-            post_crossfade_duration=0,
-            crossfade_duration=crossfade_duration,
-            fadein_trimmed_duration=0,
-        )
+        timing_info=CrossfadeTimingInfo(crossfade_duration=crossfade_duration)
     )
     monkeypatch.setattr(
         audio.smart_fades_mixer,

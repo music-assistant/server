@@ -3,7 +3,7 @@ Media resolution for the Player Queues controller.
 
 Resolves source media items (artist, album, genre, playlist, audiobook, podcast, browse folder)
 into the concrete tracks / playable items that enqueueing them produces, honoring the user's
-per-type selection preferences. Pure media->tracks logic dispatched out of the controller; it reads
+per-type selection preferences, and picks what follows a podcast episode or an audiobook. It reads
 config and the music controller via its owning controller, and holds no per-queue state.
 """
 
@@ -62,6 +62,7 @@ from music_assistant.controllers.streams.stream_sources import (
     ContainerListing,
     SourceCandidate,
     StreamSourcePolicy,
+    listed_as_unplayable,
     rank_stream_sources,
     read_stream_source_policy,
     select_container_source,
@@ -71,7 +72,11 @@ from music_assistant.helpers.collections import (
     get_collection_item_id,
     get_collection_item_media_type_from_item_id,
 )
-from music_assistant.helpers.provider_access import playback_instance_for, playback_sources_for
+from music_assistant.helpers.provider_access import (
+    PlaybackSources,
+    playback_instance_for,
+    playback_sources_for,
+)
 from music_assistant.helpers.util import is_disc_dir
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
@@ -99,22 +104,8 @@ class ResolvedItem:
 
     item: MediaItemType
     origin: QueueItemOrigin | None = None
-
-
-def _start_item_matches(start_item: str, item: Any) -> bool:
-    """
-    Return whether `item` satisfies a `start_item` directive.
-
-    :param start_item: Exact `item_id` / `uri`, or a case-insensitive
-        substring of the item's name.
-    :param item: Candidate media item.
-    """
-    if start_item in (getattr(item, "item_id", None), getattr(item, "uri", None)):
-        return True
-    if len(start_item) < _START_ITEM_SUBSTRING_MIN_LEN:
-        return False
-    name = getattr(item, "name", None)
-    return bool(name and start_item.lower() in name.lower())
+    # a track its own service can not play, which is looked up when it is about to play
+    look_up_when_played: bool = False
 
 
 class ArtistTracks(NamedTuple):
@@ -186,13 +177,15 @@ class MediaResolver:
         Return the tracks to play for the given artist, and whether they are its albums.
 
         An artist in the library follows the user preference, any other artist plays its top
-        tracks. With an album order, these are the artist's library albums one after the other,
-        each as it plays on its own. An artist without library albums gets the selected tracks
-        shuffled.
+        tracks. With an album order, these are the tracks of the artist's library albums, one
+        album after the other, each track played from its best copy rather than from the one
+        source an album played on its own picks. An artist without library albums gets the
+        selected tracks shuffled.
 
         :param artist: The artist to play.
         """
         library_artist = await self._resolve_library_artist(artist)
+        # usage policy: top tracks for an artist outside the library, never a catalogue walk
         if library_artist is None or not any(
             mapping.in_library for mapping in library_artist.provider_mappings
         ):
@@ -260,7 +253,7 @@ class MediaResolver:
 
         Limits results to avoid loading thousands of tracks for broad genres.
         Directly mapped tracks are fetched with random ordering, then supplemented
-        with tracks from a limited set of mapped albums and artists.
+        with tracks from a limited set of mapped albums and artists. Each track is listed once.
         """
         result: list[Track] = []
         start_item_found = False
@@ -329,7 +322,8 @@ class MediaResolver:
         if provider_error is not None and not result:
             # nothing could be played at all, so surface the reason instead of an empty list
             raise provider_error
-        return result
+        # a mapped track can also sit on a mapped album or be sampled for a mapped artist
+        return list(dict.fromkeys(result))
 
     async def get_dynamic_source_tracks(self, item: MediaItemType) -> list[Track]:
         """
@@ -351,6 +345,8 @@ class MediaResolver:
         sort_field: SortField | None = None,
         sort_direction: SortDirection | None = None,
         keep_preceding_items: bool = False,
+        keep_unplayable_tracks: bool = False,
+        userid: str | None = None,
     ) -> list[PlaylistPlayableItem]:
         """
         Return tracks for given playlist, based on user preference.
@@ -363,9 +359,25 @@ class MediaResolver:
         :param sort_direction: Sort direction, the field's default when omitted.
         :param keep_preceding_items: Move the tracks before start_item behind the rest instead
             of dropping them, so the full playlist is returned with start_item first.
+        :param keep_unplayable_tracks: Also return the tracks the service that lists them can not
+            play, when another streaming service may still have them or a library copy plays them.
+        :param userid: The user the playback is for, whose music sources may play such tracks.
         :raises InvalidDataError: When the sort field is not offered for playlist tracks.
         """
         result: list[PlaylistPlayableItem] = []
+        sources: PlaybackSources | None = None
+        if keep_unplayable_tracks:
+            # not the queue's user: the queue takes on the playback user once the play is resolved
+            user = await self.mass.webserver.auth.get_user(userid) if userid else None
+            sources = playback_sources_for(self.mass, user)
+
+        async def _keep(playlist_track: PlaylistPlayableItem) -> bool:
+            return playlist_track.available or (
+                sources is not None
+                and isinstance(playlist_track, Track)
+                and await self._can_play_elsewhere(playlist_track, sources)
+            )
+
         self.logger.info(
             "Fetching tracks to play for playlist %s",
             playlist.name,
@@ -388,7 +400,7 @@ class MediaResolver:
                 force_refresh=force_refresh,
                 allow_dynamic_tracks=playlist.is_dynamic,
             ):
-                if not playlist_track.available:
+                if not await _keep(playlist_track):
                     continue
                 if start_item is not None and _start_item_matches(start_item, playlist_track):
                     start_item_found = True
@@ -404,7 +416,7 @@ class MediaResolver:
                 force_refresh=force_refresh,
                 allow_dynamic_tracks=playlist.is_dynamic,
             ):
-                if not playlist_track.available:
+                if not await _keep(playlist_track):
                     continue
                 result.append(playlist_track)
         else:
@@ -420,7 +432,7 @@ class MediaResolver:
                     sort_direction=sort_direction,
                     limit=None,
                 )
-                if playlist_track.available
+                if await _keep(playlist_track)
             ]
         if start_item is not None:
             for idx, track in enumerate(result):
@@ -800,21 +812,33 @@ class MediaResolver:
             for album_track in await self.mass.music.albums.tracks(
                 item_id=album.item_id,
                 provider_instance_id_or_domain=album.provider,
-                in_library_only=self._album_library_tracks_only(),
+                in_library_only=await self._album_library_tracks_only(album),
                 limit=None,
             )
             if album_track.available
         ]
 
-    def _album_library_tracks_only(self) -> bool:
-        """Return whether an album plays only its tracks that are in the library."""
-        return (
+    async def _album_library_tracks_only(self, album: Album) -> bool:
+        """Return whether the given album plays only its tracks that are in the library."""
+        if (
             self.mass.config.get_raw_core_config_value(
                 self.queues.domain,
                 CONF_DEFAULT_ENQUEUE_SELECT_ALBUM,
                 ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE,
             )
-            == "library_tracks"
+            != "library_tracks"
+        ):
+            return False
+        # an album stored without being added to the library plays all of its tracks
+        library_album = (
+            album
+            if album.provider == "library"
+            else await self.mass.music.albums.get_library_item_by_prov_id(
+                album.item_id, album.provider
+            )
+        )
+        return library_album is not None and any(
+            mapping.in_library for mapping in library_album.provider_mappings
         )
 
     async def _shuffled_artist_tracks(self, artist: Artist, artist_items_conf: str) -> list[Track]:
@@ -854,8 +878,8 @@ class MediaResolver:
         """
         Return the tracks of the given albums, one album after the other.
 
-        Each album plays as it does on its own. An album whose tracks can't be fetched is left
-        out.
+        Each track plays from its best copy, rather than from the one source an album played on
+        its own picks. An album whose tracks can't be fetched is left out.
 
         :param albums: The albums to play, in order.
         """
@@ -907,16 +931,18 @@ class MediaResolver:
         """
         Return the tracks of the artist's library albums.
 
-        Each album plays as it does on its own; empty if the artist is not saved.
+        Each track plays from its best copy, as in `_album_tracks_in_turn`; empty if the artist
+        is not saved.
 
         :param artist: The artist to resolve the library album tracks for.
         """
         if (library_artist := await self._resolve_library_artist(artist)) is None:
             return []
+        # usage policy: library albums only, so a play request never walks the service's catalogue
         albums = await self.mass.music.artists.albums(library_artist.item_id, "library", limit=None)
         return await self._album_tracks_in_turn(albums)
 
-    async def _resolve_media_items(  # noqa: PLR0915
+    async def _resolve_media_items(  # noqa: PLR0913, PLR0915
         self,
         media_item: MediaItemType | ItemMapping | BrowseFolder,
         start_item: str | None = None,
@@ -928,6 +954,7 @@ class MediaResolver:
         artist_tracks: list[Track] | None = None,
         played_copy: tuple[str, str] | None = None,
         start_position: float | None = None,
+        find_album_copy: bool = True,
     ) -> list[ResolvedItem]:
         """
         Resolve/unwrap media items to enqueue, each with the origin it was played from.
@@ -956,6 +983,8 @@ class MediaResolver:
             names.
         :param start_position: Position in seconds to start an audiobook or episode at, or the
             episode a podcast resolves to, instead of its resume position.
+        :param find_album_copy: Play an album its own sources can not play from another
+            streaming service, see _resolve_album.
         """
         # resolve Itemmapping to full media item
         if isinstance(media_item, ItemMapping):
@@ -970,9 +999,14 @@ class MediaResolver:
                 sort_field=sort_field,
                 sort_direction=sort_direction,
                 keep_preceding_items=keep_preceding_items,
+                keep_unplayable_tracks=True,
+                userid=userid,
             )
             self._mark_container_played(media_item, playlist_tracks, userid, queue_id)
-            return self._played_from(media_item, playlist_tracks)
+            return [
+                replace(resolved, look_up_when_played=not resolved.item.available)
+                for resolved in self._played_from(media_item, playlist_tracks)
+            ]
         if media_item.media_type == MediaType.ARTIST:
             media_item = cast("Artist", media_item)
             artist_items: list[Audiobook] | list[Track]
@@ -996,6 +1030,7 @@ class MediaResolver:
                 sort_field,
                 sort_direction,
                 keep_preceding_items,
+                find_copy=find_album_copy,
             )
         if media_item.media_type == MediaType.GENRE:
             media_item = cast("Genre", media_item)
@@ -1094,7 +1129,11 @@ class MediaResolver:
             try:
                 # recursively resolve every child, so a folder of podcast episodes or
                 # radio stations plays just like a folder of tracks
-                resolved = await self._resolve_media_items(item, userid=userid, queue_id=queue_id)
+                # an album in the folder is not searched for on other services, which would
+                # cost a search per album
+                resolved = await self._resolve_media_items(
+                    item, userid=userid, queue_id=queue_id, find_album_copy=False
+                )
             except MediaNotFoundError:
                 # best-effort: skip child items/subfolders that are empty or unreachable
                 # so a single bad entry does not abort playback of the whole folder
@@ -1104,6 +1143,9 @@ class MediaResolver:
                 # queued as a plain item it cannot be streamed, so leave it out here. This is
                 # checked after resolving, as an ItemMapping child only reveals it once resolved.
                 if isinstance(entry.item, Radio) and entry.item.is_dynamic:
+                    continue
+                # a live source plays when it is selected on a player, never from a queue
+                if entry.item.media_type == MediaType.AUDIO_SOURCE:
                     continue
                 origin = entry.origin
                 if origin is None or origin.container is None:
@@ -1115,7 +1157,7 @@ class MediaResolver:
                     origin = replace(origin, container=container)
                 # any other container in the folder, such as a plain subfolder or a playlist,
                 # stays the origin of its entries
-                items.append(ResolvedItem(entry.item, origin))
+                items.append(replace(entry, origin=origin))
         return items
 
     async def _resolve_album(
@@ -1127,6 +1169,7 @@ class MediaResolver:
         sort_field: SortField | None,
         sort_direction: SortDirection | None,
         keep_preceding_items: bool,
+        find_copy: bool = True,
     ) -> list[ResolvedItem]:
         """
         Resolve an album to its tracks, each pinned to its copy on the one source it plays from.
@@ -1146,19 +1189,55 @@ class MediaResolver:
         :param sort_direction: Sort direction, the field's default when omitted.
         :param keep_preceding_items: Move the tracks before start_item behind the rest instead
             of dropping them, so the full album is returned with start_item first.
+        :param find_copy: Link an album its own sources give as unplayable to the same album on
+            another streaming service, and play it from there.
+        :raises MediaNotFoundError: When the album plays only its library tracks and none of its
+            tracks are in the library.
         """
         self.logger.info(
             "Fetching tracks to play for album %s",
             album.name,
         )
+        library_tracks_only = await self._album_library_tracks_only(album)
         listing = await self.mass.music.albums.playback_listing(
             album.item_id,
             album.provider,
-            in_library_only=self._album_library_tracks_only(),
+            in_library_only=library_tracks_only,
             sort_field=sort_field,
             sort_direction=sort_direction,
         )
+        if library_tracks_only and not listing.tracks:
+            raise MediaNotFoundError(
+                f"None of the tracks of album {album.name} are in the library",
+                translation_key="no_library_tracks_in_album",
+                translation_owner=self.queues.translation_owner,
+            )
         tracks = [track for track in listing.tracks if track.available]
+        if (
+            find_copy
+            and not tracks
+            # only the full listing assembles the sources a linked copy is played from
+            and not library_tracks_only
+            and self._given_as_unplayable(album, listing)
+        ):
+            user = await self.mass.webserver.auth.get_user(userid) if userid else None
+            allowed, preferred, _ = playback_sources_for(self.mass, user)
+            if await self.mass.music.albums.link_playable_copy(album, allowed, preferred):
+                self.logger.info(
+                    "No source of album %s can play it, playing it from another service",
+                    album.name,
+                )
+                # the start track is an entry of the source that can not play it
+                return await self._resolve_album(
+                    album,
+                    None,
+                    userid,
+                    queue_id,
+                    sort_field,
+                    sort_direction,
+                    keep_preceding_items,
+                    find_copy=False,
+                )
         source, served = await self._album_source(listing, tracks, userid, queue_id)
         if source is not None:
             self.logger.debug("Playing album %s from %s", album.name, source)
@@ -1216,7 +1295,7 @@ class MediaResolver:
         """
         # not the queue's user: the queue takes on the playback user once the play is resolved
         user = await self.mass.webserver.auth.get_user(userid) if userid else None
-        allowed, preferred = playback_sources_for(self.mass, user)
+        allowed, preferred, _ = playback_sources_for(self.mass, user)
         providers: dict[str, MusicProvider] = {}
         served_by: dict[str, dict[str, tuple[Track, ProviderMapping]]] = {}
         # an account's own listing counts first, then the listings it plays in place of
@@ -1290,6 +1369,38 @@ class MediaResolver:
             self.mass.music.mark_item_played(
                 container, userid=userid, queue_id=queue_id, user_initiated=True
             )
+        )
+
+    async def _can_play_elsewhere(self, track: Track, sources: PlaybackSources) -> bool:
+        """
+        Return whether a track its own service can not play may play from another source.
+
+        That is a streaming service a search at stream time would still look for it on, or a
+        copy in the library the playback user can play.
+
+        :param track: The track its own service lists.
+        :param sources: The music sources the playback user may use.
+        """
+        # not a track whose sources are merely unreachable
+        if not listed_as_unplayable(track.provider_mappings):
+            return False
+        audio = self.mass.streams.audio
+        tracks = self.mass.music.tracks
+        # the queue loads the track's database row when it has one, so that row is what
+        # plays, and what the search at stream time looks for and remembers a miss under
+        if row := await tracks.get_library_item_by_prov_id(track.item_id, track.provider):
+            if audio.get_stream_candidates(row.provider_mappings, sources.usable):
+                return True
+            return listed_as_unplayable(
+                row.provider_mappings
+            ) and await audio.has_searchable_match_providers(
+                row, sources.allowed, sources.preferred
+            )
+        if await audio.has_searchable_match_providers(track, sources.allowed, sources.preferred):
+            return True
+        library_match = await tracks.get_library_match(track)
+        return library_match is not None and bool(
+            audio.get_stream_candidates(library_match.provider_mappings, sources.usable)
         )
 
     def _played_from(
@@ -1394,6 +1505,19 @@ class MediaResolver:
         if item.provider == "library":
             return None
         return (item.provider, item.item_id)
+
+    @staticmethod
+    def _given_as_unplayable(album: Album, listing: AlbumListing) -> bool:
+        """
+        Return whether an album's own sources give it, or every track it lists, as unplayable.
+
+        :param album: The album played.
+        :param listing: The album's playback listing.
+        """
+        return listed_as_unplayable(album.provider_mappings) or (
+            bool(listing.tracks)
+            and all(listed_as_unplayable(track.provider_mappings) for track in listing.tracks)
+        )
 
     @staticmethod
     def _pinned_origin(copy: tuple[str, str] | None) -> QueueItemOrigin | None:
@@ -1504,3 +1628,19 @@ class MediaResolver:
             if ranked:
                 best[uri] = served_by[ranked[0].provider.instance_id][uri]
         return best
+
+
+def _start_item_matches(start_item: str, item: Any) -> bool:
+    """
+    Return whether `item` satisfies a `start_item` directive.
+
+    :param start_item: Exact `item_id` / `uri`, or a case-insensitive
+        substring of the item's name.
+    :param item: Candidate media item.
+    """
+    if start_item in (getattr(item, "item_id", None), getattr(item, "uri", None)):
+        return True
+    if len(start_item) < _START_ITEM_SUBSTRING_MIN_LEN:
+        return False
+    name = getattr(item, "name", None)
+    return bool(name and start_item.lower() in name.lower())

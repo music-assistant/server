@@ -194,9 +194,8 @@ def _harness(
     ctrl = AlbumsController.__new__(AlbumsController)
     ctrl.logger = logging.getLogger("test.albums.release_group")
     ctrl.mass = Mock()
-    ctrl.mass.get_provider = Mock(
-        side_effect=lambda domain, **_kwargs: musicbrainz if domain == "musicbrainz" else None
-    )
+    ctrl.mass.metadata.musicbrainz = musicbrainz
+    ctrl.mass.get_provider = Mock(return_value=None)
     ctrl.mass.music.get_provider_instances = Mock(
         side_effect=lambda domain, **_kwargs: [
             _instance(instance_id) for instance_id in (loaded or {}).get(domain, [])
@@ -253,6 +252,7 @@ def _music_controller(album: Album | None = None) -> tuple[MusicController, Asyn
     controller = MusicController.__new__(MusicController)
     controller.mass = MagicMock()
     controller.mass.get_provider.return_value = None
+    controller.mass.metadata.musicbrainz = None
     controller.albums = AlbumsController.__new__(AlbumsController)
     resolve = AsyncMock(return_value=album)
     controller.albums._get_external_item = resolve  # type: ignore[method-assign, misc]

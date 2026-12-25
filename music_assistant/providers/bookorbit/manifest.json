@@ -1,10 +1,11 @@
 {
   "type": "music",
   "domain": "bookorbit",
-  "stage": "experimental",
+  "stage": "beta",
   "name": "BookOrbit",
   "description": "Stream audiobooks from your personal BookOrbit server.",
   "codeowners": ["@justinwoodland"],
+  "provides": ["audiobook"],
   "requirements": [],
   "documentation": "https://music-assistant.io/music-providers/bookorbit",
   "multi_instance": true

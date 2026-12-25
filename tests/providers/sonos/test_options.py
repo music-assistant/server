@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
+from aiosonos.api.models import SonosCapability
 from async_upnp_client.exceptions import UpnpActionError, UpnpConnectionTimeoutError
 from music_assistant_models.errors import PlayerCommandFailed
 
@@ -31,10 +32,33 @@ RAY_SETTINGS: dict[str, Any] = {
     "homeTheater": {"nightMode": True, "enhanceDialog": False, "enhanceDialogLevel": 0},
     "eq": {"treble": -3, "bass": 3, "loudness": True},
 }
+# getPlayerSettings of a Sonos Era 100: it reports the home theater options too
 SPEAKER_SETTINGS: dict[str, Any] = {
     "monoMode": False,
-    "eq": {"treble": 0, "bass": 0, "loudness": True},
+    "enableSpatialAudio": True,
+    "homeTheater": {
+        "_objectType": "homeTheaterOptions",
+        "nightMode": False,
+        "enhanceDialog": False,
+        "enhanceDialogLevel": 0,
+        "enableTrueRoom": False,
+    },
+    "eq": {"_objectType": "eqSettings", "treble": 0, "bass": 0, "loudness": True},
 }
+HOME_THEATER_CAPABILITIES = [
+    SonosCapability.PLAYBACK,
+    SonosCapability.HT_PLAYBACK,
+    SonosCapability.AIRPLAY,
+]
+SPEAKER_CAPABILITIES = [
+    SonosCapability.AIRPLAY,
+    SonosCapability.AUDIO_CLIP,
+    SonosCapability.CLOUD,
+    SonosCapability.LINE_IN,
+    SonosCapability.MICROPHONE_SWITCH,
+    SonosCapability.PLAYBACK,
+    SonosCapability.VOICE,
+]
 
 BASE_KEYS = {
     "bass",
@@ -43,10 +67,8 @@ BASE_KEYS = {
     "balance",
     "status_light",
     "touch_controls",
-    "mono_mode",
 }
 HOME_THEATER_KEYS = {
-    "spatial_audio",
     "night_mode",
     "speech_enhancement",
     "audio_delay",
@@ -57,8 +79,6 @@ SETTINGS_KEYS = {
     "bass",
     "treble",
     "loudness",
-    "mono_mode",
-    "spatial_audio",
     "night_mode",
     "speech_enhancement",
 }
@@ -96,6 +116,7 @@ def _upnp(trueplay_available: bool = False, error: Exception | None = None) -> M
 
 def _device(
     model: str = "Ray",
+    capabilities: list[SonosCapability] = HOME_THEATER_CAPABILITIES,
     settings: dict[str, Any] | None = None,
     has_subwoofer: bool = False,
     has_surrounds: bool = False,
@@ -107,7 +128,7 @@ def _device(
     client.player.has_surrounds = has_surrounds
     client.player.refresh_settings = AsyncMock()
     client.player.set_home_theater_options = AsyncMock()
-    return SonosDevice(client, upnp or _upnp(), model)
+    return SonosDevice(client, upnp or _upnp(), model, capabilities)
 
 
 @pytest.mark.parametrize(
@@ -122,7 +143,10 @@ def _device(
         (_device(model="Amp"), BASE_KEYS | HOME_THEATER_KEYS | SUB_KEYS | {"sub_crossover"}),
         (
             _device(
-                model="Era 100", settings=SPEAKER_SETTINGS, upnp=_upnp(trueplay_available=True)
+                model="Era 100",
+                capabilities=SPEAKER_CAPABILITIES,
+                settings=SPEAKER_SETTINGS,
+                upnp=_upnp(trueplay_available=True),
             ),
             BASE_KEYS | {"trueplay"},
         ),
@@ -161,7 +185,6 @@ async def test_option_values_and_failed_reads() -> None:
     assert options["night_mode"].value is True
     assert options["balance"].value == -20
     assert options["ir_signal_light"].value is True
-    assert options["mono_mode"].read_only
     assert not options["bass"].read_only
 
 
@@ -245,7 +268,9 @@ async def test_option_writes(key: str, value: Any, method: str, expected_calls: 
 async def test_polled_options_are_merged_into_the_options_read_before() -> None:
     """Polling some options keeps the others, in the order of the table."""
     player = _make_named_player("Ray")
-    player.discovery_info = {"device": {"modelDisplayName": "Ray"}}  # type: ignore[typeddict-item]
+    player.discovery_info = {  # type: ignore[typeddict-item]
+        "device": {"modelDisplayName": "Ray", "capabilities": HOME_THEATER_CAPABILITIES}
+    }
     device = _device()
     player.client = device.client
     player.upnp = device.upnp
@@ -267,16 +292,17 @@ async def test_polled_options_are_merged_into_the_options_read_before() -> None:
     ("key", "write_error", "fails"),
     [
         ("bass", None, False),
-        ("mono_mode", None, True),
         ("unknown", None, True),
         ("bass", UpnpActionError(error_code=402), True),
     ],
-    ids=["set", "read_only", "unknown", "rejected"],
+    ids=["set", "unknown", "rejected"],
 )
 async def test_set_option(key: str, write_error: Exception | None, fails: bool) -> None:
-    """A set option is read back; read-only, unknown and rejected ones raise."""
+    """A set option is read back; unknown and rejected ones raise."""
     player = _make_named_player("Ray")
-    player.discovery_info = {"device": {"modelDisplayName": "Ray"}}  # type: ignore[typeddict-item]
+    player.discovery_info = {  # type: ignore[typeddict-item]
+        "device": {"modelDisplayName": "Ray", "capabilities": HOME_THEATER_CAPABILITIES}
+    }
     device = _device(upnp=_upnp(error=write_error))
     player.client = device.client
     player.upnp = device.upnp

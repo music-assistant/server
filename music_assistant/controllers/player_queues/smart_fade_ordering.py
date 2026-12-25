@@ -63,34 +63,6 @@ _ENERGY_WEIGHT = 0.25
 _OCTAVE_TEMPO_FACTOR = 0.6
 
 
-@dataclass(frozen=True, slots=True)
-class _TrackFeatures:
-    """Precomputed per-track fields used to score a transition."""
-
-    bpm: float | None
-    key: str | None
-    mode: str | None
-    head_level: float | None
-    tail_level: float | None
-    known: bool
-
-
-def _features(analysis: AudioAnalysisData | None) -> _TrackFeatures:
-    """Extract the fields ordering needs once, instead of rescanning the analysis per pair."""
-    if analysis is None:
-        return _TrackFeatures(
-            bpm=None, key=None, mode=None, head_level=None, tail_level=None, known=False
-        )
-    return _TrackFeatures(
-        bpm=analysis.bpm,
-        key=analysis.key,
-        mode=analysis.mode,
-        head_level=_edge_energy(analysis, from_start=True),
-        tail_level=_edge_energy(analysis, from_start=False),
-        known=True,
-    )
-
-
 async def order_queue_items(
     mass: MusicAssistant,
     items: list[ItemT],
@@ -157,6 +129,34 @@ async def order_tracks(
         get_track=lambda track: track,
         get_streamdetails=None,
         preceding_item=preceding_track,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _TrackFeatures:
+    """Precomputed per-track fields used to score a transition."""
+
+    bpm: float | None
+    key: str | None
+    mode: str | None
+    head_level: float | None
+    tail_level: float | None
+    known: bool
+
+
+def _features(analysis: AudioAnalysisData | None) -> _TrackFeatures:
+    """Extract the fields ordering needs once, instead of rescanning the analysis per pair."""
+    if analysis is None:
+        return _TrackFeatures(
+            bpm=None, key=None, mode=None, head_level=None, tail_level=None, known=False
+        )
+    return _TrackFeatures(
+        bpm=analysis.bpm,
+        key=analysis.key,
+        mode=analysis.mode,
+        head_level=_edge_energy(analysis, from_start=True),
+        tail_level=_edge_energy(analysis, from_start=False),
+        known=True,
     )
 
 

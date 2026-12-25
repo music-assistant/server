@@ -1,154 +1,45 @@
-# Shairport-Sync Binaries
+# shairport-sync
 
-This directory contains the bundled shairport-sync binary for macOS development.
+The AirPlay Receiver runs [shairport-sync](https://github.com/mikebrady/shairport-sync) 5.8.2
+or newer, built with the `blockaudio` backend and metadata support, and finds it on the system
+`PATH`.
+`shairport-sync.conf` in this directory is the configuration template for each receiver.
 
-Linux deployments do not use bundled binaries: the docker image builds shairport-sync
-from source in `Dockerfile.base` (see the `shairport-builder` stage), and the provider
-finds it via its system PATH lookup. Other Linux installs should install shairport-sync
-via their system package manager.
+## AirPlay 2
 
-## Bundled Binaries
+The receivers run as classic AirPlay unless the "Receive AirPlay 2" setting is on. That needs:
 
-- `shairport-sync-macos-arm64` - macOS Apple Silicon (local development)
+- a shairport-sync built with `--with-airplay-2` and `--with-metadata`, as the Docker image has.
+  `shairport-sync -V` then lists `AirPlay2` and `smi11`, the version of the clock interface Music
+  Assistant serves, and `shairport-sync -h` lists `metadata` as an mDNS backend.
+- a `cliairplay` that knows `--nqptp-compat`. The PTP clock daemon of the AirPlay provider
+  stands in for nqptp, which must not run on the same host: only one of them can use UDP
+  ports 319, 320 and 9000.
 
-## Installation Options
+When one of these is missing, the log says which one and the receivers stay classic AirPlay.
 
-### Option 1: System Package Manager (Recommended)
+## Docker
 
-The easiest way to use this plugin is to install shairport-sync via your system's package manager:
+The base image (`Dockerfile.base`, `shairport-builder` stage) builds shairport-sync from
+source against the image's own FFmpeg. The version and commit are pinned there.
 
-**Debian/Ubuntu:**
-```bash
-apt-get update
-apt-get install -y shairport-sync
-```
+## Audio
 
-**macOS (Homebrew):**
-```bash
-brew install shairport-sync
-```
+The `blockaudio` backend writes blocks of audio that carry their play time and their format
+(`block_audio.py` reads them). shairport-sync keeps the rate and depth the client sends: 44.1 kHz
+16-bit for classic AirPlay and AirPlay 2 realtime audio, up to 48 kHz 24-bit for AirPlay 2
+buffered audio. A stream keeps the format it opened with, so the receiver starts its playback
+again when the client switches to another one.
 
-**Arch Linux:**
-```bash
-pacman -S shairport-sync
-```
+shairport-sync hands audio over 1.5 seconds before its play time, or less with a large lip sync
+correction. A player that follows the play times gets it right away. Any other player plays audio
+as it arrives, so the receiver holds it until 1 second before its play time. That way a lip sync
+correction shifts the sound by its full length on both.
 
-### Option 2: Build Static Binaries
+## Local development
 
-If you want to include pre-built binaries with Music Assistant, you'll need to build them yourself. See `build_binaries.sh` for a script that helps with this process.
+Install a package that is 5.8.2 or newer and has the `blockaudio` backend. Otherwise build it
+from source with the `./configure` flags of the `shairport-builder` stage in `Dockerfile.base`,
+then `make install`.
 
-## Building Shairport-Sync
-
-### Prerequisites
-
-Shairport-sync requires several dependencies:
-- OpenSSL
-- Avahi (for mDNS/Bonjour)
-- ALSA (Linux only)
-- libpopt
-- libconfig
-- libsndfile
-- libsoxr (optional, for resampling)
-
-### Build Instructions
-
-#### Linux (Static Build with musl)
-
-```bash
-# Install dependencies
-apk add --no-cache \
-    build-base \
-    git \
-    autoconf \
-    automake \
-    libtool \
-    alsa-lib-dev \
-    libconfig-dev \
-    popt-dev \
-    openssl-dev \
-    avahi-dev \
-    libsndfile-dev \
-    libsoxr-dev
-
-# Clone and build
-git clone https://github.com/mikebrady/shairport-sync.git
-cd shairport-sync
-git checkout tags/4.3.7  # Use latest stable version
-autoreconf -fi
-./configure \
-    --with-pipe \
-    --with-metadata \
-    --with-avahi \
-    --with-ssl=openssl \
-    --with-stdout \
-    --with-soxr \
-    LDFLAGS="-static"
-make
-strip shairport-sync
-
-# Copy to provider bin directory
-cp shairport-sync ../music_assistant/providers/airplay_receiver/bin/shairport-sync-linux-$(uname -m)
-```
-
-#### macOS
-
-```bash
-# Install dependencies
-brew install autoconf automake libtool pkg-config openssl libsodium libsoxr popt libconfig
-
-# Clone and build
-git clone https://github.com/mikebrady/shairport-sync.git
-cd shairport-sync
-git checkout tags/4.3.7
-autoreconf -fi
-./configure \
-    --with-pipe \
-    --with-metadata \
-    --with-ssl=openssl \
-    --with-stdout \
-    --with-soxr \
-    PKG_CONFIG_PATH="/opt/homebrew/opt/openssl/lib/pkgconfig"
-make
-strip shairport-sync
-
-# Copy to provider bin directory
-cp shairport-sync ../music_assistant/providers/airplay_receiver/bin/shairport-sync-macos-$(uname -m)
-```
-
-## Docker Integration
-
-The Music Assistant base image (`Dockerfile.base`, `shairport-builder` stage) builds
-shairport-sync from source with the same configuration as `build_binaries.sh`, so the
-binary is always linked against the image's own libraries.
-
-### macOS Binary
-- **shairport-sync-macos-arm64** (~262 KB)
-
-⚠️ **Important**: The macOS binary requires Homebrew libraries to be installed:
-```bash
-brew install openssl libdaemon libconfig popt libao pulseaudio libsoxr
-```
-
-For macOS development, it's easier to just install shairport-sync via Homebrew:
-```bash
-brew install shairport-sync
-```
-
-**For local Linux development:**
-```bash
-# Debian/Ubuntu (recommended)
-sudo apt-get install shairport-sync
-
-# Arch Linux
-sudo pacman -S shairport-sync
-
-# Fedora
-sudo dnf install shairport-sync
-```
-
-## Notes
-
-- The helper code in `helpers.py` will automatically:
-  1. Check for a bundled binary in this directory first (macOS only)
-  2. Fall back to system-installed shairport-sync in PATH (docker image, package managers)
-- Static linking is not feasible due to shairport-sync's numerous dependencies (glib, openssl, etc.)
+`shairport-sync --version` must report 5.8.2 or newer and list `blockaudio` and `metadata`.

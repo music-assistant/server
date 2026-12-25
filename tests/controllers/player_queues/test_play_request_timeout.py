@@ -24,11 +24,10 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import PlayerController
-from tests.common import bare_player_controller, virtual_loop_clock
+from tests.common import bare_player_controller, bare_queue_controller, virtual_loop_clock
 
 QUEUE_LOADER = "music_assistant.controllers.player_queues.queue_loader"
 HELPERS = "music_assistant.controllers.player_queues.helpers"
@@ -76,11 +75,11 @@ def _controller() -> tuple[Any, asyncio.Lock]:
 
     The queue's playback lock is a real lock, returned next to the controller.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock = asyncio.Lock()
 
@@ -351,7 +350,7 @@ async def test_a_slow_lookup_of_a_request_without_an_option_runs_out_at_the_dead
     ctrl.mass.players._power_on_switched_off_player = AsyncMock()
     _lookup(ctrl)
 
-    with pytest.raises(PlayerCommandFailed) as exc_info:
+    with virtual_loop_clock(), pytest.raises(PlayerCommandFailed) as exc_info:
         async with asyncio.timeout(DEADLINE * 10):
             await ctrl.play_media("q1", "test://track/slow")
 

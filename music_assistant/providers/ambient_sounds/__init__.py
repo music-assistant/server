@@ -9,6 +9,9 @@ the queue audio overlay feature.
 
 Users can extend the catalog with their own ambient sounds by adding a stream URL,
 similar to how radio station URLs are added to the builtin provider.
+
+Every sound plays as one endless item until it is stopped, so it does not depend on
+the queue's repeat mode.
 """
 
 from __future__ import annotations
@@ -52,6 +55,9 @@ RENDER_VERSION = 1
 SAMPLE_RATE = 44100
 LOOP_DURATION = 30
 CROSSFADE_DURATION = 2
+
+# ffmpeg input args that repeat a sound of a known length endlessly
+ENDLESS_LOOP_ARGS: Final[tuple[str, ...]] = ("-stream_loop", "-1")
 
 
 @dataclass(frozen=True)
@@ -109,7 +115,6 @@ class StoredSound(TypedDict):
 
     item_id: str  # the stream url
     name: str
-    duration: NotRequired[int]
     content_type: NotRequired[str]
 
 
@@ -180,8 +185,6 @@ class AmbientSoundsProvider(MusicProvider):
         # probe the url upfront so an invalid/unreachable url is rejected at add time
         media_info = await self._get_media_info(url, force_refresh=True)
         stored_item = StoredSound(item_id=url, name=name)
-        if media_info.duration:
-            stored_item["duration"] = int(media_info.duration)
         if media_info.format:
             stored_item["content_type"] = media_info.format
         stored_items = [x for x in self._stored_sounds() if x["item_id"] != url]
@@ -228,16 +231,16 @@ class AmbientSoundsProvider(MusicProvider):
                 audio_format=self._loop_audio_format(),
                 media_type=MediaType.SOUND_EFFECT,
                 stream_type=StreamType.LOCAL_FILE,
-                duration=LOOP_DURATION,
                 path=file_path,
-                allow_seek=True,
-                can_seek=True,
+                extra_input_args=list(ENDLESS_LOOP_ARGS),
+                allow_seek=False,
+                can_seek=False,
             )
         if not self._get_stored_sound(item_id):
             raise MediaNotFoundError(f"Unknown sound effect: {item_id}")
         media_info = await self._get_media_info(item_id)
-        # endless (radio-style) streams have no duration and can not be seeked
-        seekable = bool(media_info.duration) and not media_info.get("icyname")
+        # endless (radio-style) streams have no duration and need no loop
+        is_endless = not media_info.duration or bool(media_info.get("icyname"))
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
@@ -249,10 +252,10 @@ class AmbientSoundsProvider(MusicProvider):
             ),
             media_type=MediaType.SOUND_EFFECT,
             stream_type=StreamType.HTTP,
-            duration=int(media_info.duration) if media_info.duration else None,
             path=item_id,
-            allow_seek=seekable,
-            can_seek=seekable,
+            extra_input_args=[] if is_endless else list(ENDLESS_LOOP_ARGS),
+            allow_seek=False,
+            can_seek=False,
         )
 
     def _stored_sounds(self) -> list[StoredSound]:
@@ -272,7 +275,6 @@ class AmbientSoundsProvider(MusicProvider):
             item_id=url,
             provider=self.instance_id,
             name=stored_item["name"],
-            duration=stored_item.get("duration", 0),
             provider_mappings={
                 ProviderMapping(
                     item_id=url,
@@ -306,7 +308,6 @@ class AmbientSoundsProvider(MusicProvider):
             provider=self.instance_id,
             name=preset.name,
             translation_key=preset_id,
-            duration=LOOP_DURATION,
             provider_mappings={
                 ProviderMapping(
                     item_id=preset_id,

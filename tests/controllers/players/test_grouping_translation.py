@@ -611,15 +611,12 @@ class _SessionBoundGroup:
             self.orphan, orphan_native = attach_mock(speaker, "speaker_orphan", "Bedroom")
             orphan_native._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
         self.airplay_leader: MockProtocol | None = None
-        self.airplay_member: MockProtocol | None = None
         if with_airplay:
             airplay = MockProvider("airplay", instance_id="airplay_instance", mass=mass)
             self.airplay_leader = _attach_audio(
                 airplay, "airplay_leader", self.leader, "Living Room (AirPlay)"
             )
-            self.airplay_member = _attach_audio(
-                airplay, "airplay_member", self.member, "Kitchen (AirPlay)"
-            )
+            _attach_audio(airplay, "airplay_member", self.member, "Kitchen (AirPlay)")
         _refresh(mass.players)
 
 
@@ -629,7 +626,7 @@ class TestSessionBoundNativeGrouping:
 
     Such native members are attached to that very stream, so they cannot stay natively
     grouped once the group is moved onto one of the parent's output protocols. Parents
-    with device-side native grouping are unaffected and keep their hybrid groups.
+    with device-side native grouping keep the members without that protocol natively grouped.
     """
 
     @pytest.mark.parametrize("bridge_only_first", [False, True])
@@ -676,20 +673,21 @@ class TestSessionBoundNativeGrouping:
             "protocol, which Bedroom does not support" in caplog.text
         )
 
-    def test_device_side_parent_keeps_its_hybrid_group(self) -> None:
-        """A parent with device-side native grouping keeps its members natively grouped."""
+    def test_device_side_parent_keeps_only_members_without_the_protocol_native(self) -> None:
+        """A parent with device-side native grouping keeps the members without the protocol."""
         controller, mass, _ = _controller()
-        group = _SessionBoundGroup(mass, MockProtocol)
+        group = _SessionBoundGroup(mass, MockProtocol, with_orphan=True)
+        assert group.orphan is not None
 
         protocol_members, native_members, _, protocol_domain = _grouping(
             controller,
             group.leader,
-            [group.member.player_id, group.bridge_only.player_id],
+            [group.member.player_id, group.orphan.player_id, group.bridge_only.player_id],
             group_protocol=None,
         )
 
-        assert native_members == ["speaker_member"]
-        assert protocol_members == ["bridge_only"]
+        assert native_members == ["speaker_orphan"]
+        assert protocol_members == ["bridge_only", "bridge_member"]
         assert protocol_domain == "sendspin"
 
 
@@ -1620,7 +1618,6 @@ class TestPreferNativeGrouping:
         assert parent.own_protocol is not None
         parent.own_protocol._attr_can_group_with = set()  # does not accept the cross-backend child
         # the parent groups natively: its own protocol says so, as the selector was told
-        assert parent.own_protocol is not None
         parent.own_protocol._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
         _protocol_members, native_members, _, _ = _grouping(controller, parent, [child.player_id])
 

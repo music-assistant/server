@@ -11,17 +11,19 @@ from collections.abc import AsyncGenerator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from aiohttp import ClientConnectorError
+from aiohttp.client_reqrep import ConnectionKey
 from music_assistant_models.auth import AuthProviderType, User, UserRole
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ProviderType
 from music_assistant_models.errors import RateLimited
 from music_assistant_models.provider import ProviderManifest
 
-from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION
+from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION, HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.webserver.auth import AuthenticationManager
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.helpers import login_flow
@@ -47,6 +49,10 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 HA_URL = "http://ha.local:8123"
+INTERNAL_HA_URL = "http://192.168.1.5:8123"
+EXTERNAL_HA_URL = "https://ha.example.com"
+BASE_MA_URL = "http://192.168.1.10:8095"
+EXTERNAL_MA_URL = "https://music.example.com"
 
 
 @pytest.fixture
@@ -94,24 +100,32 @@ def provider(auth_manager: AuthenticationManager) -> HomeAssistantAuthProvider:
     return provider
 
 
-async def test_sign_in_method(
-    auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider
-) -> None:
+async def test_sign_in_method(provider: HomeAssistantAuthProvider) -> None:
     """The provider offers the sign-in under the id and type clients use today."""
-    method = provider.get_sign_in_method()
+    method = await provider.get_sign_in_method()
 
     assert method.provider_id == "homeassistant"
-    assert method.provider_type == "hass_auth"
+    assert method.provider_type == "homeassistant"
     assert method.name == "Home Assistant"
     assert method.icon == "md:home-assistant"
     assert method.available
     assert method.requires_redirect
-    assert {
-        "provider_id": "homeassistant",
-        "provider_type": AuthProviderType.HOME_ASSISTANT.value,
-        "requires_redirect": True,
-        "supports_remote_app": False,
-    } in await auth_manager.get_login_providers()
+
+
+@pytest.mark.usefixtures("provider")
+async def test_listed_for_clients_as_a_login_provider(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The auth/providers answer names the Home Assistant sign-in exactly as clients know it."""
+    _set_hass_provider(auth_manager.mass, network_urls={"external": EXTERNAL_HA_URL})
+
+    # compared as JSON, so the order and the types of the values count too
+    assert json.dumps(await auth_manager.get_login_providers()) == (
+        '[{"provider_id": "builtin", "provider_type": "builtin", '
+        '"requires_redirect": false, "supports_remote_app": false}, '
+        '{"provider_id": "homeassistant", "provider_type": "homeassistant", '
+        '"requires_redirect": true, "supports_remote_app": true}]'
+    )
 
 
 @pytest.mark.parametrize("hass_state", ["not_loaded", "unavailable", "no_url"])
@@ -119,7 +133,7 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
     auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider, hass_state: str
 ) -> None:
     """
-    Without a usable hass plugin no Home Assistant sign-in is listed, started or completed.
+    Without a usable hass plugin the sign-in is not listed, and starting or completing it says why.
 
     :param hass_state: What is wrong with the hass plugin.
     """
@@ -137,9 +151,14 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
     assert not provider.sign_in_available
     providers = await auth_manager.get_login_providers()
     assert [p["provider_id"] for p in providers] == ["builtin"]
-    assert await auth_manager.get_authorization_url("homeassistant") is None
-    result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
-    assert result == AuthResult(success=False, error="Invalid provider")
+    assert await auth_manager.get_auth_url("homeassistant") == {
+        "authorization_url": None,
+        "error": "Home Assistant is not reachable",
+    }
+    # the refused start leaves no sign-in behind
+    assert list(auth_manager.pending_logins._pending) == [pending.state]
+    result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+    assert result == AuthResult(success=False, error="Home Assistant URL not configured")
 
 
 async def test_ha_login_callback_creates_a_user_with_the_role_of_its_ha_account(
@@ -226,6 +245,26 @@ async def test_ha_login_callback_keeps_the_username_link_guards(
     assert await _get_ha_link(auth_manager, "ha_alice") is None
 
 
+@pytest.mark.parametrize("case", ["linked_elsewhere", "system_user"])
+async def test_ha_login_callback_keeps_the_ha_link_guards(
+    auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider, case: str
+) -> None:
+    """
+    An account the Home Assistant link guards refuse signs nobody in and links nothing.
+
+    :param case: Why the link is refused.
+    """
+    username = HOMEASSISTANT_SYSTEM_USER
+    if case == "linked_elsewhere":
+        await _create_user(auth_manager, "alice", ha_user_id="ha_other")
+        username = "alice"
+
+    result = await _ha_login_callback(auth_manager, provider, "ha_alice", (username, None, None))
+
+    assert result == AuthResult(success=False, error=HA_LINK_REFUSED_MESSAGE)
+    assert await _get_ha_link(auth_manager, "ha_alice") is None
+
+
 @pytest.mark.parametrize(
     ("token_details", "token_error", "ha_user_id", "error"),
     [
@@ -264,41 +303,10 @@ async def test_ha_login_callback_reports_home_assistant_errors(
             provider, "_fetch_ha_user_id_via_websocket", AsyncMock(return_value=ha_user_id)
         ),
     ):
-        result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
+        result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
 
     assert result == AuthResult(success=False, error=error)
     assert await auth_manager.list_users() == []
-
-
-@pytest.mark.parametrize(
-    ("origin", "expected_redirect_uri"),
-    [
-        ("http://192.168.1.10:8095", "http://192.168.1.10:8095/auth/callback"),
-        ("http://localhost:8095", "http://localhost:8095/auth/callback"),
-        ("https://example.com", "https://example.com/ma/auth/callback"),
-        ("https://evil.example", "https://example.com/ma/auth/callback"),
-    ],
-)
-@pytest.mark.usefixtures("provider")
-async def test_ha_login_client_id_follows_the_callback_origin(
-    auth_manager: AuthenticationManager,
-    origin: str,
-    expected_redirect_uri: str,
-) -> None:
-    """
-    The client_id sent to Home Assistant has the scheme and host of the redirect URI.
-
-    :param origin: The origin the client reached the server on.
-    :param expected_redirect_uri: The expected callback URL.
-    """
-    with _webserver_urls("http://192.168.1.10:8095", "https://example.com/ma"):
-        started = await auth_manager.get_authorization_url("homeassistant", origin=origin)
-    assert started is not None
-    query = parse_qs(urlparse(started[0]).query)
-
-    assert query["redirect_uri"] == [expected_redirect_uri]
-    redirect = urlparse(expected_redirect_uri)
-    assert query["client_id"] == [f"{redirect.scheme}://{redirect.netloc}"]
 
 
 async def test_ha_login_callback_exchanges_the_code_for_the_client_id_it_was_issued_to(
@@ -313,13 +321,17 @@ async def test_ha_login_callback_exchanges_the_code_for_the_client_id_it_was_iss
     assert started[0].startswith(f"{HA_URL}/auth/authorize?")
     query = parse_qs(urlparse(started[0]).query)
     assert query["client_id"] == ["https://example.com"]
-    assert query["redirect_uri"] == ["https://example.com/ma/auth/callback"]
+    assert query["redirect_uri"] == [
+        "https://example.com/ma/auth/callback?provider_id=homeassistant"
+    ]
     assert query["code_challenge_method"] == ["S256"]
     assert started[1].provider_id == provider.instance_id
 
     get_token = AsyncMock(return_value={})
     with patch.object(hass_auth, "get_token", get_token):
-        result = await auth_manager.handle_oauth_callback("ha_code", query["state"][0])
+        result = await auth_manager.handle_oauth_callback(
+            "homeassistant", "ha_code", query["state"][0]
+        )
 
     get_token.assert_awaited_once_with(
         HA_URL, "ha_code", client_id="https://example.com", code_verifier=ANY
@@ -343,7 +355,7 @@ async def test_ha_login_callback_refuses_an_expired_state(
         _monotonic_after(PENDING_LOGIN_TTL),
         patch.object(hass_auth, "get_token", get_token),
     ):
-        result = await auth_manager.handle_oauth_callback("ha_code", state)
+        result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", state)
 
     assert result == AuthResult(success=False, error="Invalid or expired state parameter")
     get_token.assert_not_awaited()
@@ -365,7 +377,7 @@ async def test_ha_login_callback_refuses_a_sign_in_that_returns_to_the_app(
 
     get_token = AsyncMock(return_value={"access_token": "ha_token"})
     with patch.object(hass_auth, "get_token", get_token):
-        result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
+        result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
 
     assert result == AuthResult(success=False, error="Invalid or expired state parameter")
     get_token.assert_not_awaited()
@@ -379,7 +391,9 @@ async def test_ha_login_callback_refuses_a_malformed_code(
 
     get_token = AsyncMock(return_value={"access_token": "ha_token"})
     with patch.object(hass_auth, "get_token", get_token):
-        result = await auth_manager.handle_oauth_callback("ha_code&client_id=x", pending.state)
+        result = await auth_manager.handle_oauth_callback(
+            "homeassistant", "ha_code&client_id=x", pending.state
+        )
 
     assert result == AuthResult(success=False, error="Invalid authorization code")
     get_token.assert_not_awaited()
@@ -412,7 +426,7 @@ async def test_pending_ha_logins_are_capped(
 
     get_token = AsyncMock(return_value={})
     with patch.object(hass_auth, "get_token", get_token):
-        result = await auth_manager.handle_oauth_callback("ha_code", states[0])
+        result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", states[0])
     assert result == AuthResult(success=False, error="No access token received from HA")
     get_token.assert_awaited_once()
 
@@ -505,13 +519,13 @@ async def test_ha_login_for_the_remote_app_needs_a_public_home_assistant_url(
         idp_code_verifier="ha_verifier",
     )
 
+    # asked first, so the answer never depends on an earlier lookup of the URLs
+    assert await provider.supports_remote_app() is (expected_ha_url is not None)
     if expected_ha_url is None:
-        with pytest.raises(LoginFlowError):
+        with pytest.raises(LoginFlowError, match="Home Assistant is not reachable"):
             await provider.build_authorization_url(pending)
-        assert not provider.supports_remote_app
         return
     auth_url = await provider.build_authorization_url(pending)
-    assert provider.supports_remote_app
     assert auth_url.startswith(f"{expected_ha_url}/auth/authorize?")
     query = parse_qs(urlparse(auth_url).query)
     assert query["client_id"] == ["https://app.music-assistant.io"]
@@ -522,7 +536,64 @@ async def test_ha_login_for_the_remote_app_needs_a_public_home_assistant_url(
     assert query["code_challenge_method"] == ["S256"]
 
 
-async def test_remote_app_support_reuses_the_ha_urls_between_sign_in_listings(
+@pytest.mark.parametrize(
+    ("callback_base", "network_urls", "expected_ha_url"),
+    [
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL},
+            EXTERNAL_HA_URL,
+        ),
+        (
+            EXTERNAL_MA_URL,
+            {"internal": INTERNAL_HA_URL, "cloud": "https://cloud.example.com"},
+            "https://cloud.example.com",
+        ),
+        (EXTERNAL_MA_URL, {"internal": INTERNAL_HA_URL, "external": "https://ha.lan"}, HA_URL),
+        (EXTERNAL_MA_URL, None, HA_URL),
+        (BASE_MA_URL, {"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL}, HA_URL),
+    ],
+    ids=[
+        "external_url",
+        "cloud_url",
+        "no_public_ha_url",
+        "home_assistant_unreachable",
+        "base_url_callback",
+    ],
+)
+async def test_ha_login_returning_to_the_external_url_opens_a_public_home_assistant_url(
+    auth_manager: AuthenticationManager,
+    provider: HomeAssistantAuthProvider,
+    callback_base: str,
+    network_urls: dict[str, str | None] | None,
+    expected_ha_url: str,
+) -> None:
+    """
+    A HA login that returns to the External URL opens Home Assistant on a public URL, if any.
+
+    Without one, and for a login that returns to the base URL, the browser opens the URL the
+    hass provider is configured with.
+
+    :param callback_base: The URL of this server the sign-in returns to.
+    :param network_urls: What Home Assistant reports as its URLs, None when not connected.
+    :param expected_ha_url: The Home Assistant URL the browser is sent to.
+    """
+    _set_hass_provider(auth_manager.mass, network_urls=network_urls)
+    redirect_uri = f"{callback_base}/auth/callback?provider_id=homeassistant"
+    pending = auth_manager.pending_logins.start(
+        provider.instance_id, AuthTransport.DIRECT, redirect_uri, idp_code_verifier="ha_verifier"
+    )
+
+    with _webserver_urls(BASE_MA_URL, EXTERNAL_MA_URL):
+        auth_url = await provider.build_authorization_url(pending)
+
+    assert auth_url.startswith(f"{expected_ha_url}/auth/authorize?")
+    query = parse_qs(urlparse(auth_url).query)
+    assert query["client_id"] == [callback_base]
+    assert query["redirect_uri"] == [redirect_uri]
+
+
+async def test_ha_network_urls_are_reused_between_sign_in_listings(
     auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider
 ) -> None:
     """Listing the sign-in methods again does not ask Home Assistant for its URLs again."""
@@ -532,42 +603,39 @@ async def test_remote_app_support_reuses_the_ha_urls_between_sign_in_listings(
         network_urls={"external": "https://ha.example.com"},
     )
 
-    # the first listing starts the lookup
-    assert isinstance(provider.supports_remote_app, bool)
-    await asyncio.sleep(0)
-    assert provider.supports_remote_app
-    assert provider.supports_remote_app
+    assert await provider.supports_remote_app()
+    assert await provider.supports_remote_app()
 
     hass_provider.hass.send_command.assert_awaited_once_with("network/url")
 
 
-async def test_concurrent_ha_url_lookups_share_one_request(
+async def test_concurrent_sign_in_listings_share_one_ha_lookup(
     auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider
 ) -> None:
-    """Lookups of the public Home Assistant URL that arrive together ask Home Assistant once."""
+    """Sign-in listings that arrive together ask Home Assistant for its URLs once."""
     hass_provider = _set_hass_provider(
         auth_manager.mass,
         url="http://supervisor/core/api",
         network_urls={"external": "https://ha.example.com"},
     )
 
-    results = await asyncio.gather(*(provider._get_public_ha_url() for _ in range(5)))
+    results = await asyncio.gather(*(provider.supports_remote_app() for _ in range(5)))
 
-    assert results == ["https://ha.example.com"] * 5
+    assert all(results)
     hass_provider.hass.send_command.assert_awaited_once_with("network/url")
 
 
 async def test_a_failed_ha_lookup_is_not_retried_right_away(
     auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider
 ) -> None:
-    """After Home Assistant fails to report its URLs, lookups wait before asking again."""
+    """After Home Assistant fails to report its URLs, listings wait before asking again."""
     hass_provider = _set_hass_provider(
         auth_manager.mass, url="http://supervisor/core/api", network_urls={}
     )
     hass_provider.hass.send_command.side_effect = TimeoutError
 
-    assert await provider._get_public_ha_url() is None
-    assert await provider._get_public_ha_url() is None
+    assert not await provider.supports_remote_app()
+    assert not await provider.supports_remote_app()
 
     hass_provider.hass.send_command.assert_awaited_once_with("network/url")
 
@@ -626,6 +694,80 @@ async def test_ha_login_exchange_refuses_a_user_that_may_not_sign_in(
         code_verifier="ha_verifier",
     )
     assert len(await auth_manager.list_users()) == user_count
+
+
+@pytest.mark.parametrize(
+    ("internal_url_reachable", "tried_ha_urls"),
+    [(True, [INTERNAL_HA_URL]), (False, [INTERNAL_HA_URL, EXTERNAL_HA_URL])],
+    ids=["internal_url", "internal_url_unreachable"],
+)
+async def test_ha_login_as_add_on_exchanges_the_code_on_the_first_reachable_ha_url(
+    auth_manager: AuthenticationManager,
+    provider: HomeAssistantAuthProvider,
+    internal_url_reachable: bool,
+    tried_ha_urls: list[str],
+) -> None:
+    """
+    As add-on, the HA login exchanges its code on the internal URL, else on the next reachable one.
+
+    :param internal_url_reachable: Whether the server can connect to the internal URL.
+    :param tried_ha_urls: The Home Assistant URLs the code is exchanged on, in order.
+    """
+    token_details = {"access_token": "ha_token"}
+    get_token = AsyncMock(
+        side_effect=[token_details]
+        if internal_url_reachable
+        else [_ha_unreachable(), token_details]
+    )
+    fetch_ha_user_id = AsyncMock(return_value="ha_alice")
+
+    with patch.object(provider, "resolve_user", wraps=provider.resolve_user) as resolve_user:
+        result = await _add_on_ha_login_callback(
+            auth_manager, provider, get_token, fetch_ha_user_id
+        )
+
+    # the account is the same one, whichever URL accepted the code
+    assert resolve_user.call_args.args[0].issuer == "homeassistant"
+    assert get_token.await_args_list == [
+        call(ha_url, "ha_code", client_id="http://ma.local:8095", code_verifier="login_verifier")
+        for ha_url in tried_ha_urls
+    ]
+    fetch_ha_user_id.assert_awaited_once_with(tried_ha_urls[-1], "ha_token")
+    assert result.success
+
+
+@pytest.mark.parametrize(
+    ("code_refused", "tried_ha_urls"),
+    [(True, [INTERNAL_HA_URL]), (False, [INTERNAL_HA_URL, EXTERNAL_HA_URL])],
+    ids=["code_refused", "ha_unreachable"],
+)
+async def test_ha_login_as_add_on_fails_on_a_refused_code_or_without_a_reachable_ha_url(
+    auth_manager: AuthenticationManager,
+    provider: HomeAssistantAuthProvider,
+    code_refused: bool,
+    tried_ha_urls: list[str],
+) -> None:
+    """
+    As add-on, the HA login fails when Home Assistant refuses the code or is not reachable.
+
+    A refused code is not exchanged on another URL.
+
+    :param code_refused: Whether HA refuses the code, else none of its URLs is reachable.
+    :param tried_ha_urls: The Home Assistant URLs the code is exchanged on, in order.
+    """
+    get_token = AsyncMock(
+        side_effect=RuntimeError("invalid_request")
+        if code_refused
+        else [_ha_unreachable(), _ha_unreachable()]
+    )
+    fetch_ha_user_id = AsyncMock(return_value="ha_alice")
+
+    result = await _add_on_ha_login_callback(auth_manager, provider, get_token, fetch_ha_user_id)
+
+    assert [ha_call.args[0] for ha_call in get_token.await_args_list] == tried_ha_urls
+    assert not result.success
+    assert result.error == "Home Assistant did not accept the sign-in"
+    fetch_ha_user_id.assert_not_awaited()
 
 
 def _set_hass_provider(
@@ -688,11 +830,55 @@ async def _ha_login_callback(
             provider, "_fetch_ha_user_id_via_websocket", AsyncMock(return_value=ha_user_id)
         ),
     ):
-        return await auth_manager.handle_oauth_callback("ha_code", pending.state)
+        return await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+
+
+async def _add_on_ha_login_callback(
+    auth_manager: AuthenticationManager,
+    provider: HomeAssistantAuthProvider,
+    get_token: AsyncMock,
+    fetch_ha_user_id: AsyncMock,
+) -> AuthResult:
+    """
+    Complete a HA login as add-on, with Home Assistant on an internal and an external URL.
+
+    :param auth_manager: The authentication manager the user signs in with.
+    :param provider: The Home Assistant sign-in provider.
+    :param get_token: The mock that exchanges the code for Home Assistant tokens.
+    :param fetch_ha_user_id: The mock that looks up the Home Assistant user of the tokens.
+    """
+    _set_hass_provider(
+        auth_manager.mass,
+        url="http://supervisor/core/api",
+        network_urls={"internal": INTERNAL_HA_URL, "external": EXTERNAL_HA_URL, "cloud": None},
+        details=("alice", None, None),
+    )
+    pending = _start_pending(auth_manager, provider)
+    with (
+        patch.object(hass_auth, "get_token", get_token),
+        patch.object(provider, "_fetch_ha_user_id_via_websocket", fetch_ha_user_id),
+    ):
+        return await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+
+
+def _ha_unreachable() -> ClientConnectorError:
+    """Return the error of a connection to Home Assistant that could not be made."""
+    connection_key = ConnectionKey(
+        host="homeassistant.example.ts.net",
+        port=443,
+        is_ssl=True,
+        ssl=True,
+        proxy=None,
+        proxy_auth=None,
+        proxy_headers_hash=None,
+        server_hostname=None,
+    )
+    return ClientConnectorError(connection_key, OSError(101, "Network is unreachable"))
 
 
 def _start_pending(
-    auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider
+    auth_manager: AuthenticationManager,
+    provider: HomeAssistantAuthProvider,
 ) -> login_flow.PendingLogin:
     """
     Start a Home Assistant sign-in that returns to the server and return it.
@@ -703,7 +889,7 @@ def _start_pending(
     return auth_manager.pending_logins.start(
         provider.instance_id,
         AuthTransport.DIRECT,
-        "http://ma.local:8095/auth/callback",
+        "http://ma.local:8095/auth/callback?provider_id=homeassistant",
         idp_code_verifier="login_verifier",
     )
 

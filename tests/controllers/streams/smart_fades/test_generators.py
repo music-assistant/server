@@ -29,15 +29,13 @@ from music_assistant.controllers.streams.smart_fades.planner.candidates import (
     default_generators,
 )
 from music_assistant.controllers.streams.smart_fades.planner.context import (
-    SegueFacts,
     TransitionContext,
     build_transition_context,
 )
 from music_assistant.controllers.streams.smart_fades.structure import CodaZone
 from music_assistant.controllers.streams.smart_fades.vocal import VocalMask
 from music_assistant.models.audio_analysis import AudioAnalysisData
-
-from .conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands, segue_facts
 
 LOGGER = logging.getLogger(__name__)
 
@@ -120,7 +118,7 @@ def _out_analysis_with_quiet_tail() -> AudioAnalysisData:
     t = np.linspace(0.0, 240.0, 1800)
     mid = np.where(t < 195.0, 0.5, 0.02).astype(np.float32)
     low = np.full(1800, 0.05, dtype=np.float32)
-    analysis = _analysis_with_bands(low, low, mid, low, duration=240.0)
+    analysis = analysis_with_bands(low, low, mid, low, duration=240.0)
     return _with_vocal_activity(analysis, [])
 
 
@@ -233,7 +231,7 @@ class TestFadeOnsetPin:
         # the D2 mastered-fadeout signature (>=10dB drop, still audible)
         gain_db = np.where(t < 210.0, 0.0, -(t - 210.0) / 30.0 * 14.0)
         band = (0.3 * 10.0 ** (gain_db / 20.0)).astype(np.float32)
-        out = _analysis_with_bands(band, band, band, band, duration=240.0)
+        out = analysis_with_bands(band, band, band, band, duration=240.0)
         inc = _analysis(120.0, duration=240.0)
 
         ctx = build_transition_context(out, inc, 45.0, LOGGER)
@@ -250,7 +248,7 @@ class TestCodaAnchorGenerator:
 
     def _profile_ctx(self, zone: CodaZone, **overrides: Any) -> TransitionContext:
         """Build a context with a real outgoing band profile and the given coda zone."""
-        profile = _analysis_with_bands(0.3, 0.3, 0.3, 0.3, duration=240.0)
+        profile = analysis_with_bands(0.3, 0.3, 0.3, 0.3, duration=240.0)
         merged: dict[str, object] = {
             "coda_zone": zone,
             "outgoing_profile": build_band_profile(profile),
@@ -471,13 +469,6 @@ class TestRescueAnchorGenerator:
         assert RescueAnchorGenerator not in [type(g) for g in default_generators()]
 
 
-def _segue(tail: float, head: float = 0.0, *, snapped: bool = False) -> SegueFacts:
-    """Segue facts for a quiet tail and head, with the overlap capped at 15s."""
-    return SegueFacts(
-        quiet_tail=tail, quiet_head=head, snapped_out=snapped, overlap=min(tail + head, 15.0)
-    )
-
-
 def _segue_ctx(**overrides: Any) -> TransitionContext:
     """Build a quick fade context 25% apart (a 1-bar, 2s top rung) for the segue generator."""
     return _base_ctx(**{"tier": TransitionTier.QUICK_FADE, "bpm_diff_percent": 25.0, **overrides})
@@ -492,7 +483,7 @@ class TestSegueGenerator:
 
     def test_steps_of_two_seconds_from_the_material_down_to_the_floor(self) -> None:
         """An unsnapped 9s tail + 1s head steps 10, 8, 6, 4, then the 2s floor."""
-        specs = list(SegueGenerator().generate(_segue_ctx(segue=_segue(9.0, 1.0))))
+        specs = list(SegueGenerator().generate(_segue_ctx(segue=segue_facts(9.0, 1.0))))
 
         assert [spec.overlap_s for spec in specs] == pytest.approx([10.0, 8.0, 6.0, 4.0, 2.0])
         assert all(spec.style is TransitionStyle.SEGUE for spec in specs)
@@ -501,20 +492,20 @@ class TestSegueGenerator:
 
     def test_a_snapped_point_steps_two_bars_at_most_seven_times(self) -> None:
         """A snapped 15s tail steps 2 bars (4s) at a time and ends on the floor."""
-        specs = list(SegueGenerator().generate(_segue_ctx(segue=_segue(15.0, snapped=True))))
+        specs = list(SegueGenerator().generate(_segue_ctx(segue=segue_facts(15.0, snapped=True))))
 
         assert [spec.overlap_s for spec in specs] == pytest.approx([15.0, 11.0, 7.0, 3.0, 2.0])
 
     def test_never_more_than_seven_steps(self) -> None:
         """A 15s overlap in 2s steps is cut to six steps plus the floor."""
-        specs = list(SegueGenerator().generate(_segue_ctx(segue=_segue(15.0))))
+        specs = list(SegueGenerator().generate(_segue_ctx(segue=segue_facts(15.0))))
 
         assert len(specs) == 7
         assert specs[-1].overlap_s == pytest.approx(2.0)
 
     def test_the_floor_is_the_quick_fade_top_rung(self) -> None:
         """12% apart the quick fade is 4 bars (8s): no segue step goes shorter."""
-        ctx = _segue_ctx(bpm_diff_percent=12.0, segue=_segue(9.0))
+        ctx = _segue_ctx(bpm_diff_percent=12.0, segue=segue_facts(9.0))
 
         assert [spec.overlap_s for spec in SegueGenerator().generate(ctx)] == pytest.approx(
             [9.0, 8.0]
@@ -522,7 +513,7 @@ class TestSegueGenerator:
 
     def test_material_below_the_floor_emits_nothing(self) -> None:
         """A quiet tail shorter than the quick fade it would replace is no segue material."""
-        ctx = _segue_ctx(bpm_diff_percent=12.0, segue=_segue(6.0))
+        ctx = _segue_ctx(bpm_diff_percent=12.0, segue=segue_facts(6.0))
 
         assert list(SegueGenerator().generate(ctx)) == []
 
@@ -532,7 +523,7 @@ class TestSegueGenerator:
 
     def test_a_blend_context_emits_only_when_asked(self) -> None:
         """A beatmatchable pair keeps its blend; the rescue pass asks for the segue anyway."""
-        ctx = _base_ctx(tier=TransitionTier.FULL_BLEND, segue=_segue(9.0))
+        ctx = _base_ctx(tier=TransitionTier.FULL_BLEND, segue=segue_facts(9.0))
 
         assert list(SegueGenerator().generate(ctx)) == []
         assert list(SegueGenerator(allow_blend_context=True).generate(ctx))
@@ -540,7 +531,7 @@ class TestSegueGenerator:
     def test_a_kickless_side_rides_a_long_segue_over_loud_ends(self) -> None:
         """Loud ends with a kickless head and two instrumental decks get the full 15s."""
         ctx = _segue_ctx(
-            segue=_segue(0.0),
+            segue=segue_facts(0.0),
             in_kickless=True,
             vocal_out_scoring=_SILENT,
             vocal_in_scoring=_SILENT,
@@ -554,7 +545,7 @@ class TestSegueGenerator:
     def test_a_long_segue_keeps_the_quiet_material_as_a_step(self) -> None:
         """A kickless side with 8s of quiet material steps down from 15s and through 8s."""
         ctx = _segue_ctx(
-            segue=_segue(6.0, 2.0),
+            segue=segue_facts(6.0, 2.0),
             in_kickless=True,
             vocal_out_scoring=_SILENT,
             vocal_in_scoring=_SILENT,
@@ -575,7 +566,7 @@ class TestSegueGenerator:
     ) -> None:
         """Loud ends where either deck sings get no long segue, kickless or not."""
         ctx = _segue_ctx(
-            segue=_segue(0.0),
+            segue=segue_facts(0.0),
             in_kickless=True,
             vocal_out_scoring=out_mask,
             vocal_in_scoring=in_mask,
@@ -586,7 +577,7 @@ class TestSegueGenerator:
     def test_a_singing_deck_keeps_the_quiet_material_segue(self) -> None:
         """With one deck singing, a kickless side steps from its quiet material, not from 15s."""
         ctx = _segue_ctx(
-            segue=_segue(6.0, 2.0),
+            segue=segue_facts(6.0, 2.0),
             in_kickless=True,
             vocal_out_scoring=_SUNG,
             vocal_in_scoring=_SILENT,
@@ -600,13 +591,15 @@ class TestSegueGenerator:
     def test_missing_vocal_data_counts_as_singing(self) -> None:
         """A deck without vocal data sings, so it never rides a long segue."""
         both_silent = _segue_ctx(
-            segue=_segue(0.0),
+            segue=segue_facts(0.0),
             out_kickless=True,
             vocal_out_scoring=_SILENT,
             vocal_in_scoring=_SILENT,
         )
-        out_unknown = _segue_ctx(segue=_segue(0.0), out_kickless=True, vocal_in_scoring=_SILENT)
-        no_data = _segue_ctx(segue=_segue(0.0), out_kickless=True)
+        out_unknown = _segue_ctx(
+            segue=segue_facts(0.0), out_kickless=True, vocal_in_scoring=_SILENT
+        )
+        no_data = _segue_ctx(segue=segue_facts(0.0), out_kickless=True)
 
         assert list(SegueGenerator().generate(both_silent))
         assert list(SegueGenerator().generate(out_unknown)) == []
@@ -614,14 +607,16 @@ class TestSegueGenerator:
 
     def test_saturated_vocals_on_both_decks_emit_nothing(self) -> None:
         """When the vocal guard abstains, no segue is offered, also not in the rescue pass."""
-        ctx = _segue_ctx(segue=_segue(9.0), vocal_collision_reliable=False)
+        ctx = _segue_ctx(segue=segue_facts(9.0), vocal_collision_reliable=False)
 
         assert list(SegueGenerator().generate(ctx)) == []
         assert list(SegueGenerator(allow_blend_context=True).generate(ctx)) == []
 
     def test_loud_kicked_ends_emit_nothing(self) -> None:
         """Without quiet material and with a kick on both sides there is no segue."""
-        ctx = _segue_ctx(segue=_segue(0.0), vocal_out_scoring=_SILENT, vocal_in_scoring=_SILENT)
+        ctx = _segue_ctx(
+            segue=segue_facts(0.0), vocal_out_scoring=_SILENT, vocal_in_scoring=_SILENT
+        )
 
         assert list(SegueGenerator().generate(ctx)) == []
 

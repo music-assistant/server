@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.auth import Role, Scope, User, UserRole
+from music_assistant_models.auth import AuthProviderType, Role, Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import ProviderSharing
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InsufficientPermissions, InvalidDataError
 
 from music_assistant.controllers.webserver.auth import (
     DB_SCHEMA_VERSION,
@@ -32,7 +32,11 @@ from tests.common import set_music_source_access
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
-GUEST_SCOPES = ROLE_SCOPES[UserRole.GUEST]
+# what a custom role always holds: the guest scopes plus player and queue control
+CUSTOM_ROLE_BASE_SCOPES = ROLE_SCOPES[UserRole.GUEST] | {
+    Scope.PLAYERS_CONTROL,
+    Scope.QUEUES_CONTROL,
+}
 BUILTIN_ROLE_IDS = ["admin", "user", "guest", "service"]
 
 
@@ -104,6 +108,15 @@ def test_the_user_role_may_own_music_sources_and_the_service_role_may_not() -> N
     }
 
 
+@pytest.mark.parametrize("scope", [Scope.PLAYERS_CONTROL, Scope.QUEUES_CONTROL])
+def test_only_a_guest_can_not_control_players_and_queues(scope: Scope) -> None:
+    """A guest only reads players and queues, every other role and a custom role control them."""
+    assert not has_scope(_user(UserRole.GUEST), scope)
+    assert has_scope(_user(UserRole.USER), scope)
+    assert has_scope(_user(UserRole.SERVICE), scope)
+    assert scope in custom_role_scopes([])
+
+
 def test_a_tuple_of_scopes_is_held_when_the_role_holds_one_of_them() -> None:
     """A command may list several scopes, of which the caller needs one."""
     any_of = (Scope.CONFIG_PROVIDERS_OWN, Scope.LIBRARY_WRITE)
@@ -173,7 +186,7 @@ async def test_create_a_custom_role(auth_manager: AuthenticationManager) -> None
     assert role.name == "Kids"
     assert not role.builtin
     assert role.scopes == sorted(
-        GUEST_SCOPES | {Scope.CONFIG_PROVIDERS_OWN, Scope.CONFIG_PROVIDERS_READ}
+        CUSTOM_ROLE_BASE_SCOPES | {Scope.CONFIG_PROVIDERS_OWN, Scope.CONFIG_PROVIDERS_READ}
     )
     # generated like a user id
     assert len(role.role_id) == len(admin.user_id)
@@ -201,7 +214,7 @@ async def test_a_scope_change_applies_to_the_holders_of_the_role_right_away(
     assert updated_role == Role(
         role_id=role.role_id,
         name="Teens",
-        scopes=sorted(GUEST_SCOPES | {Scope.CONFIG_CORE_READ}),
+        scopes=sorted(CUSTOM_ROLE_BASE_SCOPES | {Scope.CONFIG_CORE_READ}),
     )
     assert (await auth_manager.get_roles())[-1] == updated_role
     assert has_scope(kid, Scope.CONFIG_CORE_READ)
@@ -217,7 +230,7 @@ async def test_an_update_keeps_what_it_is_not_given(auth_manager: Authentication
 
     rescoped_role = await auth_manager.update_role(role.role_id, scopes=[])
     assert rescoped_role.name == "Teens"
-    assert rescoped_role.scopes == sorted(GUEST_SCOPES)
+    assert rescoped_role.scopes == sorted(CUSTOM_ROLE_BASE_SCOPES)
 
 
 async def test_delete_a_custom_role(auth_manager: AuthenticationManager) -> None:
@@ -283,11 +296,11 @@ async def test_a_custom_role_can_never_hold_admin_rights(
     assert (await auth_manager.get_roles())[4:] == [role]
 
 
-def test_a_custom_role_always_holds_the_scopes_of_a_guest() -> None:
+def test_a_custom_role_always_holds_the_base_scopes() -> None:
     """The scopes to sign in, browse and play come with every custom role."""
-    assert custom_role_scopes([]) == sorted(GUEST_SCOPES)
+    assert custom_role_scopes([]) == sorted(CUSTOM_ROLE_BASE_SCOPES)
     assert custom_role_scopes([Scope.USERS_INVITE, Scope.LIBRARY_READ]) == sorted(
-        GUEST_SCOPES | {Scope.USERS_INVITE}
+        CUSTOM_ROLE_BASE_SCOPES | {Scope.USERS_INVITE}
     )
 
 
@@ -307,7 +320,7 @@ def test_a_custom_role_holds_the_scopes_a_granted_scope_is_of_no_use_without(
     :param granted: The scope granted to the custom role.
     :param implied: The scopes the granted scope depends on.
     """
-    assert custom_role_scopes([granted]) == sorted(GUEST_SCOPES | {granted} | implied)
+    assert custom_role_scopes([granted]) == sorted(CUSTOM_ROLE_BASE_SCOPES | {granted} | implied)
 
 
 @pytest.mark.parametrize(
@@ -474,6 +487,56 @@ async def test_the_last_admin_can_not_give_up_the_admin_role(
     assert (await auth_manager.update_user_profile(role=UserRole.USER)).role == UserRole.USER
 
 
+async def test_a_guest_can_not_change_its_own_username_or_password(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A guest keeps its other profile fields, a user manager can still set its credentials."""
+    guest = await auth_manager.create_user(username="party_guest", role=UserRole.GUEST)
+    set_current_user(guest)
+
+    with pytest.raises(InsufficientPermissions):
+        await auth_manager.update_user_profile(password="password123")
+    with pytest.raises(InsufficientPermissions):
+        await auth_manager.update_user_profile(username="renamed_guest")
+    updated_guest = await auth_manager.update_user_profile(
+        display_name="Lounge", preferences={"theme": "dark"}
+    )
+    assert updated_guest.username == "party_guest"
+    assert updated_guest.display_name == "Lounge"
+    assert updated_guest.preferences == {"theme": "dark"}
+    assert await auth_manager.database.get_count("user_auth_providers") == 0
+
+    await _sign_in_admin(auth_manager)
+    renamed_guest = await auth_manager.update_user_profile(
+        user_id=guest.user_id, username="lounge_guest", password="password123"
+    )
+    assert renamed_guest.username == "lounge_guest"
+    assert await auth_manager.database.get_count("user_auth_providers") == 1
+
+
+async def test_the_migration_drops_the_password_of_the_shared_guest_accounts(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Only the shared guest accounts of the guest access features lose their password."""
+    shared_guests = [
+        await auth_manager.create_user(username=name, role=UserRole.GUEST)
+        for name in ("party_guest", "dashboard_viewer")
+    ]
+    own_guest = await auth_manager.create_user(username="lounge", role=UserRole.GUEST)
+    quiz_user = await auth_manager.create_user(username="music_quiz_guest", role=UserRole.USER)
+    for user in (*shared_guests, own_guest, quiz_user):
+        await auth_manager.link_user_to_provider(user, AuthProviderType.BUILTIN, user.user_id)
+    await auth_manager.database.insert_or_replace(
+        "settings", {"key": "schema_version", "value": "5", "type": "int"}
+    )
+    await auth_manager.database.commit()
+
+    await _restart(auth_manager)
+
+    rows = await auth_manager.database.get_rows("user_auth_providers")
+    assert {row["user_id"] for row in rows} == {own_guest.user_id, quiz_user.user_id}
+
+
 async def test_a_disabled_admin_does_not_count_as_another_admin(
     auth_manager: AuthenticationManager,
 ) -> None:
@@ -607,7 +670,7 @@ async def test_a_stored_role_never_grants_what_a_custom_role_can_not_hold(
     ):
         assert not has_scope(user, scope)
     roles = {role.role_id: role for role in await auth_manager.get_roles()}
-    assert set(roles["tampered"].scopes) <= GUEST_SCOPES | {Scope.LIBRARY_WRITE}
+    assert set(roles["tampered"].scopes) <= CUSTOM_ROLE_BASE_SCOPES | {Scope.LIBRARY_WRITE}
     assert has_scope(user, Scope.LIBRARY_READ)
 
 
@@ -621,9 +684,9 @@ async def test_loading_drops_what_it_can_not_use_and_keeps_the_role(
     await _restart(auth_manager)
 
     roles = {role.role_id: role for role in await auth_manager.get_roles()}
-    assert roles["newer"].scopes == sorted(GUEST_SCOPES | {Scope.LIBRARY_WRITE})
+    assert roles["newer"].scopes == sorted(CUSTOM_ROLE_BASE_SCOPES | {Scope.LIBRARY_WRITE})
     # still listed, so an admin can give it its scopes again
-    assert roles["broken"].scopes == sorted(GUEST_SCOPES)
+    assert roles["broken"].scopes == sorted(CUSTOM_ROLE_BASE_SCOPES)
     assert "Custom role 'Broken' has unreadable scopes" in caplog.text
     assert "Ignoring scopes some.future.scope of custom role 'Newer'" in caplog.text
 

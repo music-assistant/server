@@ -6,7 +6,7 @@
   "codeowners": ["@music-assistant"],
   "depends_on": "sendspin",
   "requirements": [],
-  "documentation": "https://developers.music-assistant.io",
+  "documentation": "https://contributors.music-assistant.io",
   "icon": "test-tube",
   "multi_instance": false,
   "builtin": false

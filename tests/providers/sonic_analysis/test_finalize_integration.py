@@ -53,7 +53,6 @@ def _make_provider() -> tuple[SonicAnalysisProvider, AsyncMock, AsyncMock]:
     p._clap_model = None
     p._clap_prompt_order = []
     p._clap_text_embeddings = None
-    p.analysis_version = 1
     p.post_analysis = post_analysis_mock  # type: ignore[method-assign]
     return p, set_aa_mock, post_analysis_mock
 
@@ -160,6 +159,7 @@ async def test_finalize_calls_set_audio_analysis_and_post_analysis() -> None:
     call_kwargs = set_aa.call_args.kwargs
     assert call_kwargs["item_id"] == session.streamdetails.item_id
     assert call_kwargs["aa_provider_domain"] == provider.domain
+    assert call_kwargs["analysis_version"] == 2
     analysis_arg = call_kwargs["analysis"]
     assert isinstance(analysis_arg, AudioAnalysisData)
     assert analysis_arg.duration is not None

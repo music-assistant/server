@@ -573,6 +573,17 @@ class DatabaseConnection:
         finally:
             await self._db.execute("PRAGMA temp_store=memory;")
 
+    async def optimize(self) -> None:
+        """
+        Refresh the query planner statistics where they are missing or out of date.
+
+        Only tables without statistics, or that grew or shrank tenfold since they were last
+        analyzed, are analyzed, so this is cheap when nothing changed.
+        """
+        # 0x10000 also checks the tables this connection has not queried yet,
+        # which a plain PRAGMA optimize skips
+        await self.execute_write("PRAGMA optimize=0x10002;")
+
     async def _get_pragma_int(self, pragma: str) -> int:
         """Return the integer value of a single-value sqlite PRAGMA."""
         async with self._db.execute(f"PRAGMA {pragma}") as cursor:

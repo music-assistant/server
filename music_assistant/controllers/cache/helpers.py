@@ -26,7 +26,11 @@ from music_assistant.controllers.cache.constants import (
 )
 from music_assistant.helpers.api import parse_value
 from music_assistant.helpers.json import SerializableType
-from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    current_priority,
+    set_request_priority,
+)
 
 if TYPE_CHECKING:
     from types import MethodType
@@ -92,7 +96,8 @@ def use_cache(
     :param allow_expired_cache: If True, enable stale-while-revalidate. When the cached
         entry has expired, return it immediately and trigger a background refresh that
         re-runs the wrapped function and updates the cache. Expired entries also
-        survive the cache auto-cleanup task so they remain available as fallback data.
+        survive the cache auto-cleanup task for 90 days, so they remain available as
+        fallback data.
     :param cache_none: Whether a None result is cached and served like any other value
         (a negative hit, e.g. "no lyrics exist for this track"). Set to False for
         methods where None signals a (transient) failure, so the call is retried on
@@ -163,7 +168,7 @@ def use_cache(
                         result = await func(self, *args, **kwargs)
                         if cache_none or result is not None:
                             await _store_task(result)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - provider code, a failed refresh keeps serving stale data
                         LOGGER.exception(
                             "Background cache refresh failed for %s/%s",
                             provider_id,
@@ -201,15 +206,22 @@ def use_cache(
                 outcome: _FlightOutcome[R] = _FlightOutcome()
                 try:
                     outcome.result = await _fetch_and_store()
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - any error is handed back to every waiting caller
                     outcome.error = err
                 return outcome
 
             # task_id folds concurrent callers for this key onto one execution, as long as
-            # they started under the same drop count of its entry
+            # they started under the same drop count of its entry and are all background work
+            # or all not: the fetch runs with the priority of the caller that started it, so a
+            # user's call never waits on a background fetch that the proxy budget holds back
             flight = self.mass.create_task(
                 _flight(),
-                task_id=_flight_id(provider_id, cache_key, drops),
+                task_id=_flight_id(
+                    provider_id,
+                    cache_key,
+                    drops,
+                    background=current_priority() is RequestPriority.LOW,
+                ),
                 task_name=f"cache_flight_{provider_id}",
             )
             if flight is asyncio.current_task():
@@ -225,8 +237,9 @@ def use_cache(
             # the cache write; callers get a clone each because they do mutate results in
             # place (per-user podcast resume state, for one)
             try:
-                return deepcopy(cast("R", outcome.result))
-            except Exception as err:
+                # copying a long listing takes long enough to hold up the event loop
+                return await asyncio.to_thread(deepcopy, cast("R", outcome.result))
+            except Exception as err:  # noqa: BLE001 - any object may refuse to be copied
                 LOGGER.warning(
                     "Cannot copy the shared result for %s/%s, callers share one object: %s",
                     provider_id,
@@ -335,14 +348,18 @@ def _lock(cache: CacheController, provider_id: str, func_name: str) -> asyncio.L
     return lock
 
 
-def _flight_id(provider_id: str, key: str, drops: int) -> str:
+def _flight_id(provider_id: str, key: str, drops: int, *, background: bool) -> str:
     """
-    Return the task id of the shared fetch of a key, one for each drop count of its entry.
+    Return the task id of the shared fetch of a key.
+
+    Each drop count of its entry gets its own id, and so does background work.
 
     :param provider_id: The provider id the key is kept under.
     :param key: The cache key of the call.
     :param drops: How often the families of calls the key belongs to were dropped.
+    :param background: Whether the call is background work.
     """
+    base = "cache_flight_background" if background else "cache_flight"
     # an entry that was never dropped keeps the plain id
-    prefix = f"cache_flight#{drops}" if drops else "cache_flight"
+    prefix = f"{base}#{drops}" if drops else base
     return f"{prefix}.{provider_id}.{key}"

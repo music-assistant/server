@@ -123,6 +123,7 @@ class _World:
         ]
         view = PlayerView(
             player_id=player_id,
+            own_queue_id=player_id,
             name=f"Player {player_id}",
             type=values.pop("type", PlayerType.PLAYER),
             features=values.pop("features", frozenset({PlayerFeature.SET_MEMBERS})),
@@ -150,12 +151,18 @@ def _plan(
     remove: tuple[str, ...] | None = None,
     *,
     new_content: bool = False,
+    on_request: bool = False,
     progress: GroupProgress | None = None,
 ) -> GroupPlan:
     """Plan a change on the world."""
     snapshot = world.snapshot() if isinstance(world, _World) else world
     change = GroupChange(
-        kind=kind, target_id=target, add=add, remove=remove, new_content=new_content
+        kind=kind,
+        target_id=target,
+        add=add,
+        remove=remove,
+        new_content=new_content,
+        on_request=on_request,
     )
     return plan_group_change(snapshot, change, progress)
 
@@ -247,6 +254,8 @@ def test_a_target_without_grouping_is_refused() -> None:
     plan = _plan(world, ChangeKind.ROUTE, "a", ("b",))
     assert isinstance(plan.steps[-1], Refuse)
     assert plan.steps[-1].error is UnsupportedFeaturedException
+    assert plan.steps[-1].translation_key == "player_cannot_group"
+    assert plan.steps[-1].translation_args == ("Player a",)
 
 
 def test_a_member_change_on_a_held_target_goes_to_its_group() -> None:
@@ -332,6 +341,15 @@ def test_a_leader_playing_its_own_queue_hands_the_group_over() -> None:
     assert plan.steps == (TransferLeadership(leader_id="a", remaining=("b", "c")),)
 
 
+def test_a_member_taken_out_with_the_leader_leaves_it_after_the_hand_over() -> None:
+    """The members left take the group over, and the member that is taken out leaves the leader."""
+    world = _World()
+    _leader_with_members(world, QueueView(queue_id="a", state=PLAYING))
+    plan = _plan(world, ChangeKind.MEMBERS, "a", None, ("a", "c", "x"))
+    assert plan.steps == (TransferLeadership(leader_id="a", remaining=("b",)),)
+    assert plan.join == Join(target_id="a", remove=("c",))
+
+
 @pytest.mark.parametrize(
     "queue",
     [
@@ -350,6 +368,35 @@ def test_a_leader_without_a_playing_queue_of_its_own_dissolves(queue: QueueView 
     assert "Dissolving sync group of player Player a as it is being removed from itself" in _notes(
         plan
     )
+
+
+@pytest.mark.parametrize("state", [PlaybackState.IDLE, PLAYING])
+def test_a_leader_taken_out_on_request_hands_its_own_queue_over(state: PlaybackState) -> None:
+    """On request the group is handed over also when the leader's own queue is idle."""
+    world = _World()
+    _leader_with_members(world, QueueView(queue_id="a", state=state))
+    plan = _plan(world, ChangeKind.MEMBERS, "a", None, ("a",), on_request=True)
+    assert plan.steps == (TransferLeadership(leader_id="a", remaining=("b", "c")),)
+
+
+@pytest.mark.parametrize(
+    ("queue", "member_type"),
+    [
+        (None, PlayerType.PLAYER),
+        (QueueView(queue_id="g", state=PlaybackState.IDLE), PlayerType.PLAYER),
+        (QueueView(queue_id="a", state=PlaybackState.IDLE), PlayerType.VISUALIZER),
+    ],
+    ids=["no queue", "a group's queue", "no member plays audio"],
+)
+def test_a_request_still_needs_a_queue_of_the_leaders_own_and_an_heir(
+    queue: QueueView | None, member_type: PlayerType
+) -> None:
+    """On request a leader without a queue of its own or a member that plays audio dissolves."""
+    world = _World()
+    _leader_with_members(world, queue, type=member_type)
+    plan = _plan(world, ChangeKind.MEMBERS, "a", None, ("a",), on_request=True)
+    assert not any(isinstance(step, TransferLeadership) for step in plan.steps)
+    assert plan.join == Join(target_id="a", remove=("b", "c"), stop_after=True)
 
 
 def test_a_group_of_displays_only_has_no_heir() -> None:
@@ -395,13 +442,17 @@ def test_the_heir_can_be_reached_on_the_groups_protocol(
     assert elect_ad_hoc_leader(world.snapshot(), "a", ["b", "c"]) == expected
 
 
-def test_a_player_that_can_not_play_audio_never_leads() -> None:
-    """A visualizer is passed over even when it comes first."""
+@pytest.mark.parametrize(
+    "player_type",
+    [PlayerType.DISPLAY, PlayerType.VISUALIZER, PlayerType.LIGHT, PlayerType.CONTROLLER],
+)
+def test_a_player_that_can_not_play_audio_never_leads(player_type: PlayerType) -> None:
+    """A display, visualizer, light or controller is passed over even when it comes first."""
     world = _World()
     world.protocol("airplay_a", "a", "airplay")
     world.player("a", "airplay_a")
     world.protocol("airplay_v", "v", "airplay")
-    world.player("v", "airplay_v", type=PlayerType.VISUALIZER)
+    world.player("v", "airplay_v", type=player_type)
     world.protocol("airplay_b", "b", "airplay")
     world.player("b", "airplay_b")
     assert elect_ad_hoc_leader(world.snapshot(), "a", ["v", "b"]) == "b"
@@ -665,21 +716,46 @@ def test_a_member_of_another_make_groups_over_a_shared_protocol() -> None:
     assert _decided(world, "s", ("w",))[0] == [("airplay_s", ("airplay_w",), ())]
 
 
-@pytest.mark.parametrize(("order", "native"), [(("w", "b"), ()), (("b", "w"), ("sonos_b",))])
-def test_an_idle_mixed_batch_depends_on_its_order(
-    order: tuple[str, str], native: tuple[str, ...]
-) -> None:
-    """
-    On an idle leader the order of a mixed request decides who groups natively.
-
-    w only has AirPlay: asked first, it takes the group to AirPlay and b follows there;
-    asked second, b has joined natively already.
-    This is a known shortcoming, kept as it was; this test changes when it is fixed.
-    """
+@pytest.mark.parametrize("order", [("w", "b"), ("b", "w")])
+def test_an_idle_mixed_batch_joins_the_protocol_one_member_needs(order: tuple[str, str]) -> None:
+    """On an idle leader b follows w onto AirPlay, whatever the order they are asked in."""
     world = _World()
     _mixed(world)
-    calls, _ = _decided(world, "s", order)
-    assert _members(calls, "sonos_s") == ([(native, ())] if native else [])
+    assert _decided(world, "s", order)[0] == [("airplay_s", ("airplay_w", "airplay_b"), ())]
+
+
+def test_a_native_member_follows_the_protocol_a_later_member_prefers() -> None:
+    """Member b, asked before n whose preferred output takes the group to AirPlay, joins it too."""
+    world = _World()
+    _mixed(world)
+    world.protocol("sonos_n", "n", "sonos", role=ProtocolRole.NATIVE)
+    world.protocol("airplay_n", "n", "airplay")
+    world.player("n", "sonos_n", "airplay_n", preferred_output="airplay_n")
+    world.protocols["sonos_s"] = replace(
+        world.protocols["sonos_s"], can_group_with=frozenset({"sonos_b", "sonos_n"})
+    )
+    world.players["s"] = replace(world.players["s"], can_group_with=frozenset({"b", "n", "w"}))
+    assert _decided(world, "s", ("b", "n"))[0] == [("airplay_s", ("airplay_n", "airplay_b"), ())]
+
+
+def test_the_protocol_a_member_needs_wins_over_another_members_preferred_output() -> None:
+    """
+    The protocol one member needs carries a member that prefers another output.
+
+    y only has Sendspin, so b joins Sendspin too, although b prefers AirPlay and is asked first.
+    """
+    world = _World()
+    world.protocol("sonos_s", "s", "sonos", role=ProtocolRole.NATIVE, can=("sonos_b",))
+    world.protocol("airplay_s", "s", "airplay")
+    world.protocol("sendspin_s", "s", "sendspin")
+    world.player("s", "sonos_s", "airplay_s", "sendspin_s", can_group_with=frozenset({"b", "y"}))
+    world.protocol("sonos_b", "b", "sonos", role=ProtocolRole.NATIVE)
+    world.protocol("airplay_b", "b", "airplay")
+    world.protocol("sendspin_b", "b", "sendspin")
+    world.player("b", "sonos_b", "airplay_b", "sendspin_b", preferred_output="airplay_b")
+    world.protocol("sendspin_y", "y", "sendspin")
+    world.player("y", "sendspin_y")
+    assert _decided(world, "s", ("b", "y"))[0] == [("sendspin_s", ("sendspin_y", "sendspin_b"), ())]
 
 
 @pytest.mark.parametrize("order", [("w", "b"), ("b", "w")])
@@ -701,6 +777,50 @@ def test_a_member_that_prefers_native_grouping_groups_natively() -> None:
     world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
     world.players["b"] = replace(world.players["b"], preferred_output="airplay_b")
     assert _members(_decided(world, "s", ("b",))[0], "sonos_s") == [(("sonos_b",), ())]
+
+
+def test_a_member_that_prefers_native_grouping_joins_the_protocol_the_group_plays_on() -> None:
+    """A group playing on a protocol that groups takes such a member on that protocol."""
+    world = _World()
+    _mixed(world, leader_state=PLAYING, active_output="airplay_s", group_members=("s", "w"))
+    world.protocols["airplay_s"] = replace(
+        world.protocols["airplay_s"], group_members=("airplay_s", "airplay_w")
+    )
+    world.players["w"] = replace(world.players["w"], synced_to="s", active_output="airplay_w")
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    assert _decided(world, "s", ("b",))[0] == [("airplay_s", ("airplay_b",), ())]
+
+
+def test_a_member_that_prefers_native_grouping_follows_a_batch_onto_a_protocol() -> None:
+    """A member asked after one that took the group onto a protocol joins that protocol too."""
+    world = _World()
+    _mixed(world)
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    assert _decided(world, "s", ("w", "b"))[0] == [("airplay_s", ("airplay_w", "airplay_b"), ())]
+
+
+@pytest.mark.parametrize("way", ["no_grouping", "no_output"])
+def test_a_member_that_prefers_native_grouping_groups_natively_beside_a_protocol(
+    way: str,
+) -> None:
+    """
+    It groups natively when the group's protocol does not group, or it can not play on it.
+
+    :param way: What keeps it off the group's protocol.
+    """
+    world = _World()
+    _mixed(world, leader_state=PLAYING, active_output="airplay_s")
+    world.protocols["sonos_b"] = replace(world.protocols["sonos_b"], prefers_native=True)
+    if way == "no_grouping":
+        world.protocols["airplay_s"] = replace(world.protocols["airplay_s"], features=PLAYS)
+    else:
+        world.players["b"] = replace(
+            world.players["b"],
+            outputs=tuple(
+                replace(o, available=o.domain != "airplay") for o in world.players["b"].outputs
+            ),
+        )
+    assert _decided(world, "s", ("b",))[0] == [("sonos_s", ("sonos_b",), ())]
 
 
 def test_a_members_preferred_output_carries_it() -> None:
@@ -1029,6 +1149,7 @@ def test_a_member_leaves_on_its_own_side_when_its_leader_is_away() -> None:
     step = _calls(_plan(world, ChangeKind.DETACH, "b"))[0]
     assert isinstance(step, Ungroup)
     assert step.protocol_id == "sonos_b"
+    assert (step.translation_key, step.translation_args) == ("group_leave_failed", ("Player b",))
     no_protocol = GroupingSnapshot(
         players={**world.players, "b": replace(world.players["b"], own_protocol=None)},
         protocols=world.protocols,
@@ -1036,6 +1157,10 @@ def test_a_member_leaves_on_its_own_side_when_its_leader_is_away() -> None:
     refusal = _plan(no_protocol, ChangeKind.DETACH, "b").steps[-1]
     assert isinstance(refusal, Refuse)
     assert refusal.error is PlayerUnavailableError
+    assert (refusal.translation_key, refusal.translation_args) == (
+        "group_leave_failed",
+        ("Player b",),
+    )
 
 
 def test_a_player_that_went_away_leaves_its_group_or_nothing_happens() -> None:

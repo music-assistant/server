@@ -6,14 +6,20 @@ import asyncio
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from music_assistant_models.enums import EventType, PlaybackState, QueueOption, SleepTimerMode
+from music_assistant_models.enums import (
+    EventType,
+    PlaybackState,
+    PlayerFeature,
+    QueueOption,
+    SleepTimerMode,
+)
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import Playlist
 
 from music_assistant.controllers.player_queues.constants import PLAYBACK_START_TIMEOUT
 from music_assistant.controllers.players.constants import PLAYER_LOCK_TIMEOUT
 
-from .harness import TEST_TRACK_URI
+from .harness import DEFAULT_FEATURES, TEST_TRACK_URI
 from .test_paused_queue import (
     OTHER_TRACK_URI,
     PLAYED_SECONDS,
@@ -65,7 +71,7 @@ async def _play_track_by_track(scenario: Scenario, speaker: FakeProtocol, player
     queue = _queue(scenario, player_id)
     assert queue.current_item is not None
     assert not queue.flow_mode
-    scenario.mass.player_queues.mark_item_served(player_id, queue.current_item.queue_item_id)
+    scenario.mass.player_queues.mark_item_served(queue.queue_id, queue.current_item.queue_item_id)
     await scenario.report(speaker, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time())
 
 
@@ -108,7 +114,7 @@ class _DynamicSource:
         Make the queue of a player one that was started from a dynamic playlist.
 
         :param scenario: The scenario the queue belongs to.
-        :param player_id: ID of the player, which is the id of its queue.
+        :param player_id: ID of the player whose queue it is.
         :param tracks: The tracks the playlist hands back when the queue asks for more.
         :param monkeypatch: Puts the playlist in the place of the music provider's.
         """
@@ -245,6 +251,142 @@ async def test_a_queue_whose_content_went_is_not_one_a_command_halted(
     assert not queues.queue_data(player_id).halted_by_command
 
 
+@pytest.mark.parametrize("discard", ["clear", "transfer"])
+@pytest.mark.parametrize("halt", ["none", "pause", "stop"])
+async def test_a_track_added_to_an_emptied_queue_plays_from_its_start(
+    scenario: Scenario, halt: str, discard: str
+) -> None:
+    """
+    A track added to a queue that was emptied part way through a track plays from its start.
+
+    :param halt: How the playback was halted before the queue was emptied; none empties the
+        queue while it plays.
+    :param discard: How the queue is emptied.
+    """
+    speaker, player_id = await _speaker(scenario, can_pause=True)
+    target = scenario.provider("sendspin").protocol("sendspin-hall", "Hall")
+    if discard == "transfer":
+        await scenario.register(target)
+        await scenario.idle()
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    if halt == "pause":
+        await scenario.mass.players.cmd_pause(player_id)
+        await scenario.advance(1)
+    elif halt == "stop":
+        await _stop(scenario, speaker, player_id)
+    queues = scenario.mass.player_queues
+    if discard == "clear":
+        queues.clear(player_id)
+    else:
+        target_id = scenario.single_player(target).player_id
+        await queues.transfer_queue(player_id, target_id, auto_play=False)
+    await scenario.settle()
+    if halt != "stop":
+        # the speaker was stopped as the queue was emptied
+        await _forget_position(scenario, speaker)
+    await scenario.advance(SETTLE_SECONDS + 1)
+    assert _queue(scenario, player_id).resume_pos == 0
+
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await scenario.mass.players.cmd_play(player_id)
+    await scenario.settle()
+
+    assert speaker.commands[-1][0] == "play_media"
+    assert _position(scenario, player_id) == Position(
+        state=PlaybackState.PLAYING,
+        ended=False,
+        current_index=0,
+        uri=OTHER_TRACK_URI,
+        elapsed_time=0,
+        resume_pos=0,
+    )
+
+
+@pytest.mark.parametrize("delay", ["late report", "stop behind a command"])
+async def test_a_track_added_to_a_queue_cleared_while_it_played_plays_from_its_start(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, delay: str
+) -> None:
+    """
+    A track added to a queue that was cleared while it played plays from its start.
+
+    :param delay: What holds the stop of the clear back: the speaker takes a second to stop
+        and reports its position in the cleared stream meanwhile, or another command holds the
+        player for a second while the speaker plays on.
+    """
+    speaker, player_id = await _speaker(scenario, can_pause=True)
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    queues = scenario.mass.player_queues
+    if delay == "late report":
+        stop = speaker.stop
+
+        async def _stop_slowly() -> None:
+            await asyncio.sleep(1)
+            await stop()
+
+        monkeypatch.setattr(speaker, "stop", _stop_slowly)
+        queues.clear(player_id)
+        await scenario.report(
+            speaker, elapsed_time=PLAYED_SECONDS, elapsed_time_last_updated=scenario.wall_time()
+        )
+        await scenario.advance(1)
+    else:
+        async with scenario.mass.players.get_group_and_player_lock(player_id):
+            queues.clear(player_id)
+            await scenario.advance(1)
+        await scenario.settle()
+    await _forget_position(scenario, speaker)
+    await scenario.advance(SETTLE_SECONDS + 1)
+
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await scenario.mass.players.cmd_play(player_id)
+    await scenario.settle()
+
+    assert speaker.commands[-1][0] == "play_media"
+    assert _position(scenario, player_id) == Position(
+        state=PlaybackState.PLAYING,
+        ended=False,
+        current_index=0,
+        uri=OTHER_TRACK_URI,
+        elapsed_time=0,
+        resume_pos=0,
+    )
+
+
+async def test_a_track_added_to_an_empty_queue_that_kept_a_position_plays_from_its_start(
+    scenario: Scenario,
+) -> None:
+    """
+    A track added to an empty queue that still holds a position plays from its start.
+
+    The queue was stopped part way through a track and cleared, and was saved with the position
+    of that track, which it gets back at a start of the server.
+    """
+    speaker, player_id = await _speaker(scenario, can_pause=True)
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    await _stop(scenario, speaker, player_id)
+    queues = scenario.mass.player_queues
+    queues.clear(player_id)
+    await scenario.settle()
+    _queue(scenario, player_id).resume_pos = PLAYED_SECONDS
+
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await scenario.mass.players.cmd_play(player_id)
+    await scenario.settle()
+
+    assert speaker.commands[-1][0] == "play_media"
+    assert _position(scenario, player_id) == Position(
+        state=PlaybackState.PLAYING,
+        ended=False,
+        current_index=0,
+        uri=OTHER_TRACK_URI,
+        elapsed_time=0,
+        resume_pos=0,
+    )
+
+
 @pytest.mark.parametrize("halt", ["pause", "stop"])
 @pytest.mark.parametrize("seconds_idle", [0.2, 1.2, 2.2, 3.2, 4.2])
 async def test_a_queue_halted_in_a_new_playback_is_not_ended_for_the_one_before(
@@ -272,7 +414,8 @@ async def test_a_queue_halted_in_a_new_playback_is_not_ended_for_the_one_before(
 
     halted = _position(scenario, player_id)
     assert halted == Position(
-        state=PlaybackState.IDLE,
+        # a pause shows until the pause timeout
+        state=PlaybackState.PAUSED if halt == "pause" else PlaybackState.IDLE,
         ended=False,
         current_index=0,
         uri=TEST_TRACK_URI,
@@ -281,6 +424,9 @@ async def test_a_queue_halted_in_a_new_playback_is_not_ended_for_the_one_before(
     )
     await scenario.advance(SETTLE_SECONDS + 2)
     assert _position(scenario, player_id) == halted
+    # the pause timeout is 30 s
+    await scenario.advance(30)
+    assert _position(scenario, player_id) == halted._replace(state=PlaybackState.IDLE)
 
 
 @pytest.mark.parametrize("dynamic", [False, True], ids=["plain", "dynamic source"])
@@ -356,7 +502,7 @@ async def test_a_queue_paused_while_its_dynamic_source_is_fetched_stays_paused(
     await _pause_by_stop(scenario, speaker, player_id)
     paused = _position(scenario, player_id)
     assert (paused.state, paused.ended, paused.resume_pos) == (
-        PlaybackState.IDLE,
+        PlaybackState.PAUSED,
         False,
         PLAYED_SECONDS,
     )
@@ -521,7 +667,7 @@ async def test_a_play_that_looks_up_its_music_as_the_queue_would_end_plays(
     unsubscribe = scenario.mass.subscribe(
         lambda event: shown_ended.append(event.data.ended),
         EventType.QUEUE_UPDATED,
-        player_id,
+        queues.queue_id_for(player_id),
     )
     speaker.commands.clear()
     monkeypatch.setattr(queues, "_resolve_play_media_entry", _slow_lookup)
@@ -750,19 +896,65 @@ async def test_a_play_that_fails_leaves_a_paused_queue_paused(
 async def test_a_queue_stopped_by_its_sleep_timer_at_the_end_is_taken_for_ended(
     scenario: Scenario,
 ) -> None:
-    """A sleep timer that stops the queue at the end of its last track ends the queue."""
+    """A sleep timer that stops the queue at the end of its last track ends the queue at once."""
     speaker, player_id = await _speaker(scenario, can_pause=False)
     await _play_in_flow_mode(scenario, speaker, player_id)
     await scenario.advance(PLAYED_SECONDS)
     scenario.mass.players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
 
-    # the speaker has more audio than the track lasts, so the server stops it
-    await scenario.advance(TRACK_SECONDS)
+    # the speaker has more audio than the track lasts, so the server stops it at the track end;
+    # the queue is read a second later
+    await scenario.advance(TRACK_SECONDS - PLAYED_SECONDS + 1)
 
     assert speaker.commands[-1] == ("stop",)
     position = _position(scenario, player_id)
     assert (position.state, position.ended) == (PlaybackState.IDLE, True)
     assert not scenario.mass.player_queues.queue_data(player_id).halted_by_command
+
+
+async def test_a_sleep_timer_stops_a_speaker_before_it_plays_the_track_it_holds(
+    scenario: Scenario,
+) -> None:
+    """
+    A sleep timer to the end of a track stops the speaker before it starts the next track.
+
+    The speaker was handed that next track ahead of time and starts it on its own at the end of
+    the track it plays, before it reports that end. The queue waits on the next track at its start.
+    """
+    sendspin = await scenario.add_provider("sendspin")
+    speaker = sendspin.protocol(
+        "sendspin-kitchen", "Kitchen", supported_features={*DEFAULT_FEATURES, PlayerFeature.ENQUEUE}
+    )
+    await scenario.register(speaker)
+    await scenario.idle()
+    player_id = scenario.single_player(speaker).player_id
+    queues = scenario.mass.player_queues
+    await _play_track_by_track(scenario, speaker, player_id)
+    await queues.play_media(player_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    items = queues.items(player_id)
+    queues.track_loaded_in_buffer(queues.queue_id_for(player_id), items[0].queue_item_id)
+    await scenario.advance(PLAYED_SECONDS)
+    enqueued = [command[1] for command in speaker.commands if command[0] == "enqueue_next_media"]
+    assert [media.queue_item_id for media in enqueued] == [items[1].queue_item_id]
+    scenario.mass.players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
+    await scenario.settle()
+    speaker.commands.clear()
+
+    await scenario.advance(TRACK_SECONDS - PLAYED_SECONDS - 2)
+    assert speaker.commands == []
+    await scenario.advance(1)
+    assert speaker.commands == [("stop",)]
+
+    await scenario.advance(SETTLE_SECONDS + 1)
+    position = _position(scenario, player_id)
+    assert (position.state, position.ended, position.current_index, position.uri) == (
+        PlaybackState.IDLE,
+        False,
+        1,
+        OTHER_TRACK_URI,
+    )
+    assert position.elapsed_time == 0
+    assert scenario.mass.players.get_sleep_timer(player_id) is None
 
 
 async def test_a_queue_that_played_out_is_refilled_from_its_dynamic_source(

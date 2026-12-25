@@ -489,7 +489,6 @@ def test_initialize_models_uses_expected_components(provider: SmartFadesProvider
     """Model initialization wires the expected local and third-party components."""
     beat_model = Mock()
     original_beat_module = beat_model.model
-    quantized_beat_module = Mock()
     beat_post_processor = Mock()
     skey_vqt, skey_chromanet, skey_crop = Mock(), Mock(), Mock()
     spectral_centroid = Mock()
@@ -502,10 +501,6 @@ def test_initialize_models_uses_expected_components(provider: SmartFadesProvider
             "music_assistant.providers.smart_fades.provider.Spect2Frames",
             return_value=beat_model,
         ) as spect2frames,
-        patch(
-            "music_assistant.providers.smart_fades.provider.torch.ao.quantization.quantize_dynamic",
-            return_value=quantized_beat_module,
-        ) as quantize_dynamic,
         patch(
             "music_assistant.providers.smart_fades.provider.DBNDownBeatTracker",
             return_value=beat_post_processor,
@@ -526,12 +521,7 @@ def test_initialize_models_uses_expected_components(provider: SmartFadesProvider
         models = provider._initialize_models()
 
     spect2frames.assert_called_once_with(checkpoint_path="small0", device="cpu")
-    quantize_dynamic.assert_called_once_with(
-        original_beat_module,
-        {torch.nn.Linear},
-        dtype=torch.qint8,
-    )
-    assert beat_model.model is quantized_beat_module
+    assert beat_model.model is original_beat_module
     assert models.beat_this is beat_model
     assert models.beat_this_post_processor is beat_post_processor
     assert models.skey_vqt is skey_vqt

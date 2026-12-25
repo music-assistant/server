@@ -19,8 +19,8 @@ class BackendEventType(StrEnum):
     # session lifecycle: this device became / stopped being the active Spotify device
     SESSION_ACTIVE = "session_active"
     SESSION_INACTIVE = "session_inactive"
-    # playback state reported by the backend (BUFFERING is informational: reserved
-    # for backends that report it, the provider does not act on it)
+    # playback state reported by the backend (BUFFERING: the session plays but waits for
+    # audio; reserved for backends that report it)
     PLAYING = "playing"
     PAUSED = "paused"
     STOPPED = "stopped"
@@ -75,8 +75,8 @@ class BackendTrackMetadata:
     artist: str | None = None
     album: str | None = None
     image_url: str | None = None
-    duration: int | None = None
-    position: int = 0
+    duration: float | None = None
+    position: float = 0
 
 
 class QueueEntrySource(StrEnum):
@@ -142,18 +142,21 @@ class BackendEvent:
     events) and ``options`` the session's playback options (OPTIONS_CHANGED
     events). ``provider_wide`` applies to FATAL_ERROR events only: it marks a
     failure of the engine as a whole rather than of this one daemon.
+    ``correction`` applies to POSITION events only: it marks a position that
+    corrects an earlier report while playback continues, which is never a seek.
     """
 
     type: BackendEventType
     context_uri: str | None = None
     track_uri: str | None = None
     metadata: BackendTrackMetadata | None = None
-    position: int | None = None
+    position: float | None = None
     volume: int | None = None
     error: str | None = None
     queue: BackendQueueState | None = None
     options: BackendPlaybackOptions | None = None
     provider_wide: bool = False
+    correction: bool = False
 
 
 # Awaited by the backend for every normalized event, in emit order.

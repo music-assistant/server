@@ -7,7 +7,7 @@ import logging
 import re
 import time
 from asyncio import Semaphore
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +24,7 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     UnplayableMediaError,
 )
@@ -51,14 +52,16 @@ from qqmusic_api import (
     CredentialRefreshError,
     LoginError,
     NetworkError,
+    RatelimitedError,
 )
 from qqmusic_api import Client as QQClient
 from qqmusic_api.modules.search import SearchType
 from qqmusic_api.modules.singer import TabType
-from qqmusic_api.modules.song import SongFileInfo, SongFileType, SpecialSongFileType
+from qqmusic_api.modules.song import SongFileInfo, SongFileType, SongQueryInfo, SpecialSongFileType
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.setup_flow import SetupFlowError
 
@@ -111,10 +114,11 @@ SUPPORTED_FEATURES = {
 }
 
 _LRC_TIMESTAMP_PATTERN = re.compile(r"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]")
-_RECOMMEND_GUESS_TTL = 60 * 60
-_RECOMMEND_NEWSONG_TTL = 60 * 60 * 6
-_RECOMMEND_PLAYLIST_TTL = 60 * 60 * 6
 _CDN_DISPATCH_CACHE_KEY = "cdn_dispatch_sips_v1"
+_QQ_API_RATE_LIMIT = 2
+_QQ_API_RATE_PERIOD = 1.0
+_QQ_RATE_LIMIT_BACKOFF = 30
+_QUERY_SONG_BATCH_SIZE = 50
 
 
 async def setup(
@@ -144,11 +148,11 @@ class QQMusicProvider(MusicProvider):
     _qq_lyric: Any = None
     _qq_recommend: Any = None
     _api_semaphore: Semaphore
+    _throttler: ThrottlerManager
     _credential_refresh_lock: asyncio.Lock
     _last_credential_check_monotonic: float
     _musicid: int = 0
     _euin: str = ""
-    _recommend_payload_cache: dict[str, tuple[float, Any]]
     _cdn_dispatch_lock: asyncio.Lock
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
@@ -206,10 +210,13 @@ class QQMusicProvider(MusicProvider):
         logging.getLogger("qqmusicapi").setLevel(self.logger.level + 10)
         self._credential = credential
         self._api_semaphore = Semaphore(4)
+        self._throttler = ThrottlerManager(
+            rate_limit=_QQ_API_RATE_LIMIT,
+            period=_QQ_API_RATE_PERIOD,
+        )
         self._credential_refresh_lock = asyncio.Lock()
         self._last_credential_check_monotonic = 0.0
         self._musicid = int(self._credential.musicid)
-        self._recommend_payload_cache = {}
         self._cdn_dispatch_lock = asyncio.Lock()
         self.logger.info("QQ Music authenticated for uin %s", self._musicid)
         # Persist complete credential once on init so legacy configs gain refresh fields.
@@ -241,6 +248,7 @@ class QQMusicProvider(MusicProvider):
             ),
         ]
 
+    @use_cache(3600, allow_expired_cache=True)
     async def get_recommendation_items(
         self, item_id: str
     ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
@@ -251,44 +259,509 @@ class QQMusicProvider(MusicProvider):
         """
         items: UniqueList[MediaItemType | ItemMapping | BrowseFolder] = UniqueList()
         if item_id == "guess_recommend":
-            guess_response = await self._get_recommend_payload_cached(
-                "guess_recommend",
-                _RECOMMEND_GUESS_TTL,
-                self._qq_recommend.get_guess_recommend,
-            )
-            for song in guess_response.songs:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    items.append(self._parse_track(song.model_dump()))
+            guess_response = await self._run_with_session(self._qq_recommend.get_guess_recommend())
+            items.extend(self._parse_items(self._parse_track, guess_response.songs))
             if not items:
                 # Fall back to radar recommendations when the personalised
                 # guess endpoint yields no usable tracks.
-                radar_response = await self._get_recommend_payload_cached(
-                    "guess_recommend_radar",
-                    _RECOMMEND_GUESS_TTL,
-                    self._qq_recommend.get_radar_recommend,
+                radar_response = await self._run_with_session(
+                    self._qq_recommend.get_radar_recommend()
                 )
-                for song in radar_response.songs:
-                    with suppress(InvalidDataError, TypeError, ValueError):
-                        items.append(self._parse_track(song.model_dump()))
+                items.extend(self._parse_items(self._parse_track, radar_response.songs))
         elif item_id == "new_songs":
-            new_song_response = await self._get_recommend_payload_cached(
-                "new_songs",
-                _RECOMMEND_NEWSONG_TTL,
-                self._qq_recommend.get_recommend_newsong,
+            new_song_response = await self._run_with_session(
+                self._qq_recommend.get_recommend_newsong()
             )
-            for song in new_song_response.songs:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    items.append(self._parse_track(song.model_dump()))
+            items.extend(self._parse_items(self._parse_track, new_song_response.songs))
         elif item_id == "recommended_playlists":
-            playlist_response = await self._get_recommend_payload_cached(
-                "recommended_playlists",
-                _RECOMMEND_PLAYLIST_TTL,
-                self._qq_recommend.get_recommend_songlist,
+            playlist_response = await self._run_with_session(
+                self._qq_recommend.get_recommend_songlist()
             )
-            for playlist in playlist_response.songlists:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    items.append(self._parse_playlist(playlist.model_dump()))
+            items.extend(self._parse_items(self._parse_playlist, playlist_response.songlists))
         return items
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """Handle unload/close of provider."""
+        if self._qq_client:
+            await self._qq_client.close()
+        self._qq_client = None
+        await super().unload(is_removed)
+
+    @use_cache(3600 * 3)
+    async def search(
+        self,
+        search_query: str,
+        media_types: list[MediaType],
+        limit: int = 5,
+    ) -> SearchResults:
+        """Perform search on QQ Music."""
+        result = SearchResults()
+        if MediaType.TRACK in media_types:
+            response = await self._run_with_session(
+                self._qq_search.search_by_type(search_query, SearchType.SONG, num=limit)
+            )
+            result.tracks = self._parse_items(self._parse_track, response.song[:limit])
+
+        if MediaType.ALBUM in media_types:
+            response = await self._run_with_session(
+                self._qq_search.search_by_type(search_query, SearchType.ALBUM, num=limit)
+            )
+            result.albums = self._parse_items(self._parse_album, response.album[:limit])
+
+        if MediaType.ARTIST in media_types:
+            response = await self._run_with_session(
+                self._qq_search.search_by_type(search_query, SearchType.SINGER, num=limit)
+            )
+            result.artists = self._parse_items(self._parse_artist, response.singer[:limit])
+
+        if MediaType.PLAYLIST in media_types:
+            response = await self._run_with_session(
+                self._qq_search.search_by_type(search_query, SearchType.SONGLIST, num=limit)
+            )
+            result.playlists = self._parse_items(self._parse_playlist, response.songlist[:limit])
+        return result
+
+    @use_cache(3600 * 24 * 7)
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        """Get full artist details by id."""
+        if prov_artist_id.isdigit():
+            raise MediaNotFoundError(
+                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch artist details"
+            )
+        response = await self._run_with_session(self._qq_singer.get_info(prov_artist_id))
+        artist_obj = response.singer.model_dump()
+        if not artist_obj.get("name"):
+            artist_obj["name"] = response.base_info.name
+        if not artist_obj.get("singer_pic"):
+            artist_obj["avatar_url"] = response.base_info.avatar
+        if not artist_obj.get("mid"):
+            raise MediaNotFoundError(f"Artist {prov_artist_id} not found")
+        return self._parse_artist(artist_obj)
+
+    @use_cache(3600 * 12, allow_expired_cache=True)
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        """Get all albums for artist."""
+        if prov_artist_id.isdigit():
+            raise MediaNotFoundError(
+                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch albums"
+            )
+        try:
+            tab_response = await self._run_with_session(
+                self._qq_singer.get_tab_detail(
+                    prov_artist_id,
+                    TabType.ALBUM,
+                    page=1,
+                    num=100,
+                )
+            )
+            source_albums = tab_response.album_tab.albums
+        except MediaNotFoundError:
+            source_albums = []
+        if not source_albums:
+            fallback_response = await self._run_with_session(
+                self._qq_singer.get_album_list(
+                    prov_artist_id,
+                    num=100,
+                    page=1,
+                )
+            )
+            source_albums = fallback_response.album_list
+        return self._parse_items(
+            lambda album_obj: self._parse_album(
+                {
+                    **album_obj,
+                    "singers": [{"mid": prov_artist_id, "name": album_obj["singer_name"]}],
+                }
+            ),
+            source_albums,
+        )
+
+    @use_cache(3600 * 6, allow_expired_cache=True)
+    async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
+        """Get tracks for artist."""
+        if prov_artist_id.isdigit():
+            raise MediaNotFoundError(
+                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch tracks"
+            )
+        return await self._get_artist_song_list(prov_artist_id)
+
+    @use_cache(3600 * 6, allow_expired_cache=True)
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Get top tracks for artist."""
+        if prov_artist_id.isdigit():
+            raise MediaNotFoundError(
+                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch top tracks"
+            )
+        return await self._get_artist_song_list(prov_artist_id)
+
+    @use_cache(3600 * 24 * 7)
+    async def get_album(self, prov_album_id: str) -> Album:
+        """Get full album details by id."""
+        album_value: str | int = int(prov_album_id) if prov_album_id.isdigit() else prov_album_id
+        response = await self._run_with_session(self._qq_album.get_detail(album_value))
+        album_obj = response.album.model_dump()
+        album_obj["singers"] = [singer.model_dump() for singer in response.singers]
+        if not album_obj.get("mid"):
+            raise MediaNotFoundError(f"Album {prov_album_id} returned unexpected payload")
+        return self._parse_album(album_obj)
+
+    @use_cache(3600 * 24 * 7, allow_expired_cache=True)
+    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
+        """Get album tracks for album id."""
+        album_value: str | int = int(prov_album_id) if prov_album_id.isdigit() else prov_album_id
+        response = await self._run_with_session(
+            self._qq_album.get_song(album_value, num=300, page=1)
+        )
+        return [self._parse_track(song.model_dump()) for song in response.song_list if song.mid]
+
+    @use_cache(3600 * 24 * 7, cache_checksum="qqmusic_lyrics_v2")
+    async def get_track(self, prov_track_id: str) -> Track:
+        """Get full track details by id."""
+        track_value: str | int = int(prov_track_id) if prov_track_id.isdigit() else prov_track_id
+        response = await self._run_with_session(self._qq_song.get_detail(track_value))
+        if not response.track.mid:
+            raise MediaNotFoundError(f"Track {prov_track_id} not found")
+        track = self._parse_track(response.track.model_dump())
+        try:
+            # Prefer normal lyric first: this is typically LRC and works best for MA synced scroll.
+            lyric_response = await self._run_with_session(
+                self._qq_lyric.get_lyric(prov_track_id, qrc=False, trans=True)
+            )
+            lyric_text = lyric_response.lyric.strip()
+            trans_text = lyric_response.trans.strip()
+            # Fallback to QRC when standard lyric is empty/unavailable.
+            if not lyric_text:
+                lyric_response = await self._run_with_session(
+                    self._qq_lyric.get_lyric(prov_track_id, qrc=True, trans=True)
+                )
+                lyric_text = lyric_response.lyric.strip()
+                trans_text = lyric_response.trans.strip() or trans_text
+            if lyric_text:
+                if _LRC_TIMESTAMP_PATTERN.search(lyric_text):
+                    track.metadata.lrc_lyrics = normalize_qq_lyric_text(lyric_text)
+                else:
+                    # QRC (e.g. [36438,1880]当(36438,161)...) -> LRC for synced display.
+                    qrc_lrc = qrc_to_lrc(lyric_text)
+                    if qrc_lrc:
+                        track.metadata.lrc_lyrics = qrc_lrc
+                track.metadata.lyrics = normalize_qq_lyric_text(lyric_text)
+            if trans_text:
+                trans_text = normalize_qq_lyric_text(trans_text)
+                if track.metadata.lyrics:
+                    track.metadata.lyrics = f"{track.metadata.lyrics}\n\n{trans_text}".strip()
+                else:
+                    track.metadata.lyrics = trans_text
+        except MusicAssistantError as err:
+            self.logger.debug("Failed to load QQ Music lyrics for %s: %s", prov_track_id, err)
+        return track
+
+    async def get_library_artists(self) -> AsyncGenerator[Artist]:
+        """Retrieve followed artists from QQ Music."""
+        euin = await self._ensure_user_euin()
+        page = 1
+        num = 100
+        total_yielded = 0
+        while True:
+            response = await self._run_with_session(
+                self._qq_user.get_follow_singers(
+                    euin,
+                    page=page,
+                    num=num,
+                )
+            )
+            if not response.users:
+                break
+            for artist in response.users:
+                await asyncio.sleep(0)
+                artist_obj = artist.model_dump()
+                try:
+                    yield self._parse_artist(artist_obj)
+                    total_yielded += 1
+                except (InvalidDataError, TypeError, ValueError) as error:
+                    mapping = get_artist_mapping(artist_obj, self.instance_id)
+                    item_id = mapping.item_id if mapping else None
+                    self.report_skipped_sync_item(MediaType.ARTIST, item_id, error)
+                    continue
+            if len(response.users) < num:
+                break
+            page += 1
+        self.logger.info("QQ library artists sync yielded %s artist(s)", total_yielded)
+
+    async def get_library_tracks(self) -> AsyncGenerator[Track]:
+        """Retrieve library tracks from QQ Music."""
+        euin = await self._ensure_user_euin()
+        page = 1
+        num = 100
+        yielded = 0
+        total = None
+        while True:
+            response = await self._run_with_session(
+                self._qq_user.get_fav_song(euin, page=page, num=num)
+            )
+            if total is None:
+                total = response.total
+            if not response.songs:
+                break
+            for song in response.songs:
+                await asyncio.sleep(0)
+                try:
+                    yield self._parse_track(song.model_dump())
+                    yielded += 1
+                except (InvalidDataError, TypeError, ValueError) as error:
+                    self.report_skipped_sync_item(MediaType.TRACK, song.mid or None, error)
+                    continue
+            if total and yielded >= total:
+                break
+            page += 1
+
+    async def get_library_albums(self) -> AsyncGenerator[Album]:
+        """Retrieve library albums from QQ Music."""
+        euin = await self._ensure_user_euin()
+        page = 1
+        num = 100
+        total_yielded = 0
+        while True:
+            response = await self._run_with_session(
+                self._qq_user.get_fav_album(euin, page=page, num=num)
+            )
+            if not response.albums:
+                break
+            for album in response.albums:
+                await asyncio.sleep(0)
+                album_obj = album.model_dump()
+                try:
+                    yield self._parse_album(album_obj)
+                    total_yielded += 1
+                except (InvalidDataError, TypeError, ValueError) as error:
+                    self.report_skipped_sync_item(MediaType.ALBUM, album.mid or None, error)
+                    continue
+            if len(response.albums) < num:
+                break
+            page += 1
+        self.logger.info("QQ library albums sync yielded %s album(s)", total_yielded)
+
+    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
+        """Retrieve user playlists from QQ Music."""
+        euin = await self._ensure_user_euin()
+        created = await self._run_with_session(self._qq_user.get_created_songlist(self._musicid))
+        for playlist in created.playlists:
+            await asyncio.sleep(0)
+            playlist_obj = playlist.model_dump()
+            try:
+                yield self._parse_playlist(playlist_obj, is_editable=True)
+            except (InvalidDataError, TypeError, ValueError) as error:
+                self.report_skipped_sync_item(
+                    MediaType.PLAYLIST, self._skipped_playlist_id(playlist_obj), error
+                )
+                continue
+
+        page = 1
+        num = 100
+        while True:
+            response = await self._run_with_session(
+                self._qq_user.get_fav_songlist(euin, page=page, num=num)
+            )
+            if not response.playlists:
+                break
+            for playlist in response.playlists:
+                await asyncio.sleep(0)
+                playlist_obj = playlist.model_dump()
+                try:
+                    yield self._parse_playlist(playlist_obj)
+                except (InvalidDataError, TypeError, ValueError) as error:
+                    self.report_skipped_sync_item(
+                        MediaType.PLAYLIST, self._skipped_playlist_id(playlist_obj), error
+                    )
+                    continue
+            if len(response.playlists) < num:
+                break
+            page += 1
+
+    @use_cache(3600 * 3)
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """Get full playlist details by id."""
+        dissid, dirid = self._parse_playlist_id(prov_playlist_id)
+        response = await self._run_with_session(
+            self._qq_songlist.get_detail(
+                songlist_id=dissid,
+                dirid=dirid,
+                num=1,
+                page=1,
+                onlysong=False,
+            )
+        )
+        if not response.info.id:
+            raise MediaNotFoundError(f"Playlist {prov_playlist_id} not found")
+        # Ensure parsed playlist keeps composite id including dirid.
+        playlist_obj = response.info.model_dump()
+        playlist_obj.update(id=dissid, dirid=dirid)
+        return self._parse_playlist(
+            playlist_obj, is_editable=response.info.creator.musicid == self._musicid
+        )
+
+    @use_cache(3600, allow_expired_cache=True)
+    async def get_playlist_tracks(
+        self,
+        prov_playlist_id: str,
+        page: int = 0,
+    ) -> list[Track]:
+        """Get playlist tracks for given playlist id."""
+        dissid, dirid = self._parse_playlist_id(prov_playlist_id)
+        response = await self._run_with_session(
+            self._qq_songlist.get_detail(
+                songlist_id=dissid,
+                dirid=dirid,
+                num=200,
+                page=page + 1,
+                onlysong=True,
+            )
+        )
+        results: list[Track] = []
+        for index, song in enumerate(response.songs, start=1 + page * 200):
+            await asyncio.sleep(0)
+            try:
+                track = self._parse_track(song.model_dump())
+                track.position = index
+                results.append(track)
+            except InvalidDataError as err:
+                self.logger.warning(
+                    "Skipping malformed QQ Music playlist track at position %s: %s",
+                    index,
+                    err,
+                )
+                continue
+        return results
+
+    async def create_playlist(self, name: str, media_types: set[MediaType]) -> Playlist:
+        """Create a new playlist on provider with given name."""
+        created = await self._run_with_session(self._qq_songlist.create(dirname=name))
+        if created.id <= 0 or created.dirid <= 0:
+            raise InvalidDataError("QQ Music create playlist response missing dirid")
+        return await self.get_playlist(self._build_playlist_id(created.id, created.dirid))
+
+    async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
+        """Add track(s) to playlist."""
+        dissid, dirid = self._parse_playlist_id(prov_playlist_id)
+        target_dirid = dirid or dissid
+        if target_dirid <= 0:
+            raise InvalidDataError("QQ Music playlist id is invalid for playlist edit")
+        resolved_song_info = await self._resolve_song_info_batch(prov_track_ids)
+        song_info: list[tuple[int, int]] = []
+        for track_id in prov_track_ids:
+            if track_song_info := resolved_song_info.get(track_id):
+                song_info.append(track_song_info)
+            else:
+                self.logger.warning(
+                    "Skipping track %s while adding to playlist: not found on QQ Music", track_id
+                )
+        if not song_info:
+            raise InvalidDataError("No valid QQ Music tracks to add")
+        if not await self._run_with_session(
+            self._qq_songlist.add_songs(
+                dirid=target_dirid,
+                song_info=song_info,
+                tid=dissid,
+            )
+        ):
+            raise InvalidDataError(f"QQ Music refused to add tracks to playlist {prov_playlist_id}")
+
+    async def remove_playlist_tracks(
+        self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
+    ) -> None:
+        """Remove track(s) from playlist."""
+        dissid, dirid = self._parse_playlist_id(prov_playlist_id)
+        target_dirid = dirid or dissid
+        if target_dirid <= 0:
+            raise InvalidDataError("QQ Music playlist id is invalid for playlist edit")
+        song_info: list[tuple[int, int]] = []
+        target_positions = set(positions_to_remove)
+        page = 0
+        while target_positions:
+            response = await self._run_with_session(
+                self._qq_songlist.get_detail(
+                    songlist_id=dissid,
+                    dirid=dirid,
+                    num=200,
+                    page=page + 1,
+                    onlysong=True,
+                )
+            )
+            for position, song in enumerate(response.songs, start=page * 200 + 1):
+                if position not in target_positions:
+                    continue
+                if song.id > 0:
+                    song_info.append((song.id, song.type))
+                target_positions.remove(position)
+            if not response.hasmore or not response.songs:
+                break
+            page += 1
+        if not song_info:
+            return
+        if not await self._run_with_session(
+            self._qq_songlist.del_songs(
+                dirid=target_dirid,
+                song_info=song_info,
+                tid=dissid,
+            )
+        ):
+            raise InvalidDataError(
+                f"QQ Music refused to remove tracks from playlist {prov_playlist_id}"
+            )
+
+    @use_cache(3600 * 24, allow_expired_cache=True)
+    async def get_similar_artists(self, prov_artist_id: str, limit: int = 25) -> list[Artist]:
+        """Retrieve a dynamic list of similar artists based on the provided artist."""
+        if prov_artist_id.isdigit():
+            raise MediaNotFoundError(
+                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch similar artists"
+            )
+        response = await self._run_with_session(
+            self._qq_singer.get_similar(prov_artist_id, number=limit)
+        )
+        return self._parse_items(self._parse_artist, response.singerlist)[:limit]
+
+    @use_cache(3600 * 24, allow_expired_cache=True)
+    async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
+        """Retrieve a dynamic list of similar tracks based on the provided track."""
+        song_id = await self._resolve_song_id(prov_track_id)
+        response = await self._run_with_session(self._qq_song.get_similar_song(song_id))
+        songs = [song for group in response.song for song in group.song]
+        return self._parse_items(self._parse_track, songs)[:limit]
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Return streamdetails for given track id."""
+        if media_type != MediaType.TRACK:
+            raise MediaNotFoundError(f"Unsupported media type {media_type}")
+        track_response = await self._run_with_session(self._qq_song.get_detail(item_id))
+        track = track_response.track
+        if not track.mid:
+            raise MediaNotFoundError(f"Track {item_id} not found")
+        (
+            stream_url,
+            selected_file_type,
+            is_preview_stream,
+            preview_duration,
+            stream_expiration,
+        ) = await self._resolve_stream_url(item_id, track)
+
+        if not stream_url:
+            raise UnplayableMediaError(
+                f"No playable stream URL returned for track {item_id} "
+                f"(pay_play={track.pay.pay_play}, pay_status={track.pay.pay_status})"
+            )
+
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=self._get_stream_audio_format(selected_file_type),
+            stream_type=StreamType.HTTP,
+            path=stream_url,
+            duration=preview_duration if is_preview_stream else None,
+            data={"preview": is_preview_stream},
+            can_seek=True,
+            allow_seek=True,
+            expiration=stream_expiration or 600,
+        )
 
     def _persist_credential(self) -> None:
         """Persist the current credential into this provider's setup data."""
@@ -313,10 +786,15 @@ class QQMusicProvider(MusicProvider):
             self._last_credential_check_monotonic = now
             if not self._qq_client:
                 raise LoginFailed("QQ Music client is not initialized")
-            if not await self._qq_client.login.check_expired(self._credential):
+            async with self._throttler.acquire():
+                credential_expired = await self._qq_client.login.check_expired(self._credential)
+            if not credential_expired:
                 return
             try:
-                self._credential = await self._qq_client.login.refresh_credential(self._credential)
+                async with self._throttler.acquire():
+                    self._credential = await self._qq_client.login.refresh_credential(
+                        self._credential
+                    )
             except CredentialRefreshError as err:
                 raise LoginFailed(
                     "QQ Music credential refresh failed, please re-authenticate"
@@ -329,7 +807,7 @@ class QQMusicProvider(MusicProvider):
         """Run qqmusic_api call with the provider-bound Client."""
         try:
             await self._ensure_valid_credential()
-            async with self._api_semaphore:
+            async with self._api_semaphore, self._throttler.acquire():
                 return await coro
         except ValidationError as err:
             raise ResourceTemporarilyUnavailable(
@@ -337,7 +815,10 @@ class QQMusicProvider(MusicProvider):
                 backoff_time=30,
             ) from err
         except BaseApiException as err:
-            raise self._translate_qq_exception(err) from err
+            translated = self._translate_qq_exception(err)
+            if isinstance(translated, RateLimited):
+                self._throttler.set_cooldown(translated.backoff_time)
+            raise translated from err
 
     def _translate_qq_exception(self, err: BaseApiException) -> MusicAssistantError:
         """Translate qqmusic_api/http exceptions to MA domain exceptions."""
@@ -345,6 +826,8 @@ class QQMusicProvider(MusicProvider):
             return LoginFailed("QQ Music credential expired, please re-authenticate")
         if isinstance(err, LoginError):
             return LoginFailed(f"QQ Music login failed: {err}")
+        if isinstance(err, RatelimitedError) or getattr(err, "code", None) == 2001:
+            return RateLimited("QQ Music API rate limited", backoff_time=_QQ_RATE_LIMIT_BACKOFF)
         if isinstance(err, CgiApiException):
             code = getattr(err, "code", None)
             if code in (1000, 2000):
@@ -373,27 +856,6 @@ class QQMusicProvider(MusicProvider):
             "QQ Music API temporarily unavailable",
             backoff_time=30,
         )
-
-    async def unload(self, is_removed: bool = False) -> None:
-        """Handle unload/close of provider."""
-        if self._qq_client:
-            await self._qq_client.close()
-        self._qq_client = None
-        self._recommend_payload_cache = {}
-        await super().unload(is_removed)
-
-    async def _get_recommend_payload_cached(
-        self, key: str, ttl: int, fetcher: Callable[[], Awaitable[Any]]
-    ) -> Any:
-        """Return recommendation payload from in-memory TTL cache or fetch fresh."""
-        if cached := self._recommend_payload_cache.get(key):
-            timestamp, payload = cached
-            if (time.time() - timestamp) < ttl:
-                self.logger.debug("QQ recommendations %s payload cache hit", key)
-                return payload
-        payload = await self._run_with_session(fetcher())
-        self._recommend_payload_cache[key] = (time.time(), payload)
-        return payload
 
     def _get_candidate_file_types(self) -> list[Any]:
         """Return ordered quality candidates based on provider config."""
@@ -642,6 +1104,23 @@ class QQMusicProvider(MusicProvider):
             return AudioFormat(content_type=ContentType.MPEG, bit_rate=128000)
         return AudioFormat(content_type=ContentType.UNKNOWN)
 
+    def _parse_items[T](
+        self, parse: Callable[[dict[str, Any]], T], sdk_items: Iterable[Any]
+    ) -> list[T]:
+        """
+        Parse QQ Music SDK models, logging and skipping the ones that are malformed.
+
+        :param parse: The parser that turns an SDK model dump into a media item.
+        :param sdk_items: The SDK models to parse.
+        """
+        parsed: list[T] = []
+        for sdk_item in sdk_items:
+            try:
+                parsed.append(parse(sdk_item.model_dump()))
+            except InvalidDataError as err:
+                self.logger.warning("Skipping malformed QQ Music item: %s", err)
+        return parsed
+
     def _parse_artist(self, artist_obj: dict[str, Any]) -> Artist:
         return parse_artist(artist_obj, self.domain, self.instance_id)
 
@@ -670,6 +1149,33 @@ class QQMusicProvider(MusicProvider):
             return (response.track.id, response.track.type)
         raise MediaNotFoundError(f"Unable to resolve numeric song info for track {prov_track_id}")
 
+    async def _resolve_song_info_batch(
+        self, prov_track_ids: list[str]
+    ) -> dict[str, tuple[int, int]]:
+        """
+        Resolve provider track ids to numeric song ids and QQ song types.
+
+        Tracks QQ Music does not return are left out.
+
+        :param prov_track_ids: The provider track ids (song mid or numeric song id).
+        """
+        songs_info = {
+            track_id: (int(track_id), 0) for track_id in prov_track_ids if track_id.isdigit()
+        }
+        mids = list(
+            dict.fromkeys(track_id for track_id in prov_track_ids if not track_id.isdigit())
+        )
+        for start in range(0, len(mids), _QUERY_SONG_BATCH_SIZE):
+            response = await self._run_with_session(
+                self._qq_song.query_song(
+                    [SongQueryInfo(mid=mid) for mid in mids[start : start + _QUERY_SONG_BATCH_SIZE]]
+                )
+            )
+            songs_info.update(
+                {song.mid: (song.id, song.type) for song in response.tracks if song.id > 0}
+            )
+        return songs_info
+
     async def _ensure_user_euin(self) -> str:
         """Resolve and cache current user's encrypted uin."""
         if self._euin:
@@ -686,129 +1192,14 @@ class QQMusicProvider(MusicProvider):
     def _parse_playlist_id(self, prov_playlist_id: str) -> tuple[int, int]:
         return parse_playlist_id(prov_playlist_id)
 
-    def _parse_playlist(self, playlist_obj: dict[str, Any]) -> Playlist:
-        return parse_playlist(playlist_obj, self.domain, self.instance_id)
+    def _parse_playlist(self, playlist_obj: dict[str, Any], is_editable: bool = False) -> Playlist:
+        return parse_playlist(playlist_obj, self.domain, self.instance_id, is_editable)
 
     def _skipped_playlist_id(self, playlist_obj: dict[str, Any]) -> str | None:
         """Return the provider playlist id of a playlist that could not be parsed."""
         dissid = playlist_obj.get("id") or 0
         dirid = playlist_obj.get("dirid") or 0
         return build_playlist_id(dissid, dirid) if dissid else None
-
-    @use_cache(3600 * 3)
-    async def search(
-        self,
-        search_query: str,
-        media_types: list[MediaType],
-        limit: int = 5,
-    ) -> SearchResults:
-        """Perform search on QQ Music."""
-        result = SearchResults()
-        if MediaType.TRACK in media_types:
-            response = await self._run_with_session(
-                self._qq_search.search_by_type(
-                    search_query,
-                    SearchType.SONG,
-                    num=limit,
-                )
-            )
-            result.tracks = []
-            for track in response.song:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    result.tracks.append(self._parse_track(track.model_dump()))
-
-        if MediaType.ALBUM in media_types:
-            response = await self._run_with_session(
-                self._qq_search.search_by_type(
-                    search_query,
-                    SearchType.ALBUM,
-                    num=limit,
-                )
-            )
-            result.albums = []
-            for album in response.album:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    result.albums.append(self._parse_album(album.model_dump()))
-
-        if MediaType.ARTIST in media_types:
-            response = await self._run_with_session(
-                self._qq_search.search_by_type(
-                    search_query,
-                    SearchType.SINGER,
-                    num=limit,
-                )
-            )
-            result.artists = []
-            for artist in response.singer:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    result.artists.append(self._parse_artist(artist.model_dump()))
-
-        if MediaType.PLAYLIST in media_types:
-            response = await self._run_with_session(
-                self._qq_search.search_by_type(
-                    search_query,
-                    SearchType.SONGLIST,
-                    num=limit,
-                )
-            )
-            result.playlists = []
-            for playlist in response.songlist:
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    result.playlists.append(self._parse_playlist(playlist.model_dump()))
-        return result
-
-    @use_cache(3600 * 24 * 7)
-    async def get_artist(self, prov_artist_id: str) -> Artist:
-        """Get full artist details by id."""
-        if prov_artist_id.isdigit():
-            raise MediaNotFoundError(
-                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch artist details"
-            )
-        response = await self._run_with_session(self._qq_singer.get_info(prov_artist_id))
-        artist_obj = response.singer.model_dump()
-        if not artist_obj.get("name"):
-            artist_obj["name"] = response.base_info.name
-        if not artist_obj.get("singer_pic"):
-            artist_obj["avatar_url"] = response.base_info.avatar
-        if not artist_obj.get("mid"):
-            raise MediaNotFoundError(f"Artist {prov_artist_id} not found")
-        return self._parse_artist(artist_obj)
-
-    @use_cache(3600 * 12, allow_expired_cache=True)
-    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get all albums for artist."""
-        if prov_artist_id.isdigit():
-            raise MediaNotFoundError(
-                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch albums"
-            )
-        try:
-            tab_response = await self._run_with_session(
-                self._qq_singer.get_tab_detail(
-                    prov_artist_id,
-                    TabType.ALBUM,
-                    page=1,
-                    num=100,
-                )
-            )
-            source_albums = tab_response.album_tab.albums
-        except MediaNotFoundError:
-            source_albums = []
-        if not source_albums:
-            fallback_response = await self._run_with_session(
-                self._qq_singer.get_album_list(
-                    prov_artist_id,
-                    num=100,
-                    page=1,
-                )
-            )
-            source_albums = fallback_response.album_list
-        albums: list[Album] = []
-        for album in source_albums:
-            with suppress(InvalidDataError, TypeError, ValueError):
-                album_obj = album.model_dump()
-                album_obj["singers"] = [{"mid": prov_artist_id, "name": album.singer_name}]
-                albums.append(self._parse_album(album_obj))
-        return albums
 
     async def _get_artist_song_list(self, prov_artist_id: str) -> list[Track]:
         """Get parsed tracks from QQ Music singer song list."""
@@ -820,374 +1211,3 @@ class QQMusicProvider(MusicProvider):
             )
         )
         return [self._parse_track(song.model_dump()) for song in response.song_list if song.mid]
-
-    @use_cache(3600 * 6, allow_expired_cache=True)
-    async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
-        """Get tracks for artist."""
-        if prov_artist_id.isdigit():
-            raise MediaNotFoundError(
-                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch tracks"
-            )
-        return await self._get_artist_song_list(prov_artist_id)
-
-    @use_cache(3600 * 6, allow_expired_cache=True)
-    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
-        """Get top tracks for artist."""
-        if prov_artist_id.isdigit():
-            raise MediaNotFoundError(
-                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch top tracks"
-            )
-        return await self._get_artist_song_list(prov_artist_id)
-
-    @use_cache(3600 * 24 * 7)
-    async def get_album(self, prov_album_id: str) -> Album:
-        """Get full album details by id."""
-        album_value: str | int = int(prov_album_id) if prov_album_id.isdigit() else prov_album_id
-        response = await self._run_with_session(self._qq_album.get_detail(album_value))
-        album_obj = response.album.model_dump()
-        album_obj["singers"] = [singer.model_dump() for singer in response.singers]
-        if not album_obj.get("mid"):
-            raise MediaNotFoundError(f"Album {prov_album_id} returned unexpected payload")
-        return self._parse_album(album_obj)
-
-    @use_cache(3600 * 24 * 7, allow_expired_cache=True)
-    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
-        """Get album tracks for album id."""
-        album_value: str | int = int(prov_album_id) if prov_album_id.isdigit() else prov_album_id
-        response = await self._run_with_session(
-            self._qq_album.get_song(album_value, num=300, page=1)
-        )
-        return [self._parse_track(song.model_dump()) for song in response.song_list if song.mid]
-
-    @use_cache(3600 * 24 * 7, cache_checksum="qqmusic_lyrics_v2")
-    async def get_track(self, prov_track_id: str) -> Track:
-        """Get full track details by id."""
-        track_value: str | int = int(prov_track_id) if prov_track_id.isdigit() else prov_track_id
-        response = await self._run_with_session(self._qq_song.get_detail(track_value))
-        if not response.track.mid:
-            raise MediaNotFoundError(f"Track {prov_track_id} not found")
-        track = self._parse_track(response.track.model_dump())
-        try:
-            # Prefer normal lyric first: this is typically LRC and works best for MA synced scroll.
-            lyric_response = await self._run_with_session(
-                self._qq_lyric.get_lyric(prov_track_id, qrc=False, trans=True)
-            )
-            lyric_text = lyric_response.lyric.strip()
-            trans_text = lyric_response.trans.strip()
-            # Fallback to QRC when standard lyric is empty/unavailable.
-            if not lyric_text:
-                lyric_response = await self._run_with_session(
-                    self._qq_lyric.get_lyric(prov_track_id, qrc=True, trans=True)
-                )
-                lyric_text = lyric_response.lyric.strip()
-                trans_text = lyric_response.trans.strip() or trans_text
-            if lyric_text:
-                if _LRC_TIMESTAMP_PATTERN.search(lyric_text):
-                    track.metadata.lrc_lyrics = normalize_qq_lyric_text(lyric_text)
-                else:
-                    # QRC (e.g. [36438,1880]当(36438,161)...) -> LRC for synced display.
-                    qrc_lrc = qrc_to_lrc(lyric_text)
-                    if qrc_lrc:
-                        track.metadata.lrc_lyrics = qrc_lrc
-                track.metadata.lyrics = normalize_qq_lyric_text(lyric_text)
-            if trans_text:
-                trans_text = normalize_qq_lyric_text(trans_text)
-                if track.metadata.lyrics:
-                    track.metadata.lyrics = f"{track.metadata.lyrics}\n\n{trans_text}".strip()
-                else:
-                    track.metadata.lyrics = trans_text
-        except MusicAssistantError as err:
-            self.logger.debug("Failed to load QQ Music lyrics for %s: %s", prov_track_id, err)
-        return track
-
-    async def get_library_artists(self) -> AsyncGenerator[Artist]:
-        """Retrieve followed artists from QQ Music."""
-        euin = await self._ensure_user_euin()
-        page = 1
-        num = 100
-        total_yielded = 0
-        while True:
-            response = await self._run_with_session(
-                self._qq_user.get_follow_singers(
-                    euin,
-                    page=page,
-                    num=num,
-                )
-            )
-            if not response.users:
-                break
-            for artist in response.users:
-                artist_obj = artist.model_dump()
-                try:
-                    yield self._parse_artist(artist_obj)
-                    total_yielded += 1
-                except (InvalidDataError, TypeError, ValueError) as error:
-                    mapping = get_artist_mapping(artist_obj, self.instance_id)
-                    item_id = mapping.item_id if mapping else None
-                    self.report_skipped_sync_item(MediaType.ARTIST, item_id, error)
-                    continue
-            if len(response.users) < num:
-                break
-            page += 1
-        self.logger.info("QQ library artists sync yielded %s artist(s)", total_yielded)
-
-    async def get_library_tracks(self) -> AsyncGenerator[Track]:
-        """Retrieve library tracks from QQ Music."""
-        euin = await self._ensure_user_euin()
-        page = 1
-        num = 100
-        yielded = 0
-        total = None
-        while True:
-            response = await self._run_with_session(
-                self._qq_user.get_fav_song(euin, page=page, num=num)
-            )
-            if total is None:
-                total = response.total
-            if not response.songs:
-                break
-            for song in response.songs:
-                try:
-                    yield self._parse_track(song.model_dump())
-                    yielded += 1
-                except (InvalidDataError, TypeError, ValueError) as error:
-                    self.report_skipped_sync_item(MediaType.TRACK, song.mid or None, error)
-                    continue
-            if total and yielded >= total:
-                break
-            page += 1
-
-    async def get_library_albums(self) -> AsyncGenerator[Album]:
-        """Retrieve library albums from QQ Music."""
-        euin = await self._ensure_user_euin()
-        page = 1
-        num = 100
-        total_yielded = 0
-        while True:
-            response = await self._run_with_session(
-                self._qq_user.get_fav_album(euin, page=page, num=num)
-            )
-            if not response.albums:
-                break
-            for album in response.albums:
-                album_obj = album.model_dump()
-                try:
-                    yield self._parse_album(album_obj)
-                    total_yielded += 1
-                except (InvalidDataError, TypeError, ValueError) as error:
-                    self.report_skipped_sync_item(MediaType.ALBUM, album.mid or None, error)
-                    continue
-            if len(response.albums) < num:
-                break
-            page += 1
-        self.logger.info("QQ library albums sync yielded %s album(s)", total_yielded)
-
-    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
-        """Retrieve user playlists from QQ Music."""
-        euin = await self._ensure_user_euin()
-        created = await self._run_with_session(self._qq_user.get_created_songlist(self._musicid))
-        for playlist in created.playlists:
-            playlist_obj = playlist.model_dump()
-            try:
-                yield self._parse_playlist(playlist_obj)
-            except (InvalidDataError, TypeError, ValueError) as error:
-                self.report_skipped_sync_item(
-                    MediaType.PLAYLIST, self._skipped_playlist_id(playlist_obj), error
-                )
-                continue
-
-        page = 1
-        num = 100
-        while True:
-            response = await self._run_with_session(
-                self._qq_user.get_fav_songlist(euin, page=page, num=num)
-            )
-            if not response.playlists:
-                break
-            for playlist in response.playlists:
-                playlist_obj = playlist.model_dump()
-                try:
-                    yield self._parse_playlist(playlist_obj)
-                except (InvalidDataError, TypeError, ValueError) as error:
-                    self.report_skipped_sync_item(
-                        MediaType.PLAYLIST, self._skipped_playlist_id(playlist_obj), error
-                    )
-                    continue
-            if len(response.playlists) < num:
-                break
-            page += 1
-
-    @use_cache(3600 * 3)
-    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
-        """Get full playlist details by id."""
-        dissid, dirid = self._parse_playlist_id(prov_playlist_id)
-        response = await self._run_with_session(
-            self._qq_songlist.get_detail(
-                songlist_id=dissid,
-                dirid=dirid,
-                num=1,
-                page=1,
-                onlysong=False,
-            )
-        )
-        if not response.info.id:
-            raise MediaNotFoundError(f"Playlist {prov_playlist_id} not found")
-        # Ensure parsed playlist keeps composite id including dirid.
-        playlist_obj = response.info.model_dump()
-        playlist_obj.update(id=dissid, dirid=dirid)
-        return self._parse_playlist(playlist_obj)
-
-    @use_cache(3600, allow_expired_cache=True)
-    async def get_playlist_tracks(
-        self,
-        prov_playlist_id: str,
-        page: int = 0,
-    ) -> list[Track]:
-        """Get playlist tracks for given playlist id."""
-        dissid, dirid = self._parse_playlist_id(prov_playlist_id)
-        response = await self._run_with_session(
-            self._qq_songlist.get_detail(
-                songlist_id=dissid,
-                dirid=dirid,
-                num=200,
-                page=page + 1,
-                onlysong=True,
-            )
-        )
-        results: list[Track] = []
-        for index, song in enumerate(response.songs, start=1 + page * 200):
-            try:
-                track = self._parse_track(song.model_dump())
-                track.position = index
-                results.append(track)
-            except InvalidDataError, TypeError, ValueError:
-                continue
-        return results
-
-    async def create_playlist(self, name: str, media_types: set[MediaType]) -> Playlist:
-        """Create a new playlist on provider with given name."""
-        created = await self._run_with_session(self._qq_songlist.create(dirname=name))
-        if created.id <= 0 or created.dirid <= 0:
-            raise InvalidDataError("QQ Music create playlist response missing dirid")
-        return await self.get_playlist(self._build_playlist_id(created.id, created.dirid))
-
-    async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
-        """Add track(s) to playlist."""
-        dissid, dirid = self._parse_playlist_id(prov_playlist_id)
-        target_dirid = dirid or dissid
-        if target_dirid <= 0:
-            raise InvalidDataError("QQ Music playlist id is invalid for playlist edit")
-        song_info: list[tuple[int, int]] = []
-        for track_id in prov_track_ids:
-            try:
-                song_info.append(await self._resolve_song_info(track_id))
-            except (MediaNotFoundError, InvalidDataError, ResourceTemporarilyUnavailable) as err:
-                self.logger.warning("Skipping track %s while adding to playlist: %s", track_id, err)
-        if not song_info:
-            raise InvalidDataError("No valid QQ Music tracks to add")
-        await self._run_with_session(
-            self._qq_songlist.add_songs(
-                dirid=target_dirid,
-                song_info=song_info,
-                tid=dissid,
-            )
-        )
-
-    async def remove_playlist_tracks(
-        self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
-    ) -> None:
-        """Remove track(s) from playlist."""
-        dissid, dirid = self._parse_playlist_id(prov_playlist_id)
-        target_dirid = dirid or dissid
-        if target_dirid <= 0:
-            raise InvalidDataError("QQ Music playlist id is invalid for playlist edit")
-        playlist_tracks = await self.get_playlist_tracks(prov_playlist_id, page=0)
-        song_info: list[tuple[int, int]] = []
-        target_positions = set(positions_to_remove)
-        for track in playlist_tracks:
-            if track.position not in target_positions:
-                continue
-            try:
-                song_info.append(await self._resolve_song_info(track.item_id))
-            except (MediaNotFoundError, InvalidDataError, ResourceTemporarilyUnavailable) as err:
-                self.logger.warning(
-                    "Skipping track %s while removing from playlist: %s", track.item_id, err
-                )
-        if not song_info:
-            return
-        await self._run_with_session(
-            self._qq_songlist.del_songs(
-                dirid=target_dirid,
-                song_info=song_info,
-                tid=dissid,
-            )
-        )
-
-    @use_cache(3600 * 24, allow_expired_cache=True)
-    async def get_similar_artists(self, prov_artist_id: str, limit: int = 25) -> list[Artist]:
-        """Retrieve a dynamic list of similar artists based on the provided artist."""
-        if prov_artist_id.isdigit():
-            raise MediaNotFoundError(
-                f"Artist id {prov_artist_id} is not a QQ singer mid, cannot fetch similar artists"
-            )
-        response = await self._run_with_session(
-            self._qq_singer.get_similar(prov_artist_id, number=limit)
-        )
-        artists: list[Artist] = []
-        for artist in response.singerlist:
-            if len(artists) >= limit:
-                break
-            with suppress(InvalidDataError, TypeError, ValueError):
-                artists.append(self._parse_artist(artist.model_dump()))
-        return artists
-
-    @use_cache(3600 * 24, allow_expired_cache=True)
-    async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
-        """Retrieve a dynamic list of similar tracks based on the provided track."""
-        song_id = await self._resolve_song_id(prov_track_id)
-        response = await self._run_with_session(self._qq_song.get_similar_song(song_id))
-        tracks: list[Track] = []
-        for group in response.song:
-            if len(tracks) >= limit:
-                break
-            for song in group.song:
-                if len(tracks) >= limit:
-                    break
-                with suppress(InvalidDataError, TypeError, ValueError):
-                    tracks.append(self._parse_track(song.model_dump()))
-        return tracks
-
-    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Return streamdetails for given track id."""
-        if media_type != MediaType.TRACK:
-            raise MediaNotFoundError(f"Unsupported media type {media_type}")
-        track_response = await self._run_with_session(self._qq_song.get_detail(item_id))
-        track = track_response.track
-        if not track.mid:
-            raise MediaNotFoundError(f"Track {item_id} not found")
-        (
-            stream_url,
-            selected_file_type,
-            is_preview_stream,
-            preview_duration,
-            stream_expiration,
-        ) = await self._resolve_stream_url(item_id, track)
-
-        if not stream_url:
-            raise UnplayableMediaError(
-                f"No playable stream URL returned for track {item_id} "
-                f"(pay_play={track.pay.pay_play}, pay_status={track.pay.pay_status})"
-            )
-
-        return StreamDetails(
-            provider=self.instance_id,
-            item_id=item_id,
-            audio_format=self._get_stream_audio_format(selected_file_type),
-            stream_type=StreamType.HTTP,
-            path=stream_url,
-            duration=preview_duration if is_preview_stream else None,
-            data={"preview": is_preview_stream},
-            can_seek=True,
-            allow_seek=True,
-            expiration=stream_expiration or 600,
-        )

@@ -58,7 +58,8 @@ Handles all authentication and user management:
 
 **Authentication Providers:**
 - **Built-in Provider** - Username/password authentication with PBKDF2-HMAC-SHA256 hashing
-- **Home Assistant OAuth** - OAuth2 flow for Home Assistant users (auto-enabled when HA provider is configured)
+- **Auth providers** - Providers of type `auth` that sign users in elsewhere with a redirect: Home
+  Assistant (`hass_auth`, built in, loaded with the `hass` provider)
 
 **Token Types:**
 - **Short-lived tokens**: Auto-renewing on use, 30-day sliding expiration window capped at 90 days from creation (for user sessions)
@@ -83,19 +84,23 @@ A role is a named set of scopes. The builtin roles are defined in code (`ROLE_SC
 [helpers/auth_middleware.py](helpers/auth_middleware.py)) and can not be changed:
 - `ADMIN` - Full access to all commands and settings
 - `USER` - Standard access, including adding and managing their own music sources
-- `GUEST` - Read-only library access plus player/queue control
+- `GUEST` - Read-only access, without player or queue control (used for the join-code
+  sessions of the party plugin, the music quiz and cast dashboards; the party and quiz
+  commands a guest may run check guest access themselves). A guest's browser player plays and
+  shows what is playing, but its Sendspin connection is forwarded without the controls that its
+  account may not use.
 - `SERVICE` - Standard access plus player config, reading user accounts and impersonation,
   but no music sources of its own (used by the Home Assistant integration)
 
 Admins can add custom roles (`auth/role/create`, `auth/role/update`, `auth/role/delete`),
 which are stored in the `roles` table and kept in memory for the scope checks. A custom role
-is a household member: it always holds the guest scopes and the scopes its granted scopes are
-of no use without. The scopes that reach into accounts, the private things of other members or
-the server itself (`users.manage`, `users.impersonate`, `library.manage`,
-`config.providers.write`, `config.core.write` and `system.manage`) stay with the builtin admin
-role. The live sessions of a user are closed when its role, or the
-scopes of its custom role, change, so its clients reconnect with the new scopes. The last
-enabled admin can not lose the admin role.
+is a household member: it always holds the read scopes of a guest plus player and queue
+control, and the scopes its granted scopes are of no use without. The scopes that reach
+into accounts, the private things of other members or the server itself (`users.manage`,
+`users.impersonate`, `library.manage`, `config.providers.write`, `config.core.write` and
+`system.manage`) stay with the builtin admin role. The live sessions of a user are closed
+when its role, or the scopes of its custom role, change, so its clients reconnect with the
+new scopes. The last enabled admin can not lose the admin role, be disabled or be deleted.
 
 ### 3. RemoteAccessManager ([remote_access/](remote_access/))
 
@@ -107,7 +112,7 @@ Manages WebRTC-based remote access for external connectivity:
 - **Remote ID**: Unique identifier (format: `MA-XXXX-XXXX`) for connecting to specific instances
 
 **How it works:**
-1. Remote access can be enabled regardless of Home Assistant Cloud subscription
+1. Remote access can be enabled regardless of Home Assistant Link subscription
 2. A unique Remote ID is generated and stored in config
 3. The gateway connects to the signaling server and registers with the Remote ID
 4. Remote clients (PWA or mobile apps) connect via WebRTC using the Remote ID
@@ -115,24 +120,24 @@ Manages WebRTC-based remote access for external connectivity:
 
 **Connection Modes:**
 
-- **Basic Mode** (default, no HA Cloud required):
+- **Basic Mode** (default, no HA Link required):
   - Uses public STUN servers (Home Assistant, Google, Cloudflare)
   - Works in most network configurations
   - May not work behind complex NAT setups or corporate firewalls
   - Free for all users
 
-- **Optimized Mode** (with HA Cloud subscription):
-  - Uses Home Assistant Cloud STUN/TURN servers
+- **Optimized Mode** (with HA Link subscription):
+  - Uses Home Assistant Link STUN/TURN servers
   - Reliable connections in all network configurations
   - TURN relay servers ensure connectivity even in restrictive networks
-  - Requires active Home Assistant Cloud subscription
+  - Requires active Home Assistant Link subscription
 
 **Key features:**
 - Automatic reconnection on signaling server disconnect
 - Multiple concurrent WebRTC sessions supported
 - No port forwarding required
 - End-to-end encryption via WebRTC (DTLS-SRTP)
-- Automatic mode switching when HA Cloud status changes
+- Automatic mode switching when HA Link status changes
 
 ### 4. WebSocket Client Handler ([websocket_client.py](websocket_client.py))
 
@@ -155,13 +160,23 @@ Manages individual WebSocket connections:
 **Providers ([helpers/auth_providers.py](helpers/auth_providers.py)):**
 - Base classes for authentication providers
 - Built-in username/password provider
-- Home Assistant OAuth provider
+- Account lookup and linking for a Home Assistant sign-in (the sign-in itself is the
+  `hass_auth` provider)
 - Rate limiting implementation
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once
+- What an auth provider returns: the verified identity (`ExternalIdentity`) or the reason the
+  sign-in fails (`LoginFlowError`)
 - How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
 - PKCE S256 verification of client code verifiers
+
+**Audio websocket handshake ([helpers/ws_handshake.py](helpers/ws_handshake.py)):**
+- Login of the websocket routes a client streams audio to, live announcements and the
+  microphone of a room correction session, which are not part of the websocket API
+- Ingress connections are signed in from the HA headers, others send an `auth` message with
+  their token first, and the user needs the scope the route asks for
+- Reads the first messages with a timeout, and closes a rejected connection with the reason
 
 ## Authentication System
 
@@ -198,18 +213,25 @@ Manages individual WebSocket connections:
 1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...` (or the
    `auth/authorization_url` command) starts a pending sign-in and answers with the Home Assistant
    `authorization_url` (the command also returns its `state` and `expires_at`). A start while 100
-   sign-ins are pending is refused (HTTP 429 on the HTTP route)
-2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. The
-   server sends its own PKCE pair to Home Assistant on every sign-in, and uses the origin of the
-   callback URL as `client_id`
-3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state; the provider is
-   found from the state (a `provider_id` query is ignored). The callback is on the origin the
-   client reached the server on when its host is known (loopback, a published address, or the
-   host of the base URL or External URL), else on the External URL when set, else on the base
-   URL. Over Remote Access it is on the External URL when set, else the base URL; over Ingress
-   a redirect sign-in is refused (`WebserverController.get_auth_callback_base`)
-4. **Token Exchange**: Code exchanged for HA access token
-5. **User Lookup/Creation**: User found or created with HA provider link
+   sign-ins are pending is refused (HTTP 429 on the HTTP route). A provider that can not start
+   the sign-in gives its reason: the `error` of the command, the text of a 400 on the HTTP route
+2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. When
+   the sign-in returns to the External URL, Home Assistant opens on its external or Cloud URL when
+   that is public. The server sends its own PKCE pair to Home Assistant on every sign-in, and uses
+   the origin of the callback URL as `client_id`
+3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state, on the
+   External URL when the sign-in started there or over Remote Access (judged by the return URL,
+   or for a native app by how its websocket connection came in), else on the base URL
+   (`WebserverController.get_auth_callback_base`)
+4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
+   as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
+5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
+   is linked to the MA user with the same username, or a new user is created (when
+   self-registration allows it). Linking by username is refused for a service account or the
+   reserved system account, for an account already linked to another external account, and for an
+   administrator when the HA user is not one or its role can not be read. A refused link fails the
+   sign-in and creates no second account. An HA user with the reserved system username gets no
+   account
 6. **Token Generation**: A short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
@@ -230,8 +252,8 @@ Home Assistant without an External URL. The login token never travels in a URL o
 1. **Initiate OAuth**: Over its Remote Access connection the client calls
    `auth/authorization_url` with `redirect_target: "app"`, a PKCE `code_challenge` and
    `code_challenge_method: "S256"`. This is only allowed when the connection really comes from the
-   Remote Access gateway (it came from the gateway's connect address and its `webrtc_session_id`
-   is a live gateway session) and when the provider lists `supports_remote_app` in
+   Remote Access gateway (it is the connection the gateway opened for the live session that its
+   `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
    `auth/providers`. For Home Assistant that is when it reports an external or Home Assistant
    Cloud URL, or the configured `hass` URL is public: the user's browser must reach it
 2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` (no
@@ -252,8 +274,14 @@ over Remote Access.
 
 When running as a Home Assistant add-on:
 - A dedicated webserver TCP site is hosted (on port 8094) bound to the internal HA docker network only
-- Ingress requests include HA user headers (`X-Remote-User-ID`, `X-Remote-User-Name`)
-- Users are auto-created on first access
+- Ingress requests include HA user headers (`X-Remote-User-ID`, `X-Remote-User-Name`). The
+  Supervisor leaves out the username for an HA account that has none, as one that signs in to
+  Home Assistant only through another auth provider (OpenID Connect, command_line)
+- Users are linked by username or created on first access, with the same refusals as the OAuth
+  flow (step 5 above); a refused request is not signed in
+- An HA account without a username is never linked by name: once Home Assistant confirms the
+  user id, it gets a user of its own named after that id (with the HA display name), as on the
+  Home Assistant login, and is refused if a user of that name already exists
 - A user whose Music Assistant account is disabled is refused
 - No password required (authentication handled by HA)
 - System user created for HA integration communication
@@ -312,7 +340,7 @@ Remote access enables users to connect to their Music Assistant instance from an
 1. **Initialization**:
    - Remote access is enabled by user in settings
    - Remote ID generated/retrieved from config
-   - HA Cloud status checked (determines mode)
+   - HA Link status checked (determines mode)
    - Gateway connects to signaling server with appropriate ICE servers
    - Remote ID registered with signaling server
 
@@ -334,23 +362,44 @@ Remote access enables users to connect to their Music Assistant instance from an
 ### Data Channels
 
 A single remote session multiplexes several WebRTC data channels over one peer connection.
-The gateway routes each incoming channel by its label through a label -> handler table, with
-two kinds of handlers:
+The gateway routes each incoming channel by its label:
 
 - **Bridged**: the channel is pumped both ways to a local WebSocket
   - `sendspin`: the built-in Sendspin server (web player)
-  - `live_announcement`: the live announcement route on the local webserver
 - **Served in-process**: handled by the gateway itself, without a local WebSocket
   - `http_proxy`: proxied HTTP requests (album art and other assets)
+- **Registered routes**: `register_dynamic_route(..., webrtc_channel=<name>)` accepts both
+  `<name>` and `ws:<name>:<unique id>`. Live announcements use `live_announcement`.
+  MilkDrop uses `ws:milkdrop_visualizer:<id>` so a player switch can open a new channel
+  while the old one closes. Only identical labels collide within a session. Each route
+  decides how many concurrent streams it allows.
+
+The gateway looks up registered routes on the webserver each time a channel opens, so
+registrations survive gateway restarts. The API channel must be signed in first. The route
+also authenticates the client as it does locally. Unknown or malformed `ws:` labels are
+refused even when they arrive first.
 
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.
+
+A `sendspin` channel is bridged once the session's API channel is signed in, and the
+permissions of that user decide which controls its player gets. A channel that opens before
+the sign-in waits up to 10 seconds for it and is closed when it does not come.
 
 The client's own API channel has no fixed label: the **first** channel with a label the server
 does not recognise becomes the API channel (the frontend labels it `ma-api`) and is bridged to
 `/ws`. Any **later** unrecognised label is refused, since taking it for a second API channel
 would replace the live bridge and break the session. The API channel shares its lifetime with
 the session: when it or its local WebSocket closes, the whole session is torn down.
+
+A client sends a proxied request as one JSON message: `type` (`http-proxy-request`), `id`,
+`method`, `path`, `headers` and an optional `body`, base64-encoded. The gateway decodes the body
+and sends it with the local request; a body that does not decode is answered with a 400. Older
+gateways drop the body, so a client sends one only to a server at `API_SCHEMA_VERSION >= 138`.
+A request is never split: on `http_proxy` the gateway ignores `__chunk__` frames, and on `ma-api`
+a reassembled message goes to the local API, not to the proxy. So the whole request, its base64
+body included, has to fit in one message of the channel's `max_message_size` (below), and a
+client refuses a larger body before it sends it; the frontend keeps a relayed body under 64 KiB.
 
 Proxied HTTP requests are answered on the channel they arrived on. That is what keeps older
 clients working: they send `http-proxy-request` over `ma-api` and get the response back there,
@@ -383,7 +432,8 @@ session on any chunk frame, so a client should only chunk what the channel could
 **Adding a new label** is not backwards compatible by itself: servers from before the routing
 table mistake an unknown label for the API channel, which breaks the entire remote session
 instead of just the new feature. A client must therefore feature-detect on `schema_version`
-from `server_info` before opening one: `http_proxy` requires `API_SCHEMA_VERSION >= 49`. Bump
+from `server_info` before opening one: `http_proxy` requires `API_SCHEMA_VERSION >= 49`, `ws:`
+channels `>= 134`. Bump
 `API_SCHEMA_VERSION` ([constants.py](../../constants.py)) when adding a label and gate the
 client on the new value.
 
@@ -405,15 +455,15 @@ Most connections succeed with public STUN servers alone, but they may fail in:
 - Corporate firewalls that block UDP
 - Networks with restrictive firewall policies
 
-**Optimized Mode (HA Cloud):**
-- STUN/TURN servers provided by Home Assistant Cloud
+**Optimized Mode (HA Link):**
+- STUN/TURN servers provided by Home Assistant Link
 - Includes TURN relay servers for guaranteed connectivity
 
 ### Availability
 
 Remote access is available to all users:
 - **Basic Mode**: Always available, no subscription required
-- **Optimized Mode**: Requires active Home Assistant Cloud subscription
+- **Optimized Mode**: Requires active Home Assistant Link subscription
 
 ### API Endpoints
 
@@ -467,6 +517,53 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
                                          └─ Message forwarding (bidirectional)
 ```
 
+### What a Client Receives
+
+Every result, error and event goes to a client serialized inside `api_output_context`
+([helpers/api_output.py](helpers/api_output.py)): the websocket serializes in an executor thread
+(or inline for an event), the `/api` route and its error responses inline. While it is bound, the
+`__post_serialize__` hooks of the models inject image proxy ids, localize texts for the locale of
+the client and name each queue by the id of its player (`player_id_for` of the player queues
+controller): `PlayerQueue.queue_id`, `QueueItem.queue_id`, `PlayerQueueConfig.queue_id`,
+`PlayerMedia.source_id` and `Player.active_source`. The websocket sends an event about a queue
+with the id of its player as `object_id`, and filters it on that id. Inside the server a queue
+keeps its own id: the context is bound only around the serialization, and only the task (or
+thread) that serializes gets player ids, so a task started meanwhile still saves a queue under
+its own id. Ids that devices hold, such as the queue id in a stream URL, are not mapped.
+
+The text of an error is not a model, so it gets no hook: code that raises an error for a client
+names the queue by its player itself. The websocket sends the text of an unexpected error as it
+is, and a command for a queue the server does not hold fails with the id of that queue as its
+text; `client_error_text` gives that text with the id of the player.
+
+### Browser and App Players
+
+The web player of the frontend and the local player of the mobile app are Sendspin clients that
+only reach the webserver. The webserver forwards their Sendspin connection to the built-in
+Sendspin server: the `/sendspin` route ([sendspin_proxy.py](sendspin_proxy.py)) for a direct or
+Ingress client, the `sendspin` data channel for a remote access session.
+
+Such a player belongs to the browser or app it runs in. Its own session may always use it, also
+when its user has a player filter or is a guest who listens in on a party. For that, the
+webserver binds the player to the API connections of the same browser or app:
+
+1. While it forwards a Sendspin connection, the webserver keeps its own connection to the
+   Sendspin server on record, together with what tells the API connections of that browser or
+   app: the access token on `/sendspin`, the Home Assistant user and browser key over Ingress,
+   the session over remote access (its API connection is the one the gateway opened for it).
+2. The Sendspin provider reports every client that connects to its server, with the socket
+   address it connected from.
+3. When that is the address a forwarded connection was dialed from, the player is kept on the
+   record of that connection and bound to the API connections of that browser or app.
+4. An API connection of that browser or app that signs in while the forwarded connection lasts
+   is bound to the player on that record. So a browser or app keeps its player when its API
+   connection reconnects, or when it opens another one, such as a second tab. Over remote access
+   the player stays with its session: a second tab is a session of its own, and a session ends
+   together with its API channel.
+
+The binding follows the connection a player came in over, so a client that connects to the
+Sendspin server directly is bound to nothing.
+
 ## Security Considerations
 
 ### Authentication
@@ -482,7 +579,9 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
 
 - **Role-based access**: Each user holds one (builtin or custom) role, which grants its scopes
 - **Command-level enforcement**: API commands can require a specific scope
-- **Player filtering**: Users can be restricted to specific players. Which music sources a
+- **Player filtering**: Users can be restricted to specific players. The player of their own
+  browser or app is always available to them
+  ([Browser and App Players](#browser-and-app-players)). Which music sources a
   user may see is not set on the user: it follows from the owner and sharing on each source
   (`config/providers/set_access`)
 - **Token revocation**: Immediate WebSocket disconnect on token revocation
@@ -513,17 +612,34 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
 
 ### Adding New Authentication Providers
 
-1. Create provider class inheriting from `LoginProvider` in [helpers/auth_providers.py](helpers/auth_providers.py)
-2. Implement the abstract members: the `provider_type` property (its `AuthProviderType`), the
-   `requires_redirect` property and `authenticate(credentials)`, which returns an `AuthResult`
-3. Override the optional members where needed: `build_authorization_url(pending)`,
-   `complete_authorization(pending, params)` and `supports_remote_app()` for a redirect (OAuth)
-   provider, and
-   `allow_self_registration` (default `False`), which the provider checks itself before it
-   creates an account for a user signing in for the first time
-4. Register provider in `AuthenticationManager._setup_login_providers()`, passing its
-   configuration as a `LoginProviderConfig` (subclass it for provider-specific keys, see
-   `HomeAssistantProviderConfig`)
+A sign-in that sends the browser elsewhere is a provider of type `auth` in
+`music_assistant/providers/`, like `hass_auth`:
+
+1. Create the provider with a class that inherits from `AuthProvider`
+   ([models/auth_provider.py](../../models/auth_provider.py))
+2. Implement `build_authorization_url(pending)`, which returns the URL the browser opens, and
+   `complete_authorization(pending, params)`, which turns the parameters of the callback into a
+   verified `ExternalIdentity`. Both raise a `LoginFlowError` with the translation key of the
+   reason when they can not; its message is shown to the user, so details belong in the log
+3. Implement `resolve_user(identity, pending)`, which returns the user that identity signs in. The
+   provider decides whether to link or create a user, and refuses with `AuthenticationFailed`
+4. Override the optional members where needed: `sign_in_method_id`, `sign_in_label` and `icon`
+   (the button), `login_provider_type` (the type clients know it by), `uses_nonce`,
+   `sign_in_available` and `unavailable_reason`, and `supports_remote_app()`.
+   `get_sign_in_method()` describes the sign-in method to clients from these
+5. The provider is not registered anywhere: the authentication manager works with every loaded
+   auth provider. It leaves one whose sign-in is unavailable out of `auth/providers`, but still
+   asks it to start or complete a sign-in, so the user gets its reason
+
+An enabled auth provider loads before the server state is `RUNNING`, in safe mode too. One that
+depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has
+loaded, ahead of its other dependents, and unloads with it. An auth provider that fails to load
+does not stop the start. Every load and unload sends `AUTH_SIGNIN_METHODS_UPDATED`, and an unload
+drops the pending sign-ins of that provider.
+
+The built-in username/password sign-in is a `LoginProvider` in
+[helpers/auth_providers.py](helpers/auth_providers.py), registered in
+`AuthenticationManager._setup_login_providers()`.
 
 ### Adding New API Endpoints
 
@@ -541,6 +657,9 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
 5. Give an argument that takes a player or queue id one of the names in `PLAYER_ID_ARGUMENTS`
    ([helpers/api.py](../../helpers/api.py)). A player keeps answering to its legacy ids, and
    it is in those arguments that every API transport resolves them before the handler runs.
+   An argument that takes a queue also needs its name in `QUEUE_ID_ARGUMENTS`: a client names
+   a queue by the id of its player, and only an argument named there reaches the handler with
+   the id of that player's queue.
    `source` and `source_id` are the exception: they also take source ids that are no queue,
    so the players controller resolves them, not the dispatcher
 
@@ -595,6 +714,23 @@ builtin admin role holds it, and a custom role can not be granted it.
 Scopes are granted to users through their role, see `ROLE_SCOPES` in
 [helpers/auth_middleware.py](helpers/auth_middleware.py) for the builtin role definitions.
 
+**Starting work that outlives a command:**
+The calling user is held in ContextVars, and every task, timer and server connection handler
+keeps the context it is created in. A listener, reconnect or server started inside a user's
+command would act as that user for as long as it runs: the commands it later sends for a device
+would be logged as that user, checked against their player access, and playback it starts would
+be theirs. Start such work inside `system_auth_context()`, so it runs as the server:
+```python
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+
+with system_auth_context():
+    self._listen_task = self.mass.create_task(self._listen())
+```
+
+Event subscribers, provider (re)loads, discovery callbacks, and the `on_attach` and
+`on_config_updated` hooks the players controller calls when it attaches a protocol or applies its
+saved settings already run as the server.
+
 ### Database Migrations
 
 When modifying the auth database schema:
@@ -610,7 +746,7 @@ When modifying the auth database schema:
 3. **Test Gateway**: Check logs for "Starting remote access in basic/optimized mode" message
 4. **Test Connection**: Use PWA with Remote ID to connect externally
 5. **Monitor Sessions**: Check `remote_access/info` command for status and mode
-6. **Test Mode Switching**: Enable/disable HA Cloud and verify automatic mode switching
+6. **Test Mode Switching**: Enable/disable HA Link and verify automatic mode switching
 
 ## File Structure
 
@@ -624,10 +760,12 @@ webserver/
 ├── api_docs.py                         # API documentation generator
 ├── README.md                           # This file
 ├── helpers/
+│   ├── api_output.py                   # Resolvers that shape what a client receives
 │   ├── auth_middleware.py              # HTTP/WebSocket auth helpers
 │   ├── auth_providers.py               # Authentication providers
 │   ├── login_flow.py                   # Pending sign-ins, transport and PKCE verification
-│   └── ssl.py                          # SSL certificate helpers
+│   ├── ssl.py                          # SSL certificate helpers
+│   └── ws_handshake.py                 # Login of the websocket routes that take audio
 └── remote_access/
     ├── __init__.py                     # Remote access manager
     └── gateway.py                      # WebRTC gateway implementation

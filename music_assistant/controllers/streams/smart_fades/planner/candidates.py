@@ -10,9 +10,8 @@ EQ is deliberately absent: scoring never needs it, so the winner-only
 ``PlanAssembler`` applies it after selection.
 
 Every ``build()`` derives its anchored tail fresh from the immutable
-``TransitionContext``, which is what replaces the old planner's
-restore-pristine/re-anchor scratchpad: two builds of the same spec are
-guaranteed to yield identical candidates.
+``TransitionContext``: two builds of the same spec are guaranteed to yield
+identical candidates.
 """
 
 from __future__ import annotations
@@ -83,6 +82,9 @@ _QUICK_FADE_LADDER: tuple[tuple[float, int], ...] = ((12.0, 4), (20.0, 2))
 _CROSS_METER_MAX_BARS: int = 2
 # phrase-aligned rung set every ladder walks, largest first
 RUNG_LADDER: tuple[int, ...] = (16, 8, 4, 2, 1)
+# The tempo ramp before a blend lasts at least this long and changes at most this % per second
+_MIN_RAMP_SECONDS: float = 10.0
+_MAX_RAMP_PERCENT_PER_SECOND: float = 0.3
 
 # Deep-trim guard: a bar is protected when its low band is silent but its
 # voice/melody bands are active (cutting there beheads a sung intro)
@@ -209,9 +211,8 @@ class EnergyLadderGenerator(CandidateGenerator):
         for anchor in anchors:
             for bars in ladder:
                 # the default anchor keeps the factory-chosen entry (grid
-                # alignment + rolling intro), exactly like the old energy
-                # candidate; explicit entry options are pin-scoped, like the
-                # old remediation rungs they came from
+                # alignment + rolling intro); explicit entry options are
+                # pin-scoped
                 entries = [None] if anchor is None else _entry_options(ctx, bars)
                 for entry in entries:
                     yield CandidateSpec(
@@ -232,8 +233,8 @@ class CodaAnchorGenerator(CandidateGenerator):
     def generate(self, ctx: TransitionContext) -> Iterable[CandidateSpec]:
         """Emit the zone's fitting rung(s) at the coda anchor, or nothing without a valid zone."""
         # coda shifting is a vocal-collision remediation: without a vocal
-        # timeline the zone was validated against an empty mask and the old
-        # planner never coda-shifted, so stay inactive on the energy-only path
+        # timeline the zone was validated against an empty mask, so stay
+        # inactive on the energy-only path
         if ctx.vocal_out_placement is None:
             return
         if ctx.coda_zone is None or ctx.outgoing_profile is None:
@@ -278,18 +279,18 @@ class ProtectiveAnchorGenerator(CandidateGenerator):
         ideal = ladder[0]
         bar_seconds = ctx.outgoing.beats_per_bar * 60.0 / ctx.outgoing.bpm
         for bars in ladder:
-            # the old protection had two re-anchor triggers: cover the last
-            # vocal phrase, and close a short fade's audible-trim gap; emit
-            # both anchors so each stays reachable as a candidate
+            # two re-anchor triggers: cover the last vocal phrase, and close a
+            # short fade's audible-trim gap; emit both anchors so each stays
+            # reachable as a candidate
             anchors = [anchor]
             trim_target = ctx.audio_end - bars * bar_seconds
             if trim_target > anchor:
                 trim_anchor = _nearest_protective_anchor(ctx, trim_target, prefer_earliest=False)
                 if trim_anchor not in anchors:
                     anchors.append(trim_anchor)
-            # the factory-chosen (beat-aligned) entry leads, as the old
-            # protection rebuild pinned it; explicit groove/natural options
-            # follow so a remediated entry stays reachable too
+            # the factory-chosen (beat-aligned) entry leads; explicit
+            # groove/natural options follow so a remediated entry stays
+            # reachable too
             for rung_anchor in anchors:
                 for entry in [None, *_entry_options(ctx, bars)]:
                     yield CandidateSpec(
@@ -320,8 +321,8 @@ class VocalOnsetEntryGenerator(CandidateGenerator):
             return
         a_pin = _fade_onset_pin(ctx)
         anchors: list[float | None] = [a_pin if a_pin < ctx.default_anchor else None]
-        # the old planner's protection rebuild preserved a remediated entry at
-        # the protective anchor; emitting the combination keeps that reachable
+        # emitting the combination keeps a remediated entry at the protective
+        # anchor reachable
         if ctx.vocal_out_placement is not None and ctx.vocal_out_placement.windows:
             protective = _nearest_protective_anchor(
                 ctx, min(ctx.vocal_out_placement.last_end(), ctx.audio_end)
@@ -378,7 +379,7 @@ class TrimClosingAnchorGenerator(CandidateGenerator):
         if anchor - ctx.default_anchor < self._min_gap:
             return
         # ctx.tier is decided at the early anchor; the grid can be blendable at the audible end
-        _, tier = choose_tier(ctx.outgoing, ctx.incoming, anchor)
+        _, tier = choose_tier(ctx.outgoing, ctx.incoming, anchor, ctx.incoming_opens_on_beat)
         ladder = bars_ladder(ctx, tier)
         for bars in ladder:
             yield CandidateSpec(
@@ -410,7 +411,7 @@ class SegueGenerator(CandidateGenerator):
         if ctx.segue is None:
             return
         # both decks read near-continuous vocal, so the vocal guard abstains; a segue
-        # there overlaps both voices, so the pair keeps today's transition
+        # there overlaps both voices, so the pair keeps the transition its tier gives it
         if not ctx.vocal_collision_reliable:
             return
         if ctx.preferred_style is TransitionStyle.BLEND and not self._allow_blend_context:
@@ -425,6 +426,11 @@ class SegueGenerator(CandidateGenerator):
             ideal = ctx.segue.overlap
         else:
             return
+        if ctx.early_downbeat:
+            # With no usable mix-out downbeat, try just one short phrase at
+            # the audible end. A long quiet outro can still carry a melody.
+            ideal = min(ideal, ctx.segue.overlap, _SEGUE_STEP_BARS * bar_out)
+            floor = max(_SEGUE_MIN_SECONDS, ideal)
         step = _SEGUE_STEP_BARS * bar_out if ctx.segue.snapped_out else _SEGUE_STEP_SECONDS
         overlaps = _segue_steps(ideal, floor, step)
         if ideal > ctx.segue.overlap >= floor:
@@ -550,9 +556,14 @@ class CandidateFactory:
             tier, bars = spec.tier, spec.bars
         else:
             # a re-anchored tail can downgrade the tier (shorter/irregular grid); the
-            # requested bar count still reflects the old tier, so cap it at the new
-            # tier's largest rung or a long overlap ships without its tempo ramp
-            _, tier = choose_tier(self._ctx.outgoing, self._ctx.incoming, tail.effective_end)
+            # requested bar count still reflects the tier before re-anchoring, so cap it
+            # at the new tier's largest rung or a long overlap ships without its tempo ramp
+            _, tier = choose_tier(
+                self._ctx.outgoing,
+                self._ctx.incoming,
+                tail.effective_end,
+                self._ctx.incoming_opens_on_beat,
+            )
             bars = min(spec.bars, bars_ladder(self._ctx, tier)[0])
 
         fadein_start_pos = (
@@ -674,7 +685,7 @@ class CandidateFactory:
         ctx = self._ctx
         anchor = anchor_s if anchor_s is not None else ctx.default_anchor
         effective_end, fadeout_trim = self._tail_end(min(anchor, ctx.audio_end))
-        protective = np.asarray(ctx.protective_downbeats, dtype=np.float32)
+        protective = np.asarray(ctx.protective_downbeats, dtype=np.float64)
         return _AnchoredTail(
             effective_end=effective_end,
             fadeout_trim=fadeout_trim,
@@ -698,8 +709,8 @@ class CandidateFactory:
         """Choose where the incoming track enters, aligned to its beat grid."""
 
         def calculate_beat_positions(
-            fade_out_beats: npt.NDArray[np.float32],
-            fade_in_beats: npt.NDArray[np.float32],
+            fade_out_beats: npt.NDArray[np.float64],
+            fade_in_beats: npt.NDArray[np.float64],
             num_beats: int,
         ) -> float | None:
             """Calculate start positions from beat arrays."""
@@ -775,8 +786,10 @@ class CandidateFactory:
     def _compute_tempo_steps(
         self, tail: _AnchoredTail, crossfade_duration: float
     ) -> list[tuple[float, float]]:
-        """Compute the gradual tempo ramp in the 10s window before the crossfade."""
-        stretch_duration = 10.0
+        """Compute the gradual tempo ramp before the crossfade, longer for a larger tempo gap."""
+        stretch_duration = max(
+            _MIN_RAMP_SECONDS, self._ctx.bpm_diff_percent / _MAX_RAMP_PERCENT_PER_SECOND
+        )
         crossfade_start = tail.effective_end - crossfade_duration
         # A crossfade consuming the whole audible tail leaves no room for a
         # pre-fade tempo ramp
@@ -972,9 +985,21 @@ class CandidateFactory:
             # groove enters beyond the buffered head — unreachable defensively
             return True, fadein_trim_start
         deep_trim = entry - crossfade_duration
-        downbeats = self._ctx.incoming.downbeats
+        incoming = self._ctx.incoming
+        downbeats = incoming.downbeats
         if len(downbeats):
-            deep_trim = float(downbeats[np.argmin(np.abs(downbeats - deep_trim))])
+            index = int(np.argmin(np.abs(downbeats - deep_trim)))
+            # Rounding to the next downbeat can push an otherwise reachable
+            # groove past the buffered head. Keep the previous bar in play.
+            end = float(downbeats[index]) + crossfade_duration
+            bar = incoming.beats_per_bar * 60.0 / incoming.bpm
+            if (
+                index > 0
+                and entry <= self._ctx.incoming_limit < end
+                and deep_trim - float(downbeats[index - 1]) <= bar
+            ):
+                index -= 1
+            deep_trim = float(downbeats[index])
         guarded = self._guard_deep_trim(deep_trim, crossfade_duration)
         if guarded is None:
             self._logger.log(
@@ -1036,11 +1061,19 @@ class CandidateFactory:
             style=TransitionStyle.SEGUE,
             fadeout_trim=tail.fadeout_trim,
         )
-        # within the quiet material a side already quiet at its own edge plays as
-        # recorded: fading it again only buries it, while a side still loud there fades
-        # equal-power. A longer overlap reaches loud parts on both sides, so both fade
-        # equal-power (unless the record's own mastered fade covers the outgoing side)
-        # and two loud parts are never summed at full gain
+        # An uncertain exit needs a fade on both sides, even on quiet music.
+        if not ctx.early_downbeat:
+            plan = self._segue_curves(plan)
+        return Candidate(
+            spec=spec, plan=plan, metrics=self._score(spec, plan), ideal_bars=spec.ideal_bars
+        )
+
+    def _segue_curves(self, plan: TransitionPlan) -> TransitionPlan:
+        """Leave naturally quiet edges at full gain while fading the louder side."""
+        ctx = self._ctx
+        assert ctx.segue is not None
+        # A longer overlap reaches loud parts on both sides. Fade both unless
+        # the record's own mastered fade already covers the outgoing side.
         within_material = (
             plan.crossfade_duration <= ctx.segue.quiet_tail + ctx.segue.quiet_head + 1e-6
         )
@@ -1054,9 +1087,7 @@ class CandidateFactory:
         bar_in = ctx.incoming.beats_per_bar * 60.0 / ctx.incoming.bpm
         if within_material and _quiet_over(ctx.incoming.analysis, 0.0, bar_in):
             plan = replace(plan, fadein_curve="nofade")
-        return Candidate(
-            spec=spec, plan=plan, metrics=self._score(spec, plan), ideal_bars=spec.ideal_bars
-        )
+        return plan
 
     def _build_echo_out(self, spec: CandidateSpec) -> Candidate | None:
         """
@@ -1108,9 +1139,9 @@ class CandidateFactory:
         ctx = self._ctx
         audible_outgoing_trim = max(0.0, ctx.audio_end - plan.fade_out_window)
         anchor_on_downbeat = self._is_on_downbeat(plan.outgoing_end)
-        # deliberate extension over the old planner (which never scored the
-        # energy-only path): policies need real trim/downbeat facts on every
-        # candidate; each vocal-dependent field needs only its own deck's mask
+        # the energy-only path is scored too: policies need real trim/downbeat
+        # facts on every candidate; each vocal-dependent field needs only its
+        # own deck's mask
         outgoing_vocal_fade_seconds = 0.0
         collision_seconds = weighted_collision = 0.0
         if ctx.vocal_out_scoring is not None:
@@ -1192,7 +1223,7 @@ class CandidateFactory:
         """Whether a buffer-local position sits within tolerance of an outgoing downbeat."""
         import numpy as np  # noqa: PLC0415
 
-        downbeats = np.asarray(self._ctx.protective_downbeats, dtype=np.float32)
+        downbeats = np.asarray(self._ctx.protective_downbeats, dtype=np.float64)
         return bool(len(downbeats) and np.min(np.abs(downbeats - position)) <= tolerance)
 
 
@@ -1202,9 +1233,9 @@ class _AnchoredTail:
 
     effective_end: float
     fadeout_trim: FadeOutTrim | None
-    beats: npt.NDArray[np.float32]
-    downbeats: npt.NDArray[np.float32]
-    extrapolated_downbeats: npt.NDArray[np.float32]
+    beats: npt.NDArray[np.float64]
+    downbeats: npt.NDArray[np.float64]
+    extrapolated_downbeats: npt.NDArray[np.float64]
 
 
 def _vocal_duties(ctx: TransitionContext) -> tuple[float, float] | None:
@@ -1239,20 +1270,11 @@ def _window_duties(ctx: TransitionContext, seconds: float) -> tuple[float | None
     in_duty: float | None = None
     if ctx.vocal_out_scoring is not None:
         out_duty = (
-            sum(
-                max(0.0, min(right, effective_end) - max(left, effective_end - span))
-                for left, right in ctx.vocal_out_scoring.windows
-            )
+            _covered_seconds(ctx.vocal_out_scoring.windows, effective_end - span, effective_end)
             / span
         )
     if ctx.vocal_in_scoring is not None:
-        in_duty = (
-            sum(
-                max(0.0, min(right, span) - max(left, 0.0))
-                for left, right in ctx.vocal_in_scoring.windows
-            )
-            / span
-        )
+        in_duty = _covered_seconds(ctx.vocal_in_scoring.windows, 0.0, span) / span
     return out_duty, in_duty
 
 
@@ -1430,3 +1452,37 @@ def _quiet_over(analysis: AudioAnalysisData, start_s: float, end_s: float) -> bo
     last = max(first + 1, int(np.ceil(end_s / bin_duration)))
     level = float(np.median(rms[first:last]))
     return level < SEGUE_ENERGY_FRACTION * sustained_energy_floor(rms)
+
+
+def _both_decks_kick(ctx: TransitionContext, plan: TransitionPlan) -> bool:
+    """
+    Whether both decks kick in a blend's overlap. A deck without band data counts as kicking.
+
+    :param ctx: The transition's context.
+    :param plan: A timed blend, with or without a tempo ramp.
+    """
+    # a ramped overlap plays at the ramp's final ratio, so it spans this much outgoing input
+    ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
+    overlap_start = plan.fade_out_window - plan.crossfade_duration * ratio
+    trim = plan.fadein_trim_start or 0.0
+    # a window that only grazes a kick bar, by less than a beat, holds no beat to match
+    out_kicks = ctx.kick_out is None or (
+        _covered_seconds(ctx.kick_out, overlap_start, plan.fade_out_window)
+        >= 60.0 / ctx.outgoing.bpm
+    )
+    in_kicks = ctx.kick_in is None or (
+        _covered_seconds(ctx.kick_in, trim, trim + plan.crossfade_duration)
+        >= 60.0 / ctx.incoming.bpm
+    )
+    return out_kicks and in_kicks
+
+
+def _covered_seconds(runs: Iterable[tuple[float, float]], start_s: float, end_s: float) -> float:
+    """
+    Return how many seconds of the window fall inside the runs.
+
+    :param runs: Disjoint runs, in the window's time base.
+    :param start_s: Window start.
+    :param end_s: Window end.
+    """
+    return sum(max(0.0, min(right, end_s) - max(left, start_s)) for left, right in runs)

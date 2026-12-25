@@ -20,6 +20,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue-1"
 PLAYED_ALBUM_THUMB = MediaItemImage(
@@ -106,7 +107,7 @@ def _controller(item: QueueItem, library_album: Album | None) -> PlayerQueuesCon
     :param item: The item the queue holds.
     :param library_album: The library album the played album resolves to, if any.
     """
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     controller._queue_data = {
         QUEUE_ID: PlayerQueueData(

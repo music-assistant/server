@@ -16,6 +16,9 @@ from music_assistant.providers.music247e.parsers import parse_album, parse_track
 if TYPE_CHECKING:
     from music_assistant.providers.music247e.provider import Music247eProvider
 
+# query keys of the rows shown by default: the weekly discoveries and the first personal mix
+DEFAULT_ENABLED_RECOMMENDATION_KEYS = ("weeklyDiscoveries", "yourmix1")
+
 
 class Music247eRecommendationsManager:
     """Manages 24-7 (247e) recommendations."""
@@ -184,6 +187,7 @@ class Music247eRecommendationsManager:
                     provider=self.provider.instance_id,
                     item_id=rec_data["id"],
                     media_type=MediaType.ALBUM,
+                    enabled_by_default=key in DEFAULT_ENABLED_RECOMMENDATION_KEYS,
                     items=UniqueList(
                         [
                             parse_album(self.provider, item)
@@ -201,6 +205,7 @@ class Music247eRecommendationsManager:
                     provider=self.provider.instance_id,
                     item_id=rec_data["id"],
                     media_type=MediaType.TRACK,
+                    enabled_by_default=key in DEFAULT_ENABLED_RECOMMENDATION_KEYS,
                     items=UniqueList(
                         [
                             parse_track(self.provider, item)

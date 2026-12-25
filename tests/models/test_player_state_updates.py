@@ -35,7 +35,7 @@ from music_assistant_models.unique_list import UniqueList
 
 import music_assistant.models.player as player_module
 from music_assistant.constants import CONF_LEGACY_IDS
-from music_assistant.controllers.players.audio_sources import AudioSourceSession
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.models.player import Player
 from music_assistant.models.player_state import derive_player_state
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
@@ -338,7 +338,7 @@ class TestNativeCurrentMediaPosition:
         )
 
         assert player.current_media is not None
-        assert player.current_media.elapsed_time == 42
+        assert player.current_media.elapsed_time == 42.7
         assert player.current_media.elapsed_time_last_updated == player_anchor
 
     def test_no_position_reports_no_timestamp(self, mock_mass: MagicMock) -> None:
@@ -434,7 +434,7 @@ class TestStreamMetadataPosition:
 
         assert player.current_media is not None
         assert player.current_media.title == "Live Track"
-        assert player.current_media.elapsed_time == 300
+        assert player.current_media.elapsed_time == 300.5
         assert player.current_media.elapsed_time_last_updated == queue_anchor
 
     def test_a_song_duration_without_its_position_reports_no_position(
@@ -506,7 +506,7 @@ class TestStreamMetadataPosition:
         other = MagicMock()
         other.stream_metadata.elapsed_time = 7
         other.stream_metadata.elapsed_time_last_updated = anchor
-        mock_mass.players.get_audio_source_session = MagicMock(
+        mock_mass.players.audio_sources.get = MagicMock(
             side_effect=lambda pid: other if pid == "other_player" else None
         )
         player.update_state(signal_event=False)
@@ -547,7 +547,7 @@ class TestLiveSourcePosition:
                 elapsed_time_last_updated=metadata_last_updated,
             ),
         )
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
+        mock_mass.players.audio_sources.get = MagicMock(return_value=session)
         provider = MockProvider("test_provider", mass=mock_mass)
         player, protocol = attach_mock(provider, "player_1", "Player 1")
         protocol._attr_playback_state = PlaybackState.PLAYING
@@ -634,7 +634,7 @@ class TestLiveSourceAudioDetails:
             provider_instance_id="test_instance",
             active_source_audio=details,
         )
-        mock_mass.players.get_audio_source_session.return_value = session
+        mock_mass.players.audio_sources.get.return_value = session
         player, _ = attach_mock(MockProvider("test_provider", mass=mock_mass), "player_1", "Player")
 
         player.update_state(signal_event=False)
@@ -658,7 +658,7 @@ class TestLiveSourceAudioDetails:
             provider_instance_id="test_instance",
             active_source_audio=first,
         )
-        mock_mass.players.get_audio_source_session.return_value = session
+        mock_mass.players.audio_sources.get.return_value = session
         player, _ = attach_mock(MockProvider("test_provider", mass=mock_mass), "player_1", "Player")
         player.update_state(signal_event=False)
         mock_mass.players.signal_player_state_update.reset_mock()
@@ -685,15 +685,48 @@ class TestLiveSourceAudioDetails:
             provider_instance_id="test_instance",
             active_source_audio=self._details(),
         )
-        mock_mass.players.get_audio_source_session.return_value = session
+        mock_mass.players.audio_sources.get.return_value = session
         player, _ = attach_mock(MockProvider("test_provider", mass=mock_mass), "player_1", "Player")
         player.update_state(signal_event=False)
-        mock_mass.players.get_audio_source_session.return_value = None
+        mock_mass.players.audio_sources.get.return_value = None
 
         player.mark_state_dirty()
         player.update_state(signal_event=False)
 
         assert player.active_source_audio is None
+
+
+class TestFakePause:
+    """Test the pause a player shows while its output is idle."""
+
+    def test_a_start_ends_the_pause_of_a_player_that_still_plays(self, player: Player) -> None:
+        """A player whose output did not stop for the pause yet is not paused any more."""
+        player.mark_stop_called()
+        player.set_fake_paused(True)
+        assert player.playback_state == PlaybackState.PLAYING
+
+        player.end_fake_pause()
+
+        assert not player.fake_paused
+        assert not player.stop_called
+
+    def test_a_start_ends_the_pause_of_an_idle_player_once_it_plays(
+        self, player: Player, protocol: MockProtocol
+    ) -> None:
+        """A player that is shown as paused goes on to playing, not to idle."""
+        player.set_fake_paused(True)
+        protocol._attr_playback_state = PlaybackState.IDLE
+        player.update_state()
+
+        player.end_fake_pause()
+        assert player.state.playback_state == PlaybackState.PAUSED
+
+        protocol._attr_playback_state = PlaybackState.PLAYING
+        player.update_state()
+        assert not player.fake_paused
+        protocol._attr_playback_state = PlaybackState.IDLE
+        player.update_state()
+        assert player.playback_state == PlaybackState.IDLE
 
 
 class TestMediaUpdatedCallback:
@@ -969,7 +1002,7 @@ class TestInputCollection:
             provider_instance_id="test_instance",
             stream_metadata=StreamMetadata(title="Live Track", image_url=stream_image_url),
         )
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
+        mock_mass.players.audio_sources.get = MagicMock(return_value=session)
         mock_mass.metadata.get_image_url = MagicMock(return_value="http://ma/source.jpg")
         provider = MockProvider("test_provider", mass=mock_mass)
         player, _ = attach_mock(provider, "player_1", "Player 1")

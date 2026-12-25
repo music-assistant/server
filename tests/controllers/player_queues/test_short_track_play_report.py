@@ -14,6 +14,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "squeezelite-1"
 PROVIDER = "filesystem_local--1"
@@ -43,7 +44,7 @@ def _track(item_id: str, duration: int = SHORT) -> QueueItem:
 
 def _controller(items: list[QueueItem]) -> PlayerQueuesController:
     """Build a bare controller holding the tracks, with everything beyond the tracker stubbed."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Kitchen", available=True, items=len(items)
@@ -56,7 +57,6 @@ def _controller(items: list[QueueItem]) -> PlayerQueuesController:
     }
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl._preload_next_item = Mock()  # type: ignore[method-assign]
-    ctrl._cleanup_stale_queue_buffers = Mock()  # type: ignore[method-assign]
     ctrl._load_item = AsyncMock()  # type: ignore[method-assign]
     ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
     ctrl._set_transitioning = Mock()  # type: ignore[method-assign]
@@ -87,6 +87,7 @@ def _player_reports(
         name="Kitchen",
         available=True,
         playback_state=state,
+        fake_paused=False,
         corrected_elapsed_time=elapsed,
         group_members=[],
     )

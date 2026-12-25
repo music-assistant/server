@@ -132,7 +132,7 @@ async def test_enqueue_dynamic_radio_enters_dynamic_mode(
     assert queue is not None
     assert queue.is_dynamic is True
 
-    data = mass.player_queues._queue_data[queue_id]
+    data = mass.player_queues._queue_data[mass.player_queues.queue_id_for(queue_id)]
     assert any(
         isinstance(item, Radio) and item.is_dynamic and item.item_id == DYNAMIC_STATION_ID
         for item in data.source_items
