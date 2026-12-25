@@ -2171,9 +2171,10 @@ class AuthenticationManager:
         Unlink an identity from a user, so it no longer signs that user in.
 
         Sessions that are signed in stay signed in: use auth/token/revoke or
-        auth/user/disable to end them. An unlinked account is linked again when it signs in
-        and still matches the user: by its verified email address, or for Home Assistant by
-        its username.
+        auth/user/disable to end them. The next sign-in with an unlinked account is handled
+        as that of a new one: it may be linked to this user again (by its verified email
+        address, or for Home Assistant by its username), get a user of its own, or be
+        refused. An administrator is never linked again by email address.
 
         Users can not unlink their own last way to sign in: without a password or another
         identity they have to set a password first. That does not hold for unlinking an

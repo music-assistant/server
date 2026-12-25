@@ -377,9 +377,10 @@ unlinking the `users.manage` scope.
 - An identity that is not of the given user is refused as not found (`identity_not_found`), also
   when another user has it
 - Unlinking ends no session: that is for `auth/token/revoke` and for disabling the user
-- The next sign-in of an unlinked account goes through the steps above again, so it is linked
-  again to a user that still has its verified email address. A Home Assistant account is linked
-  again to the user with its username
+- The next sign-in of an unlinked account is handled as that of a new account. By the steps
+  above it is linked again to the user with its verified email address (never to an
+  administrator), gets a user of its own, or is refused. A Home Assistant account goes through
+  the rules of its own flow in the same way, where the link is by username
 
 The Home Assistant provider overrides `resolve_user`: it keeps its links in `user_auth_providers`
 and its own rules (see the Home Assistant login flow above).

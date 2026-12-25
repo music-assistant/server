@@ -418,6 +418,9 @@ async def test_listing_the_identities_of_another_user_needs_a_scope(
 
     with pytest.raises(InsufficientPermissions, match=r"users\.read"):
         await auth_manager.get_identities(user.user_id)
+    # the same answer for a user that does not exist
+    with pytest.raises(InsufficientPermissions, match=r"users\.read"):
+        await auth_manager.get_identities("gone")
 
     set_current_user(await auth_manager.create_user(username="service", role=UserRole.SERVICE))
     listed = await auth_manager.get_identities(user.user_id)
