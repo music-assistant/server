@@ -61,6 +61,10 @@ _CREDENTIAL_HEADER_PATTERN: Final = re.compile(r"\b(authorization|cookie):[^\n]*
 # main decode path by duplicating the channel instead.
 _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
 
+# FFmpeg's layout of six channels whose surround pair has the name of the side pair of 7.1
+_SIDE_PAIR_LAYOUT: Final[str] = "5.1(side)"
+_SIDE_PAIR_CHANNELS: Final[int] = 6
+
 # Each side of a stereo source on every speaker of that side, centre and LFE silent.
 _ALL_SPEAKERS_PANS: Final[dict[int, str]] = {
     6: "pan=5.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR",
@@ -1094,9 +1098,18 @@ def _get_channel_conform_filter(input_channels: int, output_channels: int) -> st
         # spreads the source at 1/sqrt(2) per channel and so costs 3 dB
         duplicate = "pan=stereo|c0=c0|c1=c0"
         return f"{duplicate},{to_layout}" if to_layout else duplicate
-    if input_channels != output_channels:
-        return to_layout
-    return None
+    if input_channels == output_channels:
+        return None
+    if (
+        to_layout
+        and input_channels > 2
+        and (input_channels > _SIDE_PAIR_CHANNELS) != (output_channels > _SIDE_PAIR_CHANNELS)
+    ):
+        # the surround speakers of up to six channels are the side pair of 7.1. FFmpeg
+        # matches a pair by its name, and the pair of a 5.1 stream is named as the rear
+        # pair of 7.1, so the conversion passes the layout that names it as the side pair
+        return f"aresample=ochl={_SIDE_PAIR_LAYOUT}:rematrix_maxval=1,{to_layout}"
+    return to_layout
 
 
 def _get_overlay_volume_filter(overlay_volume: int, output_channels: int) -> str:

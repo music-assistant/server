@@ -40,9 +40,9 @@ LEVEL = 0.25
 # the layout of a file by its channel count: the one FLAC gives that count
 LAYOUTS = {1: "mono", 2: "stereo", 4: "quad", 6: "5.1", 8: "7.1"}
 # the level a channel has after FFmpeg folded 7.1 to 5.1 without clipping, and that of a
-# side channel in the back channel it is folded into
+# rear channel in the surround channel it is folded into
 FOLDED_7_1 = LEVEL / (1 + 2**-0.5)
-FOLDED_7_1_SIDE = FOLDED_7_1 * 2**-0.5
+FOLDED_7_1_REAR = FOLDED_7_1 * 2**-0.5
 
 _SAMPLE_TYPES = {
     ContentType.PCM_S16LE: ("<i2", 2**15),
@@ -268,17 +268,26 @@ def played_in(source_channels: int, stream_channels: int) -> list[dict[int, floa
         return front_pair(stream_channels)
     if stream_channels == 2:
         return folded_to_stereo(source_channels)
+    if source_channels == stream_channels:
+        return in_place(source_channels)
+    if source_channels == 8:
+        # 7.1 in a 5.1 stream: the side pair is the surround pair, and each rear channel is
+        # folded into the surround channel of its side
+        folded = [{TONES[channel]: FOLDED_7_1} for channel in range(4)]
+        return [
+            *folded,
+            {TONES[6]: FOLDED_7_1, TONES[4]: FOLDED_7_1_REAR},
+            {TONES[7]: FOLDED_7_1, TONES[5]: FOLDED_7_1_REAR},
+        ]
     if source_channels == 4:
-        # front and back pair in place, no centre and no subwoofer
-        front_left, front_right, back_left, back_right = in_place(4)
-        quad = [front_left, front_right, {}, {}, back_left, back_right]
-        return [*quad, *({} for _ in range(stream_channels - 6))]
-    if source_channels <= stream_channels:
-        return [*in_place(source_channels), *({} for _ in range(stream_channels - source_channels))]
-    # 7.1 in a 5.1 stream: each side channel is folded into the back channel of its side
-    folded = [{TONES[channel]: FOLDED_7_1} for channel in range(6)]
-    folded[4][TONES[6]] = folded[5][TONES[7]] = FOLDED_7_1_SIDE
-    return folded
+        # front pair in place, no centre and no subwoofer
+        front_left, front_right, left, right = in_place(4)
+        fronts: list[dict[int, float]] = [front_left, front_right, {}, {}]
+    else:
+        *fronts, left, right = in_place(6)
+    # the second pair of quad and the surround pair of 5.1 play on the surround speakers:
+    # the last pair of a 5.1 stream, and the side pair of a 7.1 stream behind a silent rear pair
+    return [*fronts, left, right] if stream_channels == 6 else [*fronts, {}, {}, left, right]
 
 
 async def add_demo_players(mass: MusicAssistant, number_of_players: int) -> None:
