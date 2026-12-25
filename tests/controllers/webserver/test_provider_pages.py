@@ -479,6 +479,21 @@ async def test_demo_page(mass: MusicAssistant) -> None:
     assert page == "<!doctype html><p>Hello user_guest, from the demo plugin.</p>"
 
 
+async def test_demo_page_shows_the_chosen_item(mass: MusicAssistant) -> None:
+    """The demo plugin's page shows the item at the path its menu action answers."""
+    await mass.register_provider_manifest(
+        os.path.join(PROVIDERS_PATH, "_demo_plugin_provider"), ProviderTier.CORE
+    )
+    instance_id = await _setup(mass, "_demo_plugin_provider")
+    _, token = await _user(mass, UserRole.GUEST)
+    address = await _open(mass, token, instance_id)
+
+    async with _get(mass, f"{address}item?uri=library%3A//album/1") as response:
+        page = await response.text()
+
+    assert page.endswith("<p>You chose library://album/1.</p>")
+
+
 def _assert_page_headers(response: ClientResponse) -> None:
     """Assert the headers the server forces on every response of a provider page."""
     policies = response.headers.getall("Content-Security-Policy")
