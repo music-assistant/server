@@ -1071,8 +1071,9 @@ stream in this order:
   at 0.5 each (`SUBWOOFER_BASS_GAIN`), which is the mono sum a subwoofer gets of a stereo
   stream and the LFE 10 dB above it. A channel the layout has no speaker for is silent, so the
   sum holds the speakers of the layout. Of a mono or stereo source (`stereo_source=`) it holds
-  the front pair alone: every placement keeps the bass of such a source there, and what it
-  puts on the other speakers lies above 250 Hz. The sum passes two low-pass sections next to
+  the front pair alone: every placement keeps the part of such a source below its split at
+  250 Hz there. The split has a slope, so a little of what a placement puts on the other
+  speakers lies below 250 Hz too. The sum passes two low-pass sections next to
   high-passed main speakers and one next to main speakers at full range. A subwoofer with a
   crossover of its own gets the front pair of a mono or stereo source at its full range, and
   the sum of a 5.1 or 7.1 source through one section at 200 Hz
@@ -1091,15 +1092,25 @@ stream in this order:
 Of a stereo item on the front pair the subwoofer plays, to the sample, what the subwoofer of a
 2.1 player plays of a stereo stream, at every setting of the crossover. That holds without a
 DSP or a room correction of the player and while the limiter is idle: a filter of the DSP runs
-ahead of the mono sum in a stereo stream and behind the bass rule here. Of a stereo item on
-all speakers or upmixed it plays the same bass, within 0.3 dB below 200 Hz, and not the same
-samples: the split of the placement turns the phase of the bass, for the front speakers
-alike. Above 250 Hz, which only a subwoofer with a crossover of its own is sent, it gets
-what the front pair plays, never more than of a stereo stream: 3.0 dB less on all speakers
-with two speakers a side and 4.8 dB less with three, and 0 to 2.2 dB less of the upmix in
-the examples measured. The sum of every speaker would be that much louder there, and up to
-6.9 dB louder of the upmix, which loud passages would have the limiter turn down with the
-bass.
+ahead of the mono sum in a stereo stream and behind the bass rule here.
+
+Of a stereo item on all speakers or upmixed it plays the bass of the front pair: that of a
+stereo stream well below the split of the placement and less towards it, as the part that goes
+to the other speakers rolls in below 250 Hz. No bound holds for a single note. Measured:
+
+- A centred note on all speakers of 7.1, which has the most speakers a side: 0.04 dB less than
+  of a stereo stream at 80 Hz, 0.19 dB at 120 Hz, 0.82 dB at 180 Hz and 1.06 dB at 195 Hz, at
+  every setting of the crossover.
+- The level between 20 and 200 Hz of the example signals (stereo noise with a 50 Hz tone on
+  one side, and noise that is centred, on one side and partly shared): at most 0.3 dB less.
+- The level between 500 Hz and 8 kHz of those signals, which only a subwoofer with a crossover
+  of its own is sent: never more than of a stereo stream. 3.0 dB less on all speakers with two
+  speakers a side and 4.8 dB less with three, and 0 to 2.2 dB less of the upmix. The sum of
+  every speaker would be that much louder there, and up to 6.9 dB louder of the upmix, which
+  loud passages would have the limiter turn down with the bass.
+
+It does not play the same samples: the split of the placement turns the phase of the bass, for
+the front speakers alike.
 
 The bass management setting above does nothing for a speaker of such a player, which splits
 its bass by the settings of its own crossover. Every speaker next to a subwoofer reports
