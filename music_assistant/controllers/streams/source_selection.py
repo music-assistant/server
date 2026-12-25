@@ -289,7 +289,7 @@ class SourceSelection:
         Search other streaming providers for the queue item's track and widen its mappings.
 
         Without a quality to reach, only providers that can start a stream right now are
-        searched, up to the first match; for a track without a playable copy a provider is
+        searched, up to the first playable match; for a track without a playable copy a provider is
         searched even while it has no free stream slot. With a quality, the search goes on
         past a poorer match until a match of that quality is found, and a match of unknown
         quality is only stored. A found mapping is added to the media item, so the selection
@@ -297,7 +297,7 @@ class SourceSelection:
         item into the track, for a library track and for a track without a playable copy; the
         latter is given a database row that stays out of the user's library, so a later play
         of the same provider track finds the mapping without a search. A provider that
-        recently found no match for the track is not searched for it again.
+        recently found no playable match for the track is not searched for it again.
 
         :param queue_item: Queue item whose track should be matched on another provider.
         :param excluded: Provider instances not to search on.
@@ -360,6 +360,8 @@ class SourceSelection:
                                 "Searching a match on %s failed: %s", provider.name, err
                             )
                             continue
+                        # a match that can not be played is no copy to stream
+                        found = [mapping for mapping in found if mapping.available]
                         if not found:
                             self._remember_no_match(media_item, provider)
                     matches += found

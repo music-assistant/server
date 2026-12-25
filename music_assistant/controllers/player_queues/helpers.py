@@ -7,6 +7,7 @@ import functools
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import ExitStack, asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Concatenate, Protocol, TypedDict, TypeGuard, overload
 
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerType, SleepTimerMode
@@ -17,6 +18,7 @@ from music_assistant_models.media_items import (
     Playlist,
     Radio,
     Track,
+    UniqueList,
 )
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
@@ -312,6 +314,20 @@ def build_queue_item(
         # track's metadata here does not lose anything the queue listing still needs
         queue_item.media_item.metadata = MediaItemMetadata()
     return queue_item
+
+
+def media_item_with_image(queue_item: QueueItem) -> PlayableMediaItemType | None:
+    """
+    Return the media item of a queue item, with the image the queue shows for it.
+
+    :param queue_item: The queue item to return the media item of.
+    """
+    media_item = queue_item.media_item
+    if isinstance(media_item, Track) and queue_item.image and not media_item.image:
+        return replace(
+            media_item, metadata=MediaItemMetadata(images=UniqueList([queue_item.image]))
+        )
+    return media_item
 
 
 def can_be_enqueued(media_item: MediaItemType) -> bool:

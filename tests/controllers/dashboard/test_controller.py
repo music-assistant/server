@@ -98,7 +98,7 @@ async def test_resolve_dashboard_url_uses_https_base_url_when_configured() -> No
 
 
 async def test_resolve_dashboard_url_uses_remote_access_when_no_https_base() -> None:
-    """Falls back to the app.music-assistant.io signaling portal, including the remote_id."""
+    """Falls back to the app.music-assistant.io portal, with the remote_id and the local url."""
     controller = _make_controller()
     controller.mass.webserver.base_url = "http://192.168.1.10:8095"  # type: ignore[misc]
     controller.mass.webserver.remote_access.is_enabled = True  # type: ignore[misc]
@@ -112,7 +112,12 @@ async def test_resolve_dashboard_url_uses_remote_access_when_no_https_base() -> 
 
     assert url.startswith("https://app.music-assistant.io/stable/?")
     query = _query(url)
-    assert query == {"remote_id": "remote123", "dashboard": "code456", "path": "/party"}
+    assert query == {
+        "remote_id": "remote123",
+        "local_url": "http://192.168.1.10:8095",
+        "dashboard": "code456",
+        "path": "/party",
+    }
 
 
 async def test_resolve_dashboard_url_uses_https_external_url_when_base_is_http() -> None:

@@ -75,7 +75,6 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AuthTransport,
-    ExternalIdentity,
     LoginFlowError,
     PendingLogin,
     set_auth_request_context,
@@ -1693,36 +1692,16 @@ def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
     provider = MagicMock(
         spec=AuthProvider,
         instance_id="oauth",
-        domain="oauth",
         sign_in_method_id="oauth",
         available=True,
         unloading=False,
-        sign_in_available=True,
         requires_redirect=True,
         requires_https_callback=False,
-        supports_remote_app=True,
     )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")
+    provider.supports_remote_app = AsyncMock(return_value=True)
     auth_manager.mass._providers["oauth"] = provider
     return provider
-
-
-async def _ha_identity(auth_manager: AuthenticationManager, user: User) -> ExternalIdentity:
-    """
-    Link the user to a Home Assistant account and return the identity of that account.
-
-    :param auth_manager: The authentication manager of the user.
-    :param user: The user to link.
-    """
-    ha_user_id = f"ha_{user.username}"
-    await auth_manager.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, ha_user_id)
-    return ExternalIdentity(
-        provider_type=AuthProviderType.HOME_ASSISTANT,
-        issuer="http://ha.local:8123",
-        subject=ha_user_id,
-        username=user.username,
-        display_name=user.display_name,
-    )
 
 
 @pytest.mark.parametrize("return_url", ["javascript:alert(1)", "https:///no-host"])
@@ -2162,7 +2141,7 @@ async def test_get_auth_url_refuses_an_invalid_sign_in_request(
     :param supports_remote_app: Whether the login provider supports the remote app.
     :param error: Part of the expected error.
     """
-    oauth_provider.supports_remote_app = supports_remote_app
+    oauth_provider.supports_remote_app.return_value = supports_remote_app
     path = f"/ws?webrtc_session_id={session_id}" if session_id else "/ws"
     with (
         _remote_access_gateway(auth_manager, "127.0.0.1", {"live"}),
@@ -2181,9 +2160,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
 ) -> None:
     """An app sign-in is exchanged once, with the matching verifier, for a token of its user."""
     user = await auth_manager.create_user(username="remote", display_name="Remote User")
-    oauth_provider.complete_authorization = AsyncMock(
-        return_value=await _ha_identity(auth_manager, user)
-    )
+    oauth_provider.resolve_user.return_value = user
     pending = _start_app_sign_in(auth_manager)
 
     result = _as_sent(
@@ -2297,9 +2274,7 @@ async def test_failed_exchanges_are_rate_limited_per_connection(
 ) -> None:
     """After repeated failures a connection is throttled, while other connections are not."""
     user = await auth_manager.create_user(username="remote")
-    oauth_provider.complete_authorization = AsyncMock(
-        return_value=await _ha_identity(auth_manager, user)
-    )
+    oauth_provider.resolve_user.return_value = user
     set_current_client_id("connection-a")
     try:
         for _ in range(3):

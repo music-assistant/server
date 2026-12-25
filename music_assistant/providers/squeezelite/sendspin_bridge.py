@@ -51,6 +51,7 @@ from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_SYNC_ADJUST, VERBOSE_LOG_LEVEL
+from music_assistant.helpers.audio import two_channel_output_mode
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.providers.sendspin.bridge_manager import SendspinBridgeManagerBase
 from music_assistant.providers.sendspin.bridge_role import (
@@ -1068,8 +1069,8 @@ class SendspinSqueezeliteBridge:
             and "flc" in self._client.supported_codecs
             and not self._flac_failed
         )
-        output_channels = self.mass.streams.audio.get_output_channels(
-            self.protocol, self.protocol.protocol_id
+        output_channels = two_channel_output_mode(
+            self.mass.streams.audio.get_output_channels(self.protocol, self.protocol.protocol_id)
         )
         return AudioFormat(
             content_type=ContentType.FLAC if flac else ContentType.from_bit_depth(bit_depth),

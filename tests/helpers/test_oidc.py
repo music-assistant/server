@@ -52,12 +52,15 @@ class IdentityProvider:
     key: rsa.RSAPrivateKey
     issuer: str = ""
     kid: str = "first-key"
+    algorithm: str = "RS256"
+    header_overrides: dict[str, Any] = field(default_factory=dict)
     claim_overrides: dict[str, Any] = field(default_factory=dict)
     missing_claims: set[str] = field(default_factory=set)
     metadata_overrides: dict[str, Any] = field(default_factory=dict)
     signing_key: Any = None
     id_token: str | None = None
     published_keys: dict[str, Any] | None = None
+    keys_status: int = 200
     token_status: int = 200
     token_body: bytes | None = None
     userinfo_status: int = 200
@@ -105,8 +108,8 @@ class IdentityProvider:
         return jwt.encode(
             claims,
             self.key if self.signing_key is None else self.signing_key,
-            algorithm="RS256",
-            headers={"kid": self.kid},
+            algorithm=self.algorithm,
+            headers={"kid": self.kid, **self.header_overrides},
         )
 
     async def discovery(self, request: web.Request) -> web.Response:
@@ -119,7 +122,7 @@ class IdentityProvider:
             "jwks_uri": f"{self.issuer}jwks",
             "userinfo_endpoint": f"{self.issuer}userinfo",
             "response_types_supported": ["code"],
-            "id_token_signing_alg_values_supported": ["RS256", "HS256", "none"],
+            "id_token_signing_alg_values_supported": [self.algorithm, "HS256", "none"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": [
                 "client_secret_basic",
@@ -137,10 +140,11 @@ class IdentityProvider:
         """Serve the public key set."""
         self.keys_requests += 1
         if self.published_keys is not None:
-            return web.json_response(self.published_keys)
+            return web.json_response(self.published_keys, status=self.keys_status)
         public_key = json_loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key()))
         return web.json_response(
-            {"keys": [{**public_key, "kid": self.kid, "alg": "RS256", "use": "sig"}]}
+            {"keys": [{**public_key, "kid": self.kid, "alg": self.algorithm, "use": "sig"}]},
+            status=self.keys_status,
         )
 
     async def token(self, request: web.Request) -> web.Response:
@@ -165,6 +169,14 @@ class IdentityProvider:
             },
             status=self.token_status,
         )
+
+    async def moved_token(self, request: web.Request) -> web.Response:
+        """Redirect the token request to the token endpoint."""
+        raise web.HTTPTemporaryRedirect("token")
+
+    async def unreadable_token(self, request: web.Request) -> web.Response:
+        """Answer the token request with a header that is too long for the client to read."""
+        return web.Response(headers={"X-Long": "x" * 9000})
 
     async def userinfo(self, request: web.Request) -> web.Response:
         """Serve profile claims for the access token."""
@@ -223,6 +235,8 @@ async def idp(aiohttp_server: AiohttpServer, tmp_path: Path) -> AsyncIterator[Id
         app.router.add_get("/issuer/.well-known/openid-configuration", identity_provider.discovery)
         app.router.add_get("/issuer/jwks", identity_provider.keys)
         app.router.add_post("/issuer/token", identity_provider.token)
+        app.router.add_post("/issuer/moved-token", identity_provider.moved_token)
+        app.router.add_post("/issuer/unreadable-token", identity_provider.unreadable_token)
         app.router.add_get("/issuer/userinfo", identity_provider.userinfo)
         server = await aiohttp_server(app, ssl=server_ssl)
         identity_provider.issuer = str(server.make_url("/issuer/"))
@@ -300,6 +314,14 @@ async def test_registered_client_authentication_methods(idp: IdentityProvider, m
     assert not idp.token_authorization
 
 
+async def test_basic_credentials_are_form_encoded(idp: IdentityProvider) -> None:
+    """Reserved characters in the client ID and secret are encoded before they are sent."""
+    idp.claim_overrides["aud"] = "music:assistant"
+    client = OIDCClient(idp.session, idp.issuer, "music:assistant", "p+q%r s")
+    await authenticate(client)
+    assert idp.token_authorization == encode_basic_auth("music%3Aassistant", "p%2Bq%25r+s")
+
+
 async def test_a_public_client_signs_in_where_discovery_does_not_list_it(
     idp: IdentityProvider,
 ) -> None:
@@ -339,6 +361,19 @@ async def test_untrusted_id_token_claims_are_rejected(
         await authenticate(client)
 
 
+@pytest.mark.parametrize(("expired_for", "accepted"), [(45, True), (90, False)])
+async def test_clocks_may_differ_by_a_minute(
+    client: OIDCClient, idp: IdentityProvider, expired_for: int, accepted: bool
+) -> None:
+    """An ID token that expired less than a minute ago is still accepted."""
+    idp.claim_overrides["exp"] = utc().timestamp() - expired_for
+    if accepted:
+        assert (await authenticate(client))["sub"] == "subject-1"
+        return
+    with pytest.raises(OIDCError, match="expired"):
+        await authenticate(client)
+
+
 @pytest.mark.parametrize("claim", ["iss", "sub", "aud", "exp", "iat", "nonce"])
 async def test_required_id_token_claims_cannot_be_left_out(
     client: OIDCClient, idp: IdentityProvider, claim: str
@@ -360,6 +395,19 @@ async def test_matching_token_hashes_are_accepted(
     assert (await authenticate(client))["sub"] == "subject-1"
 
 
+@pytest.mark.parametrize("algorithm", ["PS256", "ES256"])
+async def test_sign_in_with_other_signature_algorithms(
+    client: OIDCClient, idp: IdentityProvider, algorithm: str
+) -> None:
+    """A provider may sign its ID tokens with RSA-PSS or with an elliptic curve key."""
+    idp.algorithm = algorithm
+    if algorithm == "ES256":
+        idp.signing_key = ec.generate_private_key(ec.SECP256R1())
+        public_key = jwt.algorithms.ECAlgorithm.to_jwk(idp.signing_key.public_key(), as_dict=True)
+        idp.published_keys = {"keys": [{**public_key, "kid": idp.kid, "alg": algorithm}]}
+    assert (await authenticate(client))["sub"] == "subject-1"
+
+
 @pytest.mark.parametrize("algorithm", ["HS256", "none"])
 async def test_symmetric_and_unsigned_id_tokens_are_rejected(
     client: OIDCClient, idp: IdentityProvider, algorithm: str
@@ -368,7 +416,7 @@ async def test_symmetric_and_unsigned_id_tokens_are_rejected(
     claims = jwt.decode(idp.sign_id_token(), options={"verify_signature": False})
     key = "a-shared-secret-of-thirty-two-bytes!" if algorithm == "HS256" else ""
     idp.id_token = jwt.encode(claims, key, algorithm=algorithm, headers={"kid": idp.kid})
-    with pytest.raises(OIDCError):
+    with pytest.raises(OIDCError, match="unsupported algorithm"):
         await authenticate(client)
 
 
@@ -396,6 +444,15 @@ async def test_unusable_id_token_headers_are_rejected(
         encoded_header = jwt.utils.base64url_encode(json_dumps(headers[case]).encode()).decode()
         idp.id_token = ".".join([encoded_header, *idp.sign_id_token().split(".")[1:]])
     with pytest.raises(OIDCError):
+        await authenticate(client)
+
+
+async def test_a_signed_critical_extension_is_rejected(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """A valid signature does not make a critical extension acceptable."""
+    idp.header_overrides = {"crit": ["exp"]}
+    with pytest.raises(OIDCError, match="critical"):
         await authenticate(client)
 
 
@@ -532,6 +589,20 @@ async def test_a_key_for_another_kind_of_signature_is_not_a_candidate(
     assert idp.keys_requests == 1
 
 
+@pytest.mark.parametrize("other", [{"use": "enc"}, {"key_ops": ["encrypt"]}, {"alg": "RS512"}])
+async def test_a_key_for_another_use_is_not_a_candidate(
+    client: OIDCClient, idp: IdentityProvider, other: dict[str, Any]
+) -> None:
+    """A token without a key ID finds its key next to one that is not for its signature."""
+    signing_key = jwt.algorithms.RSAAlgorithm.to_jwk(idp.key.public_key(), as_dict=True)
+    other_key = jwt.algorithms.RSAAlgorithm.to_jwk(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key(), as_dict=True
+    )
+    idp.published_keys = {"keys": [{**other_key, **other}, signing_key]}
+    idp.id_token = sign_with(idp, idp.key, omit_kid=True)
+    assert (await authenticate(client))["sub"] == "subject-1"
+
+
 async def test_a_failed_key_refresh_keeps_the_keys_it_has(
     client: OIDCClient, idp: IdentityProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -593,6 +664,43 @@ async def test_failed_or_invalid_token_responses_raise(
     idp.token_status, idp.token_body = status, body
     with pytest.raises(OIDCError):
         await authenticate(client)
+
+
+async def test_a_too_large_token_response_is_refused(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """An answer over the size limit is refused, also when the tokens in it are valid."""
+    idp.token_body = json_dumps(
+        {
+            "id_token": idp.sign_id_token(),
+            "access_token": ACCESS_TOKEN,
+            "token_type": "Bearer",
+            "padding": "x" * 1024 * 1024,
+        }
+    ).encode()
+    with pytest.raises(OIDCError, match="more than"):
+        await authenticate(client)
+
+
+async def test_a_redirect_of_the_token_request_is_not_followed(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """The code and the client secret only go to the endpoint that discovery names."""
+    idp.metadata_overrides = {"token_endpoint": f"{idp.issuer}moved-token"}
+    with pytest.raises(OIDCError, match="HTTP 307"):
+        await authenticate(client)
+    assert idp.token_requests == 0
+
+
+async def test_an_unreadable_answer_does_not_expose_the_credentials(
+    client: OIDCClient, idp: IdentityProvider
+) -> None:
+    """The error for an answer that can not be read leaves out the request headers."""
+    idp.metadata_overrides = {"token_endpoint": f"{idp.issuer}unreadable-token"}
+    with pytest.raises(OIDCError, match="could not be reached") as err:
+        await authenticate(client)
+    assert "Authorization" not in str(err.value)
+    assert encode_basic_auth(CLIENT_ID, CLIENT_SECRET) not in str(err.value)
 
 
 async def test_an_unreachable_provider_raises() -> None:
@@ -841,6 +949,16 @@ async def test_discover_needs_a_provider_with_readable_keys(idp: IdentityProvide
     with pytest.raises(OIDCError) as err:
         await discover(idp.session, idp.issuer)
     assert err.value.reason is OIDCErrorReason.KEYS_UNAVAILABLE
+
+
+async def test_discover_counts_a_failing_key_endpoint_as_an_unreachable_provider(
+    idp: IdentityProvider,
+) -> None:
+    """A key endpoint that fails says that the provider is down, not that its keys are wrong."""
+    idp.keys_status = 503
+    with pytest.raises(OIDCError) as err:
+        await discover(idp.session, idp.issuer)
+    assert err.value.reason is OIDCErrorReason.UNREACHABLE
 
 
 @pytest.mark.parametrize(

@@ -13,8 +13,13 @@ from hass_client import HomeAssistantClient
 from hass_client.exceptions import BaseHassClientError
 from hass_client.utils import base_url, get_auth_url, get_token, get_websocket_url
 from music_assistant_models.auth import AuthProviderType
+from music_assistant_models.errors import AuthenticationFailed
 
-from music_assistant.controllers.webserver.helpers.auth_providers import get_ha_user_details
+from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION
+from music_assistant.controllers.webserver.helpers.auth_providers import (
+    get_ha_user_details,
+    get_or_create_ha_user,
+)
 from music_assistant.controllers.webserver.helpers.login_flow import (
     ExternalIdentity,
     LoginFlowError,
@@ -27,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from hass_client.models import TokenDetails
+    from music_assistant_models.auth import User
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
@@ -37,7 +43,8 @@ if TYPE_CHECKING:
 
 # the id clients start a Home Assistant sign-in with
 SIGN_IN_METHOD_ID: Final = "homeassistant"
-# the errors keep the generic sign-in failure the clients show for them
+IDP_UNREACHABLE: Final = "idp_unreachable"
+# the other errors keep the generic sign-in failure the clients show for them
 SIGN_IN_FAILED: Final = "authentication_failed"
 # an authorization code as Home Assistant issues them (URL safe characters only)
 HA_AUTH_CODE_RE: Final = re.compile(r"[A-Za-z0-9._~-]{1,512}")
@@ -89,22 +96,11 @@ class HomeAssistantAuthProvider(AuthProvider):
     @property
     def sign_in_available(self) -> bool:
         """Return whether the hass plugin is available and has a Home Assistant URL."""
-        hass_provider = self._hass_provider
-        return hass_provider is not None and hass_provider.available and bool(self._ha_url)
+        return bool(self._ha_url)
 
-    @property
-    def supports_remote_app(self) -> bool:
+    async def supports_remote_app(self) -> bool:
         """Return whether Home Assistant is reachable from outside the home network."""
-        if time.monotonic() >= self._network_urls_expires_at:
-            self.mass.create_task(
-                self._get_network_urls(), task_id=f"{self.instance_id}_network_urls"
-            )
-        return self._public_ha_url(self._network_urls) is not None
-
-    async def loaded_in_mass(self) -> None:
-        """Look up the URLs of Home Assistant for the first sign-in listing."""
-        await super().loaded_in_mass()
-        self.mass.create_task(self._get_network_urls(), task_id=f"{self.instance_id}_network_urls")
+        return await self._get_public_ha_url() is not None
 
     async def build_authorization_url(self, pending: PendingLogin) -> str:
         """
@@ -127,7 +123,7 @@ class HomeAssistantAuthProvider(AuthProvider):
         else:
             ha_url = await self._get_server_target_ha_url()
         if not ha_url:
-            raise LoginFlowError(SIGN_IN_FAILED, "Home Assistant is not reachable")
+            raise LoginFlowError(IDP_UNREACHABLE, "Home Assistant is not reachable")
         # Use base_url of callback as client_id (same as HA provider does)
         return cast(
             "str",
@@ -187,12 +183,48 @@ class HomeAssistantAuthProvider(AuthProvider):
             username = ha_user_id
         return ExternalIdentity(
             provider_type=AuthProviderType.HOME_ASSISTANT,
-            issuer=ha_url,
+            # one connected Home Assistant, whichever of its URLs accepted the code
+            issuer=AuthProviderType.HOME_ASSISTANT.value,
             subject=ha_user_id,
             username=username,
             display_name=display_name,
             avatar_url=avatar_url,
         )
+
+    async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:
+        """
+        Return the user of a Home Assistant account, found by its id or else its username.
+
+        :param identity: The Home Assistant account that complete_authorization returned.
+        :param pending: The sign-in the account was verified for.
+        :raises AuthenticationFailed: If no user may sign in with the account.
+        """
+        allow_create = bool(self.mass.webserver.config.get_value(CONF_AUTH_ALLOW_SELF_REGISTRATION))
+        try:
+            user = await get_or_create_ha_user(
+                self.mass,
+                identity.subject,
+                identity.username or identity.subject,
+                identity.display_name,
+                identity.avatar_url,
+                allow_create=allow_create,
+            )
+        except AuthenticationFailed:
+            raise
+        except Exception as err:
+            self.logger.exception("Error during Home Assistant OAuth callback")
+            raise AuthenticationFailed("The Home Assistant sign-in could not be completed") from err
+
+        if not user:
+            raise AuthenticationFailed(
+                "Self-registration is disabled. Please contact an administrator.",
+                translation_key="self_registration_disabled",
+            )
+        if not user.enabled:
+            raise AuthenticationFailed(
+                "User account is disabled", translation_key="user_account_disabled"
+            )
+        return user
 
     @property
     def _hass_provider(self) -> HomeAssistantProvider | None:
@@ -235,14 +267,7 @@ class HomeAssistantAuthProvider(AuthProvider):
 
     async def _get_public_ha_url(self) -> str | None:
         """Return a Home Assistant URL that is reachable from the internet, if any."""
-        return self._public_ha_url(await self._get_network_urls())
-
-    def _public_ha_url(self, network_urls: dict[str, str | None]) -> str | None:
-        """
-        Return the first of the given Home Assistant URLs that is public, if any.
-
-        :param network_urls: The URLs Home Assistant reports for itself.
-        """
+        network_urls = await self._get_network_urls()
         candidates = (network_urls.get("external"), network_urls.get("cloud"), self._ha_url)
         return next((url for url in candidates if url and is_public_url(url)), None)
 

@@ -219,6 +219,24 @@ async def test_a_copy_below_the_upgrade_quality_plays_a_better_match() -> None:
     mass.music.tracks.add_unclaimed_provider_mappings.assert_awaited_once_with(LIBRARY_ID, [match])
 
 
+async def test_an_unplayable_better_match_does_not_end_the_search() -> None:
+    """A lossless match that can not be played leaves the search to the next service."""
+    qobuz = "qobuz--hires"
+    unplayable = _mapping(qobuz, "qobuz-1", FLAC)
+    unplayable.available = False
+    found = {qobuz: [unplayable], TIDAL: [_mapping(TIDAL, TIDAL_ID, FLAC)]}
+    mass = _mass([_provider(LOCAL, streaming=False), _provider(qobuz), _provider(TIDAL)])
+    mass.music.tracks.match_provider = AsyncMock(
+        side_effect=lambda _track, provider, **_kwargs: found[provider.instance_id]
+    )
+    audio = StreamsAudio(mass)
+
+    streamdetails = await audio.get_stream_details(_queue_item(_mapping(LOCAL, LOCAL_ID, MP3)))
+
+    assert (streamdetails.provider, streamdetails.item_id) == (TIDAL, TIDAL_ID)
+    assert mass.music.tracks.match_provider.await_count == 2
+
+
 async def test_the_search_runs_once_per_queue_item() -> None:
     """A copy the search does not find stays as chosen, and the item is not searched again."""
     local = _provider(LOCAL, streaming=False)

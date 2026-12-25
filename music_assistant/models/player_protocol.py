@@ -164,13 +164,15 @@ class PlayableFormat:
 
     The deliveries are the only ways the player takes a stream in the codec, in order of
     preference. None declared leaves it to the traits of its protocol, see
-    `PlayerProtocol.deliveries_for`.
+    `PlayerProtocol.deliveries_for`. The channels are the channel counts the player takes a
+    stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1.
     """
 
     codec: ContentType
     sample_rates: tuple[int, ...]
     bit_depths: tuple[int, ...]
     deliveries: tuple[Delivery, ...] = ()
+    channels: tuple[int, ...] = (2,)
 
 
 def playable_formats_for(
@@ -653,6 +655,22 @@ class PlayerProtocol(ABC):
         """
         return False
 
+    def pull_channel_count(self, source_channels: int | None) -> int | None:
+        """
+        Return the channel count this protocol pulls the audio of a source in, or None.
+
+        None, the default, is for a protocol that plays the stream of the streams controller
+        as it is (see `StreamsAudio.stream_channel_count`). A protocol that pulls raw PCM
+        (`StreamsController.get_stream()`) and converts it for each of its players itself
+        returns the count it asks for there: 2, 6 (5.1) or 8 (7.1). The audio of a queue
+        item is kept ready for that count, and two items are mixed into each other only when
+        they are pulled in the same count.
+
+        :param source_channels: Channel count of the source, None for the most channels the
+            protocol pulls any source in.
+        """
+        return None
+
     def live_stream_head_start(self, codec: ContentType) -> float:
         """
         Return the seconds of silence a live stream in the given codec starts with for this player.
@@ -1002,6 +1020,20 @@ class PlayerProtocol(ABC):
         `live_session_members`), which leads the session from then on. Without it, the group
         stops the session and forms it anew around another leader, with a short gap.
         The answer may depend on what the player plays at the moment it is asked.
+        """
+        return False
+
+    @property
+    def hands_over_own_queue(self) -> bool:
+        """
+        Return whether the own queue of this player plays on when it leaves the group it leads.
+
+        A `set_members` call with only this player's own id in `player_ids_to_remove` then keeps
+        the group playing, led by a member the devices pick, and moves the playing queue of this
+        player to the player of that member (`move_playing_queue`) before it returns. A call that
+        returns without that move leaves the queue to be stopped and started again on a member,
+        as it is without this. The answer may depend on what the player plays at the moment it
+        is asked.
         """
         return False
 
@@ -1501,6 +1533,10 @@ class PlayerProtocol(ABC):
         """
         raise NotImplementedError("poll needs to be implemented when needs_poll is True")
 
+    async def can_restart_lost_stream(self) -> bool:
+        """Check for a source change at the device before recovering a lost stream."""
+        return True
+
     async def refresh_volume(self) -> None:  # noqa: B027
         """
         Read the level and mute of the device afresh, before another protocol acts on them.
@@ -1944,7 +1980,9 @@ class PlayerProtocol(ABC):
         return frozenset(identifiers)
 
     @final
-    def get_supported_sample_rates(self, codec: ContentType | None = None) -> list[tuple[int, int]]:
+    def get_supported_sample_rates(
+        self, codec: ContentType | None = None, channels: int = 2
+    ) -> list[tuple[int, int]]:
         """
         Return the resolved (sample_rate, bit_depth) pairs the player can play.
 
@@ -1953,8 +1991,12 @@ class PlayerProtocol(ABC):
 
         :param codec: Return the pairs the player plays this codec in (see
             ``playable_formats``); a codec it lists no format for gets every pair.
+        :param channels: The channel count of the stream: the pairs come from the formats that
+            list it.
         """
-        playable_formats = self.playable_formats
+        playable_formats = [
+            playable for playable in self.playable_formats if channels in playable.channels
+        ]
         if self.declares_supported_sample_rates:
             declared = {
                 (sample_rate, bit_depth)

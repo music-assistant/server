@@ -74,6 +74,7 @@ async def _insert_plays(
     count: int = 1,
     artists: list[dict[str, str]] | None = None,
     media_type: MediaType = MediaType.TRACK,
+    duration: int | None = None,
 ) -> None:
     """Insert completed plays of an item on the test music source, a second apart."""
     for index in range(count):
@@ -87,6 +88,7 @@ async def _insert_plays(
                 "name": item_id,
                 "timestamp": _utc(timestamp) + index,
                 "artists": serialize_to_json(artists) if artists else None,
+                "duration": duration,
             },
         )
 
@@ -411,6 +413,36 @@ async def test_wrap_counts_tracks_and_artists_as_their_rankings(mass: MusicAssis
     summary = wrap.summary
     assert (summary.unique_tracks, summary.unique_artists) == (len(tracks), len(artists)) == (2, 2)
     assert (summary.unique_albums, summary.total_listening_seconds) == (0, 0)
+
+
+async def test_wrap_listening_time_covers_tracks_outside_the_library(
+    mass: MusicAssistant,
+) -> None:
+    """The library length of a track goes first, and a play stores the length of any other."""
+    user = await mass.webserver.auth.create_user("wrap-listening-time")
+    await _add_library_track(mass, "track-1", 200, 1995, "Rock")
+    await _add_library_track(mass, "track-2", 0, 2005, "Pop")
+    january = "2027-01-15T12:00:00"
+    await _insert_plays(mass, user, "track-1", january, 20, [ARTIST_A], duration=190)
+    await _insert_plays(mass, user, "track-2", january, 10, [ARTIST_A], duration=100)
+    await _insert_plays(mass, user, "track-3", january, 10, [ARTIST_C], duration=300)
+    # plays of the same track from before its length was stored, crediting the artist
+    # with other details
+    old_credit = {**ARTIST_C, "name": "Artist C (old)"}
+    await _insert_plays(mass, user, "track-3", "2027-01-14T12:00:00", 5, [old_credit])
+    await _insert_plays(mass, user, "track-4", january, 5, [ARTIST_D])
+
+    with _as_user(user), _frozen_now("2027-03-10T12:00:00"):
+        wrap = await mass.statistics.get_seasonal_wrap()
+
+    assert wrap is not None
+    assert (wrap.summary.total_plays, wrap.summary.unique_tracks) == (50, 4)
+    assert wrap.summary.total_listening_seconds == 20 * 200 + 10 * 100 + 15 * 300
+    assert {entry.item.item_id: entry.listening_seconds for entry in wrap.top_artists} == {
+        ARTIST_A["item_id"]: 20 * 200 + 10 * 100,
+        ARTIST_C["item_id"]: 15 * 300,
+        ARTIST_D["item_id"]: None,
+    }
 
 
 async def test_wrap_holds_every_genre(mass: MusicAssistant) -> None:

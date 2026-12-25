@@ -17,8 +17,10 @@ from music_assistant.constants import (
     CONF_MIN_VOLUME,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
+    CONF_UNDERLYING_PLAYER_ID,
 )
 from music_assistant.controllers.players.controller import PlayerController
+from music_assistant.models.player import Player
 from tests.scenarios.harness import FAKE_SETTING, Event, FakeProtocol, Scenario
 
 KITCHEN = {
@@ -34,6 +36,31 @@ def _edge(scenario: Scenario, protocol_id: str) -> str | None:
     """Return the id of the player a protocol is stored as belonging to."""
     record = scenario.mass.config.get_protocol_record(protocol_id)
     return record.get("player_id") if record else None
+
+
+def _watch_sendspin_protocols(scenario: Scenario, player_id: str) -> list[int]:
+    """
+    Return a list that gets the number of attached Sendspin protocols at each change of a player.
+
+    :param scenario: The scenario.
+    :param player_id: Id of the player.
+    """
+    player = scenario.mass.players.get_player(player_id)
+    assert player is not None
+    counts: list[int] = []
+    index_protocols = player._index_protocols
+
+    def _index_protocols() -> None:
+        index_protocols()
+        counts.append(
+            sum(
+                protocol.provider.domain == "sendspin"
+                for protocol in player.attached_protocols.values()
+            )
+        )
+
+    player._index_protocols = _index_protocols  # type: ignore[method-assign]
+    return counts
 
 
 async def test_audio_protocol_without_a_hardware_address_waits_for_its_device(
@@ -276,6 +303,144 @@ async def test_protocol_switched_on_again_gets_its_place_back_from_the_bridge(
 
     assert scenario.player_of(client) is None
     assert scenario.player_of(bridge) == player_id
+
+
+@pytest.mark.parametrize("bridge_enabled", [True, False], ids=["bridge_on", "bridge_off"])
+async def test_own_client_seen_after_the_bridge_takes_its_place(
+    scenario: Scenario, bridge_enabled: bool
+) -> None:
+    """The own client of a device joins its player: the bridge makes room and keeps its record."""
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    carrier = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    bridge = sendspin.protocol(
+        "sendspin_bridge_kitchen", "Kitchen", role="audio", underlying_protocol_id="ap_kitchen"
+    )
+    await scenario.register(carrier)
+    await scenario.register(bridge)
+    player_id = scenario.single_player(carrier, bridge).player_id
+    if not bridge_enabled:
+        await scenario.mass.config.save_protocol_config(
+            "sendspin_bridge_kitchen", {"enabled": False}
+        )
+        await scenario.idle()
+
+    client = sendspin.protocol("sendspin_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    attached = _watch_sendspin_protocols(scenario, player_id)
+    await scenario.register(client)
+    await scenario.idle()
+
+    assert [player.player_id for player in scenario.visible_players()] == [player_id]
+    assert scenario.player_of(client) == player_id
+    assert scenario.player_of(bridge) is None
+    assert max(attached) == 1
+    bridge_record = scenario.mass.config.get_protocol_record("sendspin_bridge_kitchen") or {}
+    assert bridge_record["player_id"] == player_id
+    assert bridge_record["enabled"] is bridge_enabled
+    assert bridge_record["values"][CONF_UNDERLYING_PLAYER_ID] == "ap_kitchen"
+    client_record = scenario.mass.config.get_protocol_record("sendspin_kitchen") or {}
+    assert client_record["enabled"] is True
+    assert client_record["values"].get(CONF_UNDERLYING_PLAYER_ID) is None
+
+
+async def test_own_client_seen_before_the_bridge_after_a_restart_leaves_its_record_alone(
+    scenario: Scenario,
+) -> None:
+    """A bridge that is stored and not there yet is no earlier id of the own client."""
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    carrier = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    bridge = sendspin.protocol(
+        "sendspin_bridge_kitchen", "Kitchen", role="audio", underlying_protocol_id="ap_kitchen"
+    )
+    await scenario.register(carrier)
+    await scenario.register(bridge)
+    player_id = scenario.single_player(carrier, bridge).player_id
+    scenario.mass.config.set_protocol_value("sendspin_bridge_kitchen", FAKE_SETTING, "bridge")
+    for protocol_id in ("ap_kitchen", "sendspin_bridge_kitchen"):
+        scenario.set_present(protocol_id, False)
+    await scenario.restart()
+    bridge_record = deepcopy(scenario.mass.config.get_protocol_record("sendspin_bridge_kitchen"))
+
+    client = scenario.provider("sendspin").protocol(
+        "sendspin_kitchen", "Kitchen", role="audio", identifiers=KITCHEN
+    )
+    await scenario.register(client)
+    await scenario.idle()
+
+    assert scenario.player_of(client) == player_id
+    assert scenario.mass.config.get_protocol_record("sendspin_bridge_kitchen") == bridge_record, (
+        "the own client took the record of the bridge over"
+    )
+    client_values = (scenario.mass.config.get_protocol_record("sendspin_kitchen") or {})["values"]
+    assert FAKE_SETTING not in client_values
+    assert client_values.get(CONF_UNDERLYING_PLAYER_ID) is None
+
+    # the bridge waits once it is there
+    await scenario.register(scenario.protocol("ap_kitchen"))
+    await scenario.register(scenario.protocol("sendspin_bridge_kitchen"))
+    await scenario.idle()
+
+    assert scenario.player_of(scenario.protocol("sendspin_bridge_kitchen")) is None
+    assert [player.player_id for player in scenario.visible_players()] == [player_id]
+
+
+@pytest.mark.parametrize("gone", ["switched_off", "removed"])
+async def test_bridge_gets_its_place_back_from_an_own_client_that_goes(
+    scenario: Scenario, gone: str
+) -> None:
+    """A bridge that made room for the own client has the place again once that one is off or gone."""
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    carrier = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    bridge = sendspin.protocol(
+        "sendspin_bridge_kitchen", "Kitchen", role="audio", underlying_protocol_id="ap_kitchen"
+    )
+    client = sendspin.protocol("sendspin_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    for protocol in (carrier, bridge, client):
+        await scenario.register(protocol)
+    await scenario.idle()
+    player_id = scenario.single_player(carrier, client).player_id
+    assert scenario.player_of(bridge) is None
+
+    if gone == "switched_off":
+        await scenario.mass.config.save_protocol_config("sendspin_kitchen", {"enabled": False})
+    else:
+        await scenario.mass.players.remove_protocol("sendspin_kitchen")
+    await scenario.idle()
+
+    assert scenario.player_of(client) is None
+    assert scenario.player_of(bridge) == player_id
+
+
+async def test_bridge_gets_its_place_back_when_the_own_client_fails_to_attach(
+    scenario: Scenario,
+) -> None:
+    """An own client whose setup fails leaves the player as it was, with its bridge."""
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    carrier = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    bridge = sendspin.protocol(
+        "sendspin_bridge_kitchen", "Kitchen", role="audio", underlying_protocol_id="ap_kitchen"
+    )
+    await scenario.register(carrier)
+    await scenario.register(bridge)
+    player_id = scenario.single_player(carrier, bridge).player_id
+    client = sendspin.protocol("sendspin_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    bridge_there_during_setup: list[bool] = []
+
+    async def _fail(_player: Player) -> None:
+        bridge_there_during_setup.append(scenario.player_of(bridge) is not None)
+        msg = "setup failed"
+        raise RuntimeError(msg)
+
+    with patch.object(client, "on_attach", _fail), pytest.raises(RuntimeError, match="setup"):
+        await scenario.register(client)
+    await scenario.idle()
+
+    assert bridge_there_during_setup == [False]
+    assert scenario.player_of(bridge) == player_id
+    assert scenario.mass.config.get_protocol_record("sendspin_kitchen") is None
 
 
 @pytest.mark.parametrize("seen_again", ["while_running", "after_a_restart"])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -30,6 +31,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_authenticated_user,
     set_current_user,
 )
+from music_assistant.controllers.webserver.helpers.login_flow import LoginFlowError
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 
 if TYPE_CHECKING:
@@ -735,6 +737,23 @@ async def test_a_refused_ha_login_start_returns_429(auth_manager: Authentication
     assert response.status == 429
 
 
+async def test_a_ha_login_that_can_not_start_answers_with_the_reason(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Starting a HA login over HTTP that the provider refuses answers with the reason."""
+    webserver = auth_manager.mass.webserver
+    request = make_mocked_request("GET", "/auth/authorize?provider_id=homeassistant")
+    error = LoginFlowError("idp_unreachable", "Home Assistant is not reachable")
+    with patch.object(auth_manager, "get_authorization_url", AsyncMock(side_effect=error)):
+        response = await webserver._handle_auth_authorize(request)
+
+    assert response.status == 503
+    assert json.loads(response.text or "") == {
+        "error": "Home Assistant is not reachable",
+        "translation_key": "idp_unreachable",
+    }
+
+
 async def _link_by_username(
     auth_manager: AuthenticationManager, ha_user_id: str, username: str, *, ha_admin: bool
 ) -> User | None:
@@ -799,8 +818,10 @@ async def test_ha_username_link_refuses_the_system_account(
     if exists:
         await auth_manager.get_homeassistant_system_user()
 
-    with pytest.raises(auth_providers.HomeAssistantLinkRefused):
+    with pytest.raises(auth_providers.HomeAssistantLinkRefused) as err:
         await _link_by_username(auth_manager, "ha_sys", HOMEASSISTANT_SYSTEM_USER, ha_admin=True)
+
+    assert err.value.translation_key == "home_assistant_link_refused"
 
     assert await _get_ha_link(auth_manager, "ha_sys") is None
     assert len(await auth_manager.database.get_rows("users")) == int(exists)

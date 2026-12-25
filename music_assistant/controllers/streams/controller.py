@@ -802,7 +802,7 @@ class StreamsController(CoreController):
             return media.uri
         # Determine flow_mode from the playback method setting of the protocol that plays it.
         # This is done here (just-in-time) because the player's protocol determines this
-        flow_mode = _plays_as_flow(protocol_player, media.media_type)
+        flow_mode = plays_as_flow(protocol_player, media.media_type)
         if protocol_player is not None:
             # the flow stream is not the stream of the item it starts with. A position-based
             # url plays whatever the queue holds there once it is fetched, so it is not tied
@@ -939,6 +939,23 @@ class StreamsController(CoreController):
         return self._item_delivery.item_delivery(
             player, queue_item, output_codec, requested_format, settles
         )
+
+    def queue_item_codec(self, player: PlayerProtocol, queue_item: QueueItem) -> ContentType:
+        """
+        Return the codec the stream a queue item plays in goes out in for a player.
+
+        That is the codec its stream url names (see `resolve_stream_url`): that of the flow
+        stream for a player that plays its queue as one, else that of the item.
+
+        :param player: The protocol that renders the stream.
+        :param queue_item: The queue item the stream carries.
+        """
+        source_is_lossy = not plays_as_flow(
+            player, queue_item.media_type
+        ) and self._item_delivery.source_is_lossy(
+            queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
+        )
+        return player.output_codec_for(queue_item.media_type, source_is_lossy)
 
     def serves_as_file(
         self,
@@ -1187,6 +1204,16 @@ class StreamsController(CoreController):
         # work out output format/details
         fmt = request.match_info["fmt"]
         audio_format = AudioFormat(content_type=ContentType.try_parse(fmt))
+        if self.audio.stream_channel_count(player, audio_format.content_type) > 2:
+            # in a 5.1 or 7.1 stream the announcement plays on the front pair, in a sample
+            # rate and bit depth the player lists that layout in
+            audio_format = await self.audio.get_output_format(
+                output_format_str=fmt,
+                player=player,
+                content_sample_rate=audio_format.sample_rate,
+                content_bit_depth=audio_format.bit_depth,
+                media_type=MediaType.ANNOUNCEMENT,
+            )
 
         fixed_content_length = self._announcement_requires_content_length(player_id, announce_data)
 
@@ -1312,7 +1339,7 @@ class StreamsController(CoreController):
             protocol_player = (
                 self.mass.players.get_output_protocol(player_id) if player_id else None
             )
-            if _plays_as_flow(protocol_player, media.media_type):
+            if plays_as_flow(protocol_player, media.media_type):
                 return self._queue_flow_pcm(
                     media.source_id, media.queue_item_id, media.queue_session_id, pcm_format
                 )
@@ -1589,10 +1616,8 @@ class StreamsController(CoreController):
         mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
         # an item served in parts (a file or an HLS stream with its length) keeps its own
         # pace, so it gets no live DSP stage
-        dsp_stage = (
-            self.item_delivery(player, queue_item, ContentType.try_parse(request.match_info["fmt"]))
-            == Delivery.STREAM
-        )
+        output_codec = ContentType.try_parse(request.match_info["fmt"])
+        dsp_stage = self.item_delivery(player, queue_item, output_codec) == Delivery.STREAM
 
         # pick output format based on the streamdetails and player capabilities
         pcm_format = await self.audio.select_pcm_format(
@@ -1601,6 +1626,7 @@ class StreamsController(CoreController):
             crossfade_enabled=mix_mode is not None,
             overlay_active=mix_overlay,
             dsp_stage=dsp_stage,
+            output_codec=output_codec,
         )
         output_format = await self.audio.get_output_format(
             output_format_str=request.match_info["fmt"],
@@ -1988,6 +2014,7 @@ class StreamsController(CoreController):
             crossfade_enabled=self.flow_stream_blends_items(queue, start_queue_item),
             overlay_active=mix_overlay,
             dsp_stage=True,
+            output_codec=ContentType.try_parse(request.match_info["fmt"]),
         )
 
         # work out output format/details
@@ -3242,6 +3269,7 @@ class StreamsController(CoreController):
             mix_overlay,
             session_id,
             player_id,
+            pulled=True,
         )
         # the HTTP route and the flow stream record the first chunk that goes out to the
         # player; this stream is handed to the player provider itself, so record it here, on
@@ -3255,7 +3283,7 @@ class StreamsController(CoreController):
         )
         return self._count_as_output_stream(inner_stream)
 
-    def _item_audio_input(
+    def _item_audio_input(  # noqa: PLR0913
         self,
         queue: PlayerQueue,
         queue_item: QueueItem,
@@ -3267,6 +3295,8 @@ class StreamsController(CoreController):
         session_id: str | None,
         player_id: str | None,
         consumer_connected: Callable[[], bool] | None = None,
+        *,
+        pulled: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of the single item stream of a queue item, as PCM.
@@ -3282,6 +3312,7 @@ class StreamsController(CoreController):
         :param session_id: The playback session the stream belongs to.
         :param player_id: The id the player fetches the stream under.
         :param consumer_connected: Reports whether the consumer of the stream is still there.
+        :param pulled: Whether a protocol pulls the stream as raw PCM.
         """
         audio_input: AsyncGenerator[bytes]
         if player is not None and _item_mix_mode(crossfade_mode, fade_in_pending) is not None:
@@ -3298,6 +3329,7 @@ class StreamsController(CoreController):
                 session_id=session_id,
                 consumer_connected=consumer_connected,
                 player_id=player_id,
+                pulled=pulled,
             )
         else:
             # no crossfade, just a regular single item stream
@@ -4108,7 +4140,7 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     return None
 
 
-def _plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
+def plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
     """
     Return whether a queue plays as one continuous (flow) stream rather than one per item.
 

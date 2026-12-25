@@ -481,6 +481,12 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             await self._attach_in_changed_roles(player)
             if self._attach_aborted(protocol, attach):
                 return
+            # one that rides on another leaves its place before this protocol is added, so
+            # the player never has two protocols of one domain
+            await self._hold_derived_protocols_without_place(player)
+            if self._attach_aborted(protocol, attach):
+                self._discard_incomplete_attach(attach)
+                return
         self._unattached.pop(protocol_id, None)
         self._release_held_protocol(protocol)
         # The protocol is bound before it is fully ready (config not loaded), so it can
@@ -602,6 +608,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
 
         :param attach: The state of the attach.
         """
+        # a protocol that made room for this one may get its place back
+        self._schedule_held_protocols()
         if (protocol_id := attach.new_protocol_record) and (
             record := self.mass.config.get_protocol_record(protocol_id)
         ):
@@ -666,23 +674,20 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             return True
         return bool(self.mass.config.get(f"{CONF_PLAYERS}/{player_id}/enabled", True))
 
-    async def _hold_derived_protocols_without_place(self, protocol_id: str) -> None:
+    async def _hold_derived_protocols_without_place(self, player: Player) -> None:
         """
-        Hold again the derived protocols that took the place of a protocol switched on again.
+        Hold again the attached derived protocols of a player that lost their place.
 
-        A protocol that is away keeps the place of its domain for when it returns, once the
-        user switches it on again.
+        That place goes to another protocol of their domain that belongs to the player and is
+        switched on, also while that one is away or still attaching.
 
-        :param protocol_id: Id of the protocol the user switched on again.
+        :param player: The player.
         """
-        player_id = self.get_player_id_of_protocol(protocol_id)
-        if not player_id or (player := self._players.get(player_id)) is None:
-            return
         derived = [
             protocol
             for protocol in player.attached_protocols.values()
             if protocol.underlying_protocol_id
-            and self._has_other_protocol_of_domain(protocol, player_id, include_away=True)
+            and self._has_other_protocol_of_domain(protocol, player.player_id, include_away=True)
         ]
         for protocol in derived:
             self._attaching.pop(protocol.protocol_id, None)

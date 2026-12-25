@@ -49,7 +49,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.controllers.webserver.helpers.ws_handshake import WebsocketHandshake
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.audio import get_mime_type
+from music_assistant.helpers.audio import get_mime_type, two_channel_output_mode
 from music_assistant.helpers.datetime import LOCAL_TIMEZONE, from_utc_timestamp, utc_timestamp
 from music_assistant.helpers.dsp import RoomCorrectionStage, VirtualBass
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
@@ -291,7 +291,9 @@ class RoomCorrectionController(CoreController):
         protocol = self.mass.players.get_fresh_start_protocol(player)
         stereo = (
             protocol is None
-            or self.mass.streams.audio.get_output_channels(protocol, protocol.protocol_id)
+            or two_channel_output_mode(
+                self.mass.streams.audio.get_output_channels(protocol, protocol.protocol_id)
+            )
             == "stereo"
         )
         # the center and the subwoofer of a 1.1 player play both channels, so they are one speaker

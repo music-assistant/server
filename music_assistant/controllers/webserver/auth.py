@@ -20,7 +20,6 @@ from music_assistant_models.auth import (
     AuthToken,
     Role,
     Scope,
-    SignInMethod,
     User,
     UserAuthProvider,
     UserRole,
@@ -36,7 +35,6 @@ from music_assistant_models.errors import (
 )
 
 from music_assistant.constants import (
-    CONF_AUTH_ALLOW_SELF_REGISTRATION,
     DB_TABLE_BOOKMARKS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
@@ -60,14 +58,12 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
     BuiltinLoginProvider,
     LoginProvider,
     LoginRateLimiter,
-    get_or_create_ha_user,
     normalize_username,
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AUTH_CODE_RE,
     PKCE_CHALLENGE_RE,
     AuthTransport,
-    ExternalIdentity,
     LoginFlowError,
     PendingLogin,
     PendingLoginStore,
@@ -1047,27 +1043,20 @@ class AuthenticationManager:
                 }
             )
         for auth_provider in self._get_auth_providers():
+            if not auth_provider.sign_in_available:
+                continue
+            method = await auth_provider.get_sign_in_method()
             providers.append(
                 {
-                    "provider_id": auth_provider.sign_in_method_id,
-                    "provider_type": auth_provider.login_provider_type,
-                    "name": auth_provider.sign_in_label,
-                    "icon": auth_provider.icon,
-                    "requires_redirect": auth_provider.requires_redirect,
-                    "supports_remote_app": auth_provider.supports_remote_app,
+                    "provider_id": method.provider_id,
+                    "provider_type": method.provider_type,
+                    "name": method.name,
+                    "icon": method.icon,
+                    "requires_redirect": method.requires_redirect,
+                    "supports_remote_app": method.supports_remote_app,
                 }
             )
         return providers
-
-    def get_sign_in_methods(self) -> list[SignInMethod]:
-        """Return the sign-in methods of the loaded auth providers."""
-        # registered providers rather than initialized ones: signing in needs none of the API
-        # commands loaded_in_mass() registers, and the startup awaits registration only
-        return [
-            provider.get_sign_in_method()
-            for provider in self.mass.providers
-            if isinstance(provider, AuthProvider) and provider.available and not provider.unloading
-        ]
 
     def on_auth_provider_changed(self, instance_id: str, loaded: bool) -> None:
         """
@@ -1228,7 +1217,7 @@ class AuthenticationManager:
                     "error": "redirect_target app requires Remote Access and a code_challenge",
                 }
             provider = self._get_auth_provider(provider_id)
-            if not provider or not provider.supports_remote_app:
+            if not provider or not await provider.supports_remote_app():
                 return {
                     "authorization_url": None,
                     "error": "Provider does not support the remote app",
@@ -2411,19 +2400,16 @@ class AuthenticationManager:
         self.login_providers["builtin"] = BuiltinLoginProvider(self.mass, "builtin", {})
 
     def _get_auth_providers(self) -> list[AuthProvider]:
-        """Return the loaded auth providers whose sign-in method can be used right now."""
+        """Return the loaded auth providers, also those whose sign-in is unavailable right now."""
         return [
             provider
             for provider in self.mass.providers
-            if isinstance(provider, AuthProvider)
-            and provider.available
-            and not provider.unloading
-            and provider.sign_in_available
+            if isinstance(provider, AuthProvider) and provider.available and not provider.unloading
         ]
 
     def _get_auth_provider(self, sign_in_method_id: str) -> AuthProvider | None:
         """
-        Return the usable auth provider of a sign-in method, if any.
+        Return the loaded auth provider of a sign-in method, if any.
 
         :param sign_in_method_id: The id clients start the sign-in with.
         """
@@ -2450,43 +2436,7 @@ class AuthenticationManager:
             raise AuthenticationFailed(
                 str(err), translation_key=err.translation_key, translation_args=err.translation_args
             ) from err
-        return await self._get_external_identity_user(identity)
-
-    async def _get_external_identity_user(self, identity: ExternalIdentity) -> User:
-        """
-        Return the user an external identity signs in, linking or creating it as allowed.
-
-        :param identity: The verified identity an auth provider returned.
-        :raises AuthenticationFailed: If no user may sign in with the identity.
-        """
-        if identity.provider_type is not AuthProviderType.HOME_ASSISTANT:
-            raise AuthenticationFailed("Signing in with this identity type is not supported")
-        allow_create = bool(self.webserver.config.get_value(CONF_AUTH_ALLOW_SELF_REGISTRATION))
-        try:
-            user = await get_or_create_ha_user(
-                self.mass,
-                identity.subject,
-                identity.username or identity.subject,
-                identity.display_name,
-                identity.avatar_url,
-                allow_create=allow_create,
-            )
-        except AuthenticationFailed:
-            raise
-        except Exception as err:
-            self.logger.exception("Error during Home Assistant OAuth callback")
-            raise AuthenticationFailed("The Home Assistant sign-in could not be completed") from err
-
-        if not user:
-            raise AuthenticationFailed(
-                "Self-registration is disabled. Please contact an administrator.",
-                translation_key="self_registration_disabled",
-            )
-        if not user.enabled:
-            raise AuthenticationFailed(
-                "User account is disabled", translation_key="user_account_disabled"
-            )
-        return user
+        return await provider.resolve_user(identity, pending)
 
     async def _has_non_system_users(self) -> bool:
         """Check if any non-system users exist."""

@@ -232,7 +232,7 @@ async def test_an_identity_provider_that_is_down_is_not_available(
 
     await provider._check_availability()
 
-    assert provider.get_sign_in_method().unavailable_reason == "idp_unreachable"
+    assert (await provider.get_sign_in_method()).unavailable_reason == "idp_unreachable"
 
 
 async def test_unavailable_identity_provider(
@@ -246,10 +246,15 @@ async def test_unavailable_identity_provider(
 
     await provider._check_availability()
 
-    method = provider.get_sign_in_method()
+    method = await provider.get_sign_in_method()
     assert not method.available
     assert method.unavailable_reason == "idp_misconfigured"
-    assert await auth_manager.get_authorization_url(INSTANCE_ID) is None
+    assert INSTANCE_ID not in {
+        listed["provider_id"] for listed in await auth_manager.get_login_providers()
+    }
+    with pytest.raises(LoginFlowError) as err:
+        await auth_manager.get_authorization_url(INSTANCE_ID)
+    assert err.value.translation_key == "idp_misconfigured"
     await asyncio.sleep(0)  # subscribers are called in the next round of the event loop
     assert events == [EventType.AUTH_SIGNIN_METHODS_UPDATED]
 
@@ -263,7 +268,7 @@ async def test_unavailable_identity_provider(
     provider._next_check_at = 0
     assert not provider.sign_in_available
     await mass._tracked_tasks[provider._availability_task_id]
-    method = provider.get_sign_in_method()
+    method = await provider.get_sign_in_method()
     assert method.available
     assert method.unavailable_reason is None
     await asyncio.sleep(0)
@@ -308,7 +313,7 @@ async def test_sign_in_button(
     :param icon: The expected icon.
     """
     provider = await _load(auth_manager.mass, name=name, issuer=issuer, preset=preset)
-    method = provider.get_sign_in_method()
+    method = await provider.get_sign_in_method()
     assert (method.name, method.icon) == (label, icon)
     assert method.requires_redirect
     listed = {entry["provider_id"]: entry for entry in await auth_manager.get_login_providers()}
@@ -334,7 +339,7 @@ async def test_remote_app_needs_a_public_identity_provider(
     :param supported: Whether the remote app can use it.
     """
     provider = await _load(auth_manager.mass, issuer=issuer)
-    assert provider.get_sign_in_method().supports_remote_app is supported
+    assert (await provider.get_sign_in_method()).supports_remote_app is supported
 
 
 @pytest.mark.parametrize(
@@ -421,7 +426,8 @@ async def _complete(
     :param auth_manager: The authentication manager the sign-in was started with.
     :param callback: The parameters the browser returns with.
     """
-    with patch.object(auth_manager, "_get_external_identity_user", AsyncMock()) as get_user:
+    provider = auth_manager.mass._providers[INSTANCE_ID]
+    with patch.object(provider, "resolve_user", AsyncMock()) as get_user:
         result = await auth_manager.handle_oauth_callback(
             callback["code"], callback["state"], callback.get("iss")
         )

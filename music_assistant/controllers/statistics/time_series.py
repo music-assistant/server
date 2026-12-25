@@ -33,6 +33,7 @@ from music_assistant.controllers.statistics.base import (
 from music_assistant.controllers.statistics.queries import (
     PLAY_HISTORY_EVENT_TYPE_SQL,
     PLAY_HISTORY_EVENT_TYPES,
+    PLAY_SECONDS,
     TRACK_ARTISTS_CTE,
     TRACK_HISTORY_CTE,
 )
@@ -181,10 +182,10 @@ class TimeSeriesMixin(_StatisticsBase):
         all_users: bool = False,
     ) -> list[ListeningTimeItem]:
         """
-        Sum stored durations for completed plays resolvable to library tracks.
+        Sum the length of the tracks of completed plays.
 
-        Plays without a library mapping or known duration are omitted. Genre grouping also
-        requires library genre mappings. Artist results carry the artist in `item`, so
+        Plays of a track without a known length are omitted. Genre grouping only covers
+        library tracks with a genre. Artist results carry the artist in `item`, so
         same-named artists stay separate; genre results have no `item`.
 
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
@@ -211,11 +212,10 @@ class TimeSeriesMixin(_StatisticsBase):
                         track_artists.provider AS artist_provider,
                         track_artists.name AS name,
                         track_artists.image AS image,
-                        tracks.duration as duration
+                        {PLAY_SECONDS.format(plays="track_artists")} AS duration
                     FROM track_artists
-                    INNER JOIN {DB_TABLE_TRACKS} as tracks
+                    LEFT JOIN {DB_TABLE_TRACKS} AS tracks
                         ON tracks.item_id = track_artists.track_id
-                    WHERE tracks.duration > 0
                 )
                 SELECT
                     artist_item_id,

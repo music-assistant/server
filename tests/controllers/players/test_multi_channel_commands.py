@@ -53,8 +53,8 @@ async def _speakers(
             ChannelLayout.LAYOUT_1_1: (SpeakerChannel.FRONT_CENTER, SpeakerChannel.LFE),
         }
     )
-    sendspin.add_multi_channel_speaker = AsyncMock()  # type: ignore[method-assign]
-    sendspin.remove_multi_channel_speaker = AsyncMock()  # type: ignore[method-assign]
+    sendspin.add_multi_channel_speakers = AsyncMock()  # type: ignore[method-assign]
+    sendspin.remove_multi_channel_speakers = AsyncMock()  # type: ignore[method-assign]
     kitchen = sendspin.protocol("ss_kitchen", "Kitchen", identifiers=KITCHEN)
     office = sendspin.protocol("ss_office", "Office", identifiers=OFFICE)
     await scenario.register(kitchen)
@@ -228,11 +228,11 @@ async def test_a_speaker_goes_in_and_out_of_a_set_by_the_ids_of_its_protocols(
     await scenario.mass.players.add_multi_channel_speaker(living_id, kitchen_id, SpeakerChannel.LFE)
     await scenario.mass.players.remove_multi_channel_speaker(living_id, 3)
 
-    sendspin.add_multi_channel_speaker.assert_awaited_once_with(  # type: ignore[attr-defined]
-        "ss_living", "ss_kitchen", (SpeakerChannel.LFE,)
+    sendspin.add_multi_channel_speakers.assert_awaited_once_with(  # type: ignore[attr-defined]
+        "ss_living", {"ss_kitchen": (SpeakerChannel.LFE,)}
     )
-    sendspin.remove_multi_channel_speaker.assert_awaited_once_with(  # type: ignore[attr-defined]
-        "ss_living", 3
+    sendspin.remove_multi_channel_speakers.assert_awaited_once_with(  # type: ignore[attr-defined]
+        "ss_living", (3,)
     )
 
 
@@ -253,8 +253,8 @@ async def test_a_change_of_a_set_the_controller_can_not_pass_on_is_refused(
     """A change with a wrong set, speaker or channel never reaches the provider."""
     sendspin, kitchen_id, office_id = await _speakers(scenario)
     airplay = await scenario.add_provider("airplay")
-    airplay.add_multi_channel_speaker = AsyncMock()  # type: ignore[method-assign]
-    airplay.remove_multi_channel_speaker = AsyncMock()  # type: ignore[method-assign]
+    airplay.add_multi_channel_speakers = AsyncMock()  # type: ignore[method-assign]
+    airplay.remove_multi_channel_speakers = AsyncMock()  # type: ignore[method-assign]
     await scenario.register(airplay.protocol("ap_den", "Den", identifiers=DEN))
     den_id = next(player.player_id for player in scenario.mass.players if player.name == "Den")
     if request_kind == "a set of a provider that can not combine speakers":
@@ -279,5 +279,110 @@ async def test_a_change_of_a_set_the_controller_can_not_pass_on_is_refused(
             await scenario.mass.players.remove_multi_channel_speaker(player_id, 3)
 
     for provider in (sendspin, airplay):
-        provider.add_multi_channel_speaker.assert_not_awaited()  # type: ignore[attr-defined]
-        provider.remove_multi_channel_speaker.assert_not_awaited()  # type: ignore[attr-defined]
+        provider.add_multi_channel_speakers.assert_not_awaited()  # type: ignore[attr-defined]
+        provider.remove_multi_channel_speakers.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+async def test_two_speakers_go_to_the_provider_as_one_request(scenario: Scenario) -> None:
+    """Two speakers, or two numbers, reach the provider in one call and in the order given."""
+    sendspin, kitchen_id, office_id = await _speakers(scenario)
+    living_id = await _set(scenario, sendspin, "ss_living")
+
+    await scenario.mass.players.add_multi_channel_speaker(
+        living_id,
+        office_id,
+        SpeakerChannel.LFE,
+        kitchen_id,
+        [SpeakerChannel.FRONT_LEFT, SpeakerChannel.FRONT_RIGHT],
+    )
+    await scenario.mass.players.remove_multi_channel_speaker(living_id, 4, 2)
+
+    sendspin.add_multi_channel_speakers.assert_awaited_once_with(  # type: ignore[attr-defined]
+        "ss_living",
+        {
+            "ss_office": (SpeakerChannel.LFE,),
+            "ss_kitchen": (SpeakerChannel.FRONT_LEFT, SpeakerChannel.FRONT_RIGHT),
+        },
+    )
+    added = sendspin.add_multi_channel_speakers.await_args.args[1]  # type: ignore[attr-defined]
+    assert list(added) == ["ss_office", "ss_kitchen"]
+    sendspin.remove_multi_channel_speakers.assert_awaited_once_with(  # type: ignore[attr-defined]
+        "ss_living", (4, 2)
+    )
+
+
+async def test_what_one_speaker_can_play_is_left_to_the_provider(scenario: Scenario) -> None:
+    """A speaker with one channel twice in its own list reaches the provider, which judges it."""
+    sendspin, kitchen_id, office_id = await _speakers(scenario)
+    living_id = await _set(scenario, sendspin, "ss_living")
+    twice = [SpeakerChannel.LFE, SpeakerChannel.LFE]
+
+    await scenario.mass.players.create_multi_channel_player(
+        sendspin.instance_id, "Den", {kitchen_id: twice, office_id: SpeakerChannel.FRONT_CENTER}
+    )
+    await scenario.mass.players.add_multi_channel_speaker(living_id, kitchen_id, twice)
+
+    sendspin.create_multi_channel_player.assert_awaited_once_with(  # type: ignore[attr-defined]
+        "Den",
+        {
+            "ss_kitchen": (SpeakerChannel.LFE, SpeakerChannel.LFE),
+            "ss_office": (SpeakerChannel.FRONT_CENTER,),
+        },
+    )
+    sendspin.add_multi_channel_speakers.assert_awaited_once_with(  # type: ignore[attr-defined]
+        "ss_living", {"ss_kitchen": (SpeakerChannel.LFE, SpeakerChannel.LFE)}
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_kind", "error"),
+    [
+        ("a second speaker without a channel", InvalidDataError),
+        ("a second channel without a speaker", InvalidDataError),
+        ("the first speaker again", InvalidDataError),
+        ("the channel of the first speaker", InvalidDataError),
+        ("an unknown channel", InvalidDataError),
+        ("no channel", InvalidDataError),
+        ("an unknown speaker", PlayerUnavailableError),
+        ("a speaker without an output of the provider", UnsupportedFeaturedException),
+    ],
+)
+async def test_a_second_speaker_the_controller_can_not_pass_on_is_refused(
+    scenario: Scenario, request_kind: str, error: type[Exception]
+) -> None:
+    """A wrong second speaker or channel keeps the first speaker from the provider too."""
+    sendspin, kitchen_id, office_id = await _speakers(scenario)
+    airplay = await scenario.add_provider("airplay")
+    await scenario.register(airplay.protocol("ap_den", "Den", identifiers=DEN))
+    den_id = next(player.player_id for player in scenario.mass.players if player.name == "Den")
+    living_id = await _set(scenario, sendspin, "ss_living")
+    second_speaker: str | None = {
+        "a second channel without a speaker": None,
+        "the first speaker again": kitchen_id,
+        "an unknown speaker": "pl_unknown",
+        "a speaker without an output of the provider": den_id,
+    }.get(request_kind, office_id)
+    second_channel: SpeakerChannel | list[SpeakerChannel] | None = {
+        "a second speaker without a channel": None,
+        "the channel of the first speaker": SpeakerChannel.LFE,
+        "an unknown channel": SpeakerChannel.UNKNOWN,
+        "no channel": [],
+    }.get(request_kind, SpeakerChannel.FRONT_CENTER)
+
+    with pytest.raises(error):
+        await scenario.mass.players.add_multi_channel_speaker(
+            living_id, kitchen_id, SpeakerChannel.LFE, second_speaker, second_channel
+        )
+
+    sendspin.add_multi_channel_speakers.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+async def test_a_removal_that_names_one_speaker_twice_is_refused(scenario: Scenario) -> None:
+    """A removal with the same number twice never reaches the provider."""
+    sendspin, _, _ = await _speakers(scenario)
+    living_id = await _set(scenario, sendspin, "ss_living")
+
+    with pytest.raises(InvalidDataError):
+        await scenario.mass.players.remove_multi_channel_speaker(living_id, 3, 3)
+
+    sendspin.remove_multi_channel_speakers.assert_not_awaited()  # type: ignore[attr-defined]

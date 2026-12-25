@@ -2356,6 +2356,20 @@ async def test_a_player_set_to_one_channel_is_sent_one(
     assert requirements.channels == 2
 
 
+@pytest.mark.parametrize("output_channels", ["5.1", "7.1"])
+async def test_a_player_set_to_5_1_or_7_1_is_sent_stereo(rig: _Rig, output_channels: str) -> None:
+    """A bridge plays two channels, so a 5.1 or 7.1 choice gives a stereo stream, not mono."""
+    rig.output_channels = output_channels
+    await rig.bridge.start()
+
+    session = await rig.start_stream()
+
+    assert session.audio_format.channels == 2
+    assert rig.client.play_url.await_args.kwargs["mime_type"] == (
+        "audio/pcm;rate=44100;bitrate=16;channels=2"
+    )
+
+
 @pytest.mark.parametrize(
     ("content_type", "bit_depth", "frame_size"),
     [

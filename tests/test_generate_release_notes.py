@@ -8,9 +8,12 @@ import sys
 import types
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 SCRIPT_PATH = (
     Path(__file__).parent.parent
@@ -92,7 +95,7 @@ class FakePR:
     def __init__(
         self,
         number: int,
-        merged_at: datetime,
+        merged_at: datetime | None,
         title: str = "",
         author: str = "someone",
         labels: tuple[str, ...] = (),
@@ -100,7 +103,6 @@ class FakePR:
     ) -> None:
         """Initialize fake pull request."""
         self.number = number
-        self.merged = True
         self.merged_at = merged_at
         self.title = title
         self.user = types.SimpleNamespace(login=author)
@@ -123,8 +125,9 @@ class FakeRepo:
         self.pulls = pulls
         self.tag_commits = tag_commits or {}
         self.fetched_pulls: list[int] = []
+        self.listed_pulls: list[int] = []
 
-    def compare(self, base: str, head: str) -> FakeComparison:
+    def compare(self, base: str, head: str, *, comparison_commits_per_page: int) -> FakeComparison:
         """Return the preset comparison for the given base/head refs."""
         return self.comparisons[(base, head)]
 
@@ -132,6 +135,13 @@ class FakeRepo:
         """Return the preset pull request with the given number."""
         self.fetched_pulls.append(number)
         return self.pulls[number]
+
+    def get_pulls(self, state: str, sort: str, direction: str) -> Iterator[FakePR]:
+        """Yield the preset pull requests, newest first."""
+        assert (state, sort, direction) == ("closed", "created", "desc")
+        for number in sorted(self.pulls, reverse=True):
+            self.listed_pulls.append(number)
+            yield self.pulls[number]
 
     def get_git_ref(self, ref: str) -> types.SimpleNamespace:
         """Return a lightweight tag ref pointing at the preset tag commit."""
@@ -291,6 +301,35 @@ def test_minor_release_with_diverged_previous_tag(
     prs = generate_notes.get_prs_between_tags(repo, "2.8.9", "headsha")
 
     assert [pr.number for pr in prs] == [100, 120]
+
+
+def test_big_release_fetches_only_the_last_prs_one_by_one(
+    generate_notes: types.ModuleType,
+) -> None:
+    """The PRs of a big release come from the list of closed PRs, except for a few old ones."""
+    released = [5, *range(1001, 1201)]
+    not_merged = 1100
+    repo = FakeRepo(
+        comparisons={
+            ("2.9.0b1", "headsha"): FakeComparison(
+                [FakeCommit(str(number), f"Improve thing (#{number})") for number in released]
+            )
+        },
+        pulls={
+            number: FakePR(number, None if number == not_merged else MERGED_AT)
+            for number in range(1, 1301)
+        },
+        tag_commits={
+            "2.9.0b1": FakeCommit("tagsha", "2.9.0b1 release", datetime(2026, 6, 1, tzinfo=UTC))
+        },
+    )
+
+    prs = generate_notes.get_prs_between_tags(repo, "2.9.0b1", "headsha")
+
+    assert [pr.number for pr in prs] == [number for number in released if number != not_merged]
+    assert repo.fetched_pulls == [5, *range(1001, 1010)]
+    # The list is not read all the way back to the oldest PR
+    assert min(repo.listed_pulls) > 1000
 
 
 def test_filter_dependency_bumps(generate_notes: types.ModuleType) -> None:

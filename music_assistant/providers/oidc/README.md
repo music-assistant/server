@@ -13,8 +13,8 @@ identity provider with one client registration.
 | `presets.py` | Defaults for the identity providers the setup flow knows |
 | `music_assistant/helpers/oidc.py` | The protocol: discovery, signing keys, code exchange, ID token checks |
 
-The provider decides nothing about accounts. It returns who signed in; core decides which user that
-is.
+The provider verifies who signs in. No user can be linked to an OpenID Connect identity yet, so its
+`resolve_user` refuses every sign-in after that.
 
 ## A sign-in
 

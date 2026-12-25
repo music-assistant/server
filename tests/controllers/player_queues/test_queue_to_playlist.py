@@ -24,13 +24,15 @@ class _Playlists:
     def __init__(self) -> None:
         self.task = MagicMock(name="task")
         self.create_playlist = AsyncMock(return_value=SimpleNamespace(item_id=PLAYLIST_ID))
-        self.add_playlist_tracks = AsyncMock(return_value=self.task)
+        self.add_playlist_items = AsyncMock(return_value=self.task)
 
 
 def _item(queue_item_id: str, media_type: MediaType = MediaType.TRACK) -> SimpleNamespace:
     """Build a stand-in queue item carrying just what the playlist export reads."""
-    uri = f"library://{media_type.value}/{queue_item_id}"
-    return SimpleNamespace(queue_item_id=queue_item_id, media_type=media_type, uri=uri)
+    media_item = SimpleNamespace(uri=f"library://{media_type.value}/{queue_item_id}")
+    return SimpleNamespace(
+        queue_item_id=queue_item_id, media_type=media_type, media_item=media_item
+    )
 
 
 def _controller(*items: SimpleNamespace) -> tuple[PlayerQueuesController, _Playlists]:
@@ -53,13 +55,14 @@ def _controller(*items: SimpleNamespace) -> tuple[PlayerQueuesController, _Playl
 @pytest.mark.parametrize("queue_id", [QUEUE_ID, LEGACY_ID])
 async def test_the_whole_queue_is_added_to_an_existing_playlist(queue_id: str) -> None:
     """Every playlist-compatible item goes to the playlist, in queue order."""
-    controller, playlists = _controller(_item("a"), _item("b", MediaType.RADIO), _item("c"))
+    items = [_item("a"), _item("b", MediaType.RADIO), _item("c")]
+    controller, playlists = _controller(*items)
 
     task = await controller.add_to_playlist(queue_id, PLAYLIST_ID)
 
     assert task is playlists.task
-    playlists.add_playlist_tracks.assert_awaited_once_with(
-        PLAYLIST_ID, ["library://track/a", "library://radio/b", "library://track/c"]
+    playlists.add_playlist_items.assert_awaited_once_with(
+        PLAYLIST_ID, [item.media_item for item in items]
     )
     playlists.create_playlist.assert_not_awaited()
 
@@ -67,12 +70,13 @@ async def test_the_whole_queue_is_added_to_an_existing_playlist(queue_id: str) -
 @pytest.mark.parametrize("queue_id", [QUEUE_ID, LEGACY_ID])
 async def test_saving_as_a_new_playlist_creates_it_first(queue_id: str) -> None:
     """Saving creates the named playlist and then fills it with the queue."""
-    controller, playlists = _controller(_item("a"))
+    item = _item("a")
+    controller, playlists = _controller(item)
 
     await controller.save_as_playlist(queue_id, "Tonight")
 
     playlists.create_playlist.assert_awaited_once_with("Tonight")
-    playlists.add_playlist_tracks.assert_awaited_once_with(PLAYLIST_ID, ["library://track/a"])
+    playlists.add_playlist_items.assert_awaited_once_with(PLAYLIST_ID, [item.media_item])
 
 
 async def test_an_empty_queue_is_refused() -> None:

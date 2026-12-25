@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, EventType
-from music_assistant_models.errors import SetupFailedError
+from music_assistant_models.errors import AuthenticationFailed, SetupFailedError
 from yarl import URL
 
 from music_assistant.constants import CONF_VERIFY_SSL
@@ -42,6 +42,7 @@ from .presets import GENERIC_PRESET, PRESETS
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from music_assistant_models.auth import User
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
@@ -206,8 +207,7 @@ class OIDCAuthProvider(AuthProvider):
         """Return the translation key that tells why signing in is not available right now."""
         return self._unavailable_reason
 
-    @property
-    def supports_remote_app(self) -> bool:
+    async def supports_remote_app(self) -> bool:
         """Return whether the identity provider is reachable from outside the home network."""
         return is_public_url(self._get_setup_text(CONF_ISSUER))
 
@@ -268,6 +268,16 @@ class OIDCAuthProvider(AuthProvider):
             display_name_claim=display_name_claim,
             groups_claim=groups_claim,
         )
+
+    async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:
+        """
+        Refuse the sign-in, because no user is linked to an OpenID Connect identity yet.
+
+        :param identity: The identity that complete_authorization returned.
+        :param pending: The sign-in the identity was verified for.
+        :raises AuthenticationFailed: Always.
+        """
+        raise AuthenticationFailed("Signing in with this identity type is not supported")
 
     @property
     def _availability_task_id(self) -> str:

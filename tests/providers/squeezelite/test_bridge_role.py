@@ -133,10 +133,13 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
         config.get(key, default)
     )
     player._session_sample_rate = None
+    player.streamed_layout = None
     player._player_role = SendspinPlayer._player_role.fget(player)  # type: ignore[attr-defined]
     for method in (
         "follow_session_sample_rate",
         "_apply_preferred_format",
+        "_set_preferred_format",
+        "layout_channel_count",
         "_session_format",
         "_stream_formats",
         "_codec_formats",
@@ -150,6 +153,7 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
     # the format selection of Music Assistant itself, for whatever the content is
     audio = MagicMock()
     audio._pick_pcm_bit_depth.return_value = (ContentType.PCM_F32LE, 32)
+    audio.stream_channel_count.return_value = 2
     audio._output_format = StreamsAudio._output_format.__get__(audio, StreamsAudio)
     player.mass.streams.audio.select_flow_pcm_format = StreamsAudio.select_flow_pcm_format.__get__(
         audio, StreamsAudio

@@ -10,19 +10,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.auth import AuthProviderType, SignInMethod
+from music_assistant_models.auth import AuthProviderType, SignInMethod, User
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import CoreState, EventType, ProviderType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import AuthenticationFailed, InvalidDataError
 from music_assistant_models.provider import ProviderManifest
 
-from music_assistant.constants import CONF_PROVIDERS, HOMEASSISTANT_SYSTEM_USER
+from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.controllers.webserver import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     _parse_provider_user_arg,
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import (
-    HA_LINK_REFUSED_MESSAGE,
     AuthFailure,
     AuthResult,
 )
@@ -67,6 +66,10 @@ class FakeAuthProvider(AuthProvider):
         """Refuse every sign-in."""
         raise LoginFlowError("login_failed")
 
+    async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:
+        """Refuse every identity."""
+        raise AuthenticationFailed("Nobody signs in with this provider")
+
 
 class UnavailableAuthProvider(FakeAuthProvider):
     """Auth provider that can not be used right now."""
@@ -83,12 +86,17 @@ class UnavailableAuthProvider(FakeAuthProvider):
 
 
 class RelabelledAuthProvider(FakeAuthProvider):
-    """Auth provider with its own sign-in method id and button label."""
+    """Auth provider with its own sign-in method id, type and button label."""
 
     @property
     def sign_in_method_id(self) -> str:
         """Return a fixed sign-in method id."""
         return "fixed_id"
+
+    @property
+    def login_provider_type(self) -> str:
+        """Return a type that differs from the provider domain."""
+        return "fixed_type"
 
     @property
     def sign_in_label(self) -> str:
@@ -113,6 +121,12 @@ class IdentityAuthProvider(FakeAuthProvider):
         if self.identity is None:
             raise LoginFlowError("idp_refused", "The identity provider refused")
         return self.identity
+
+    async def resolve_user(self, identity: ExternalIdentity, pending: PendingLogin) -> User:
+        """Return the user whose id is the subject of the identity."""
+        user = await self.mass.webserver.auth.get_user(identity.subject)
+        assert user is not None
+        return user
 
 
 def _manifest() -> ProviderManifest:
@@ -174,7 +188,7 @@ async def idp(mass_auth: MusicAssistant) -> AsyncGenerator[IdentityAuthProvider]
 async def test_get_sign_in_method(mass_auth: MusicAssistant) -> None:
     """The base class builds the sign-in method from the provider's members."""
     provider = FakeAuthProvider(mass_auth, _manifest(), _conf())
-    assert provider.get_sign_in_method() == SignInMethod(
+    assert await provider.get_sign_in_method() == SignInMethod(
         provider_id=INSTANCE_ID,
         provider_type=DOMAIN,
         name="Fake sign-in",
@@ -184,18 +198,17 @@ async def test_get_sign_in_method(mass_auth: MusicAssistant) -> None:
         unavailable_reason=None,
         supports_remote_app=False,
     )
-    assert provider.uses_pkce
-    assert provider.uses_nonce
-    assert provider.logout_url() is None
 
     unavailable = UnavailableAuthProvider(mass_auth, _manifest(), _conf())
-    method = unavailable.get_sign_in_method()
+    method = await unavailable.get_sign_in_method()
     assert not method.available
     assert method.unavailable_reason == "idp_unreachable"
 
-    relabelled = RelabelledAuthProvider(mass_auth, _manifest(), _conf()).get_sign_in_method()
-    assert relabelled.provider_id == "fixed_id"
-    assert relabelled.name == "Company login"
+    relabelled = RelabelledAuthProvider(mass_auth, _manifest(), _conf())
+    method = await relabelled.get_sign_in_method()
+    assert method.provider_id == "fixed_id"
+    assert method.provider_type == "fixed_type"
+    assert method.name == "Company login"
 
 
 async def test_login_provider_listing_has_the_type_and_the_label(
@@ -227,7 +240,6 @@ async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant
         spy.assert_called_once_with(INSTANCE_ID, loaded=True)
         assert len(events) == 1
         assert events[0].data is None
-        assert [m.provider_id for m in auth.get_sign_in_methods()] == [INSTANCE_ID]
 
         own = _start_pending(mass_auth, INSTANCE_ID)
         other = _start_pending(mass_auth, "other--provider")
@@ -236,7 +248,6 @@ async def test_load_and_unload_notify_the_auth_manager(mass_auth: MusicAssistant
         spy.assert_called_with(INSTANCE_ID, loaded=False)
 
     assert len(events) == 2
-    assert auth.get_sign_in_methods() == []
     assert auth.pending_logins.pop(own.state) is None
     assert auth.pending_logins.pop(other.state) is other
 
@@ -266,23 +277,6 @@ async def test_auth_provider_loads_before_running(tmp_path: Path, safe_mode: boo
             provider = mass.get_provider(INSTANCE_ID)
             assert isinstance(provider, FakeAuthProvider)
             assert provider.state_at_init not in (None, CoreState.RUNNING)
-            assert INSTANCE_ID in [m.provider_id for m in mass.webserver.auth.get_sign_in_methods()]
-
-
-async def test_remove_auth_provider_config(mass_auth: MusicAssistant) -> None:
-    """Removing an auth provider drops its pending sign-ins, and only those."""
-    config = mass_auth.config
-    config.set(f"{CONF_PROVIDERS}/{INSTANCE_ID}", dict(STORED_CONF))
-    own = _start_pending(mass_auth, INSTANCE_ID)
-    other = _start_pending(mass_auth, "other--provider")
-    with patch.object(mass_auth, "unload_provider", AsyncMock()) as unload:
-        await config.remove_provider_config(INSTANCE_ID)
-
-    unload.assert_awaited_once_with(INSTANCE_ID, True)
-    assert config.get(f"{CONF_PROVIDERS}/{INSTANCE_ID}") is None
-    pending_logins = mass_auth.webserver.auth.pending_logins
-    assert pending_logins.pop(own.state) is None
-    assert pending_logins.pop(other.state) is other
 
 
 async def test_redirect_sign_in_refuses_an_unknown_method(idp: IdentityAuthProvider) -> None:
@@ -328,9 +322,10 @@ async def test_redirect_sign_in_dispatches_to_the_auth_provider(
 ) -> None:
     """A redirect sign-in is started and completed by the auth provider of its method id."""
     auth = idp.mass.webserver.auth
-    user = await auth.create_user(username="alice", display_name="Alice")
-    await auth.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, "ha_alice")
-    idp.identity = _ha_identity("ha_alice", "alice", display_name="Alice from HA")
+    user = await auth.create_user(username="alice")
+    idp.identity = ExternalIdentity(
+        provider_type=AuthProviderType.OIDC, issuer="https://idp.example", subject=user.user_id
+    )
 
     started = await auth.get_authorization_url("idp")
     assert started is not None
@@ -344,7 +339,6 @@ async def test_redirect_sign_in_dispatches_to_the_auth_provider(
     assert result.provider_id == "idp"
     assert result.user is not None
     assert result.user.user_id == user.user_id
-    assert result.user.display_name == "Alice from HA"
 
 
 @pytest.mark.parametrize("query_provider_id", [None, "idp", "other", "stale"])
@@ -361,8 +355,9 @@ async def test_callback_completes_with_the_provider_of_its_state(
     mass = idp.mass
     auth = mass.webserver.auth
     user = await auth.create_user(username="alice")
-    await auth.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, "ha_alice")
-    idp.identity = _ha_identity("ha_alice", "alice")
+    idp.identity = ExternalIdentity(
+        provider_type=AuthProviderType.OIDC, issuer="https://idp.example", subject=user.user_id
+    )
     other = MagicMock(
         spec=AuthProvider,
         instance_id="other--provider",
@@ -396,57 +391,24 @@ async def test_callback_completes_with_the_provider_of_its_state(
     assert not auth.pending_logins._pending
 
 
-@pytest.mark.parametrize("case", ["linked_elsewhere", "system_user"])
-async def test_redirect_sign_in_keeps_the_ha_link_guards(
-    idp: IdentityAuthProvider, case: str
-) -> None:
-    """
-    An identity the Home Assistant link guards refuse signs nobody in and links nothing.
-
-    :param case: Why the link is refused.
-    """
-    auth = idp.mass.webserver.auth
-    if case == "linked_elsewhere":
-        other = await auth.create_user(username="alice")
-        await auth.link_user_to_provider(other, AuthProviderType.HOME_ASSISTANT, "ha_other")
-        idp.identity = _ha_identity("ha_alice", "alice")
-    else:
-        idp.identity = _ha_identity("ha_alice", HOMEASSISTANT_SYSTEM_USER)
-    pending = _start_pending(idp.mass, INSTANCE_ID)
-
-    result = await auth.handle_oauth_callback("idp_code", pending.state)
-
-    assert result == AuthResult(success=False, error=HA_LINK_REFUSED_MESSAGE)
-    assert await auth.get_user_by_provider_link(AuthProviderType.HOME_ASSISTANT, "ha_alice") is None
-
-
-@pytest.mark.parametrize(
-    ("identity", "error", "translation_key"),
-    [
-        (None, "The identity provider refused", "idp_refused"),
-        (
-            ExternalIdentity(provider_type=AuthProviderType.BUILTIN, issuer="i", subject="s"),
-            "Signing in with this identity type is not supported",
-            "authentication_failed",
-        ),
-    ],
-    ids=["provider_refusal", "unsupported_identity_type"],
-)
-async def test_app_sign_in_passes_on_a_refusal(
+async def test_unload_drops_a_sign_in_started_with_the_method_id(
     idp: IdentityAuthProvider,
-    identity: ExternalIdentity | None,
-    error: str,
-    translation_key: str,
 ) -> None:
-    """
-    A refused remote app sign-in reports why, with the translation key of the reason.
+    """A sign-in a client started with the method id is gone once its provider unloads."""
+    mass = idp.mass
+    auth = mass.webserver.auth
+    mass.config.set(f"{CONF_PROVIDERS}/{INSTANCE_ID}", dict(STORED_CONF))
+    started = await auth.get_authorization_url("idp")
+    assert started is not None
 
-    :param identity: The identity the provider returns, None when it refuses.
-    :param error: The expected error.
-    :param translation_key: The expected translation key.
-    """
+    await mass.unload_provider(INSTANCE_ID)
+
+    assert auth.pending_logins.pop(started[1].state) is None
+
+
+async def test_app_sign_in_passes_on_a_refusal(idp: IdentityAuthProvider) -> None:
+    """A refused remote app sign-in reports why, with the translation key of the reason."""
     auth = idp.mass.webserver.auth
-    idp.identity = identity
     verifier = "client-verifier-" + "v" * 40
     pending = auth.pending_logins.start(
         INSTANCE_ID,
@@ -460,26 +422,8 @@ async def test_app_sign_in_passes_on_a_refusal(
     result = await auth.exchange_authorization_code(pending.state, "idp_code", verifier)
 
     assert isinstance(result, AuthFailure)
-    assert result.error == error
-    assert result.translation_key == translation_key
-    assert await auth.list_users() == []
-
-
-def _ha_identity(subject: str, username: str, display_name: str | None = None) -> ExternalIdentity:
-    """
-    Return a Home Assistant identity.
-
-    :param subject: The Home Assistant user id.
-    :param username: The Home Assistant username.
-    :param display_name: The display name from Home Assistant, if any.
-    """
-    return ExternalIdentity(
-        provider_type=AuthProviderType.HOME_ASSISTANT,
-        issuer="http://ha.local:8123",
-        subject=subject,
-        username=username,
-        display_name=display_name,
-    )
+    assert result.error == "The identity provider refused"
+    assert result.translation_key == "idp_refused"
 
 
 @pytest.mark.parametrize("provider", ["unknown", "not_a_provider", None])
