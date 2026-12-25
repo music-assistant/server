@@ -6,6 +6,10 @@
     "password": {
       "label": "Password"
     },
+    "password_saved": {
+      "label": "[%key:common::config_entries::password::label%]",
+      "description": "Leave this empty to keep the password you entered before."
+    },
     "email": {
       "label": "Email"
     },

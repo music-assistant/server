@@ -75,6 +75,7 @@ async def run_setup(session: SetupSession) -> None:
                         ConfigValueOption(value=METHOD_DEVICE),
                         ConfigValueOption(value=METHOD_TOKEN),
                     ],
+                    expanded_options=True,
                 ),
                 ConfigEntry(
                     key=CONF_REMEMBER_SESSION,
