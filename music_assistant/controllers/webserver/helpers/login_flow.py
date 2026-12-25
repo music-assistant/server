@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import re
 import secrets
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from music_assistant_models.errors import MusicAssistantError, RateLimited
 
 from music_assistant.helpers.pkce import pkce_challenge
+from music_assistant.helpers.redirect_validation import NATIVE_APP_SCHEME
 
 if TYPE_CHECKING:
     import asyncio
@@ -23,8 +25,9 @@ if TYPE_CHECKING:
 # Seconds a sign-in may take, and how many may be pending at once
 PENDING_LOGIN_TTL: Final = 600
 MAX_PENDING_LOGINS: Final = 100
-# URL scheme of the Music Assistant mobile app
-NATIVE_APP_SCHEME: Final = "musicassistant://"
+# Seconds a one-time code of a verified sign-in stays valid, and how many may be open at once
+AUTHORIZATION_CODE_TTL: Final = 300
+MAX_AUTHORIZATION_CODES: Final = 100
 # base64url (unpadded) SHA-256 digest, the only code challenge form accepted
 PKCE_CHALLENGE_RE: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 # a PKCE code verifier (RFC 7636: 43 to 128 unreserved characters)
@@ -64,6 +67,11 @@ class PendingLogin:
     return_url: str | None = None
     client_code_challenge: str | None = None  # S256 only
 
+    @property
+    def uses_one_time_code(self) -> bool:
+        """Return whether the callback of the server hands the client a one-time code."""
+        return self.redirect_target == "server" and self.client_code_challenge is not None
+
 
 @dataclass
 class ExternalIdentity:
@@ -79,6 +87,15 @@ class ExternalIdentity:
     avatar_url: str | None = None  # https only
     groups: list[str] = field(default_factory=list)
     claims: dict[str, Any] = field(default_factory=dict)  # snapshot, size-capped
+
+
+@dataclass
+class AuthorizationCode:
+    """A verified sign-in, waiting for its client to exchange the one-time code."""
+
+    pending: PendingLogin
+    identity: ExternalIdentity
+    expires_at: float  # monotonic
 
 
 class SignInAuthorizer(Protocol):
@@ -210,6 +227,67 @@ class PendingLoginStore:
             del self._pending[state]
 
 
+class AuthorizationCodeStore:
+    """In-memory store of the one-time codes of verified sign-ins, each usable once."""
+
+    def __init__(self) -> None:
+        """Initialize an empty store."""
+        self._codes: dict[str, AuthorizationCode] = {}
+
+    def issue(self, pending: PendingLogin, identity: ExternalIdentity) -> str:
+        """
+        Issue a one-time code for a verified sign-in and return it.
+
+        :param pending: The sign-in the code is for, started with a client code challenge.
+        :param identity: The identity that was verified for the sign-in.
+        :raises RateLimited: If too many codes are open.
+        """
+        now = time.monotonic()
+        for expired in [key for key, entry in self._codes.items() if entry.expires_at <= now]:
+            del self._codes[expired]
+        if len(self._codes) >= MAX_AUTHORIZATION_CODES:
+            raise RateLimited("Too many sign-ins are waiting to be completed")
+        code = secrets.token_urlsafe(32)
+        self._codes[_hash_code(code)] = AuthorizationCode(
+            pending=pending, identity=identity, expires_at=now + AUTHORIZATION_CODE_TTL
+        )
+        return code
+
+    def redeem(self, code: str, state: str, code_verifier: str) -> AuthorizationCode | None:
+        """
+        Use up a one-time code and return its sign-in, if the state and verifier match.
+
+        Any attempt uses the code up, also one with the wrong state or verifier.
+
+        :param code: The one-time code.
+        :param state: The state the client presents with the code.
+        :param code_verifier: The client's PKCE code verifier.
+        :return: The sign-in of the code, or None when the code is unknown, expired or does
+            not match the state or verifier.
+        """
+        entry = self._codes.pop(_hash_code(code), None)
+        if entry is None or entry.expires_at <= time.monotonic():
+            return None
+        if not hmac.compare_digest(entry.pending.state.encode(), state.encode()):
+            return None
+        code_challenge = entry.pending.client_code_challenge
+        if not code_challenge or not verify_pkce(code_verifier, code_challenge):
+            return None
+        return entry
+
+    def drop_provider(self, provider_id: str) -> None:
+        """
+        Remove the open codes of the sign-ins of a login provider.
+
+        :param provider_id: The id of the login provider.
+        """
+        codes = [
+            key for key, entry in self._codes.items() if entry.pending.provider_id == provider_id
+        ]
+        for code in codes:
+            del self._codes[code]
+
+
 def verify_pkce(code_verifier: str, code_challenge: str) -> bool:
     """
     Return whether a code verifier matches a PKCE S256 code challenge.
@@ -220,3 +298,12 @@ def verify_pkce(code_verifier: str, code_challenge: str) -> bool:
     if not PKCE_VERIFIER_RE.fullmatch(code_verifier):
         return False
     return hmac.compare_digest(pkce_challenge(code_verifier), code_challenge)
+
+
+def _hash_code(code: str) -> str:
+    """
+    Return the key a one-time code is stored under, so the store never holds a usable code.
+
+    :param code: The one-time code.
+    """
+    return hashlib.sha256(code.encode()).hexdigest()

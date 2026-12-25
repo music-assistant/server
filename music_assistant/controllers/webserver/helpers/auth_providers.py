@@ -408,6 +408,9 @@ class AuthResult:
     # the key of the error in the common errors strings
     translation_key: str | None = None
     access_token: str | None = None
+    # the one-time code its client completes a redirect sign-in with (auth/exchange)
+    authorization_code: str | None = None
+    # where the client returns to; on a failure only when the client is told the reason there
     return_url: str | None = None
     # the sign-in method id of the provider that completed a redirect sign-in
     provider_id: str | None = None
