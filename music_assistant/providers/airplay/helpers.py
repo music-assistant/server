@@ -21,7 +21,13 @@ from music_assistant.constants import CONF_SYNC_ADJUST
 from music_assistant.helpers.process import check_output
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 
-from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS, AIRPLAY_DISCOVERY_TYPE, AirPlayRemoteCommand
+from .constants import (
+    AIRPLAY_AAC_BIT_RATE,
+    AIRPLAY_AAC_FORMAT,
+    AIRPLAY_BUFFER_DEPTH_DEFAULTS,
+    AIRPLAY_DISCOVERY_TYPE,
+    AirPlayRemoteCommand,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
@@ -429,6 +435,8 @@ class ReceiverInfo:
     device_id: str | None = None
     # the audio formats it advertises, as a bitmask; zero when it publishes no format tables
     audio_formats: int = 0
+    # whether it lists AAC for its buffered stream, the only one that carries it
+    lists_aac: bool = False
 
 
 async def probe_receiver_info(mass: MusicAssistant, host: str, port: int) -> ReceiverInfo:
@@ -457,11 +465,13 @@ async def probe_receiver_info(mass: MusicAssistant, host: str, port: int) -> Rec
         return ReceiverInfo()
     # the same id the device advertises as deviceid in its _airplay._tcp record
     device_id = info.get("deviceID")
+    buffered_formats = _parse_format_table(info, "bufferStream")
     return ReceiverInfo(
         device_id=device_id
         if isinstance(device_id, str) and is_valid_mac_address(device_id)
         else None,
-        audio_formats=_parse_format_tables(info),
+        audio_formats=_parse_format_table(info, "audioStream") | buffered_formats,
+        lists_aac=bool(buffered_formats & AIRPLAY_AAC_FORMAT),
     )
 
 
@@ -580,17 +590,19 @@ def cli_frame_size(pcm_format: AudioFormat) -> int:
     return sample_size * pcm_format.channels
 
 
-def get_final_output_format(audio_format: AudioFormat) -> AudioFormat:
+def get_final_output_format(audio_format: AudioFormat, codec: ContentType) -> AudioFormat:
     """
-    Determine the output format ffmpeg must encode to for the cliairplay binary.
+    Return the format the cliairplay binary sends to the receiver.
 
-    The cliairplay binary always uses ALAC encoding internally.
+    :param audio_format: The PCM format fed to the binary's stdin.
+    :param codec: The codec the binary encodes it in, ALAC or AAC.
     """
     return AudioFormat(
-        content_type=ContentType.ALAC,
+        content_type=codec,
         sample_rate=audio_format.sample_rate,
         bit_depth=audio_format.bit_depth,
         channels=audio_format.channels,
+        bit_rate=AIRPLAY_AAC_BIT_RATE if codec == ContentType.AAC else None,
     )
 
 
@@ -660,21 +672,25 @@ def supported_remote_commands(
     return [command for command, is_supported in supported.items() if is_supported]
 
 
-def _parse_format_tables(info: dict[str, Any]) -> int:
-    """Return the union of the format tables in a receiver's /info response."""
+def _parse_format_table(info: dict[str, Any], stream: str) -> int:
+    """
+    Return the audio formats a receiver's /info response lists for a stream, as a bitmask.
+
+    :param info: The parsed /info response.
+    :param stream: The stream: audioStream (realtime) or bufferStream (buffered).
+    """
     # Each stream advertises its formats either as a list of bit indices in
     # supportedAudioFormatsExtended, or as a plain mask in the older
     # supportedFormats. A device can use a different shape per stream.
     extended = info.get("supportedAudioFormatsExtended")
     legacy = info.get("supportedFormats")
     formats = 0
-    for stream in ("audioStream", "bufferStream"):
-        if isinstance(extended, dict) and isinstance(bits := extended.get(stream), list):
-            for bit in bits:
-                if isinstance(bit, int) and 0 <= bit < 64:
-                    formats |= 1 << bit
-        elif isinstance(legacy, dict) and isinstance(mask := legacy.get(stream), int):
-            formats |= mask
+    if isinstance(extended, dict) and isinstance(bits := extended.get(stream), list):
+        for bit in bits:
+            if isinstance(bit, int) and 0 <= bit < 64:
+                formats |= 1 << bit
+    elif isinstance(legacy, dict) and isinstance(mask := legacy.get(stream), int):
+        formats = mask
     return formats
 
 
