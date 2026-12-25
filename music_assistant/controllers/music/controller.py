@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import aclosing, suppress
 from copy import deepcopy
 from dataclasses import replace
@@ -204,6 +212,7 @@ from music_assistant.models.music_provider import (
     LIBRARY_FEATURE_BY_MEDIA_TYPE,
     MusicProvider,
     NothingToSync,
+    PlayReport,
     provider_fetch_log_level,
 )
 
@@ -2213,14 +2222,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             older than the stored progress of a user leaves that user's progress alone.
         """
         timestamp = min(progress_timestamp or float("inf"), utc_timestamp())
-        # we deliberately skip one-off items: sound effects and live inputs whoever owns
-        # them, and everything the builtin provider plays (except playlists) is a one-off url
-        if media_item.media_type in (MediaType.SOUND_EFFECT, MediaType.AUDIO_SOURCE):
-            return
-        if (
-            media_item.provider.startswith("builtin")
-            and media_item.media_type != MediaType.PLAYLIST
-        ):
+        if self._is_one_off_item(media_item):
             return
         # the playlog is keyed by the identity the caller referenced, not the resolved one
         reference = media_item
@@ -2229,30 +2231,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if queue_id is not None:
             queue_id = self.mass.player_queues.player_id_for(queue_id)
 
-        params = {
-            "item_id": reference.item_id,
-            "provider": reference.provider,
-            "media_type": media_item.media_type.value,
-            "name": media_item.name,
-            "image": serialize_to_json(media_item.image.to_dict()) if media_item.image else None,
-            # store lightweight artist mappings so playlog rows can later be matched or
-            # resolved by artist without an extra provider lookup
-            "artists": serialize_to_json(
-                [ItemMapping.from_item(artist).to_dict() for artist in artists]
-            )
-            if (artists := getattr(media_item, "artists", None))
-            else None,
-            "fully_played": fully_played,
-            "seconds_played": seconds_played,
-            "timestamp": timestamp,
-            "queue_id": queue_id,
-            "user_initiated": user_initiated,
-            # the podcast's id on the episode's provider, never a library id: episodes always
-            # come from their provider; the cleanup matches it against the provider mappings
-            "podcast_item_id": media_item.podcast.item_id
-            if isinstance(media_item, PodcastEpisode)
-            else None,
-        }
+        params = self._progress_entry(
+            reference,
+            media_item,
+            fully_played=fully_played,
+            seconds_played=seconds_played,
+            timestamp=timestamp,
+            queue_id=queue_id,
+            user_initiated=user_initiated,
+        )
         # try to figure out the user that triggered the action
         user: User | None = None
         if userid:
@@ -2290,15 +2277,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # Set seconds_played in accordance with fully_played, if the media_item has
         # a duration, before it is forwarded to music_providers
         if seconds_played is None:
-            seconds_played = 0
-            if (
-                fully_played
-                and not isinstance(
-                    media_item, Album | Artist | Genre | Playlist | Podcast | MediaCollection
-                )
-                and media_item.duration is not None  # for Radio duration can be None
-            ):
-                seconds_played = int(media_item.duration)
+            seconds_played = self._end_position(media_item) if fully_played else 0
 
         # forward to provider(s) to sync resume state (e.g. for audiobooks)
         await self._forward_play_report(
@@ -2342,6 +2321,28 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 queue_id=queue_id,
             )
         await self.database.commit()
+
+    @api_command(
+        "music/mark_items_played", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
+    async def mark_items_played(self, media_items: list[MediaItemType | ItemMapping]) -> None:
+        """
+        Mark several items as played to the end, without counting them as plays.
+
+        :param media_items: The media items to mark as played.
+        """
+        await self._mark_items(media_items, fully_played=True)
+
+    @api_command(
+        "music/mark_items_unplayed", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
+    async def mark_items_unplayed(self, media_items: list[MediaItemType | ItemMapping]) -> None:
+        """
+        Mark several items as unplayed, which also drops their progress.
+
+        :param media_items: The media items to mark as unplayed.
+        """
+        await self._mark_items(media_items, fully_played=False)
 
     async def resolve_library_artist_ids(self, artists: Iterable[Artist | ItemMapping]) -> set[str]:
         """Resolve the given artist references to their library item ids (when present)."""
@@ -4405,6 +4406,150 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             raise MediaNotFoundError(msg)
         return resolved
 
+    @staticmethod
+    def _is_one_off_item(media_item: MediaItemType | ItemMapping) -> bool:
+        """Return whether the item is a one-off, which leaves no progress."""
+        # sound effects and live inputs whoever owns them, and everything the builtin
+        # provider plays (except playlists) is a one-off url
+        return media_item.media_type in (MediaType.SOUND_EFFECT, MediaType.AUDIO_SOURCE) or (
+            media_item.provider.startswith("builtin")
+            and media_item.media_type != MediaType.PLAYLIST
+        )
+
+    @staticmethod
+    def _end_position(media_item: MediaItemType) -> int:
+        """Return the position in seconds at the end of the item, 0 if it has none."""
+        if isinstance(media_item, Album | Artist | Genre | Playlist | Podcast | MediaCollection):
+            return 0
+        # for Radio duration can be None
+        return int(media_item.duration or 0)
+
+    @staticmethod
+    def _progress_entry(
+        reference: MediaItemType | ItemMapping,
+        media_item: MediaItemType,
+        *,
+        fully_played: bool,
+        seconds_played: int | None,
+        timestamp: float,
+        queue_id: str | None = None,
+        user_initiated: bool = True,
+    ) -> dict[str, Any]:
+        """Return the playlog row of an item's progress, still without its user."""
+        return {
+            "item_id": reference.item_id,
+            "provider": reference.provider,
+            "media_type": media_item.media_type.value,
+            "name": media_item.name,
+            "image": serialize_to_json(media_item.image.to_dict()) if media_item.image else None,
+            # store lightweight artist mappings so playlog rows can later be matched or
+            # resolved by artist without an extra provider lookup
+            "artists": serialize_to_json(
+                [ItemMapping.from_item(artist).to_dict() for artist in artists]
+            )
+            if (artists := getattr(media_item, "artists", None))
+            else None,
+            "fully_played": fully_played,
+            "seconds_played": seconds_played,
+            "timestamp": timestamp,
+            "queue_id": queue_id,
+            "user_initiated": user_initiated,
+            # the podcast's id on the episode's provider, never a library id: episodes always
+            # come from their provider; the cleanup matches it against the provider mappings
+            "podcast_item_id": media_item.podcast.item_id
+            if isinstance(media_item, PodcastEpisode)
+            else None,
+        }
+
+    async def _mark_items(
+        self, media_items: list[MediaItemType | ItemMapping], *, fully_played: bool
+    ) -> None:
+        """Store the items as played to the end or as unplayed, and tell their music sources."""
+        user = get_current_user()
+        user_ids = await self._get_playlog_user_ids(user)
+        timestamp = utc_timestamp()
+        # resolve them all first, so an unknown item fails the call before anything is stored
+        resolved = [
+            (reference, await self._resolve_playlog_item(reference))
+            for reference in media_items
+            if not self._is_one_off_item(reference)
+        ]
+        async with self.database.deferred_commit():
+            for reference, media_item in resolved:
+                entry = self._progress_entry(
+                    reference,
+                    media_item,
+                    fully_played=fully_played,
+                    seconds_played=None,
+                    timestamp=timestamp,
+                )
+                for user_id in user_ids:
+                    entry["userid"] = user_id
+                    if fully_played:
+                        await self._upsert_playlog(entry)
+                    else:
+                        await self.database.delete(
+                            DB_TABLE_MEDIA_PROGRESS,
+                            {key: entry[key] for key in PLAYLOG_CONFLICT_KEYS},
+                        )
+                self._signal_playlog_updated(
+                    reference,
+                    fully_played=fully_played,
+                    seconds_played=0,
+                    userid=user.user_id if user else None,
+                )
+        await self._forward_marked_items(
+            [media_item for _, media_item in resolved], user, fully_played=fully_played
+        )
+
+    async def _forward_marked_items(
+        self, media_items: list[MediaItemType], user: User | None, *, fully_played: bool
+    ) -> None:
+        """Report the marked items to their music sources, in one call per account."""
+        reports: dict[MusicProvider, list[PlayReport]] = {}
+        podcasts: dict[str | None, Podcast | ItemMapping] = {}
+        for media_item in media_items:
+            for music_prov, prov_item_id in self._play_report_targets(media_item, user):
+                reports.setdefault(music_prov, []).append(
+                    PlayReport(
+                        media_item=media_item,
+                        prov_item_id=prov_item_id,
+                        fully_played=fully_played,
+                        position=self._end_position(media_item) if fully_played else 0,
+                    )
+                )
+            if isinstance(media_item, PodcastEpisode):
+                podcasts[media_item.podcast.uri] = media_item.podcast
+        with request_priority(RequestPriority.LOW):
+            results = await asyncio.gather(
+                *(music_prov.on_played_batch(batch) for music_prov, batch in reports.items()),
+                return_exceptions=True,
+            )
+        for music_prov, result in zip(reports, results, strict=True):
+            if isinstance(result, Exception):
+                self.logger.warning("Unable to report plays to %s: %s", music_prov.name, result)
+        # the cached episodes hold the played state their music sources reported before
+        for podcast in podcasts.values():
+            await invalidate_listings(self.mass, podcast)
+
+    def _play_report_targets(
+        self, media_item: MediaItemType, user: User | None
+    ) -> Iterator[tuple[MusicProvider, str]]:
+        """Yield the music sources that may serve this user, with the item's id on each."""
+        allowed = visible_playback_sources(self.mass, user) if user else None
+        reported_to: set[str] = set()
+        for prov_mapping in media_item.provider_mappings:
+            # a mapping on another account of a service the user has their own of is
+            # reported on that own account, which is where the stream came from too
+            target = playback_instance_for(self.mass, prov_mapping.provider_instance, allowed)
+            if target is None or target in reported_to:
+                continue
+            if music_prov := exact_provider(self.mass, target):
+                if music_prov.type != ProviderType.MUSIC:
+                    continue
+                reported_to.add(target)
+                yield cast("MusicProvider", music_prov), prov_mapping.item_id
+
     async def _forward_play_report(
         self,
         media_item: MediaItemType,
@@ -4436,37 +4581,24 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             if not is_playing and isinstance(media_item, PodcastEpisode)
             else None
         )
-        allowed = visible_playback_sources(self.mass, user) if user else None
-        if provider_instance_id:
-            # a report of a provider's own account must not reach any other account
-            allowed = []
-        reported_to: set[str] = set()
         reports: list[Coroutine[Any, Any, None]] = []
-        for prov_mapping in media_item.provider_mappings:
-            # a mapping on another account of a service the user has their own of is
-            # reported on that own account, which is where the stream came from too
-            target = playback_instance_for(self.mass, prov_mapping.provider_instance, allowed)
-            if target is None or target in reported_to:
+        # a report of a provider's own account must not reach any other account
+        targets = () if provider_instance_id else self._play_report_targets(media_item, user)
+        for music_prov, prov_item_id in targets:
+            report = music_prov.on_played(
+                media_type=media_item.media_type,
+                prov_item_id=prov_item_id,
+                fully_played=fully_played,
+                position=position,
+                media_item=media_item,
+                is_playing=is_playing,
+            )
+            if podcast:
+                reports.append(report)
                 continue
-            if music_prov := exact_provider(self.mass, target):
-                if music_prov.type != ProviderType.MUSIC:
-                    continue
-                music_prov = cast("MusicProvider", music_prov)
-                reported_to.add(target)
-                report = music_prov.on_played(
-                    media_type=media_item.media_type,
-                    prov_item_id=prov_mapping.item_id,
-                    fully_played=fully_played,
-                    position=position,
-                    media_item=media_item,
-                    is_playing=is_playing,
-                )
-                if podcast:
-                    reports.append(report)
-                    continue
-                # a play report is background work
-                with request_priority(RequestPriority.LOW):
-                    self.mass.create_task(report)
+            # a play report is background work
+            with request_priority(RequestPriority.LOW):
+                self.mass.create_task(report)
         if not podcast:
             return
         with request_priority(RequestPriority.LOW):

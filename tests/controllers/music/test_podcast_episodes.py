@@ -15,12 +15,13 @@ from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import MediaType, ProviderType, SortField
 from music_assistant_models.errors import (
     InvalidDataError,
+    MediaNotFoundError,
     ProviderUnavailableError,
     ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import Podcast, PodcastEpisode, ProviderMapping
 
-from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
+from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS, DB_TABLE_PLAY_HISTORY
 from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.models.music_provider import MusicProvider
 
@@ -361,6 +362,45 @@ async def test_a_marked_episode_shows_so_on_the_next_request(mass: MusicAssistan
         assert (await _listed_episode()).fully_played is False
     assert provider.played == [("ep2", True), ("ep2", False)]
     assert provider.listings == 3
+
+
+async def test_marking_older_episodes_played(mass: MusicAssistant) -> None:
+    """Every older episode is played on the next request, without counting as a play."""
+    provider = _StubPodcastProvider(_episodes(5))
+    # finished already, so it is not reported again
+    provider.episodes[3].fully_played = True
+
+    async def _played() -> list[str]:
+        return _ids(await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, fully_played=True))
+
+    with (
+        _with_provider(mass, provider),
+        _as_user(USER_A),
+        patch("music_assistant.controllers.music.controller.get_current_user", return_value=USER_A),
+        patch(
+            "music_assistant.controllers.music.controller.visible_playback_sources",
+            return_value=None,
+        ),
+    ):
+        await _add_progress(mass, "ep1", USER_A.user_id, 60, False)
+        assert await _played() == ["ep2"]
+        marked = await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
+        assert marked == 2
+        assert await _played() == ["ep3", "ep2", "ep1"]
+        assert provider.played == [("ep3", True), ("ep1", True)]
+
+        with pytest.raises(MediaNotFoundError):
+            await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "gone")
+
+        await mass.music.mark_items_unplayed([provider.episodes[2], provider.episodes[4]])
+        assert await _played() == ["ep2"]
+
+        # local files without a track number: which one is older is unknown
+        for episode in provider.episodes:
+            episode.position = 0
+        await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, force_refresh=True)
+        assert not await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
+    assert not await mass.music.database.get_rows(DB_TABLE_PLAY_HISTORY)
 
 
 async def test_the_progress_of_a_playing_episode_keeps_the_cached_listing(

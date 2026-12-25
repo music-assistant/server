@@ -84,6 +84,7 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+    from music_assistant.models.music_provider import PlayReport
     from music_assistant.models.troubleshoot import TroubleshootProblem
 
 
@@ -777,6 +778,12 @@ class MyDemoMusicprovider(MusicProvider):
         """
         # This is an OPTIONAL callback that is called when an item has been streamed.
         # You can use this e.g. for playback reporting or statistics.
+
+    async def on_played_batch(self, reports: list[PlayReport]) -> None:
+        """Handle callback when a user marked several items as played or unplayed at once."""
+        # This is an OPTIONAL callback, only override it if the service can take several
+        # items in one request. By default each item is handed to on_played.
+        await super().on_played_batch(reports)
 
     async def on_playback_progress(
         self,

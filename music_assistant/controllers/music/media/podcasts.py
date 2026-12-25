@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from music_assistant_models.auth import User
+    from music_assistant_models.media_items import ItemMapping, MediaItemType
 
     from music_assistant import MusicAssistant
 
@@ -89,6 +90,12 @@ class PodcastsController(MediaControllerBase[Podcast]):
         )
         self.mass.register_api_command(
             f"music/{api_base}/podcast_versions", self.versions, required_scope=Scope.LIBRARY_READ
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/mark_older_episodes_played",
+            self.mark_older_episodes_played,
+            required_scope=Scope.LIBRARY_WRITE,
+            allow_impersonation=True,
         )
 
     @property
@@ -300,6 +307,29 @@ class PodcastsController(MediaControllerBase[Podcast]):
                     library_podcast, provider_instance_id_or_domain, item_id, False
                 )
             raise
+
+    async def mark_older_episodes_played(
+        self, item_id: str, provider_instance_id_or_domain: str, episode_id: str
+    ) -> int:
+        """
+        Mark all episodes older than the given one as played, and return how many that were.
+
+        :param item_id: The podcast id on the provider, or its library id.
+        :param provider_instance_id_or_domain: The provider the id belongs to, or "library".
+        :param episode_id: The id of the episode on the provider, which itself is left as it is.
+        :raises MediaNotFoundError: When the podcast does not list the episode.
+        """
+        episodes = await self.episodes(item_id, provider_instance_id_or_domain, limit=0)
+        position = next((x.position for x in episodes if x.item_id == episode_id), None)
+        if position is None:
+            raise MediaNotFoundError(f"Episode {episode_id} not found in podcast {item_id}")
+        # the newest episode has the highest position; episodes without one share position 0,
+        # so none of them counts as older than another
+        older: list[MediaItemType | ItemMapping] = [
+            x for x in episodes if x.position < position and not x.fully_played
+        ]
+        await self.mass.music.mark_items_played(older)
+        return len(older)
 
     async def episode(
         self,

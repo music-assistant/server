@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 from music_assistant_models.config_entries import ProviderAccess
@@ -30,6 +31,8 @@ from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
     from music_assistant_models.auth import User
+
+    from music_assistant.models.music_provider import PlayReport
 
 INSTANCE_A = "audiobookshelf--a"
 INSTANCE_B = "audiobookshelf--b"
@@ -153,6 +156,10 @@ class _Account:
     async def on_played(self, prov_item_id: str, position: int, **kwargs: Any) -> None:
         self.positions[prov_item_id] = position
 
+    async def on_played_batch(self, reports: list[PlayReport]) -> None:
+        for report in reports:
+            self.positions[report.prov_item_id] = report.position
+
 
 # b_unassigned: a freshly added instance, before it is assigned to its user
 @pytest.mark.parametrize(
@@ -189,6 +196,28 @@ async def test_reporting_instance_sync_stays_on_its_account(
     await asyncio.sleep(0)
 
     assert [account.positions for account in accounts] == [{}, {}]
+
+
+async def test_marked_items_reach_only_the_users_account(mass: MusicAssistant) -> None:
+    """Items marked at once are stored for and reported to the calling user alone."""
+    user_a, user_b, track = await _setup(mass, "marker")
+    accounts = [_Account(INSTANCE_A), _Account(INSTANCE_B)]
+    for account in accounts:
+        mass._providers[account.instance_id] = account  # type: ignore[assignment]
+
+    with patch(
+        "music_assistant.controllers.music.controller.get_current_user", return_value=user_a
+    ):
+        await mass.music.mark_items_played([track])
+        row = await _playlog_row(mass, track, user_a.user_id)
+        assert row is not None
+        assert row["fully_played"] == 1
+        assert await _playlog_row(mass, track, user_b.user_id) is None
+        assert [account.positions for account in accounts] == [{"marker-track": 180}, {}]
+
+        await mass.music.mark_items_unplayed([track])
+        assert await _playlog_row(mass, track, user_a.user_id) is None
+        assert [account.positions for account in accounts] == [{"marker-track": 0}, {}]
 
 
 async def test_reporting_instance_reset_drops_the_episode_listing(mass: MusicAssistant) -> None:

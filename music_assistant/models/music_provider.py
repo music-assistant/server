@@ -182,6 +182,17 @@ def sync_run_state() -> SyncRunState:
     return state
 
 
+@dataclass(frozen=True, kw_only=True)
+class PlayReport:
+    """The new played state of a media item, as reported to a music provider that holds it."""
+
+    media_item: MediaItemType
+    prov_item_id: str
+    fully_played: bool
+    # in seconds; 0 when not fully played means the user marked the item as unplayed
+    position: int
+
+
 class ProviderStreamLimitError(AudioError):
     """Raised when a music provider has no source-stream slot available."""
 
@@ -1252,6 +1263,30 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
 
         is_playing is True when the track is currently playing.
         """
+
+    async def on_played_batch(self, reports: list[PlayReport]) -> None:
+        """
+        Handle callback when a user marked several items as played or unplayed at once.
+
+        Override it if the service takes several items in one request. By default each item
+        is handed to `on_played`.
+
+        :param reports: The marked items.
+        """
+        for report in reports:
+            try:
+                await self.on_played(
+                    media_type=report.media_item.media_type,
+                    prov_item_id=report.prov_item_id,
+                    fully_played=report.fully_played,
+                    position=report.position,
+                    media_item=report.media_item,
+                )
+            except Exception as err:  # noqa: BLE001
+                # one failing item must not hold back the others
+                self.logger.warning(
+                    "Unable to report the play of %s: %s", report.media_item.name, err
+                )
 
     async def on_playback_progress(
         self,
