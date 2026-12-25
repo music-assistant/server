@@ -393,7 +393,11 @@ async def test_a_dislike_on_a_provider_item_pulls_it_into_the_library(
     )
     controller.get_item = AsyncMock(return_value=prov_item)  # type: ignore[method-assign]
     controller.add_item_to_library = AsyncMock()  # type: ignore[method-assign]
-    ctrl = Mock(set_favorite=AsyncMock(), add_item_to_library=AsyncMock(return_value=library_item))
+    ctrl = Mock(
+        set_favorite=AsyncMock(),
+        add_item_to_library=AsyncMock(return_value=library_item),
+        get_visible_library_item_by_prov_id=AsyncMock(return_value=None),
+    )
     controller.get_controller = Mock(return_value=ctrl)  # type: ignore[method-assign]
     controller.library_favorites_edit_supported = Mock(return_value=True)  # type: ignore[method-assign]
 
@@ -477,7 +481,9 @@ async def test_clearing_a_favorite_on_a_provider_item_changes_nothing(
     )
     controller.get_item = AsyncMock(return_value=prov_item)  # type: ignore[method-assign]
     controller.add_item_to_library = AsyncMock()  # type: ignore[method-assign]
-    ctrl = Mock(set_favorite=AsyncMock())
+    ctrl = Mock(
+        set_favorite=AsyncMock(), get_visible_library_item_by_prov_id=AsyncMock(return_value=None)
+    )
     controller.get_controller = Mock(return_value=ctrl)  # type: ignore[method-assign]
 
     await controller.set_item_favorite(prov_item, None)
