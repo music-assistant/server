@@ -102,7 +102,7 @@ for gapless playback. The device gets the stream URL from `resolve_stream_url` w
 metadata. That metadata says whether the URL is served as a file, which a device can ask for in
 parts.
 
-The speaker fetches files (`fetches_files`): it pauses, resumes and seeks by asking for a part of
+The speaker fetches files (`FETCHES_FILES`): it pauses, resumes and seeks by asking for a part of
 the track. It also seeks in a file by itself (`can_seek_in_file`), so a seek in such an item goes
 to the device instead of starting a new stream. When it asks for its file again after a seek of its
 own, the position is read back after one second, as the device sends no event for that seek.

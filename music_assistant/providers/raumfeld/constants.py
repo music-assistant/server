@@ -133,11 +133,11 @@ CONF_ENTRY_RESTART_ON_JOIN = ConfigEntry(
 
 # Per-player config entries.
 PLAYER_CONFIG_ENTRIES = [
-    # The player does not set `requires_content_length`. The host's stream relay reconnects
+    # The player does not set `REQUIRES_CONTENT_LENGTH`. The host's stream relay reconnects
     # and replays the stream from the start whenever the response carries a finite
     # Content-Length (measured, on a stream that answers no ranges); a chunked response
     # carries none, so the host relays the flow as one continuous connection. With flow mode
-    # off, a single track in WAV or MP3 is a file (`fetches_files`): it declares its length
+    # off, a single track in WAV or MP3 is a file (`FETCHES_FILES`): it declares its length
     # and answers ranges. Whether the relay plays such a file through is not verified on a
     # device.
     # Sample rates, a choice per room. Up to 24-bit/96kHz plays on every model seen so far;

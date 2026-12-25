@@ -29,6 +29,8 @@ from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.models.player_protocol import PlaybackQuirk
+
 from . import audio_utils
 from .constants import (
     PLAYER_POWER_ON_TIMEOUT_SECONDS,
@@ -168,7 +170,8 @@ class PlayerControl(SessionBase):
             path,
             audio_format,
             codec,
-            fixed_length=protocol is not None and protocol.requires_content_length,
+            fixed_length=protocol is not None
+            and PlaybackQuirk.REQUIRES_CONTENT_LENGTH in protocol.playback_quirks,
         )
         try:
             self.mass.streams.audio.set_dsp_bypass(self.player_id, True)

@@ -16,6 +16,7 @@ import pytest
 from music_assistant_models.errors import AudioError
 
 from music_assistant.controllers.streams import controller as controller_mod
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.streams.route_rig import (
     PCM_16,
     WAV_16,
@@ -37,7 +38,7 @@ async def test_flow_wav_header_follows_the_player_protocol(
     request.match_info["fmt"] = "wav"
     controller.audio.get_output_format.return_value = WAV_16
     player = controller.mass.players.get_output_protocol.return_value
-    player.requires_zero_wav_data_size = zero_size
+    player.playback_quirks = {PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE} if zero_size else set()
     encode = MagicMock(side_effect=FfmpegArgsCaptured)
     monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", encode)
 
@@ -76,7 +77,9 @@ async def test_a_flow_request_whose_session_moved_on_during_its_setup_streams_no
 ) -> None:
     """Its response ends without audio and without a lead-out, and leaves no open stream."""
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
-    controller.mass.players.get_output_protocol.return_value.requires_content_length = True
+    controller.mass.players.get_output_protocol.return_value.playback_quirks.add(
+        PlaybackQuirk.REQUIRES_CONTENT_LENGTH
+    )
     controller._queue_stream_requests.finish_flow_stream = AsyncMock()
     queue_data = controller.mass.player_queues.queue_data.return_value
     written: list[bytes] = []
@@ -112,7 +115,9 @@ async def test_a_flow_stream_whose_encode_fails_ends_its_response(
     The player is still connected when the handler returns: aiohttp closes the connection after.
     """
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
-    controller.mass.players.get_output_protocol.return_value.requires_content_length = True
+    controller.mass.players.get_output_protocol.return_value.playback_quirks.add(
+        PlaybackQuirk.REQUIRES_CONTENT_LENGTH
+    )
     controller._queue_stream_requests.finish_flow_stream = AsyncMock()
     request.transport = MagicMock()
 

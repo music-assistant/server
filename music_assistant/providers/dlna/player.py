@@ -22,7 +22,7 @@ from music_assistant_models.player import PlayerSource
 from music_assistant.constants import VERBOSE_LOG_LEVEL, PlaybackQuality
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import DeviceInfo, Player
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 from .constants import (
     COMMAND_REFRESH_DELAYS,
@@ -121,26 +121,24 @@ class DLNAPlayer(PlayerProtocol):
         self.last_command = time.time()
 
     @property
-    def fetches_files(self) -> bool:
-        """Return if the renderer is built around files."""
-        return True
-
-    @property
-    def can_seek_in_file(self) -> bool:
-        """Return whether the renderer offers a seek in what it plays now."""
-        return self.device is not None and self.device.can_seek_rel_time
-
-    @property
-    def requires_complete_files(self) -> bool:
-        """Return whether the renderer needs every file to reach the length it declared."""
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the renderer in how it wants its audio delivered."""
+        quirks = {PlaybackQuirk.FETCHES_FILES}
         if self.device is None:
-            return False
+            return quirks
         # most renderers take a file that ends early as the end of the track and play on
         # gapless, so silence to fill it up would be a gap. A Sonos S1 speaker beeps at such a
         # file instead, and AirScreen (which ends the name of its renderer with [DMR]) plays
         # the track again
         manufacturer = (self.device.manufacturer or "").lower()
-        return "sonos" in manufacturer or (self.device.name or "").endswith("[DMR]")
+        if "sonos" in manufacturer or (self.device.name or "").endswith("[DMR]"):
+            quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
+        return quirks
+
+    @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the renderer offers a seek in what it plays now."""
+        return self.device is not None and self.device.can_seek_rel_time
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

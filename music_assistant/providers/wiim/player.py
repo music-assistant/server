@@ -28,7 +28,7 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player import Player, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 from .constants import (
     BACKEND_OFFICIAL,
@@ -191,9 +191,10 @@ class WiimPlayer(PlayerProtocol):
         return self._attr_supported_features
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: the device pauses, resumes and seeks by asking for a part of a track."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the device in how it wants its audio delivered."""
+        # the device pauses, resumes and seeks by asking for a part of a track
+        return {PlaybackQuirk.FETCHES_FILES}
 
     @property
     def can_seek_in_file(self) -> bool:
