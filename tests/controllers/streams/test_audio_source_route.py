@@ -114,6 +114,7 @@ def _controller(
     ctrl.mass.players.get_audio_source_name = store.get_audio_source_name
     player = MagicMock()
     player.protocol_id = CONSUMER_ID
+    player.requires_zero_wav_data_size = False
     # a player that shows the titles in a stream gets them framed into its audio
     player.icy_metadata = IcyMetadata.DISABLED
     ctrl.mass.players.get_output_protocol = MagicMock(return_value=player)
@@ -441,10 +442,10 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
     player.live_stream_head_start.assert_called_once_with(ContentType.WAV)
     if head_start:
         with_head_start.assert_called_once_with("audio-input", pcm_format, head_start)
-        passthrough.assert_called_once_with("head-started", output_format)
+        passthrough.assert_called_once_with("head-started", output_format, zero_wav_data_size=False)
     else:
         with_head_start.assert_not_called()
-        passthrough.assert_called_once_with("audio-input", output_format)
+        passthrough.assert_called_once_with("audio-input", output_format, zero_wav_data_size=False)
 
 
 @pytest.mark.parametrize(
@@ -468,6 +469,7 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
     ctrl, _provider, player, _store = _controller(session)
     ctrl.audio = MagicMock()
     pass_live_dsp_through(ctrl.audio)
+    player.requires_zero_wav_data_size = True
     bit_depth = 24 if pcm_content_type == ContentType.PCM_S24LE else 32
     pcm_format = AudioFormat(content_type=pcm_content_type, sample_rate=48000, bit_depth=bit_depth)
     output_format = AudioFormat(
@@ -502,6 +504,9 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
     encode.assert_not_called()
     sent = b"".join([chunk async for chunk in audio])
     assert sent.startswith(b"RIFF") is bool(header_size)
+    if header_size:
+        assert sent[4:8] == b"\xff" * 4
+        assert sent[40:44] == bytes(4)
     assert sent[header_size:] == pcm
 
 

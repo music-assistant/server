@@ -16,17 +16,12 @@ _BINARY = "/usr/local/bin/shairport-sync"
 @pytest.mark.parametrize(
     "version",
     [
-        pytest.param("5.6.3-FFmpeg-OpenSSL-stdout-pipe-metadata-sysconfdir:/etc", id="base-image"),
-        pytest.param(
-            "5.6.3-FFmpeg-libdaemon-OpenSSL-dns_sd-ao-PulseAudio-stdout-pipe-soxr-metadata"
-            "-sysconfdir:/opt/homebrew/etc/shairport-sync",
-            id="homebrew",
-        ),
-        pytest.param("5.7-dev-12-gabcdef0-FFmpeg-OpenSSL-pipe-metadata", id="development"),
+        pytest.param("5.8.2-FFmpeg-OpenSSL-blockaudio-metadata-sysconfdir:/etc", id="classic"),
+        pytest.param("5.9-dev-12-gabcdef0-FFmpeg-OpenSSL-blockaudio-metadata", id="development"),
         # the configuration runs an AirPlay 2 build as classic AirPlay
         pytest.param(
-            "5.6.3-AirPlay2-smi11-FFmpeg-OpenSSL-stdout-pipe-metadata-sysconfdir:/etc",
-            id="airplay2",
+            "5.8.2-AirPlay2-smi11-FFmpeg-OpenSSL-stdout-pipe-blockaudio-metadata-sysconfdir:/etc",
+            id="base-image",
         ),
     ],
 )
@@ -42,12 +37,11 @@ async def test_a_recent_build_with_metadata_support_is_used(version: str) -> Non
 @pytest.mark.parametrize(
     "version",
     [
-        pytest.param("4.3.7-OpenSSL-tinysvcmdns-stdout-pipe-metadata-sysconfdir:/etc", id="old"),
-        pytest.param("5.6.3-FFmpeg-OpenSSL-stdout-pipe-sysconfdir:/etc", id="no-metadata"),
-        # PipeWire is an output backend of its own, not the audio pipe
-        pytest.param("5.6.3-FFmpeg-OpenSSL-ALSA-PipeWire-metadata-sysconfdir:/etc", id="no-pipe"),
+        pytest.param("5.6.3-FFmpeg-OpenSSL-blockaudio-metadata-sysconfdir:/etc", id="old"),
+        pytest.param("5.8.2-FFmpeg-OpenSSL-blockaudio-sysconfdir:/etc", id="no-metadata"),
+        pytest.param("5.8.2-FFmpeg-OpenSSL-pipe-metadata-sysconfdir:/etc", id="no-blockaudio"),
         # a build from a git checkout without tags reports its commit instead of a version
-        pytest.param("7ce90d8-FFmpeg-OpenSSL-stdout-pipe-metadata-sysconfdir:/etc", id="commit"),
+        pytest.param("7ce90d8-FFmpeg-OpenSSL-blockaudio-metadata-sysconfdir:/etc", id="commit"),
     ],
 )
 async def test_an_unsupported_build_is_refused_with_its_version(version: str) -> None:

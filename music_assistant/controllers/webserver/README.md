@@ -58,9 +58,9 @@ Handles all authentication and user management:
 
 **Authentication Providers:**
 - **Built-in Provider** - Username/password authentication with PBKDF2-HMAC-SHA256 hashing
-- **Auth providers** - Providers of type `auth` that sign users in elsewhere with a redirect:
-  Home Assistant (`hass_auth`, built in, loaded with the `hass` provider) and OpenID Connect
-  (`oidc`, one instance per identity provider)
+- **Auth providers** - Providers of type `auth` that sign users in elsewhere with a redirect: Home
+  Assistant (`hass_auth`, built in, loaded with the `hass` provider) and OpenID Connect (`oidc`,
+  one instance per identity provider)
 
 **Token Types:**
 - **Short-lived tokens**: Auto-renewing on use, 30-day sliding expiration window capped at 90 days from creation (for user sessions)
@@ -215,21 +215,22 @@ Manages individual WebSocket connections:
    `auth/authorization_url` command) starts a pending sign-in and answers with the Home Assistant
    `authorization_url` (the command also returns its `state` and `expires_at`). A start while 100
    sign-ins are pending is refused (HTTP 429 on the HTTP route). A provider that can not start
-   the sign-in gives its reason: the command answers with `authorization_url` `null`, an `error`
-   and its `translation_key`, the HTTP route with the last two and status 503
+   the sign-in gives its reason: the `error` of the command (with its `translation_key`), the text
+   of a 400 on the HTTP route
 2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. When
    the sign-in returns to the External URL, Home Assistant opens on its external or Cloud URL when
    that is public. The server sends its own PKCE pair to Home Assistant on every sign-in, and uses
    the origin of the callback URL as `client_id`
-3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state; the provider is
-   found from the state (a `provider_id` query is ignored). The callback is on the origin the
-   client reached the server on when its host is known (loopback, a published address, or the
-   host of the base URL or External URL), else on the External URL when set, else on the base
-   URL. Over Remote Access it is on the External URL when set, else the base URL; over Ingress
-   a redirect sign-in is refused (`WebserverController.get_auth_callback_base`). For a provider
-   that only returns to an https address (`AuthProvider.requires_https_callback`) the origin
-   counts only when it is https, and the sign-in is refused (`https_external_url_required`) when
-   neither the External URL nor the base URL is
+3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state. This one path
+   serves every provider: the pending sign-in that `state` names tells which one, and a
+   `provider_id` query is ignored. The callback is on the External URL when the sign-in started
+   there or over Remote Access (judged by the return URL, or for a native app by how its websocket
+   connection came in), else on the base URL. It is never on another address the client used, as
+   an identity provider only accepts the callback URLs registered with it
+   (`WebserverController.get_auth_callback_base`). Over Ingress, where the user is already signed
+   in, a redirect sign-in is refused. For a provider that only returns to an https address
+   (`AuthProvider.requires_https_callback`) the callback is always on the External URL, and the
+   sign-in is refused (`https_external_url_required`) when that is not https
 4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
    as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
 5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
@@ -263,9 +264,8 @@ Home Assistant without an External URL. The login token never travels in a URL o
    `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
    `auth/providers`. For Home Assistant that is when it reports an external or Home Assistant
    Cloud URL, or the configured `hass` URL is public: the user's browser must reach it
-2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` (no
-   `provider_id`, the sign-in is found by its `state`) and the Home Assistant `client_id` is
-   `https://app.music-assistant.io`
+2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` and the
+   Home Assistant `client_id` is `https://app.music-assistant.io`
 3. **Callback page**: HA redirects to that page, which hands `code` and `state` to the app window
    or, for an `n.` state (a `musicassistant://` return URL), to the mobile app
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)` over its remote
@@ -636,9 +636,8 @@ A sign-in that sends the browser elsewhere is a provider of type `auth` in
    `supports_remote_app()`. `get_sign_in_method()` describes the sign-in method to clients from
    these
 5. The provider is not registered anywhere: the authentication manager works with every loaded
-   auth provider and finds the provider of a callback from the state of the sign-in. It leaves one
-   whose sign-in is unavailable out of `auth/providers`, but still asks it to start or complete a
-   sign-in, so the user gets its reason
+   auth provider. It leaves one whose sign-in is unavailable out of `auth/providers`, but still
+   asks it to start or complete a sign-in, so the user gets its reason
 
 An enabled auth provider loads before the server state is `RUNNING`, in safe mode too. One that
 depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has

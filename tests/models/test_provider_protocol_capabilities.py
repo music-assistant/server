@@ -70,6 +70,21 @@ def test_the_built_in_protocols_that_push_their_audio(protocol_class: type[Playe
     assert _uses_http_streaming(protocol_class) is False
 
 
+# ---------------------------------------------------------- follows_source_play_times
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "follows"),
+    [(PlayerProtocol, False), (AirPlayPlayer, False), (SendspinBasePlayer, True)],
+)
+def test_only_sendspin_follows_the_play_times_of_a_source(
+    protocol_class: type[PlayerProtocol], follows: bool
+) -> None:
+    """A protocol plays a live source as it arrives, unless it declares otherwise."""
+    prop = inspect.getattr_static(protocol_class, "follows_source_play_times")
+    assert prop.fget(None) is follows
+
+
 # ---------------------------------------------------------------- protocol_priority
 
 

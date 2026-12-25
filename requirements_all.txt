@@ -13,7 +13,7 @@ aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
 aiolibdatachannel==2026.12.20
 aiomusiccast==0.16.0
-aiosendspin[server]==14.0.0
+aiosendspin[server]==14.0.1
 aioslimproto==3.7.1
 aiosonos==0.5.2
 aiosqlite==0.22.1
@@ -116,4 +116,3 @@ yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b59
 yoto-api==4.6.1
 ytmusicapi==1.12.3
 zeroconf==0.151.5
-zvuk-music[async]==0.6.6

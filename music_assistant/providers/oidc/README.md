@@ -39,15 +39,15 @@ list S256; one that lists none is used as well.
 
 ## Redirect URIs
 
-The browser returns to the address the user opened Music Assistant on when the server knows that
-address, else to the External URL, else to the base URL. The identity provider only accepts an
-address that is registered for the client, so every address a household signs in from has to be
-registered. The setup flow lists the External URL and the base URL (and the remote app for a public
-issuer); another address, such as `http://localhost:8095`, is registered by hand.
+The browser returns to `/auth/callback` on one of two addresses: the External URL for a sign-in
+that started there or over Remote Access, else the base URL. A sign-in that started on any other
+address, such as `http://localhost:8095`, returns to the base URL as well. The identity provider
+only accepts addresses that are registered for the client, so the setup flow lists them all, with
+the address of the remote app for a public issuer. It takes them from the function a sign-in uses
+(`WebserverController.get_auth_callback_base`).
 
-Google only accepts an https address. Its preset needs an https External URL to be set up, and a
-sign-in that starts on an http address returns to the first https address of the server: the
-origin of the request, the External URL or the base URL. Without one the sign-in is refused with
+Google only accepts an https address. Its preset needs an https External URL to be set up, and
+every sign-in returns to that one. Without it the sign-in is refused with
 `https_external_url_required`.
 
 ## What a failed sign-in says
@@ -103,8 +103,8 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
 
 - **There is no button for the provider**: look for "is not available to sign in with" in the log.
   It names the address that failed and why.
-- **The identity provider refuses the redirect URI**: register the address you open Music Assistant
-  on, with `/auth/callback` behind it. See Redirect URIs above.
+- **The identity provider refuses the redirect URI**: register the base URL and the External URL of
+  Music Assistant, each with `/auth/callback` behind it. See Redirect URIs above.
 - **"The identity provider did not accept the sign-in of Music Assistant"**: look for "refused" in
   the log. `invalid_client` means that the client ID, the secret or the way the client
   authenticates is wrong: a client that was set up without its secret is sent as a public client.

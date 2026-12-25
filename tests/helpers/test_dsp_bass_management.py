@@ -240,3 +240,102 @@ def test_the_limiter_turns_down_the_lfe_alone(channels: int) -> None:
 
     _assert_others_untouched(source, output, {"LFE"})
     assert np.abs(output[:, lfe]).max() <= 1.0
+
+
+LOW_PASS_80 = (
+    "biquad=b0=2.7415317243928428e-05:b1=5.4830634487856855e-05:b2=2.7415317243928428e-05"
+    ":a0=1.007404669559719:a1=-1.9998903387310243:a2=0.992595330440281"
+)
+LOW_PASS_120_AT_44100 = (
+    "biquad=b0=7.307595159300462e-05:b1=0.00014615190318600924:b2=7.307595159300462e-05"
+    ":a0=1.0120888884102957:a1=-1.999707696193628:a2=0.9879111115897042"
+)
+
+
+@pytest.mark.parametrize(
+    ("channels", "sample_rate", "frequency", "low_pass", "layout", "bass"),
+    [
+        (6, RATE, 80, LOW_PASS_80, "5.1", "0.316*FL+0.316*FR+0.316*FC+0.316*BL+0.316*BR"),
+        (
+            8,
+            44100,
+            120,
+            LOW_PASS_120_AT_44100,
+            "7.1",
+            "0.316*FL+0.316*FR+0.316*FC+0.316*BL+0.316*BR+0.316*SL+0.316*SR",
+        ),
+    ],
+)
+def test_the_bass_of_the_main_speakers_is_this_graph(
+    channels: int, sample_rate: int, frequency: int, low_pass: str, layout: str, bass: str
+) -> None:
+    """The fragment of a player that plays 5.1 or 7.1 itself, to the character."""
+    assert bass_to_lfe_filter(_format(channels, sample_rate), frequency) == ComplexFilter(
+        body="[{in}]aformat=sample_fmts=fltp,asplit=2[{out}main][{out}mains];"
+        f"[{{out}}mains]pan=mono|c0={bass},{low_pass},{low_pass},pan={layout}|LFE=c0[{{out}}bass];"
+        "[{out}main][{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]"
+    )
+
+
+@pytest.mark.parametrize("sections", [0, 1, 2])
+def test_the_gains_and_the_sections_of_the_bass_are_this_graph(sections: int) -> None:
+    """A gain on the LFE of the audio adds one step, each section one low-pass."""
+    low_pass = f"{LOW_PASS_80}," * sections
+
+    fragment = bass_to_lfe_filter(_format(6), 80, bass_gain=0.5, lfe_gain=1.58, sections=sections)
+
+    assert fragment == ComplexFilter(
+        body="[{in}]aformat=sample_fmts=fltp,asplit=2[{out}main][{out}mains];"
+        "[{out}main]pan=5.1|FL=FL|FR=FR|FC=FC|LFE=1.58*LFE|BL=BL|BR=BR[{out}own];"
+        "[{out}mains]pan=mono|c0=0.5*FL+0.5*FR+0.5*FC+0.5*BL+0.5*BR,"
+        f"{low_pass}pan=5.1|LFE=c0[{{out}}bass];"
+        "[{out}own][{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]"
+    )
+
+
+@pytest.mark.parametrize(("channels", "layout"), [(6, "5.1"), (8, "7.1")])
+def test_the_bass_of_the_front_pair_alone_is_this_graph(channels: int, layout: str) -> None:
+    """Asked for the front pair alone, the LFE gets the bass of no other speaker."""
+    source = speaker_tones(channels, {"FR": (40, 0.25), "FC": (50, 0.25), "SL": (60, 0.25)})
+
+    fragment = bass_to_lfe_filter(_format(channels), 80, front_pair_only=True)
+    output = _render([fragment], channels, source.tobytes())
+
+    assert fragment == ComplexFilter(
+        body="[{in}]aformat=sample_fmts=fltp,asplit=2[{out}main][{out}mains];"
+        "[{out}mains]pan=mono|c0=0.316*FL+0.316*FR,"
+        f"{LOW_PASS_80},{LOW_PASS_80},pan={layout}|LFE=c0[{{out}}bass];"
+        "[{out}main][{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]"
+    )
+    assert tone_level(output, "LFE", 40) == pytest.approx(
+        0.25 * BASS_GAIN * low_passed(40, 80), rel=0.003
+    )
+    assert tone_level(output, "LFE", 50) < 0.25 * 1e-4
+    assert tone_level(output, "LFE", 60) < 0.25 * 1e-4
+    _assert_others_untouched(source, output, {"LFE"})
+
+
+@pytest.mark.parametrize("channels", [6, 8])
+@pytest.mark.parametrize(
+    ("sections", "passed"),
+    [
+        pytest.param(2, 1 / (1 + (160 / 80) ** 4), id="two sections"),
+        pytest.param(1, (1 + (160 / 80) ** 4) ** -0.5, id="one section"),
+        pytest.param(0, 1.0, id="the full range"),
+    ],
+)
+def test_the_lfe_gets_its_own_audio_and_the_bass_at_their_gains(
+    channels: int, sections: int, passed: float
+) -> None:
+    """The LFE of the audio and the bass of a main speaker each play at the gain given."""
+    source = speaker_tones(channels, {"LFE": (50, 0.25), "FC": (160, 0.25), "FL": (300, 0.1)})
+    fragment = bass_to_lfe_filter(
+        _format(channels), 80, bass_gain=0.5, lfe_gain=1.58, sections=sections
+    )
+
+    output = _render([fragment], channels, source.tobytes())
+
+    assert output.shape == source.shape
+    assert tone_level(output, "LFE", 50) == pytest.approx(0.25 * 1.58, rel=0.003)
+    assert tone_level(output, "LFE", 160) == pytest.approx(0.25 * 0.5 * passed, rel=0.003)
+    _assert_others_untouched(source, output, {"LFE"})

@@ -409,6 +409,11 @@ class PlayerProtocol(ABC):
         return True
 
     @property
+    def requires_zero_wav_data_size(self) -> bool:
+        """Return whether the player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
+        return False
+
+    @property
     def default_icy_metadata(self) -> IcyMetadata | None:
         """
         Return the track info to send inside an endless stream when the user picked none.
@@ -437,6 +442,16 @@ class PlayerProtocol(ABC):
         that only apply to HTTP streams.
         """
         return True
+
+    @property
+    def follows_source_play_times(self) -> bool:
+        """
+        Return if the player plays a live source at the play times that source gives, if any.
+
+        Those are the times of ``get_audio_source_timing`` on the provider of the source. A
+        player that does not follow them plays the audio of a live source as it arrives.
+        """
+        return False
 
     @property
     @final

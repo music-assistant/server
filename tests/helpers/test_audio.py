@@ -58,6 +58,16 @@ def test_mp3_content_length_uses_encoder_bitrate() -> None:
     ) == int(((DEFAULT_MP3_BIT_RATE * 1000) / 8) * seconds)
 
 
+@pytest.mark.parametrize("data_size", [0, 12000, 2**32])
+def test_known_wav_sizes_ignore_the_streaming_quirk(data_size: int) -> None:
+    """A known size, even zero, always describes a file rather than an open-ended stream."""
+    wav = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24)
+    header = create_streaming_wave_header(wav, data_size, zero_wav_data_size=True)
+
+    assert int.from_bytes(header[4:8], "little") == min(data_size + 36, 0xFFFFFFFF)
+    assert int.from_bytes(header[40:44], "little") == min(data_size, 0xFFFFFFFF)
+
+
 def test_wav_content_length_counts_its_header() -> None:
     """A WAV stream is its samples behind a header of 44 bytes."""
     wav = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24)

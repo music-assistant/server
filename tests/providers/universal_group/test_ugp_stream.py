@@ -211,6 +211,36 @@ async def test_a_head_start_is_silence_in_the_pcm_ahead_of_the_encoder(head_star
     assert b"".join(encoded) == silence + audio
 
 
+@pytest.mark.parametrize("zero_wav_data_size", [False, True])
+async def test_the_encoder_of_a_member_gets_its_wav_data_size(zero_wav_data_size: bool) -> None:
+    """The encoder of a member declares the unknown WAV data size its player asks for."""
+    asked: list[bool] = []
+
+    async def fake_ffmpeg_stream(**kwargs: Any) -> AsyncGenerator[bytes]:
+        if "extra_input_args" not in kwargs:
+            # the encoder of the member
+            asked.append(kwargs["zero_wav_data_size"])
+        async for chunk in kwargs["audio_input"]:
+            yield chunk
+
+    async def audio_source() -> AsyncGenerator[bytes]:
+        yield b"\x01" * 64
+
+    stream = _stream_of(audio_source())
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+    with (
+        patch(
+            "music_assistant.providers.universal_group.ugp_stream.get_ffmpeg_stream",
+            fake_ffmpeg_stream,
+        ),
+        virtual_loop_clock(),
+    ):
+        async for _ in stream.get_stream(output_format, zero_wav_data_size=zero_wav_data_size):
+            pass
+
+    assert asked == [zero_wav_data_size]
+
+
 @pytest.mark.parametrize(
     "pcm_format",
     [

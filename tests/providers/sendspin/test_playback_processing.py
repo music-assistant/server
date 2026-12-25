@@ -81,7 +81,7 @@ def test_empty_plan_requires_transform_only_once_dsp_was_live(
         queue_id="queue-1",
         session_id="session-1",
         queue_item_id=None,
-        channel=None,
+        channels=None,
         with_subwoofer=False,
         publish=True,
     )
@@ -162,7 +162,7 @@ def test_a_speaker_of_a_set_plays_with_the_settings_of_the_set(
         queue_id=None,
         session_id=None,
         queue_item_id=None,
-        channel=SpeakerChannel.FRONT_LEFT,
+        channels=(SpeakerChannel.FRONT_LEFT,),
         with_subwoofer=False,
         publish=True,
     )

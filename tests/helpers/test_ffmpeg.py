@@ -1055,7 +1055,10 @@ async def test_ffmpeg_stream_masks_the_source_in_the_error_of_a_failed_stream(
 
 
 @pytest.mark.parametrize("bit_depth", [16, 24])
-async def test_ffmpeg_stream_writes_plain_wave_header(bit_depth: int) -> None:
+@pytest.mark.parametrize("zero_wav_data_size", [False, True])
+async def test_ffmpeg_stream_writes_plain_wave_header(
+    bit_depth: int, zero_wav_data_size: bool
+) -> None:
     """A WAV stream starts with the plain PCM header, also above 16 bit."""
     frames = 4410
     output_format = AudioFormat(
@@ -1076,12 +1079,15 @@ async def test_ffmpeg_stream_writes_plain_wave_header(bit_depth: int) -> None:
                     channels=2,
                 ),
                 output_format=output_format,
+                zero_wav_data_size=zero_wav_data_size,
             )
         )
     )
 
     header = create_streaming_wave_header(output_format)
-    assert data[: len(header)] == header
+    assert header[4:8] == header[40:44] == b"\xff" * 4
+    assert data[:40] == header[:40]
+    assert data[40:44] == (bytes(4) if zero_wav_data_size else header[40:44])
     # format tag 1 (PCM): players such as Sonos refuse WAVE_FORMAT_EXTENSIBLE (0xFFFE)
     assert int.from_bytes(data[20:22], "little") == 1
     assert len(data) - len(header) == frames * 2 * bit_depth // 8

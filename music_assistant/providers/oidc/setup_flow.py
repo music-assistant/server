@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any, Final
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption, ConfigValueType
 from music_assistant_models.enums import ConfigEntryType
 
-from music_assistant.constants import APP_MA_HOST, CONF_VERIFY_SSL, MASS_LOGGER_NAME
-from music_assistant.controllers.webserver.helpers.login_flow import get_callback_bases
+from music_assistant.constants import CONF_VERIFY_SSL, MASS_LOGGER_NAME
+from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
 from music_assistant.helpers.oidc import (
     OIDCError,
     discover,
@@ -86,8 +86,9 @@ async def _ask_preset(session: SetupSession) -> str:
             errors=errors,
         )
         slug = str(submitted[CONF_PRESET])
-        external_url = session.mass.webserver.external_url or ""
-        if not PRESETS[slug].requires_https_callback or external_url.startswith("https://"):
+        if session.mass.webserver.get_auth_callback_base(
+            AuthTransport.DIRECT, https_only=PRESETS[slug].requires_https_callback
+        ):
             return slug
         errors = {CONF_PRESET: "external_url_required"}
 
@@ -210,14 +211,17 @@ def _get_redirect_uris(mass: MusicAssistant, preset: Preset, issuer: str) -> lis
     :param preset: The defaults of the identity provider.
     :param issuer: The issuer of the identity provider.
     """
-    bases = get_callback_bases(
-        mass.webserver.external_url,
-        mass.webserver.base_url,
-        https_only=preset.requires_https_callback,
+    https_only = preset.requires_https_callback
+    get_base = mass.webserver.get_auth_callback_base
+    # a direct sign-in returns to the base URL or, like one over Remote Access, the External URL
+    bases = dict.fromkeys(
+        get_base(transport, https_only=https_only)
+        for transport in (AuthTransport.DIRECT, AuthTransport.REMOTE)
     )
-    redirect_uris = [f"{base}/auth/callback" for base in bases]
+    redirect_uris = [f"{base}/auth/callback" for base in bases if base]
     if is_public_url(issuer):
-        redirect_uris.append(f"{APP_MA_HOST}/auth/callback/")
+        app_base = get_base(AuthTransport.REMOTE, redirect_target="app", https_only=https_only)
+        redirect_uris.append(f"{app_base}/auth/callback/")
     return redirect_uris
 
 

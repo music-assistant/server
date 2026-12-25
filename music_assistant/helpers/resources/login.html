@@ -208,6 +208,11 @@
                 }
 
                 const response = await fetch(authorizeUrl);
+                if (!response.ok && !response.headers.get('Content-Type')?.includes('json')) {
+                    // a refused sign-in answers with its reason as plain text
+                    showError(await response.text());
+                    return;
+                }
                 const data = await response.json();
 
                 if (data.authorization_url) {

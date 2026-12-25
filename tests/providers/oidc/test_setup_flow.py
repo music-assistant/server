@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,6 +15,7 @@ from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.enums import FlowStepType
 
+from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.models.setup_flow import (
     AbortFlow,
     SetupFlowContext,
@@ -105,6 +107,9 @@ def flow_mass(idp: IdentityProvider) -> MagicMock:
     mass.http_session = idp.session
     mass.webserver.external_url = EXTERNAL_URL
     mass.webserver.base_url = BASE_URL
+    mass.webserver.get_auth_callback_base = partial(
+        WebserverController.get_auth_callback_base, mass.webserver
+    )
     mass.config.get_provider_configs = AsyncMock(return_value=[])
     return mass
 
@@ -195,7 +200,7 @@ async def test_new_instance(start: StartFlow, idp: IdentityProvider) -> None:
     # pasted from the provider, whose issuer has a trailing slash
     step = await flow.submit(issuer=f" {idp.issuer}.well-known/openid-configuration")
     assert step.step_id == "client"
-    assert step.copy_text == f"{EXTERNAL_URL}/auth/callback\n{BASE_URL}/auth/callback"
+    assert step.copy_text == f"{BASE_URL}/auth/callback\n{EXTERNAL_URL}/auth/callback"
     step = await flow.submit(client_id=f" {CLIENT_ID} ", client_secret=CLIENT_SECRET)
 
     assert step.type is FlowStepType.FINISH
