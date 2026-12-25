@@ -87,6 +87,15 @@ def test_library_item_prioritized_over_streaming() -> None:
     assert result[0] is library
 
 
+def test_unranked_library_item_keeps_its_place() -> None:
+    """A library item that is not ranked stays behind, also with an exact name."""
+    other = _mapping("1", "Something else")
+    library = _mapping("2", "Hello", provider="library")
+    streaming = _mapping("3", "Hello", provider="spotify")
+    result = sort_search_result("hello", [other, library, streaming], rank_library=False)
+    assert list(result) == [streaming, other, library]
+
+
 def test_artist_query_gives_bonus_to_matching_artist() -> None:
     """An 'artist - title' query gives a ranking bonus to the matching artist."""
     by_other = _track("1", "Hello", artist="Lionel Richie")

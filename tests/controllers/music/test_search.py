@@ -892,6 +892,16 @@ async def test_search_limit_keeps_exact_provider_match() -> None:
     assert [artist.name for artist in result.artists] == ["The Killers"]
 
 
+@pytest.mark.parametrize("limit", [5, 1])
+@pytest.mark.parametrize(
+    "search_query",
+    [
+        # a typo in the title
+        "The Killers - Mr. Brightsde",
+        # a typo in the artist
+        "The Killerz - Mr. Brightside",
+    ],
+)
 @pytest.mark.parametrize(
     ("library_artist", "provider_artist", "expected"),
     [
@@ -904,7 +914,7 @@ async def test_search_limit_keeps_exact_provider_match() -> None:
     ],
 )
 async def test_search_closer_provider_match_goes_before_approximate_library_match(
-    library_artist: str, provider_artist: str, expected: list[str]
+    limit: int, search_query: str, library_artist: str, provider_artist: str, expected: list[str]
 ) -> None:
     """An approximate library match leads, unless only a provider has a (near) exact match."""
     prov = _make_search_provider("prov_a")
@@ -921,11 +931,9 @@ async def test_search_closer_provider_match_goes_before_approximate_library_matc
         )
     )
 
-    result = await controller.search(
-        "The Killers - Mr. Brightsde", media_types=[MediaType.TRACK], limit=5
-    )
+    result = await controller.search(search_query, media_types=[MediaType.TRACK], limit=limit)
 
-    assert [track.item_id for track in result.tracks] == expected
+    assert [track.item_id for track in result.tracks] == expected[:limit]
 
 
 async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> None:

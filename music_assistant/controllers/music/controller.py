@@ -3830,14 +3830,16 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "sound_effects",
         ):
             items_per_provider = [getattr(results, field) for results in results_per_provider]
+            library_leads = True
             if field in approximate_fields:
                 library_match, *provider_matches = (
                     any(self._is_near_exact_match(item, search_query) for item in items)
                     for items in items_per_provider
                 )
-                if any(provider_matches) and not library_match:
-                    # a provider has the closer match: the library items follow the providers
-                    items_per_provider.append(items_per_provider.pop(0))
+                library_leads = library_match or not any(provider_matches)
+            if not library_leads:
+                # a provider has the closer match: the library items follow the providers
+                items_per_provider.append(items_per_provider.pop(0))
             # return result from all providers while keeping index
             # so the result is sorted as each provider delivered
             items = [
@@ -3850,7 +3852,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # but we apply one extra round of sorting and that is to put exact name
             # matches and library items first; the limit comes after it, so that an
             # exact match is never cut off in favour of the first item of another source
-            setattr(result, field, sort_search_result(search_query, items)[:limit])
+            ranked_items = sort_search_result(search_query, items, rank_library=library_leads)
+            setattr(result, field, ranked_items[:limit])
         return result
 
     async def _import_album_tracks_if_enabled(self, album: Album) -> None:

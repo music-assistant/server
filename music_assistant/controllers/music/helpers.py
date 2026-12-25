@@ -208,8 +208,15 @@ async def genre_lookup_table(
 def sort_search_result[SortItemT: MediaItemType | ItemMapping](
     search_query: str,
     items: Sequence[SortItemT],
+    rank_library: bool = True,
 ) -> UniqueList[SortItemT]:
-    """Sort search results on priority/preference."""
+    """
+    Sort search results on priority/preference.
+
+    :param search_query: Search query.
+    :param items: The items to sort.
+    :param rank_library: Whether a library item can be put on top; if not, it keeps its place.
+    """
     scored_items: list[tuple[int, SortItemT]] = []
     # search results are already sorted by (streaming) providers on relevance
     # but we prefer exact name matches and library items so we simply put those
@@ -226,6 +233,8 @@ def sort_search_result[SortItemT: MediaItemType | ItemMapping](
         score = 0
         if create_safe_string(item.name) not in (safe_title_str, safe_title_alt):
             # literal name match is mandatory to get a score at all
+            continue
+        if item.provider == "library" and not rank_library:
             continue
         # bonus if artist provided and exact match; it outweighs the library bonus,
         # the asked artist's track goes before a library track of another artist

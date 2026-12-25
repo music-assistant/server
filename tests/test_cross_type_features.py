@@ -1225,7 +1225,7 @@ async def test_global_search_includes_plugin_providers_with_search() -> None:
 
     with patch(
         "music_assistant.controllers.music.controller.sort_search_result",
-        side_effect=lambda _query, items: items,
+        side_effect=lambda _query, items, **_kwargs: items,
     ):
         await controller.search("foo", media_types=[MediaType.TRACK], limit=5)
 
