@@ -1463,11 +1463,7 @@ class SyncGroupPlayer(PlayerProtocol):
         return selected if selected.player_id in self._attr_group_members else None
 
     def _can_group_with_in_group(self, player: Player) -> set[str]:
-        """
-        Return the ids of the players a member can group with in this group.
-
-        :param player: A member of the group, or a player that would lead it.
-        """
+        """Return the ids of the players a member, or the one that would lead, can group with."""
         if player is self.sync_leader:
             # a formed group hands new members to its leader, which takes only the ones in its
             # can_group_with, also while it plays a source of its own such as its TV input
