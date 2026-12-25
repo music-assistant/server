@@ -399,6 +399,11 @@ class AirPlayReceiverProvider(PluginProvider):
         self._stream_timings[stream] = timing
         return stream
 
+    @property
+    def gives_play_times(self) -> bool:
+        """Return True: an AirPlay client tells when its audio has to be heard."""
+        return True
+
     def get_audio_source_timing(self, streamdetails: StreamDetails) -> LiveTiming | None:
         """Return the play times of the receiver stream opened with these exact stream details."""
         daemon = self._daemons.get(streamdetails.item_id)
