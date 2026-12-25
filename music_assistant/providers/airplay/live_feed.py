@@ -43,7 +43,7 @@ _LOG_INTERVAL_S: Final[float] = 60.0
 # ffmpeg hands audio on in blocks of up to 93 ms, so the reserve is that much over the lead at times
 _BLOCK_S: Final[float] = 0.1
 # a lead that grows by this much is taken at once, as the resampler would need minutes for it
-_LEAD_STEP_S: Final[float] = 0.2
+_LEAD_STEP_S: Final[float] = 0.15
 # how often the reserve is steered, and the time it takes to get most of the way back to the lead
 _STEER_INTERVAL_S: Final[float] = 10.0
 _STEER_TIME_S: Final[float] = 60.0

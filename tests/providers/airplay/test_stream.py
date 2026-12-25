@@ -5967,15 +5967,22 @@ def test_content_cut_after_a_new_anchor_is_not_reconciled() -> None:
     assert stream._start_position == 30.0
 
 
-def test_a_new_position_base_counts_what_was_heard_since_the_start() -> None:
-    """The player reports the position of now, and later progress counts from the base."""
+def test_a_moved_position_counts_from_the_start_of_the_stream_itself() -> None:
+    """A member that joined later reports what it plays, and tells it to the receiver."""
     player = _make_player()
+    player.corrected_elapsed_time = 42.0
     stream = AirPlayStream(player)
+    # it joined 30 s into the source, and played 12 s since
+    stream._start_position = 30.0
+    stream._start_ack = (START_UNIX_MS, START_UNIX_MS + 5)
 
-    stream.rebase_position(30_000, played=12.5)
+    with patch.object(stream, "announce_position_at") as announce:
+        stream.move_position(100.5)
 
-    assert stream._start_position == 30.0
-    assert player.set_state_from_stream.call_args.kwargs["elapsed_time"] == 42.5
+    assert player.set_state_from_stream.call_args.kwargs["elapsed_time"] == 142.5
+    announce.assert_called_once_with(START_UNIX_MS + 5)
+    stream._update_elapsed(13.0)
+    assert player.set_state_from_stream.call_args.kwargs["elapsed_time"] == 143.5
 
 
 def test_content_cut_status_line_tolerates_malformed_line() -> None:

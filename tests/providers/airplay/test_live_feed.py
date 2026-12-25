@@ -703,7 +703,7 @@ async def test_anything_else_plays_as_it_arrives(media_type: MediaType, timed: b
 
     assert session._write_grace == AIRPLAY_MEMBER_WRITE_GRACE
     for member in members:
-        member.player.stream.rebase_position.assert_not_called()
+        member.player.stream.move_position.assert_not_called()
         assert member.starts[0] / 1000 - began == pytest.approx(
             first_audio_in + AIRPLAY_COLD_GROUP_START_LEAD_MS / 1000, abs=0.01
         )
@@ -920,10 +920,9 @@ async def test_the_delay_stays_the_same_when_the_clock_of_the_source_is_off(ppm:
         await asyncio.sleep(303)
 
     frames, times = member.heard()
+    off = line.delay_ms(frames, times)[:-_CHUNK] - AIRPLAY_LIVE_SOLO_LEAD_MS
     # the clock error alone makes 45 ms in this time
-    assert line.delay_ms(frames, times)[:-_CHUNK] == pytest.approx(
-        AIRPLAY_LIVE_SOLO_LEAD_MS, abs=11
-    )
+    assert np.abs(off).max() < 11
     assert np.diff(times).max() < 1.5 / _RATE
 
 
@@ -955,7 +954,7 @@ async def test_a_seek_of_the_source_is_heard_without_a_break() -> None:
     async with _playing(session, _then_quiet(line.play(6))):
         await asyncio.sleep(3)
         await session.resync_live(120_000)
-        sought_at, fed = session_now(session), session.seconds_streamed
+        fed = session.seconds_streamed
         await asyncio.sleep(6)
 
     for member in members:
@@ -965,11 +964,9 @@ async def test_a_seek_of_the_source_is_heard_without_a_break() -> None:
         assert np.diff(times).max() < 1.5 / _RATE
         assert line.delay_ms(frames, times) == pytest.approx(AIRPLAY_LIVE_LEAD_MS, abs=1)
         # the audio that is fed next is the first at the new position
-        member.player.stream.rebase_position.assert_called_once()
-        base_ms, played = member.player.stream.rebase_position.call_args.args
-        assert base_ms == pytest.approx(120_000 - fed * 1000, abs=1)
-        assert played == pytest.approx(sought_at - member.starts[0] / 1000, abs=0.001)
-        member.player.stream.announce_position_at.assert_called_once_with(member.starts[0])
+        member.player.stream.move_position.assert_called_once()
+        moved = member.player.stream.move_position.call_args.args[0]
+        assert moved == pytest.approx(120 - fed, abs=0.001)
     # which is what a member that joins later counts from
     assert session.media.elapsed_time == pytest.approx(120 - fed, abs=0.001)
 

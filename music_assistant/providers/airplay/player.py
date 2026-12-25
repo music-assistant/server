@@ -867,7 +867,7 @@ class AirPlayPlayer(PlayerProtocol):
 
     async def resync_live_source(self, get_position: Callable[[], float | None]) -> None:
         """
-        Drop the audio queued for a live source and re-anchor on a short lead.
+        Play on from what a live source delivers now, at its new position.
 
         A player that cannot re-anchor after dropping the queued audio is stopped:
         it would otherwise stay silent while it reports playing.

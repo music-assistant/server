@@ -431,25 +431,25 @@ class AirPlayStreamSession:
         if self._live_feed and not self._live_feed.timed:
             # a re-anchor would take longer than what is queued takes to play out, and what the
             # source delivers meanwhile would add to its delay
-            self._map_live_position(position_ms)
-        else:
-            self.mass.cancel_timer(self._shift_check_task_id)
-            # The source keeps feeding throughout, so a failed attempt is retried in
-            # place: ending the session would release the live source itself.
+            self._move_live_position(position_ms)
+            return
+        self.mass.cancel_timer(self._shift_check_task_id)
+        # The source keeps feeding throughout, so a failed attempt is retried in
+        # place: ending the session would release the live source itself.
+        try:
+            await self._resync_live_once(position_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - retried once below
+            self.prov.logger.warning("Re-syncing the live stream failed (%r); retrying", err)
             try:
                 await self._resync_live_once(position_ms)
             except asyncio.CancelledError:
                 raise
-            except Exception as err:  # noqa: BLE001 - retried once below
-                self.prov.logger.warning("Re-syncing the live stream failed (%r); retrying", err)
-                try:
-                    await self._resync_live_once(position_ms)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as retry_err:
-                    raise PlayerCommandFailed(
-                        f"re-syncing the live stream failed: {retry_err!r}"
-                    ) from retry_err
+            except Exception as retry_err:
+                raise PlayerCommandFailed(
+                    f"re-syncing the live stream failed: {retry_err!r}"
+                ) from retry_err
         # the receivers' own progress still runs from where it was (a seek made elsewhere)
         for player in self.sync_clients:
             if player.stream is not None:
@@ -1911,17 +1911,18 @@ class AirPlayStreamSession:
         if self._live_feed and not self._live_feed.timed:
             await self._wait_live_source_opened(self._live_feed)
 
-    def _map_live_position(self, position_ms: int) -> None:
+    def _move_live_position(self, position_ms: int) -> None:
         """Take a position of the live source as the one of the audio that is fed next."""
-        base_ms = position_ms - round(self.seconds_streamed * 1000)
-        played = cli_clock_time(self.mass.timeline_clock) - self.effective_start_time
+        elapsed_time = position_ms / 1000 - self.seconds_streamed
+        moved = elapsed_time - (self.media.elapsed_time or 0)
         for player in self.sync_clients:
             if player.stream is not None:
-                player.stream.rebase_position(base_ms, played)
+                player.stream.move_position(moved)
         # a member that joins later starts from here plus what was fed since the start
         self.media = replace(
-            self.media, elapsed_time=base_ms / 1000, elapsed_time_last_updated=time.time()
+            self.media, elapsed_time=elapsed_time, elapsed_time_last_updated=time.time()
         )
+        self.prov.logger.debug("The live source plays on from %.1f s", position_ms / 1000)
 
     async def _resync_live_once(self, position_ms: int) -> None:
         """Flush the members, restart their ffmpeg on the same source and re-START them."""
