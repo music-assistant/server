@@ -45,6 +45,7 @@ from music_assistant.constants import (
     CONF_PLAYER_PROTOCOLS,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
+    CROSSOVER_FREQUENCIES,
     DEFAULT_CROSSOVER_FREQUENCY,
     DEFAULT_HIGH_PASS_MAIN_SPEAKERS,
     DEFAULT_SUBWOOFER_LEVEL,
@@ -93,8 +94,7 @@ LAYOUT_CHANNELS: dict[ChannelLayout, tuple[SpeakerChannel, ...]] = {
 STEREO_PAIR = (SpeakerChannel.FRONT_LEFT, SpeakerChannel.FRONT_RIGHT)
 # The separator of the channels of a speaker in the value of its channel setting.
 CHANNEL_SEPARATOR = "||"
-# The crossover frequencies (Hz) and the subwoofer levels (dB) a player with a subwoofer offers.
-CROSSOVER_FREQUENCIES = range(40, 201, 10)
+# The subwoofer levels (dB) a player with a subwoofer offers.
 SUBWOOFER_LEVEL_RANGE = (-12, 0)
 # A stored value of one speaker of a multi-channel player, by the number of the speaker.
 SPEAKER_KEY = re.compile(r"^speaker_(?P<number>\d+)_(?P<field>.+)$")
