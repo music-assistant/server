@@ -1,0 +1,420 @@
+"""Tests for folders of a provider account shown as collections, such as playlist folders."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
+
+import pytest
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.enums import ImageType, MediaType, ProviderType
+from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.media_items import (
+    Audiobook,
+    MediaCollection,
+    MediaItemCollection,
+    MediaItemImage,
+    Playlist,
+    ProviderMapping,
+    UniqueList,
+)
+
+from music_assistant.constants import CONF_LOG_LEVEL, CONF_PROVIDERS, DB_TABLE_MEDIA_PROGRESS
+from music_assistant.helpers.collections import CollectionPath, get_collection_path_from_item_id
+from music_assistant.models.music_provider import MusicProvider
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from music_assistant.mass import MusicAssistant
+
+ACCOUNT_A = "test--a"
+ACCOUNT_B = "test--b"
+GET_CURRENT_USER = "music_assistant.controllers.music.media.base.get_current_user"
+USER = User(user_id="user", username="user", role=UserRole.USER)
+
+
+@pytest.fixture(name="mass")
+def mass_fixture(music_mass: MusicAssistant) -> MusicAssistant:
+    """Return a library-only instance with two accounts of the same service."""
+    for account in (ACCOUNT_A, ACCOUNT_B):
+        music_mass.config.set(f"{CONF_PROVIDERS}/{account}", {"domain": "test"})
+    return music_mass
+
+
+class _Provider(MusicProvider):
+    """A provider whose library is whatever the test hands it."""
+
+    playlists: list[Playlist]
+
+    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
+        for playlist in self.playlists:
+            yield playlist
+
+
+def _provider(mass: MusicAssistant, instance_id: str) -> _Provider:
+    manifest = MagicMock()
+    manifest.type = ProviderType.MUSIC
+    manifest.domain = "test"
+    config = MagicMock()
+    config.instance_id = instance_id
+    config.domain = "test"
+    config.get_value.side_effect = lambda key, default=None: (
+        "GLOBAL" if key == CONF_LOG_LEVEL else default
+    )
+    return _Provider(mass, manifest, config)
+
+
+def _folder(
+    path: str, sequence: float | None = None, account: str = ACCOUNT_A
+) -> MediaItemCollection:
+    """Return the folder with the given path, whose titles are separated by " > "."""
+    *parents, title = path.split(" > ")
+    return MediaItemCollection(
+        title=title, parents=parents, sequence=sequence, provider_instance=account
+    )
+
+
+def _item[ItemT: (Playlist, Audiobook)](
+    item_cls: type[ItemT],
+    name: str,
+    folders: list[MediaItemCollection] | None,
+    accounts: tuple[str, ...] = (ACCOUNT_A,),
+) -> ItemT:
+    item = item_cls(
+        item_id=name,
+        provider=accounts[0],
+        name=name,
+        provider_mappings={
+            ProviderMapping(
+                item_id=name,
+                provider_domain="test",
+                provider_instance=account,
+                in_library=True,
+                is_unique=True,
+            )
+            for account in accounts
+        },
+    )
+    item.metadata.collections = None if folders is None else UniqueList(folders)
+    item.metadata.images = UniqueList(
+        [MediaItemImage(type=ImageType.THUMB, path=name, provider="test", remotely_accessible=True)]
+    )
+    return item
+
+
+async def _add_playlists(mass: MusicAssistant, *playlists: Playlist) -> None:
+    for playlist in playlists:
+        await mass.music.playlists.add_item_to_library(playlist)
+
+
+async def _listing(mass: MusicAssistant, **kwargs: object) -> dict[str, list[str] | None]:
+    """Return the collapsed playlists: the playlists of a folder by its id, None for a playlist."""
+    items = await mass.music.playlists.library_items(collapse_collections=True, **kwargs)  # type: ignore[call-overload]
+    return {
+        item.item_id if isinstance(item, MediaCollection) else item.name: [
+            x.name for x in item.items
+        ]
+        if isinstance(item, MediaCollection)
+        else None
+        for item in items
+    }
+
+
+async def _stored(mass: MusicAssistant, name: str) -> list[MediaItemCollection]:
+    playlist = await mass.music.playlists.get_library_item_by_prov_id(name, "test")
+    assert playlist is not None
+    return list(playlist.metadata.collections or [])
+
+
+async def _add_nested(mass: MusicAssistant) -> None:
+    # added out of order, so the order cannot come from the insertion
+    await _add_playlists(
+        mass,
+        _item(Playlist, "Rock 2", [_folder("Rock", 2)]),
+        _item(Playlist, "Rock 1", [_folder("Rock", 1)]),
+        _item(Playlist, "Punk 1", [_folder("Rock > Punk", 1)]),
+        _item(Playlist, "Live 1", [_folder("Rock > Alternative > Live", 1)]),
+        _item(Playlist, "Alternative 1", [_folder("Rock > Alternative", 1)]),
+        _item(Playlist, "Loose", []),
+    )
+
+
+NESTED_ORDER = ["Live 1", "Alternative 1", "Punk 1", "Rock 1", "Rock 2"]
+
+
+async def test_listing_shows_the_top_level_folders(mass: MusicAssistant) -> None:
+    """A folder holds all playlists below it, in the order of its subfolders and sequence."""
+    await _add_nested(mass)
+
+    assert await _listing(mass) == {"Loose": None, f"playlist___{ACCOUNT_A}___Rock": NESTED_ORDER}
+
+
+async def test_folder_content(mass: MusicAssistant) -> None:
+    """A folder shows its subfolders, then its own playlists, and counts everything below it."""
+    await _add_nested(mass)
+    controller = mass.music.playlists
+    (listed,) = await controller.library_items(collapse_collections=True, search="rock")
+    assert isinstance(listed, MediaCollection)
+
+    rock = await controller.get_collection(listed.item_id)
+    alternative = rock.items[0]
+    assert isinstance(alternative, MediaCollection)
+
+    assert [x.name for x in rock.items] == ["Alternative", "Punk", "Rock 1", "Rock 2"]
+    assert rock.metadata == listed.metadata
+    assert rock.metadata.total_items == 5
+    assert [x.path for x in rock.metadata.images or []] == NESTED_ORDER[:3]
+    assert [x.name for x in alternative.items] == ["Live 1", "Alternative 1"]
+
+    opened = await controller.get_collection(alternative.item_id)
+    assert (opened.item_id, opened.name) == (alternative.item_id, "Alternative")
+    assert [x.name for x in opened.items] == ["Live", "Alternative 1"]
+    assert opened.metadata == alternative.metadata
+
+    page = await controller.get_collection(listed.item_id, limit=2, offset=1)
+    assert [x.name for x in page.items] == ["Punk", "Rock 1"]
+    found = await controller.get_collection(listed.item_id, search="punk")
+    assert [x.name for x in found.items] == ["Punk"]
+
+
+async def test_folder_favorites_narrow_the_subfolders(mass: MusicAssistant) -> None:
+    """A subfolder stays in the favorites of a folder when it holds one, with only those."""
+    await _add_nested(mass)
+    alternative = await mass.music.playlists.get_library_item_by_prov_id("Alternative 1", "test")
+    assert alternative is not None
+    await mass.music.favorites.set(
+        MediaType.PLAYLIST, int(alternative.item_id), True, [USER.user_id]
+    )
+
+    with patch(GET_CURRENT_USER, return_value=USER):
+        rock = await mass.music.playlists.get_collection(
+            f"playlist___{ACCOUNT_A}___Rock", favorite=True
+        )
+
+    (subfolder,) = rock.items
+    assert isinstance(subfolder, MediaCollection)
+    assert [x.name for x in subfolder.items] == ["Alternative 1"]
+
+
+async def test_folders_of_two_accounts_stay_apart(mass: MusicAssistant) -> None:
+    """Folders of the same name are not merged, and follow the provider filter."""
+    await _add_playlists(
+        mass,
+        _item(Playlist, "Mine", [_folder("Rock")]),
+        _item(Playlist, "Theirs", [_folder("Rock", account=ACCOUNT_B)], (ACCOUNT_B,)),
+        _item(
+            Playlist,
+            "Both",
+            [_folder("Rock"), _folder("Party", account=ACCOUNT_B)],
+            (ACCOUNT_A, ACCOUNT_B),
+        ),
+    )
+
+    assert await _listing(mass) == {
+        f"playlist___{ACCOUNT_B}___Party": ["Both"],
+        f"playlist___{ACCOUNT_A}___Rock": ["Both", "Mine"],
+        f"playlist___{ACCOUNT_B}___Rock": ["Theirs"],
+    }
+    assert await _listing(mass, provider=ACCOUNT_A) == {
+        f"playlist___{ACCOUNT_A}___Rock": ["Both", "Mine"]
+    }
+
+
+async def test_folder_of_a_hidden_account_is_not_shown(mass: MusicAssistant) -> None:
+    """A user who may not see an account does not learn its folder names."""
+    await _add_playlists(
+        mass,
+        _item(
+            Playlist,
+            "Both",
+            [_folder("Secret", account=ACCOUNT_B)],
+            (ACCOUNT_A, ACCOUNT_B),
+        ),
+    )
+    folder_id = f"playlist___{ACCOUNT_B}___Secret"
+    assert await _listing(mass) == {folder_id: ["Both"]}
+    assert await _stored(mass, "Both") == [_folder("Secret", account=ACCOUNT_B)]
+
+    with patch.object(mass.music.playlists, "_hidden_sources", return_value={ACCOUNT_B}):
+        assert await _listing(mass) == {"Both": None}
+        with pytest.raises(MediaNotFoundError):
+            await mass.music.playlists.get_collection(folder_id)
+        assert await _stored(mass, "Both") == []
+        # an update by this user does not lose what it can not see
+        (playlist,) = await mass.music.playlists.library_items()
+        await mass.music.playlists.update_item_in_library(
+            playlist.item_id, await mass.music.playlists.get_library_item(playlist.item_id), True
+        )
+
+    assert await _listing(mass) == {folder_id: ["Both"]}
+
+
+async def test_folder_needs_the_playlist_in_the_library_of_its_account(
+    mass: MusicAssistant,
+) -> None:
+    """A playlist the account dropped leaves its folder, and stays listed for the other one."""
+    await _add_playlists(mass, _item(Playlist, "Both", [_folder("Rock")], (ACCOUNT_A, ACCOUNT_B)))
+    (playlist,) = await mass.music.playlists.library_items()
+
+    for mapping in playlist.provider_mappings:
+        mapping.in_library = mapping.provider_instance != ACCOUNT_A
+    await mass.music.playlists.set_provider_mappings(playlist.item_id, playlist.provider_mappings)
+
+    assert await _listing(mass) == {"Both": None}
+
+
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        ([_folder("Pop", 3)], [_folder("Pop", 3)]),
+        ([_folder("Rock > Punk", 1)], [_folder("Rock > Punk", 1)]),
+        ([_folder("Rock", 2)], [_folder("Rock", 2)]),
+        ([], []),
+        # None: the provider does not know the folders
+        (None, [_folder("Rock", 1)]),
+    ],
+    ids=["moved", "nested", "reordered", "removed", "unknown"],
+)
+async def test_sync_updates_only_the_folders_of_its_account(
+    mass: MusicAssistant,
+    listed: list[MediaItemCollection] | None,
+    expected: list[MediaItemCollection],
+) -> None:
+    """A playlist whose folder is all that changed is updated, the other account's folder stays."""
+    theirs = _folder("Theirs", account=ACCOUNT_B)
+    await _add_playlists(
+        mass, _item(Playlist, "Both", [_folder("Rock", 1), theirs], (ACCOUNT_A, ACCOUNT_B))
+    )
+    provider = _provider(mass, ACCOUNT_A)
+    provider.playlists = [_item(Playlist, "Both", listed)]
+
+    await provider._sync_library_playlists()
+    assert sorted(await _stored(mass, "Both"), key=lambda x: x.title) == sorted(
+        [*expected, theirs], key=lambda x: x.title
+    )
+
+    with patch.object(mass.music.playlists, "update_item_in_library") as update:
+        await provider._sync_library_playlists()
+    update.assert_not_called()
+
+
+async def test_manual_refresh_keeps_the_folders(mass: MusicAssistant) -> None:
+    """The refreshed playlist comes without folders, which only the library listing knows."""
+    await _add_playlists(mass, _item(Playlist, "Mine", [_folder("Rock")]))
+    (playlist,) = await mass.music.playlists.library_items()
+
+    await mass.music.playlists.update_item_in_library(
+        playlist.item_id, _item(Playlist, "Mine", None), overwrite=True
+    )
+
+    assert await _stored(mass, "Mine") == [_folder("Rock")]
+
+
+async def test_merged_playlists_keep_the_folders_of_both_accounts(mass: MusicAssistant) -> None:
+    """Merging two library playlists puts the result in the folders of both."""
+    mine = await mass.music.playlists.add_item_to_library(
+        _item(Playlist, "Mine", [_folder("Rock")])
+    )
+    theirs = await mass.music.playlists.add_item_to_library(
+        _item(Playlist, "Theirs", [_folder("Party", account=ACCOUNT_B)], (ACCOUNT_B,))
+    )
+
+    await mass.music.playlists.merge_library_items(mine.item_id, theirs.item_id)
+
+    assert set(await _stored(mass, "Mine")) == {
+        _folder("Rock"),
+        _folder("Party", account=ACCOUNT_B),
+    }
+
+
+async def test_audiobook_folders_next_to_a_series(mass: MusicAssistant) -> None:
+    """A folder and a series of the same name stay apart, also with nested folders."""
+    for name, collections, duration, played in (
+        ("Book 1", [_folder("Saga > Part 1"), MediaItemCollection(title="Saga")], 10, True),
+        ("Book 2", [_folder("Saga"), MediaItemCollection(title="Saga")], 20, False),
+        ("Book 3", [_folder("Saga")], 40, False),
+    ):
+        book = _item(Audiobook, name, collections)
+        book.duration = duration
+        db_book = await mass.music.audiobooks.add_item_to_library(book)
+        if played:
+            await mass.music.database.insert(
+                DB_TABLE_MEDIA_PROGRESS,
+                {
+                    "item_id": db_book.item_id,
+                    "provider": "library",
+                    "media_type": "audiobook",
+                    "name": name,
+                    "fully_played": True,
+                    "seconds_played": duration,
+                    "timestamp": 1,
+                    "userid": USER.user_id,
+                },
+            )
+    controller = mass.music.audiobooks
+    with patch(GET_CURRENT_USER, return_value=USER):
+        listing = await controller.library_items(collapse_collections=True)
+        collections_by_id = {x.item_id: x for x in listing if isinstance(x, MediaCollection)}
+        opened = {
+            item_id: await controller.get_collection(item_id) for item_id in collections_by_id
+        }
+    assert {item_id: [x.name for x in c.items] for item_id, c in collections_by_id.items()} == {
+        "audiobook___Saga": ["Book 1", "Book 2"],
+        f"audiobook___{ACCOUNT_A}___Saga": ["Book 1", "Book 2", "Book 3"],
+    }
+    # combined from the subfolders and the own books, but the same as in the listing
+    assert {x: c.metadata for x, c in opened.items()} == {
+        x: c.metadata for x, c in collections_by_id.items()
+    }
+    folder = opened[f"audiobook___{ACCOUNT_A}___Saga"]
+    assert [x.name for x in folder.items] == ["Part 1", "Book 2", "Book 3"]
+    assert (folder.metadata.duration, folder.metadata.in_progress) == (70, True)
+
+
+async def test_item_in_several_subfolders_counts_once(mass: MusicAssistant) -> None:
+    """A folder counts an item once, however many of its subfolders hold it."""
+    for name, folders, duration in (
+        ("Book 1", [_folder("Saga > Guards"), _folder("Saga > Wizards"), _folder("Saga")], 10),
+        ("Book 2", [_folder("Saga > Wizards")], 20),
+    ):
+        book = _item(Audiobook, name, folders)
+        book.duration = duration
+        await mass.music.audiobooks.add_item_to_library(book)
+    controller = mass.music.audiobooks
+
+    (listed,) = await controller.library_items(collapse_collections=True)
+    assert isinstance(listed, MediaCollection)
+    opened = await controller.get_collection(listed.item_id)
+
+    assert [x.name for x in listed.items] == ["Book 1", "Book 2"]
+    assert [x.name for x in opened.items] == ["Guards", "Wizards", "Book 1"]
+    for metadata in (listed.metadata, opened.metadata):
+        assert (metadata.total_items, metadata.duration) == (2, 30)
+        assert [x.path for x in metadata.images or []] == ["Book 1", "Book 2"]
+
+
+@pytest.mark.parametrize(
+    ("folder", "path"),
+    [
+        (_folder("Rock/Pop > 90%___best"), CollectionPath(("Rock/Pop", "90%___best"), ACCOUNT_A)),
+        (
+            _folder('"Quoted","List" > Täglich'),
+            CollectionPath(('"Quoted","List"', "Täglich"), ACCOUNT_A),
+        ),
+        (MediaItemCollection(title="Part___One/Two"), CollectionPath(("Part___One/Two",))),
+    ],
+)
+async def test_special_characters_in_a_title(
+    mass: MusicAssistant, folder: MediaItemCollection, path: CollectionPath
+) -> None:
+    """The id of a collection leads back to it, whatever its titles hold."""
+    await _add_playlists(mass, _item(Playlist, "Mine", [folder]))
+    (item,) = await mass.music.playlists.library_items(collapse_collections=True)
+    while isinstance(item, MediaCollection) and item.name != folder.title:
+        opened = await mass.music.playlists.get_collection(item.item_id)
+        (item,) = opened.items
+
+    assert get_collection_path_from_item_id(item.item_id, {ACCOUNT_A}) == path
+    opened = await mass.music.playlists.get_collection(item.item_id)
+    assert [x.name for x in opened.items] == ["Mine"]

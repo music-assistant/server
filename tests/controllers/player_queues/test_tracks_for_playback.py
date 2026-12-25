@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Audiobook,
     MediaCollection,
+    Playlist,
     ProviderMapping,
     Radio,
     Track,
@@ -205,3 +207,47 @@ async def test_audiobook_collection_resolves_existing_items() -> None:
     assert result == [ResolvedItem(second)]
     assert result[0].item is second
     assert second.resume_position_ms == 12_000
+
+
+@pytest.mark.asyncio
+async def test_playlist_folder_plays_all_of_its_playlists() -> None:
+    """The playlists of a folder play in order, subfolders included, without the missing ones."""
+    resolver = _resolver()
+    resolver.mass = MagicMock()
+    playlists = {
+        name: Playlist(item_id=name, provider="library", name=name, provider_mappings=set())
+        for name in ("in_subfolder", "gone", "in_folder")
+    }
+    tracks = {name: _trk(name) for name in playlists}
+
+    async def _playlist_tracks(playlist: Playlist, *_: Any, **__: Any) -> list[Track]:
+        if playlist.name == "gone":
+            raise MediaNotFoundError(playlist.name)
+        return [tracks[playlist.name]]
+
+    subfolder = MediaCollection[Playlist](
+        item_id="playlist___account___Rock/Punk",
+        provider="library",
+        name="Punk",
+        provider_mappings=set(),
+        items=UniqueList([playlists["in_subfolder"], playlists["gone"]]),
+    )
+    folder = MediaCollection[Playlist | MediaCollection[Playlist]](
+        item_id="playlist___account___Rock",
+        provider="library",
+        name="Rock",
+        provider_mappings=set(),
+        items=UniqueList([subfolder, playlists["in_folder"]]),
+    )
+
+    with (
+        patch.object(resolver, "get_playlist_tracks", side_effect=_playlist_tracks),
+        patch.object(resolver, "_mark_container_played"),
+    ):
+        result = await resolver._resolve_media_items(folder, userid="user")
+
+    assert [x.item for x in result] == [tracks["in_subfolder"], tracks["in_folder"]]
+    assert [x.origin.container.name for x in result if x.origin and x.origin.container] == [
+        "in_subfolder",
+        "in_folder",
+    ]

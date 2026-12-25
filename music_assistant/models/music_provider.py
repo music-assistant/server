@@ -62,6 +62,7 @@ from music_assistant.controllers.tasks.context import (
     report_current_task_failure,
     update_current_task_progress_text,
 )
+from music_assistant.helpers.collections import collections_changed
 from music_assistant.helpers.images import replace_provider_images
 from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.helpers.util import collect_cooperatively
@@ -2290,6 +2291,12 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                             self._library_item_needs_update(library_item, prov_item)
                             # or the supported mediatypes changed
                             or prov_item.supported_mediatypes != library_item.supported_mediatypes
+                            # or the playlist moved to another folder
+                            or collections_changed(
+                                library_item.metadata.collections,
+                                library_item.provider_mappings,
+                                prov_item,
+                            )
                         ):
                             library_item = await self.mass.music.playlists.update_item_in_library(
                                 library_item.item_id, prov_item

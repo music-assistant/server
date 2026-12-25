@@ -60,6 +60,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import (
+    CONF_PROVIDERS,
     DB_TABLE_ALBUM_ARTISTS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_AUDIOBOOK_ARTISTS,
@@ -112,8 +113,11 @@ from music_assistant.controllers.music.sorting import (
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.collections import (
+    CollectionPath,
+    collections_changed,
     get_collection_item_id,
-    get_collection_name_from_item_id,
+    get_collection_path_from_item_id,
+    merge_collections,
 )
 from music_assistant.helpers.compare import compare_media_item
 from music_assistant.helpers.database import UNSET
@@ -344,11 +348,7 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
 
         :param audiobook: The audiobook as the provider currently reports it.
         """
-        # collections are shared by all providers of the book, so only a sole one owns them
-        if {x.provider_instance for x in self.provider_mappings} != {audiobook.provider}:
-            return False
-        prov_collections = audiobook.metadata.collections
-        return prov_collections is not None and prov_collections != self.collections
+        return collections_changed(self.collections, self.provider_mappings, audiobook)
 
 
 @dataclass(slots=True)
@@ -955,9 +955,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         limit: int | None = None,
         offset: int = 0,
         favorite: bool | None = None,
-    ) -> MediaCollection[ItemCls]:
+    ) -> MediaCollection[ItemCls | MediaCollection[ItemCls]]:
         """
         Get a collection and optionally search or page its items.
+
+        The subfolders of a folder come before its own items, each as a collection of all
+        items below it.
 
         :param item_id: The collection ID.
         :param search: Only include items whose name contains this text.
@@ -965,10 +968,11 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param offset: Number of items to skip.
         :param favorite: Only include the items the current user likes (True) or dislikes (False).
         """
-        name = get_collection_name_from_item_id(item_id)
-        query_params: dict[str, Any] = {"collection_name": name}
+        path = get_collection_path_from_item_id(item_id, self.mass.config.get(CONF_PROVIDERS, {}))
+        query_params: dict[str, Any] = {}
         query_parts: list[str] = []
-        if provider_filter := self._ensure_provider_filter(None):
+        provider_filter = self._ensure_provider_filter(None)
+        if provider_filter:
             query_parts.append(
                 self._provider_filter_clause(query_params, provider_filter, in_library_only=True)
             )
@@ -977,21 +981,36 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         for key, value in base_query_params.items():
             query_params.setdefault(key, value)
         sql_query = await self._adapt_query_for_collections(
-            sql_query, query_params, summary=False, collection_name=name
+            sql_query,
+            query_params,
+            summary=False,
+            collection=path,
+            provider_filter=provider_filter,
         )
         db_rows = await self.mass.music.database.get_rows_from_query(
-            sql_query, query_params, limit=1, offset=0
+            sql_query, query_params, limit=0
         )
-        if len(db_rows) != 1:
-            raise MediaNotFoundError(f"Collection {name} not found.")
+        if not db_rows:
+            raise MediaNotFoundError(f"Collection {path.titles[-1]} not found.")
 
         hidden_sources = self._hidden_sources()
-        items = UniqueList(
-            [
-                self.item_cls.from_dict(self._parse_db_row(json_loads(x), hidden_sources))
-                for x in json_loads(db_rows[0]["media_data"])
-            ]
-        )
+        items: UniqueList[ItemCls | MediaCollection[ItemCls]] = UniqueList()
+        metadata = MediaCollectionMetadata()
+        for db_row in db_rows:
+            if db_row["type"] == "total":
+                metadata = self._parse_collection_metadata(db_row, hidden_sources)
+                continue
+            row_items = self._parse_collection_items(db_row, hidden_sources, summary=False)
+            if favorite is not None:
+                row_items = UniqueList(x for x in row_items if x.favorite is favorite)
+            if db_row["name"] is None:
+                items.extend(row_items)
+            elif row_items:
+                items.append(
+                    self._parse_collection_row(
+                        db_row, row_items, hidden_sources, parents=path.titles
+                    )
+                )
         if search:
             normalized_search = create_safe_string(search, True, True)
             items = UniqueList(
@@ -999,20 +1018,15 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 for item in items
                 if normalized_search in create_safe_string(item.name, True, True)
             )
-        if favorite is not None:
-            items = UniqueList(item for item in items if item.favorite is favorite)
         if offset or limit:
             items = UniqueList(items[offset : offset + limit] if limit else items[offset:])
-        return cast(
-            "MediaCollection[ItemCls]",
-            MediaCollection(
-                item_id=get_collection_item_id(db_rows[0]["name"], item_media_type=self.media_type),
-                name=db_rows[0]["name"],
-                provider="library",
-                provider_mappings=set(),
-                items=items,
-                metadata=self._parse_collection_metadata(db_rows[0], hidden_sources),
-            ),
+        return MediaCollection[ItemCls | MediaCollection[ItemCls]](
+            item_id=item_id,
+            name=path.titles[-1],
+            provider="library",
+            provider_mappings=set(),
+            items=items,
+            metadata=metadata,
         )
 
     async def get_library_item(self, item_id: int | str) -> ItemCls:
@@ -2438,6 +2452,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 search=search,
                 random_seed=random_seed,
                 scope_query=scope_query,
+                provider_filter=provider_filter,
             )
 
         db_rows = await self.mass.music.database.get_rows_from_query(
@@ -2446,33 +2461,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         hidden_sources = self._hidden_sources()
         if collapse_collections:
             items: list[ItemCls | MediaCollection[ItemCls]] = []
-
-            def _parse_method(x: str) -> ItemCls:
-                if summary:
-                    return cast("ItemCls", self._parse_summary_row(json_loads(x), hidden_sources))
-                return cast(
-                    "ItemCls",
-                    self.item_cls.from_dict(self._parse_db_row(json_loads(x), hidden_sources)),
-                )
-
             for db_row in db_rows:
                 if db_row["type"] == "single":
-                    items.append(_parse_method(db_row["media_data"]))
-                elif db_row["type"] == "collection":
                     items.append(
-                        MediaCollection[ItemCls](
-                            item_id=get_collection_item_id(
-                                db_row["name"], item_media_type=self.media_type
-                            ),
-                            name=db_row["name"],
-                            provider="library",
-                            provider_mappings=set(),
-                            items=UniqueList(
-                                [_parse_method(x) for x in json_loads(db_row["media_data"])]
-                            ),
-                            metadata=self._parse_collection_metadata(db_row, hidden_sources),
-                        )
+                        self._parse_collapsed_item(db_row["media_data"], hidden_sources, summary)
                     )
+                elif db_row["type"] == "collection":
+                    row_items = self._parse_collection_items(db_row, hidden_sources, summary)
+                    items.append(self._parse_collection_row(db_row, row_items, hidden_sources))
             return items
         if summary:
             return [
@@ -3599,6 +3595,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 continue
             db_row_dict[key] = json_loads(raw_value)
 
+        if hidden_sources and (
+            collections := (db_row_dict.get("metadata") or {}).get("collections")
+        ):
+            db_row_dict["metadata"]["collections"] = [
+                x for x in collections if x.get("provider_instance") not in hidden_sources
+            ]
+
         # parse "fully_played" as bool if present in the row
         if "fully_played" in db_row_dict:
             db_row_dict["fully_played"] = parse_optional_bool(db_row_dict["fully_played"])
@@ -4069,6 +4072,20 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             return MediaItemMetadata()
         return MediaItemMetadata.from_dict(json_loads(raw_metadata))
 
+    async def _metadata_with_merged_collections(
+        self, db_id: int, metadata: MediaItemMetadata, update: ItemCls
+    ) -> MediaItemMetadata:
+        """
+        Return the metadata to store for a library item with its collections after an update.
+
+        :param db_id: The library (database) id of the item.
+        :param metadata: The metadata to store, apart from its collections.
+        :param update: The item to update from.
+        """
+        # as stored, since the library item leaves out what the current user may not see
+        stored = await self._get_stored_metadata(db_id)
+        return replace(metadata, collections=merge_collections(stored.collections, update))
+
     async def _remove_provider_images(
         self, db_id: int, provider_instance_id: str, paths: set[str] | None = None
     ) -> bool:
@@ -4231,6 +4248,87 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             for raw_mapping in json_loads(db_row["artists"])
         )
 
+    def _parse_collapsed_item(
+        self, media_data: str, hidden_sources: set[str], summary: bool
+    ) -> ItemCls:
+        """Parse the media data of one item in a collapsed listing."""
+        item_row = json_loads(media_data)
+        if summary:
+            return cast("ItemCls", self._parse_summary_row(item_row, hidden_sources))
+        return cast(
+            "ItemCls", self.item_cls.from_dict(self._parse_db_row(item_row, hidden_sources))
+        )
+
+    def _parse_collection_items(
+        self, db_row: Mapping[str, Any], hidden_sources: set[str], summary: bool
+    ) -> UniqueList[ItemCls]:
+        """Parse the items of a collection row."""
+        return UniqueList(
+            self._parse_collapsed_item(x, hidden_sources, summary)
+            for x in json_loads(db_row["media_data"])
+        )
+
+    def _parse_collection_row(
+        self,
+        db_row: Mapping[str, Any],
+        items: UniqueList[ItemCls],
+        hidden_sources: set[str],
+        parents: Sequence[str] = (),
+    ) -> MediaCollection[ItemCls]:
+        """Return the collection of a collection row, holding the given items."""
+        return MediaCollection[ItemCls](
+            item_id=get_collection_item_id(
+                db_row["name"], self.media_type, db_row["account"], parents
+            ),
+            name=db_row["name"],
+            provider="library",
+            provider_mappings=set(),
+            items=items,
+            metadata=self._parse_collection_metadata(db_row, hidden_sources),
+        )
+
+    def _collection_entry_clause(
+        self, query_params: dict[str, Any], provider_filter: list[str] | None
+    ) -> str:
+        """
+        Return the SQL clause for a collection entry that counts, in a query over its item.
+
+        A series always does. A folder does while its account is visible and still has the
+        item in its library.
+
+        :param query_params: Query params dict; the clause's bound params are added to it.
+        :param provider_filter: Only count the folders of these provider instances.
+        """
+        account = "json_extract(iter_coll.value, '$.provider_instance')"
+        accounts = provider_filter or sorted(self._hidden_sources())
+        account_filter = ""
+        if accounts:
+            for idx, provider_instance in enumerate(accounts):
+                query_params[f"collection_account_{idx}"] = provider_instance
+            params = ", ".join(f":collection_account_{idx}" for idx in range(len(accounts)))
+            account_filter = f" AND {account} {'IN' if provider_filter else 'NOT IN'} ({params})"
+        return f"""({account} IS NULL OR EXISTS(
+            SELECT 1 FROM provider_mappings
+            WHERE provider_mappings.item_id = source_items.item_id
+                AND provider_mappings.media_type = '{self.media_type.value}'
+                AND provider_mappings.provider_instance = {account}
+                AND provider_mappings.in_library = 1{account_filter}))"""
+
+    def _collection_level_clause(
+        self, query_params: dict[str, Any], collection: CollectionPath | None
+    ) -> str:
+        """Return the SQL clause for the entries in the collection or below, all without one."""
+        if collection is None:
+            return "1"
+        query_params["collection_provider"] = collection.provider_instance
+        conditions = ["collection_account IS :collection_provider"]
+        for idx, title in enumerate(collection.titles):
+            query_params[f"collection_title_{idx}"] = title
+            conditions.append(
+                f"json_extract(collection_path, '$[{idx}]') = :collection_title_{idx}"
+            )
+        return " AND ".join(conditions)
+
     def _parse_collection_metadata(
         self, db_row: Mapping[str, Any], hidden_sources: set[str]
     ) -> MediaCollectionMetadata:
@@ -4258,17 +4356,21 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         summary: bool,
         sort_field: SortField | None = None,
         sort_direction: SortDirection | None = None,
-        collection_name: str | None = None,
+        collection: CollectionPath | None = None,
         search: str | None = None,
         random_seed: int | None = None,
         scope_query: str | None = None,
+        provider_filter: list[str] | None = None,
     ) -> str:
         """
         Wrap a listing query so the items of a collection come back as one collection row.
 
+        :param collection: Only return the content of this collection: a row for each of its
+            subfolders, one without a name for its own items, and a total over all of them.
         :param scope_query: The query of all items in scope, which the metadata of a
             collection is computed over. None when sql_query applies no view filters
             (favorite, genre, played).
+        :param provider_filter: Only return the folders of these provider instances.
         """
         if (json_object := self._collection_json_objects.get(summary)) is None:
             # get column names of base query
@@ -4307,8 +4409,24 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # single is targeting a single media item, collection the aggregated ones
         single_extra_order_keys = ""
         collection_extra_order_keys = ""
-        # the order of the items within a collection, which the covers follow as well
+        entry_clause = self._collection_entry_clause(query_params, provider_filter)
+        # the titles down to the folder of an item, of which a listing shows one level
+        path_column = """CASE WHEN json_extract(iter_coll.value, '$.provider_instance') IS NULL
+            THEN json_array(json_extract(iter_coll.value, '$.title'))
+            ELSE json_insert(
+                COALESCE(json_extract(iter_coll.value, '$.parents'), '[]'),
+                '$[#]',
+                json_extract(iter_coll.value, '$.title')
+            ) END"""
+        level = len(collection.titles) if collection else 0
+        title_column = (
+            f"CASE WHEN NOT is_total THEN json_extract(collection_path, '$[{level}]') END"
+        )
+        # the order of the items within a collection, which the covers follow as well: by
+        # folder, where the subfolders of a folder come before its own items, then by sequence
+        # (the separators of the path sort before any character of a title)
         sequence_order = """
+                replace(replace(collection_path, '","', char(1)), '"]', char(2)) COLLATE NOCASE,
                 -- null case
                 CASE WHEN collection_sequence IS NULL THEN 1 ELSE 0 END,
                 -- numeric before text
@@ -4347,6 +4465,22 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             collection_extra_order_keys = "MIN(CASE WHEN in_view THEN year END) as year,"
             supported_sort_fields.add(SortField.YEAR)
 
+        # the items of the listing that are in no collection
+        singles = f"""
+            UNION ALL
+
+            SELECT 'single', NULL, item_id as random_item_id, name, search_name, search_sort_name,
+                timestamp_added, timestamp_modified, last_played, play_count,
+                {single_extra_order_keys}
+                NULL as collection_metadata,
+                {json_object} FROM joined_table as source_items
+                WHERE {collections_column} IS NULL
+                    OR {collections_column} = '[]'
+                    OR NOT EXISTS(
+                        SELECT 1 FROM json_each({collections_column}) as iter_coll
+                        WHERE {entry_clause}
+                    )"""
+
         sql_query = f"""
         SELECT * FROM (
 
@@ -4369,7 +4503,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                             SELECT 1 FROM json_each({images_column}) as iter_img
                             WHERE json_extract(iter_img.value, '$.type') = 'thumb'
                         ) as has_thumb,
-                        json_extract(iter_coll.value, '$.title') as collection_title,
+                        json_extract(iter_coll.value, '$.provider_instance') as collection_account,
+                        {path_column} as collection_path,
                         json_extract(iter_coll.value, '$.sequence') as collection_sequence,
                         json_extract(iter_coll.value, '$.search_title') as collection_search_title,
                         json_extract(iter_coll.value, '$.search_sort_title') as collection_search_sort_title,
@@ -4390,14 +4525,37 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                         CASE WHEN {in_view} THEN {json_object} END as media_data
                     FROM (
                         SELECT * FROM {extract_source}
-                    ), json_each({collections_column}) as iter_coll
+                    ) as source_items, json_each({collections_column}) as iter_coll
+                    WHERE {entry_clause}
+                ),
+                collection_level as (
+                    SELECT
+                        *,
+                        {title_column} as collection_title,
+                        -- the search titles are those of the folder an item is in
+                        json_array_length(collection_path) = {level + 1} as own_search_title,
+                        -- several subfolders of a collection may hold the same item
+                        ROW_NUMBER() OVER (
+                            PARTITION BY is_total, collection_account, {title_column}, item_id
+                            ORDER BY {sequence_order}
+                        ) as item_rank
+                    FROM collection_extract,
+                        (SELECT 0 as is_total {"UNION ALL SELECT 1" if collection else ""})
+                    WHERE {self._collection_level_clause(query_params, collection)}
                 )
             SELECT
-                'collection' as type,
+                CASE WHEN is_total THEN 'total' ELSE 'collection' END as type,
+                collection_account as account,
                 MIN(CASE WHEN in_view THEN item_id END) as random_item_id,
                 collection_title as name,
-                COALESCE(MAX(collection_search_title), replace(lower(collection_title),' ','')) AS search_name,
-                COALESCE(MAX(collection_search_sort_title), replace(lower(collection_title),' ','')) AS search_sort_name,
+                COALESCE(
+                    MAX(CASE WHEN own_search_title THEN collection_search_title END),
+                    replace(lower(collection_title),' ','')
+                ) AS search_name,
+                COALESCE(
+                    MAX(CASE WHEN own_search_title THEN collection_search_sort_title END),
+                    replace(lower(collection_title),' ','')
+                ) AS search_sort_name,
                 MAX(CASE WHEN in_view THEN timestamp_added END) as timestamp_added,
                 MAX(CASE WHEN in_view THEN timestamp_modified END) as timestamp_modified,
                 MAX(CASE WHEN in_view THEN last_played END) as last_played,
@@ -4411,35 +4569,28 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                     'covers', json_group_array(json(images))
                         FILTER (WHERE has_thumb AND cover_rank <= {COLLECTION_COVER_COUNT})
                 ) as collection_metadata,
-                json_group_array(media_data) FILTER (WHERE in_view) as media_data
+                json_group_array(media_data) FILTER (WHERE in_view AND NOT is_total) as media_data
             FROM (
                 SELECT *,
                     ROW_NUMBER() OVER (
-                        PARTITION BY collection_title, has_thumb ORDER BY {sequence_order}
+                        PARTITION BY is_total, collection_account, collection_title, has_thumb
+                        ORDER BY {sequence_order}
                     ) as cover_rank
-                FROM collection_extract
+                FROM collection_level
+                WHERE item_rank = 1
                 -- NOTE: The following ORDER_BY to control the aggregation order of json_group_array is undocumented sqlite behavior
                 -- Confirmed working with sqlite 3.40.1 & 3.53
                 -- Once our image moves to sqlite 3.44 we can and should make use of ORDER_BY in the aggregate itself
-                ORDER BY collection_title, {sequence_order}
+                ORDER BY is_total, collection_account, collection_title, {sequence_order}
             )
-            GROUP BY collection_title
+            GROUP BY is_total, collection_account, collection_title
             HAVING MAX(in_view)
-
-            UNION ALL
-
-            SELECT 'single', item_id as random_item_id, name, search_name, search_sort_name,
-                timestamp_added, timestamp_modified, last_played, play_count,
-                {single_extra_order_keys}
-                NULL as collection_metadata,
-                {json_object} FROM joined_table
-                WHERE {collections_column} IS NULL
-                    OR {collections_column} = '[]'
+            {"" if collection else singles}
         )
         """
 
-        if collection_name:
-            sql_query += " WHERE type = 'collection' AND name = :collection_name"
+        if collection:
+            sql_query += " ORDER BY name IS NULL, name COLLATE NOCASE"
             return sql_query
 
         if search:
@@ -4453,7 +4604,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 sort_field, sort_direction = SortField.NAME, None
             # the derived query has no table to qualify the columns with
             if random_seed is not None and sort_field in RANDOM_SORT_FIELDS:
-                # Collapsed rows use their smallest member id; type/name resolve shared-id ties.
+                # Collapsed rows use their smallest member id; the rest resolves shared-id ties.
                 order = self._seeded_random_sort_sql(
                     sort_field,
                     random_seed,
@@ -4461,7 +4612,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                     item_id_sql="random_item_id",
                     play_count_sql="play_count",
                 )
-                sql_query += f" ORDER BY {order}, type, name"
+                sql_query += f" ORDER BY {order}, type, name, account"
             else:
                 sql_query += f" ORDER BY {self._render_sort_sql(sort_field, sort_direction, None)}"
 

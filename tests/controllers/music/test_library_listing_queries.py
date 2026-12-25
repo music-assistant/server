@@ -1045,13 +1045,13 @@ async def test_collection_order_follows_the_sequence(mass: MusicAssistant, sourc
     with patch(f"{MediaControllerBase.__module__}.COLLECTION_COVER_COUNT", 7):
         (collection,) = await controller.library_items(collapse_collections=True)
         assert isinstance(collection, MediaCollection)
+        names = [item.name for item in collection.items]
         if source == "collection":
-            collection = await controller.get_collection(collection.item_id)
+            opened = await controller.get_collection(collection.item_id)
+            names = [item.name for item in opened.items]
 
     if source == "covers":
         names = [image.path.removesuffix(".jpg") for image in collection.metadata.images or []]
-    else:
-        names = [item.name for item in collection.items]
     assert names == MIXED_SEQUENCE_ORDER
 
 

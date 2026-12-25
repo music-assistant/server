@@ -69,6 +69,7 @@ from music_assistant.controllers.streams.stream_sources import (
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import ImpersonatedUser
 from music_assistant.helpers.collections import (
+    flatten_collection,
     get_collection_item_id,
     get_collection_item_media_type_from_item_id,
 )
@@ -643,7 +644,12 @@ class MediaResolver:
         for collection in library_item.metadata.collections or []:
             try:
                 media_collection = await self.mass.music.audiobooks.get_collection(
-                    get_collection_item_id(collection.title, MediaType.AUDIOBOOK)
+                    get_collection_item_id(
+                        collection.title,
+                        MediaType.AUDIOBOOK,
+                        collection.provider_instance,
+                        collection.parents,
+                    )
                 )
             except MediaNotFoundError:
                 continue
@@ -679,14 +685,17 @@ class MediaResolver:
             audiobooks = UniqueList(all_audiobooks)
 
         # treat books part of a collection separately by keeping the collections order
-        collections: list[MediaCollection[Audiobook]] = []
+        collections: list[MediaCollection[Audiobook | MediaCollection[Audiobook]]] = []
         collection_item_ids: list[str] = []
 
         books_with_collection: dict[str, set[str]] = {}  # book_item_id: {collection_ids}
         for book in audiobooks:
             for media_item_collection in book.metadata.collections or []:
                 collection_item_id = get_collection_item_id(
-                    media_item_collection.title, MediaType.AUDIOBOOK
+                    media_item_collection.title,
+                    MediaType.AUDIOBOOK,
+                    media_item_collection.provider_instance,
+                    media_item_collection.parents,
                 )
                 if collection_item_id not in collection_item_ids:
                     collection_item_ids.append(collection_item_id)
@@ -719,7 +728,7 @@ class MediaResolver:
         # if a book happens to be part of multiple collections, only enqueue once
         books_with_collection_sorted: list[Audiobook] = []
         for collection in collections:
-            for book in collection.items:
+            for book in flatten_collection(collection.items):
                 if (
                     book.item_id in books_with_collection
                     and book not in books_with_collection_sorted
@@ -749,7 +758,7 @@ class MediaResolver:
 
     async def _next_unplayed_book(
         self,
-        collection: MediaCollection[Audiobook],
+        collection: MediaCollection[Audiobook | MediaCollection[Audiobook]],
         current: Audiobook,
         userid: str | None,
     ) -> Audiobook | None:
@@ -1053,13 +1062,16 @@ class MediaResolver:
             collection_item_media_type = get_collection_item_media_type_from_item_id(
                 media_item.item_id
             )
-            if collection_item_media_type != MediaType.AUDIOBOOK:
-                self.logger.error("Collections are only available for audiobooks.")
-                return []
             if TYPE_CHECKING:
                 assert isinstance(media_item, MediaCollection)
+            collection_items = flatten_collection(media_item.items)
+            if collection_item_media_type == MediaType.PLAYLIST:
+                return await self._get_playlist_folder_items(collection_items, userid, queue_id)
+            if collection_item_media_type != MediaType.AUDIOBOOK:
+                self.logger.error("Collections are only available for audiobooks and playlists.")
+                return []
             book: Audiobook | None = None
-            for item in media_item.items:
+            for item in collection_items:
                 if TYPE_CHECKING:
                     assert isinstance(item, Audiobook)
                 # enqueue the first not fully finished audiobook
@@ -1072,8 +1084,8 @@ class MediaResolver:
                     book = item
                     break
             if book is None:
-                if len(media_item.items) > 0:
-                    return [ResolvedItem(media_item.items[0])]
+                if collection_items:
+                    return [ResolvedItem(collection_items[0])]
                 return []
             return [ResolvedItem(book)]
 
@@ -1104,6 +1116,21 @@ class MediaResolver:
             return self._played_from(media_item, radio_tracks, pin=False)
         # all other: a single track, or a live/dynamic radio item played as itself
         return [ResolvedItem(cast("MediaItemType", media_item))]
+
+    async def _get_playlist_folder_items(
+        self, playlists: list[Playlist], userid: str | None, queue_id: str | None
+    ) -> list[ResolvedItem]:
+        """Return the items of all playlists of a folder, each played from its playlist."""
+        items: list[ResolvedItem] = []
+        for playlist in playlists:
+            try:
+                items.extend(
+                    await self._resolve_media_items(playlist, userid=userid, queue_id=queue_id)
+                )
+            except MediaNotFoundError:
+                # one empty or removed playlist does not stop the others
+                continue
+        return items
 
     async def _get_folder_items(
         self,

@@ -1778,6 +1778,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             self._check_may_manage(cur_item)
         self._verify_update_allowed(cur_item, update)
         metadata = update.metadata if overwrite else cur_item.metadata.update(update.metadata)
+        metadata = await self._metadata_with_merged_collections(db_id, metadata, update)
         cur_item.external_ids.update(update.external_ids)
         name = update.name if overwrite else cur_item.name
         sort_name = update.sort_name if overwrite else cur_item.sort_name or update.sort_name
