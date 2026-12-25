@@ -157,7 +157,7 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
     }
     # the refused start leaves no sign-in behind
     assert list(auth_manager.pending_logins._pending) == [pending.state]
-    result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+    result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
     assert result == AuthResult(success=False, error="Home Assistant URL not configured")
 
 
@@ -303,10 +303,49 @@ async def test_ha_login_callback_reports_home_assistant_errors(
             provider, "_fetch_ha_user_id_via_websocket", AsyncMock(return_value=ha_user_id)
         ),
     ):
-        result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+        result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
 
     assert result == AuthResult(success=False, error=error)
     assert await auth_manager.list_users() == []
+
+
+@pytest.mark.parametrize(
+    ("return_url", "expected_redirect_uri", "expected_client_id"),
+    [
+        (
+            "http://192.168.1.10:8095/#/home",
+            "http://192.168.1.10:8095/auth/callback",
+            "http://192.168.1.10:8095",
+        ),
+        (
+            "https://example.com/ma/#/home",
+            "https://example.com/ma/auth/callback",
+            "https://example.com",
+        ),
+    ],
+    ids=["base_url", "external_url"],
+)
+@pytest.mark.usefixtures("provider")
+async def test_ha_login_client_id_follows_the_callback_origin(
+    auth_manager: AuthenticationManager,
+    return_url: str,
+    expected_redirect_uri: str,
+    expected_client_id: str,
+) -> None:
+    """
+    The client_id sent to Home Assistant has the scheme and host of the redirect URI.
+
+    :param return_url: The URL the sign-in returns to.
+    :param expected_redirect_uri: The expected callback URL.
+    :param expected_client_id: The expected client_id.
+    """
+    with _webserver_urls("http://192.168.1.10:8095", "https://example.com/ma"):
+        started = await auth_manager.get_authorization_url("homeassistant", return_url)
+    assert started is not None
+    query = parse_qs(urlparse(started[0]).query)
+
+    assert query["redirect_uri"] == [expected_redirect_uri]
+    assert query["client_id"] == [expected_client_id]
 
 
 async def test_ha_login_callback_exchanges_the_code_for_the_client_id_it_was_issued_to(
@@ -321,17 +360,13 @@ async def test_ha_login_callback_exchanges_the_code_for_the_client_id_it_was_iss
     assert started[0].startswith(f"{HA_URL}/auth/authorize?")
     query = parse_qs(urlparse(started[0]).query)
     assert query["client_id"] == ["https://example.com"]
-    assert query["redirect_uri"] == [
-        "https://example.com/ma/auth/callback?provider_id=homeassistant"
-    ]
+    assert query["redirect_uri"] == ["https://example.com/ma/auth/callback"]
     assert query["code_challenge_method"] == ["S256"]
     assert started[1].provider_id == provider.instance_id
 
     get_token = AsyncMock(return_value={})
     with patch.object(hass_auth, "get_token", get_token):
-        result = await auth_manager.handle_oauth_callback(
-            "homeassistant", "ha_code", query["state"][0]
-        )
+        result = await auth_manager.handle_oauth_callback("ha_code", query["state"][0])
 
     get_token.assert_awaited_once_with(
         HA_URL, "ha_code", client_id="https://example.com", code_verifier=ANY
@@ -355,7 +390,7 @@ async def test_ha_login_callback_refuses_an_expired_state(
         _monotonic_after(PENDING_LOGIN_TTL),
         patch.object(hass_auth, "get_token", get_token),
     ):
-        result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", state)
+        result = await auth_manager.handle_oauth_callback("ha_code", state)
 
     assert result == AuthResult(success=False, error="Invalid or expired state parameter")
     get_token.assert_not_awaited()
@@ -377,7 +412,7 @@ async def test_ha_login_callback_refuses_a_sign_in_that_returns_to_the_app(
 
     get_token = AsyncMock(return_value={"access_token": "ha_token"})
     with patch.object(hass_auth, "get_token", get_token):
-        result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+        result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
 
     assert result == AuthResult(success=False, error="Invalid or expired state parameter")
     get_token.assert_not_awaited()
@@ -391,9 +426,7 @@ async def test_ha_login_callback_refuses_a_malformed_code(
 
     get_token = AsyncMock(return_value={"access_token": "ha_token"})
     with patch.object(hass_auth, "get_token", get_token):
-        result = await auth_manager.handle_oauth_callback(
-            "homeassistant", "ha_code&client_id=x", pending.state
-        )
+        result = await auth_manager.handle_oauth_callback("ha_code&client_id=x", pending.state)
 
     assert result == AuthResult(success=False, error="Invalid authorization code")
     get_token.assert_not_awaited()
@@ -426,7 +459,7 @@ async def test_pending_ha_logins_are_capped(
 
     get_token = AsyncMock(return_value={})
     with patch.object(hass_auth, "get_token", get_token):
-        result = await auth_manager.handle_oauth_callback("homeassistant", "ha_code", states[0])
+        result = await auth_manager.handle_oauth_callback("ha_code", states[0])
     assert result == AuthResult(success=False, error="No access token received from HA")
     get_token.assert_awaited_once()
 
@@ -579,7 +612,7 @@ async def test_ha_login_returning_to_the_external_url_opens_a_public_home_assist
     :param expected_ha_url: The Home Assistant URL the browser is sent to.
     """
     _set_hass_provider(auth_manager.mass, network_urls=network_urls)
-    redirect_uri = f"{callback_base}/auth/callback?provider_id=homeassistant"
+    redirect_uri = f"{callback_base}/auth/callback"
     pending = auth_manager.pending_logins.start(
         provider.instance_id, AuthTransport.DIRECT, redirect_uri, idp_code_verifier="ha_verifier"
     )
@@ -830,7 +863,7 @@ async def _ha_login_callback(
             provider, "_fetch_ha_user_id_via_websocket", AsyncMock(return_value=ha_user_id)
         ),
     ):
-        return await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+        return await auth_manager.handle_oauth_callback("ha_code", pending.state)
 
 
 async def _add_on_ha_login_callback(
@@ -858,7 +891,7 @@ async def _add_on_ha_login_callback(
         patch.object(hass_auth, "get_token", get_token),
         patch.object(provider, "_fetch_ha_user_id_via_websocket", fetch_ha_user_id),
     ):
-        return await auth_manager.handle_oauth_callback("homeassistant", "ha_code", pending.state)
+        return await auth_manager.handle_oauth_callback("ha_code", pending.state)
 
 
 def _ha_unreachable() -> ClientConnectorError:
@@ -889,7 +922,7 @@ def _start_pending(
     return auth_manager.pending_logins.start(
         provider.instance_id,
         AuthTransport.DIRECT,
-        "http://ma.local:8095/auth/callback?provider_id=homeassistant",
+        "http://ma.local:8095/auth/callback",
         idp_code_verifier="login_verifier",
     )
 

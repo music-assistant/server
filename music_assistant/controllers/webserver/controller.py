@@ -303,7 +303,7 @@ class WebserverController(CoreController):
         redirect_target: RedirectTarget = "server",
         return_url: str | None = None,
         request_host: str | None = None,
-    ) -> str:
+    ) -> str | None:
         """
         Return the URL (without the callback path) a redirect sign-in returns the browser to.
 
@@ -312,7 +312,10 @@ class WebserverController(CoreController):
             only honoured over Remote Access.
         :param return_url: The URL the client returns to after signing in, if any.
         :param request_host: The host (and any port) the client used to reach the server.
+        :return: The callback base, or None over Ingress, which offers no redirect sign-in.
         """
+        if transport is AuthTransport.INGRESS:
+            return None
         if transport is AuthTransport.REMOTE and redirect_target == "app":
             return APP_MA_HOST
         external_url = self.external_url
@@ -1483,7 +1486,14 @@ class WebserverController(CoreController):
                 if not is_valid:
                     return web.Response(status=400, text="Invalid return_url")
 
-            started = await self.auth.get_authorization_url(provider_id, return_url)
+            transport = (
+                AuthTransport.INGRESS
+                if is_request_from_ingress_proxy(request)
+                else AuthTransport.DIRECT
+            )
+            started = await self.auth.get_authorization_url(
+                provider_id, return_url, transport=transport
+            )
             if not started:
                 return web.Response(
                     status=400, text="Provider does not support OAuth or is not configured"
@@ -1503,7 +1513,6 @@ class WebserverController(CoreController):
         try:
             code = request.query.get("code")
             state = request.query.get("state")
-            provider_id = request.query.get("provider_id")
 
             if error := request.query.get("error"):
                 if state:
@@ -1520,10 +1529,10 @@ class WebserverController(CoreController):
                 """
                 return web.Response(text=error_html, content_type="text/html", status=400)
 
-            if not code or not state or not provider_id:
-                return web.Response(status=400, text="code, state, and provider_id required")
+            if not code or not state:
+                return web.Response(status=400, text="code and state required")
 
-            auth_result = await self.auth.handle_oauth_callback(provider_id, code, state)
+            auth_result = await self.auth.handle_oauth_callback(code, state)
 
             if not auth_result.success or not auth_result.user:
                 # Return error page
@@ -1539,7 +1548,7 @@ class WebserverController(CoreController):
                 return web.Response(text=error_html, content_type="text/html", status=400)
 
             # Create token
-            device_name = f"OAuth ({provider_id})"
+            device_name = f"OAuth ({auth_result.provider_id})"
             token = await self.auth.create_token(auth_result.user, device_name)
 
             # Determine redirect URL (use return_url from OAuth flow or default to root)

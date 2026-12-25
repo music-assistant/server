@@ -1559,8 +1559,8 @@ class _BridgeTransport:
         stream = self._airplay_stream
         if stream is None or not self._stream_is_warm_eligible():
             return False
-        if stream.pcm_format != self._bridge.pcm_format:
-            # the binary plays the format it was spawned with
+        if stream.pcm_format != self._bridge.pcm_format or not stream.plays_chosen_codec:
+            # the binary plays the format and codec it was spawned with
             return False
         if self._use_shared_ptp is None:
             # A legacy RAOP process carries no timing decision, so it cannot be
