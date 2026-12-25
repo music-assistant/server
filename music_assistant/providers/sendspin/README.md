@@ -207,6 +207,7 @@ Sendspin players support:
 - **Volume control** - Set volume level (0-100) and mute
 - **Synchronized playback** - Sample-accurate sync across grouped players
 - **Per-player DSP** - Individual equalizer settings per device
+- **5.1 and 7.1** - A client that lists such formats plays 5.1 and 7.1 sources in its layout, see [Players with a 5.1 or 7.1 layout](#players-with-a-51-or-71-layout)
 - **Player grouping** - Create multi-room audio groups. A group plays at the sample rate of what it plays, kept within the lowest and highest rate its members play; a member at another rate gets the group audio converted to its own rate. A continuous stream keeps the rate of its first track; played track by track, a later track switches the rate only up, to a higher one
 - **Metadata display** - Track info, artwork, progress
 - **Playback control** - Play, pause, stop, next, previous
@@ -368,6 +369,8 @@ The Sendspin Cast receiver app on sendspin-js 6 connects encrypted under its own
 
 The bridge managers (`SendspinBridgeManagerBase` in `bridge_manager.py`, subclassed by the AirPlay, squeezelite and Chromecast bridges) keep a bridge for the protocol that carries the Sendspin output of its player, for as long as that protocol is attached and the output is switched on. The interface they offer the bridged providers takes the protocol id of the bridged protocol.
 
+A player whose device is a Sendspin client itself, such as an ESP32 with AirPlay and Sendspin, gets no bridge: that client is its Sendspin output. It keeps that place while it is away, until the user switches it off or it is removed; while it is connected as a browser or app, it is a player of its own and the bridge runs. A bridge that runs when the client joins the player stops; the stored record of the bridge output stays next to the record of the client, with its settings, for when the bridge is set up again.
+
 A player has one Sendspin output, however many of its protocols can be bridged: one stored record with one switch and one set of settings. The record names its carrier, the protocol whose bridge registers the output, and keeps its client id for good. A bridge registers under the id of the record of its player; only a player without one gets a record, under an id of the device of the bridge that creates it. The player is what ties the bridges of one device together, because its protocols do not all report the same MAC address, or the same form of it.
 
 A device has one output also while its protocols sit on two players: a bridge gets no output of its own while another player has the client id it would register under, in either form of the MAC address of the device, as a stored output or as the client of its bridge. It takes the id once that player lets go of it, such as when that player is removed for good. A player removed while none of its protocols is loaded (its device away since the start) wakes nobody: the other player takes the id at its next evaluation, such as when one of its protocols reconnects. Two players that each have an output of the device stored keep both; whichever bridge registers first has the device while it holds the client, and the other waits for it. Unlinking the protocol that carries the output from its player moves the record along, as every protocol riding on it moves.
@@ -434,6 +437,104 @@ is changed. A stored configuration (including the owner marker) is reused when
 the same owner recreates the same player id; it is deleted on
 `remove_virtual_player` or swept at startup once the owner provider no longer
 exists.
+
+## Players with a 5.1 or 7.1 layout
+
+A client is streamed in 5.1 or 7.1 when its output channels setting asks for that layout and
+it lists a format with six or eight channels: in a codec of the playback quality stored for
+it when the client offers one, else in any codec (`SendspinPlayer.layout_channel_count()`).
+Those formats are among its playable formats. The format of such a client is always set by
+the server, and a format the client asks for itself has no say in its layout, so it never
+replaces the layout its audio is made in.
+
+- **What a session pulls.** The stereo audio stays the audio of the session: its format, the
+  main channel, the history and the announcements are the ones a group without a layout has.
+  While a member has a layout, an item with more than two channels is pulled in the nearest
+  of 5.1 and 7.1 it has (`pull_channel_count()`), and the stereo audio is the core's mix-down
+  of each chunk. An item of one or two channels is pulled in stereo. A chunk carries both, so
+  the two stay aligned through the queue, the history, a join and an announcement.
+- **What a member plays.** A member with a layout has a pipeline of its own, as a member with
+  DSP has, which always gives its layout. From a stereo item it takes the stereo audio and
+  places it by its "Stereo upmix" setting (the front speakers by default). From a 5.1 or
+  7.1 item it takes the pulled audio, converted by the core where the layouts differ: a 7.1
+  item on a 5.1 member is the core's mix-down, with the item's side pair as the surround pair
+  and its rear pair mixed into it, a 5.1 item on a 7.1 member plays its surround pair on the
+  side pair and leaves the rear pair silent. A channel never changes its channel count, and
+  no audio is left to aiosendspin to mix down, which does not scale it. A member without a
+  layout plays the stereo audio as it does in a group without layouts.
+- **Another layout in the next item** is a change of format, as another sample rate is: the
+  queued audio is committed first, every pipeline starts over, and the history, a join that
+  is catching up, the audio an announcement may replace and the warm-up of a filter stop at
+  it. So a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade: the streams
+  controller mixes two items only when both are pulled in the same channel count.
+- **A stream keeps the layout of each member until its next start.** The layout a member is
+  streamed in is the one the server gave its client at the start of the stream or when it
+  joined (`SendspinPlayer.streamed_layout`); the session pulls, converts and sends by it. A
+  member that is sent audio keeps its pipeline, its channel and its format when a saved
+  setting gives it another layout (another output channels setting, a playback quality that
+  takes its layout away or brings it): its format is left as it is, and the new layout and
+  format come with the start that follows, which the session asks for. A change that keeps
+  the layout, such as another codec or sample rate, is set at once, as for a member without
+  a layout.
+- **A client that comes back while it is sent audio** may list other formats, and its role
+  drops a format of the server that is no longer listed. Once the roles of the new connection
+  are attached, before the client is sent audio again, the provider sets the format again
+  of a client that is streamed in a layout or has one by now
+  (`SendspinPlayer.on_reconnected()`); a stereo client plays what its role picks. A client
+  that still lists the layout it is streamed in gets that layout, at a sample rate it lists
+  now. One that does not is given the stereo audio of the session (the main channel) instead
+  of its own channel, so its role never mixes down 5.1 or 7.1 audio, and the session is
+  asked to start the stream again. The same holds while the last audio of a session plays
+  out, when the pipelines are gone and the channel of the member still holds its audio.
+  A client that comes back while it is sent no audio is left as it is. The start or the join
+  that follows gives it the layout and the format it has by then: a member that joins is
+  set to them before its pipeline is made, and the session reads its config again each time
+  its channel is asked for until it has joined.
+- **A live input** is one source, so it is pulled as an item of its channels is, also where a
+  queue plays as a continuous stream: a 5.1 or 7.1 input in its layout while a member has
+  one. It is opened once, and no member that joins starts it again.
+- **A radio station** is a stream of its own on a continuous player too: the session asks the
+  streams controller whether an item plays in the flow stream (`plays_as_flow()`), so a
+  station is pulled as an item and a member that joins starts it again only as it would an
+  item. No item is pulled in more channels than the streams controller buffers it in for the
+  player (`SendspinPlayer.pull_channel_count(None)`), so a 5.1 or 7.1 station on a continuous
+  player plays in the channels of its continuous stream: the layout its members share, or
+  the stereo mix in a group of members with and without one.
+- **An announcement** is mixed into the stereo audio and, on a 5.1 or 7.1 item, also into the
+  pulled audio: the clip on the front pair, the music ducked on every channel.
+- **When a stream starts again.** A member with a layout that joins plays at once, whatever
+  plays. A second after a join in a group with a layout, or after the layout of a member that
+  plays changed, the session looks whether its stream has to start again
+  (`SendspinPlaybackSession.check_restart_later()`), and starts it at the position it has,
+  behind a command that runs. That is when a member is sent audio in another layout than it
+  has by then, or when the item that is heard, or one opened behind it, was pulled in fewer
+  channels than it would be now: a 5.1 item that plays as its stereo mix. A playback that
+  was replaced meanwhile is left alone: the players controller starts a queue again itself
+  for a saved output channels setting, and that start has the new layout. Nothing starts
+  again when the last member with a layout leaves: the others play the stereo mix already,
+  and the next item is pulled in stereo.
+
+Limits that are accepted:
+
+- A continuous stream (flow mode) is one stream, so it has a layout only when every member
+  has the same one. A group of members with and without a layout plays it in stereo, and it
+  starts again when a member that joins changes which of the two it is. In a continuous 5.1
+  or 7.1 stream the core places the stereo items, by the "Stereo upmix" setting of the
+  player that leads the group.
+- A pipeline in a layout takes no DSP change while it plays: a changed filter chain starts
+  playback again. Loudness on such a member keeps the bass boost of the volume its pipeline
+  started with, and follows the volume when the pipeline starts over: with the next stream,
+  an item in another layout or at another sample rate, or an announcement.
+- A member that joins hears what was sent ahead of an item pulled in another layout than the
+  session pulls now as that audio converted by the core: a stereo stretch on its front pair
+  whatever its "Stereo upmix" setting, a 5.1 or 7.1 stretch as its stereo mix.
+- A member with a layout that joins once all audio of the last item of a queue was sent, in
+  the seconds that are left of it, hears nothing until the next start: a join is finished
+  with the next chunk the session sends. A member with DSP has the same.
+- A member with a layout that joins a live input that was opened in stereo plays it in
+  stereo, placed by its "Stereo upmix" setting, until the input starts again.
+- A fixed sync group that has no leader yet when it starts opens its first 5.1 or 7.1 item
+  twice: the first time in stereo, before its members are grouped.
 
 ## Multi-channel players
 
@@ -515,6 +616,13 @@ changes them.
   layout: a subwoofer goes into a stereo pair and out again, but stays with a single speaker. Adding takes the speaker as combining
   does; removing lets it go as taking apart does, and the speakers after it move up a number with
   all their `speaker_<n>_*` values, so the numbers stay without a gap.
+- Both commands take an optional second speaker, for two speakers that only together leave a
+  layout. The players controller refuses a call that names a speaker twice or one channel for
+  both speakers, then hands the provider the channels of each speaker in one mapping for an
+  addition (`add_multi_channel_speakers()`) and the numbers for a removal
+  (`remove_multi_channel_speakers()`). What one speaker can play is the provider's to judge. The
+  whole result is checked before anything is stored, so both speakers go in or out, or none
+  does. A removal stores the group again on the speakers that stay.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
   one that is away once it connects again. A speaker belongs to one set; a second request for it
   is refused.

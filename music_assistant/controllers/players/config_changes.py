@@ -119,7 +119,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
             if player_id:
                 # a protocol switched on again ranks above others again
                 self._schedule_protocol_roles(player_id)
-            await self._hold_derived_protocols_without_place(protocol_id)
+                if player := self._players.get(player_id):
+                    # and gets its place back from one that rides on another protocol
+                    await self._hold_derived_protocols_without_place(player)
             if protocol is None or protocol.player is None:
                 # its provider registers it when it looks for its devices again
                 stored = self.mass.config.get_protocol_record(protocol_id) or {}

@@ -344,7 +344,7 @@ async def test_a_copy_musicbrainz_links_is_linked_without_a_search(
         assert await albums.link_playable_copy(album, None, [])
 
     match.assert_not_awaited()
-    musicbrainz.resolve_release.assert_awaited_once_with(album, aggregate_only=True)
+    musicbrainz.resolve_release.assert_awaited_once_with(album, explicit=False, aggregate_only=True)
     musicbrainz.aggregate_answer.assert_called_once_with(
         MediaType.ALBUM, musicbrainz.aggregate_evidence.return_value, aggregate_only=True
     )
@@ -368,8 +368,9 @@ async def test_an_unavailable_linked_copy_leaves_the_search_to_find_one(
     assert _searched(match) == [SPOTIFY, QOBUZ]
 
 
+@pytest.mark.parametrize("explicit", [False, True])
 async def test_a_library_album_is_linked_through_its_digital_edition(
-    music_mass: MusicAssistant,
+    music_mass: MusicAssistant, explicit: bool
 ) -> None:
     """For a library album, the group's digital edition links what the release does not."""
     albums = music_mass.music.albums
@@ -379,7 +380,9 @@ async def test_a_library_album_is_linked_through_its_digital_edition(
         _album_matches({}) as match,
         _musicbrainz_links(music_mass, release, {QOBUZ: _album(QOBUZ, "q-al")}) as musicbrainz,
         patch.object(
-            AlbumsController, "get_library_album_tracks", AsyncMock(return_value=[Mock()] * 4)
+            AlbumsController,
+            "get_library_album_tracks",
+            AsyncMock(return_value=[Mock(metadata=Mock(explicit=explicit))] * 4),
         ),
     ):
         musicbrainz.digital_edition.return_value = MusicBrainzBarcodeRelease(
@@ -392,7 +395,10 @@ async def test_a_library_album_is_linked_through_its_digital_edition(
         assert await albums.link_playable_copy(library_album, None, [])
 
     match.assert_not_awaited()
-    musicbrainz.digital_edition.assert_awaited_once_with(release, 4)
+    musicbrainz.resolve_release.assert_awaited_once_with(
+        library_album, explicit=explicit, aggregate_only=True
+    )
+    musicbrainz.digital_edition.assert_awaited_once_with(release, 4, explicit=explicit)
     row = await albums.get_library_item(library_album.item_id)
     assert (QOBUZ, "q-al") in {(m.provider_instance, m.item_id) for m in row.provider_mappings}
 

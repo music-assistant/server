@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.dsp import (
+    AudioChannel,
     ConvolutionFilter,
     DSPConfig,
     DSPConfigPreset,
@@ -851,6 +852,28 @@ async def test_save_dsp_preset_rejects_unknown_ir() -> None:
     assert await config.get_dsp_presets() == []
 
 
+async def test_save_rejects_unknown_ir_of_a_speaker() -> None:
+    """A config or preset naming an impulse response of a speaker that is not held is refused."""
+    config = _DSPConfigStore()
+    dsp_config = DSPConfig(
+        enabled=True,
+        filters=[ConvolutionFilter(enabled=True, per_channel_irs={AudioChannel.FC: "gone"})],
+    )
+
+    with pytest.raises(InvalidDataError, match="Unknown impulse response"):
+        await config.save_dsp_config("player-1", dsp_config)
+    with pytest.raises(InvalidDataError, match="Unknown impulse response"):
+        await config.save_dsp_presets(
+            DSPConfigPreset(name="Room", preset_id="room", config=dsp_config)
+        )
+
+    assert config.get_player_dsp_config("player-1").filters == [
+        GainFilter(enabled=True),
+        SafetyLimiterFilter(enabled=True),
+    ]
+    assert await config.get_dsp_presets() == []
+
+
 async def test_save_dsp_config_allows_blank_ir() -> None:
     """A convolution filter with nothing selected yet still saves, as removal leaves it blank."""
     config = _DSPConfigStore()
@@ -903,6 +926,39 @@ async def test_remove_ir_clears_references(tmp_path: Path) -> None:
     preset_filter = (await config.get_dsp_presets())[0].config.filters[0]
     assert isinstance(preset_filter, ConvolutionFilter)
     assert preset_filter.ir_id == ""
+
+
+async def test_remove_ir_drops_the_speakers_that_used_it(tmp_path: Path) -> None:
+    """Removing an IR takes the speakers that used it out of the impulse responses per speaker."""
+    config = _DSPConfigStore()
+    config.mass.storage_path = str(tmp_path)
+    config.set(
+        "player_dsp_irs",
+        {"abc123": {"ir_id": "abc123", "name": "Room"}, "def456": {"ir_id": "def456", "name": "C"}},
+    )
+    await config.save_dsp_config(
+        "player-1",
+        DSPConfig(
+            enabled=True,
+            filters=[
+                ConvolutionFilter(
+                    enabled=True,
+                    per_channel_irs={
+                        AudioChannel.SL: "abc123",
+                        AudioChannel.SR: "abc123",
+                        AudioChannel.FC: "def456",
+                    },
+                )
+            ],
+        ),
+    )
+
+    await config.remove_dsp_ir("abc123")
+
+    player_filter = config.get_player_dsp_config("player-1").filters[0]
+    assert isinstance(player_filter, ConvolutionFilter)
+    assert player_filter.per_channel_irs == {AudioChannel.FC: "def456"}
+    assert player_filter.ir_id == ""
 
 
 async def test_remove_ir_rebuilds_the_stream_of_an_affected_player(tmp_path: Path) -> None:

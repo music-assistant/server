@@ -186,6 +186,27 @@ class TidalLibraryManager:
         # The virtual "favorite tracks" playlist is a Music Assistant construct.
         yield parse_favorite_tracks_playlist(self.provider)
 
+    async def get_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker that changes when the library artists, albums or tracks change.
+
+        :param media_type: MediaType.ARTIST, MediaType.ALBUM or MediaType.TRACK.
+        :return: The marker, or None when Tidal's answer lacks a part of it.
+        """
+        resource_name, _ = _COLLECTIONS[media_type]
+        doc = await self.api.get_jsonapi(f"{resource_name}/me", params={"includeLinkage": "items"})
+        attributes = doc.data.get("attributes") or {}
+        linkage = ((doc.data.get("relationships") or {}).get("items") or {}).get("data")
+        if (count := attributes.get("numberOfItems")) is None or not isinstance(linkage, list):
+            return None
+        # the linkage is the first page of the listing, which Tidal sorts newest first
+        newest = linkage[0] if linkage else {}
+        newest_id = newest.get("id") or ""
+        added_at = (newest.get("meta") or {}).get("addedAt") or ""
+        if count and not (newest_id and added_at):
+            return None
+        return f"{count}|{attributes.get('lastModifiedAt') or ''}|{newest_id}|{added_at}"
+
     async def add_item(self, item: MediaItemType) -> bool:
         """Add item to library."""
         return await self._modify_collection(item.item_id, item.media_type, "POST")

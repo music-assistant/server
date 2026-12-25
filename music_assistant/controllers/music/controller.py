@@ -27,6 +27,7 @@ from music_assistant_models.enums import (
     ProviderType,
     SortDirection,
     SortField,
+    TaskScheduleType,
     TaskStatus,
 )
 from music_assistant_models.errors import (
@@ -68,7 +69,9 @@ from music_assistant_models.player import PlayerSource
 from music_assistant_models.playlog_update import PlaylogUpdate
 
 from music_assistant.constants import (
+    CONF_CORE,
     CONF_ENTRY_LIBRARY_SYNC_BACK,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_PROVIDERS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
@@ -146,6 +149,7 @@ from music_assistant.controllers.music.recommendations.controller import (
     RecommendationsController,
 )
 from music_assistant.controllers.music.sorting import LISTING_SORT_OPTIONS
+from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.controllers.tasks.context import (
     report_current_task_failure,
     update_current_task_progress,
@@ -2069,6 +2073,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # its name, images and biography back
             media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
             library_id = media_item.item_id
+        elif isinstance(media_item, Album) and library_id is not None:
+            # done before a copy is picked below, as the clean copy may be the preferred one
+            media_item = await self.mass.metadata.unlink_clean_edition(media_item)
 
         # cache in_library state before the provider fetch overwrites media_item
         in_library_cache: dict[tuple[str, str], bool] = {}
@@ -2275,6 +2282,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 params,
                 user_ids,
                 user,
+                duration=getattr(media_item, "duration", None) or None,
                 provider_report=bool(provider_instance_id),
                 timestamp_reported=progress_timestamp is not None,
             )
@@ -2964,6 +2972,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         ):
             return
         await self.unschedule_provider_sync(provider.instance_id, clear_persisted_state=False)
+        # TODO: remove after 2.13 release
+        self._migrate_library_sync_schedule(provider)
         for media_type in MediaType:
             if not self.library_supported(provider, media_type):
                 continue
@@ -3652,8 +3662,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if ProviderFeature.SEARCH not in prov.supported_features:
             return SearchResults()
 
-        # create safe search string
-        search_query = search_query.replace("/", " ").replace("'", "")
+        # create safe search string, the same for every casing and spacing of a term,
+        # so these share one cache entry (here and on the provider proxy)
+        search_query = " ".join(search_query.replace("/", " ").replace("'", "").split())
+        if not search_query:
+            return SearchResults()
+        # a term with the Turkish capital I with a dot keeps its case: str.lower() turns
+        # that letter into an i with a combining dot, which a provider searches differently
+        if "\u0130" not in search_query:
+            search_query = search_query.lower()
         # use the per-provider cache so repeated and overlapping searches
         # do not hit the provider again
         cache_key = f"{search_query}-{'-'.join(sorted([mt.value for mt in media_types]))}-{limit}"
@@ -4318,6 +4335,42 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             allow_retry=True,
         )
 
+    def _migrate_library_sync_schedule(self, provider: MusicProvider) -> None:
+        """
+        Move the stored sync schedules of a marked streaming provider from 12 hours to 24.
+
+        Acts once on the marker the config migration set on existing provider instances, so a
+        12 hour schedule the user picks afterwards is kept. Call it before the provider's sync
+        tasks are registered, so they start from the moved schedule.
+
+        :param provider: The loaded music provider whose sync tasks are about to be scheduled.
+        """
+        pending_key = (
+            f"{CONF_PROVIDERS}/{provider.instance_id}/values/{CONF_LIBRARY_SYNC_SCHEDULE_PENDING}"
+        )
+        if not self.mass.config.get(pending_key):
+            return
+        tasks_domain = self.mass.tasks.domain
+        states_key = f"{CONF_CORE}/{tasks_domain}/{TASK_STATE_CONFIG_KEY}"
+        task_states = deepcopy(self.mass.config.get(states_key))
+        if provider.is_streaming_provider and isinstance(task_states, dict):
+            moved = 0
+            # stored states cover every media type, also one whose sync is switched off
+            for media_type in MediaType:
+                state = task_states.get(self._get_sync_task_id(provider, media_type))
+                schedule = state.get("schedule") if isinstance(state, dict) else None
+                if (
+                    isinstance(schedule, dict)
+                    and schedule.get("type") == TaskScheduleType.HOURLY.value
+                    and schedule.get("every") == 12
+                ):
+                    schedule["every"] = 24
+                    moved += 1
+            if moved:
+                self.mass.config.ensure_core_config_base(tasks_domain)
+                self.mass.config.set(states_key, task_states)
+        self.mass.config.remove(pending_key)
+
     async def _get_user_for_provider(
         self, provider_mappings_or_instance_id: Iterable[ProviderMapping] | str
     ) -> User | None:
@@ -4462,6 +4515,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user_ids: list[str],
         user: User | None,
         *,
+        duration: int | None,
         provider_report: bool,
         timestamp_reported: bool,
     ) -> bool:
@@ -4481,7 +4535,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 continue
             entry["timestamp"] = stored_timestamp
             recorded_play = await self._record_completed_play(
-                entry, user_is_resolved=user is not None
+                entry, duration, user_is_resolved=user is not None
             )
             await self._upsert_playlog(entry)
             play_history_written = recorded_play or play_history_written
@@ -4525,7 +4579,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         return timestamp
 
     async def _record_completed_play(
-        self, progress: dict[str, Any], *, user_is_resolved: bool
+        self, progress: dict[str, Any], duration: int | None, *, user_is_resolved: bool
     ) -> bool:
         """Append a completed queue play or a provider's transition to completed."""
         if not user_is_resolved or not progress["fully_played"]:
@@ -4551,10 +4605,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self.database.execute(
             f"INSERT INTO {DB_TABLE_PLAY_HISTORY} "
             "(item_id, provider, media_type, userid, queue_id, timestamp, "
-            "user_initiated, name, image, artists) "
+            "user_initiated, name, image, artists, duration) "
             "VALUES (:item_id, :provider, :media_type, :userid, :queue_id, :timestamp, "
-            ":user_initiated, :name, :image, :artists)",
-            progress,
+            ":user_initiated, :name, :image, :artists, :duration)",
+            {**progress, "duration": duration},
         )
         return True
 

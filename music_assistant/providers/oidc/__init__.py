@@ -177,8 +177,7 @@ class OIDCAuthProvider(AuthProvider):
         """Return the translation key that tells why signing in is not available right now."""
         return self._unavailable_reason
 
-    @property
-    def supports_remote_app(self) -> bool:
+    async def supports_remote_app(self) -> bool:
         """Return whether the identity provider is reachable from outside the home network."""
         return is_public_url(self._get_setup_text(CONF_ISSUER))
 

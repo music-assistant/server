@@ -4,28 +4,55 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 from aiohttp import ClientResponseError
+from music_assistant_models.config_entries import ProviderConfig
+from music_assistant_models.enums import ProviderType
 
 from music_assistant.helpers.throttle_retry import ThrottlerManager
-from music_assistant.providers.musicbrainz.listenbrainz import LB_BASE_URL, ListenBrainzClient
+from music_assistant.providers.listenbrainz.client import LB_BASE_URL, ListenBrainzClient
+from music_assistant.providers.listenbrainz.provider import SUPPORTED_FEATURES, ListenBrainzProvider
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 RADIOHEAD_MBID = "a74b1b7f-71a5-4011-9441-d0b5e4122711"
+USER_TOKEN = "user-token"
 TOP_RECORDINGS_URL = f"{LB_BASE_URL}/popularity/top-recordings-for-artist/{RADIOHEAD_MBID}"
 # the ranking of Radiohead's recordings ListenBrainz answered on 2026-11-14, trimmed to a few
 # of its entries (in their order) and fields
-_RECORDED_ANSWER = Path(__file__).parent / "fixtures" / "listenbrainz_top_recordings.json"
+_RECORDED_ANSWER = Path(__file__).parent / "fixtures" / "top_recordings.json"
 
 
 def recorded_answer() -> list[dict[str, Any]]:
     """Return the recorded ListenBrainz ranking of Radiohead's recordings."""
     answer: list[dict[str, Any]] = json.loads(_RECORDED_ANSWER.read_text())
     return answer
+
+
+def unloaded_provider(mass: MusicAssistant) -> ListenBrainzProvider:
+    """Return the provider as configured, before it is initialized."""
+    manifest = MagicMock(domain="listenbrainz", type=ProviderType.METADATA)
+    manifest.name = "ListenBrainz"
+    raw = {
+        "type": "metadata",
+        "domain": "listenbrainz",
+        "instance_id": "listenbrainz",
+        "values": {},
+    }
+    config = cast("ProviderConfig", ProviderConfig.parse([], raw))
+    return ListenBrainzProvider(mass, manifest, config, SUPPORTED_FEATURES)
+
+
+def loaded_provider(mass: MusicAssistant) -> ListenBrainzProvider:
+    """Return the provider as loaded with a valid user token, its client unpaced."""
+    provider = unloaded_provider(mass)
+    provider._client = ListenBrainzClient(mass, USER_TOKEN)
+    provider._client.throttler = own_throttler()
+    provider.available = True
+    return provider
 
 
 def own_throttler() -> ThrottlerManager:

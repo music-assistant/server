@@ -10,7 +10,7 @@ PlayerController to add the multi-channel commands.
 
 from __future__ import annotations
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import PlayerType, ProviderFeature, SpeakerChannel
@@ -30,6 +30,9 @@ from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
 from .base import _PlayerControllerBase
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 class MultiChannelCommandsMixin(_PlayerControllerBase):
@@ -60,19 +63,17 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
         provider_instance = self._get_multi_channel_provider(provider)
         if not (name := name.strip()):
             raise InvalidDataError("A multi-channel player needs a name")
-        speakers: dict[str, tuple[SpeakerChannel, ...]] = {}
-        for player_id, channel in members.items():
-            protocol_id = self._get_multi_channel_speaker(player_id, provider_instance)
-            channels = _speaker_channels(channel)
-            taken = [*channels, *(taken for other in speakers.values() for taken in other)]
-            if not channels or SpeakerChannel.UNKNOWN in channels or len(set(taken)) != len(taken):
-                raise InvalidDataError("Every speaker needs a channel of its own")
-            speakers[protocol_id] = channels
+        speakers = self._get_multi_channel_speakers(provider_instance, members.items())
         return await provider_instance.create_multi_channel_player(name, speakers)
 
     @api_command("players/add_multi_channel_speaker", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def add_multi_channel_speaker(
-        self, player_id: str, speaker: str, channel: SpeakerChannel | list[SpeakerChannel]
+        self,
+        player_id: str,
+        speaker: str,
+        channel: SpeakerChannel | list[SpeakerChannel],
+        second_speaker: str | None = None,
+        second_channel: SpeakerChannel | list[SpeakerChannel] | None = None,
     ) -> None:
         """
         Add a speaker to a multi-channel player, on channels of its own.
@@ -80,33 +81,48 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
         The output of the speaker on the provider of the player moves into the player. A player
         that has no other output left is removed, with its settings and its queue.
 
+        Two speakers that only together make up a layout with the player are added in one call,
+        both or none of them.
+
         :param player_id: The player id of the multi-channel player.
         :param speaker: The player id of the speaker.
         :param channel: The channel the speaker plays, or front left and front right as a list
             for a speaker that takes two-channel audio.
+        :param second_speaker: The player id of a second speaker, another one than the first.
+        :param second_channel: The channel, or the list of channels, the second speaker plays.
         """
         provider_instance, protocol_id = self._get_multi_channel_player(player_id)
-        speaker_protocol_id = self._get_multi_channel_speaker(speaker, provider_instance)
-        channels = _speaker_channels(channel)
-        if not channels or SpeakerChannel.UNKNOWN in channels:
-            raise InvalidDataError("A speaker needs a channel")
-        await provider_instance.add_multi_channel_speaker(
-            protocol_id, speaker_protocol_id, channels
+        members = [(speaker, channel)]
+        if second_speaker is not None and second_channel is not None:
+            members.append((second_speaker, second_channel))
+        elif second_speaker is not None or second_channel is not None:
+            raise InvalidDataError("A second speaker and its channel go together")
+        await provider_instance.add_multi_channel_speakers(
+            protocol_id, self._get_multi_channel_speakers(provider_instance, members)
         )
 
     @api_command("players/remove_multi_channel_speaker", required_scope=Scope.CONFIG_PLAYERS_WRITE)
-    async def remove_multi_channel_speaker(self, player_id: str, number: int) -> None:
+    async def remove_multi_channel_speaker(
+        self, player_id: str, number: int, second_number: int | None = None
+    ) -> None:
         """
         Remove a speaker from a multi-channel player, which plays on with its other speakers.
 
         The speaker comes back as a player of its own. A speaker without which the others make
         up no layout stays: taking the player apart is removing the player.
 
+        Two speakers without which the others still make up a layout are removed in one call,
+        both or none of them.
+
         :param player_id: The player id of the multi-channel player.
         :param number: The number of the speaker, as its settings name it (speaker_<number>_*).
+        :param second_number: The number of a second speaker, another one than the first.
         """
         provider_instance, protocol_id = self._get_multi_channel_player(player_id)
-        await provider_instance.remove_multi_channel_speaker(protocol_id, number)
+        if second_number == number:
+            raise InvalidDataError("A removal names each speaker once")
+        numbers = (number,) if second_number is None else (number, second_number)
+        await provider_instance.remove_multi_channel_speakers(protocol_id, numbers)
 
     @api_command("players/multi_channel_candidates", required_scope=Scope.PLAYERS_READ)
     def multi_channel_candidates(self, provider: str) -> list[str]:
@@ -154,6 +170,33 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
         if player.type != PlayerType.MULTI_CHANNEL or (protocol := player.own_protocol) is None:
             raise UnsupportedFeaturedException(f"Player {player.name} is no multi-channel player")
         return self._get_multi_channel_provider(protocol.provider_id), protocol.protocol_id
+
+    def _get_multi_channel_speakers(
+        self,
+        provider: PlayerProvider,
+        members: Iterable[tuple[str, SpeakerChannel | list[SpeakerChannel]]],
+    ) -> dict[str, tuple[SpeakerChannel, ...]]:
+        """
+        Return the channels of each speaker by the id of its protocol on the provider.
+
+        :param provider: The provider that combines speakers.
+        :param members: The player id of each speaker with its channel or list of channels.
+        :raises PlayerUnavailableError: When a player is not there.
+        :raises UnsupportedFeaturedException: When a player has no output of the provider.
+        :raises InvalidDataError: When a speaker is named twice, a speaker has no channel or an
+            unknown one, or two speakers name the same channel.
+        """
+        speakers: dict[str, tuple[SpeakerChannel, ...]] = {}
+        for player_id, channel in members:
+            protocol_id = self._get_multi_channel_speaker(player_id, provider)
+            if protocol_id in speakers:
+                raise InvalidDataError("Every speaker is named once")
+            channels = _speaker_channels(channel)
+            taken = {taken for other in speakers.values() for taken in other}
+            if not channels or SpeakerChannel.UNKNOWN in channels or taken.intersection(channels):
+                raise InvalidDataError("Every speaker needs a channel of its own")
+            speakers[protocol_id] = channels
+        return speakers
 
     def _get_multi_channel_speaker(self, player_id: str, provider: PlayerProvider) -> str:
         """

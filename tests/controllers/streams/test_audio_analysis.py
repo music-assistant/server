@@ -946,6 +946,7 @@ async def _run_buffer_reader_worker(
     controller._process_chunk = AsyncMock()  # type: ignore[method-assign]
     controller._end_provider = MagicMock()  # type: ignore[method-assign]
     audio_buffer = MagicMock()
+    audio_buffer.pcm_format = AudioFormat()
     audio_buffer.first_buffered_chunk = start_chunk
     audio_buffer.read_chunk_for_analysis = AsyncMock(
         side_effect=[b"pcm"] * chunk_count + [AudioBufferEOF()]

@@ -92,6 +92,7 @@ from .backends import (
 )
 from .constants import (
     BACKEND_SOLOIST,
+    CACHE_KEY_LIKED_SONG_ORIGINALS,
     CONF_ACCOUNT_COUNTRY,
     CONF_ACCOUNT_ID,
     CONF_ACCOUNT_NAME,
@@ -112,6 +113,7 @@ from .constants import (
     EPISODE_PROGRESS_CHECK_INTERVAL,
     GLOBAL_SEARCH_LIMIT,
     GLOBAL_SEARCH_TIMEOUT,
+    LIBRARY_FULL_READ_INTERVAL,
     LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX,
     PLAYING_ELSEWHERE_LEAVE_PLAYING,
     PLAYING_ELSEWHERE_TAKE_OVER,
@@ -453,19 +455,32 @@ class SpotifyProvider(MusicProvider):
 
     async def get_library_albums(self) -> AsyncGenerator[Album]:
         """Retrieve library albums from the provider."""
-        async for item in self._get_all_items("me/albums"):
+        async for item in self._get_all_items("me/albums", newest_first=True):
             if item["album"] and item["album"]["id"]:
                 yield parse_album(item["album"], self)
 
     async def get_library_tracks(self) -> AsyncGenerator[Track]:
         """Retrieve library tracks from the provider."""
-        async for item in self._get_all_items("me/tracks"):
+        originals: dict[str, list[str]] = {}
+        async for item in self._get_all_items("me/tracks", newest_first=True):
             if item and item["track"] and item["track"]["id"]:
+                # Spotify lists a song that is unavailable in the account's country as a
+                # playable copy under another id
+                if linked_from := item["track"].get("linked_from"):
+                    originals.setdefault(item["track"]["id"], []).append(linked_from["id"])
                 yield parse_track(item["track"], self)
+            await asyncio.sleep(0)  # yield to eventloop
+        await self.mass.cache.set(
+            CACHE_KEY_LIKED_SONG_ORIGINALS,
+            originals,
+            provider=self.instance_id,
+            expiration=86400 * 90,
+            persistent=True,
+        )
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Retrieve library podcasts from spotify."""
-        async for item in self._get_all_items("me/shows"):
+        async for item in self._get_all_items("me/shows", newest_first=True):
             if item["show"] and item["show"]["id"]:
                 show_obj = item["show"]
                 # Filter out audiobooks - they have a distinctive description format
@@ -521,6 +536,30 @@ class SpotifyProvider(MusicProvider):
             async for item in self._get_all_items("me/playlists", use_cache=False):
                 if item and item["id"] and item["id"] not in listed_ids:
                     yield parse_playlist(item, self)
+
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker of the library listing of the given media type.
+
+        :param media_type: The media type of the library listing.
+        :return: The marker, or None when the listing gives no ETag or count to build it from,
+            or for a media type whose changes do not all show at the start of its listing.
+        """
+        endpoint = {
+            MediaType.TRACK: "me/tracks",
+            MediaType.ALBUM: "me/albums",
+            MediaType.AUDIOBOOK: "me/audiobooks" if self.audiobooks_supported else None,
+        }.get(media_type)
+        # podcasts and playlists are left out: a new episode or a playlist edit changes no listing
+        # followed artists too: their first page shows only part of them, in an undocumented order
+        if endpoint is None:
+            return None
+        # the change check of the listing itself, so a sync right after it reuses the answer
+        meta = await self._get_cached_paginated_meta(endpoint, limit=1, offset=0)
+        # a missing count reads as 0, so an empty listing gives no marker either
+        if not (meta["etag"] and meta["total"]):
+            return None
+        return f"{meta['total']}|{meta['etag']}"
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
@@ -1125,8 +1164,15 @@ class SpotifyProvider(MusicProvider):
         uri_type = uri_type_map.get(media_type)
         if not uri_type:
             return False
-        uri = f"spotify:{uri_type}:{prov_item_id}"
-        await self._delete_data("me/library", uris=uri)
+        item_ids = [prov_item_id]
+        if media_type == MediaType.TRACK:
+            # Spotify silently ignores a removal that names only the copy of a liked song
+            originals = await self.mass.cache.get(
+                CACHE_KEY_LIKED_SONG_ORIGINALS, provider=self.instance_id, default={}
+            )
+            item_ids += originals.get(prov_item_id, [])
+        uris = ",".join(f"spotify:{uri_type}:{item_id}" for item_id in item_ids)
+        await self._delete_data("me/library", uris=uris)
         return True
 
     async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
@@ -2117,18 +2163,11 @@ class SpotifyProvider(MusicProvider):
         if stored:
             page_ids = [episode["id"] for episode in page_episodes]
             held_ids = [episode["id"] for episode in stored["episodes"]]
-            known_ids = set(held_ids)
-            new_count = next(
-                (idx for idx, item_id in enumerate(page_ids) if item_id in known_ids),
-                None,
-            )
+            new_count = _count_added_on_top(page_ids, held_ids)
             # new episodes come on top of the listing and the rest of the page repeats the
             # start of the held list; otherwise an episode was replaced, removed or can no
             # longer be resolved, which the first page alone cannot sort out
-            if (
-                new_count is not None
-                and page_ids[new_count:] == held_ids[: len(page_ids) - new_count]
-            ):
+            if new_count is not None:
                 episodes = page_episodes + stored["episodes"][len(page_ids) - new_count :]
                 dropped = stored["total"] + new_count - total
                 if dropped == 0:
@@ -2289,6 +2328,7 @@ class SpotifyProvider(MusicProvider):
         limit: int = 50,
         use_cache: bool = True,
         start: int = 0,
+        newest_first: bool = False,
         **kwargs: Any,
     ) -> AsyncGenerator[dict[str, Any]]:
         """
@@ -2300,6 +2340,9 @@ class SpotifyProvider(MusicProvider):
         :param use_cache: Serve pages from the page cache, at the cost of one extra request that
             checks the list for changes; when False, every page is requested from the API.
         :param start: Offset of the first item to list.
+        :param newest_first: The list is a library listing that takes new items on top and wraps
+            each item with the date it was saved, so after a change that only added items there,
+            the pages are taken from the page cache.
         """
         offset = start
         cache_checksum: str | None = None
@@ -2309,6 +2352,8 @@ class SpotifyProvider(MusicProvider):
             meta = await self._get_cached_paginated_meta(endpoint, limit=1, offset=0, **kwargs)
             cache_checksum = meta["etag"]
             total = meta["total"]
+            if newest_first:
+                await self._reuse_held_pages(endpoint, cache_checksum, total, limit, **kwargs)
         while True:
             # Avoid requesting beyond the known end. Spotify can return 5xx
             # for offset >= total on some endpoints (e.g. algorithmic playlists).
@@ -2338,13 +2383,7 @@ class SpotifyProvider(MusicProvider):
         self, endpoint: str, cache_checksum: str | None, **kwargs: Any
     ) -> dict[str, Any]:
         """Get data from api with caching."""
-        cache_key_parts = [endpoint]
-        for key in sorted(kwargs.keys()):
-            # use_global_session=False is the same request as omitting it, so it stays out of the key
-            if key == "use_global_session" and not kwargs[key]:
-                continue
-            cache_key_parts.append(f"{key}{kwargs[key]}")
-        cache_key = ".".join(map(str, cache_key_parts))
+        cache_key = self._page_cache_key(endpoint, **kwargs)
         if cached := await self.mass.cache.get(
             cache_key, provider=self.instance_id, checksum=cache_checksum, allow_bypass=False
         ):
@@ -2354,6 +2393,164 @@ class SpotifyProvider(MusicProvider):
             cache_key, result, provider=self.instance_id, checksum=cache_checksum
         )
         return result
+
+    async def _reuse_held_pages(
+        self, endpoint: str, checksum: str | None, total: int, limit: int, **kwargs: Any
+    ) -> None:
+        """
+        Fill the page cache of a library listing for its current state from the pages it holds.
+
+        Only a change that added items on top of the listing is filled in, at the cost of one
+        request for its first page; the pages of any other change are left to be requested.
+
+        :param endpoint: API endpoint of the library listing.
+        :param checksum: Page cache checksum of the current state of the listing.
+        :param total: Number of items in the current state of the listing.
+        :param limit: Number of items per page.
+        """
+        state_key = f"{endpoint}.page_state"
+        state = await self.mass.cache.get(state_key, provider=self.instance_id, allow_bypass=False)
+        if not checksum:
+            return
+        if state and state["checksum"] == checksum:
+            if total > limit and not await self._get_held_page(
+                endpoint, checksum, limit, limit, **kwargs
+            ):
+                # the rebuilt pages have expired, so the listing requests them again
+                await self.mass.cache.set(
+                    state_key, {**state, "full_read_at": time.time()}, provider=self.instance_id
+                )
+            return
+        held_first_page = None
+        if state and time.time() - state["full_read_at"] < LIBRARY_FULL_READ_INTERVAL:
+            # read before the first page of the current state replaces it under the same key
+            held_first_page = await self._get_held_page(
+                endpoint, state["checksum"], 0, limit, **kwargs
+            )
+        first_page = await self._get_data_with_caching(
+            endpoint, checksum, limit=limit, offset=0, **kwargs
+        )
+        rebuilt = held_first_page is not None and await self._rebuild_held_pages(
+            endpoint, checksum, total, limit, state, held_first_page, first_page, **kwargs
+        )
+        first_items = first_page.get("items") or []
+        await self.mass.cache.set(
+            state_key,
+            {
+                "checksum": checksum,
+                "total": total,
+                "first_key": self._library_entry_key(first_items[0]) if first_items else None,
+                # the time the pages after the first were last requested from Spotify
+                "full_read_at": state["full_read_at"] if rebuilt else time.time(),
+            },
+            provider=self.instance_id,
+        )
+
+    async def _rebuild_held_pages(
+        self,
+        endpoint: str,
+        checksum: str,
+        total: int,
+        limit: int,
+        state: dict[str, Any],
+        held_first_page: dict[str, Any],
+        first_page: dict[str, Any],
+        **kwargs: Any,
+    ) -> bool:
+        """
+        Store the pages after the first of a library listing that only gained items on top.
+
+        :param endpoint: API endpoint of the library listing.
+        :param checksum: Page cache checksum of the current state of the listing.
+        :param total: Number of items in the current state of the listing.
+        :param limit: Number of items per page.
+        :param state: The held state of the listing.
+        :param held_first_page: The first page held for that state.
+        :param first_page: The first page of the current state.
+        :return: Whether any page was taken from the held pages.
+        """
+        held_total = state["total"]
+        held_items = held_first_page.get("items") or []
+        first_items = first_page.get("items") or []
+        held_first_key = self._library_entry_key(held_items[0]) if held_items else None
+        if (
+            held_first_page.get("total") != held_total
+            or held_first_key != state["first_key"]
+            or first_page.get("total") != total
+            or len(held_items) != min(limit, held_total)
+            or len(first_items) != min(limit, total)
+        ):
+            return False
+        new_count = _count_added_on_top(
+            [self._library_entry_key(item) for item in first_items],
+            [self._library_entry_key(item) for item in held_items],
+        )
+        if new_count is None or total != held_total + new_count:
+            return False
+        # the held items moved down new_count places, so a page ends early in the next held one
+        pending = held_items[len(first_items) - new_count :]
+        # rebuilt pages are requested again once all pages are due to be read again
+        expiration = int(state["full_read_at"] + LIBRARY_FULL_READ_INTERVAL - time.time())
+        rebuilt = False
+        for offset in range(limit, total, limit):
+            if offset < held_total:
+                held_page = (
+                    await self._get_held_page(endpoint, state["checksum"], offset, limit, **kwargs)
+                    or {}
+                )
+                held_items = held_page.get("items") or []
+                # a page read after the listing changed belongs to another state of it
+                if held_page.get("total") != held_total or len(held_items) != min(
+                    limit, held_total - offset
+                ):
+                    return rebuilt
+                pending += held_items
+            await self.mass.cache.set(
+                self._page_cache_key(endpoint, limit=limit, offset=offset, **kwargs),
+                {"total": total, "items": pending[:limit]},
+                expiration=expiration,
+                provider=self.instance_id,
+                checksum=checksum,
+            )
+            rebuilt = True
+            pending = pending[limit:]
+        return rebuilt
+
+    async def _get_held_page(
+        self, endpoint: str, checksum: str, offset: int, limit: int, **kwargs: Any
+    ) -> dict[str, Any] | None:
+        """Return a page of a listing from the page cache, None when it holds no such page."""
+        return cast(
+            "dict[str, Any] | None",
+            await self.mass.cache.get(
+                self._page_cache_key(endpoint, limit=limit, offset=offset, **kwargs),
+                provider=self.instance_id,
+                checksum=checksum,
+                allow_bypass=False,
+            ),
+        )
+
+    @staticmethod
+    def _page_cache_key(endpoint: str, **kwargs: Any) -> str:
+        """Return the page cache key of a request to the given endpoint."""
+        cache_key_parts = [endpoint]
+        for key in sorted(kwargs.keys()):
+            # use_global_session=False is the same request as omitting it, so it stays out of the key
+            if key == "use_global_session" and not kwargs[key]:
+                continue
+            cache_key_parts.append(f"{key}{kwargs[key]}")
+        return ".".join(map(str, cache_key_parts))
+
+    @staticmethod
+    def _library_entry_key(entry: dict[str, Any] | None) -> str | None:
+        """Return the Spotify ID and save date of an entry of a library listing, None if empty."""
+        if not entry:
+            return None
+        # saved tracks, albums and shows wrap the item together with the date it was saved
+        item = entry.get("track") or entry.get("album") or entry.get("show")
+        if not (item and item.get("id")):
+            return None
+        return f"{item['id']}:{entry.get('added_at')}"
 
     @use_cache(120)  # short cache: the album and its track listing share one request
     async def _get_album_data(self, prov_album_id: str) -> dict[str, Any]:
@@ -2620,3 +2817,24 @@ def _spotify_uri(streamdetails: StreamDetails) -> str:
     """Return the canonical Spotify URI of a track or podcast episode."""
     media_type = "episode" if streamdetails.media_type == MediaType.PODCAST_EPISODE else "track"
     return f"spotify:{media_type}:{streamdetails.item_id}"
+
+
+def _count_added_on_top(
+    listed_keys: Sequence[str | None], held_keys: Sequence[str | None]
+) -> int | None:
+    """
+    Return how many items a newest-first listing gained on top, judged from its first page.
+
+    :param listed_keys: Keys of the entries on the first page of the listing as it is now.
+    :param held_keys: Keys of the entries of the listing as held, from its start.
+    :return: The number of new items, or None when the page does not show only new items
+        followed by the start of the held listing.
+    """
+    known_keys = set(held_keys)
+    new_count = next(
+        (idx for idx, key in enumerate(listed_keys) if key in known_keys),
+        None,
+    )
+    if new_count is None or listed_keys[new_count:] != held_keys[: len(listed_keys) - new_count]:
+        return None
+    return new_count

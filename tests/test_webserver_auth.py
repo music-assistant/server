@@ -1693,16 +1693,14 @@ def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
     provider = MagicMock(
         spec=AuthProvider,
         instance_id="oauth",
-        domain="oauth",
         sign_in_method_id="oauth",
         available=True,
         unloading=False,
-        sign_in_available=True,
         requires_redirect=True,
         requires_https_callback=False,
-        supports_remote_app=True,
     )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")
+    provider.supports_remote_app = AsyncMock(return_value=True)
 
     async def resolve_user(identity: ExternalIdentity, pending: PendingLogin) -> User:
         return await auth_manager.resolve_federated_user(identity, pending, ProvisioningSettings())
@@ -2167,7 +2165,7 @@ async def test_get_auth_url_refuses_an_invalid_sign_in_request(
     :param supports_remote_app: Whether the login provider supports the remote app.
     :param error: Part of the expected error.
     """
-    oauth_provider.supports_remote_app = supports_remote_app
+    oauth_provider.supports_remote_app.return_value = supports_remote_app
     path = f"/ws?webrtc_session_id={session_id}" if session_id else "/ws"
     with (
         _remote_access_gateway(auth_manager, "127.0.0.1", {"live"}),

@@ -12,6 +12,7 @@ from music_assistant_models.errors import ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import MediaItemImage, MediaItemMetadata, UniqueList
 
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.provider_proxy import wait_for_background_share
 from music_assistant.helpers.app_vars import app_var
 from music_assistant.helpers.throttle_retry import Throttler
 from music_assistant.models.metadata_provider import MetadataProvider
@@ -171,6 +172,7 @@ class FanartTvMetadataProvider(MetadataProvider):
 
     # None here only signals a failed request, so don't cache it
     @use_cache(86400 * 60, cache_none=False)  # Cache for 60 days
+    @wait_for_background_share
     async def _get_data(self, /, endpoint: str, **kwargs: str) -> dict[str, Any] | None:
         """
         Get data from the fanart.tv API.

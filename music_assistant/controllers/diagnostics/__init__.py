@@ -1,12 +1,13 @@
 """
-Diagnostics controller: on-demand, privacy-safe troubleshooting reports.
+Diagnostics controller: on-demand, privacy-safe troubleshooting reports and logs.
 
 Builds a single report combining the always-on exception/log capture (see
 helpers/diagnostics.py) with system info, an install census and pluggable
 sections contributed by core controllers, providers and external registrants.
 The report is returned on request via the `diagnostics/get` API command. All
 report building happens on request only; every string that ends up in the
-report is sanitized so it can safely be attached to a public GitHub issue.
+report is sanitized so it can safely be attached to a public GitHub issue, and so is
+the log file that the `diagnostics/get_log` API command returns.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.auth import Scope
 
+from music_assistant.controllers.diagnostics.personal_data import get_personal_data
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.app_vars import has_bundled_app_vars
 from music_assistant.helpers.datetime import from_utc_timestamp, utc
@@ -31,6 +33,7 @@ from music_assistant.helpers.diagnostics import (
     REDACTION_NOTICE,
     install_diagnostics_log_handler,
     sanitize_data,
+    sanitize_log,
     sanitize_text,
 )
 from music_assistant.helpers.json import json_dumps, json_loads
@@ -44,6 +47,11 @@ if TYPE_CHECKING:
 
     from music_assistant_models.config_entries import CoreConfig
 
+    from music_assistant.helpers.diagnostics import (
+        CapturedException,
+        CapturedLogRecord,
+        PersonalData,
+    )
     from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
 
@@ -138,7 +146,18 @@ class DiagnosticsController(CoreController):
         """
         return await self._build_report(include_log_tail=include_log_tail)
 
-    def get_recent_exceptions(
+    @api_command("diagnostics/get_log", required_scope=Scope.SYSTEM_MANAGE)
+    async def get_log(self) -> str:
+        """Return the (sanitized) content of the current log file."""
+        log = await self.mass.get_application_log()
+        personal_data = await get_personal_data(self.mass, log)
+        return await asyncio.to_thread(sanitize_log, log, personal_data)
+
+    async def get_personal_data(self) -> PersonalData:
+        """Return the personal data to sanitize a text with before it leaves this server."""
+        return await get_personal_data(self.mass)
+
+    async def get_recent_exceptions(
         self, logger_names: Iterable[str], limit: int
     ) -> list[dict[str, str | int]]:
         """
@@ -161,18 +180,21 @@ class DiagnosticsController(CoreController):
             )
         ]
         matching.sort(key=lambda entry: entry.last_seen, reverse=True)
+        personal_data = await self.get_personal_data()
         return [
             {
                 "type": entry.exc_type,
                 "count": entry.count,
-                "origin": sanitize_text(entry.origin),
-                "message": sanitize_text(entry.message),
+                "origin": sanitize_text(entry.origin, personal_data),
+                "message": sanitize_text(entry.message, personal_data),
             }
             for entry in matching[:limit]
         ]
 
     async def _build_report(self, include_log_tail: bool = False) -> dict[str, Any]:
-        """Assemble the full report; every part is isolated so the report never fails."""
+        """Assemble the full report, in which a failing part does not fail the other parts."""
+        # not isolated: without the personal data a report would not be fit to share
+        personal_data = await self.get_personal_data()
         report: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": utc().isoformat(timespec="seconds"),
@@ -185,14 +207,17 @@ class DiagnosticsController(CoreController):
             ("sections", self._collect_sections),
         ):
             try:
-                report[key] = await builder()
+                report[key] = await builder(personal_data)
             except Exception as err:  # noqa: BLE001 - a failing part must not fail the whole report
-                report[key] = {"error": sanitize_text(f"{type(err).__name__}: {err}")}
+                report[key] = {
+                    "error": sanitize_text(f"{type(err).__name__}: {err}", personal_data)
+                }
         if include_log_tail:
-            report["log_tail"] = self._build_log_tail()
+            records, _ = self._log_handler.snapshot()
+            report["log_tail"] = await asyncio.to_thread(_render_log_tail, records, personal_data)
         return report
 
-    async def _build_system_info(self) -> dict[str, Any]:
+    async def _build_system_info(self, personal_data: PersonalData) -> dict[str, Any]:
         """Collect a point-in-time snapshot of system/runtime info."""
         disk_info, memory_info, child_processes = await asyncio.to_thread(
             self._probe_system_blocking
@@ -219,15 +244,15 @@ class DiagnosticsController(CoreController):
                 "event_subscribers": len(self.mass._subscribers),
                 "websocket_clients": len(self.mass.webserver.clients),
                 # process names come from /proc and are sanitized like every report string
-                "child_processes": sanitize_data(child_processes),
+                "child_processes": sanitize_data(child_processes, personal_data),
             },
         }
 
-    async def _build_install_census(self) -> dict[str, Any]:
+    async def _build_install_census(self, personal_data: PersonalData) -> dict[str, Any]:
         """Collect install structure (never configuration values or credentials)."""
         census: dict[str, Any] = {}
         for key, builder in (
-            ("providers", self._census_providers),
+            ("providers", lambda: self._census_providers(personal_data)),
             ("players", self._census_players),
             ("library", self._census_library),
             ("core_config_non_default", self._census_core_config),
@@ -236,10 +261,12 @@ class DiagnosticsController(CoreController):
                 result = builder()
                 census[key] = await result if inspect.isawaitable(result) else result
             except Exception as err:  # noqa: BLE001 - a failing part must not fail the whole report
-                census[key] = {"error": sanitize_text(f"{type(err).__name__}: {err}")}
+                census[key] = {
+                    "error": sanitize_text(f"{type(err).__name__}: {err}", personal_data)
+                }
         return census
 
-    async def _census_providers(self) -> list[dict[str, Any]]:
+    async def _census_providers(self, personal_data: PersonalData) -> list[dict[str, Any]]:
         """Return the configured providers with their load/availability state."""
         providers: list[dict[str, Any]] = []
         for prov_conf in await self.mass.config.get_provider_configs():
@@ -253,7 +280,7 @@ class DiagnosticsController(CoreController):
                 "available": loaded.available if loaded else False,
             }
             if prov_conf.last_error is not None:
-                entry["last_error"] = sanitize_text(prov_conf.last_error.message)
+                entry["last_error"] = sanitize_text(prov_conf.last_error.message, personal_data)
             providers.append(entry)
         providers.sort(key=lambda entry: (entry["domain"], entry["instance_id"]))
         return providers
@@ -307,31 +334,14 @@ class DiagnosticsController(CoreController):
                 result[core_conf.domain] = sorted(changed_keys)
         return result
 
-    async def _build_exception_summary(self) -> list[dict[str, Any]]:
+    async def _build_exception_summary(self, personal_data: PersonalData) -> list[dict[str, Any]]:
         """Return the aggregated (sanitized) exceptions, most recent first."""
         _, exceptions = self._log_handler.snapshot()
         exceptions.sort(key=lambda entry: entry.last_seen, reverse=True)
         # rendering traceback text may read source files (linecache), so run off-loop
-        rendered = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: [entry.render_traceback() for entry in exceptions]
-        )
-        return [
-            {
-                "type": entry.exc_type,
-                "fingerprint": entry.fingerprint,
-                "count": entry.count,
-                "first_seen": _format_timestamp(entry.first_seen),
-                "last_seen": _format_timestamp(entry.last_seen),
-                "logger": sanitize_text(entry.logger_name),
-                "level": entry.level,
-                "origin": sanitize_text(entry.origin),
-                "message": sanitize_text(entry.message),
-                "traceback": sanitize_text(traceback_text),
-            }
-            for entry, traceback_text in zip(exceptions, rendered, strict=True)
-        ]
+        return await asyncio.to_thread(_render_exceptions, exceptions, personal_data)
 
-    async def _collect_sections(self) -> dict[str, Any]:
+    async def _collect_sections(self, personal_data: PersonalData) -> dict[str, Any]:
         """Collect all pluggable sections (isolated, each bounded by a timeout)."""
         producers: list[tuple[str, DiagnosticsSectionCallback, float]] = []
         for attr_name in CORE_CONTROLLER_ATTRS:
@@ -354,14 +364,18 @@ class DiagnosticsController(CoreController):
         )
         results = await asyncio.gather(
             *(
-                self._collect_section(name, producer, timeout)
+                self._collect_section(name, producer, timeout, personal_data)
                 for name, producer, timeout in producers
             )
         )
         return {name: data for name, data in results if data is not None}
 
     async def _collect_section(
-        self, name: str, producer: DiagnosticsSectionCallback, timeout: float
+        self,
+        name: str,
+        producer: DiagnosticsSectionCallback,
+        timeout: float,
+        personal_data: PersonalData,
     ) -> tuple[str, Any]:
         """Run one section contributor with timeout/failure isolation and sanitize it."""
         try:
@@ -371,23 +385,11 @@ class DiagnosticsController(CoreController):
             if result is None:
                 return name, None
             # roundtrip through JSON to normalize (and validate) the data,
-            # then sanitize all string values in the result
-            return name, sanitize_data(json_loads(json_dumps(result)))
+            # then sanitize all string values in the result, off-loop as a section can be large
+            data = json_loads(json_dumps(result))
+            return name, await asyncio.to_thread(sanitize_data, data, personal_data)
         except Exception as err:  # noqa: BLE001 - contributor code, a failing section must not fail the report
-            return name, {"error": sanitize_text(f"{type(err).__name__}: {err}")}
-
-    def _build_log_tail(self) -> list[dict[str, str]]:
-        """Return the sanitized recent warning/error log excerpt."""
-        records, _ = self._log_handler.snapshot()
-        return [
-            {
-                "time": _format_timestamp(record.created),
-                "level": record.level,
-                "logger": sanitize_text(record.logger_name),
-                "message": sanitize_text(record.message),
-            }
-            for record in records
-        ]
+            return name, {"error": sanitize_text(f"{type(err).__name__}: {err}", personal_data)}
 
     async def _measure_loop_lag(self) -> float:
         """Spot-sample the event loop lag in milliseconds."""
@@ -406,6 +408,42 @@ class DiagnosticsController(CoreController):
             "total_mb": usage.total // (1024 * 1024),
         }
         return disk_info, _get_memory_info(), collect_child_process_counts()
+
+
+def _render_exceptions(
+    exceptions: list[CapturedException], personal_data: PersonalData
+) -> list[dict[str, Any]]:
+    """Return the sanitized details of captured exceptions (blocking, run in a thread)."""
+    return [
+        {
+            "type": entry.exc_type,
+            "fingerprint": entry.fingerprint,
+            "count": entry.count,
+            "first_seen": _format_timestamp(entry.first_seen),
+            "last_seen": _format_timestamp(entry.last_seen),
+            "logger": sanitize_text(entry.logger_name, personal_data),
+            "level": entry.level,
+            "origin": sanitize_text(entry.origin, personal_data),
+            "message": sanitize_text(entry.message, personal_data),
+            "traceback": sanitize_text(entry.render_traceback(), personal_data),
+        }
+        for entry in exceptions
+    ]
+
+
+def _render_log_tail(
+    records: list[CapturedLogRecord], personal_data: PersonalData
+) -> list[dict[str, str]]:
+    """Return the sanitized recent warning/error log excerpt."""
+    return [
+        {
+            "time": _format_timestamp(record.created),
+            "level": record.level,
+            "logger": sanitize_text(record.logger_name, personal_data),
+            "message": sanitize_text(record.message, personal_data),
+        }
+        for record in records
+    ]
 
 
 def _format_timestamp(timestamp: float) -> str:

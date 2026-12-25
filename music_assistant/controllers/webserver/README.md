@@ -172,7 +172,8 @@ Manages individual WebSocket connections:
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
   Each has a purpose: `login`, `link` or `test`
-- What an auth provider returns (`ExternalIdentity`) and what is stored of it (`StoredIdentity`)
+- What an auth provider returns: the verified identity (`ExternalIdentity`) or the reason the
+  sign-in fails (`LoginFlowError`), and what is stored of an identity (`StoredIdentity`)
 - What a sign-in test needs of an identity provider (`SignInAuthorizer`) and gives to the setup
   flow that started it (`SignInTest`)
 - How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
@@ -462,6 +463,15 @@ does not recognise becomes the API channel (the frontend labels it `ma-api`) and
 would replace the live bridge and break the session. The API channel shares its lifetime with
 the session: when it or its local WebSocket closes, the whole session is torn down.
 
+A client sends a proxied request as one JSON message: `type` (`http-proxy-request`), `id`,
+`method`, `path`, `headers` and an optional `body`, base64-encoded. The gateway decodes the body
+and sends it with the local request; a body that does not decode is answered with a 400. Older
+gateways drop the body, so a client sends one only to a server at `API_SCHEMA_VERSION >= 138`.
+A request is never split: on `http_proxy` the gateway ignores `__chunk__` frames, and on `ma-api`
+a reassembled message goes to the local API, not to the proxy. So the whole request, its base64
+body included, has to fit in one message of the channel's `max_message_size` (below), and a
+client refuses a larger body before it sends it; the frontend keeps a relayed body under 64 KiB.
+
 Proxied HTTP requests are answered on the channel they arrived on. That is what keeps older
 clients working: they send `http-proxy-request` over `ma-api` and get the response back there,
 so the gateway needs no version negotiation of its own.
@@ -691,17 +701,25 @@ A sign-in that sends the browser elsewhere is a provider of type `auth` in
    verified `ExternalIdentity`. Both raise a `LoginFlowError` with the translation key of the
    reason when they can not; its message is shown to the user, so details belong in the log
 3. Override the optional members where needed: `sign_in_method_id`, `sign_in_label` and `icon`
-   (the button), `login_provider_type` (the type in `auth/providers`), `uses_nonce`,
-   `sign_in_available` and `unavailable_reason`, `supports_remote_app` and
-   `requires_https_callback`
-4. The provider is not registered anywhere: the authentication manager offers every loaded auth
-   provider whose sign-in is available, and finds the provider of a callback from the state of
-   the sign-in
-5. The provider returns who signed in; `resolve_user` decides which user that is. Its default
-   looks up the linked identity (see The User of a Sign-in at an Identity Provider). Override
-   `provisioning` to let it create users, and `resolve_user` only for a provider that keeps its
-   own account links, as `hass_auth` does. Such an override handles a sign-in with the purpose
-   `link` itself
+   (the button), `login_provider_type` (the type clients know it by), `uses_nonce`,
+   `requires_https_callback`, `sign_in_available` and `unavailable_reason`, and
+   `supports_remote_app()`. `get_sign_in_method()` describes the sign-in method to clients from
+   these
+4. The provider returns who signed in; `resolve_user(identity, pending)` decides which user that
+   is. Its default looks up the linked identity (see The User of a Sign-in at an Identity
+   Provider). Override `provisioning` to let it create users, and `resolve_user` only for a
+   provider that keeps its own account links, as `hass_auth` does. Such an override refuses with
+   `AuthenticationFailed` and handles a sign-in with the purpose `link` itself
+5. The provider is not registered anywhere: the authentication manager works with every loaded
+   auth provider and finds the provider of a callback from the state of the sign-in. It leaves one
+   whose sign-in is unavailable out of `auth/providers`, but still asks it to start or complete a
+   sign-in, so the user gets its reason
+
+An enabled auth provider loads before the server state is `RUNNING`, in safe mode too. One that
+depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has
+loaded, ahead of its other dependents, and unloads with it. An auth provider that fails to load
+does not stop the start. Every load and unload sends `AUTH_SIGNIN_METHODS_UPDATED`, and an unload
+drops the pending sign-ins of that provider.
 
 The built-in username/password sign-in is a `LoginProvider` in
 [helpers/auth_providers.py](helpers/auth_providers.py), registered in

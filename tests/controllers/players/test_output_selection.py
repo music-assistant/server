@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock
 
-from music_assistant_models.enums import IdentifierType, PlayerFeature, ProtocolRole
+from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, ProtocolRole
 
 from music_assistant.constants import CONF_PREFERRED_OUTPUT_PROTOCOL
 from music_assistant.controllers.players import PlayerController
@@ -199,6 +199,24 @@ class TestGetFreshStartProtocol:
 
         assert controller.get_playback_protocol(player) is airplay
         assert controller.get_fresh_start_protocol(player) is dlna
+
+    def test_a_play_request_keeps_the_output_of_a_session_and_picks_anew_without_one(
+        self,
+    ) -> None:
+        """A player that plays or is paused keeps its output, any other one picks it anew."""
+        controller, mass, preferred = _controller()
+        player, airplay, dlna = self._player_with_two_outputs(controller, mass)
+        player.set_active_output_protocol("airplay_1")
+        preferred[player.player_id] = "dlna_1"
+        # the output it played through last is still set, and it does not play
+        assert controller.get_next_play_protocol(player) is dlna
+
+        for state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+            airplay._attr_playback_state = state
+            player.update_state(signal_event=False)
+
+            assert player.playback_state == state
+            assert controller.get_next_play_protocol(player) is airplay
 
     def test_device_that_is_away_keeps_the_output_known_last(self) -> None:
         """A player nothing can be played to right now names the output it played on last."""

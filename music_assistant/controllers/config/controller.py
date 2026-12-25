@@ -24,6 +24,7 @@ from music_assistant.constants import (
     CONF_DSP_LIMITER_MIGRATED,
     CONF_ENCRYPTION_KEY,
     CONF_ENCRYPTION_KEY_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
@@ -362,6 +363,9 @@ class ConfigController(
         self._data[CONF_LOCAL_FILES_FILE_NAMES_MIGRATED] = True
         # and no Local files tracks that may take their album or artist from their folder
         self._data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] = True
+        # and gives each music provider its current library sync default from the start
+        # TODO: remove after 2.13 release
+        self._data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] = True
         # a new install's DSP configs already start with their Gain filter
         # TODO: remove after 2.13 release
         self._data[CONF_DSP_GAINS_MIGRATED] = True

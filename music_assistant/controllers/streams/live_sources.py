@@ -525,6 +525,7 @@ class LiveSources:
             streamdetails=streamdetails,
             crossfade_enabled=False,
             overlay_active=False,
+            output_codec=ContentType.try_parse(request.match_info["fmt"]),
         )
         output_format = await self.streams.audio.get_output_format(
             output_format_str=request.match_info["fmt"],

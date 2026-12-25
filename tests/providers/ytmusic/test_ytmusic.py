@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from typing import Any, Self, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -328,11 +328,22 @@ async def test_search_uses_account_only_when_enabled(
 
     if authenticated:
         assert all(
-            call == ((), {"auth": {"cookie": "abc"}, "language": "en", "user": "123"})
+            call
+            == (
+                (),
+                {
+                    "auth": {"cookie": "abc"},
+                    "language": "en",
+                    "user": "123",
+                    "requests_session": ANY,
+                },
+            )
             for call in mock_ytmusic.call_args_list
         )
     else:
-        mock_ytmusic.assert_called_once_with(language="en")
+        mock_ytmusic.assert_called_once_with(
+            auth=None, language="en", user=None, requests_session=ANY
+        )
 
 
 async def test_album_versions_with_versions(provider: YoutubeMusicProvider) -> None:
@@ -418,6 +429,29 @@ def test_parse_album_type_is_language_independent(
     provider.language = language
     album = provider._parse_album({"title": "Test", "type": type_label}, "MPREb_test")
     assert album.album_type == album_type
+
+
+@pytest.mark.parametrize(
+    ("page_flag", "track_flags", "explicit"),
+    [
+        (False, [False, True], True),
+        (False, [False, False], False),
+        (False, None, False),
+        (True, None, True),
+    ],
+)
+def test_parse_album_is_explicit_when_a_track_is(
+    provider: YoutubeMusicProvider,
+    page_flag: bool,
+    track_flags: list[bool] | None,
+    explicit: bool,
+) -> None:
+    """An explicit album whose page carries no badge is explicit by its tracks."""
+    album_obj: dict[str, Any] = {"title": "Test", "isExplicit": page_flag}
+    if track_flags is not None:
+        album_obj["tracks"] = [{"title": "Song", "isExplicit": flag} for flag in track_flags]
+
+    assert provider._parse_album(album_obj, "MPREb_test").metadata.explicit is explicit
 
 
 def test_parse_album_with_null_artists(provider: YoutubeMusicProvider) -> None:

@@ -15,6 +15,7 @@ from music_assistant.providers.sendspin.constants import (
     CONF_VIRTUAL_PLAYER_OWNER,
     VIRTUAL_PLAYER_ID_PREFIX,
 )
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.sendspin.provider import SendspinProvider
 
 if TYPE_CHECKING:
@@ -57,13 +58,16 @@ async def test_create_virtual_player(mass: MusicAssistant) -> None:
     player = mass.players.get_player(player_id)
     protocol = sendspin.get_protocol(player_id)
     assert player is not None
-    assert protocol is not None
+    assert isinstance(protocol, SendspinPlayer)
     assert protocol.player is player
     assert player.reported_type == PlayerType.PLAYER
     assert player.session_only is True
     assert protocol.hidden_by_default is True
     assert protocol.private is True
     assert protocol.expose_to_ha_by_default is False
+    # a server-owned client: no pairing setup and no security settings
+    assert protocol.setup_flow_available is False
+    assert await protocol._get_security_config_entries() == []
     assert PlayerFeature.VOLUME_SET not in protocol.supported_features
     assert PlayerFeature.VOLUME_MUTE not in protocol.supported_features
     assert PlayerFeature.SET_MEMBERS in protocol.supported_features

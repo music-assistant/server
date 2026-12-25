@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from functools import partial
 from types import MethodType
@@ -1083,7 +1084,7 @@ async def test_describe_offers_the_suggested_player_settings(
     prompt = _sent_prompt(ai_query)
     assert "Device: Test Manufacturer Test Model" in prompt
     assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_uncompressed"' in prompt
-    assert "<player> lost its connection" in prompt
+    assert re.search(r"<player-\w{8}> lost its connection", prompt)
     assert PLAYER_NAME not in prompt
     assert step.step_id == "ai_answer"
     step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})

@@ -57,7 +57,7 @@ from music_assistant.controllers.config.helpers import (
     _unavailable_provider_config,
     _with_translation_owner,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.provider_access import (
     source_access,
@@ -293,7 +293,7 @@ class ProviderConfigMixin:
             return []
         if isinstance(result, ConfigActionResult):
             result.translation_owner = result.translation_owner or f"provider.{provider.domain}"
-            return without_insecure_open_url(provider, result)
+            return checked_action_result(provider, result)
         return self._wrap_provider_config_entries(provider, result)
 
     def seed_stored_config_values(self, config: ProviderConfig) -> None:
@@ -544,9 +544,6 @@ class ProviderConfigMixin:
             await self.mass.music.cleanup_library_shortcuts()
         if existing["type"] == "metadata":
             await self.mass.music.cleanup_provider_images(instance_id)
-        if existing["type"] == "auth":
-            # unload_provider drops them for a loaded provider, this covers one that was not
-            self.mass.webserver.auth.pending_logins.drop_provider(instance_id)
         if existing["type"] == "player":
             # the protocols of this provider were detached by unload_provider. Their
             # configs go with it; a player only when it has no other protocol left

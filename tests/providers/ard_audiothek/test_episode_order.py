@@ -9,7 +9,6 @@ from music_assistant.providers.ard_audiothek import (
     ARDAudiothek,
     _parse_podcast_episode,
 )
-from music_assistant.providers.ard_audiothek.database_queries import show_length_query
 
 
 def _episode(core_id: str, publish_date: str) -> dict[str, Any]:
@@ -33,13 +32,13 @@ def _provider(episodes: list[dict[str, Any]]) -> ARDAudiothek:
         "INFO" if key == "log_level" else default
     )
     provider = ARDAudiothek(Mock(), Mock(domain="ard_audiothek"), config, SUPPORTED_FEATURES)
+    provider.mass.cache.get = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    provider.mass.cache.set = AsyncMock()  # type: ignore[method-assign]
 
     async def _execute(query: Any) -> dict[str, Any]:
-        if query is show_length_query:
-            return {"show": {"items": {"totalCount": len(episodes)}}}
         offset = query.variable_values["offset"]
         page = episodes[offset : offset + query.variable_values["first"]]
-        return {"show": {"title": "My Show", "items": {"nodes": page}}}
+        return {"show": {"title": "My Show", "items": {"totalCount": len(episodes), "nodes": page}}}
 
     session = Mock(execute=AsyncMock(side_effect=_execute))
     client = Mock(__aenter__=AsyncMock(return_value=session), __aexit__=AsyncMock())

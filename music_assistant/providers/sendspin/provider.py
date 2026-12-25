@@ -123,6 +123,7 @@ from music_assistant.providers.sendspin.calibration import (
     SendspinCalibration,
 )
 from music_assistant.providers.sendspin.constants import (
+    BUILTIN_CLIENT_ROLE,
     CONF_ALLOW_LEGACY_CLIENTS,
     CONF_BRIDGE_RECEIVER_KEY,
     CONF_MULTI_CHANNEL_GROUP_ID,
@@ -658,6 +659,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 # A reconnect within aiosendspin's cleanup delay reuses the player, and this
                 # event fires before the new connection's roles are attached.
                 self.mass.loop.call_soon(self._refresh_player_state, client_id)
+                self.mass.loop.call_soon(self._set_format_again, client_id)
                 self.mass.loop.call_soon(self._hass_auto_pairer.on_client_connected, client_id)
                 self.mass.loop.call_soon(self._local_auto_pairer.on_client_connected, client_id)
                 self.mass.loop.call_soon(
@@ -1108,7 +1110,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             player._attr_supported_features.discard(PlayerFeature.VOLUME_MUTE)
         # Expose the claimed player as a protocol bridge, not a standalone web
         # player. A JS Cast receiver advertises product_name="Web Browser" and
-        # would otherwise be classified as is_web_player (a hidden player of its
+        # would otherwise be classified as is_builtin_client (a hidden player of its
         # own). As a bridge it is an output of the player of its Cast device.
         player.ride_on(underlying_protocol_id)
         player._attr_role = ProtocolRole.AUDIO
@@ -1240,9 +1242,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         """
         if (layout := layout_of(speakers.values())) is None:
             raise InvalidDataError(
-                "A multi-channel player needs one speaker on front left and one on front right, "
-                "a subwoofer with them, or one speaker on front center with a subwoofer",
-                translation_key="multi_channel_channels",
+                "These speakers make up none of the layouts a multi-channel player can have",
+                translation_key="multi_channel_no_layout",
                 translation_owner=self.translation_owner,
             )
         members = [self._get_multi_channel_speaker(client_id) for client_id in speakers]
@@ -1298,65 +1299,78 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         self.logger.info("Multi-channel player %s created", name)
         return player
 
-    async def add_multi_channel_speaker(
-        self, protocol_id: str, client_id: str, channels: tuple[SpeakerChannel, ...]
+    async def add_multi_channel_speakers(
+        self, protocol_id: str, speakers: dict[str, tuple[SpeakerChannel, ...]]
     ) -> None:
         """
-        Add a Sendspin speaker to a multi-channel player, on channels of its own.
+        Add Sendspin speakers to a multi-channel player, each on channels of its own.
 
-        The speaker loses its own Sendspin protocol to the player, and a player that has no
-        other protocol left goes with it.
+        Each speaker loses its own Sendspin protocol to the player, and a player that has no
+        other protocol left goes with it. When one of them is refused, none is added.
 
         :param protocol_id: Id of the protocol of the multi-channel player.
-        :param client_id: The client id of the speaker.
-        :param channels: The channels the speaker plays, in the order of its stream.
+        :param speakers: The channels each speaker plays, in the order of its stream, by its
+            client id.
         :raises UnsupportedFeaturedException: When the player is no multi-channel player of
-            this provider, or the client is no Sendspin speaker of its own.
-        :raises PlayerUnavailableError: When the speaker is not connected.
-        :raises InvalidDataError: When the channels make up no layout a player can have, or the
+            this provider, or a client is no Sendspin speaker of its own.
+        :raises PlayerUnavailableError: When a speaker is not connected.
+        :raises InvalidDataError: When the channels make up no layout a player can have, or a
             speaker can not play its channels.
         """
         set_player = self._get_multi_channel_player(protocol_id)
-        member = self._get_multi_channel_speaker(client_id)
-        self._check_speaker_channels(member, channels)
-        set_player.add_speaker(member, channels)
-        self._multi_channel_speakers[client_id] = protocol_id
-        # combined into the group on purpose, the speaker may hold it again
-        if (released := self._released_speakers.get(client_id)) is not None and (
-            released.pop(group_id_of(protocol_id), None) is not None
-        ):
-            if not released:
-                del self._released_speakers[client_id]
-            self._store_released_speakers()
+        members = {
+            self._get_multi_channel_speaker(client_id): channels
+            for client_id, channels in speakers.items()
+        }
+        for member, channels in members.items():
+            self._check_speaker_channels(member, channels)
+        set_player.add_speakers(members)
+        group_id = group_id_of(protocol_id)
+        for client_id in speakers:
+            self._multi_channel_speakers[client_id] = protocol_id
+            # combined into the group on purpose, the speaker may hold it again
+            if (released := self._released_speakers.get(client_id)) is not None and (
+                released.pop(group_id, None) is not None
+            ):
+                if not released:
+                    del self._released_speakers[client_id]
+                self._store_released_speakers()
         await set_player.take_speakers()
         await self._signal_multi_channel_config_updated(set_player)
         self.logger.info(
             "Speaker %s added to multi-channel player %s",
-            member.display_name,
+            ", ".join(member.display_name for member in members),
             set_player.display_name,
         )
 
-    async def remove_multi_channel_speaker(self, protocol_id: str, number: int) -> None:
+    async def remove_multi_channel_speakers(
+        self, protocol_id: str, numbers: tuple[int, ...]
+    ) -> None:
         """
-        Let a speaker of a multi-channel player go, which plays on with its other speakers.
+        Let speakers of a multi-channel player go, which plays on with its other speakers.
 
         A speaker that is connected registers as a Sendspin client of its own again, one that
-        is away does so when it connects.
+        is away does so when it connects. When one of them can not go, all of them stay.
 
         :param protocol_id: Id of the protocol of the multi-channel player.
-        :param number: The number of the speaker in the record of the player.
+        :param numbers: The number of each speaker in the record of the player.
         :raises UnsupportedFeaturedException: When the player is no multi-channel player of
             this provider.
         :raises InvalidDataError: When the player has no such speaker, or its other speakers
             make up no layout a player can have.
         """
         set_player = self._get_multi_channel_player(protocol_id)
-        client_id = set_player.remove_speaker(number)
-        del self._multi_channel_speakers[client_id]
-        await self._release_speaker(client_id, group_id_of(protocol_id))
+        client_ids = set_player.remove_speakers(numbers)
+        for client_id in client_ids:
+            del self._multi_channel_speakers[client_id]
+            await self._release_speaker(client_id, group_id_of(protocol_id))
+        # the speakers that stay hold the group of the player as it is now
+        set_player.store_group()
         await self._signal_multi_channel_config_updated(set_player)
         self.logger.info(
-            "Speaker %s removed from multi-channel player %s", client_id, set_player.display_name
+            "Speaker %s removed from multi-channel player %s",
+            ", ".join(client_ids),
+            set_player.display_name,
         )
 
     async def release_multi_channel_player(self, protocol_id: str) -> None:
@@ -1673,8 +1687,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
                 translation_owner=self.translation_owner,
             ) from err
         player = await self._await_connected_client(client_id)
-        if not player.is_web_player:
-            raise InvalidCommand(f"Client {client_id} is not a built-in web player")
+        if not player.is_builtin_client:
+            raise InvalidCommand(f"Client {client_id} is not a built-in client")
         security = player.api.connection_security
         # An unencrypted client cannot hold a pairing, same as the setup flow refuses it
         if security is None:
@@ -2301,6 +2315,12 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             player.update_state()
         self._refresh_speaker(client_id)
 
+    def _set_format_again(self, client_id: str) -> None:
+        """Set the format of a client again whose connection came back while it is sent audio."""
+        player = self.get_protocol(client_id)
+        if isinstance(player, SendspinPlayer):
+            player.on_reconnected()
+
     def _refresh_speaker(self, client_id: str) -> None:
         """Let a multi-channel player follow a speaker of it that connected or went away."""
         if (protocol_id := self._multi_channel_speakers.get(client_id)) is not None and (
@@ -2594,7 +2614,7 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             client_id=player_id,
             name=display_name,
             version=1,
-            supported_roles=[BRIDGE_ROLE_ID],
+            supported_roles=[BRIDGE_ROLE_ID, BUILTIN_CLIENT_ROLE],
             device_info=SendspinDeviceInfo(
                 product_name=product_name,
                 manufacturer="Music Assistant",
@@ -2857,9 +2877,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             self.get_protocol(protocol_id), SendspinMultiChannelPlayer
         ):
             return
-        ((client_id, speaker_channels),) = channels.items()
         try:
-            await self.add_multi_channel_speaker(protocol_id, client_id, speaker_channels)
+            await self.add_multi_channel_speakers(protocol_id, channels)
         except InvalidDataError:
             # its channel makes up no layout with the speakers of the player
             return

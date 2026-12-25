@@ -43,7 +43,8 @@ if TYPE_CHECKING:
 
 # the id clients start a Home Assistant sign-in with
 SIGN_IN_METHOD_ID: Final = "homeassistant"
-# the errors keep the generic sign-in failure the clients show for them
+IDP_UNREACHABLE: Final = "idp_unreachable"
+# the other errors keep the generic sign-in failure the clients show for them
 SIGN_IN_FAILED: Final = "authentication_failed"
 # an authorization code as Home Assistant issues them (URL safe characters only)
 HA_AUTH_CODE_RE: Final = re.compile(r"[A-Za-z0-9._~-]{1,512}")
@@ -95,22 +96,11 @@ class HomeAssistantAuthProvider(AuthProvider):
     @property
     def sign_in_available(self) -> bool:
         """Return whether the hass plugin is available and has a Home Assistant URL."""
-        hass_provider = self._hass_provider
-        return hass_provider is not None and hass_provider.available and bool(self._ha_url)
+        return bool(self._ha_url)
 
-    @property
-    def supports_remote_app(self) -> bool:
+    async def supports_remote_app(self) -> bool:
         """Return whether Home Assistant is reachable from outside the home network."""
-        if time.monotonic() >= self._network_urls_expires_at:
-            self.mass.create_task(
-                self._get_network_urls(), task_id=f"{self.instance_id}_network_urls"
-            )
-        return self._public_ha_url(self._network_urls) is not None
-
-    async def loaded_in_mass(self) -> None:
-        """Look up the URLs of Home Assistant for the first sign-in listing."""
-        await super().loaded_in_mass()
-        self.mass.create_task(self._get_network_urls(), task_id=f"{self.instance_id}_network_urls")
+        return await self._get_public_ha_url() is not None
 
     async def build_authorization_url(self, pending: PendingLogin) -> str:
         """
@@ -133,7 +123,7 @@ class HomeAssistantAuthProvider(AuthProvider):
         else:
             ha_url = await self._get_server_target_ha_url()
         if not ha_url:
-            raise LoginFlowError(SIGN_IN_FAILED, "Home Assistant is not reachable")
+            raise LoginFlowError(IDP_UNREACHABLE, "Home Assistant is not reachable")
         # Use base_url of callback as client_id (same as HA provider does)
         return cast(
             "str",
@@ -193,7 +183,8 @@ class HomeAssistantAuthProvider(AuthProvider):
             username = ha_user_id
         return ExternalIdentity(
             provider_type=AuthProviderType.HOME_ASSISTANT,
-            issuer=ha_url,
+            # one connected Home Assistant, whichever of its URLs accepted the code
+            issuer=AuthProviderType.HOME_ASSISTANT.value,
             subject=ha_user_id,
             username=username,
             display_name=display_name,
@@ -291,14 +282,7 @@ class HomeAssistantAuthProvider(AuthProvider):
 
     async def _get_public_ha_url(self) -> str | None:
         """Return a Home Assistant URL that is reachable from the internet, if any."""
-        return self._public_ha_url(await self._get_network_urls())
-
-    def _public_ha_url(self, network_urls: dict[str, str | None]) -> str | None:
-        """
-        Return the first of the given Home Assistant URLs that is public, if any.
-
-        :param network_urls: The URLs Home Assistant reports for itself.
-        """
+        network_urls = await self._get_network_urls()
         candidates = (network_urls.get("external"), network_urls.get("cloud"), self._ha_url)
         return next((url for url in candidates if url and is_public_url(url)), None)
 

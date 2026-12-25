@@ -95,6 +95,7 @@ from music_assistant.constants import (
     CONF_ALLOW_AUDIO_ANALYSIS,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_PLAYBACK_QUALITY,
+    MULTI_CHANNEL_LAYOUTS,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -119,10 +120,16 @@ from music_assistant.models.setup_flow import FINISH_STEP_SILENT, AbortFlow, Ste
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 
 from . import announce
-from .bridge_manager import bridge_returns_to_group, evaluate_bridge_of, hand_static_delay_over
+from .bridge_manager import (
+    bridge_returns_to_group,
+    evaluate_bridge_of,
+    evaluate_bridges_of_player,
+    hand_static_delay_over,
+)
 from .bridge_role import BridgePlayerRole
 from .constants import (
     BRIDGE_PREFIX,
+    BUILTIN_CLIENT_ROLE,
     CONF_ACTION_SOURCE_INPUT_DISABLE,
     CONF_ACTION_SOURCE_INPUT_ENABLE,
     CONF_ACTION_UNPAIR,
@@ -164,6 +171,7 @@ from .playback import (
     ANCHOR_REBASE_SIGNIFICANT_US,
     SendspinPlaybackSession,
     later_item_sample_rate,
+    pull_channel_count,
 )
 
 # Supported group commands for Sendspin players
@@ -369,7 +377,7 @@ class SendspinBasePlayer(PlayerProtocol):
     api: SendspinClient
     unsub_event_cb: Callable[[], None] | None = None
     unsub_group_event_cb: Callable[[], None] | None = None
-    is_web_player: bool = False
+    is_builtin_client: bool = False
     # transient alert produced by the most recent security action, surfaced on the next
     # config-entries render (the settings page re-renders after invoking an action)
     _pending_security_alert: AlertText | None = None
@@ -495,7 +503,7 @@ class SendspinBasePlayer(PlayerProtocol):
         :param underlying_protocol_id: Id of the protocol the bridge rides on.
         """
         self._attr_underlying_protocol_id = underlying_protocol_id
-        self.is_web_player = False
+        self.is_builtin_client = False
         self._attr_hidden_by_default = False
         self._attr_private = False
         self._attr_expose_to_ha_by_default = True
@@ -513,9 +521,12 @@ class SendspinBasePlayer(PlayerProtocol):
         if (player_role := self._player_role) is not None:
             codecs = [_content_type(fmt.codec) for fmt in player_role.get_supported_formats() or []]
         # without a codec of its own the player still has the sample rates it plays
-        return playable_formats_for(
-            codecs or [ContentType.UNKNOWN], self._played_sample_rates(player_role)
-        )
+        return [
+            *playable_formats_for(
+                codecs or [ContentType.UNKNOWN], self._played_sample_rates(player_role)
+            ),
+            *self._layout_formats(player_role),
+        ]
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -550,7 +561,7 @@ class SendspinBasePlayer(PlayerProtocol):
         playing through guest access can play as-is. A device another server holds reports
         it while this server has neither paired nor approved it.
         """
-        if self._is_bridge_or_web_player:
+        if self._is_bridge_or_builtin_client:
             return False
 
         # Deliberately no is_connected gate: between a (re)connect's hello and its first
@@ -581,7 +592,7 @@ class SendspinBasePlayer(PlayerProtocol):
     def setup_flow_available(self) -> bool:
         """Whether the flow would do anything but abort: pair, decide, or explain a dead end."""
         security = self.api.connection_security
-        if self._is_bridge_or_web_player:
+        if self._is_bridge_or_builtin_client:
             return False
         provider = cast("SendspinProvider", self.provider)
         if security is None:
@@ -664,7 +675,7 @@ class SendspinBasePlayer(PlayerProtocol):
         """
         security = self.api.connection_security
         provider = cast("SendspinProvider", self.provider)
-        if self._is_bridge_or_web_player:
+        if self._is_bridge_or_builtin_client:
             raise AbortFlow("nothing_to_configure")
         held = security is None
         if held and not provider.is_held_unpaired(self.protocol_id):
@@ -766,9 +777,9 @@ class SendspinBasePlayer(PlayerProtocol):
         return bool(features and features.line_sense)
 
     @property
-    def _is_bridge_or_web_player(self) -> bool:
-        """Whether this is a protocol bridge or built-in web/app player (skips pairing setup)."""
-        return self.protocol_id.startswith(BRIDGE_PREFIX) or self.is_web_player
+    def _is_bridge_or_builtin_client(self) -> bool:
+        """Whether this is a protocol bridge or built-in client (skips pairing setup)."""
+        return self.protocol_id.startswith(BRIDGE_PREFIX) or self.is_builtin_client
 
     @property
     def _offers_unpaired_consent(self) -> bool:
@@ -997,6 +1008,26 @@ class SendspinBasePlayer(PlayerProtocol):
                 return role
         return None
 
+    def _layout_formats(self, player_role: PlayerRoleProtocol | None) -> list[PlayableFormat]:
+        """
+        Return the playable formats of the 5.1 and 7.1 formats the client lists.
+
+        :param player_role: The player role of this client, None while it has none.
+        """
+        formats = (player_role.get_supported_formats() or []) if player_role is not None else []
+        # a layout has the sample rates and bit depths of its own formats, per codec
+        pairs: dict[tuple[int, ContentType], list[tuple[int, int]]] = {}
+        for fmt in formats:
+            if fmt.channels in MULTI_CHANNEL_LAYOUTS:
+                pairs.setdefault((fmt.channels, _content_type(fmt.codec)), []).append(
+                    (fmt.sample_rate, fmt.bit_depth)
+                )
+        return [
+            replace(playable, channels=(channels,))
+            for (channels, codec), codec_pairs in pairs.items()
+            for playable in playable_formats_for([codec], sorted(codec_pairs))
+        ]
+
     def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
         """
         Return the (sample_rate, bit_depth) pairs the player is streamed in.
@@ -1086,7 +1117,7 @@ class SendspinBasePlayer(PlayerProtocol):
 
     async def _get_security_config_entries(self) -> list[ConfigEntry]:
         """Build the pairing/security section entries."""
-        if self._is_bridge_or_web_player:
+        if self._is_bridge_or_builtin_client:
             return []
         provider = cast("SendspinProvider", self.provider)
         # surface (and clear) any alert produced by the most recent action
@@ -1466,6 +1497,9 @@ class SendspinPlayer(SendspinBasePlayer):
     _stop_taking_volume_reports: Callable[[], None] | None = None
     # sample rate the Sendspin format follows, set by the item the session sends
     _session_sample_rate: int | None = None
+    # the 5.1 or 7.1 layout the server gave the client, None for none: the layout its audio
+    # is made in while a session sends it audio
+    streamed_layout: int | None = None
     # bit depth a lossless output of that session has, None when it has no first item: a
     # bridge reads it
     session_bit_depth: int | None = None
@@ -1812,6 +1846,53 @@ class SendspinPlayer(SendspinBasePlayer):
             position = min(position, int(queue.current_item.duration))
         self.mass.create_task(self.mass.player_queues.seek(queue.queue_id, position))
 
+    def layout_channel_count(self) -> int | None:
+        """
+        Return the channel count of the 5.1 or 7.1 layout this client gets at a start, or None.
+
+        That is the layout its output channels setting asks for, when the client lists it: in
+        the codec of its playback quality setting when that is set, else in any codec. A
+        format the client asks for itself has no say in it. A speaker of a multi-channel
+        player has no layout. A client that is sent audio keeps the layout it has
+        (`streamed_layout`) until its stream starts again.
+        """
+        player_role = self._player_role
+        formats = (player_role.get_supported_formats() or []) if player_role is not None else []
+        if not any(fmt.channels in MULTI_CHANNEL_LAYOUTS for fmt in formats):
+            return None
+        provider = cast("SendspinProvider", self.provider)
+        if provider.speaker_output(self.protocol_id)[0] != self.protocol_id:
+            return None
+        codecs = list(dict.fromkeys(_content_type(fmt.codec) for fmt in formats))
+        level = self.mass.config.get_protocol_value(self.protocol_id, CONF_PLAYBACK_QUALITY)
+        audio = self.mass.streams.audio
+        for codec in [c for c in codecs if PlaybackQuality.from_codec(c) == level] or codecs:
+            if (channels := audio.requested_channel_count(self, codec)) in MULTI_CHANNEL_LAYOUTS:
+                return channels
+        return None
+
+    def pull_channel_count(self, source_channels: int | None) -> int:
+        """
+        Return the channel count the session of this player's group pulls a source in.
+
+        Two while no member of the group has a layout (see `layout_channel_count`), else
+        what `playback.pull_channel_count` gives for the layouts of its members.
+
+        :param source_channels: Channel count of the source, None for the most channels any
+            source is pulled in.
+        """
+        provider = cast("SendspinProvider", self.provider)
+        layouts = {
+            member.layout_channel_count()
+            if isinstance(member := provider.get_protocol(client.client_id), SendspinPlayer)
+            else None
+            for client in self.api.group.clients
+            if not provider.is_silent_client(client.client_id)
+        }
+        if layouts <= {None}:
+            return 2
+        return pull_channel_count(layouts, self.flow_mode, source_channels)
+
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
         await super().on_config_updated()
@@ -1844,6 +1925,18 @@ class SendspinPlayer(SendspinBasePlayer):
                 task_id=f"chromecast_sendspin_config_update_{self.protocol_id}",
                 abort_existing=True,
             )
+
+    def on_reconnected(self) -> None:
+        """
+        Set the format of the client again when it is sent audio and a 5.1 or 7.1 layout is in play.
+
+        For a client whose connection came back: it may list other formats than before.
+        """
+        if self.streamed_layout is None and self.layout_channel_count() is None:
+            # a stereo client plays what its role picks from its new hello and its own request
+            return
+        if self._streaming_session() is not None:
+            self._set_preferred_format()
 
     async def follow_session_sample_rate(
         self,
@@ -1910,7 +2003,9 @@ class SendspinPlayer(SendspinBasePlayer):
         pcm_format = await self.mass.streams.audio.select_flow_pcm_format(
             self, start_streamdetails=start_streamdetails
         )
-        return self._played_session_format(player_role, pcm_format.sample_rate)
+        return self._played_session_format(
+            player_role, pcm_format.sample_rate, self.layout_channel_count()
+        )
 
     async def on_group_content_takeover(self) -> object:
         """Clear the protocol snapshot before a new content owner joins."""
@@ -2400,6 +2495,14 @@ class SendspinPlayer(SendspinBasePlayer):
             # none declared can also be a newer connection that has not declared them yet
             if not self.control_features_pinned and role.state_supported_commands:
                 self._sync_control_features(role.state_supported_commands)
+        record = self.mass.config.get_protocol_record(self.protocol_id) or {}
+        if self.session_only and (listed_on := record.get("player_id")) not in (
+            None,
+            player.player_id,
+        ):
+            # connected as a player of its own, it is no output of the player that lists it:
+            # a bridge of that player may take its place
+            self.mass.create_task(evaluate_bridges_of_player(self.mass, listed_on))
 
     async def on_detach(self) -> None:
         """End the playback session of the protocol when it is detached from its player."""
@@ -2428,22 +2531,14 @@ class SendspinPlayer(SendspinBasePlayer):
         """Refresh player attributes from a Sendspin client hello/info payload."""
         super()._refresh_client_info(sendspin_client, hello_payload=hello_payload)
         client_info = hello_payload or sendspin_client.info
-        if device_info := client_info.device_info:
-            # determine if this is a web/app player based on product name or manufacturer
-            # TODO: make this part of the spec and let clients explicitly report if they
-            # are a web/app player instead of relying on heuristics
-            self.is_web_player = (
-                device_info.product_name
-                in (
-                    "Web Browser",
-                    "Web Player",
-                    "Mobile Application",
-                    "PWA",
-                )
-                or device_info.manufacturer == "Music Assistant"
-            )
-        else:
-            self.is_web_player = False
+        device_info = client_info.device_info
+        # The product names are for built-in clients that do not announce the role yet, and
+        # are to be removed. "Web Browser" is the product name of the Sendspin Cast receiver,
+        # which stays standalone until the Cast bridge claims it, and goes with the Cast bridge.
+        self.is_builtin_client = BUILTIN_CLIENT_ROLE in client_info.supported_roles or (
+            device_info is not None
+            and device_info.product_name in ("Web Player", "Mobile Application", "Web Browser")
+        )
         if client_info.player_support:
             for role in sendspin_client.roles_by_family("player"):
                 volume = role.get_player_volume()
@@ -2455,9 +2550,9 @@ class SendspinPlayer(SendspinBasePlayer):
                 if volume is not None or muted is not None:
                     break
         # virtual players are server-owned anchors that follow the same
-        # hidden/standalone semantics as web players, without relying on the
-        # device-info heuristics above
-        is_standalone = self.is_web_player or cast(
+        # hidden/standalone semantics as built-in clients, without relying on the
+        # client detection above
+        is_standalone = self.is_builtin_client or cast(
             "SendspinProvider", self.provider
         ).is_virtual_player(self.protocol_id)
         # the migration of the split stores the same for a kept player of an older version
@@ -2841,24 +2936,55 @@ class SendspinPlayer(SendspinBasePlayer):
 
     async def _apply_preferred_format(self) -> None:
         """Set the client's format for the playback quality setting and the session sample rate."""
+        self._set_preferred_format()
+
+    def _set_preferred_format(self) -> None:
+        """
+        Set the client's format for the playback quality setting and the session sample rate.
+
+        The format of a client that is sent audio in another layout than it gets by now is
+        left as it is: its stream is asked to start again, and that start sets it.
+        """
         player_role = self._player_role
         if player_role is None:
+            return
+        layout = self.layout_channel_count()
+        if layout != self.streamed_layout:
+            if (session := self._streaming_session()) is not None:
+                # a stream keeps the layout of a member, and so its format, until it starts again
+                session.check_restart_later()
+                return
+            self.streamed_layout = layout
+        if layout is not None and (
+            # never left to the client: a format it asks for itself must not replace the
+            # layout its audio is made in
+            layout_format := self._played_session_format(
+                player_role, self._session_sample_rate, layout
+            )
+        ):
+            player_role.set_preferred_format(*layout_format)
             return
         player_role.set_preferred_format(
             *self._session_format(player_role, self._session_sample_rate)
         )
 
+    def _streaming_session(self) -> SendspinPlaybackSession | None:
+        """Return the session that sends this client audio at this moment, None for none."""
+        players = self.session_players()
+        session = players[0].playback_session if players else None
+        return session if session is not None and session.streams(self.protocol_id) else None
+
     def _played_session_format(
         self,
         player_role: PlayerRoleProtocol,
-        session_sample_rate: int,
+        session_sample_rate: int | None,
         channels: int | None = None,
     ) -> tuple[SendspinAudioFormat, AudioCodec] | None:
         """
         Return the format and codec a client plays in a session at a sample rate.
 
         :param player_role: The player role of the client.
-        :param session_sample_rate: The sample rate of the session.
+        :param session_sample_rate: The sample rate of the session, None for none.
         :param channels: The number of channels the client must be streamed in, None for any.
         :return: The format and codec, or None for a client that lists no format.
         """

@@ -52,6 +52,7 @@ every scenario test once and that every test it names exists.
 - [A group that switches its members on](#a-group-that-switches-its-members-on) (GROUP)
 - [Announcements to a group](#announcements-to-a-group) (GROUP)
 - [Multi-channel players in a group](#multi-channel-players-in-a-group) (GROUP)
+- [A 5.1 or 7.1 stream and the members of its player](#a-51-or-71-stream-and-the-members-of-its-player) (GROUP)
 - [Where playback goes](#where-playback-goes) (OUTPUT)
 - [Volume](#volume) (VOLUME)
 - [A pause, a stop and the end of a queue](#a-pause-a-stop-and-the-end-of-a-queue) (PAUSE)
@@ -1659,42 +1660,61 @@ speaker is told to stop or to play. A client sees Office playing its queue with 
 Kitchen idle with an empty queue; no update shows the music stopped. This works for music that
 plays as one stream and for a radio station. A sleep timer set on Kitchen to the end of the track
 is cleared, and one that runs for a while stays on Kitchen. Kitchen steps out the same way when
-its provider takes it out of the group, as for a speaker that fails while it leads. Otherwise
-(GROUP-88) Kitchen stops first, and Office plays the queue again from the place it stopped.
+its provider takes it out of the group, as for a speaker that fails while it leads. An Office
+whose output channels are set to 5.1 or 7.1 plays the stream as it is too, as the stream of a
+group is stereo; when Office is the only speaker left, it plays that stereo stream on until its
+next start. Otherwise (GROUP-88) Kitchen stops first, and Office plays the queue again from the
+place it stopped.
+
+When their protocol moves the leader's own queue itself (Sonos), the queue is not stopped or
+loaded again either: Kitchen steps out of the group, its speakers pick the member that leads on,
+Office or Den, and the queue moves to the player of that member while it plays, at the place it
+reached. That member leads the other; Music Assistant picks no leader and regroups no one, and
+a power off stops nothing: it finds Kitchen idle with the emptied queue. When the queue stays
+with Kitchen all the same, Office takes it over and plays it again from the place it was. A
+queue that was paused while Kitchen stepped out is taken over without playing, and one that
+was cleared stays with Kitchen.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
-  The music that plays on needs three players of a protocol that hands its session over.
+  The music that plays on needs three players of a protocol that hands its session over, or
+  Sonos speakers for the queue that moves.
 - Proven by:
   - `test_grouping.py::test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member`
   - `test_grouping.py::test_a_leader_taken_out_in_the_member_list_hands_its_playing_queue_to_a_member`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_follows_the_new_leader`
   - `test_grouping.py::test_a_playing_leader_that_leaves_steps_out_of_its_session_which_plays_on`
+  - `test_grouping.py::test_a_leader_that_hands_its_own_queue_over_leaves_it_to_the_member_its_speakers_pick`
+  - `test_grouping.py::test_a_leader_whose_speakers_do_not_move_its_own_queue_has_it_played_again_on_a_member`
+  - `test_grouping.py::test_a_queue_paused_while_its_leader_steps_out_is_taken_over_without_playing`
+  - `test_grouping.py::test_a_queue_cleared_while_its_leader_steps_out_stays_with_that_leader`
   - `test_grouping.py::test_a_client_sees_the_music_play_on_while_its_leader_steps_out`
   - `test_grouping.py::test_a_new_leader_with_dsp_leads_on_where_each_speaker_applies_its_own_dsp`
   - `test_grouping.py::test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_is_led_on_by_the_new_leader`
   - `test_grouping.py::test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session`
+  - `test_grouping.py::test_a_member_set_to_5_1_or_7_1_takes_the_playing_session_over`
 
 ### GROUP-88 · A leader steps out of its session only when the member can lead it on as it is
 
 Kitchen leads Office and Den and plays its queue, on a protocol that lets another speaker lead
 the session on. Kitchen leaves the group, and in each case below it stops first: Office takes the
-queue and Den over and plays the queue again where it played. With a paused queue nothing plays.
+queue and Den over and plays the queue again where it played. With a paused or a just stopped
+queue nothing plays.
 
 | Kitchen leaves while | Because |
 |---|---|
 | its queue is paused | there is no stream to keep |
 | its queue was just stopped, and Kitchen does not show it yet | the stream is gone |
-| its queue steps to its next track after a Next | the position is about to change |
-| the speakers take their next track ahead of time (music or a station), or play track by track | the next track would open through Office |
+| its queue steps to its next track after a Next, also on a protocol that moves the leader's own queue itself | the position is about to change |
+| the speakers take their next track ahead of time (music or a station), or play track by track, on a protocol that does not move the leader's own queue itself (GROUP-8) | the next track would open through Office |
 | the protocol does not let another speaker lead the session on | Office can not lead it |
 | Den dropped off, while Kitchen still feeds it | the session is not the group that stays |
-| Den is taken out with Kitchen | the session is not the group that stays |
+| Den is taken out with Kitchen, also on a protocol that moves the leader's own queue itself | the session is not the group that stays |
 | Den follows beside the session on another protocol | the session is not the group that stays |
 | Den can not play on the session's protocol right now, while Den itself stays available | the session could go on with Den, and the queue with Office |
-| Office has its DSP or its room correction on, or other output channels than Kitchen, on a protocol without multi-device DSP | the stream was made for Kitchen |
-| Kitchen's or Office's queue mixes in an overlay | the overlay goes with each speaker |
+| Office has its DSP or its room correction on, or other output channels than Kitchen, on a protocol without multi-device DSP that does not move the leader's own queue itself (GROUP-8) | the stream was made for Kitchen |
+| Kitchen's or Office's queue mixes in an overlay, on a protocol that does not move the leader's own queue itself (GROUP-8) | the overlay goes with each speaker |
 
 - End-to-end: **possible with** three players of a protocol that hands its session over; the
   case of a speaker that takes its next track ahead of time needs Sendspin players with legacy
@@ -1702,6 +1722,8 @@ queue and Den over and plays the queue again where it played. With a paused queu
 - Proven by:
   - `test_grouping.py::test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_it_first`
   - `test_grouping.py::test_a_member_taken_out_together_with_its_playing_leader_is_not_led_on`
+  - `test_grouping.py::test_a_member_taken_out_with_a_leader_that_hands_its_own_queue_over_is_not_led_on`
+  - `test_grouping.py::test_a_leader_that_hands_its_own_queue_over_stops_it_first_while_it_steps_on`
   - `test_grouping.py::test_a_leader_with_a_member_beside_its_session_stops_before_it_hands_it_over`
   - `test_grouping.py::test_a_leader_with_a_member_that_can_not_play_on_the_session_stops_before_it_hands_it_over`
 
@@ -1720,6 +1742,22 @@ refuses to take Den over, the command fails, and Office plays the queue on with 
   - `test_grouping.py::test_a_queue_changing_hands_follows_the_track_that_ended_meanwhile`
   - `test_grouping.py::test_a_leader_whose_step_out_fails_keeps_its_group_and_its_queue`
   - `test_grouping.py::test_a_new_leader_that_fails_to_take_the_others_over_plays_the_queue_on`
+
+### GROUP-92 · A leader that is switched off goes off as soon as it stopped
+
+Kitchen leads Office, plays, and has a power control. The user switches Kitchen off. When Kitchen
+plays its queue, it hands the group to Office (GROUP-8) and is switched off as soon as Office plays
+on, whether the music plays on in its session or starts again. When Kitchen plays its TV input,
+which is no queue to hand over, it lets Office go, stops and is switched off at once. A Kitchen
+that still shows that it plays after that is told to stop once more, and is switched off once it
+reports back, or after five seconds.
+
+- End-to-end: **yes**. Switch off the playing leader of a group of two Squeezelite players: it
+  goes off as soon as the other player plays on, not five seconds later.
+- Proven by:
+  - `test_grouping.py::test_a_playing_leader_that_is_powered_off_hands_its_group_over_without_a_wait`
+  - `test_grouping.py::test_a_leader_that_plays_an_input_lets_its_group_go_and_is_powered_off_without_a_wait`
+  - `test_grouping.py::test_a_leader_that_shows_its_stop_late_is_stopped_again_and_waited_for_at_a_power_off`
 
 ### GROUP-84 · A leader taken out in the member list hands its stopped queue to a member
 
@@ -1993,6 +2031,23 @@ play their TV, Kitchen leads after all.
   - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_does_not_lead_the_group_when_it_plays`
   - `test_member_left_by_itself.py::test_a_dynamic_group_that_changes_its_leader_leaves_a_soundbar_on_its_tv`
   - `test_member_left_by_itself.py::test_a_group_whose_members_all_play_their_tv_takes_the_first_one_to_lead`
+
+### GROUP-98 · A receiver on its TV input joins a sync group by what it can group with once the group plays on it
+
+Downstairs, a dynamic sync group, is empty. Den, an AV receiver, plays its TV and groups only
+through its AirPlay protocol, which the TV keeps out of what it can group with. Downstairs offers
+and takes Den, and plays on it. It takes Kitchen, an AirPlay speaker, along with Den, one after the
+other or both at once. When Downstairs plays, Den is left to a TV input it lists and Kitchen plays
+alone (GROUP-81); on an input it does not list, such as its TV ARC input, Den leads and Kitchen
+plays along through the AirPlay protocol of Den. While Downstairs plays the TV input of Den,
+selected as its source, it neither offers nor takes Kitchen.
+
+- End-to-end: **possible with** an AV receiver with a TV input and an AirPlay protocol, and an
+  AirPlay speaker.
+- Proven by:
+  - `test_grouping.py::test_an_empty_sync_group_takes_a_receiver_on_its_tv_input_and_plays_on_it`
+  - `test_grouping.py::test_a_sync_group_takes_a_receiver_on_its_tv_input_and_another_speaker`
+  - `test_grouping.py::test_a_sync_group_that_plays_the_tv_input_of_its_receiver_refuses_another_speaker`
 
 ### GROUP-17 · A member of a fixed group can not leave it alone
 
@@ -2718,6 +2773,77 @@ subwoofer, while Den plays the full range as it does on its own.
 - End-to-end: **possible with** three virtual Sendspin speakers combined into Kitchen and a fourth
   as Den in the lab, and the bass checked in the captured audio of each.
 - Proven by: `tests/providers/sendspin/test_multi_channel.py::test_a_set_with_a_subwoofer_splits_the_bass_only_between_its_own_speakers`
+
+## A 5.1 or 7.1 stream and the members of its player
+
+In these scenarios the output channels of Kitchen are set to 5.1, which its protocol lists, and
+Office plays stereo. A stream that Kitchen starts is 5.1 while it plays alone, and stereo while
+it leads another speaker or plays along with one. A stream that plays keeps the layout it
+started with. DSP is off on every speaker: a speaker with DSP that can not apply it to a group
+restarts its playback when its first member joins or its last one leaves, and that start has
+the layout the speakers give by then.
+
+### GROUP-93 · A speaker that plays alone gets its 5.1 or 7.1 stream
+
+Kitchen plays a 5.1 track alone, each channel on its own speaker, and a 7.1 track the same way
+once its output channels are set to 7.1. A stereo track in the same queue plays on its front
+pair.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and 7.1, and the channels
+  checked in the captured audio.
+- Proven by:
+  - `tests/integration/test_multi_channel_members.py::test_a_player_that_plays_alone_gets_its_layout`
+  - `tests/integration/test_multi_channel_members.py::test_a_stereo_track_plays_on_the_front_pair_of_a_wide_stream`
+
+### GROUP-94 · A speaker that joins or leaves changes the layout of the next start, not of what plays
+
+Kitchen plays a 5.1 track alone when Office joins it. Kitchen gets the one grouping command and
+nothing else: its stream and its playback session stay the ones it had. A track that is started
+on Kitchen now plays as a stereo stream. Office leaves, again with one grouping command, and a
+track started after that plays in 5.1. A seek and a next track by command start the same way:
+in stereo while Office plays along, in 5.1 once it left.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and a second player it groups
+  with, and the channels checked in the captured audio.
+- Proven by:
+  - `tests/integration/test_multi_channel_members.py::test_a_change_of_members_leaves_the_stream_alone_and_the_next_start_follows_it`
+  - `tests/integration/test_multi_channel_members.py::test_a_seek_and_a_next_by_command_start_in_the_layout_the_members_give`
+
+### GROUP-95 · A continuous stream plays on in its layout after a speaker joined or left
+
+Kitchen plays its queue as one continuous 5.1 stream when Office joins. The stream plays on in
+5.1 into the next track, which fills its front pair, folded to stereo. A Kitchen that leads
+Office plays a stereo stream, and that stays stereo into the next track after Office left.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and a second player it groups
+  with, and the channels checked in the captured audio.
+- Proven by:
+  `tests/integration/test_multi_channel_members.py::test_a_continuous_stream_keeps_its_layout_into_the_next_item`
+
+### GROUP-96 · A next track taken ahead of time starts in the layout the speakers give by then
+
+Kitchen takes its next track ahead of time and plays a 5.1 track when Office joins. The track
+plays to its end in 5.1 and the next one starts as a stereo stream. After Office left a Kitchen
+that played stereo, the next track starts in 5.1. The two tracks play gapless, also in a queue
+that crossfades: the end of the first one and the start of the next one are not mixed. Two
+tracks in one layout crossfade: both in 5.1 while Kitchen plays alone, both in stereo while it
+leads Office.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and takes its next track
+  ahead of time, a second player it groups with, and the channels checked in the captured audio.
+- Proven by:
+  - `tests/integration/test_multi_channel_members.py::test_a_next_track_taken_ahead_of_time_starts_in_the_layout_the_members_give`
+  - `tests/integration/test_multi_channel_members.py::test_two_tracks_of_the_same_width_crossfade`
+
+### GROUP-97 · A speaker that plays stereo only is not affected by its members
+
+Office, whose protocol lists stereo only, plays stereo alone, while Den plays along and after
+Den left, also with its output channels set to 5.1. It gets the one grouping command for each
+change and nothing else.
+
+- End-to-end: **yes**
+- Proven by:
+  `tests/integration/test_multi_channel_members.py::test_a_player_that_lists_no_wide_format_plays_stereo_whatever_its_members`
 
 ## Where playback goes
 

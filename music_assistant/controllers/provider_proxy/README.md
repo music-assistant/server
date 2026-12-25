@@ -14,13 +14,13 @@ While inactive, the shared http sessions get no middleware, no key is made, noth
 
 ## Package layout
 
-- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
-- `routes.py`: the routing table, the match of a request against it, and the rewrite of a request to the proxy.
+- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the share of the budget background work may spend, the counters and the diagnostics.
+- `routes.py`: the routing table with the proxy's miss cost of each route, the match of a request against it, and the rewrite of a request to the proxy.
 - `aggregate.py`: the aggregate's evidence, the query built from it, and the answer read from the proxy.
 - `client.py`: the install's account with the proxy: the stored key, its registration and the tokens.
 - `identity.py`: the key itself and the assertions signed with it.
 - `breaker.py`: the circuit breaker.
-- `constants.py`: the switch, timeouts, waits and breaker settings.
+- `constants.py`: the switch, timeouts, waits, the budget share of background work and breaker settings.
 
 ## How a request goes through the proxy
 
@@ -88,6 +88,10 @@ A used-up budget is respected, not bypassed: going directly with a key all insta
 
 The wait holds back only the requests the proxy would serve. `ProxyBudgetUsedUpError` is a `ResourceTemporarilyUnavailable` with the wait as its `backoff_time` and the message of a rate limit, which names a wait of more than a minute, but not a `RateLimited`: `throttle_with_retries` backs off or gives up on that one call and sets no cooldown, so the provider's throttler does not hold back its other calls.
 
+Background work may spend half of the budget, so it never uses up what user requests need: 30 points a minute (`BACKGROUND_POINTS_PER_MINUTE`, half the budget's 60) and, saved up for a burst, at most 150 points (`BACKGROUND_MAX_SAVED_POINTS`, half the proxy's reserve of 300). The controller keeps that share in memory as a bucket that starts full. Only a request that leads a fetch from the provider costs points, at the proxy's price for its route (`miss_cost` in the routing table). A background request takes that price from the bucket before it is sent, and gets it back when the proxy answered it from its cache (`X-Cache` `HIT`) or refused it before any fetch (a 400, 401, 404 or 429). A stale answer and a request that failed (a 5xx, a timeout) keep their points: the proxy charges a fetch it led whatever becomes of it, and also answers with a stale copy or an error after one that failed. When the bucket holds too little, the request is refused without asking the proxy, with `ProxyBudgetUsedUpError` and a wait until the bucket holds enough, at most 10 seconds for an established key and 40 for a new one; this starts no budget wait. `throttle_with_retries` sits that wait out before it tries again. A provider whose background lookup gets no retry (fanart.tv, TheAudioDB and Last.fm have none, LRCLIB gives background work a single attempt) wraps its request method with `wait_for_background_share`, which repeats a background call held back for at most `MAX_WAIT_TIME` until it answers: its lookup would otherwise fail, and leave the item without that provider's data until its next refresh. User requests are never held back or counted by the share. The price the share counts is the proxy's for the install's key: the miss cost times 4 in the first 24 hours after the key's registration, times 2 until 72 hours, then times 1, and times 1 from the start for a key registered before the end of the proxy's rollout (2027-02-01). These numbers mirror the proxy's and live in `constants.py` (`NEW_KEY_PRICE_STEPS`, `NEW_KEY_PRICE_EXEMPT_BEFORE`). The end of the rollout is a setting of the proxy's deployment: one that ends it earlier than the date here leaves the share counting too little for the keys registered in between, so the two dates change together. The registration time is the one the proxy answers the registration with, stored with the key; a key stored without one pays the established price.
+
+A background aggregate takes 12 points at the key's price, the most one costs, and keeps one such point per answer it holds, as it does not say which of them it fetched, or all 12 when it failed. A refused aggregate costs nothing, as MA then looks the item up itself, while a refused lookup of another route fails. So an aggregate takes points only while the bucket keeps 120 of them for the other lookups afterwards (`BACKGROUND_POINTS_KEPT_FROM_AGGREGATES`, one minute's refill short of the full bucket), or, at the 4x price of a key's first 24 hours, which leaves fewer, only from a full bucket; held back, it is no answer, as during the budget wait.
+
 Two kinds of circuit breaker stop asking the proxy while it fails, so no request pays a timeout first: one for the proxy as a whole and one per route. Each opens after three failures in a row, then lets one request try after a pause of a minute, which doubles with each failed try up to 15 minutes. A success closes it. Each request counts once, after its answer is known; requests that waited for the same failed token request count as one failure. Real requests drive them: the proxy's health endpoints are not public.
 
 ## Requests only the proxy may answer
@@ -126,12 +130,13 @@ The aggregate keeps its state under the route key `aggregate`, a route of its ow
 The install's Ed25519 key is made when the first routed request needs a token, never while inactive or while no request is routed. It is stored in `settings.json` at `core/provider_proxy/identity`, next to the (empty) config values of the controller, with the key encrypted like other secrets in the settings:
 
 ```json
-{"private_key": "_encrypted_...", "registered_with": "<proxy base URL>", "revoked_by": null}
+{"private_key": "_encrypted_...", "registered_with": "<proxy base URL>", "revoked_by": null, "registered_at": 1801612800}
 ```
 
 A missing or unreadable block counts as no identity, so a new key is made. That costs a new registration and the proxy's lower budget for new keys, nothing more, which is why the block needs no migration.
 
 - Registration happens once per key and proxy, a random part of ten minutes after the key is made, so a release does not register every install at once. Until then routed requests go directly. A failed registration is tried again after an hour (or the proxy's longer `Retry-After`) plus a random part of half an hour. There is never more than one registration scheduled or running, as the proxy allows only five an hour per address.
+- A registration the proxy accepts stores when the proxy registered the key (`client_id_issued_at` of its answer) as `registered_at`, the time the price of a new key counts from; each new registration replaces it, and an answer without a usable time leaves it unknown.
 - The token lives in memory only and is renewed a minute before it expires; concurrent requests share one token request.
 - A `/token` refusal is read by its `reason` field, not by its text. `not_registered` registers the same key again at once. `revoked` means the proxy revoked the key: that is stored, and requests go directly from then on, also after a restart, until another proxy address is used. Any other refusal pauses token requests for the proxy's `Retry-After`; without one for a minute after a 429 or 5xx, and for 15 minutes after anything else.
 
@@ -139,4 +144,4 @@ The controller logs neither the key, the token nor the proxy's address, and the 
 
 ## Diagnostics
 
-The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the breakers and the budget wait, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, and `fallback_<reason>` for each request that went directly. The `aggregate` section shows the same for the aggregate, counting `complete` and `incomplete` answers instead of `X-Cache` answers. The counters start over at each restart.
+The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the price multiplier of the key, the breakers, the budget wait and the points left of the share of background work, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, `background_share_limited` for each background request the share held back, and `fallback_<reason>` for each request that went directly. The `aggregate` section shows the same for the aggregate, counting `complete` and `incomplete` answers instead of `X-Cache` answers. The counters start over at each restart.

@@ -48,7 +48,7 @@ class AuthProvider(Provider):
 
     @property
     def login_provider_type(self) -> str:
-        """Return the type the `auth/providers` listing names this kind of sign-in with."""
+        """Return the type clients know this kind of sign-in by."""
         return self.domain
 
     @property
@@ -72,11 +72,6 @@ class AuthProvider(Provider):
         return False
 
     @property
-    def uses_pkce(self) -> bool:
-        """Return whether a PKCE S256 code challenge is sent to the identity provider."""
-        return True
-
-    @property
     def uses_nonce(self) -> bool:
         """Return whether a nonce is sent to the identity provider and checked on return."""
         return True
@@ -91,8 +86,7 @@ class AuthProvider(Provider):
         """Return the translation key that tells why signing in is not available right now."""
         return None
 
-    @property
-    def supports_remote_app(self) -> bool:
+    async def supports_remote_app(self) -> bool:
         """Return whether the sign-in method also works for the remote app."""
         return False
 
@@ -102,6 +96,7 @@ class AuthProvider(Provider):
         Return the URL of the identity provider that the browser opens to sign in.
 
         :param pending: The sign-in that was started.
+        :raises LoginFlowError: If the sign-in cannot be started.
         """
 
     @abstractmethod
@@ -133,21 +128,17 @@ class AuthProvider(Provider):
             identity, pending, self.provisioning
         )
 
-    def logout_url(self) -> str | None:
-        """Return the URL that signs the user out at the identity provider, if it has one."""
-        return None
-
     @final
-    def get_sign_in_method(self) -> SignInMethod:
+    async def get_sign_in_method(self) -> SignInMethod:
         """Return the sign-in method the login page offers for this provider."""
         available = self.sign_in_available
         return SignInMethod(
             provider_id=self.sign_in_method_id,
-            provider_type=self.domain,
+            provider_type=self.login_provider_type,
             name=self.sign_in_label,
             icon=self.icon,
             requires_redirect=self.requires_redirect,
             available=available,
             unavailable_reason=None if available else self.unavailable_reason,
-            supports_remote_app=self.supports_remote_app,
+            supports_remote_app=await self.supports_remote_app(),
         )

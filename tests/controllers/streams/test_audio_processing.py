@@ -380,6 +380,41 @@ def test_an_output_that_plays_loudness_is_not_bit_perfect(
     assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
 
 
+@pytest.mark.parametrize(("speaker_delays_ms", "bit_perfect"), [({}, True), ({"BL": 4.38}, False)])
+def test_an_output_with_speaker_delays_is_not_bit_perfect(
+    speaker_delays_ms: dict[str, float], bit_perfect: bool
+) -> None:
+    """Speaker delays alter the samples, though they are not one of the DSP filters."""
+    manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    headroom = codec_audio_format(ContentType.PCM_F32LE, 44100, 32)
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=headroom,
+        pcm_format=headroom,
+        normalization=None,
+        playback_speed=1.0,
+    )
+    lossless_plan.input_format = headroom
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    lossless_plan.output_details.dsp = AudioDSPDetails(
+        state=DSPState.ENABLED,
+        speaker_delays_ms={AudioChannel(name): ms for name, ms in speaker_delays_ms.items()},
+    )
+    manager.update_output(
+        "player-1",
+        lossless_plan,
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
+
+
 def test_shared_output_destinations_are_registered_atomically() -> None:
     """One shared output publishes all destinations in a single queue update."""
     manager, mass, _queue_data, streamdetails, output_plan, _lossy_plan = _manager_context()

@@ -1,7 +1,7 @@
 """Test that YouTube Music uploads are treated as library items."""
 
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import ytmusicapi
@@ -171,7 +171,7 @@ async def test_get_track_resolves_as_the_brand_account(ytm: MagicMock) -> None:
 
     assert track is not None
     assert track["videoId"] == "herz2_yiP-w"
-    ytm_cls.assert_called_once_with(auth={}, language="en", user="brand-id")
+    ytm_cls.assert_called_once_with(auth={}, language="en", user="brand-id", requests_session=ANY)
 
 
 async def test_library_albums_and_artists_include_uploads(
@@ -194,7 +194,7 @@ async def test_get_artist_resolves_upload_artist(ytm: MagicMock) -> None:
         artist = await helpers.get_artist(UPLOAD_ARTIST_ID, headers={}, user="brand-id")
 
     assert artist == {"channelId": UPLOAD_ARTIST_ID, "name": "MA Upload Test Artist"}
-    ytm_cls.assert_called_once_with(auth={}, language="en", user="brand-id")
+    ytm_cls.assert_called_once_with(auth={}, language="en", user="brand-id", requests_session=ANY)
     ytm.get_library_upload_artist.assert_called_once_with(browseId=UPLOAD_ARTIST_ID, limit=1)
     ytm.get_artist.assert_not_called()
 

@@ -14,7 +14,7 @@ import base64
 import re
 import secrets
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
@@ -45,6 +45,7 @@ from music_assistant.constants import (
     CONF_PLAYER_PROTOCOLS,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
+    CROSSOVER_FREQUENCIES,
     DEFAULT_CROSSOVER_FREQUENCY,
     DEFAULT_HIGH_PASS_MAIN_SPEAKERS,
     DEFAULT_SUBWOOFER_LEVEL,
@@ -93,8 +94,7 @@ LAYOUT_CHANNELS: dict[ChannelLayout, tuple[SpeakerChannel, ...]] = {
 STEREO_PAIR = (SpeakerChannel.FRONT_LEFT, SpeakerChannel.FRONT_RIGHT)
 # The separator of the channels of a speaker in the value of its channel setting.
 CHANNEL_SEPARATOR = "||"
-# The crossover frequencies (Hz) and the subwoofer levels (dB) a player with a subwoofer offers.
-CROSSOVER_FREQUENCIES = range(40, 201, 10)
+# The subwoofer levels (dB) a player with a subwoofer offers.
 SUBWOOFER_LEVEL_RANGE = (-12, 0)
 # A stored value of one speaker of a multi-channel player, by the number of the speaker.
 SPEAKER_KEY = re.compile(r"^speaker_(?P<number>\d+)_(?P<field>.+)$")
@@ -336,77 +336,88 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 await self._take_speaker(speaker.client_id, rejoin=rejoin)
         self._on_speakers_changed(restart=not rejoin)
 
-    def add_speaker(self, member: SendspinPlayer, channels: tuple[SpeakerChannel, ...]) -> None:
+    def add_speakers(self, members: Mapping[SendspinPlayer, tuple[SpeakerChannel, ...]]) -> None:
         """
-        Store a speaker as the next speaker of this player, which take_speakers then takes.
+        Store speakers as the next speakers of this player, which take_speakers then takes.
 
-        :param member: The Sendspin protocol of the speaker.
-        :param channels: The channels the speaker plays, in the order of its stream.
+        Nothing is stored when they make up no layout with the speakers of this player.
+
+        :param members: The channels each speaker plays, in the order of its stream, by the
+            Sendspin protocol of the speaker.
         :raises InvalidDataError: When the channels make up no layout a player can have.
         """
-        if layout_of([*(speaker.channels for speaker in self._speakers), channels]) is None:
+        if (
+            layout_of([*(speaker.channels for speaker in self._speakers), *members.values()])
+            is None
+        ):
+            names = ", ".join(member.display_name for member in members)
             raise InvalidDataError(
-                f"{member.display_name} can not play "
-                f"{', '.join(channel.value for channel in channels)} in {self.display_name}",
-                translation_key="multi_channel_channels",
+                f"With {names} the speakers of {self.display_name} make up no layout",
+                translation_key="multi_channel_no_layout",
                 translation_owner=self._sendspin_provider.translation_owner,
             )
-        number = len(self._speakers) + 1
-        for key, value in (
-            (CONF_SPEAKER_CLIENT_ID, member.protocol_id),
-            (CONF_SPEAKER_NAME, member.display_name),
-            (CONF_SPEAKER_CHANNEL, [channel.value for channel in channels]),
-            (
-                CONF_SPEAKER_OUTPUT_DELAY,
-                member.config.get_value(CONF_SENDSPIN_STATIC_DELAY, member.static_delay_default_ms),
-            ),
-        ):
-            self.mass.config.set_protocol_value(self.protocol_id, key.format(n=number), value)
+        for number, (member, channels) in enumerate(members.items(), len(self._speakers) + 1):
+            for key, value in (
+                (CONF_SPEAKER_CLIENT_ID, member.protocol_id),
+                (CONF_SPEAKER_NAME, member.display_name),
+                (CONF_SPEAKER_CHANNEL, [channel.value for channel in channels]),
+                (
+                    CONF_SPEAKER_OUTPUT_DELAY,
+                    member.config.get_value(
+                        CONF_SENDSPIN_STATIC_DELAY, member.static_delay_default_ms
+                    ),
+                ),
+            ):
+                self.mass.config.set_protocol_value(self.protocol_id, key.format(n=number), value)
         self._load_speakers()
 
-    def remove_speaker(self, number: int) -> str:
+    def remove_speakers(self, numbers: Collection[int]) -> list[str]:
         """
-        Let a speaker of this player go, which plays on with its other speakers.
+        Let speakers of this player go, which plays on with its other speakers.
 
-        The speakers after it move up a number.
+        The speakers that stay move up to the numbers that came free. No speaker goes when one
+        of them can not.
 
-        :param number: The number of the speaker.
-        :return: The client id of the speaker.
+        :param numbers: The number of each speaker.
+        :return: The client id of each speaker.
         :raises InvalidDataError: When this player has no such speaker, or its other speakers
             make up no layout a player can have.
         """
-        speaker = next((s for s in self._speakers if s.number == number), None)
-        if speaker is None:
+        leaving = [speaker for speaker in self._speakers if speaker.number in numbers]
+        if len(leaving) != len(set(numbers)):
+            unknown = sorted(set(numbers) - {speaker.number for speaker in leaving})
             raise InvalidDataError(
-                f"{self.display_name} has no speaker {number}",
+                f"{self.display_name} has no speaker {', '.join(map(str, unknown))}",
                 translation_key="multi_channel_unknown_speaker",
                 translation_owner=self._sendspin_provider.translation_owner,
             )
-        if layout_of(s.channels for s in self._speakers if s is not speaker) is None:
+        if layout_of(s.channels for s in self._speakers if s not in leaving) is None:
+            names = ", ".join(speaker.name for speaker in leaving)
             raise InvalidDataError(
-                f"Without {speaker.name} the speakers of {self.display_name} make up no layout",
+                f"Without {names} the speakers of {self.display_name} make up no layout",
                 translation_key="multi_channel_last_speakers",
                 translation_owner=self._sendspin_provider.translation_owner,
-                translation_args=[speaker.name],
+                translation_args=[names],
             )
-        client_id = speaker.client_id
-        self._stop_listening(client_id)
-        self.mass.cancel_timer(f"sendspin_mc_join_{client_id}")
-        self.mass.cancel_timer(f"sendspin_mc_group_{client_id}")
-        self._joining.discard(client_id)
-        self._left.discard(client_id)
-        self._set_aside.discard(client_id)
-        for sent in (self._sent_volumes, self._sent_mutes, self._sent_delays):
-            sent.pop(client_id, None)
-        self._reported_levels.pop(client_id, None)
+        for speaker in leaving:
+            client_id = speaker.client_id
+            self._stop_listening(client_id)
+            self.mass.cancel_timer(f"sendspin_mc_join_{client_id}")
+            self.mass.cancel_timer(f"sendspin_mc_group_{client_id}")
+            self._joining.discard(client_id)
+            self._left.discard(client_id)
+            self._set_aside.discard(client_id)
+            for sent in (self._sent_volumes, self._sent_mutes, self._sent_delays):
+                sent.pop(client_id, None)
+            self._reported_levels.pop(client_id, None)
         values = (self.mass.config.get_protocol_record(self.protocol_id) or {}).get("values") or {}
         self.mass.config.set(
             f"{CONF_PLAYER_PROTOCOLS}/{self.protocol_id}/values",
-            _without_speaker(values, number),
+            _without_speakers(values, numbers),
         )
         self._load_speakers()
         self._on_speakers_changed()
-        return client_id
+        return [speaker.client_id for speaker in leaving]
 
     def on_speaker_changed(self, client_id: str) -> None:
         """
@@ -613,7 +624,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
     ) -> None:
         """Refresh the player from its silent client, as the player of a device."""
         super()._refresh_client_info(sendspin_client, hello_payload=hello_payload)
-        self.is_web_player = False
+        self.is_builtin_client = False
         self._attr_expose_to_ha_by_default = True
         self._attr_hidden_by_default = False
         self._attr_private = False
@@ -1157,14 +1168,16 @@ def _group_storing_role(client: SendspinClient) -> GroupStoringRole | None:
     )
 
 
-def _without_speaker(values: Mapping[str, Any], number: int) -> dict[str, Any]:
-    """Return the stored values of a multi-channel player without a speaker, renumbering the rest."""
+def _without_speakers(values: Mapping[str, Any], numbers: Collection[int]) -> dict[str, Any]:
+    """Return the stored values of a multi-channel player without speakers, renumbering the rest."""
     kept: dict[str, Any] = {}
     for key, value in values.items():
-        if (match := SPEAKER_KEY.match(key)) is None or int(match["number"]) < number:
+        if (match := SPEAKER_KEY.match(key)) is None:
             kept[key] = value
-        elif (speaker_number := int(match["number"])) > number:
-            kept[f"speaker_{speaker_number - 1}_{match['field']}"] = value
+        elif (number := int(match["number"])) not in numbers:
+            # a speaker moves up by the speakers that went before it
+            moved_up = sum(removed < number for removed in set(numbers))
+            kept[f"speaker_{number - moved_up}_{match['field']}"] = value
     return kept
 
 
