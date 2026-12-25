@@ -73,13 +73,18 @@ def _is_online(player: Player) -> bool:
     return player.available and not player.offline_by_power_control
 
 
+def _can_group_with_once_playing(player: Player) -> set[str]:
+    """Return the ids of the players a player can group with once the group plays on it."""
+    # A source of its own, such as a TV input, keeps what its audio protocols can group with
+    # out of its can_group_with, and the queue of the group replaces that source.
+    return player.can_group_with | player.protocol_can_group_with
+
+
 def _is_group_capable(player: Player) -> bool:
     """Return whether a player can be grouped, so a group can offer it as a member."""
     # A slaved player reports an empty can_group_with while it is synced, but it is
     # group-capable all the same and joining it takes it over from its current leader.
-    # A player that plays a source of its own, such as a TV input, leaves out what its audio
-    # protocols can group with, while a group that it leads stops that source.
-    return bool(player.can_group_with or player.synced_to or player.protocol_can_group_with)
+    return bool(_can_group_with_once_playing(player) or player.synced_to)
 
 
 def _plays_own_input(player: Player) -> bool:
@@ -345,11 +350,12 @@ class SyncGroupPlayer(PlayerProtocol):
             member_player = self.mass.players.get_player(member_id)
             if not member_player or not _is_online(member_player):
                 continue
-            if not member_player.can_group_with and member_player.synced_to:
+            member_can_group_with = _can_group_with_once_playing(member_player)
+            if not member_can_group_with and member_player.synced_to:
                 # slaved: its compatibility list is empty for now, it can tell us nothing
                 continue
             can_group_with.add(member_player.player_id)
-            can_group_with.update(member_player.can_group_with)
+            can_group_with.update(member_can_group_with)
         if can_group_with:
             return {
                 pid
@@ -732,14 +738,12 @@ class SyncGroupPlayer(PlayerProtocol):
         members = self._attr_group_members.copy()
         # handle additions
         final_players_to_add: list[str] = []
-        can_group_with = sync_leader.can_group_with.copy() if sync_leader else set()
+        can_group_with = _can_group_with_once_playing(sync_leader) if sync_leader else set()
         # A leader that still reports being slaved has no compatibility list yet (it is
         # empty while synced), so it can't tell us anything about the other joiners.
         # Accept them here and let the form drop the incompatible ones again once the
         # leader has settled and can be asked.
-        leader_settling = bool(
-            sync_leader and not sync_leader.can_group_with and sync_leader.synced_to
-        )
+        leader_settling = bool(sync_leader and not can_group_with and sync_leader.synced_to)
         group_player_id = self._group_player.player_id
         for member_id in player_ids_to_add or []:
             if member_id == group_player_id:
@@ -1177,9 +1181,9 @@ class SyncGroupPlayer(PlayerProtocol):
             # that still reports an empty list tells us nothing, so leave the members be.
             # The list only holds available players, so an offline member is missing from
             # it for that reason alone and stays in the group until it is back.
-            if leader.can_group_with:
+            if leader_can_group_with := _can_group_with_once_playing(leader):
                 for member_id in list(self._attr_group_members):
-                    if member_id == leader.player_id or member_id in leader.can_group_with:
+                    if member_id == leader.player_id or member_id in leader_can_group_with:
                         continue
                     member = self.mass.players.get_player(member_id)
                     if member is None or not _is_online(member):
@@ -1484,7 +1488,7 @@ class SyncGroupPlayer(PlayerProtocol):
 
         def _can_lead(candidate: Player) -> bool:
             # the list forming the group goes by; it never holds the candidate itself
-            return not member_ids.isdisjoint(candidate.can_group_with)
+            return not member_ids.isdisjoint(_can_group_with_once_playing(candidate))
 
         # preference tiers, most specific first: a member that is already fed by the
         # live session can take it over without restarting playback, and one that
