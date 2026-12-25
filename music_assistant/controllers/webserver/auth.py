@@ -56,8 +56,6 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
     AuthFailure,
     AuthResult,
     BuiltinLoginProvider,
-    HomeAssistantOAuthProvider,
-    HomeAssistantProviderConfig,
     LoginProvider,
     LoginRateLimiter,
     normalize_username,
@@ -66,6 +64,7 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
     AUTH_CODE_RE,
     PKCE_CHALLENGE_RE,
     AuthTransport,
+    LoginFlowError,
     PendingLogin,
     PendingLoginStore,
     RedirectTarget,
@@ -78,11 +77,11 @@ from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.jwt_auth import JWTHelper
 from music_assistant.helpers.provider_access import own_music_sources, with_derived_provider_filter
 from music_assistant.helpers.redirect_validation import is_allowed_redirect_url
+from music_assistant.models.auth_provider import AuthProvider
 
 if TYPE_CHECKING:
     from music_assistant.controllers.webserver import WebserverController
     from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
-    from music_assistant.providers.hass import HomeAssistantProvider
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.auth")
 
@@ -1031,12 +1030,8 @@ class AuthenticationManager:
         self.logger.info("User account disabled (user_id=%s)", user_id)
 
     async def get_login_providers(self) -> list[dict[str, Any]]:
-        """Get list of available login providers (dynamically checks for HA provider)."""
-        # Sync HA OAuth provider with HA provider availability
-        await self._sync_ha_oauth_provider()
-
+        """Get list of available login providers, including the usable auth providers."""
         providers = []
-        # a concurrent listing can add or remove the HA provider while this one awaits
         for provider_id, provider in list(self.login_providers.items()):
             providers.append(
                 {
@@ -1044,6 +1039,18 @@ class AuthenticationManager:
                     "provider_type": provider.provider_type.value,
                     "requires_redirect": provider.requires_redirect,
                     "supports_remote_app": await provider.supports_remote_app(),
+                }
+            )
+        for auth_provider in self._get_auth_providers():
+            if not auth_provider.sign_in_available:
+                continue
+            method = await auth_provider.get_sign_in_method()
+            providers.append(
+                {
+                    "provider_id": method.provider_id,
+                    "provider_type": method.provider_type,
+                    "requires_redirect": method.requires_redirect,
+                    "supports_remote_app": method.supports_remote_app,
                 }
             )
         return providers
@@ -1199,21 +1206,24 @@ class AuthenticationManager:
                     "authorization_url": None,
                     "error": "redirect_target app requires Remote Access and a code_challenge",
                 }
-            provider = self.login_providers.get(provider_id)
+            provider = self._get_auth_provider(provider_id)
             if not provider or not await provider.supports_remote_app():
                 return {
                     "authorization_url": None,
                     "error": "Provider does not support the remote app",
                 }
 
-        started = await self.get_authorization_url(
-            provider_id,
-            return_url,
-            transport=transport,
-            request_host=client.request_host if client else None,
-            redirect_target=cast("RedirectTarget", redirect_target),
-            code_challenge=code_challenge,
-        )
+        try:
+            started = await self.get_authorization_url(
+                provider_id,
+                return_url,
+                transport=transport,
+                request_host=client.request_host if client else None,
+                redirect_target=cast("RedirectTarget", redirect_target),
+                code_challenge=code_challenge,
+            )
+        except LoginFlowError as err:
+            return {"authorization_url": None, "error": str(err)}
         if not started:
             return {
                 "authorization_url": None,
@@ -1248,10 +1258,11 @@ class AuthenticationManager:
         :param redirect_target: Where the browser returns to; "app" must be validated first.
         :param code_challenge: The client's (validated) PKCE S256 code challenge, if any.
         :return: The authorization URL and the started sign-in, or None when the provider
-            does not exist, needs no redirect or is not reachable.
+            does not exist or needs no redirect.
+        :raises LoginFlowError: If the provider can not start the sign-in, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
-        provider = self.login_providers.get(provider_id)
+        provider = self._get_auth_provider(provider_id)
         if not provider or not provider.requires_redirect:
             return None
 
@@ -1267,7 +1278,7 @@ class AuthenticationManager:
         else:
             redirect_uri = f"{callback_base_url}/auth/callback?provider_id={provider_id}"
         pending = self.pending_logins.start(
-            provider_id,
+            provider.instance_id,
             transport,
             redirect_uri,
             redirect_target=redirect_target,
@@ -1291,18 +1302,22 @@ class AuthenticationManager:
         :param code: OAuth authorization code.
         :param state: OAuth state parameter.
         """
-        provider = self.login_providers.get(provider_id)
+        provider = self._get_auth_provider(provider_id)
         if not provider:
             return AuthResult(success=False, error="Invalid provider")
 
         pending = self.pending_logins.pop(state)
         # a sign-in that returns to the app is completed by the app itself (auth/exchange)
-        if not pending or pending.provider_id != provider_id or pending.redirect_target != "server":
+        if (
+            not pending
+            or pending.provider_id != provider.instance_id
+            or pending.redirect_target != "server"
+        ):
             return AuthResult(success=False, error="Invalid or expired state parameter")
         if not AUTH_CODE_RE.fullmatch(code):
             return AuthResult(success=False, error="Invalid authorization code")
         try:
-            user = await provider.complete_authorization(pending, {"code": code})
+            user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
         except AuthenticationFailed as err:
             return AuthResult(success=False, error=str(err))
         return AuthResult(success=True, user=user, return_url=pending.return_url)
@@ -2354,74 +2369,47 @@ class AuthenticationManager:
         return jwt_secret
 
     async def _setup_login_providers(self) -> None:
-        """Set up available login providers based on configuration."""
-        # Always enable built-in provider
+        """Set up the built-in login provider."""
         self.login_providers["builtin"] = BuiltinLoginProvider(self.mass, "builtin", {})
 
-        # Home Assistant OAuth provider
-        # Automatically enabled if HA provider (plugin) is configured
-        ha_provider = None
-        for provider in self.mass.providers:
-            if provider.domain == "hass" and provider.available:
-                ha_provider = provider
-                break
+    def _get_auth_providers(self) -> list[AuthProvider]:
+        """Return the loaded auth providers, also those whose sign-in is unavailable right now."""
+        return [
+            provider
+            for provider in self.mass.providers
+            if isinstance(provider, AuthProvider) and provider.available and not provider.unloading
+        ]
 
-        if ha_provider:
-            ha_provider = cast("HomeAssistantProvider", ha_provider)
-            ha_url = ha_provider.url
-            if not ha_url:
-                self.logger.warning(
-                    "Home Assistant provider has no URL configured, "
-                    "Home Assistant OAuth login is not available"
-                )
-                return
-            ha_config: HomeAssistantProviderConfig = {"ha_url": ha_url}
-            self.login_providers["homeassistant"] = HomeAssistantOAuthProvider(
-                self.mass, "homeassistant", ha_config
-            )
-            self.logger.info(
-                "Home Assistant OAuth provider enabled (using URL from HA provider: %s)",
-                ha_url,
-            )
-
-    async def _sync_ha_oauth_provider(self) -> None:
+    def _get_auth_provider(self, sign_in_method_id: str) -> AuthProvider | None:
         """
-        Sync HA OAuth provider with HA provider availability (dynamic check).
+        Return the loaded auth provider of a sign-in method, if any.
 
-        Adds the provider if HA is available, removes it if HA is not available.
+        :param sign_in_method_id: The id clients start the sign-in with.
         """
-        # Find HA provider
-        ha_provider = None
-        for provider in self.mass.providers:
-            if provider.domain == "hass" and provider.available:
-                ha_provider = provider
-                break
+        return next(
+            (p for p in self._get_auth_providers() if p.sign_in_method_id == sign_in_method_id),
+            None,
+        )
 
-        if ha_provider:
-            # HA provider exists and is available - ensure OAuth provider is registered
-            if "homeassistant" not in self.login_providers:
-                ha_provider = cast("HomeAssistantProvider", ha_provider)
-                ha_url = ha_provider.url
-                if not ha_url:
-                    # missing URL must never break the login providers endpoint,
-                    # simply leave the HA OAuth provider unregistered
-                    self.logger.debug(
-                        "Home Assistant provider has no URL configured, "
-                        "Home Assistant OAuth login is not available"
-                    )
-                    return
-                ha_config: HomeAssistantProviderConfig = {"ha_url": ha_url}
-                self.login_providers["homeassistant"] = HomeAssistantOAuthProvider(
-                    self.mass, "homeassistant", ha_config
-                )
-                self.logger.info(
-                    "Home Assistant OAuth provider dynamically enabled (using URL: %s)",
-                    ha_url,
-                )
-        # HA provider not available - remove OAuth provider if present
-        elif "homeassistant" in self.login_providers:
-            del self.login_providers["homeassistant"]
-            self.logger.info("Home Assistant OAuth provider removed (HA provider not available)")
+    async def _complete_redirect_sign_in(
+        self, provider: AuthProvider, pending: PendingLogin, params: Mapping[str, str]
+    ) -> User:
+        """
+        Complete a redirect sign-in with its auth provider and return the user it signs in.
+
+        :param provider: The auth provider the sign-in was started with.
+        :param pending: The sign-in the browser returned for.
+        :param params: The parameters the browser returned with.
+        :raises AuthenticationFailed: If the sign-in can not be completed or the user may not
+            sign in.
+        """
+        try:
+            identity = await provider.complete_authorization(pending, params)
+        except LoginFlowError as err:
+            raise AuthenticationFailed(
+                str(err), translation_key=err.translation_key, translation_args=err.translation_args
+            ) from err
+        return await provider.resolve_user(identity, pending)
 
     async def _has_non_system_users(self) -> bool:
         """Check if any non-system users exist."""
@@ -2888,10 +2876,12 @@ class AuthenticationManager:
             raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
         if not verify_pkce(code_verifier, pending.client_code_challenge):
             raise AuthenticationFailed("The code_verifier does not match the code_challenge")
-        provider = self.login_providers.get(pending.provider_id)
+        provider = next(
+            (p for p in self._get_auth_providers() if p.instance_id == pending.provider_id), None
+        )
         if not provider:
             raise AuthenticationFailed("The login provider of this sign-in is not available")
-        return await provider.complete_authorization(pending, {"code": code})
+        return await self._complete_redirect_sign_in(provider, pending, {"code": code})
 
 
 def _client_rate_limit_key() -> tuple[str, bool]:

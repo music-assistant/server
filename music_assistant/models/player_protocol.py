@@ -409,6 +409,11 @@ class PlayerProtocol(ABC):
         return True
 
     @property
+    def requires_zero_wav_data_size(self) -> bool:
+        """Return whether the player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
+        return False
+
+    @property
     def default_icy_metadata(self) -> IcyMetadata | None:
         """
         Return the track info to send inside an endless stream when the user picked none.

@@ -482,7 +482,10 @@ replaces the layout its audio is made in.
   the two stay aligned through the queue, the history, a join and an announcement.
 - **What a member plays.** A member with a layout has a pipeline of its own, as a member with
   DSP has, which always gives its layout. From a stereo item it takes the stereo audio and
-  places it by its "Stereo upmix" setting (the front speakers by default). From a 5.1 or
+  places it by its "Stereo upmix" setting (the front speakers by default), ahead of its own
+  filters. Every choice plays the item about as loud as the front pair alone and keeps its
+  bass on the front pair, so what the filters of the member make of the bass stays similar
+  with every choice (see the streams controller's README). From a 5.1 or
   7.1 item it takes the pulled audio, converted by the core where the layouts differ: a 7.1
   item on a 5.1 member is the core's mix-down, with the item's side pair as the surround pair
   and its rear pair mixed into it, a 5.1 item on a 7.1 member plays its surround pair on the
@@ -547,7 +550,10 @@ Limits that are accepted:
   has the same one. A group of members with and without a layout plays it in stereo, and it
   starts again when a member that joins changes which of the two it is. In a continuous 5.1
   or 7.1 stream the core places the stereo items, by the "Stereo upmix" setting of the
-  player that leads the group.
+  player that leads the group. In the stereo stream of a group with and without layouts a
+  member with a layout places what it is given by its own "Stereo upmix" setting, as it
+  cannot tell what was recorded: also the stereo mix of a 5.1 or 7.1 item, which All channel
+  stereo then plays on every speaker of a side and Surround upmix spreads again.
 - A pipeline in a layout takes no DSP change while it plays: a changed filter chain starts
   playback again. Loudness on such a member keeps the bass boost of the volume its pipeline
   started with, and follows the volume when the pipeline starts over: with the next stream,

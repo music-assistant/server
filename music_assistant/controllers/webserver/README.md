@@ -58,7 +58,8 @@ Handles all authentication and user management:
 
 **Authentication Providers:**
 - **Built-in Provider** - Username/password authentication with PBKDF2-HMAC-SHA256 hashing
-- **Home Assistant OAuth** - OAuth2 flow for Home Assistant users (auto-enabled when HA provider is configured)
+- **Auth providers** - Providers of type `auth` that sign users in elsewhere with a redirect: Home
+  Assistant (`hass_auth`, built in, loaded with the `hass` provider)
 
 **Token Types:**
 - **Short-lived tokens**: Auto-renewing on use, 30-day sliding expiration window capped at 90 days from creation (for user sessions)
@@ -159,7 +160,8 @@ Manages individual WebSocket connections:
 **Providers ([helpers/auth_providers.py](helpers/auth_providers.py)):**
 - Base classes for authentication providers
 - Built-in username/password provider
-- Home Assistant OAuth provider
+- Account lookup and linking for a Home Assistant sign-in (the sign-in itself is the
+  `hass_auth` provider)
 - Rate limiting implementation
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
@@ -211,7 +213,8 @@ Manages individual WebSocket connections:
 1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...` (or the
    `auth/authorization_url` command) starts a pending sign-in and answers with the Home Assistant
    `authorization_url` (the command also returns its `state` and `expires_at`). A start while 100
-   sign-ins are pending is refused (HTTP 429 on the HTTP route)
+   sign-ins are pending is refused (HTTP 429 on the HTTP route). A provider that can not start
+   the sign-in gives its reason: the `error` of the command, the text of a 400 on the HTTP route
 2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. When
    the sign-in returns to the External URL, Home Assistant opens on its external or Cloud URL when
    that is public. The server sends its own PKCE pair to Home Assistant on every sign-in, and uses
@@ -609,33 +612,34 @@ Sendspin server directly is bound to nothing.
 
 ### Adding New Authentication Providers
 
-1. Create provider class inheriting from `LoginProvider` in [helpers/auth_providers.py](helpers/auth_providers.py)
-2. Implement the abstract members: the `provider_type` property (its `AuthProviderType`), the
-   `requires_redirect` property and `authenticate(credentials)`, which returns an `AuthResult`
-3. Override the optional members where needed: `build_authorization_url(pending)`,
-   `complete_authorization(pending, params)` and `supports_remote_app()` for a redirect (OAuth)
-   provider, and
-   `allow_self_registration` (default `False`), which the provider checks itself before it
-   creates an account for a user signing in for the first time
-4. Register provider in `AuthenticationManager._setup_login_providers()`, passing its
-   configuration as a `LoginProviderConfig` (subclass it for provider-specific keys, see
-   `HomeAssistantProviderConfig`)
+A sign-in that sends the browser elsewhere is a provider of type `auth` in
+`music_assistant/providers/`, like `hass_auth`:
 
-A sign-in that happens at another service is a provider of type `auth` in
-`music_assistant/providers/`, with a class that inherits from `AuthProvider`
-([models/auth_provider.py](../../models/auth_provider.py)):
+1. Create the provider with a class that inherits from `AuthProvider`
+   ([models/auth_provider.py](../../models/auth_provider.py))
+2. Implement `build_authorization_url(pending)`, which returns the URL the browser opens, and
+   `complete_authorization(pending, params)`, which turns the parameters of the callback into a
+   verified `ExternalIdentity`. Both raise a `LoginFlowError` with the translation key of the
+   reason when they can not; its message is shown to the user, so details belong in the log
+3. Implement `resolve_user(identity, pending)`, which returns the user that identity signs in. The
+   provider decides whether to link or create a user, and refuses with `AuthenticationFailed`
+4. Override the optional members where needed: `sign_in_method_id`, `sign_in_label` and `icon`
+   (the button), `login_provider_type` (the type clients know it by), `uses_nonce`,
+   `sign_in_available` and `unavailable_reason`, and `supports_remote_app()`.
+   `get_sign_in_method()` describes the sign-in method to clients from these
+5. The provider is not registered anywhere: the authentication manager works with every loaded
+   auth provider. It leaves one whose sign-in is unavailable out of `auth/providers`, but still
+   asks it to start or complete a sign-in, so the user gets its reason
 
-- `build_authorization_url(pending)` returns the URL the browser opens, and
-  `complete_authorization(pending, params)` turns the parameters of the callback into a verified
-  `ExternalIdentity`, or raises a `LoginFlowError` with the translation key of the reason
-- `get_sign_in_method()` describes the button of the provider for the login page, built from
-  `sign_in_method_id`, `sign_in_label`, `icon`, `sign_in_available` and `supports_remote_app()`
-- An enabled auth provider loads before the server runs, in safe mode too, so no sign-in method
-  is missing once the server state is `RUNNING`. One that fails to load does not stop the start
-- Every load and unload sends `AUTH_SIGNIN_METHODS_UPDATED`, and an unload drops the pending
-  sign-ins of that provider
+An enabled auth provider loads before the server state is `RUNNING`, in safe mode too. One that
+depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has
+loaded, ahead of its other dependents, and unloads with it. An auth provider that fails to load
+does not stop the start. Every load and unload sends `AUTH_SIGNIN_METHODS_UPDATED`, and an unload
+drops the pending sign-ins of that provider.
 
-The authentication manager itself signs in through the `LoginProvider` classes above only.
+The built-in username/password sign-in is a `LoginProvider` in
+[helpers/auth_providers.py](helpers/auth_providers.py), registered in
+`AuthenticationManager._setup_login_providers()`.
 
 ### Adding New API Endpoints
 

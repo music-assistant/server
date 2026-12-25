@@ -109,7 +109,7 @@ from .helpers.auth_middleware import (
     set_impersonated_user,
 )
 from .helpers.auth_providers import BuiltinLoginProvider, get_ha_user_role
-from .helpers.login_flow import AuthTransport, RedirectTarget
+from .helpers.login_flow import AuthTransport, LoginFlowError, RedirectTarget
 from .provider_pages import PROVIDER_PAGE_ROUTE, ProviderPageManager
 from .remote_access import RESERVED_CHANNEL_LABELS, RemoteAccessManager
 from .sendspin_proxy import SendspinProxyHandler
@@ -1490,6 +1490,8 @@ class WebserverController(CoreController):
                 )
 
             return web.json_response({"authorization_url": started[0]})
+        except LoginFlowError as err:
+            return web.Response(status=400, text=str(err))
         except RateLimited:
             return web.Response(status=429, text="Too many sign-ins are pending, try again later")
         except Exception:
